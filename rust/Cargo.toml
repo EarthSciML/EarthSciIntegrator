@@ -22,7 +22,7 @@ earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = 
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.2.0" }
 
 # Unreleased dependencies, pinned by git revision until they are released.
-# EarthSciAST: the fork branch m3-gate-lanes-combined (b6b3c36a8). It is
+# EarthSciAST: the fork branch m3-gate-lanes-combined (e85e59f7b). It is
 # draft EarthSciAST#801 (m3-gate-lane-and-ic-fixes) on upstream main, which
 # carries #781 (a time per lane, U19), #780 (an array faq read at the lane's
 # own cell) and #784 (nested reference calls), none of them in a release
@@ -38,5 +38,5 @@ earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = 
 # intermediates on every axis, narrow regions as makearray regions,
 # differentiating joins and a chosen parameter set. Drop both pins when the releases are out (spec/plan.md §0.2).
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "b6b3c36a8cf737536e98253524c4322e766c91b1" }
+earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "e85e59f7b4ece4d98be30160e9349feeccc06fe6" }
 earthsci-astdiff = { git = "https://github.com/ctessum-claude/EarthSciASTDiff.git", rev = "f8d2f8b4ee0267c3a6151024b47bc2f0024f8c0c" }

@@ -677,7 +677,7 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 [[package]]
 name = "earthsci-ast"
 version = "0.15.1"
-source = "git+https://github.com/ctessum-claude/EarthSciSerialization.git?rev=b6b3c36a8cf737536e98253524c4322e766c91b1#b6b3c36a8cf737536e98253524c4322e766c91b1"
+source = "git+https://github.com/ctessum-claude/EarthSciSerialization.git?rev=e85e59f7b4ece4d98be30160e9349feeccc06fe6#e85e59f7b4ece4d98be30160e9349feeccc06fe6"
 dependencies = [
  "diffsol",
  "earthsciio",
