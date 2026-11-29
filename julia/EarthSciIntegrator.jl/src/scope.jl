@@ -747,8 +747,10 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
     ]
     # IMEX Euler (spec/partitioning.md §2.3): each part sums the unit operators
     # of its operators, in the part's order, as the leaf's parts do.
-    unit_of = IdDict{Any, AbstractOperator}(op => ops[k] for (k, op) in enumerate(leaf.ops.ops))
-    part(x) = x === nothing ? nothing : OperatorSum(AbstractOperator[unit_of[o] for o in x.ops])
+    # (By position: hashing the leaf's operators, values of very large types,
+    # costs far more than the whole unit leaf.)
+    unit_of(o) = ops[something(findfirst(x -> x === o, leaf.ops.ops))]
+    part(x) = x === nothing ? nothing : OperatorSum(AbstractOperator[unit_of(o) for o in x.ops])
     imex = leaf.imex === nothing ? nothing : (part(leaf.imex[1]), part(leaf.imex[2]))
     tol = nothing
     if leaf.tol !== nothing
@@ -764,6 +766,34 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         imex, nothing
     )
     return ul, target
+end
+
+"""
+    unit_clone(ul) -> (LeafNode, UnitTarget)
+
+A unit leaf like `ul` (made by [`unit_leaf`](@ref)) over a target of its own:
+the same operators, method and tolerances, its own [`CellRatios`](@ref)
+under `shard`. Each executor task integrates its units with its own clone.
+Compiled once per leaf type, it builds no type at run time, so a clone costs
+a few small allocations where [`unit_leaf`](@ref) builds the operator tuple's
+type afresh.
+"""
+function unit_clone(ul::LeafNode)
+    target = UnitTarget(Int[], Float64[], Float64[], nothing)
+    re(o::UnitOperator) = UnitOperator(o.base, o.lanes, target, o.n, o.m, o.ncells)
+    resum(x::OperatorSum) = OperatorSum(map(re, x.ops), x.forms_p)
+    resum(::Nothing) = nothing
+    imex = ul.imex === nothing ? nothing : (resum(ul.imex[1]), resum(ul.imex[2]))
+    tol = ul.tol
+    if tol !== nothing && tol.cells !== nothing
+        tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)))
+    end
+    c = LeafNode(
+        ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,
+        ul.maxiters, ul.nonnegative, ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
+        ul.scope
+    )
+    return c, target
 end
 
 """The planned operator under a leaf's operator (`LeafOperator` or `PlannedOperator`), or `nothing`."""
@@ -862,6 +892,11 @@ function scoped_forward(
     pooled = s.kind === :cell && s.capacity > 1 && lanes !== nothing
     per = pooled ? s.capacity : 1
     batchers = [pooled ? Batcher(per) : nothing for _ in 1:nt]
+    # One unit leaf per unit size, built once per invocation (its operators
+    # are this invocation's), and a clone of it per executor task.
+    templates = Dict{Int, Any}()
+    tlock = ReentrantLock()
+    template(m) = lock(() -> get!(() -> first(unit_leaf(leaf, s, m, lanes)), templates, m), tlock)
     function work(k)
         held = Dict{Int, Any}()
         b = batchers[div(k - 1, per) + 1]
@@ -879,7 +914,7 @@ function scoped_forward(
             i > length(units) && break
             cells = units[i]
             m = length(cells)
-            ul, target = get!(() -> unit_leaf(leaf, s, m, lanes), held, m)
+            ul, target = get!(() -> unit_clone(template(m)), held, m)
             target.cells = cells
             target.xbg = x
             target.bg = bg
