@@ -25,9 +25,10 @@ EarthSciASTDiff = "0.7"
 OrdinaryDiffEqSDIRK = "2"
 SciMLBase = "3"
 
-# EarthSciAST: the fork branch m3-gate-lanes-combined (#801, #809 and #816);
+# EarthSciAST: the fork branch m3-lane-second-set (on m3-gate-lanes-combined:
+# #801, #809 and #816);
 # EarthSciASTDiff: draft #87's branch named-steps-joins (see ../Project.toml).
 [sources]
-EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "a8593d2c05e672d357763bec06dd1e22b4fc8897"}
+EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "5b421871486ec9663e62d19c14c03770a6e9b223"}
 EarthSciASTDiff = {url = "https://github.com/ctessum-claude/EarthSciASTDiff.git", subdir = "pkg/EarthSciASTDiff.jl", rev = "f8d2f8b4ee0267c3a6151024b47bc2f0024f8c0c"}
 EarthSciIntegrator = {path = ".."}

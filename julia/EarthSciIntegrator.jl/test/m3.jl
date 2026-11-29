@@ -297,6 +297,68 @@ end
     end
 end
 
+# spec/partitioning.md §3.1 rule 4, §9.1: a lane's value is its own cell's,
+# whichever cells share its lane-program call. The photolysis rate here is an
+# observed over the second lane set only (`J[y]`, as reseact's latitude
+# coordinates), read where the first lane set carries the lane index; a lane
+# program that read it at lane 1's cell gave every lane of a call lane 1's
+# rate, so the result depended on how cells were grouped into calls (lane
+# capacity, threads). Every variant equals the whole-state oracle bit for bit.
+@testset "M3: lanes read an observed over the second lane set at their own cells" begin
+    pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
+    if isempty(pat) || occursin(Regex(pat), "m3.second_set")
+        ix(a, s...) = Dict("op" => "index", "args" => Any[a, s...])
+        op(o, a...) = Dict("op" => o, "args" => Any[a...])
+        xy = Dict("i" => Dict("from" => "x"), "j" => Dict("from" => "y"))
+        # J[j] * (1 + sin(ωt + φ i)) NO2 - k NO O3, as photostationary_cells.
+        photo = op("*", ix("Photo.J", "j"), op("+", 1, op("sin", op("+", op("*", "Photo.omega", "t"), op("*", 0.7, "i")))), ix("NO2", "i", "j"))
+        loss = op("*", "k", ix("NO", "i", "j"), ix("O3", "i", "j"))
+        rate(sign) = Dict("op" => "faq", "args" => Any[], "output_idx" => Any["i", "j"], "ranges" => xy,
+            "expr" => sign > 0 ? op("-", photo, loss) : op("-", loss, photo))
+        st(d) = Dict("type" => "unknown", "shape" => ["x", "y"], "default" => d)
+        model = Dict(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "second_set"),
+            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 4)),
+            "models" => Dict("Photo" => Dict(
+                "variables" => Dict(
+                    "NO2" => st(10), "NO" => st(5), "O3" => st(40), "J" => Dict("type" => "unknown", "shape" => ["y"]),
+                    "j0" => Dict("type" => "parameter", "default" => 0.01), "k" => Dict("type" => "parameter", "default" => 0.00044),
+                    "omega" => Dict("type" => "parameter", "default" => 0.0017453292519943296),
+                ),
+                "equations" => Any[
+                    Dict("lhs" => "J", "rhs" => Dict("op" => "faq", "args" => Any[], "output_idx" => Any["j"],
+                        "ranges" => Dict("j" => Dict("from" => "y")), "expr" => op("*", "j0", op("^", 2.0, "j")))),
+                    Dict("lhs" => Dict("op" => "D", "args" => Any["NO2"], "wrt" => "t"), "rhs" => rate(-1)),
+                    Dict("lhs" => Dict("op" => "D", "args" => Any["NO"], "wrt" => "t"), "rhs" => rate(1)),
+                    Dict("lhs" => Dict("op" => "D", "args" => Any["O3"], "wrt" => "t"), "rhs" => rate(1)),
+                ],
+            )),
+        )
+        mkpath(M3_PLANS)
+        mpath = joinpath(M3_PLANS, "second_set.esm")
+        write(mpath, JSON.json(model))
+        rc = Dict{String, Any}(
+            "esm_integrator" => "0.1.0", "model" => mpath,
+            "operators" => Dict("photochemistry" => Dict("select" => Dict("components" => "Photo"))),
+            "schedule" => Dict(
+                "leaf" => "photochemistry", "alg" => "Rosenbrock23",
+                "control" => Dict("reltol" => 1.0e-6, "abstol" => 1.0e-9, "dt_scope" => "cell"),
+                "partition" => Dict{String, Any}("shards" => 3),
+            ),
+            "step" => Dict("dt" => 600, "hit" => ["output"]), "output" => Dict("saveat" => 600),
+        )
+        case = Dict{String, Any}("id" => "m3.second_set", "run_config" => rc, "tspan" => [0.0, 3600.0], "saveat" => [600.0 * k for k in 1:6])
+        whole, _ = m3_run(case, Dict{String, Any}("lanes" => 8); whole_state = true)
+        @test whole.retcode == "Success"
+        for v in (Dict("lanes" => 1), Dict("lanes" => 3), Dict("lanes" => 8), Dict("lanes" => 8, "threads" => 4), Dict("lanes" => 3, "shards" => 7, "threads" => 2))
+            run, _ = m3_run(case, Dict{String, Any}(v))
+            why = bitwise_diff(whole, run)
+            @test why === nothing
+            why === nothing || @info "m3.second_set $v against the whole-state oracle: $why"
+        end
+    end
+end
+
 # spec/partitioning.md §6.2: which attempts add to a shard unit's R_c. Only
 # the ratios of the norm the controller decides on (`estimate_norm`), never
 # another norm's (`error_norm`, a Newton increment's); an attempt with no
