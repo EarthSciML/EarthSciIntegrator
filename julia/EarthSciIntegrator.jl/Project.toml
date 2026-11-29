@@ -34,7 +34,7 @@ julia = "1.10"
 # EarthSciAST#801 on top of them (a makearray region covering part of a lane
 # set; an ic that reads a scalar observed of t), and its lane speed needs
 # the drafts #809 (Julia) and #816 (Rust), a lane call's work proportional to
-# its lanes. Pinned at the fork branch m3-gate-lanes-combined (e85e59f7b),
+# its lanes. Pinned at the fork branch m3-gate-lanes-combined (a8593d2c0),
 # #801 with #809 and #816 merged on it. Time-derivative documents need
 # EarthSciASTDiff#81 (time bands hold data fixed, read an elementwise observed
 # at a cell), merged upstream after 0.7.0, and draft EarthSciASTDiff#87
@@ -44,5 +44,5 @@ julia = "1.10"
 # commit the Rust runtime pins. Replace both with the
 # releases that carry them.
 [sources]
-EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "e85e59f7b4ece4d98be30160e9349feeccc06fe6"}
+EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "a8593d2c05e672d357763bec06dd1e22b4fc8897"}
 EarthSciASTDiff = {url = "https://github.com/ctessum-claude/EarthSciASTDiff.git", subdir = "pkg/EarthSciASTDiff.jl", rev = "f8d2f8b4ee0267c3a6151024b47bc2f0024f8c0c"}
