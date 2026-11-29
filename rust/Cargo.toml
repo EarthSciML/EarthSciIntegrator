@@ -22,7 +22,7 @@ earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = 
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.2.0" }
 
 # Unreleased dependencies, pinned by git revision until they are released.
-# EarthSciAST: the fork branch m3-gate-lanes-combined (e85e59f7b). It is
+# EarthSciAST: the fork branch m3-gate-lanes-combined (a8593d2c0). It is
 # draft EarthSciAST#801 (m3-gate-lane-and-ic-fixes) on upstream main, which
 # carries #781 (a time per lane, U19), #780 (an array faq read at the lane's
 # own cell) and #784 (nested reference calls), none of them in a release
@@ -30,7 +30,10 @@ earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = 
 # merged on it. #801 seeds the initial state from a primed provider's record
 # and builds lane programs over a makearray region that covers part of a
 # lane set (a surface-only coefficient); #809 and #816 make a lane call's
-# work proportional to its lanes, not to the domain.
+# work proportional to its lanes, not to the domain; the Rust lane gather keeps
+# one primed slab per live forcing set (draft EarthSciAST#825's fix,
+# cherry-picked), so a pool straddling a forcing refresh does not redo the
+# domain-wide forcing copies on every serve.
 # EarthSciASTDiff: the fork branch named-steps-joins (f8d2f8b4), draft
 # EarthSciASTDiff#87 on upstream main: each time-dependent observed's
 # derivative in t written once as a named companion observed (reseact's
@@ -38,5 +41,5 @@ earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = 
 # intermediates on every axis, narrow regions as makearray regions,
 # differentiating joins and a chosen parameter set. Drop both pins when the releases are out (spec/plan.md §0.2).
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "e85e59f7b4ece4d98be30160e9349feeccc06fe6" }
+earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "a8593d2c05e672d357763bec06dd1e22b4fc8897" }
 earthsci-astdiff = { git = "https://github.com/ctessum-claude/EarthSciASTDiff.git", rev = "f8d2f8b4ee0267c3a6151024b47bc2f0024f8c0c" }
