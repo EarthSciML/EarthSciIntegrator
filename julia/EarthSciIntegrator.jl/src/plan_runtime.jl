@@ -255,6 +255,11 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
     time_fs::EpochSetRef
+    class::String                # its locality class (spec/plan.md §5.2)
+    # A column operator's vertical axis (`structure.column.axis`) and, for each
+    # state of the layout whose shape holds it, its 1-based dimension there
+    # (read from the right-hand-side document; D128), else `nothing`.
+    column::Union{Nothing, Tuple{String, Dict{String, Int}}}
 end
 
 forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_start(op.forcing, t)
@@ -515,13 +520,52 @@ function bind_planned_leaf(ops, prob, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : DenseStructure()
+    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops, L, vars, loc)
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+The `column` storage (spec/operator-interface.md §4, §8.3, D128) of a leaf of
+planned operators `ops` over state variables `vars` (`loc` the leaf index of
+each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none:
+some operator has `structure.column`, all of those name one axis, and the
+variables all have one shape that holds it, at one dimension. The
+half-bandwidths are the largest distances below and above the diagonal, in
+level-major local indices, of the band points of the leaf's `pointwise` and
+`column` operators that land in the leaf; a point that couples two columns
+gives `DenseStructure()` (that leaf cannot be `banded`).
+"""
+function column_structure(ops, L::DofLayout, vars, loc)
+    cols = [o.column for o in ops if o.column !== nothing]
+    (isempty(cols) || isempty(vars)) && return DenseStructure()
+    axis = first(first(cols))
+    all(c -> first(c) == axis, cols) || return DenseStructure()
+    exts = [L.extents[x] for x in vars]
+    all(==(first(exts)), exts) || return DenseStructure()
+    dims = [get(last(first(cols)), x, 0) for x in vars]
+    (first(dims) > 0 && all(==(first(dims)), dims)) || return DenseStructure()
+    ext, a = first(exts), first(dims)
+    stride = prod(ext[1:(a - 1)]; init = 1)
+    nv = ext[a]
+    nc = prod(ext; init = 1)
+    s0 = ColumnStructure(nc ÷ nv, length(vars), nv, stride, 0, 0)
+    kl = ku = 0
+    for o in ops
+        o.class in ("pointwise", "column") || continue
+        for (_, r, c) in o.points
+            (loc[r] > 0 && loc[c] > 0) || continue
+            cr, lr = column_local(s0, loc[r] - 1)
+            cc, lc = column_local(s0, loc[c] - 1)
+            cr == cc || return DenseStructure()
+            kl, ku = max(kl, lr - lc), max(ku, lc - lr)
+        end
+    end
+    return ColumnStructure(s0.ncols, s0.n, nv, stride, kl, ku)
 end
 
 # ---------------------------------------------------------------------------
@@ -689,7 +733,11 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc)
+        # A column operator's index-set names, for the `column` storage of a
+        # banded leaf (spec/operator-interface.md §8.3, D128).
+        dj = haskey(plan["operators"][n]["structure"], "column") ?
+            JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
+        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc; docjson = dj)
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
@@ -876,7 +924,8 @@ end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
-    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef()
+    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
+    op.class, op.column
 )
 
 """
@@ -910,8 +959,18 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing; docjson = nothing)
     st = entry["structure"]
+    column = nothing
+    if haskey(st, "column") && docjson !== nothing
+        axis = String(st["column"]["axis"])
+        dims = Dict{String, Int}()
+        for x in keys(L.offset)
+            k = findfirst(==(axis), declared_shape(docjson, x, name))
+            k === nothing || (dims[x] = k)
+        end
+        column = (axis, dims)
+    end
     bands = BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
     # The band fields: JacobianEval.J_k over the row's extents and the
@@ -949,7 +1008,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef()
+        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column
     )
 end
 

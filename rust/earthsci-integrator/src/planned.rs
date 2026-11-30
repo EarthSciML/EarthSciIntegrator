@@ -17,7 +17,7 @@
 
 use crate::config::RunConfig;
 use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing};
-use crate::operator::{Call, JacOverScratch, MatrixStorage, Operator, Structure};
+use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::{esm_problem, rhs_program, Compiler, ProblemInput, ProblemOptions, RhsProgram};
@@ -193,6 +193,12 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// Its locality class (spec/plan.md §5.2).
+    class: String,
+    /// A column operator's vertical axis (`structure.column.axis`) and,
+    /// for each state of `states`, the 0-based dimension of its shape that
+    /// is that axis, if any (D128).
+    column: Option<(String, Vec<Option<usize>>)>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
@@ -318,6 +324,51 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             ncells,
             n: own.len(),
         })
+    }
+    fn locality_class(&self) -> Option<&str> {
+        Some(&self.class)
+    }
+    fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
+        // §8.3, D128: the leaf's own state variables, whole, of one shape
+        // that holds the axis at one dimension.
+        let (axis, dims) = self.column.as_ref()?;
+        let mut shape: Option<(&Vec<usize>, usize)> = None;
+        let (mut whole, mut n) = (0, 0);
+        for ((start, ext), dim) in self.states.iter().zip(dims) {
+            let len: usize = ext.iter().product();
+            let lo = dofs.partition_point(|&j| j < *start);
+            let hi = dofs.partition_point(|&j| j < start + len);
+            if hi == lo {
+                continue;
+            }
+            let d = (*dim)?;
+            if hi - lo != len {
+                return None;
+            }
+            match shape {
+                None => shape = Some((ext, d)),
+                Some((e, d0)) if e == ext && d0 == d => {}
+                _ => return None,
+            }
+            whole += len;
+            n += 1;
+        }
+        let (ext, d) = shape?;
+        if whole != dofs.len() {
+            return None;
+        }
+        let nv = ext[d];
+        let ncells: usize = ext.iter().product();
+        Some(ColumnOver {
+            axis: axis.clone(),
+            ncols: ncells / nv,
+            n,
+            nv,
+            stride: ext[..d].iter().product(),
+        })
+    }
+    fn band_entries(&self) -> Vec<(usize, usize)> {
+        self.points.iter().map(|&(_, r, c)| (r, c)).collect()
     }
     fn reads(&self) -> Option<Vec<usize>> {
         // The columns of the Jacobian's band points: the DOFs the right-hand
@@ -955,7 +1006,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             _ => None,
         };
         operators.push(Arc::new(build_operator(
-            name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc,
+            name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc,
         )?));
     }
 
@@ -1596,10 +1647,12 @@ fn solve_blocks(
 
 /// One operator from its plan entry and documents (§8.2, §8.3). `ncells` is
 /// the number of cells of the states' one shape, when they share one.
+#[allow(clippy::too_many_arguments)]
 fn build_operator(
     name: &str,
     entry: &Value,
     dofs: &Dofs,
+    shapes: &BTreeMap<String, Vec<String>>,
     ncells: Option<usize>,
     rhs: Document,
     jacobian: Document,
@@ -1717,8 +1770,21 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
+    // A column operator's axis, at its dimension of each state (D128).
+    let column = match st["column"]["axis"].as_str() {
+        None => None,
+        Some(axis) => Some((
+            axis.to_string(),
+            dofs.states
+                .keys()
+                .map(|x| shapes.get(x).and_then(|sh| sh.iter().position(|a| a == axis)))
+                .collect(),
+        )),
+    };
     Ok(PlannedOperator {
         name: name.to_string(),
+        class: entry["locality"]["class"].as_str().unwrap_or("").to_string(),
+        column,
         structure,
         blockable,
         states: dofs.states.values().cloned().collect(),

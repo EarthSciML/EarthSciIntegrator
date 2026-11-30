@@ -11,14 +11,14 @@ use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
-use crate::operator::{MapOperator, Structure};
+use crate::operator::{ColumnOver, MapOperator, Operator, Structure};
 use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::LinsolveKind;
+use earthsci_integrator_solvers::linalg::{column_local, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -315,6 +315,11 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
+    // D128: a banded leaf's storage is `column` (operator-interface.md §4,
+    // §8.3), from its column operators' axis and its own states.
+    if wants_banded(l.linsolve.as_ref()) {
+        structure = column_structure(&ops, &dofs, id)?;
+    }
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -396,6 +401,22 @@ fn build_leaf<T: Scalar>(
                     _ => e,
                 }
             })?;
+            // D128: a banded W holds the couplings inside each column only,
+            // so every operator it differentiates is pointwise or column.
+            if matches!(ls, LinsolveKind::Banded) {
+                for (k, op) in ops.iter().enumerate() {
+                    let in_w = imex_implicit.get(k).copied().unwrap_or(true);
+                    let class = op.locality_class().unwrap_or("unknown");
+                    if in_w && !matches!(class, "pointwise" | "column") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: linsolve banded factors columns, and operator {} \
+                             (locality {class}) is differentiated by {alg} \
+                             (operator-interface.md §8.3)",
+                            op.name()
+                        )));
+                    }
+                }
+            }
             // dense_lu factors the same entries whatever the structure, so
             // the leaf stores them dense (operator-interface.md §8.3).
             if matches!(ls, LinsolveKind::DenseLu) {
@@ -913,6 +934,77 @@ fn imex_partition(
     Ok(parts)
 }
 
+/// Whether a `linsolve` value asks for `banded` (D128).
+fn wants_banded(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::String(s)) => s == "banded",
+        Some(serde_json::Value::Object(m)) => m.len() == 1 && m.contains_key("banded"),
+        _ => false,
+    }
+}
+
+/// The `column` storage of a banded leaf (spec/operator-interface.md §4,
+/// §8.3, D128): some operator is a column operator over the leaf's own
+/// states (`column_over`), all of those agree, and the half-bandwidths are
+/// the largest distances below and above the diagonal, in level-major local
+/// indices, of the band entries of the leaf's `pointwise` and `column`
+/// operators that land in the leaf.
+fn column_structure<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    dofs: &[usize],
+    id: &str,
+) -> Result<Structure, Error> {
+    let refuse = |why: &str| {
+        Error::Config(format!(
+            "leaf {id}: linsolve banded needs column storage (operator-interface.md §4, §8.3): {why}"
+        ))
+    };
+    let mut col: Option<ColumnOver> = None;
+    for o in ops {
+        if let Some(c) = o.column_over(dofs) {
+            match &col {
+                None => col = Some(c),
+                Some(c0) if *c0 == c => {}
+                Some(_) => return Err(refuse("its column operators disagree on the columns")),
+            }
+        }
+    }
+    let Some(c) = col else {
+        return Err(refuse(
+            "no column operator whose axis every one of the leaf's state variables holds, in one shape",
+        ));
+    };
+    let (mut kl, mut ku) = (0usize, 0usize);
+    for o in ops {
+        if !matches!(o.locality_class(), Some("pointwise") | Some("column")) {
+            continue;
+        }
+        for (r, cc) in o.band_entries() {
+            let (Ok(lr), Ok(lc)) = (dofs.binary_search(&r), dofs.binary_search(&cc)) else {
+                continue;
+            };
+            let (ci, a) = column_local(c.ncols, c.n, c.nv, c.stride, lr);
+            let (cj, b) = column_local(c.ncols, c.n, c.nv, c.stride, lc);
+            if ci != cj {
+                return Err(refuse(&format!(
+                    "operator {}'s entry ({r}, {cc}) couples two columns",
+                    o.name()
+                )));
+            }
+            kl = kl.max(a.saturating_sub(b));
+            ku = ku.max(b.saturating_sub(a));
+        }
+    }
+    Ok(Structure::Column {
+        ncols: c.ncols,
+        n: c.n,
+        nv: c.nv,
+        stride: c.stride,
+        kl,
+        ku,
+    })
+}
+
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
@@ -931,9 +1023,10 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
                 )))
             }
         },
@@ -973,9 +1066,17 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "banded" => match opts {
+                    Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: banded takes no options, not {opts}"
+                        )))
+                    }
+                },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
                     )))
                 }
             }
@@ -991,6 +1092,11 @@ fn linsolve(
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
         ))),
+        (LinsolveKind::Banded, _) if !matches!(structure, Structure::Column { .. }) => {
+            Err(Error::Config(format!(
+                "leaf {id}: banded needs column storage (operator-interface.md §4, §8.3)"
+            )))
+        }
         _ => Ok(kind),
     }
 }

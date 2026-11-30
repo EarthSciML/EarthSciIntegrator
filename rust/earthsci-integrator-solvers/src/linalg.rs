@@ -41,6 +41,40 @@ pub enum Structure {
     /// `ncells` cells of `n` DOFs each, species-major: DOF `i` of cell `c`
     /// is at index `i·ncells + c`. The Jacobian is zero between cells.
     BlockDiagonal { ncells: usize, n: usize },
+    /// `column` storage (spec/operator-interface.md §4, D128): `n` variables
+    /// of one shape that holds the vertical axis, of extent `nv`, so
+    /// `ncols` columns of `m = n·nv` DOFs. `stride` is the product of the
+    /// shape's extents before the vertical dimension. The state is
+    /// species-major (DOF `i·ncells + c`, `ncells = ncols·nv`, cell `c`
+    /// column-major over the shape); inside a column the local index is
+    /// level-major, `level·n + i`. `kl` and `ku` are each column matrix's
+    /// half-bandwidths in local indices.
+    Column {
+        ncols: usize,
+        n: usize,
+        nv: usize,
+        stride: usize,
+        kl: usize,
+        ku: usize,
+    },
+}
+
+/// `(column, local index)` of leaf DOF `d` under `Structure::Column`.
+#[inline]
+pub fn column_local(ncols: usize, n: usize, nv: usize, stride: usize, d: usize) -> (usize, usize) {
+    let ncells = ncols * nv;
+    let (v, c) = (d / ncells, d % ncells);
+    let (q, r) = (c / stride, c % stride);
+    let (q, k) = (q / nv, q % nv);
+    (r + stride * q, k * n + v)
+}
+
+/// The leaf DOF of local index `l` of column `col` under `Structure::Column`.
+#[inline]
+pub fn column_dof(ncols: usize, n: usize, nv: usize, stride: usize, col: usize, l: usize) -> usize {
+    let (k, v) = (l / n, l % n);
+    let (q, r) = (col / stride, col % stride);
+    v * ncols * nv + r + stride * (k + nv * q)
 }
 
 impl Structure {
@@ -71,6 +105,27 @@ pub enum MatrixStorage<T> {
         n: usize,
         data: Vec<T>,
     },
+    /// `column` storage (D128): per column of `layout` (a
+    /// [`Structure::Column`]), LAPACK band storage of its `m × m` matrix
+    /// with room for pivoting's fill, `ld = 2kl + ku + 1` rows by `m`
+    /// columns, column-major: local entry `(r, c)` of column `col` at
+    /// `col·ld·m + c·ld + kl + ku + r − c`.
+    Banded { layout: Structure, data: Vec<T> },
+}
+
+/// `(ncols, n, nv, stride, kl, ku, m, ld)` of a [`Structure::Column`].
+fn column_dims(s: &Structure) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+    match *s {
+        Structure::Column {
+            ncols,
+            n,
+            nv,
+            stride,
+            kl,
+            ku,
+        } => (ncols, n, nv, stride, kl, ku, n * nv, 2 * kl + ku + 1),
+        _ => panic!("banded storage needs a column structure"),
+    }
 }
 
 impl<T: Scalar> MatrixStorage<T> {
@@ -86,6 +141,13 @@ impl<T: Scalar> MatrixStorage<T> {
                 n,
                 data: vec![T::zero(); ncells * n * n],
             },
+            Structure::Column { .. } => {
+                let (ncols, _, _, _, _, _, m, ld) = column_dims(&structure);
+                MatrixStorage::Banded {
+                    layout: structure,
+                    data: vec![T::zero(); ncols * m * ld],
+                }
+            }
         }
     }
 
@@ -97,15 +159,37 @@ impl<T: Scalar> MatrixStorage<T> {
     /// The stored entries.
     pub fn data(&self) -> &[T] {
         match self {
-            MatrixStorage::Dense { data, .. } | MatrixStorage::BlockDiagonal { data, .. } => data,
+            MatrixStorage::Dense { data, .. }
+            | MatrixStorage::BlockDiagonal { data, .. }
+            | MatrixStorage::Banded { data, .. } => data,
         }
     }
 
     /// The stored entries, mutably.
     pub fn data_mut(&mut self) -> &mut [T] {
         match self {
-            MatrixStorage::Dense { data, .. } | MatrixStorage::BlockDiagonal { data, .. } => data,
+            MatrixStorage::Dense { data, .. }
+            | MatrixStorage::BlockDiagonal { data, .. }
+            | MatrixStorage::Banded { data, .. } => data,
         }
+    }
+
+    /// The offset of the entry at leaf indices `(row, col)` in banded
+    /// storage, or why it has none: the two are in different columns, or
+    /// outside the band.
+    fn band_offset(layout: &Structure, row: usize, col: usize) -> Result<usize, String> {
+        let (ncols, n, nv, stride, kl, ku, m, ld) = column_dims(layout);
+        let (ci, r) = column_local(ncols, n, nv, stride, row);
+        let (cj, c) = column_local(ncols, n, nv, stride, col);
+        if ci != cj {
+            return Err(format!("entry ({row}, {col}) couples columns {ci} and {cj}"));
+        }
+        if r + ku < c || c + kl < r {
+            return Err(format!(
+                "entry ({row}, {col}) lies outside its column's band (kl = {kl}, ku = {ku})"
+            ));
+        }
+        Ok(ci * ld * m + c * ld + kl + ku + r - c)
     }
 
     /// Adds `v` to the entry at state indices `(row, col)`. For block-diagonal
@@ -118,6 +202,11 @@ impl<T: Scalar> MatrixStorage<T> {
                 let (j, c2) = (col / *ncells, col % *ncells);
                 assert_eq!(c, c2, "block-diagonal entry ({row}, {col}) crosses cells");
                 data[(i * *n + j) * *ncells + c] += v;
+            }
+            MatrixStorage::Banded { layout, data } => {
+                let k = Self::band_offset(layout, row, col)
+                    .unwrap_or_else(|e| panic!("column Jacobian: {e}"));
+                data[k] += v;
             }
         }
     }
@@ -135,6 +224,10 @@ impl<T: Scalar> MatrixStorage<T> {
                     data[(i * *n + j) * *ncells + c]
                 }
             }
+            MatrixStorage::Banded { layout, data } => match Self::band_offset(layout, row, col) {
+                Ok(k) => data[k],
+                Err(_) => T::zero(),
+            },
         }
     }
 
@@ -190,6 +283,27 @@ impl<T: Scalar> MatrixStorage<T> {
                             } else {
                                 -j[base + c]
                             };
+                        }
+                    }
+                }
+            }
+            (
+                MatrixStorage::Banded { layout, data },
+                MatrixStorage::Banded {
+                    layout: l2,
+                    data: j,
+                },
+            ) => {
+                assert_eq!(layout, l2);
+                let (ncols, n, nv, stride, kl, ku, m, ld) = column_dims(layout);
+                for (x, jx) in data.iter_mut().zip(j.iter()) {
+                    *x = -*jx;
+                }
+                for col in 0..ncols {
+                    for c in 0..m {
+                        if !alg(column_dof(ncols, n, nv, stride, col, c)) {
+                            let k = col * ld * m + c * ld + kl + ku;
+                            data[k] = sigma - j[k];
                         }
                     }
                 }
@@ -491,11 +605,156 @@ impl<T: Scalar> BlockLu<T> {
     }
 }
 
+/// A per-column banded LU with partial pivoting (`banded`, D128;
+/// spec/methods.md §4.2): `dense_lu`'s arithmetic on each column's
+/// level-major matrix restricted to the band. As in LAPACK's `gbtrf`, the
+/// exchange of rows `k` and `p` swaps their entries in columns `k` onward
+/// only, and the forward solve applies exchange `k` just before eliminating
+/// column `k`, which gives each entry `dense_lu`'s operations in its order.
+/// The transposed solve is `Uᵀ` by ascending columns, then for
+/// `j = m−1, …, 0`: `y_j ← y_j − l_ij y_i` over ascending `i`, then exchange
+/// `j` undone.
+#[derive(Debug, Clone)]
+pub struct BandedLu<T> {
+    layout: Structure,
+    lu: Vec<T>,
+    /// Row interchanges: local row `k` of column `col` was swapped with row
+    /// `piv[col·m + k] ≥ k`.
+    piv: Vec<usize>,
+    ok: bool,
+}
+
+impl<T: Scalar> BandedLu<T> {
+    /// An empty factorization for storage of `layout` (a `Structure::Column`).
+    pub fn new(layout: Structure) -> Self {
+        let (ncols, _, _, _, _, _, m, ld) = column_dims(&layout);
+        BandedLu {
+            layout,
+            lu: vec![T::zero(); ncols * m * ld],
+            piv: vec![0; ncols * m],
+            ok: false,
+        }
+    }
+
+    /// Factors the banded storage `a`; `false` when a pivot is zero.
+    pub fn factor(&mut self, a: &[T]) -> bool {
+        let (ncols, _, _, _, kl, ku, m, ld) = column_dims(&self.layout);
+        assert_eq!(a.len(), ncols * m * ld);
+        self.lu.copy_from_slice(a);
+        self.ok = false;
+        let w = &mut self.lu;
+        for col in 0..ncols {
+            let base = col * ld * m;
+            let at = |r: usize, c: usize| base + c * ld + kl + ku + r - c;
+            for k in 0..m {
+                let (rmax, cmax) = ((k + kl).min(m - 1), (k + kl + ku).min(m - 1));
+                let mut p = k;
+                let mut amax = w[at(k, k)].to_f64().abs();
+                for i in k + 1..=rmax {
+                    let v = w[at(i, k)].to_f64().abs();
+                    if v > amax {
+                        amax = v;
+                        p = i;
+                    }
+                }
+                self.piv[col * m + k] = p;
+                if p != k {
+                    for j in k..=cmax {
+                        w.swap(at(k, j), at(p, j));
+                    }
+                }
+                let piv = w[at(k, k)];
+                if piv == T::zero() || piv.to_f64().is_nan() {
+                    return false;
+                }
+                let inv = T::from_f64(1.0) / piv;
+                for i in k + 1..=rmax {
+                    w[at(i, k)] *= inv;
+                }
+                for j in k + 1..=cmax {
+                    let akj = w[at(k, j)];
+                    for i in k + 1..=rmax {
+                        let d = w[at(i, k)] * akj;
+                        w[at(i, j)] -= d;
+                    }
+                }
+            }
+        }
+        self.ok = true;
+        true
+    }
+
+    /// Solves `A x = b` in place (`b` in leaf order).
+    pub fn solve(&self, b: &mut [T]) {
+        debug_assert!(self.ok);
+        let (ncols, n, nv, stride, kl, ku, m, ld) = column_dims(&self.layout);
+        let w = &self.lu;
+        let mut y = vec![T::zero(); m];
+        for col in 0..ncols {
+            let base = col * ld * m;
+            let at = |r: usize, c: usize| base + c * ld + kl + ku + r - c;
+            for l in 0..m {
+                y[l] = b[column_dof(ncols, n, nv, stride, col, l)];
+            }
+            for k in 0..m {
+                y.swap(k, self.piv[col * m + k]);
+                let yk = y[k];
+                for i in k + 1..=(k + kl).min(m - 1) {
+                    y[i] -= w[at(i, k)] * yk;
+                }
+            }
+            for j in (0..m).rev() {
+                let yj = y[j] / w[at(j, j)];
+                y[j] = yj;
+                for i in j.saturating_sub(kl + ku)..j {
+                    y[i] -= w[at(i, j)] * yj;
+                }
+            }
+            for l in 0..m {
+                b[column_dof(ncols, n, nv, stride, col, l)] = y[l];
+            }
+        }
+    }
+
+    /// Solves `Aᵀ x = b` in place (`b` in leaf order).
+    pub fn solve_t(&self, b: &mut [T]) {
+        debug_assert!(self.ok);
+        let (ncols, n, nv, stride, kl, ku, m, ld) = column_dims(&self.layout);
+        let w = &self.lu;
+        let mut y = vec![T::zero(); m];
+        for col in 0..ncols {
+            let base = col * ld * m;
+            let at = |r: usize, c: usize| base + c * ld + kl + ku + r - c;
+            for l in 0..m {
+                y[l] = b[column_dof(ncols, n, nv, stride, col, l)];
+            }
+            for j in 0..m {
+                let yj = y[j] / w[at(j, j)];
+                y[j] = yj;
+                for i in j + 1..=(j + kl + ku).min(m - 1) {
+                    y[i] -= w[at(j, i)] * yj;
+                }
+            }
+            for j in (0..m).rev() {
+                for i in j + 1..=(j + kl).min(m - 1) {
+                    let d = w[at(i, j)] * y[i];
+                    y[j] -= d;
+                }
+                y.swap(j, self.piv[col * m + j]);
+            }
+            for l in 0..m {
+                b[column_dof(ncols, n, nv, stride, col, l)] = y[l];
+            }
+        }
+    }
+}
+
 /// The leaf's linear solver (`linsolve`), sized for its matrix storage.
 #[derive(Debug, Clone)]
 pub enum LinearSolver<T> {
     Dense(DenseLu<T>),
     Block(BlockLu<T>),
+    Banded(BandedLu<T>),
 }
 
 /// Which direct solver a leaf uses.
@@ -505,6 +764,8 @@ pub enum LinsolveKind {
     DenseLu,
     /// `block_lu`, with `pivot`.
     BlockLu { pivot: bool },
+    /// `banded`, per column with partial pivoting (D128).
+    Banded,
 }
 
 impl<T: Scalar> LinearSolver<T> {
@@ -519,9 +780,16 @@ impl<T: Scalar> LinearSolver<T> {
                 "dense_lu with block_diagonal matrix storage: the leaf's storage is per block"
                     .into(),
             ),
-            (LinsolveKind::BlockLu { .. }, Structure::Dense) => {
-                Err("block_lu needs a block_diagonal leaf".into())
+            (LinsolveKind::BlockLu { .. }, _) => Err("block_lu needs a block_diagonal leaf".into()),
+            (LinsolveKind::Banded, Structure::Column { .. }) => {
+                Ok(LinearSolver::Banded(BandedLu::new(structure)))
             }
+            (LinsolveKind::Banded, _) => Err(
+                "banded needs column storage (operator-interface.md §4, §8.3)".into(),
+            ),
+            (LinsolveKind::DenseLu, Structure::Column { .. }) => Err(
+                "dense_lu with column matrix storage: the leaf's storage is per column".into(),
+            ),
         }
     }
 
@@ -530,6 +798,7 @@ impl<T: Scalar> LinearSolver<T> {
         match self {
             LinearSolver::Dense(lu) => lu.factor(a.data()),
             LinearSolver::Block(lu) => lu.factor(a.data()),
+            LinearSolver::Banded(lu) => lu.factor(a.data()),
         }
     }
 
@@ -538,6 +807,7 @@ impl<T: Scalar> LinearSolver<T> {
         match self {
             LinearSolver::Dense(lu) => lu.solve(b),
             LinearSolver::Block(lu) => lu.solve(b),
+            LinearSolver::Banded(lu) => lu.solve(b),
         }
     }
 
@@ -546,6 +816,7 @@ impl<T: Scalar> LinearSolver<T> {
         match self {
             LinearSolver::Dense(lu) => lu.solve_t(b),
             LinearSolver::Block(lu) => lu.solve_t(b),
+            LinearSolver::Banded(lu) => lu.solve_t(b),
         }
     }
 }
@@ -717,5 +988,85 @@ mod tests {
         assert_eq!(wb.get(1, 1), 2.0);
         assert_eq!(wb.get(3, 1), -5.0);
         assert_eq!(wb.get(3, 3), 2.0);
+    }
+
+    /// `banded` (D128) against `dense_lu` on the same matrix: the leaf's
+    /// species-major state permuted to each column's level-major order. The
+    /// factorization and the forward solve agree bitwise (methods.md §4.2),
+    /// the transposed solve to roundoff.
+    #[test]
+    fn banded_lu_matches_dense_lu() {
+        let mut r = Lcg(11);
+        let mut swaps = 0;
+        for &(ncols, n, nv, stride, kl, ku) in &[
+            (1usize, 1usize, 7usize, 1usize, 1usize, 1usize),
+            (3, 1, 6, 3, 2, 0),
+            (2, 2, 5, 1, 3, 1),
+            (4, 3, 4, 2, 5, 2),
+            (2, 2, 6, 2, 1, 4),
+        ] {
+            let layout = Structure::Column { ncols, n, nv, stride, kl, ku };
+            let nn = ncols * n * nv;
+            let m = n * nv;
+            let mut jb = MatrixStorage::<f64>::zeros(layout, nn);
+            let mut jd = MatrixStorage::<f64>::zeros(Structure::Dense, nn);
+            for col in 0..ncols {
+                for a in 0..m {
+                    for b in 0..m {
+                        if a <= b + kl && b <= a + ku {
+                            let v = r.next();
+                            let (ra, cb) = (
+                                column_dof(ncols, n, nv, stride, col, a),
+                                column_dof(ncols, n, nv, stride, col, b),
+                            );
+                            assert_eq!(column_local(ncols, n, nv, stride, ra), (col, a));
+                            jb.add(ra, cb, v);
+                            jd.add(ra, cb, v);
+                        }
+                    }
+                }
+            }
+            let mut wb = jb.clone();
+            wb.shifted_negation(&jb, 0.3);
+            let mut wd = jd.clone();
+            wd.shifted_negation(&jd, 0.3);
+            let mut blu = BandedLu::new(layout);
+            assert!(blu.factor(wb.data()));
+            swaps += blu.piv.iter().enumerate().filter(|(k, p)| k % m != **p).count();
+            let b: Vec<f64> = (0..nn).map(|_| r.next()).collect();
+            for col in 0..ncols {
+                // The column's matrix alone, level-major, under dense_lu.
+                let mut a = vec![0.0; m * m];
+                for i in 0..m {
+                    for j in 0..m {
+                        a[j * m + i] = wd.get(
+                            column_dof(ncols, n, nv, stride, col, i),
+                            column_dof(ncols, n, nv, stride, col, j),
+                        );
+                    }
+                }
+                let mut dlu = DenseLu::new(m);
+                assert!(dlu.factor(&a));
+                assert_eq!(&blu.piv[col * m..(col + 1) * m], &dlu.piv[..]);
+                let col_b: Vec<f64> =
+                    (0..m).map(|l| b[column_dof(ncols, n, nv, stride, col, l)]).collect();
+                let mut xb = b.clone();
+                blu.solve(&mut xb);
+                let mut xd = col_b.clone();
+                dlu.solve(&mut xd);
+                for l in 0..m {
+                    assert_eq!(xb[column_dof(ncols, n, nv, stride, col, l)], xd[l], "solve");
+                }
+                let mut tb = b.clone();
+                blu.solve_t(&mut tb);
+                let mut td = col_b.clone();
+                dlu.solve_t(&mut td);
+                for l in 0..m {
+                    let v = tb[column_dof(ncols, n, nv, stride, col, l)];
+                    assert!((v - td[l]).abs() <= 1e-12 * (1.0 + td[l].abs()), "solve_t");
+                }
+            }
+        }
+        assert!(swaps > 0, "the cases exercise pivoting");
     }
 }
