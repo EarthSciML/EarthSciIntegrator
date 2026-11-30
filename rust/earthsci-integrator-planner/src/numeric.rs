@@ -609,6 +609,22 @@ impl Program {
         fs: &ForcingSet,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        self.eval_with_extra(u, p, t, fs, &[], g)
+    }
+
+    /// [`Program::eval_with_set`], with states the DOF order does not hold
+    /// set too: each `(offset, values)` writes `values` into the program's
+    /// `u` from `offset` (a runtime's input, such as the shifts of
+    /// spec/methods.md §16.2). Every other such state is 0.
+    pub fn eval_with_extra<R>(
+        &self,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let popped = self.pool.lock().expect("workspace pool").pop();
         let mut s = popped.unwrap_or_else(|| {
             let n = self.prog.n_states();
@@ -634,6 +650,12 @@ impl Program {
             let x = p(i);
             same &= slot.to_bits() == x.to_bits();
             *slot = x;
+        }
+        for &(off, xs) in extra {
+            for (k, &x) in xs.iter().enumerate() {
+                same &= s.u[off + k].to_bits() == x.to_bits();
+                s.u[off + k] = x;
+            }
         }
         s.t = t;
         s.epoch = fs.epoch();

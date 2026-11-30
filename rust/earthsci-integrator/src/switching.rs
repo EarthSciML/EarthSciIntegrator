@@ -1,17 +1,20 @@
 //! Switching surfaces of `ifelse` predicates (spec/methods.md §16).
 //!
 //! Two halves:
-//! - the documents ([`discover`], [`with_shifts`], [`switching_document`]):
-//!   a plan's right-hand-side document names its switching functions in the
-//!   conditions of its `ifelse`s. The runtime finds them when it loads the
-//!   plan, rewrites the operator's documents so that a parameter per
-//!   surface can hold each comparison on one side (the shift), and builds a
-//!   document that evaluates the switching functions themselves;
+//! - the documents ([`occurrences`], [`discover`], [`with_shifts`],
+//!   [`switching_document`]): a plan's right-hand-side document names its
+//!   switching functions in the conditions of its `ifelse`s, a scalar one
+//!   or one per cell of an array expression (a comparison *site*). The
+//!   runtime finds the sites when it loads the plan, rewrites the
+//!   operator's documents so that a shift state per site (an array for an
+//!   array site) can hold each comparison on one side, and builds a
+//!   document that evaluates the switching functions themselves, an array
+//!   per array site;
 //! - the leaf ([`Switched`]): an adaptive leaf integrates each smooth piece
-//!   with its comparisons held on one side, locates the step on which a
-//!   switching function changes sign, decides on the surface whether the
-//!   trajectory crosses it or slides along it, and integrates the sliding
-//!   (Filippov) vector field while both sides point into the surface.
+//!   with every surface (a site's cell) held on one side, locates the step
+//!   on which a switching function changes sign, decides on the surface
+//!   whether the trajectory crosses it or slides along it, and integrates
+//!   the sliding (Filippov) vector field while both sides point into it.
 
 use crate::leaf::Bound;
 use crate::operator::MatrixStorage;
@@ -21,8 +24,8 @@ use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The model component of the variables the runtime adds to a document: the
-/// shift parameters `shift_K` and the switching functions `g_K`
+/// The model component of the variables the runtime adds to a document:
+/// the shift states `shift_K` and the switching functions `g_K`
 /// (spec/methods.md §16.2).
 pub const SWITCHING_MODEL: &str = "SwitchingEval";
 
@@ -35,51 +38,91 @@ const SCALAR_OPS: [&str; 33] = [
     "ifelse", "<", "<=", ">", ">=", "and", "or", "not",
 ];
 
-/// A switching surface `g = a − b = 0` (spec/methods.md §16.1): the
-/// operands of the comparison, as they are written in the document.
+/// A comparison site (spec/methods.md §16.1): the operands `a` and `b` of
+/// `g = a − b` as the document writes them, and its cells.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Surface {
+pub struct Site {
     pub a: Value,
     pub b: Value,
+    /// The index names of the enclosing `faq` the operands read (a `faq`
+    /// site); empty otherwise.
+    pub idx: Vec<String>,
+    /// The extents of its cells, column-major; empty for a scalar site.
+    pub ext: Vec<usize>,
+    /// An elementwise site: its operands are arrays of the shape `shape`
+    /// (index-set names), written without indices.
+    pub shape: Vec<String>,
+    pub elementwise: bool,
 }
 
-impl Surface {
-    /// The key two comparisons with the same operands share.
+impl Site {
+    /// The key two comparisons of the same site share.
     pub fn key(&self) -> String {
-        key(&self.a, &self.b)
+        site_key(&self.a, &self.b, self)
+    }
+    /// The key of `b OP a`.
+    pub fn flipped_key(&self) -> String {
+        site_key(&self.b, &self.a, self)
+    }
+    /// The number of its cells (1 for a scalar site).
+    pub fn cells(&self) -> usize {
+        self.ext.iter().product()
     }
 }
 
-fn key(a: &Value, b: &Value) -> String {
-    serde_json::to_string(&json!([a, b])).expect("JSON")
+fn site_key(a: &Value, b: &Value, s: &Site) -> String {
+    serde_json::to_string(&json!([a, b, s.idx, s.ext, s.elementwise])).expect("JSON")
 }
 
-/// What a document says about its variables: each declared variable's
-/// full name (`Model.var`), whether it has a shape, whether it is a
-/// parameter; the states (left-hand sides of `D`) and the observeds'
-/// definitions.
+/// A step into a JSON document.
+#[derive(Debug, Clone)]
+pub enum Seg {
+    Key(String),
+    Idx(usize),
+}
+
+fn at_mut<'v>(v: &'v mut Value, path: &[Seg]) -> &'v mut Value {
+    path.iter().fold(v, |v, s| match s {
+        Seg::Key(k) => &mut v[k.as_str()],
+        Seg::Idx(i) => &mut v[*i],
+    })
+}
+
+/// What a document says about its variables: each declared variable's full
+/// name (`Model.var`) with its shape (empty for a scalar), the states (left
+/// -hand sides of `D`), the observeds' definitions and the index sets'
+/// sizes.
 struct Names<'a> {
-    shaped: BTreeMap<String, bool>,
-    parameters: BTreeSet<String>,
+    shapes: BTreeMap<String, Vec<String>>,
     states: BTreeSet<String>,
     observed: HashMap<String, &'a Value>,
+    sizes: BTreeMap<String, usize>,
 }
 
 impl<'a> Names<'a> {
     fn new(doc: &'a Value) -> Names<'a> {
         let mut n = Names {
-            shaped: BTreeMap::new(),
-            parameters: BTreeSet::new(),
+            shapes: BTreeMap::new(),
             states: BTreeSet::new(),
             observed: HashMap::new(),
+            sizes: BTreeMap::new(),
         };
+        for (x, d) in doc["index_sets"].as_object().into_iter().flatten() {
+            if let Some(size) = d["size"].as_u64() {
+                n.sizes.insert(x.clone(), size as usize);
+            }
+        }
         for (mname, m) in doc["models"].as_object().into_iter().flatten() {
             for (v, d) in m["variables"].as_object().into_iter().flatten() {
-                let full = format!("{mname}.{v}");
-                n.shaped.insert(full.clone(), d.get("shape").is_some());
-                if d["type"].as_str() == Some("parameter") {
-                    n.parameters.insert(full);
-                }
+                let shape = d["shape"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                n.shapes.insert(format!("{mname}.{v}"), shape);
             }
             for eq in m["equations"].as_array().into_iter().flatten() {
                 match &eq["lhs"] {
@@ -100,20 +143,22 @@ impl<'a> Names<'a> {
 
     /// Whether `e` is a scalar: a number, `t`, an unshaped variable (an
     /// observed only when its definition is a scalar too), or one of the
-    /// scalar operators over scalars. `seen` guards a cycle of observeds.
-    fn scalar(&self, e: &Value, seen: &mut Vec<String>) -> bool {
+    /// scalar operators over scalars. In a `faq`, an index name `idx`
+    /// names, and an `index` of a declared array at those names or
+    /// integers, one per dimension, are scalars too (one per cell).
+    fn scalar(&self, e: &Value, idx: &[String], seen: &mut Vec<String>) -> bool {
         match e {
             Value::Number(_) => true,
-            Value::String(s) if s == "t" => true,
+            Value::String(s) if s == "t" || idx.contains(s) => true,
             Value::String(s) => {
-                if self.shaped.get(s) != Some(&false) || seen.contains(s) {
+                if self.shapes.get(s).is_none_or(|sh| !sh.is_empty()) || seen.contains(s) {
                     return false;
                 }
                 match self.observed.get(s) {
                     None => true,
                     Some(d) => {
                         seen.push(s.clone());
-                        let r = self.scalar(d, seen);
+                        let r = self.scalar(d, &[], seen);
                         seen.pop();
                         r
                     }
@@ -123,14 +168,59 @@ impl<'a> Names<'a> {
                 let Some(op) = m.get("op").and_then(Value::as_str) else {
                     return false;
                 };
-                if !SCALAR_OPS.contains(&op) || m.keys().any(|k| k != "op" && k != "args") {
+                if m.keys().any(|k| k != "op" && k != "args") {
                     return false;
                 }
-                m["args"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().all(|x| self.scalar(x, seen)))
+                let Some(args) = m["args"].as_array() else {
+                    return false;
+                };
+                if op == "index" && !idx.is_empty() {
+                    let Some(v) = args.first().and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let rank = self.shapes.get(v).map_or(0, Vec::len);
+                    return rank > 0
+                        && args.len() == rank + 1
+                        && args[1..].iter().all(|x| {
+                            x.as_u64().is_some()
+                                || x.as_str().is_some_and(|s| idx.iter().any(|i| i == s))
+                        });
+                }
+                SCALAR_OPS.contains(&op) && args.iter().all(|x| self.scalar(x, idx, seen))
             }
             _ => false,
+        }
+    }
+
+    /// The shape of an elementwise operand: `Some(None)` for a scalar,
+    /// `Some(Some(S))` for an expression of declared arrays of one shape
+    /// `S` and scalars, written without indices; `None` otherwise.
+    fn elementwise(&self, e: &Value) -> Option<Option<Vec<String>>> {
+        if self.scalar(e, &[], &mut Vec::new()) {
+            return Some(None);
+        }
+        match e {
+            Value::String(s) => match self.shapes.get(s) {
+                Some(sh) if !sh.is_empty() => Some(Some(sh.clone())),
+                _ => None,
+            },
+            Value::Object(m) => {
+                let op = m.get("op").and_then(Value::as_str)?;
+                if !SCALAR_OPS.contains(&op) || m.keys().any(|k| k != "op" && k != "args") {
+                    return None;
+                }
+                let mut shape: Option<Vec<String>> = None;
+                for x in m["args"].as_array()? {
+                    if let Some(sh) = self.elementwise(x)? {
+                        if shape.as_ref().is_some_and(|s| *s != sh) {
+                            return None;
+                        }
+                        shape = Some(sh);
+                    }
+                }
+                Some(shape)
+            }
+            _ => None,
         }
     }
 
@@ -161,203 +251,413 @@ impl<'a> Names<'a> {
             _ => false,
         }
     }
+
+    /// The index names and extents of a `faq` that maps cells to cells:
+    /// no key but `op`, `args` (empty), `output_idx`, `ranges` and `expr`,
+    /// its ranges exactly its output indices, each `[1, n]` or `{"from": X}`
+    /// with `X` an index set of the document.
+    fn map_faq(&self, e: &Map<String, Value>) -> Option<(Vec<String>, Vec<usize>)> {
+        if e.keys()
+            .any(|k| !matches!(k.as_str(), "op" | "args" | "output_idx" | "ranges" | "expr"))
+            || e.get("args")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            return None;
+        }
+        let out: Vec<String> = e["output_idx"]
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<_>>()?;
+        let ranges = e["ranges"].as_object()?;
+        if out.is_empty() || ranges.len() != out.len() {
+            return None;
+        }
+        let mut ext = Vec::new();
+        for o in &out {
+            let r = ranges.get(o)?;
+            let n = match r {
+                Value::Array(a) if a.len() == 2 && a[0].as_u64() == Some(1) => {
+                    a[1].as_u64()? as usize
+                }
+                Value::Object(f) => *self.sizes.get(f.get("from")?.as_str()?)?,
+                _ => return None,
+            };
+            ext.push(n);
+        }
+        Some((out, ext))
+    }
 }
 
 /// The equations of `doc`, models in code-point order of their names, each
-/// model's in document order.
-fn equations(doc: &Value) -> Vec<&Value> {
+/// model's in document order, with their paths.
+fn equations(doc: &Value) -> Vec<(Vec<Seg>, &Value)> {
     let mut models: Vec<(&String, &Value)> =
         doc["models"].as_object().into_iter().flatten().collect();
     models.sort_by(|a, b| a.0.cmp(b.0));
-    models
-        .into_iter()
-        .flat_map(|(_, m)| m["equations"].as_array().into_iter().flatten())
-        .collect()
-}
-
-/// The switching surfaces of a right-hand-side document (spec/methods.md
-/// §16.1), in order of first appearance: the comparisons `a < b`, `a <= b`,
-/// `a > b`, `a >= b` in the conditions of its `ifelse`s (through `and`,
-/// `or` and `not`) whose operands are scalars, at least one of which
-/// varies along a trajectory. An `ifelse` inside an array construct
-/// (`faq`, `makearray`, ...) or an expression template is left out, as is
-/// one whose operands are arrays. `b < a` is the surface of `a < b`.
-pub fn discover(doc: &Value) -> Vec<Surface> {
-    let names = Names::new(doc);
-    let mut out: Vec<Surface> = Vec::new();
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    fn conds(c: &Value, names: &Names, out: &mut Vec<Surface>, keys: &mut BTreeSet<String>) {
-        let Some(op) = c["op"].as_str() else { return };
-        let args = c["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        if COMPARISONS.contains(&op) && args.len() == 2 {
-            let (a, b) = (&args[0], &args[1]);
-            if names.scalar(a, &mut Vec::new())
-                && names.scalar(b, &mut Vec::new())
-                && (names.varies(a, &mut Vec::new()) || names.varies(b, &mut Vec::new()))
-                && !keys.contains(&key(a, b))
-                && !keys.contains(&key(b, a))
-            {
-                keys.insert(key(a, b));
-                out.push(Surface {
-                    a: a.clone(),
-                    b: b.clone(),
-                });
-            }
-        } else if matches!(op, "and" | "or" | "not") {
-            args.iter().for_each(|x| conds(x, names, out, keys));
+    let mut out = Vec::new();
+    for (name, m) in models {
+        for (j, eq) in m["equations"].as_array().into_iter().flatten().enumerate() {
+            let path = vec![
+                Seg::Key("models".into()),
+                Seg::Key(name.clone()),
+                Seg::Key("equations".into()),
+                Seg::Idx(j),
+                Seg::Key("rhs".into()),
+            ];
+            out.push((path, &eq["rhs"]));
         }
-    }
-    fn walk(e: &Value, names: &Names, out: &mut Vec<Surface>, keys: &mut BTreeSet<String>) {
-        let Some(op) = e["op"].as_str() else { return };
-        if !SCALAR_OPS.contains(&op) {
-            return;
-        }
-        let args = e["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        if op == "ifelse" && args.len() == 3 {
-            conds(&args[0], names, out, keys);
-            walk(&args[1], names, out, keys);
-            walk(&args[2], names, out, keys);
-        } else {
-            args.iter().for_each(|x| walk(x, names, out, keys));
-        }
-    }
-    for eq in equations(doc) {
-        walk(&eq["rhs"], &names, &mut out, &mut keys);
     }
     out
 }
 
-/// The name of shift parameter `k` (0-based plan-wide index) as a document
-/// reads it.
+/// Every comparison of a switching surface in `doc` (spec/methods.md
+/// §16.1), in document order: the path to the comparison and its site.
+/// The walk descends from each equation's right-hand side through scalar
+/// operators, into each value of a `makearray`, and into the `expr` of a
+/// `faq` that maps cells to cells (not inside another); in the condition
+/// of each `ifelse` it meets, through `and`, `or` and `not`, a comparison
+/// is a site when its operands are scalars (per cell, in a `faq`), or
+/// arrays of one declared shape written without indices (an elementwise
+/// site), and one of them varies.
+pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
+    let names = Names::new(doc);
+    let mut out = Vec::new();
+    type Ctx = Option<(Vec<String>, Vec<usize>)>;
+    fn site(a: &Value, b: &Value, ctx: &Ctx, names: &Names) -> Option<Site> {
+        if !(names.varies(a, &mut Vec::new()) || names.varies(b, &mut Vec::new())) {
+            return None;
+        }
+        let scalar = |e: &Value, idx: &[String]| names.scalar(e, idx, &mut Vec::new());
+        if scalar(a, &[]) && scalar(b, &[]) {
+            return Some(Site {
+                a: a.clone(),
+                b: b.clone(),
+                idx: vec![],
+                ext: vec![],
+                shape: vec![],
+                elementwise: false,
+            });
+        }
+        match ctx {
+            Some((idx, ext)) => (scalar(a, idx) && scalar(b, idx)).then(|| Site {
+                a: a.clone(),
+                b: b.clone(),
+                idx: idx.clone(),
+                ext: ext.clone(),
+                shape: vec![],
+                elementwise: false,
+            }),
+            None => {
+                let (sa, sb) = (names.elementwise(a)?, names.elementwise(b)?);
+                let shape = match (sa, sb) {
+                    (Some(x), Some(y)) if x == y => x,
+                    (Some(x), None) | (None, Some(x)) => x,
+                    _ => return None,
+                };
+                let ext = shape
+                    .iter()
+                    .map(|x| names.sizes.get(x).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Site {
+                    a: a.clone(),
+                    b: b.clone(),
+                    idx: vec![],
+                    ext,
+                    shape,
+                    elementwise: true,
+                })
+            }
+        }
+    }
+    fn conds(c: &Value, path: Vec<Seg>, ctx: &Ctx, names: &Names, out: &mut Vec<(Vec<Seg>, Site)>) {
+        let Some(op) = c["op"].as_str() else { return };
+        let args = c["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+        if COMPARISONS.contains(&op) && args.len() == 2 {
+            if let Some(s) = site(&args[0], &args[1], ctx, names) {
+                out.push((path, s));
+            }
+        } else if matches!(op, "and" | "or" | "not") {
+            for (j, x) in args.iter().enumerate() {
+                let mut p = path.clone();
+                p.extend([Seg::Key("args".into()), Seg::Idx(j)]);
+                conds(x, p, ctx, names, out);
+            }
+        }
+    }
+    fn walk(e: &Value, path: Vec<Seg>, ctx: &Ctx, names: &Names, out: &mut Vec<(Vec<Seg>, Site)>) {
+        let Some(op) = e["op"].as_str() else { return };
+        let sub = |k: &str, j: Option<usize>| {
+            let mut p = path.clone();
+            p.push(Seg::Key(k.into()));
+            if let Some(j) = j {
+                p.push(Seg::Idx(j));
+            }
+            p
+        };
+        if ctx.is_none() && op == "makearray" {
+            for (j, v) in e["values"].as_array().into_iter().flatten().enumerate() {
+                walk(v, sub("values", Some(j)), ctx, names, out);
+            }
+            return;
+        }
+        if ctx.is_none() && op == "faq" {
+            if let Some(c) = e.as_object().and_then(|m| names.map_faq(m)) {
+                walk(&e["expr"], sub("expr", None), &Some(c), names, out);
+            }
+            return;
+        }
+        if !SCALAR_OPS.contains(&op) {
+            return;
+        }
+        let args = e["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+        for (j, x) in args.iter().enumerate() {
+            if op == "ifelse" && args.len() == 3 && j == 0 {
+                conds(x, sub("args", Some(0)), ctx, names, out);
+            } else {
+                walk(x, sub("args", Some(j)), ctx, names, out);
+            }
+        }
+    }
+    for (path, rhs) in equations(doc) {
+        walk(rhs, path, &None, &names, &mut out);
+    }
+    out
+}
+
+/// The sites of a right-hand-side document, each once, in order of first
+/// appearance; `b < a` is the site of `a < b`.
+pub fn discover(doc: &Value) -> Vec<Site> {
+    let mut out: Vec<Site> = Vec::new();
+    for (_, s) in occurrences(doc) {
+        if !out
+            .iter()
+            .any(|x| x.key() == s.key() || x.flipped_key() == s.key())
+        {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The name of site `k`'s shift state (plan-wide, 0-based `k`).
 pub fn shift_name(k: usize) -> String {
     format!("{SWITCHING_MODEL}.shift_{}", k + 1)
 }
 
-/// The name of switching function `k`'s field in a switching document.
+/// The name of site `k`'s switching function in a switching document.
 pub fn function_name(k: usize) -> String {
     format!("{SWITCHING_MODEL}.g_{}", k + 1)
 }
 
-/// `doc` with every comparison of a surface in `surfaces` (plan-wide index,
-/// surface) given its shift (spec/methods.md §16.2): `a OP b` becomes
-/// `a OP (b + shift_K)` and `b OP a` becomes `b OP (a − shift_K)`, wherever
-/// it appears in the document's equations, and the shift parameters are
-/// declared, at default 0, in [`SWITCHING_MODEL`]. A shift of 0 changes no
-/// comparison; `+∞` holds every comparison of the surface on the side
-/// `g < 0`, `−∞` on the side `g > 0`. `None` when the document has none of
-/// the surfaces' comparisons.
-pub fn with_shifts(doc: &Value, surfaces: &[(usize, Surface)]) -> Result<Option<Value>, String> {
-    let mut by_key: HashMap<String, (usize, bool)> = HashMap::new();
-    for (k, s) in surfaces {
-        by_key.insert(key(&s.a, &s.b), (*k, false));
-        by_key.insert(key(&s.b, &s.a), (*k, true));
+/// The index sets of site `k`'s shift and switching function: an
+/// elementwise site's own shape, or one new set per dimension.
+fn site_sets(k: usize, s: &Site) -> Vec<String> {
+    if s.elementwise {
+        s.shape.clone()
+    } else {
+        (0..s.ext.len())
+            .map(|d| format!("switching_{}_{}", k + 1, d + 1))
+            .collect()
     }
-    let mut used: BTreeSet<usize> = BTreeSet::new();
-    fn rewrite(e: &mut Value, by_key: &HashMap<String, (usize, bool)>, used: &mut BTreeSet<usize>) {
-        match e {
-            Value::Array(a) => a.iter_mut().for_each(|x| rewrite(x, by_key, used)),
-            Value::Object(m) => {
-                let op = m.get("op").and_then(Value::as_str).unwrap_or_default();
-                if COMPARISONS.contains(&op) {
-                    if let Some(Value::Array(args)) = m.get_mut("args") {
-                        if args.len() == 2 {
-                            if let Some(&(k, reversed)) = by_key.get(&key(&args[0], &args[1])) {
-                                used.insert(k);
-                                let second = args[1].take();
-                                args[1] = json!({
-                                    "op": if reversed { "-" } else { "+" },
-                                    "args": [second, shift_name(k)],
-                                });
-                                return;
-                            }
-                        }
-                    }
-                }
-                m.values_mut().for_each(|x| rewrite(x, by_key, used));
-            }
-            _ => {}
-        }
-    }
-    let mut out = doc.clone();
-    let models = out["models"]
-        .as_object_mut()
-        .ok_or("the document has no models")?;
-    if models.contains_key(SWITCHING_MODEL) {
-        return Err(format!(
-            "the document already has a component {SWITCHING_MODEL}"
-        ));
-    }
-    for m in models.values_mut() {
-        if let Some(eqs) = m.get_mut("equations") {
-            rewrite(eqs, &by_key, &mut used);
-        }
-    }
-    if used.is_empty() {
-        return Ok(None);
-    }
-    let vars: Map<String, Value> = used
-        .iter()
-        .map(|k| {
-            (
-                format!("shift_{}", k + 1),
-                json!({"type": "parameter", "default": 0.0}),
-            )
-        })
-        .collect();
-    models.insert(
-        SWITCHING_MODEL.into(),
-        json!({"variables": vars, "equations": []}),
-    );
-    Ok(Some(out))
 }
 
-/// The switching document of a right-hand-side document (spec/methods.md
-/// §16.2): the document with every state's derivative 0 and, in
-/// [`SWITCHING_MODEL`], a state `g_K` per surface whose derivative is
-/// `a − b`, so the program's output at `g_K` is the switching function.
-/// The observed equations stay, so an operand that reads an observed reads
-/// it as the right-hand side does.
-pub fn switching_document(doc: &Value, surfaces: &[(usize, Surface)]) -> Result<Value, String> {
-    let mut out = doc.clone();
-    let models = out["models"]
+/// A zero right-hand side for a state of extents `ext`.
+fn zeros(ext: &[usize]) -> Value {
+    if ext.is_empty() {
+        json!(0.0)
+    } else {
+        let region: Vec<Value> = ext.iter().map(|&n| json!([1, n])).collect();
+        json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]})
+    }
+}
+
+/// `e` over the cells of `ext` with index names `idx`.
+fn over_cells(e: Value, idx: &[String], ext: &[usize]) -> Value {
+    let region: Vec<Value> = ext.iter().map(|&n| json!([1, n])).collect();
+    let ranges: Map<String, Value> = idx
+        .iter()
+        .zip(ext)
+        .map(|(i, &n)| (i.clone(), json!([1, n])))
+        .collect();
+    json!({"op": "makearray", "args": [], "regions": [region], "values": [
+        {"op": "faq", "args": [], "output_idx": idx, "ranges": ranges, "expr": e}
+    ]})
+}
+
+/// Adds to `doc` the component [`SWITCHING_MODEL`] with `vars` and `eqs`,
+/// and the new index sets of `sites`.
+fn add_component(
+    doc: &mut Value,
+    sites: &[(usize, &Site)],
+    vars: Map<String, Value>,
+    eqs: Vec<Value>,
+) -> Result<(), String> {
+    let models = doc["models"]
         .as_object_mut()
         .ok_or("the document has no models")?;
     if models.contains_key(SWITCHING_MODEL) {
         return Err(format!(
             "the document already has a component {SWITCHING_MODEL}"
         ));
-    }
-    for m in models.values_mut() {
-        for eq in m["equations"].as_array_mut().into_iter().flatten() {
-            if eq["lhs"]["op"].as_str() == Some("D") {
-                eq["rhs"] = json!(0.0);
-            }
-        }
-    }
-    let mut vars = Map::new();
-    let mut eqs = Vec::new();
-    for (k, s) in surfaces {
-        let g = format!("g_{}", k + 1);
-        vars.insert(g.clone(), json!({"type": "unknown", "default": 0.0}));
-        eqs.push(json!({
-            "lhs": {"op": "D", "args": [g], "wrt": "t"},
-            "rhs": {"op": "-", "args": [s.a, s.b]},
-        }));
     }
     models.insert(
         SWITCHING_MODEL.into(),
         json!({"variables": vars, "equations": eqs}),
     );
+    if !doc["index_sets"].is_object() {
+        doc["index_sets"] = json!({});
+    }
+    let sets = doc["index_sets"].as_object_mut().expect("an object");
+    for (k, s) in sites {
+        if s.elementwise {
+            continue;
+        }
+        for (x, &n) in site_sets(*k, s).iter().zip(&s.ext) {
+            if sets.contains_key(x) {
+                return Err(format!("the document already has an index set {x}"));
+            }
+            sets.insert(x.clone(), json!({"kind": "interval", "size": n}));
+        }
+    }
+    Ok(())
+}
+
+/// A state of site `k`'s shape, default 0.
+fn state_var(k: usize, s: &Site) -> Value {
+    if s.ext.is_empty() {
+        json!({"type": "unknown", "default": 0.0})
+    } else {
+        json!({"type": "unknown", "default": 0.0, "shape": site_sets(k, s)})
+    }
+}
+
+/// `doc` with every comparison of a site in `sites` (plan-wide index,
+/// site) given its shift (spec/methods.md §16.2): `a OP b` becomes
+/// `a OP (b + s)` and `b OP a` becomes `b OP (a − s)`, where `s` is the
+/// site's shift state `shift_K` (its cell, `index(shift_K, i…)`, in a
+/// `faq`), declared in [`SWITCHING_MODEL`] with the site's shape, its
+/// derivative 0. A shift of 0 changes no comparison; `+∞` holds the
+/// comparison on the side `g < 0`, `−∞` on the side `g > 0`. `None` when
+/// the document has none of the sites' comparisons.
+pub fn with_shifts(doc: &Value, sites: &[(usize, Site)]) -> Result<Option<Value>, String> {
+    let mut by_key: HashMap<String, (usize, bool)> = HashMap::new();
+    for (k, s) in sites {
+        by_key.insert(s.key(), (*k, false));
+        by_key.insert(s.flipped_key(), (*k, true));
+    }
+    let mut out = doc.clone();
+    let mut used = false;
+    for (path, s) in occurrences(doc) {
+        let Some(&(k, reversed)) = by_key.get(&s.key()) else {
+            continue;
+        };
+        used = true;
+        let shift = if s.idx.is_empty() {
+            json!(shift_name(k))
+        } else {
+            let mut args = vec![json!(shift_name(k))];
+            args.extend(s.idx.iter().map(|i| json!(i)));
+            json!({"op": "index", "args": args})
+        };
+        let node = at_mut(&mut out, &path);
+        let second = node["args"][1].take();
+        node["args"][1] = json!({"op": if reversed { "-" } else { "+" }, "args": [second, shift]});
+    }
+    if !used {
+        return Ok(None);
+    }
+    let mut vars = Map::new();
+    let mut eqs = Vec::new();
+    for (k, s) in sites {
+        let name = format!("shift_{}", k + 1);
+        vars.insert(name.clone(), state_var(*k, s));
+        eqs.push(json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": zeros(&s.ext)}));
+    }
+    let refs: Vec<(usize, &Site)> = sites.iter().map(|(k, s)| (*k, s)).collect();
+    add_component(&mut out, &refs, vars, eqs)?;
+    Ok(Some(out))
+}
+
+/// `e` with every array variable of `shape` written without indices read
+/// at the index names `idx` (an elementwise site's operand, per cell).
+fn indexed(e: &Value, names: &Names, shape: &[String], idx: &[String]) -> Value {
+    match e {
+        Value::String(s) if names.shapes.get(s).is_some_and(|sh| sh == shape) => {
+            let mut args = vec![json!(s)];
+            args.extend(idx.iter().map(|i| json!(i)));
+            json!({"op": "index", "args": args})
+        }
+        Value::Object(m) if m.contains_key("op") => {
+            let mut m = m.clone();
+            if let Some(Value::Array(a)) = m.get_mut("args") {
+                for x in a.iter_mut() {
+                    *x = indexed(x, names, shape, idx);
+                }
+            }
+            Value::Object(m)
+        }
+        _ => e.clone(),
+    }
+}
+
+/// The switching document of a right-hand-side document (spec/methods.md
+/// §16.2): the document with every state's derivative 0 and, in
+/// [`SWITCHING_MODEL`], a state `g_K` per site with the site's shape,
+/// whose derivative is `a − b` (per cell for an array site), so the
+/// program's output at `g_K` is the switching function. The observed
+/// equations stay.
+pub fn switching_document(doc: &Value, sites: &[(usize, Site)]) -> Result<Value, String> {
+    let names = Names::new(doc);
+    let mut out = doc.clone();
+    for (_, m) in out["models"]
+        .as_object_mut()
+        .ok_or("the document has no models")?
+        .iter_mut()
+    {
+        for eq in m["equations"].as_array_mut().into_iter().flatten() {
+            if eq["lhs"]["op"].as_str() == Some("D") {
+                let state = eq["lhs"]["args"][0].as_str().unwrap_or_default();
+                let ext = names.shapes.get(state).map(|sh| {
+                    sh.iter()
+                        .map(|x| names.sizes.get(x).copied().unwrap_or(0))
+                        .collect::<Vec<_>>()
+                });
+                eq["rhs"] = zeros(&ext.unwrap_or_default());
+            }
+        }
+    }
+    let mut vars = Map::new();
+    let mut eqs = Vec::new();
+    for (k, s) in sites {
+        let g = format!("g_{}", k + 1);
+        vars.insert(g.clone(), state_var(*k, s));
+        let diff = json!({"op": "-", "args": [s.a, s.b]});
+        let rhs = if s.ext.is_empty() {
+            diff
+        } else if s.elementwise {
+            let idx: Vec<String> = (0..s.ext.len())
+                .map(|d| format!("switching_i{}", d + 1))
+                .collect();
+            over_cells(indexed(&diff, &names, &s.shape, &idx), &idx, &s.ext)
+        } else {
+            over_cells(diff, &s.idx, &s.ext)
+        };
+        eqs.push(json!({"lhs": {"op": "D", "args": [g], "wrt": "t"}, "rhs": rhs}));
+    }
+    let refs: Vec<(usize, &Site)> = sites.iter().map(|(k, s)| (*k, s)).collect();
+    add_component(&mut out, &refs, vars, eqs)?;
     Ok(out)
 }
 
 /// A leaf's mode (spec/methods.md §16.3): the side each of its surfaces is
-/// held on (−1: `g < 0`, +1: `g > 0`) and the surface it slides on, if
-/// any.
+/// held on (−1: `g < 0`, +1: `g > 0`) and the surfaces it slides on,
+/// ascending.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mode {
     pub side: Vec<i8>,
-    pub sliding: Option<usize>,
+    pub sliding: Vec<usize>,
 }
 
 /// What a leaf's surface does where the trajectory reaches it.
@@ -367,13 +667,26 @@ enum Reached {
 }
 
 /// The cube root of the machine epsilon, the relative size of the central
-/// differences of §16.4.
+/// differences of §16.4, as a literal so that both implementations use the
+/// same value.
 fn cbrt_eps() -> f64 {
     6.055454452393343e-6
 }
 
-/// A leaf's evaluations in its mode (spec/methods.md §16.3–§16.5), over a
-/// [`Bound`] leaf: the leaf's surfaces (plan-wide indices, ascending), the
+/// The relative size above which one sliding surface's switch moves
+/// another's switching function: the two are coupled (§16.5).
+const COUPLED: f64 = 1e-6;
+
+/// A sliding mode's fields at one point (§16.5): `f₀` with every sliding
+/// surface held on `−1`, and per sliding surface `i`, the field `f_i` with
+/// `i` held on `+1` instead, `D₋ = ġ_i(f₀)`, `D₊ = ġ_i(f_i)` and `α_i`.
+struct Slide<T> {
+    f0: Vec<T>,
+    each: Vec<(usize, Vec<T>, f64, f64, f64)>,
+}
+
+/// A leaf's evaluations in its mode (spec/methods.md §16.3–§16.6), over a
+/// [`Bound`] leaf: the leaf's surfaces (plan-wide slots, ascending), the
 /// mode, and the step size the central differences scale with.
 pub struct Switched<'b, 'a, T: Scalar> {
     pub b: &'b Bound<'a, T>,
@@ -409,7 +722,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             np: n_params + last + 1,
             mode: RefCell::new(Mode {
                 side: vec![1; n],
-                sliding: None,
+                sliding: Vec::new(),
             }),
             can_slide,
             scale: Cell::new(1.0),
@@ -432,20 +745,19 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         self.scale.set(s);
     }
 
-    /// `p` with the shifts of `mode`, `force` overriding one surface's side.
+    /// `p` with the shifts of the sides of `mode` (sliding surfaces are
+    /// held too: a sliding field is made of held ones).
     fn ext(&self, p: &[f64], mode: &Mode) -> Vec<f64> {
         let n = p.len();
         let mut q = Vec::with_capacity(self.np);
         q.extend_from_slice(p);
         q.resize(self.np.max(n), 0.0);
         for (i, &k) in self.ks.iter().enumerate() {
-            if mode.sliding != Some(i) {
-                q[n + k] = if mode.side[i] < 0 {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                };
-            }
+            q[n + k] = if mode.side[i] < 0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
         }
         q
     }
@@ -463,13 +775,10 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     fn held(mode: &Mode, i: usize, s: i8) -> Mode {
         let mut m = mode.clone();
         m.side[i] = s;
-        if m.sliding == Some(i) {
-            m.sliding = None;
-        }
+        m.sliding.retain(|&j| j != i);
         m
     }
 
-    /// The central difference of §16.4: `∇g_i · v + ∂g_i/∂t` at `(u, t)`.
     /// The step of the central differences of §16.4 at `t`.
     fn eps(&self, t: f64) -> f64 {
         cbrt_eps()
@@ -479,6 +788,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
                 .max(1.4901161193847656e-8 * t.abs().max(1.0))
     }
 
+    /// The central difference of §16.4: `∇g_i · v + ∂g_i/∂t` at `(u, t)`.
     fn dg(&self, i: usize, v: &[T], u: &[T], p: &[f64], t: f64) -> f64 {
         let e = self.eps(t);
         let up: Vec<T> = u
@@ -496,65 +806,93 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         (gp - gm) / (2.0 * e)
     }
 
-    /// `f` in `mode` (§16.3): every surface held on its side, and on the
-    /// sliding surface the Filippov combination of its two sides.
-    fn eval(&self, mode: &Mode, part: Part, out: &mut [T], u: &[T], p: &[f64], t: f64) {
-        match mode.sliding {
-            None => self.b.rhs_part(part, out, u, &self.ext(p, mode), t),
-            Some(i) => {
-                let (alpha, fm, fp) = self.alpha(mode, i, u, p, t);
-                let (fm, fp) = if part == Part::All {
-                    (fm, fp)
-                } else {
-                    let mut a = vec![T::zero(); u.len()];
-                    let mut b = vec![T::zero(); u.len()];
-                    self.b
-                        .rhs_part(part, &mut a, u, &self.ext(p, &Self::held(mode, i, -1)), t);
-                    self.b
-                        .rhs_part(part, &mut b, u, &self.ext(p, &Self::held(mode, i, 1)), t);
-                    (a, b)
-                };
-                let (wm, wp) = (T::from_f64(1.0 - alpha), T::from_f64(alpha));
-                for ((o, &a), &b) in out.iter_mut().zip(&fm).zip(&fp) {
-                    *o = wm * a + wp * b;
-                }
-            }
-        }
-    }
-
-    /// The weight `α` of the side `g > 0` on sliding surface `i` (§16.5),
-    /// and the two sides' fields.
-    fn alpha(&self, mode: &Mode, i: usize, u: &[T], p: &[f64], t: f64) -> (f64, Vec<T>, Vec<T>) {
-        let (dm, dp, fm, fp) = self.sides(mode, i, u, p, t);
+    /// `α` from `D₋` and `D₊` (§16.3).
+    fn alpha(dm: f64, dp: f64) -> f64 {
         let den = dm - dp;
-        let a = if den > 0.0 {
+        if den > 0.0 {
             (dm / den).clamp(0.0, 1.0)
         } else if dm <= 0.0 {
             0.0
         } else {
             1.0
-        };
-        (a, fm, fp)
+        }
     }
 
-    /// `(D₋, D₊, f₋, f₊)` of surface `i` at `(u, t)` in `mode` (§16.4): the
-    /// fields with the surface held on each side and the rate of change of
-    /// `g_i` along each.
-    fn sides(
-        &self,
-        mode: &Mode,
-        i: usize,
-        u: &[T],
-        p: &[f64],
-        t: f64,
-    ) -> (f64, f64, Vec<T>, Vec<T>) {
+    /// `mode` with every sliding surface held on `−1` and none sliding.
+    fn base(mode: &Mode) -> Mode {
+        let mut m = mode.clone();
+        for &i in &mode.sliding {
+            m.side[i] = -1;
+        }
+        m.sliding.clear();
+        m
+    }
+
+    /// The fields of `mode`'s sliding surfaces at `(u, t)` (§16.5).
+    fn slide(&self, mode: &Mode, u: &[T], p: &[f64], t: f64) -> Slide<T> {
+        let b0 = Self::base(mode);
+        let mut f0 = vec![T::zero(); u.len()];
+        self.b.rhs_part(Part::All, &mut f0, u, &self.ext(p, &b0), t);
+        let mut each = Vec::new();
+        for &i in &mode.sliding {
+            let mut bi = b0.clone();
+            bi.side[i] = 1;
+            let mut fi = vec![T::zero(); u.len()];
+            self.b.rhs_part(Part::All, &mut fi, u, &self.ext(p, &bi), t);
+            let dm = self.dg(i, &f0, u, p, t);
+            let dp = self.dg(i, &fi, u, p, t);
+            each.push((i, fi, dm, dp, Self::alpha(dm, dp)));
+        }
+        Slide { f0, each }
+    }
+
+    /// `f` in `mode` (§16.3, §16.5): every surface held on its side, and
+    /// on the sliding surfaces `f₀ + Σ α_i (f_i − f₀)`.
+    fn eval(&self, mode: &Mode, part: Part, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        if mode.sliding.is_empty() {
+            return self.b.rhs_part(part, out, u, &self.ext(p, mode), t);
+        }
+        let s = self.slide(mode, u, p, t);
+        let (f0, fs): (Vec<T>, Vec<(f64, Vec<T>)>) = if part == Part::All {
+            (
+                s.f0,
+                s.each.into_iter().map(|(_, fi, _, _, a)| (a, fi)).collect(),
+            )
+        } else {
+            let b0 = Self::base(mode);
+            let mut f0 = vec![T::zero(); u.len()];
+            self.b.rhs_part(part, &mut f0, u, &self.ext(p, &b0), t);
+            let fs = s
+                .each
+                .into_iter()
+                .map(|(i, _, _, _, a)| {
+                    let mut bi = b0.clone();
+                    bi.side[i] = 1;
+                    let mut fi = vec![T::zero(); u.len()];
+                    self.b.rhs_part(part, &mut fi, u, &self.ext(p, &bi), t);
+                    (a, fi)
+                })
+                .collect();
+            (f0, fs)
+        };
+        for (j, o) in out.iter_mut().enumerate() {
+            let mut x = f0[j];
+            for (a, fi) in &fs {
+                x += T::from_f64(*a) * (fi[j] - f0[j]);
+            }
+            *o = x;
+        }
+    }
+
+    /// `(D₋, D₊)` of surface `i`, not sliding, at `(u, t)` in `mode`
+    /// (§16.4): the rates of `g_i` along the fields with `i` held on each
+    /// side.
+    fn sides(&self, mode: &Mode, i: usize, u: &[T], p: &[f64], t: f64) -> (f64, f64) {
         let mut fm = vec![T::zero(); u.len()];
         let mut fp = vec![T::zero(); u.len()];
         self.eval(&Self::held(mode, i, -1), Part::All, &mut fm, u, p, t);
         self.eval(&Self::held(mode, i, 1), Part::All, &mut fp, u, p, t);
-        let dm = self.dg(i, &fm, u, p, t);
-        let dp = self.dg(i, &fp, u, p, t);
-        (dm, dp, fm, fp)
+        (self.dg(i, &fm, u, p, t), self.dg(i, &fp, u, p, t))
     }
 
     /// `out = f_part(u, p, t)` in the leaf's mode.
@@ -564,16 +902,16 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The Jacobian in the leaf's mode (§16.5): of the held sides; while
-    /// sliding, of the side with the larger weight.
+    /// sliding, each sliding surface held on the side with the larger
+    /// weight.
     pub fn jac_part(&self, part: Part, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let mode = self.mode.borrow().clone();
-        let m = match mode.sliding {
-            None => mode,
-            Some(i) => {
-                let (a, _, _) = self.alpha(&mode, i, u, p, t);
-                Self::held(&mode, i, if a >= 0.5 { 1 } else { -1 })
+        let mut m = Self::base(&mode);
+        if !mode.sliding.is_empty() {
+            for (i, _, _, _, a) in self.slide(&mode, u, p, t).each {
+                m.side[i] = if a >= 0.5 { 1 } else { -1 };
             }
-        };
+        }
         self.b.jac_part(part, out, u, &self.ext(p, &m), t)
     }
 
@@ -584,36 +922,36 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         self.b.ft(out, u, &self.ext(p, &mode), t)
     }
 
-    /// The monitors of §16.6 at `(u, t)`: per surface, `side · g` (`+∞` for
-    /// the sliding surface), then, while sliding, `D₋` and `−D₊` of the
-    /// sliding surface (`+∞` otherwise). A monitor that starts a step at or
-    /// above 0 and ends it below 0 is a crossing.
+    /// The monitors of §16.6 at `(u, t)`: per surface, `side · g` (`+∞`
+    /// for a sliding surface); then per surface `D₋` and `−D₊` while it
+    /// slides (`+∞` otherwise). A monitor that starts a step at or above 0
+    /// and ends it below 0 is a crossing.
     pub fn monitors(&self, u: &[T], p: &[f64], t: f64) -> Vec<f64> {
         let mode = self.mode.borrow().clone();
+        let n = self.ks.len();
         let g = self.g(u, p, t);
-        let mut m: Vec<f64> = (0..self.ks.len())
+        let mut m: Vec<f64> = (0..n)
             .map(|i| {
-                if mode.sliding == Some(i) {
+                if mode.sliding.contains(&i) {
                     f64::INFINITY
                 } else {
                     f64::from(mode.side[i]) * g[i]
                 }
             })
             .collect();
-        match mode.sliding {
-            Some(i) => {
-                let (dm, dp, _, _) = self.sides(&mode, i, u, p, t);
-                m.push(dm);
-                m.push(-dp);
+        m.resize(3 * n, f64::INFINITY);
+        if !mode.sliding.is_empty() {
+            for (i, _, dm, dp, _) in self.slide(&mode, u, p, t).each {
+                m[n + 2 * i] = dm;
+                m[n + 2 * i + 1] = -dp;
             }
-            None => m.extend([f64::INFINITY, f64::INFINITY]),
         }
         m
     }
 
     /// The decision of §16.4 for surface `i`, reached at `(u, t)`.
     fn reached(&self, mode: &Mode, i: usize, g: f64, u: &[T], p: &[f64], t: f64) -> Reached {
-        let (dm, dp, _, _) = self.sides(mode, i, u, p, t);
+        let (dm, dp) = self.sides(mode, i, u, p, t);
         if dm > 0.0 && dp < 0.0 {
             Reached::Slide
         } else if dm > 0.0 {
@@ -629,35 +967,53 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         }
     }
 
-    /// Applies a decision to the leaf's mode.
-    fn apply(&self, i: usize, r: Reached) -> Result<(), String> {
-        let mut mode = self.mode.borrow_mut();
+    /// Applies a decision to the leaf's mode at `(u, t)`. A surface that
+    /// joins others in sliding must be independent of each: neither's
+    /// switch may move the other's switching function (§16.5).
+    fn apply(&self, i: usize, r: Reached, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
         match r {
-            Reached::Side(s) => mode.side[i] = s,
+            Reached::Side(s) => {
+                self.mode.borrow_mut().side[i] = s;
+                Ok(())
+            }
             Reached::Slide => {
                 if !self.can_slide {
                     return Err(format!(
-                        "both sides of switching surface {} point into it, a sliding mode, which \
-                         a Rosenbrock method cannot integrate: it needs the exact Jacobian and \
-                         time derivative of the sliding vector field (spec/methods.md §16.5); \
-                         use an SDIRK or explicit method",
+                        "both sides of switching surface {} point into it, a sliding mode, which a \
+                         Rosenbrock method cannot integrate: it needs the exact Jacobian and time \
+                         derivative of the sliding vector field (spec/methods.md §16.5); use an \
+                         SDIRK or explicit method",
                         self.ks[i] + 1
                     ));
                 }
-                if let Some(j) = mode.sliding {
-                    if j != i {
-                        return Err(format!(
-                            "the trajectory slides on two switching surfaces at once ({} and {}), \
-                             which is not supported (spec/methods.md §16.7)",
-                            self.ks[j] + 1,
-                            self.ks[i] + 1
-                        ));
+                let mut m = self.mode.borrow().clone();
+                m.sliding.push(i);
+                m.sliding.sort_unstable();
+                if m.sliding.len() > 1 {
+                    let s = self.slide(&m, u, p, t);
+                    for (j, fj, _, _, _) in &s.each {
+                        for (k, _, dmk, dpk, _) in &s.each {
+                            if j == k || (*j != i && *k != i) {
+                                continue;
+                            }
+                            let c = self.dg(*k, fj, u, p, t) - dmk;
+                            if c.abs() > COUPLED * (dmk.abs() + dpk.abs()) {
+                                return Err(format!(
+                                    "the sliding modes on switching surfaces {} and {} are coupled: \
+                                     the switch on one moves the other's switching function, a \
+                                     sliding mode on two surfaces at once, which is not supported \
+                                     (spec/methods.md §16.7)",
+                                    self.ks[*j] + 1,
+                                    self.ks[*k] + 1
+                                ));
+                            }
+                        }
                     }
                 }
-                mode.sliding = Some(i);
+                *self.mode.borrow_mut() = m;
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// The mode at the start of an invocation, at `(u, t)` (§16.3): each
@@ -667,7 +1023,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         let g = self.g(u, p, t);
         {
             let mut mode = self.mode.borrow_mut();
-            mode.sliding = None;
+            mode.sliding.clear();
             for (i, &x) in g.iter().enumerate() {
                 mode.side[i] = if x < 0.0 { -1 } else { 1 };
             }
@@ -676,7 +1032,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             if x == 0.0 {
                 let mode = self.mode.borrow().clone();
                 let r = self.reached(&mode, i, x, u, p, t);
-                self.apply(i, r)?;
+                self.apply(i, r, u, p, t)?;
             }
         }
         Ok(())
@@ -699,9 +1055,9 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The decisions after a step that crossed (§16.4, §16.6), at its end
-    /// `(u, t)`: a sliding surface the trajectory leaves is held on the side
-    /// it leaves to; every other surface whose monitor crossed is decided
-    /// as a surface reached.
+    /// `(u, t)`: each sliding surface the trajectory leaves is held on the
+    /// side it leaves to; then every surface whose monitor crossed is
+    /// decided as a surface reached, in order.
     pub fn after(
         &self,
         start: &[f64],
@@ -712,12 +1068,13 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     ) -> Result<(), String> {
         let n = self.ks.len();
         let cross = |j: usize| start[j] >= 0.0 && end[j] < 0.0;
-        let sliding = self.mode.borrow().sliding;
-        if let Some(i) = sliding {
-            if cross(n + 1) || cross(n) {
+        let sliding = self.mode.borrow().sliding.clone();
+        for i in sliding {
+            let up = cross(n + 2 * i + 1);
+            if up || cross(n + 2 * i) {
                 let mut mode = self.mode.borrow_mut();
-                mode.sliding = None;
-                mode.side[i] = if cross(n + 1) { 1 } else { -1 };
+                mode.sliding.retain(|&j| j != i);
+                mode.side[i] = if up { 1 } else { -1 };
             }
         }
         let g = self.g(u, p, t);
@@ -725,7 +1082,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             if cross(i) {
                 let mode = self.mode.borrow().clone();
                 let r = self.reached(&mode, i, gi, u, p, t);
-                self.apply(i, r)?;
+                self.apply(i, r, u, p, t)?;
             }
         }
         Ok(())

@@ -19,6 +19,12 @@ fn conformance() -> PathBuf {
 /// `x` at each output time of the case's run config with its method
 /// replaced by `alg`, and the run's replay outcome.
 fn run(case: &str, alg: &str) -> (Vec<(f64, f64)>, Outcome) {
+    let (xs, rep) = run_cells(case, alg);
+    (xs.into_iter().map(|(t, x)| (t, x[0])).collect(), rep)
+}
+
+/// Every cell of `x` at each output time, as [`run`].
+fn run_cells(case: &str, alg: &str) -> (Vec<(f64, Vec<f64>)>, Outcome) {
     let src = conformance()
         .join("switching")
         .join(format!("{case}.TRBDF2.run.json"));
@@ -40,7 +46,7 @@ fn run(case: &str, alg: &str) -> (Vec<(f64, f64)>, Outcome) {
         .and_then(|p| p.write(&out))
         .unwrap_or_else(|e| panic!("{case}/{alg}: plan: {e}"));
     let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}/{alg}: load: {e}"));
-    let j = lp.state_dofs["M.x"][0];
+    let js = lp.state_dofs["M.x"].clone();
     let spec = RunSpec::<f64>::with_problem(
         lp.problem,
         &lp.run_config,
@@ -52,7 +58,11 @@ fn run(case: &str, alg: &str) -> (Vec<(f64, f64)>, Outcome) {
     let fwd = spec
         .forward(&u0, &p)
         .unwrap_or_else(|e| panic!("{case}/{alg}: forward: {e}"));
-    let xs: Vec<(f64, f64)> = fwd.outputs.iter().map(|(t, u)| (*t, u[j])).collect();
+    let xs: Vec<(f64, Vec<f64>)> = fwd
+        .outputs
+        .iter()
+        .map(|(t, u)| (*t, js.iter().map(|&j| u[j]).collect()))
+        .collect();
     if std::env::var("SWDBG").is_ok() {
         eprintln!("{case}/{alg}: {xs:?}");
         for r in &fwd.tape.records {
@@ -158,4 +168,57 @@ fn rosenbrock_crosses_and_refuses_to_slide() {
         msg.contains("sliding mode") && msg.contains("Rosenbrock"),
         "{msg}"
     );
+}
+
+/// The exact solution of cell `c` of `switch_cells` (spec/toy-problems.md
+/// §1.13).
+fn exact_cell(c: usize, t: f64) -> f64 {
+    match c {
+        0 if t <= 100.0 => 0.01 * t,
+        0 => 1.0,
+        1 if t <= 125.0 => 0.008 * t,
+        1 => 1.0 + 0.1 * (t - 125.0),
+        2 if t <= 80.0 => 0.0125 * t,
+        2 if t <= 150.0 => 1.0,
+        2 => 1.0 + 5e-5 * (t - 150.0) * (t - 150.0),
+        3 if t <= 175.0 => 0.02 * t,
+        _ => 3.5,
+    }
+}
+
+/// One switching surface per cell (spec/methods.md §16.1): the cells reach
+/// their surfaces at different times; two slide at once while another
+/// crosses, one leaves its surface while another slides. The switch is
+/// written per cell in a `faq` and elementwise in an observed.
+#[test]
+fn cells_slide_cross_and_leave() {
+    for case in ["cells", "cells_elementwise"] {
+        for alg in METHODS {
+            let (xs, rep) = run_cells(case, alg);
+            for (t, x) in &xs {
+                assert_eq!(x.len(), 4);
+                for (c, &v) in x.iter().enumerate() {
+                    let want = exact_cell(c, *t);
+                    assert!(
+                        (v - want).abs() <= 1e-7 * want.max(1.0),
+                        "{case}/{alg} cell {c} at {t}: {v} vs {want}"
+                    );
+                }
+            }
+            assert!(
+                matches!(rep, Outcome::Pass(_)),
+                "{case}/{alg}: replay {rep:?}"
+            );
+        }
+    }
+}
+
+/// Two surfaces whose sliding modes are coupled, `x = 1` and `y = x`: the
+/// switch on the first moves the second's switching function. Refused
+/// (spec/methods.md §16.7).
+#[test]
+fn coupled_sliding_is_refused() {
+    let err = std::panic::catch_unwind(|| run("coupled", "TRBDF2")).expect_err("coupled sliding");
+    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("coupled"), "{msg}");
 }
