@@ -59,6 +59,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_picard_roots", "underrelax_frozen"),
     ("toy_source_decay_map", "subcycle_own_resolution"),
     ("toy_source_decay_map", "subcycle_no_resolution"),
+    ("toy_column_imex", "imex_default"),
+    ("toy_column_imex", "stored"),
     ("toy_solve_limit", "after"),
     ("toy_solve_limit", "before"),
     ("box_scaled", "scaled_ptc"),

@@ -756,7 +756,10 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
             s["block"]["elements"] = p["elements"]
         end
     elseif loc === :column
-        kl, ku = column_bandwidth(pattern(), m, axes)
+        # Only bands into the operator's own states set the bandwidth: a
+        # state it only reads is held during its step (D143).
+        w = Set(op.writes)
+        kl, ku = column_bandwidth(BandEntry[x for x in pattern() if x.col in w], m, axes)
         s["column"] = Dict{String, Any}("axis" => axes.vertical, "kl" => kl, "ku" => ku)
     elseif loc === :stencil
         s["stencil"] = Dict{String, Any}("footprint" => stencil_footprint(pattern(), m, axes))

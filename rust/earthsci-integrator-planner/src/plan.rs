@@ -1188,6 +1188,18 @@ impl Planned {
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
             lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
+            imex_implicit_columns: n.value.get("alg").and_then(Value::as_str) == Some("IMEXEuler")
+                && n.value
+                    .get("imex")
+                    .and_then(|imex| schedule::imex_partition(imex, &names, &self.operators))
+                    .is_some_and(|(_, implicit)| {
+                        let cls: Vec<Class> = implicit
+                            .iter()
+                            .map(|o| self.operators[o].locality.class)
+                            .collect();
+                        cls.contains(&Class::Column)
+                            && cls.iter().all(|c| matches!(c, Class::Column | Class::Pointwise))
+                    }),
         }
     }
 

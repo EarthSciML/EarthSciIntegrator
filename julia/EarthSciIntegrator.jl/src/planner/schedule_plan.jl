@@ -905,6 +905,15 @@ function resolve_leaf(ctx, n::SNode, stiff)
         end
     end
     formsJ = forms_jacobian(alg)
+    # D143: an IMEXEuler leaf whose implicit part is column operators (with
+    # any pointwise ones) defaults to the per-column banded solve.
+    if formsJ && ls === nothing && alg == "IMEXEuler" && haskey(spec, "imex")
+        impl = last(expand_imex(n, ctx.ops))
+        locs = [need_locality(ctx.ops[o]) for o in impl]
+        if any(==(:column), locs) && all(l -> l in (:column, :pointwise), locs)
+            ls = Dict{String, Any}("banded" => Dict{String, Any}())
+        end
+    end
     if formsJ
         jac === nothing && (jac = "symbolic")
         if ls === nothing

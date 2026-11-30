@@ -139,6 +139,9 @@ pub struct LeafFacts {
     /// (D135): the leaf's cell lanes span every state its derived documents
     /// write.
     pub lanes_cover: bool,
+    /// For a leaf written `IMEXEuler` with `imex`: whether its implicit
+    /// part is column operators, with any pointwise ones (D143).
+    pub imex_implicit_columns: bool,
 }
 
 /// The resolved method of a leaf (§5.5.3).
@@ -328,6 +331,10 @@ pub fn resolve_leaf(given: &Value, facts: &LeafFacts, pointer: &str) -> Result<L
         let linsolve = match (given_linsolve, row_linsolve) {
             (Some(l), _) | (None, Some(l)) => l,
             (None, None) if imex_implicit.is_some() => json!({"banded": {}}),
+            // D143: a written IMEXEuler leaf with a column implicit part.
+            (None, None) if alg == "IMEXEuler" && facts.imex_implicit_columns => {
+                json!({"banded": {}})
+            }
             (None, None) => table_linsolve(facts, pointer)?,
         };
         (Some(jacobian), Some(linsolve))
@@ -364,6 +371,7 @@ mod tests {
             coupled: false,
             binds_leaf_dt: false,
             lanes_cover: true,
+            imex_implicit_columns: false,
         }
     }
 
@@ -372,6 +380,18 @@ mod tests {
             Err(PlanError::Refused(r)) => r.code,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn imex_with_column_implicit_part_defaults_to_banded() {
+        // D143: a written IMEXEuler leaf, linsolve omitted.
+        let f = LeafFacts {
+            imex_implicit_columns: true,
+            dt_given: true,
+            ..facts(Class::Stencil, true)
+        };
+        let s = resolve_leaf(&json!({"alg": "IMEXEuler", "dt": 1}), &f, "/schedule").unwrap();
+        assert_eq!(s.linsolve, Some(json!({"banded": {}})));
     }
 
     #[test]

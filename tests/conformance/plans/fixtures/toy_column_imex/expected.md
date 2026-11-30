@@ -17,3 +17,11 @@ leaf over all three, `imex` implicit `vertical`, `chemistry` and explicit `horiz
 
 The planner changes nothing for D131: the runtimes build the leaf's `column` storage (operator-interface.md §4,
 §8.3) from `structure.column.axis` and the right-hand-side documents' shapes.
+
+## imex_default
+
+As `imex` with `linsolve` omitted: the implicit part (`vertical`, column; `chemistry`, pointwise) resolves it to `{"banded": {}}` (D143), so the plan equals `imex`'s.
+
+## stored
+
+`model_stored.esm`: `model.esm` with a stored field `Col.S` (`D(S) = 0`, so `chemistry` owns its zero equation) that `A`'s vertical term reads at level 1, a band whose reach covers `lev`. `vertical` writes only `Col.A`, so the band into `Col.S` does not set its bandwidth: `column` `{"axis": "lev", "kl": 1, "ku": 1}` (D143), where counting it would give 5 and 5.
