@@ -47,6 +47,10 @@
     "code": "bind_dt_leaf_without_dt0",
     "at": "/schedule/bind_dt"
   },
+  "dae-initialize-two-operators": {
+    "code": "unsupported_dae_initialize",
+    "at": "/schedule/initialize/linsolve"
+  },
   "dae-method-invalid": {
     "code": "dae_method_invalid",
     "at": "/schedule/alg"

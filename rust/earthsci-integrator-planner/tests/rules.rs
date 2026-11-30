@@ -680,3 +680,60 @@ fn diagonal_pairs_on_differently_named_index_sets() {
         .collect();
     assert_eq!(got, ["Box.y", "Box.x"]);
 }
+
+/// spec/plan.md §7.1: the consistent initialization of a coupled node with
+/// two algebraic operators (the refusal fixture dae-initialize-two-operators
+/// with other `initialize` methods): `picard`, `converged.rel_change` and a
+/// `scale` naming a variable are refused at their keys, and an omitted
+/// `linsolve` resolves to dense_lu.
+#[test]
+fn dae_initialize_two_operators() {
+    let src = conformance().join("plans/refusals/dae-initialize-two-operators");
+    let model: Value =
+        serde_json::from_slice(&std::fs::read(src.join("model.esm")).unwrap()).unwrap();
+    let base: Value =
+        serde_json::from_slice(&std::fs::read(src.join("run.json")).unwrap()).unwrap();
+    let with = |ini: Value| {
+        let mut rc = base.clone();
+        rc["schedule"]["initialize"] = ini;
+        rc
+    };
+    for (case, ini, at) in [
+        (
+            "dae_init_picard",
+            json!({"picard": {"freeze": ["Box.y"]}}),
+            "/schedule/initialize/picard",
+        ),
+        (
+            "dae_init_rel_change",
+            json!({"newton": {}, "converged": {"rel_change": "Box.y", "tol": 1e-6}}),
+            "/schedule/initialize/converged/rel_change",
+        ),
+        (
+            "dae_init_scale",
+            json!({"newton": {}, "scale": {"Box.w": 2.0, "Box.y": "Box.k"}}),
+            "/schedule/initialize/scale/Box.y",
+        ),
+        (
+            "dae_init_sparse_block_lu",
+            json!({"newton": {}, "linsolve": {"sparse_block_lu": {}}}),
+            "/schedule/initialize/linsolve",
+        ),
+    ] {
+        assert_eq!(
+            refused(case, Some(&model), with(ini)),
+            (codes::UNSUPPORTED_DAE_INITIALIZE, at.to_string()),
+            "{case}"
+        );
+    }
+    let p = run(
+        "dae_init_auto",
+        Some(&model),
+        with(json!({"newton": {}, "scale": {"Box.w": 2.0}})),
+    )
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["initialize"]["linsolve"],
+        json!({"dense_lu": {}})
+    );
+}

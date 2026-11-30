@@ -1233,4 +1233,38 @@ const PLAN_FILES = String[]
         res = JSON.parse(EarthSciIntegrator.plan_json(d))["operators"]["box"]["residuals"]
         @test [r["unknown"] for r in res] == ["Box.y", "Box.x"]
     end
+
+    # spec/plan.md §7.1: the consistent initialization of a coupled node with
+    # two algebraic operators (the refusal fixture dae-initialize-two-operators
+    # with other `initialize` methods): picard, converged.rel_change and a
+    # scale naming a variable are refused at their keys, and an omitted
+    # linsolve resolves to dense_lu.
+    @testset "the initialize of a DAE with two algebraic operators (§7.1)" begin
+        src = joinpath(CONF, "plans", "refusals", "dae-initialize-two-operators")
+        dir = mktempdir()
+        cp(joinpath(src, "model.esm"), joinpath(dir, "model.esm"))
+        base = JSON.parsefile(joinpath(src, "run.json"))
+        function plan_with(ini)
+            rc = deepcopy(base)
+            rc["schedule"]["initialize"] = ini
+            write(joinpath(dir, "run.json"), JSON.json(rc))
+            return EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        end
+        refused(ini) = try
+            plan_with(ini)
+            nothing
+        catch e
+            e isa PlannerRefusal || rethrow()
+            (e.code, e.at)
+        end
+        @test refused(Dict("picard" => Dict("freeze" => ["Box.y"]))) == ("unsupported_dae_initialize", "/schedule/initialize/picard")
+        @test refused(Dict("newton" => Dict(), "converged" => Dict("rel_change" => "Box.y", "tol" => 1.0e-6))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/converged/rel_change")
+        @test refused(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0, "Box.y" => "Box.k"))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/scale/Box.y")
+        @test refused(Dict("newton" => Dict(), "linsolve" => Dict("sparse_block_lu" => Dict()))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/linsolve")
+        d = plan_with(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0)))
+        @test JSON.parse(EarthSciIntegrator.plan_json(d))["schedule"]["initialize"]["linsolve"] == Dict("dense_lu" => Dict())
+    end
 end

@@ -895,8 +895,14 @@ function resolve_leaf(ctx, n::SNode, stiff)
     end
     haskey(spec, "bind_dt") && (out["bind_dt"] = Dict{String, Any}(String(k) => v for (k, v) in spec["bind_dt"]))
     if dae
-        op = ctx.ops[first(node_algebraic_ops(ctx, n))]
-        out["initialize"] = resolve_method(ctx, get(spec, "initialize", DEFAULT_INITIALIZE), op)
+        algs = node_algebraic_ops(ctx, n)
+        meth = get(spec, "initialize", DEFAULT_INITIALIZE)
+        # With several algebraic operators no one operator's structure
+        # describes the initialization's system: "auto" is dense_lu (§7.1).
+        if length(algs) > 1 && get(meth, "linsolve", "auto") == "auto"
+            meth = merge(Dict{String, Any}(meth), Dict{String, Any}("linsolve" => "dense_lu"))
+        end
+        out["initialize"] = resolve_method(ctx, meth, ctx.ops[first(algs)])
     end
     return out
 end

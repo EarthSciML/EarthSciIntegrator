@@ -1,0 +1,44 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "operators": {
+    "decay": {
+      "select": {
+        "terms": [
+          "Box"
+        ]
+      }
+    },
+    "first": {
+      "select": {
+        "terms": [
+          "Box.residual[1]"
+        ]
+      }
+    },
+    "second": {
+      "select": {
+        "terms": [
+          "Box.residual[2]"
+        ]
+      }
+    }
+  },
+  "step": {
+    "dt": 0.1
+  },
+  "schedule": {
+    "coupled": [
+      "decay",
+      "first",
+      "second"
+    ],
+    "alg": "Rodas4",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "initialize": {
+      "newton": {},
+      "linsolve": "block_lu"
+    }
+  }
+}

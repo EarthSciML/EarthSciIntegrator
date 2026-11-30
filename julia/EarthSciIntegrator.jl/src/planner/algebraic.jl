@@ -548,6 +548,46 @@ function node_methods(n)
     return haskey(n.spec, "initialize") ? [(n.spec["initialize"], "initialize")] : Tuple{Any, String}[]
 end
 
+"""The method name of a written `linsolve` (a string or a one-key object), or `nothing`."""
+linsolve_name(ls) = ls isa AbstractString ? String(ls) : ls isa AbstractDict && length(ls) == 1 ? String(first(keys(ls))) : nothing
+
+"""
+    check_dae_initialize(ctx, n)
+
+`unsupported_dae_initialize` (rule 16): the consistent initialization of a
+`coupled` node with two or more algebraic operators solves their unknowns
+together, but the frozen documents (spec/plan.md §6.5) and the block
+structure (§5.4) are per operator, so an `initialize` that needs them is
+not specified: `picard`, `converged.rel_change`, a `scale` that names a
+variable, or a block `linsolve`, checked in that order.
+"""
+function check_dae_initialize(ctx, n)
+    length(node_algebraic_ops(ctx, n)) > 1 || return
+    ini = get(n.spec, "initialize", nothing)
+    ini isa AbstractDict || return
+    why = "the consistent initialization of coupled node $(n.id), which holds more than one algebraic operator, "
+    haskey(ini, "picard") && refuse(
+        "unsupported_dae_initialize", nptr(n, "initialize", "picard"),
+        why * "uses picard, whose frozen documents are per operator (spec/plan.md §6.5)"
+    )
+    haskey(get(ini, "converged", Dict{String, Any}()), "rel_change") && refuse(
+        "unsupported_dae_initialize", nptr(n, "initialize", "converged", "rel_change"),
+        why * "tests converged.rel_change, whose observed the per-operator frozen documents give (spec/plan.md §6.5)"
+    )
+    sc = get(ini, "scale", Dict{String, Any}())
+    for z in sort!(String.(collect(keys(sc))))
+        sc[z] isa AbstractString && refuse(
+            "unsupported_dae_initialize", nptr(n, "initialize", "scale", z),
+            why * "scales $z by the variable $(sc[z]); a referenced scale is read from one operator's documents"
+        )
+    end
+    linsolve_name(get(ini, "linsolve", "auto")) in ("block_lu", "sparse_block_lu") && refuse(
+        "unsupported_dae_initialize", nptr(n, "initialize", "linsolve"),
+        why * "asks for a block linsolve; the block structure is per operator (spec/plan.md §5.4)"
+    )
+    return
+end
+
 """
     check_algebraic_schedule(ctx, nodes)
 
@@ -613,6 +653,7 @@ function check_algebraic_schedule(ctx, nodes)
                 "coupled node $(n.id) is an index-1 DAE with the bounded unknown $z; a complementarity DAE is not specified"
             )
         end
+        check_dae_initialize(ctx, n)
     end
     for n in nodes, (meth, key) in node_methods(n)
         get(meth, "linesearch", "none") == "strong_wolfe" && refuse(

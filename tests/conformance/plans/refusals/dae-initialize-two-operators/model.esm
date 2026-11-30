@@ -1,0 +1,80 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "two_algebraic_operators",
+    "description": "An index-1 DAE whose two algebraic equations are two operators of one coupled node: x' = -y - w, 0 = x - y, 0 = 2x - w."
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "x": {
+          "type": "unknown",
+          "default": 1.0
+        },
+        "y": {
+          "type": "unknown",
+          "default": 1.0
+        },
+        "w": {
+          "type": "unknown",
+          "default": 2.0
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "x"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "-",
+                "args": [
+                  "y"
+                ]
+              },
+              "w"
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              "y",
+              "x"
+            ]
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              "w",
+              {
+                "op": "*",
+                "args": [
+                  2,
+                  "x"
+                ]
+              }
+            ]
+          },
+          "rhs": 0.0
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

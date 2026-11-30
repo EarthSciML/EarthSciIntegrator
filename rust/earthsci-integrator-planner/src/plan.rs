@@ -1186,7 +1186,8 @@ impl Planned {
             if !crate::algebraic::is_solving(n, &self.operators) {
                 continue;
             }
-            let o = crate::algebraic::node_algebraic_ops(n, &self.operators)[0].clone();
+            let algs = crate::algebraic::node_algebraic_ops(n, &self.operators);
+            let o = algs[0].clone();
             let (meth, solve) = match &n.kind {
                 Kind::Solve => (n.value["method"].clone(), true),
                 _ => (
@@ -1199,6 +1200,10 @@ impl Planned {
             };
             let ls = match meth.get("linsolve").filter(|v| v.as_str() != Some("auto")) {
                 Some(g) => strategy::linsolve_object(g),
+                // With several algebraic operators no one operator's
+                // structure describes the initialization's system: "auto" is
+                // dense_lu (§7.1).
+                None if algs.len() > 1 => json!({"dense_lu": {}}),
                 None => {
                     let st = &self.structures[&o];
                     match (&self.operators[&o].locality.class, &st.block) {

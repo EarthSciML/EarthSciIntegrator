@@ -610,6 +610,7 @@ pub fn check_schedule(
                 format!("coupled node {} is an index-1 DAE with the bounded unknown {z}; a complementarity DAE is not specified", n.id()),
             ));
         }
+        check_dae_initialize(n, ops)?;
     }
     for n in &nodes {
         for (meth, key) in node_methods(n) {
@@ -1109,6 +1110,79 @@ fn canonical_pairing(sn: &SolvingNode, diag: &[Vec<usize>]) -> Option<Vec<usize>
         }
     }
     Some(pair)
+}
+
+/// The method name of a written `linsolve` (a string or a one-key object).
+fn linsolve_name(ls: &Value) -> Option<&str> {
+    match ls {
+        Value::String(s) => Some(s),
+        Value::Object(m) if m.len() == 1 => m.keys().next().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// `unsupported_dae_initialize` (rule 16): the consistent initialization of
+/// a `coupled` node with two or more algebraic operators solves their
+/// unknowns together, but the frozen documents (spec/plan.md §6.5) and the
+/// block structure (§5.4) are per operator, so an `initialize` that needs
+/// them is not specified: `picard`, `converged.rel_change`, a `scale` that
+/// names a variable, or a block `linsolve`, checked in that order.
+fn check_dae_initialize(n: &Node, ops: &BTreeMap<String, Operator>) -> Result<()> {
+    if node_algebraic_ops(n, ops).len() < 2 {
+        return Ok(());
+    }
+    let Some(ini) = n.value.get("initialize").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let at = n.key_ptr("initialize");
+    let why = format!(
+        "the consistent initialization of coupled node {}, which holds more than one algebraic operator, ",
+        n.id()
+    );
+    if ini.contains_key("picard") {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&at, "picard"),
+            format!(
+                "{why}uses picard, whose frozen documents are per operator (spec/plan.md §6.5)"
+            ),
+        ));
+    }
+    if ini
+        .get("converged")
+        .and_then(Value::as_object)
+        .is_some_and(|c| c.contains_key("rel_change"))
+    {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&ptr(&at, "converged"), "rel_change"),
+            format!("{why}tests converged.rel_change, whose observed the per-operator frozen documents give (spec/plan.md §6.5)"),
+        ));
+    }
+    if let Some(sc) = ini.get("scale").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = sc.keys().collect();
+        keys.sort();
+        for z in keys {
+            if let Some(v) = sc[z].as_str() {
+                return Err(refuse(
+                    codes::UNSUPPORTED_DAE_INITIALIZE,
+                    ptr(&ptr(&at, "scale"), z),
+                    format!("{why}scales {z} by the variable {v}; a referenced scale is read from one operator's documents"),
+                ));
+            }
+        }
+    }
+    if matches!(
+        ini.get("linsolve").and_then(linsolve_name),
+        Some("block_lu" | "sparse_block_lu")
+    ) {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&at, "linsolve"),
+            format!("{why}asks for a block linsolve; the block structure is per operator (spec/plan.md §5.4)"),
+        ));
+    }
+    Ok(())
 }
 
 /// §5.9.6's uniqueness test on the alternating graph: vertices `0..nr` the
