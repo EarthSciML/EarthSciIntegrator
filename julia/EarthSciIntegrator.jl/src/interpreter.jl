@@ -640,7 +640,7 @@ function scope_checkpoint(run::Run)
     return out
 end
 
-"""A rerun or replay from the tape: refused for a run with a scoped leaf, whose tape holds no steps (M4, spec/partitioning.md §11)."""
+"""A replay from the tape: refused for a run with a scoped leaf, whose tape holds no steps (M4, spec/partitioning.md §11)."""
 function check_unscoped(run::Run)
     for (id, l) in run.leaves
         l.scope === nothing || throw(
@@ -656,15 +656,30 @@ end
 Re-run macro step `k` forward from its checkpoint with the controllers on
 (restored from the checkpoint), into a fresh tape. Under D10 this reproduces
 the original step sequence and end state bitwise (spec/adjoint.md §7.4).
+
+A `dt_scope` `cell` or `shard` leaf resumes from the checkpoint's part for it
+([`scope_saved`](@ref), [`restore!`](@ref)): each unit's controller state
+and, under `shard`, the composition and the re-sharding signal, so the rerun
+re-shards exactly as the run did (spec/partitioning.md §6.2, §11). The run's
+own scope states are put back afterwards.
 """
 function rerun_macro(run::Run, k::Integer)
-    check_unscoped(run)
     cp = run.checkpoints[k + 1]
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ForwardMode(tape, ctrls))
-    u = advance!(run, ctx, run.root, copy(cp.u), ta, tb)
+    held = scope_checkpoint(run)
+    for (id, saved) in cp.units
+        restore!(run.leaves[id].scope, saved)
+    end
+    u = try
+        advance!(run, ctx, run.root, copy(cp.u), ta, tb)
+    finally
+        for (id, saved) in held
+            restore!(run.leaves[id].scope, saved)
+        end
+    end
     push!(tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
     return u, tape, ctrls
 end

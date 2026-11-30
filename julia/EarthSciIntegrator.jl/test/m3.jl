@@ -43,8 +43,8 @@ function m3_run_config(case, variant)
     return rc
 end
 
-"""Plan the case's run config for `variant`, build it on the variant's threads and run it."""
-function m3_run(case, variant; whole_state = false)
+"""Plan the case's run config for `variant` and build it on the variant's threads."""
+function m3_build(case, variant; whole_state = false)
     id = case["id"]
     rc = m3_run_config(case, variant)
     text = JSON.json(rc)
@@ -58,18 +58,24 @@ function m3_run(case, variant; whole_state = false)
         plandir; saveat = case["saveat"], tspan = case["tspan"], model = rc["model"], cache = M3_CACHE,
         cache_root = joinpath(M3_PLANS, "data-cache"), threads = get(variant, "threads", 1), whole_state
     )
+    return run, pp
+end
+
+"""Plan the case's run config for `variant`, build it on the variant's threads and run it."""
+function m3_run(case, variant; whole_state = false)
+    run, pp = m3_build(case, variant; whole_state)
     forward!(run)
     return run, pp
 end
 
 """Every leaf record of the run's tape, as what the invariance check compares: steps, counts, per-cell counts, per-shard records, return code."""
-unit_records(run) = [
-    (
-        r.path, reinterpret(UInt64, Float64[x for s in r.steps for x in s]), r.accepted, r.rejected, r.retcode, r.cells,
-        r.shards === nothing ? nothing :
-            [(s.cells, reinterpret(UInt64, Float64[x for st in s.steps for x in st]), s.accepted, s.rejected) for s in r.shards],
-    ) for r in run.tape.records if r isa LeafRecord
-]
+unit_records(run) = [unit_record(r) for r in run.tape.records if r isa LeafRecord]
+unit_record(r::LeafRecord) = (
+    r.path, reinterpret(UInt64, Float64[x for s in r.steps for x in s]), r.accepted, r.rejected, r.retcode, r.cells,
+    r.shards === nothing ? nothing :
+        [(s.cells, reinterpret(UInt64, Float64[x for st in s.steps for x in st]), s.accepted, s.rejected) for s in r.shards],
+    r.failed_unit,
+)
 
 """Whether two runs are the same bit for bit (spec/partitioning.md §9.1); a reason when not."""
 function bitwise_diff(a, b)
@@ -313,26 +319,34 @@ end
         # J[j] * (1 + sin(ωt + φ i)) NO2 - k NO O3, as photostationary_cells.
         photo = op("*", ix("Photo.J", "j"), op("+", 1, op("sin", op("+", op("*", "Photo.omega", "t"), op("*", 0.7, "i")))), ix("NO2", "i", "j"))
         loss = op("*", "k", ix("NO", "i", "j"), ix("O3", "i", "j"))
-        rate(sign) = Dict("op" => "faq", "args" => Any[], "output_idx" => Any["i", "j"], "ranges" => xy,
-            "expr" => sign > 0 ? op("-", photo, loss) : op("-", loss, photo))
+        rate(sign) = Dict(
+            "op" => "faq", "args" => Any[], "output_idx" => Any["i", "j"], "ranges" => xy,
+            "expr" => sign > 0 ? op("-", photo, loss) : op("-", loss, photo)
+        )
         st(d) = Dict("type" => "unknown", "shape" => ["x", "y"], "default" => d)
         model = Dict(
             "esm" => "1.3.0", "metadata" => Dict("name" => "second_set"),
             "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 4)),
-            "models" => Dict("Photo" => Dict(
-                "variables" => Dict(
-                    "NO2" => st(10), "NO" => st(5), "O3" => st(40), "J" => Dict("type" => "unknown", "shape" => ["y"]),
-                    "j0" => Dict("type" => "parameter", "default" => 0.01), "k" => Dict("type" => "parameter", "default" => 0.00044),
-                    "omega" => Dict("type" => "parameter", "default" => 0.0017453292519943296),
-                ),
-                "equations" => Any[
-                    Dict("lhs" => "J", "rhs" => Dict("op" => "faq", "args" => Any[], "output_idx" => Any["j"],
-                        "ranges" => Dict("j" => Dict("from" => "y")), "expr" => op("*", "j0", op("^", 2.0, "j")))),
-                    Dict("lhs" => Dict("op" => "D", "args" => Any["NO2"], "wrt" => "t"), "rhs" => rate(-1)),
-                    Dict("lhs" => Dict("op" => "D", "args" => Any["NO"], "wrt" => "t"), "rhs" => rate(1)),
-                    Dict("lhs" => Dict("op" => "D", "args" => Any["O3"], "wrt" => "t"), "rhs" => rate(1)),
-                ],
-            )),
+            "models" => Dict(
+                "Photo" => Dict(
+                    "variables" => Dict(
+                        "NO2" => st(10), "NO" => st(5), "O3" => st(40), "J" => Dict("type" => "unknown", "shape" => ["y"]),
+                        "j0" => Dict("type" => "parameter", "default" => 0.01), "k" => Dict("type" => "parameter", "default" => 0.00044),
+                        "omega" => Dict("type" => "parameter", "default" => 0.0017453292519943296),
+                    ),
+                    "equations" => Any[
+                        Dict(
+                            "lhs" => "J", "rhs" => Dict(
+                                "op" => "faq", "args" => Any[], "output_idx" => Any["j"],
+                                "ranges" => Dict("j" => Dict("from" => "y")), "expr" => op("*", "j0", op("^", 2.0, "j"))
+                            )
+                        ),
+                        Dict("lhs" => Dict("op" => "D", "args" => Any["NO2"], "wrt" => "t"), "rhs" => rate(-1)),
+                        Dict("lhs" => Dict("op" => "D", "args" => Any["NO"], "wrt" => "t"), "rhs" => rate(1)),
+                        Dict("lhs" => Dict("op" => "D", "args" => Any["O3"], "wrt" => "t"), "rhs" => rate(1)),
+                    ],
+                )
+            ),
         )
         mkpath(M3_PLANS)
         mpath = joinpath(M3_PLANS, "second_set.esm")
@@ -423,4 +437,186 @@ end
         EarthSciIntegrator.restore!(s, saved[3])
         @test s.signal == saved[3].signal && s.shards == saved[3].shards && s.macro_step == saved[3].macro_step
     end
+end
+
+"""Every unit's controller state of the scoped leaf `id`, bit for bit."""
+unit_controllers(run, id) = [
+    (reinterpret(UInt64, Float64[c.h, c.Eold, c.q11, c.q, c.pid_eps..., c.dt_factor]), c.accepted_any)
+        for c in run.leaves[id].scope.units
+]
+
+"""Run `run` forward; the exception it throws, or `nothing`."""
+function forward_catching(run)
+    try
+        forward!(run)
+        return nothing
+    catch e
+        return e
+    end
+end
+
+# spec/partitioning.md §2.3, §2.4: a failing unit changes nothing of the
+# others, and what a failing invocation leaves (its tape record, the run's
+# totals, the units' controllers, what it throws) depends on no thread count,
+# lane capacity or shard count. Every unit is integrated; the record merges
+# every unit's counts in unit order, its code the first non-success in unit
+# order; an exception a unit throws is rethrown after the merge, the first in
+# unit order. Six cells, each with dA/dt = -k (7 - i) A and
+# dB/dt = c sqrt(A - a + 10 (i - 4)²): with ForwardEuler at k Δt = 0.18,
+# cell 0 steps A below zero (DomainViolation); with a = 0.4, cell 3 takes the
+# square root of a negative number once its A falls below 0.4, which throws.
+# (The planner's samples of A are at least 0.5.)
+@testset "M3: a failing unit fails alone, the same on any threads" begin
+    pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
+    if isempty(pat) || occursin(Regex(pat), "m3.failing")
+        ix(a, s...) = Dict("op" => "index", "args" => Any[a, s...])
+        op(o, a...) = Dict("op" => o, "args" => Any[a...])
+        faq(e) = Dict("op" => "faq", "args" => Any[], "output_idx" => Any["i"], "ranges" => Dict("i" => Dict("from" => "x")), "expr" => e)
+        st(d) = Dict("type" => "unknown", "shape" => ["x"], "default" => d)
+        par(v) = Dict("type" => "parameter", "default" => v)
+        D(x) = Dict("op" => "D", "args" => Any[x], "wrt" => "t")
+        function failing_case(name, k, a, sched)
+            model = Dict(
+                "esm" => "1.3.0", "metadata" => Dict("name" => name),
+                "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 6)),
+                "models" => Dict(
+                    "F" => Dict(
+                        "variables" => Dict("A" => st(1.0), "B" => st(1.0), "k" => par(k), "a" => par(a), "c" => par(1.0e-3)),
+                        "equations" => Any[
+                            Dict("lhs" => D("A"), "rhs" => faq(op("-", 0, op("*", op("*", "k", op("-", 7, "i")), ix("A", "i"))))),
+                            Dict("lhs" => D("B"), "rhs" => faq(op("*", "c", op("sqrt", op("+", op("-", ix("A", "i"), "a"), op("*", 10, op("^", op("-", "i", 4), 2))))))),
+                        ],
+                    )
+                ),
+            )
+            mkpath(M3_PLANS)
+            mpath = joinpath(M3_PLANS, "$name.esm")
+            write(mpath, JSON.json(model))
+            rc = Dict{String, Any}(
+                "esm_integrator" => "0.1.0", "model" => mpath,
+                "operators" => Dict("cells" => Dict("select" => Dict("components" => "F"))),
+                "schedule" => merge(Dict{String, Any}("id" => "f", "leaf" => "cells", "partition" => Dict{String, Any}("shards" => 2)), sched),
+                "step" => Dict("dt" => 600, "hit" => ["output"]), "output" => Dict("saveat" => 600),
+            )
+            return Dict{String, Any}("id" => "m3.failing.$name", "run_config" => rc, "tspan" => [0.0, 3600.0], "saveat" => [600.0 * j for j in 1:6])
+        end
+        euler(scope) = Dict{String, Any}(
+            "alg" => "ForwardEuler", "dt" => 60, "control" => Dict("dt_scope" => scope),
+            "domain" => Dict("nonnegative" => "all", "on_violation" => "reject"),
+        )
+        variants(scope) = scope == "cell" ?
+            [Dict{String, Any}("lanes" => l, "threads" => t, "shards" => sh) for (l, t, sh) in ((1, 1, 1), (8, 1, 2), (3, 2, 3), (8, 3, 5), (2, 4, 6))] :
+            [Dict{String, Any}("lanes" => l, "threads" => t) for (l, t) in ((1, 1), (8, 2), (3, 3), (2, 4))]
+        # What a run leaves: the exception it threw, its return code and
+        # totals, its tape's leaf records, its outputs and the units' controllers.
+        function outcome(case, v)
+            run, _ = m3_build(case, v)
+            e = forward_catching(run)
+            ctrl = unit_controllers(run, "f")
+            return (
+                e === nothing ? nothing : typeof(e), run.retcode, run.accepted, run.rejected, run.nf, unit_records(run),
+                [(t, reinterpret(UInt64, x)) for (t, x) in run.outputs], ctrl,
+            )
+        end
+        # A non-success code in cell 0: every other cell still runs and counts.
+        for scope in ("cell", "shard")
+            case = failing_case("violation", 0.003, -100.0, euler(scope))
+            outs = [outcome(case, v) for v in variants(scope)]
+            o = outs[1]
+            @test o[1] === nothing
+            @test o[2] == "DomainViolation"
+            last = o[6][end]
+            @test last[5] == "DomainViolation"
+            @test last[8] == (scope == "cell" ? "cell 0" : "shard 0")
+            # Each of the six cells takes ten steps of 60 s, the failing one
+            # none past its first.
+            scope == "cell" && @test last[6] == ([0, 10, 10, 10, 10, 10], [0, 0, 0, 0, 0, 0])
+            for (v, x) in zip(variants(scope)[2:end], outs[2:end])
+                @test x == o
+                x == o || @info "m3.failing.violation $scope $v differs from $(variants(scope)[1])"
+            end
+        end
+        # Cell 0's code and cell 3's exception in one invocation: the
+        # exception is thrown, the same on any threads, and no record of the
+        # invocation is kept.
+        for scope in ("cell", "shard")
+            case = failing_case("violation_throw", 0.003, 0.4, euler(scope))
+            outs = [outcome(case, v) for v in variants(scope)]
+            o = outs[1]
+            @test o[1] == DomainError
+            @test isempty(o[6]) && o[3] == 0
+            for (v, x) in zip(variants(scope)[2:end], outs[2:end])
+                @test x == o
+                x == o || @info "m3.failing.violation_throw $scope $v differs from $(variants(scope)[1])"
+            end
+        end
+        # §3.2: one lane's error fails that lane only. An adaptive leaf whose
+        # cell 3 throws once its A falls below 0.4, a little after 3000 s
+        # (e^{-3k t} = 0.4 at t = 3300 s): the other cells of its
+        # lane-program calls are evaluated again alone, and every cell but
+        # cell 3 ends the invocation as with one lane per call.
+        case = failing_case("late_throw", log(2.5) / (3 * 3300), 0.4, Dict{String, Any}("alg" => "Tsit5", "control" => Dict("dt_scope" => "cell", "reltol" => 1.0e-6, "abstol" => 1.0e-9)))
+        EarthSciIntegrator.RETRIED_LANES[] = 0
+        outs = [outcome(case, v) for v in variants("cell")]
+        o = outs[1]
+        @test o[1] == DomainError
+        @test length(o[6]) == 5                   # macro steps 0-4 recorded
+        @test count(c -> !c[2], o[8]) == 0        # every cell has stepped
+        @test EarthSciIntegrator.RETRIED_LANES[] > 0
+        for (v, x) in zip(variants("cell")[2:end], outs[2:end])
+            @test x == o
+            x == o || @info "m3.failing.late_throw $v differs from $(variants("cell")[1])"
+        end
+    end
+end
+
+# spec/partitioning.md §6.2, §11: a checkpoint holds a scoped leaf's units'
+# controllers, its composition and its re-sharding signal, and a run resumed
+# from it re-shards exactly as the uninterrupted run did. Each macro step is
+# rerun from its checkpoint (in the run itself, and in a fresh run of the same
+# plan on other threads and lanes) and gives the uninterrupted run's state
+# and leaf records bit for bit, the re-sharding steps included.
+@testset "M3: a shard leaf resumed from a checkpoint re-shards exactly" begin
+    cases = JSON.parsefile(M3_CASES_FILE)["cases"]
+    case = cases[findfirst(c -> c["id"] == "m3.reseact_mini.shard", cases)]
+    pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
+    if isempty(pat) || occursin(Regex(pat), case["id"])
+        run, _ = m3_run(case, Dict{String, Any}())
+        @test run.retcode == "Success"
+        fresh, _ = m3_build(case, Dict{String, Any}("lanes" => 3, "threads" => 2))
+        append!(fresh.checkpoints, run.checkpoints)
+        K = length(run.bounds) - 1
+        bad = 0
+        for k in 0:(K - 1), r in (run, fresh)
+            u, tape, _ = EarthSciIntegrator.rerun_macro(r, k)
+            bad += reinterpret(UInt64, u) != reinterpret(UInt64, run.checkpoints[k + 2].u)
+            recs = [x for x in tape.records if x isa LeafRecord]
+            bad += isempty(recs)
+            for x in recs
+                bad += unit_record(x) != unit_record(run.tape[x.path])
+            end
+        end
+        @test bad == 0
+        # The rerun leaves the run's own scope state as it was.
+        @test EarthSciIntegrator.scope_saved(run.leaves["chem"].scope).signal == run.checkpoints[end].units["chem"].signal
+        # Without the signal the re-sharding steps compose other shards: the
+        # signal restored above is what made them agree.
+        k = 4
+        cp = run.checkpoints[k + 1]
+        sv = cp.units["chem"]
+        zeroed = merge(sv, (signal = zero(sv.signal),))
+        fresh.checkpoints[k + 1] = EarthSciIntegrator.Checkpoint(cp.index, cp.t, cp.u, cp.controllers, Dict{String, Any}("chem" => zeroed))
+        u, _, _ = EarthSciIntegrator.rerun_macro(fresh, k)
+        @test reinterpret(UInt64, u) != reinterpret(UInt64, run.checkpoints[k + 2].u)
+    end
+end
+
+# A unit's nonnegative DOFs are those of its own cells, element by element.
+@testset "M3: a unit's nonnegative DOFs" begin
+    ul = (; nonnegative = Int[])
+    mask = falses(2 * 5)              # two species over five cells
+    mask[[2, 4, 5 + 4]] .= true       # species 1 at cells 2 and 4, species 2 at cell 4
+    @test EarthSciIntegrator.unit_nonnegative!(ul, mask, [1, 4], 2, 5) == [2, 4]
+    @test EarthSciIntegrator.unit_nonnegative!(ul, mask, [2, 3, 5], 2, 5) == [1]
+    @test EarthSciIntegrator.unit_nonnegative!(ul, mask, [3], 2, 5) == Int[]
 end

@@ -58,6 +58,14 @@ struct LaneWork{W}
     du::Vector{Float64}
     P::Vector{Float64}
     cells::Matrix{Int32}
+    ts::Vector{Float64}
+end
+
+function LaneWork(lp, nu::Int, na::Int, np::Int, L::Int)
+    return LaneWork(
+        EarthSciAST.rhs_workspace(lp), zeros(nu * L), zeros(na * L), zeros(nu * L), zeros(np),
+        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L)
+    )
 end
 
 """
@@ -69,9 +77,15 @@ parameters takes (`pidx`), and where each lane block of `u` takes its value
 at a cell (`fill`, `(block offset, species, start)`: the unit's state of leaf
 species `species` when it is positive, else the model state at canonical DOF
 `start + cell - 1`, a constant of the leaf). A block with no entry (a band
-field) is zero, as in the whole-domain evaluation. Workspaces are pooled.
+field) is zero, as in the whole-domain evaluation. Workspaces are pooled,
+each of the concrete type `LaneWork{W}`.
+
+Lanes past a call's count `nb` are never read: EarthSciAST's lane program pads
+a short batch itself, each padding lane a copy of an active lane's inputs
+(the last active lane's state and cell, the first lane's time), and discards
+its outputs (spec/partitioning.md §3.1 rule 2).
 """
-struct LaneDoc{P}
+struct LaneDoc{P, W}
     lp::P
     L::Int
     pidx::Vector{Int}
@@ -79,7 +93,7 @@ struct LaneDoc{P}
     nu::Int
     na::Int
     offsets::Dict{String, Int}
-    pool::Vector{Any}
+    pool::Vector{LaneWork{W}}
     # The forcing set of a call without data, built once, so that every lane
     # takes the same set and lanes batch (§3.2); `nothing` when the program
     # reads data.
@@ -114,20 +128,33 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
         end
     end
     empty = isempty(EarthSciAST.forcing_slots(lp)) ? EarthSciAST.forcing_set(lp, Any[]) : nothing
+    # The first workspace fixes the pool's element type.
+    w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, fill, lay.n_u, lay.n_aux, offsets, Any[], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(), ReentrantLock()
+        lp, L, pidx, fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        ReentrantLock()
     )
 end
 
-function _acquire(d::LaneDoc)
-    w = lock(() -> isempty(d.pool) ? nothing : pop!(d.pool), d.lock)
+function _acquire(d::LaneDoc{P, W}) where {P, W}
+    lock(d.lock)
+    w = try
+        isempty(d.pool) ? nothing : pop!(d.pool)
+    finally
+        unlock(d.lock)
+    end
     w === nothing || return w
-    return LaneWork(
-        EarthSciAST.rhs_workspace(d.lp), zeros(d.nu * d.L), zeros(d.na * d.L), zeros(d.nu * d.L),
-        zeros(length(d.pidx)), ones(Int32, length(EarthSciAST.lane_layout(d.lp).sets), d.L)
-    )
+    return LaneWork(d.lp, d.nu, d.na, length(d.pidx), d.L)::LaneWork{W}
 end
-_release(d::LaneDoc, w) = lock(() -> push!(d.pool, w), d.lock)
+function _release(d::LaneDoc{P, W}, w::LaneWork{W}) where {P, W}
+    lock(d.lock)
+    try
+        push!(d.pool, w)
+    finally
+        unlock(d.lock)
+    end
+    return nothing
+end
 
 """
 The lane program's forcing set for a call at `t` (spec/operator-interface.md
@@ -136,10 +163,11 @@ The lane program's forcing set for a call at `t` (spec/operator-interface.md
 one set per key, built once and kept while the forcing runtime keeps its
 epochs' buffers. Without data, the document's one empty set.
 """
-function lane_forcing(d::LaneDoc, F::Union{Nothing, ForcingRuntime}, t)
+function lane_forcing(d::LaneDoc, F::Union{Nothing, ForcingRuntime}, t)::EarthSciAST.ForcingSet
     if F === nothing
-        d.empty === nothing && throw(ConfigError("a lane program reads data, but the operator has no forcing"))
-        return d.empty
+        e = d.empty
+        e === nothing && throw(ConfigError("a lane program reads data, but the operator has no forcing"))
+        return e
     end
     key = forcing_key(F, t)
     return lock(d.lock) do
@@ -164,7 +192,8 @@ end
 Evaluate document `d` at the unit's cells `cells[at + 1 : at + nb]` (`nb ≤
 d.L`), `x` the unit's state (`m` cells, species-major), `bg` the model state
 and `coords[:, c]` cell `c`'s index on each lane set; then `g(du, L)` on the
-lane-layout output. Lanes past `nb` are padding (rule 2).
+lane-layout output. Lanes past `nb` are padding, which the program fills
+(rule 2).
 """
 function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
     w = _acquire(d)
@@ -203,11 +232,12 @@ per canonical cell the entries `(block offset of J_k, row species, column
 species)` in the whole-domain operator's point order (points outside the
 leaf dropped, as the leaf's `jac!` drops them).
 """
-struct LaneOps{R, J}
-    op::PlannedOperator
+struct LaneOps{O, R, J, T}
+    op::O
+    forcing::Union{Nothing, ForcingRuntime}
     rhs::R
     jac::J
-    time::Union{Nothing, LaneDoc}
+    time::T
     rhs_out::Vector{NTuple{2, Int}}
     jac_out::Vector{Vector{NTuple{3, Int}}}
     time_out::Vector{NTuple{2, Int}}
@@ -281,7 +311,7 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
             coords[d, c] = I[d]
         end
     end
-    return LaneOps(op, rhs, jac, time, rhs_out, jac_out, time_out, coords)
+    return LaneOps(op, op.forcing, rhs, jac, time, rhs_out, jac_out, time_out, coords)
 end
 
 function _lane_loop(f, d::LaneDoc, cells)
@@ -300,7 +330,7 @@ function lane_rhs!(lo::LaneOps, out, cells, x, bg, p, t)
     m = length(cells)
     d = lo.rhs
     _lane_loop(d, cells) do at, nb
-        lane_eval(d, lo.op.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
+        lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
             @inbounds for (off, i) in lo.rhs_out, l in 1:nb
                 out[(i - 1) * m + at + l] += du[off * L + l]
             end
@@ -315,7 +345,7 @@ function lane_ft!(lo::LaneOps, out, cells, x, bg, p, t)
     d === nothing && return out
     m = length(cells)
     _lane_loop(d, cells) do at, nb
-        lane_eval(d, lo.op.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
+        lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
             @inbounds for (off, i) in lo.time_out, l in 1:nb
                 out[(i - 1) * m + at + l] += du[off * L + l]
             end
@@ -329,7 +359,7 @@ function lane_jac!(lo::LaneOps, out, cells, x, bg, p, t)
     m = length(cells)
     d = lo.jac
     _lane_loop(d, cells) do at, nb
-        lane_eval(d, lo.op.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
+        lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
             for l in 1:nb
                 k = at + l
                 for (off, i, j) in lo.jac_out[cells[k]]
@@ -344,23 +374,19 @@ end
 # ---------------------------------------------------------------------------
 # The lane pool's rendezvous (spec/partitioning.md §3.2; U19)
 
-"""One cell's evaluation of one document, posted by the lane integrating the cell."""
-struct LaneRequest
-    lo::LaneOps
-    doc::LaneDoc
-    cell::Int
-    u::Vector{Float64}        # the lane's `u` column, block by block
-    P::Vector{Float64}
-    t::Float64
-    fs::EarthSciAST.ForcingSet
-end
-
 """
 The largest number of distinct times one lane-program call of a pool has
 served in this process: how the tests see that cells at different times share
 a call (U19).
 """
 const MIXED_TIME_LANES = Threads.Atomic{Int}(0)
+
+"""
+The number of lanes of a pool whose batched call threw and that were then
+evaluated alone, in this process: how the tests see that one lane's error is
+retried lane by lane.
+"""
+const RETRIED_LANES = Threads.Atomic{Int}(0)
 
 """
 The largest number of distinct Julia threads the executor tasks of one scoped
@@ -378,24 +404,50 @@ active lane has posted one, the evaluations are served together, one
 lane-program call per document, forcing set and parameter vector (in chunks
 of the capacity), each lane at its own time. A lane that has no more cells
 leaves the pool.
+
+A lane's request lives in the lane's own slots, reused by every evaluation it
+posts: the document (served behind a function barrier, [`eval_group!`](@ref)),
+the leaf's cell coordinates, the cell, its time, forcing set, `u` column and
+parameters, and the output column it gets back.
 """
 mutable struct Batcher
     cond::Threads.Condition
     active::Int
-    pending::Vector{Tuple{Int, LaneRequest}}
+    pending::Vector{Int}        # the lanes whose requests wait
+    spare::Vector{Int}          # an empty vector `pending` is swapped with
+    # Per lane: `nothing` while its request waits, `true` when served, or the
+    # exception its evaluation threw.
     done::Vector{Any}
+    doc::Vector{Any}
+    coords::Vector{Matrix{Int32}}
+    cell::Vector{Int}
+    t::Vector{Float64}
+    fs::Vector{Union{Nothing, EarthSciAST.ForcingSet}}
+    u::Vector{Vector{Float64}}
+    P::Vector{Vector{Float64}}
+    out::Vector{Vector{Float64}}
+    # Scratch of `serve!`: each pending request's group, and one group's lanes.
+    gid::Vector{Int}
+    members::Vector{Int}
 end
-Batcher(lanes::Int) = Batcher(Threads.Condition(), lanes, Tuple{Int, LaneRequest}[], Any[nothing for _ in 1:lanes])
+Batcher(lanes::Int) = Batcher(
+    Threads.Condition(), lanes, Int[], Int[], Any[nothing for _ in 1:lanes], Any[nothing for _ in 1:lanes],
+    [Matrix{Int32}(undef, 0, 0) for _ in 1:lanes], zeros(Int, lanes), zeros(lanes),
+    Union{Nothing, EarthSciAST.ForcingSet}[nothing for _ in 1:lanes], [Float64[] for _ in 1:lanes],
+    [Float64[] for _ in 1:lanes], [Float64[] for _ in 1:lanes], Int[], Int[]
+)
 
-function submit!(b::Batcher, lane::Int, r::LaneRequest)
-    return lock(b.cond) do
-        push!(b.pending, (lane, r))
+"""Post lane `lane`'s request (in the lane's slots) and wait for it to be served; the lane's output column."""
+function submit!(b::Batcher, lane::Int)
+    lock(b.cond)
+    return try
+        push!(b.pending, lane)
         while true
             res = b.done[lane]
             if res !== nothing
                 b.done[lane] = nothing
                 res isa Exception && throw(res)
-                return res::Vector{Float64}
+                return b.out[lane]
             end
             if !isempty(b.pending) && length(b.pending) == b.active
                 serve!(b)
@@ -404,6 +456,8 @@ function submit!(b::Batcher, lane::Int, r::LaneRequest)
             end
             wait(b.cond)
         end
+    finally
+        unlock(b.cond)
     end
 end
 
@@ -417,74 +471,142 @@ function leave!(b::Batcher)
     return nothing
 end
 
+"""Serve every pending request: one group per document, forcing set and parameter vector, the groups in order of their first lane."""
 function serve!(b::Batcher)
-    pending = sort!(b.pending; by = first)
-    b.pending = Tuple{Int, LaneRequest}[]
-    groups = Vector{Vector{Int}}()
-    for (k, (_, r)) in enumerate(pending)
-        g = findfirst(g -> (q = pending[g[1]][2]; q.doc === r.doc && q.fs === r.fs && bitwise_same(q.P, r.P)), groups)
-        g === nothing ? push!(groups, [k]) : push!(groups[g], k)
-    end
-    for g in groups
-        reqs = [pending[k][2] for k in g]
-        Threads.atomic_max!(MIXED_TIME_LANES, length(unique(reinterpret(UInt64, r.t) for r in reqs)))
-        res = try
-            eval_requests(reqs)
-        catch e
-            e isa InterruptException && rethrow()
-            e
+    pending = sort!(b.pending)
+    b.pending, b.spare = b.spare, pending
+    n = length(pending)
+    gid = fill!(resize!(b.gid, n), 0)
+    ng = 0
+    for k in 1:n
+        gid[k] == 0 || continue
+        ng += 1
+        gid[k] = ng
+        lk = pending[k]
+        for j in (k + 1):n
+            lj = pending[j]
+            if gid[j] == 0 && b.doc[lj] === b.doc[lk] && b.fs[lj] === b.fs[lk] && bitwise_same(b.P[lj], b.P[lk])
+                gid[j] = ng
+            end
         end
-        for (j, k) in enumerate(g)
-            b.done[pending[k][1]] = res isa Exception ? res : res[j]
+    end
+    members = b.members
+    for g in 1:ng
+        empty!(members)
+        for k in 1:n
+            gid[k] == g && push!(members, pending[k])
+        end
+        serve_group!(b, members)
+    end
+    empty!(pending)
+    return nothing
+end
+
+function serve_group!(b::Batcher, lanes::Vector{Int})
+    Threads.atomic_max!(MIXED_TIME_LANES, _distinct_times(b, lanes))
+    d = b.doc[lanes[1]]
+    try
+        eval_group!(b, d, lanes)
+        for lane in lanes
+            b.done[lane] = true
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        # One lane's error must fail that lane only: each lane of the group
+        # is evaluated again alone, and fails only if its own call does
+        # (spec/partitioning.md §2.3: a cell's result depends only on its own
+        # inputs). A lane alone is the same program at the same inputs, so a
+        # lane that succeeds takes the value it would have taken in the batch
+        # (§3.1 rule 4).
+        length(lanes) > 1 && Threads.atomic_add!(RETRIED_LANES, length(lanes))
+        for lane in lanes
+            b.done[lane] = try
+                eval_group!(b, d, lane:lane)
+                true
+            catch e1
+                e1 isa InterruptException && rethrow()
+                e1
+            end
         end
     end
     return nothing
 end
 
-"""Evaluate one group of requests (one document, forcing set and parameters), `L` lanes per call, each at its own time; each request's output column."""
-function eval_requests(reqs::Vector{LaneRequest})
-    d, lo = reqs[1].doc, reqs[1].lo
+"""The number of distinct times (bit patterns) among the requests of `lanes`."""
+function _distinct_times(b::Batcher, lanes)
+    n = 0
+    for (j, l) in enumerate(lanes)
+        t = reinterpret(UInt64, b.t[l])
+        any(i -> reinterpret(UInt64, b.t[lanes[i]]) == t, 1:(j - 1)) || (n += 1)
+    end
+    return n
+end
+
+"""
+    eval_group!(b, d, lanes)
+
+Evaluate the requests of `lanes` (one document `d`, forcing set and
+parameters), `d.L` lanes per call, each at its own time, into each lane's
+output column. A function barrier: everything below is concretely typed.
+"""
+function eval_group!(b::Batcher, d::LaneDoc, lanes::AbstractVector{Int})
     w = _acquire(d)
     try
-        L = d.L
-        out = Vector{Vector{Float64}}()
-        ts = zeros(L)
-        for c0 in 1:L:length(reqs)
-            chunk = reqs[c0:min(c0 + L - 1, end)]
-            nb = length(chunk)
-            fill!(w.u, 0.0)
-            for (l, r) in enumerate(chunk)
-                for e in 1:d.nu
-                    w.u[(e - 1) * L + l] = r.u[e]
-                end
-                for row in axes(lo.coords, 1)
-                    w.cells[row, l] = lo.coords[row, r.cell]
-                end
-                ts[l] = r.t
-            end
-            EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, chunk[1].P, view(ts, 1:nb), chunk[1].fs, w.cells, nb)
+        L, nu = d.L, d.nu
+        n = length(lanes)
+        c0 = 0
+        while c0 < n
+            nb = min(L, n - c0)
             for l in 1:nb
-                push!(out, Float64[w.du[(e - 1) * L + l] for e in 1:d.nu])
+                lane = lanes[c0 + l]
+                u = b.u[lane]
+                @inbounds for e in 1:nu
+                    w.u[(e - 1) * L + l] = u[e]
+                end
+                coords, cell = b.coords[lane], b.cell[lane]
+                @inbounds for row in axes(coords, 1)
+                    w.cells[row, l] = coords[row, cell]
+                end
+                w.ts[l] = b.t[lane]
             end
+            lane1 = lanes[c0 + 1]
+            fs = b.fs[lane1]::EarthSciAST.ForcingSet
+            EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, b.P[lane1], view(w.ts, 1:nb), fs, w.cells, nb)
+            for l in 1:nb
+                out = resize!(b.out[lanes[c0 + l]], nu)
+                @inbounds for e in 1:nu
+                    out[e] = w.du[(e - 1) * L + l]
+                end
+            end
+            c0 += nb
         end
-        return out
     finally
         _release(d, w)
     end
+    return nothing
 end
 
-"""The request of cell `cell` (state `x`, one cell, species in leaf order) of document `d`, model state `bg`, parameters `p`, at `t`."""
-function lane_request(lo::LaneOps, d::LaneDoc, cell, x, bg, p, t)
-    u = zeros(d.nu)
-    for (off, i, start) in d.fill
+"""Post cell `cell`'s request (state `x`, one cell, species in leaf order) of document `d`, model state `bg`, parameters `p`, at `t`; its output column."""
+function lane_submit!(lo::LaneOps, d::LaneDoc, b::Batcher, lane::Int, cell, x, bg, p, t)
+    u = resize!(b.u[lane], d.nu)
+    fill!(u, 0.0)
+    @inbounds for (off, i, start) in d.fill
         u[off + 1] = i > 0 ? Float64(x[i]) : bg[start + cell - 1]
     end
-    P = Float64[p[j] for j in d.pidx]
-    return LaneRequest(lo, d, cell, u, P, Float64(t), lane_forcing(d, lo.op.forcing, t))
+    P = resize!(b.P[lane], length(d.pidx))
+    @inbounds for j in eachindex(d.pidx)
+        P[j] = p[d.pidx[j]]
+    end
+    b.doc[lane] = d
+    b.coords[lane] = lo.coords
+    b.cell[lane] = cell
+    b.t[lane] = Float64(t)
+    b.fs[lane] = lane_forcing(d, lo.forcing, t)
+    return submit!(b, lane)
 end
 
 function pooled_rhs!(lo::LaneOps, b::Batcher, lane, out, cell, x, bg, p, t)
-    du = submit!(b, lane, lane_request(lo, lo.rhs, cell, x, bg, p, t))
+    du = lane_submit!(lo, lo.rhs, b, lane, cell, x, bg, p, t)
     for (off, i) in lo.rhs_out
         out[i] += du[off + 1]
     end
@@ -492,8 +614,9 @@ function pooled_rhs!(lo::LaneOps, b::Batcher, lane, out, cell, x, bg, p, t)
 end
 
 function pooled_ft!(lo::LaneOps, b::Batcher, lane, out, cell, x, bg, p, t)
-    lo.time === nothing && return out
-    du = submit!(b, lane, lane_request(lo, lo.time, cell, x, bg, p, t))
+    d = lo.time
+    d === nothing && return out
+    du = lane_submit!(lo, d, b, lane, cell, x, bg, p, t)
     for (off, i) in lo.time_out
         out[i] += du[off + 1]
     end
@@ -501,7 +624,7 @@ function pooled_ft!(lo::LaneOps, b::Batcher, lane, out, cell, x, bg, p, t)
 end
 
 function pooled_jac!(lo::LaneOps, b::Batcher, lane, out, cell, x, bg, p, t)
-    du = submit!(b, lane, lane_request(lo, lo.jac, cell, x, bg, p, t))
+    du = lane_submit!(lo, lo.jac, b, lane, cell, x, bg, p, t)
     for (off, i, j) in lo.jac_out[cell]
         addentry!(out, i, j, du[off + 1])
     end
@@ -584,7 +707,8 @@ end
 
 function rhs!(o::UnitOperator, out, x, p, t)
     tg = o.target
-    o.lanes === nothing || tg.batch === nothing || return pooled_rhs!(o.lanes, tg.batch..., out, tg.cells[1], x, tg.bg, p, t)
+    bt = tg.batch
+    o.lanes === nothing || bt === nothing || return pooled_rhs!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
     o.lanes === nothing || return lane_rhs!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     return _whole!((fo, y) -> rhs!(o.base, fo, y, p, t), o, out, x)
 end
@@ -592,14 +716,16 @@ end
 function ft!(o::UnitOperator, out, x, p, t)
     depends_on_t(o) || return out
     tg = o.target
-    o.lanes === nothing || tg.batch === nothing || return pooled_ft!(o.lanes, tg.batch..., out, tg.cells[1], x, tg.bg, p, t)
+    bt = tg.batch
+    o.lanes === nothing || bt === nothing || return pooled_ft!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
     o.lanes === nothing || return lane_ft!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     return _whole!((fo, y) -> ft!(o.base, fo, y, p, t), o, out, x)
 end
 
 function jac!(o::UnitOperator, out, x, p, t)
     tg = o.target
-    o.lanes === nothing || tg.batch === nothing || return pooled_jac!(o.lanes, tg.batch..., out, tg.cells[1], x, tg.bg, p, t)
+    bt = tg.batch
+    o.lanes === nothing || bt === nothing || return pooled_jac!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
     o.lanes === nothing || return lane_jac!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     y = _leaf_vector(o, x)
     S = BlockJacobian{Float64}(o.ncells, o.n)
@@ -737,7 +863,8 @@ A leaf over a unit of `m` cells of the scoped leaf `leaf`: its operators
 ([`UnitOperator`](@ref)) over the unit's state, `block_diagonal` storage of
 `m` cells, the leaf's tolerances, domain and method at the unit's DOFs, and
 an IMEX leaf's parts over the same unit operators. Under `shard`, its
-tolerances carry the unit's [`CellRatios`](@ref) (§6.2).
+tolerances carry the unit's [`CellRatios`](@ref) (§6.2). Its nonnegative DOFs
+are set per unit by [`unit_nonnegative!`](@ref).
 """
 function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
     n, nc = s.n, s.ncells
@@ -759,7 +886,9 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         abstol = Float64[leaf.tol.abstol[(i - 1) * nc + 1] for i in 1:n for _ in 1:m]
         tol = Tolerances(leaf.tol.reltol, abstol, collect(1:(n * m)), s.kind === :shard ? CellRatios(m) : nothing)
     end
-    nonneg = sort!(unique!(Int[(div(j - 1, nc)) * m + k for j in leaf.nonnegative for k in 1:m]))
+    # The unit's nonnegative DOFs depend on its cells: [`unit_nonnegative!`](@ref)
+    # sets them per unit.
+    nonneg = Int[]
     ul = LeafNode(
         leaf.id, leaf.opnames, OperatorSum(ops), leaf.tab, leaf.method, leaf.dt, tol, leaf.dt0, leaf.dtmin, leaf.dtmax,
         leaf.controller, leaf.maxiters, nonneg, leaf.on_violation, leaf.bindings, leaf.linsolve, leaf.check_stages, nothing,
@@ -790,10 +919,29 @@ function unit_clone(ul::LeafNode)
     end
     c = LeafNode(
         ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,
-        ul.maxiters, ul.nonnegative, ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
+        ul.maxiters, copy(ul.nonnegative), ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
         ul.scope
     )
     return c, target
+end
+
+"""
+    unit_nonnegative!(ul, nonneg, cells, n, nc)
+
+Set unit leaf `ul`'s nonnegative DOFs to those of its cells `cells`: unit DOF
+`(i, k)` (species `i`, the unit's `k`-th cell) is nonnegative exactly when
+the leaf's DOF of species `i` at cell `cells[k]` is (`nonneg`, a mask over the
+leaf's `n * nc` DOFs), in ascending order.
+"""
+function unit_nonnegative!(ul, nonneg::BitVector, cells::Vector{Int}, n::Int, nc::Int)
+    v = ul.nonnegative
+    empty!(v)
+    any(nonneg) || return v
+    m = length(cells)
+    for i in 1:n, (k, c) in enumerate(cells)
+        nonneg[(i - 1) * nc + c] && push!(v, (i - 1) * m + k)
+    end
+    return v
 end
 
 """The planned operator under a leaf's operator (`LeafOperator` or `PlannedOperator`), or `nothing`."""
@@ -801,21 +949,26 @@ _planned(o::PlannedOperator) = o
 _planned(o::LeafOperator) = o.op
 _planned(o) = nothing
 
-"""The lane programs of a scoped leaf's operators, built on first use; `nothing` when one operator is not a plan's."""
+"""
+The lane programs of a scoped leaf's operators, built on first use, by
+operator: `nothing` for an operator that is not a plan's (a hand-written one),
+which its unit operator evaluates over the leaf's whole state. `false` when no
+operator is a plan's.
+"""
 function scope_lanes!(leaf::LeafNode, s::ScopeState, pnames, tspan)
     s.whole_state && return nothing
     return lock(s.lock) do
         s.lanes === nothing || return s.lanes
         planned = [_planned(o) for o in leaf.ops.ops]
-        any(isnothing, planned) && return (s.lanes = false)
-        L = first(planned).layout
+        all(isnothing, planned) && return (s.lanes = false)
+        L = something(planned...).layout
         dofs = leaf.state === nothing ? collect(1:length(L.names)) : leaf.state.dofs
         species = String[]
         for x in sort!(collect(keys(L.offset)))
             o = L.offset[x]
             any(d -> o < d <= o + prod(L.extents[x]; init = 1), dofs) && push!(species, x)
         end
-        s.lanes = [lane_ops(op, species, s.capacity, pnames, tspan) for op in planned]
+        s.lanes = Any[op === nothing ? nothing : lane_ops(op, species, s.capacity, pnames, tspan) for op in planned]
     end
 end
 
@@ -853,6 +1006,13 @@ the model state at its start being `bg`, in macro step `k`: every unit
 integrated by [`leaf_forward`](@ref) on the executor threads, then merged
 (spec/partitioning.md §2.3, §2.4): the state, the counts summed, the first
 non-success in unit order, the per-cell or per-shard records of §11.
+
+Every unit is integrated, whatever another unit's outcome, so what the merge
+sees never depends on the thread count or the order of work: a unit that
+ends with a non-success code is merged like any other (its counts and
+records, in unit order), and the invocation's code is the first non-success
+in unit order. A unit whose integration throws contributes nothing to the
+merge; after the merge, the first such exception in unit order is rethrown.
 """
 function scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
@@ -883,6 +1043,9 @@ function scoped_forward(
     lanes = scope_lanes!(leaf, s, pnames, tspan)
     lanes === false && (lanes = nothing)
     make_resident!(leaf, ta, tb)
+    # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
+    nnmask = falses(n * nc)
+    nnmask[leaf.nonnegative] .= true
     results = Any[nothing for _ in units]
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
@@ -919,6 +1082,7 @@ function scoped_forward(
             target.xbg = x
             target.bg = bg
             target.batch = batch
+            unit_nonnegative!(ul, nnmask, cells, n, nc)
             xu = Float64[x[(sp - 1) * nc + c] for sp in 1:n for c in cells]
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
@@ -934,10 +1098,10 @@ function scoped_forward(
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
                 e isa InterruptException && rethrow()
-                # The unit's failure; the executor takes no more units.
+                # The unit's failure; the executor goes on with the next unit,
+                # so every unit runs whatever the threads (see above).
                 UnitFailure(e)
             end
-            results[i] isa UnitFailure && break
         end
         return nothing
     end
@@ -968,17 +1132,16 @@ function scoped_forward(
     acc, rej = Int[], Int[]
     shard_recs = ShardRecord[]
     failed = nothing
+    thrown = nothing
     # Clips by step index (numbered within each unit), as the leaf's 0-based
     # state-vector indices (spec/tape.md §2).
     clips = Dict{Int, Set{Int}}()
     for (i, cells) in enumerate(units)
         res = results[i]
-        # The first failure in unit order, a thrown error or a non-success
-        # code: an error is rethrown as itself unless an earlier unit's code
-        # is already the invocation's failure, so what is thrown does not
-        # depend on the thread count. A unit not run follows a failure.
-        if res === nothing || res isa UnitFailure
-            failed === nothing && res isa UnitFailure && throw(res.e)
+        # A unit that threw: the first in unit order is rethrown after the
+        # merge. (Every unit ran: a failure outside the units was thrown above.)
+        if res isa UnitFailure
+            thrown === nothing && (thrown = res.e)
             continue
         end
         out, cs, sig = res
@@ -1033,5 +1196,6 @@ function scoped_forward(
     for step in sort!(collect(keys(clips)))
         push!(rec.clips, step => sort!(collect(clips[step])))
     end
+    thrown === nothing || throw(thrown)
     return LeafOutcome(xnew, rec, nf, interior, 0.0)
 end
