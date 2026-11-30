@@ -406,6 +406,8 @@ impl<T: Scalar> ScopePlan<T> {
             bound_work: Default::default(),
             scope: None,
             unit: None,
+            // A DAE is a coupled node, which is always global.
+            dae: None,
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),

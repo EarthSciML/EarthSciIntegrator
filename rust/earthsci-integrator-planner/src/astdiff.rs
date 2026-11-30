@@ -72,7 +72,7 @@ pub fn bands(sv: &SysView) -> Result<Vec<JacEntry>, BandError> {
 }
 
 /// The time-derivative band list of the view `sv` (`wrt = time`,
-/// esm-jacobian-spec §4.2), in EarthSciASTDiff's order (spec/plan.md §6.4).
+/// esm-jacobian-spec §4.2), in EarthSciASTDiff's order (spec/plan.md §6.7).
 pub fn time_bands(sv: &SysView) -> Result<Vec<JacEntry>, BandError> {
     earthsci_astdiff::jacobian_bands_view(sv, Wrt::Time, None)
 }

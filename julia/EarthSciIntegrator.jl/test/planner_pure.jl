@@ -180,8 +180,9 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
             [BandEntry("h", "q", [(1, 8), (1, 3)], Union{String, Int}["i", "j"], Any["i", "j", 1])],
             shapes2, ax, sizes
         ) == (:column, nothing)
-        # An "other" axis (neither horizontal nor vertical) covered: global.
-        @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["n"]))[1] === :global
+        # An "other" axis (neither horizontal nor vertical) covered: it lies
+        # inside the cell, so the class is kept (D123, amending D82).
+        @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["n"]))[1] === :pointwise
         @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["m"])) ==
             (:pointwise, nothing)
     end
@@ -257,9 +258,10 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         # A declared face set pairs with its cell axis: face k + 1 from cell k is offset +1, column.
         @test classify_bands([mz(true)], shapes, ax, sizes) == (:column, nothing)
         @test classify_bands([mz(false)], shapes, ax, sizes) == (:column, nothing)
-        # Undeclared, lev_nodes is an other axis: covered by an ordinary band (global),
-        # nothing for an argument band (read whole).
-        @test classify_bands([mz(false)], shapes, noax, sizes)[1] === :global
+        # Undeclared, lev_nodes is an other index set, which lies inside a cell
+        # (D123; `likely_face_set` warns about it, D105): an ordinary band covering
+        # it keeps the class, and an argument band's reach on it is nothing.
+        @test classify_bands([mz(false)], shapes, noax, sizes)[1] === :pointwise
         @test classify_bands([mz(true)], shapes, noax, sizes) == (:pointwise, nothing)
         # An argument band's dimensions on other axes reach nothing; the others still do.
         F = argument_band(BandEntry("m", "F", r3, ijk, Any[Dict{String, Any}("op" => "+", "args" => Any["i", "j"])]), "m")

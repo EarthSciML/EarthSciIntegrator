@@ -606,7 +606,7 @@ fn forcing_refusals() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// §5.5.3, §6.4, D102: chem reads a two-record forcing blended in time, so
+/// §5.5.3, §6.7, D102: chem reads a two-record forcing blended in time, so
 /// it depends on t. "auto" resolves its stiff pointwise leaf to a Rosenbrock
 /// method, and the plan carries chem's time-derivative document, its
 /// `time_bands`, but no `time_band_model` check, which the Rust planner does

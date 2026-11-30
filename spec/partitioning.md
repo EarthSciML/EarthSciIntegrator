@@ -191,7 +191,7 @@ Each runtime's own tests also check rule 4 of §3.1 on `reseact_mini`'s planned 
 
 ### 9.4 Planner fixtures
 
-Planner fixture `reseact_mini` (spec/plan.md §9) covers the plan keys of §10 and the time-derivative document (spec/plan.md §6.4). Refusal fixtures: `dt-scope-stencil` (`dt_scope: cell` on the transport leaf; `dt_scope_not_local`), `dt-scope-bind-dt` (`cell` on a leaf with a `bind_dt: "leaf"` parameter; `dt_scope_bind_dt`), `dt-scope-column` (`cell` on a column leaf; `unsupported_dt_scope`). Goldens are written by the Julia planner (spec/plan.md §9).
+Planner fixture `reseact_mini` (spec/plan.md §9) covers the plan keys of §10 and the time-derivative document (spec/plan.md §6.7). Refusal fixtures: `dt-scope-stencil` (`dt_scope: cell` on the transport leaf; `dt_scope_not_local`), `dt-scope-bind-dt` (`cell` on a leaf with a `bind_dt: "leaf"` parameter; `dt_scope_bind_dt`), `dt-scope-column` (`cell` on a column leaf; `unsupported_dt_scope`). Goldens are written by the Julia planner (spec/plan.md §9).
 
 ### 9.5 The M3 gate's agreement when step sequences differ (D108)
 

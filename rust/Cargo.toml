@@ -21,26 +21,11 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.2.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.2.0" }
 
-# Unreleased dependencies, pinned by git revision until they are released.
-# EarthSciAST: the fork branch m3-lane-second-set (5b4218714), which is
-# m3-gate-lanes-combined (a8593d2c0) plus a Julia lane fix. That branch is
-# draft EarthSciAST#801 (m3-gate-lane-and-ic-fixes) on upstream main, which
-# carries #781 (a time per lane, U19), #780 (an array faq read at the lane's
-# own cell) and #784 (nested reference calls), none of them in a release
-# after 0.15.0, with the lane-speed drafts #809 (Julia) and #816 (Rust)
-# merged on it. #801 seeds the initial state from a primed provider's record
-# and builds lane programs over a makearray region that covers part of a
-# lane set (a surface-only coefficient); #809 and #816 make a lane call's
-# work proportional to its lanes, not to the domain; the Rust lane gather keeps
-# one primed slab per live forcing set (draft EarthSciAST#825's fix,
-# cherry-picked), so a pool straddling a forcing refresh does not redo the
-# domain-wide forcing copies on every serve.
-# EarthSciASTDiff: the fork branch named-steps-joins (f8d2f8b4), draft
-# EarthSciASTDiff#87 on upstream main: each time-dependent observed's
-# derivative in t written once as a named companion observed (reseact's
-# chemistry time-derivative document is 1.7 MB instead of 68.8 MB), named
-# intermediates on every axis, narrow regions as makearray regions,
-# differentiating joins and a chosen parameter set. Drop both pins when the releases are out (spec/plan.md §0.2).
+# Unreleased dependency, pinned by git revision until it is released.
+# EarthSciASTDiff: upstream main (b5aa67e4b): the named-steps stack (#82-#85),
+# per-cell blocks over caller-named cell axes (#86), named steps on every axis
+# with differentiating joins and a chosen parameter set (#87), and an
+# earthsci-ast requirement that admits 0.16. Drop the pin when the release is
+# out (spec/plan.md §0.2).
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "5b421871486ec9663e62d19c14c03770a6e9b223" }
-earthsci-astdiff = { git = "https://github.com/ctessum-claude/EarthSciASTDiff.git", rev = "f8d2f8b4ee0267c3a6151024b47bc2f0024f8c0c" }
+earthsci-astdiff = { git = "https://github.com/EarthSciML/EarthSciASTDiff.git", rev = "b5aa67e4b820c1d0bfe10a7cbfe35b550e3539e2" }

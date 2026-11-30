@@ -282,7 +282,7 @@ pub fn resolve_leaf(given: &Value, facts: &LeafFacts, pointer: &str) -> Result<L
                 (Class::Pointwise, true) => {
                     row_linsolve = Some(table_linsolve(facts, pointer)?);
                     // A Rosenbrock method takes `ft` from the operators'
-                    // time-derivative documents (§6.4, D102).
+                    // time-derivative documents (§6.7, D102).
                     if facts.reltol >= 1e-3 {
                         "Rosenbrock23".into()
                     } else {

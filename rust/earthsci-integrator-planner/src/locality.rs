@@ -163,7 +163,7 @@ fn int_lit(e: &Expr) -> Option<i64> {
 /// exactly in 64-bit signed integers. An expression whose value, or any of
 /// whose sub-expressions' values, overflows is not one. A float literal is
 /// never one, even when integral.
-fn int_const(e: &Expr) -> Option<i64> {
+pub(crate) fn int_const(e: &Expr) -> Option<i64> {
     if let Some(k) = int_lit(e) {
         return Some(k);
     }
@@ -351,7 +351,9 @@ pub fn classify(
         }
     }
     let role = |s: &str| axes.role(s);
-    if covers.iter().any(|s| role(s) != Role::Vertical) {
+    // A reach over a horizontal axis is global; over an other axis it stays
+    // inside the cell's block (D123, amending D82).
+    if covers.iter().any(|s| role(s) == Role::Horizontal) {
         global = true;
     }
     let mut radius = BTreeMap::new();
@@ -532,7 +534,9 @@ mod tests {
         let class = |b: Vec<BandEntry>, a: &Axes| classify(&b, &shapes, &sizes, a).class;
         assert_eq!(class(vec![arg(mz.clone())], &ax), Class::Column);
         assert_eq!(class(vec![mz.clone()], &ax), Class::Column);
-        assert_eq!(class(vec![mz.clone()], &noax), Class::Global);
+        // Undeclared, `lev_nodes` is an other index set, which lies inside a
+        // cell (D123); `likely_face_set` warns about it (D105).
+        assert_eq!(class(vec![mz.clone()], &noax), Class::Pointwise);
         assert_eq!(class(vec![arg(mz.clone())], &noax), Class::Pointwise);
         let f = band(
             "m",
@@ -716,7 +720,7 @@ mod tests {
         }
         let b = q_band([v("i"), v("j"), e(r#"{"op":"index","args":["lvl","k"]}"#)]);
         assert_eq!(class(&[b]).class, Class::Column);
-        // A covered other axis is global.
+        // A covered other axis stays inside the cell's block (D123).
         let b = band(
             "m",
             "m",
@@ -724,7 +728,7 @@ mod tests {
             vec![name("i"), name("s")],
             vec![v("i"), v("t")],
         );
-        assert_eq!(class(&[b]).class, Class::Global);
+        assert_eq!(class(&[b]).class, Class::Pointwise);
     }
 
     #[test]

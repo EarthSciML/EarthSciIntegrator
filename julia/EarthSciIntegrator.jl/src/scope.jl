@@ -309,7 +309,7 @@ function lane_rhs!(lo::LaneOps, out, cells, x, bg, p, t)
     return out
 end
 
-"""`out += f_t` at the unit's cells (spec/plan.md §6.4)."""
+"""`out += f_t` at the unit's cells (spec/plan.md §6.7)."""
 function lane_ft!(lo::LaneOps, out, cells, x, bg, p, t)
     d = lo.time
     d === nothing && return out

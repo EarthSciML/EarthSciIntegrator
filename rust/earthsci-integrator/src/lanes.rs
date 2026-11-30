@@ -199,7 +199,7 @@ pub struct LaneOps {
     /// species, column leaf species)`. Points outside the leaf are dropped,
     /// as `jac_over` drops them.
     jac_out: Vec<Vec<(usize, usize, usize)>>,
-    /// The time-derivative document (spec/plan.md §6.4) and, per band
+    /// The time-derivative document (spec/plan.md §6.7) and, per band
     /// field, `(du lane offset, row leaf species)`.
     ft: Option<(LaneDoc, Vec<(usize, usize)>)>,
 }
@@ -423,7 +423,7 @@ impl LaneOps {
         self.ft.is_some()
     }
 
-    /// `out += f_t` at the unit's cells (spec/plan.md §6.4).
+    /// `out += f_t` at the unit's cells (spec/plan.md §6.7).
     #[allow(clippy::too_many_arguments)]
     pub fn ft<T: Scalar>(
         &self,

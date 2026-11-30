@@ -863,7 +863,7 @@ pub fn band_jacobian(
     })
 }
 
-/// `f_t` from a time-derivative document (spec/plan.md §6.4) at `(u, t)`,
+/// `f_t` from a time-derivative document (spec/plan.md §6.7) at `(u, t)`,
 /// in canonical order: band field `J_k`'s cell `f` adds into the canonical
 /// position of its row variable's cell `f` (esm-jacobian-spec §8).
 pub fn time_derivative(
