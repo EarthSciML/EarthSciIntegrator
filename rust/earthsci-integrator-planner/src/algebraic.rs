@@ -610,6 +610,7 @@ pub fn check_schedule(
                 format!("coupled node {} is an index-1 DAE with the bounded unknown {z}; a complementarity DAE is not specified", n.id()),
             ));
         }
+        check_dae_initialize(n, ops)?;
     }
     for n in &nodes {
         for (meth, key) in node_methods(n) {
@@ -1111,53 +1112,135 @@ fn canonical_pairing(sn: &SolvingNode, diag: &[Vec<usize>]) -> Option<Vec<usize>
     Some(pair)
 }
 
-fn alternating_cycle(sn: &SolvingNode, diag: &[Vec<usize>], pair: &[usize]) -> Option<Vec<usize>> {
-    let nr = sn.residuals.len();
-    let mut partner = vec![0; sn.unknowns.len()];
-    for (k, &j) in pair.iter().enumerate() {
-        partner[j] = k;
+/// The method name of a written `linsolve` (a string or a one-key object).
+fn linsolve_name(ls: &Value) -> Option<&str> {
+    match ls {
+        Value::String(s) => Some(s),
+        Value::Object(m) if m.len() == 1 => m.keys().next().map(String::as_str),
+        _ => None,
     }
-    let succ = |v: usize| -> Vec<usize> {
-        if v < nr {
-            diag[v]
-                .iter()
-                .filter(|&&j| j != pair[v])
-                .map(|&j| nr + j)
-                .collect()
-        } else {
-            vec![partner[v - nr]]
-        }
+}
+
+/// `unsupported_dae_initialize` (rule 16): the consistent initialization of
+/// a `coupled` node with two or more algebraic operators solves their
+/// unknowns together, but the frozen documents (spec/plan.md §6.5) and the
+/// block structure (§5.4) are per operator, so an `initialize` that needs
+/// them is not specified: `picard`, `converged.rel_change`, a `scale` that
+/// names a variable, or a block `linsolve`, checked in that order.
+fn check_dae_initialize(n: &Node, ops: &BTreeMap<String, Operator>) -> Result<()> {
+    if node_algebraic_ops(n, ops).len() < 2 {
+        return Ok(());
+    }
+    let Some(ini) = n.value.get("initialize").and_then(Value::as_object) else {
+        return Ok(());
     };
-    let mut state = vec![0u8; nr + sn.unknowns.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    fn dfs(
-        v: usize,
-        succ: &dyn Fn(usize) -> Vec<usize>,
-        state: &mut Vec<u8>,
-        stack: &mut Vec<usize>,
-    ) -> Option<Vec<usize>> {
-        state[v] = 1;
-        stack.push(v);
-        for w in succ(v) {
-            if state[w] == 1 {
-                let i = stack.iter().position(|&x| x == w).unwrap_or(0);
-                return Some(stack[i..].to_vec());
+    let at = n.key_ptr("initialize");
+    let why = format!(
+        "the consistent initialization of coupled node {}, which holds more than one algebraic operator, ",
+        n.id()
+    );
+    if ini.contains_key("picard") {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&at, "picard"),
+            format!(
+                "{why}uses picard, whose frozen documents are per operator (spec/plan.md §6.5)"
+            ),
+        ));
+    }
+    if ini
+        .get("converged")
+        .and_then(Value::as_object)
+        .is_some_and(|c| c.contains_key("rel_change"))
+    {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&ptr(&at, "converged"), "rel_change"),
+            format!("{why}tests converged.rel_change, whose observed the per-operator frozen documents give (spec/plan.md §6.5)"),
+        ));
+    }
+    if let Some(sc) = ini.get("scale").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = sc.keys().collect();
+        keys.sort();
+        for z in keys {
+            if let Some(v) = sc[z].as_str() {
+                return Err(refuse(
+                    codes::UNSUPPORTED_DAE_INITIALIZE,
+                    ptr(&ptr(&at, "scale"), z),
+                    format!("{why}scales {z} by the variable {v}; a referenced scale is read from one operator's documents"),
+                ));
             }
-            if state[w] == 0 {
-                if let Some(c) = dfs(w, succ, state, stack) {
-                    return Some(c);
+        }
+    }
+    if matches!(
+        ini.get("linsolve").and_then(linsolve_name),
+        Some("block_lu" | "sparse_block_lu")
+    ) {
+        return Err(refuse(
+            codes::UNSUPPORTED_DAE_INITIALIZE,
+            ptr(&at, "linsolve"),
+            format!("{why}asks for a block linsolve; the block structure is per operator (spec/plan.md §5.4)"),
+        ));
+    }
+    Ok(())
+}
+
+/// §5.9.6's uniqueness test on the alternating graph: vertices `0..nr` the
+/// residual blocks and `nr + j` the unknown blocks, arcs from each residual
+/// block to every diagonal partner it is not paired with and from each
+/// unknown block to its paired residual block. The first unknown block `j`,
+/// in index (code-point) order, that is bounded (`bounded[j]`) and lies in a
+/// strongly connected component of more than one vertex, that is on some
+/// alternating cycle, with that component's vertices in increasing order;
+/// `None` when there is none.
+pub fn ambiguous_bounded(
+    nr: usize,
+    diag: &[Vec<usize>],
+    pair: &[usize],
+    bounded: &[bool],
+) -> Option<(usize, Vec<usize>)> {
+    let nz = bounded.len();
+    let n = nr + nz;
+    let mut partner: Vec<Option<usize>> = vec![None; nz];
+    for (k, &j) in pair.iter().enumerate() {
+        partner[j] = Some(k);
+    }
+    let mut succ = vec![Vec::new(); n];
+    let mut pred = vec![Vec::new(); n];
+    for k in 0..nr {
+        for &j in &diag[k] {
+            if j != pair[k] {
+                succ[k].push(nr + j);
+                pred[nr + j].push(k);
+            }
+        }
+    }
+    for (j, k) in partner.iter().enumerate() {
+        if let Some(k) = *k {
+            succ[nr + j].push(k);
+            pred[k].push(nr + j);
+        }
+    }
+    let reach = |v: usize, nbr: &[Vec<usize>]| -> Vec<bool> {
+        let mut seen = vec![false; n];
+        seen[v] = true;
+        let mut stack = vec![v];
+        while let Some(x) = stack.pop() {
+            for &w in &nbr[x] {
+                if !seen[w] {
+                    seen[w] = true;
+                    stack.push(w);
                 }
             }
         }
-        stack.pop();
-        state[v] = 2;
-        None
-    }
-    for k in 0..nr {
-        if state[k] == 0 {
-            if let Some(c) = dfs(k, &succ, &mut state, &mut stack) {
-                return Some(c);
-            }
+        seen
+    };
+    for j in (0..nz).filter(|&j| bounded[j]) {
+        let f = reach(nr + j, &succ);
+        let b = reach(nr + j, &pred);
+        let comp: Vec<usize> = (0..n).filter(|&v| f[v] && b[v]).collect();
+        if comp.len() > 1 {
+            return Some((j, comp));
         }
     }
     None
@@ -1175,28 +1258,24 @@ pub fn pair_node(info: &ModelInfo, sn: &SolvingNode) -> Result<Vec<String>> {
             format!("node {} has no diagonal pairing of its residuals with its unknowns; an element-level matching is not yet specified (spec/plan.md §5.9.5)", sn.node.id()),
         )
     })?;
-    if let Some(cyc) = alternating_cycle(sn, &diag, &pair) {
-        let nr = sn.residuals.len();
-        if cyc
+    let nr = sn.residuals.len();
+    let bounded: Vec<bool> = sn.unknowns.iter().map(|z| is_bounded(info, z)).collect();
+    if let Some((j, comp)) = ambiguous_bounded(nr, &diag, &pair, &bounded) {
+        let blocks: Vec<&str> = comp
             .iter()
-            .any(|&v| v >= nr && is_bounded(info, &sn.unknowns[v - nr]))
-        {
-            let blocks: Vec<&str> = cyc
-                .iter()
-                .map(|&v| {
-                    if v < nr {
-                        sn.residuals[v].id.as_str()
-                    } else {
-                        sn.unknowns[v - nr].as_str()
-                    }
-                })
-                .collect();
-            return Err(refuse(
-                codes::SOLVE_PAIRING_AMBIGUOUS,
-                at,
-                format!("node {} can pair its residuals with its bounded unknowns more than one way (around {}), and the pairing decides the complementarity conditions (spec/plan.md §5.9.6)", sn.node.id(), blocks.join(", ")),
-            ));
-        }
+            .map(|&v| {
+                if v < nr {
+                    sn.residuals[v].id.as_str()
+                } else {
+                    sn.unknowns[v - nr].as_str()
+                }
+            })
+            .collect();
+        return Err(refuse(
+            codes::SOLVE_PAIRING_AMBIGUOUS,
+            at,
+            format!("node {} can pair its residuals with its bounded unknowns more than one way: the bounded unknown {} lies on an alternating cycle among {}, and the pairing decides the complementarity conditions (spec/plan.md §5.9.6)", sn.node.id(), sn.unknowns[j], blocks.join(", ")),
+        ));
     }
     Ok(pair.into_iter().map(|j| sn.unknowns[j].clone()).collect())
 }
@@ -1482,5 +1561,44 @@ pub fn rename_refs(models: &mut Value, ren: &BTreeMap<String, String>) {
                 rename_refs(subs, ren);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ambiguous_bounded;
+
+    /// §5.9.6: every alternating cycle is examined, not only the first a
+    /// search meets.
+    #[test]
+    fn pairing_uniqueness_every_cycle() {
+        // Residuals 0, 1 pair with the unbounded a, b; residuals 2, 3 with
+        // the bounded c, d.
+        let diag = vec![vec![0, 1], vec![0, 1], vec![2, 3], vec![2, 3]];
+        let pair = [1, 0, 3, 2];
+        assert_eq!(
+            ambiguous_bounded(4, &diag, &pair, &[false, false, true, true]),
+            Some((2, vec![2, 3, 6, 7]))
+        );
+        assert_eq!(
+            ambiguous_bounded(4, &diag, &pair, &[false, true, false, true]),
+            Some((1, vec![0, 1, 4, 5]))
+        );
+        assert_eq!(ambiguous_bounded(4, &diag, &pair, &[false; 4]), None);
+        // A unique pairing.
+        assert_eq!(
+            ambiguous_bounded(2, &[vec![0], vec![1]], &[0, 1], &[true, true]),
+            None
+        );
+        // A bounded block outside the cycle.
+        let diag = vec![vec![0, 1], vec![0, 1], vec![2]];
+        assert_eq!(
+            ambiguous_bounded(3, &diag, &[0, 1, 2], &[false, false, true]),
+            None
+        );
+        assert_eq!(
+            ambiguous_bounded(3, &diag, &[0, 1, 2], &[true, false, true]),
+            Some((0, vec![0, 1, 3, 4]))
+        );
     }
 }

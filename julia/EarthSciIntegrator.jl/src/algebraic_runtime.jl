@@ -627,13 +627,18 @@ A solve with its `recover` ladder (§15.7) and, at convergence, the active set
 unknowns (`revert_warm_start`).
 """
 function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "")
-    # Referenced bounds and scales are evaluated once per invocation (D125).
-    obs = observed_values(info, _with_z(u, info.dofs, warm), p, t)
-    l, h = bound_values(info, p, obs)
-    d = scale_values(info, m, p, pnames, obs, id)
-    any(i -> l[i] > h[i], eachindex(l)) && throw(
-        ConfigError("solve: the lower bound of $(info.names[findfirst(i -> l[i] > h[i], eachindex(l))]) exceeds its upper bound")
-    )
+    # Referenced bounds and scales are evaluated once per invocation (D125),
+    # and again from the scaled parameters after a scale_param action (§15.7).
+    function box(pv)
+        obs = observed_values(info, _with_z(u, info.dofs, warm), pv, t)
+        l, h = bound_values(info, pv, obs)
+        d = scale_values(info, m, pv, pnames, obs, id)
+        any(i -> l[i] > h[i], eachindex(l)) && throw(
+            ConfigError("solve: the lower bound of $(info.names[findfirst(i -> l[i] > h[i], eachindex(l))]) exceeds its upper bound")
+        )
+        return l, h, d
+    end
+    l, h, d = box(p)
     actions = String[]
     z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d)
     pp = copy(p)
@@ -649,6 +654,7 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
             for _ in 1:Int(get(a, "max", 1))
                 ok && break
                 pp[i] *= Float64(a["by"])
+                l, h, d = box(pp)
                 push!(actions, "scale_param")
                 z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d)
             end
@@ -823,7 +829,9 @@ function dae_info(spec::AbstractDict, prob::ToyProblem, id, names, leafstate)
     any(i -> any(!isnothing, i.lower) || any(!isnothing, i.upper), infos) &&
         throw(ConfigError("coupled node $id: a bounded unknown in a DAE is not specified (unsupported_dae_bounds)"))
     # One algebraic operator's frozen documents serve a picard or rel_change
-    # initialization (spec/plan.md §6.5), and its blocks a block_lu one.
+    # initialization (spec/plan.md §6.5), and its blocks a block_lu one; with
+    # two or more the planner refuses an initialize that needs them
+    # (unsupported_dae_initialize, spec/plan.md §7.1).
     one = length(infos) == 1
     info = AlgebraicInfo(
         dofs, znames, Any[nothing for _ in dofs], Any[nothing for _ in dofs], one ? only(infos).frozen : nothing,
@@ -960,7 +968,8 @@ with the active set `held` (`up`: at the upper bound): one transposed solve
 with `g_z`'s held rows the identity's gives `−μ_I` and `b̄_A`; `λₙ` is `λ`
 with the unknowns' cotangents zeroed (the warm start is not differentiated)
 and `−g_uᵀμ` added on the other states, `p̄` gains `−g_pᵀμ` (times `s`, the
-recorded scale of each parameter) and each referenced bound's cotangent.
+recorded scale of each parameter) and each referenced bound's cotangent (times `s`
+likewise, since a bound is read at the scaled parameters).
 """
 function solve_adjoint(ops, info::AlgebraicInfo, u, z, p, t, held, up, λ, p̄; s = nothing)
     dofs = info.dofs
@@ -1000,7 +1009,8 @@ function solve_adjoint(ops, info::AlgebraicInfo, u, z, p, t, held, up, λ, p̄; 
         b = up[i] ? info.upper[i] : info.lower[i]
         b === nothing && throw(ReplayMismatchError("solve adjoint: $(info.names[i]) is recorded at a bound it does not have"))
         if b[1] === :param
-            p̄[b[2]] += ν[i]
+            # A bound read at a scaled parameter (§15.7) carries its factor.
+            p̄[b[2]] += s === nothing ? ν[i] : ν[i] * s[b[2]]
         elseif b[1] === :obs
             Fz = info.frozen
             fl === nothing && (fl = zeros(Fz.nf))
@@ -1010,9 +1020,11 @@ function solve_adjoint(ops, info::AlgebraicInfo, u, z, p, t, held, up, λ, p̄; 
     end
     if fl !== nothing
         xf = frozen_state_vector(info.frozen, x)
+        pf = zeros(length(p̄))
         for P in info.fvjp
-            product!(P, p̄, xf, p, t, fl)
+            product!(P, pf, xf, p, t, fl)
         end
+        s === nothing ? (p̄ .+= pf) : (p̄ .+= pf .* s)
     end
     return λn
 end

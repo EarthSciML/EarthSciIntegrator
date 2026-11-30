@@ -692,3 +692,100 @@ fn report_names_the_built_versions() {
     }
     assert_eq!(p.report["version"], env!("CARGO_PKG_VERSION"));
 }
+
+/// §5.9.4: a residual's probe state takes the shape of its first candidate
+/// (Box.x over `a`), and the bands' row and column indices are the
+/// residual's cell names (`_r1`), not index-set names, so a second
+/// candidate of the same extents over another set (Box.y over `b`) is a
+/// diagonal partner too. Kuhn's search then gives residual 1 Box.y.
+#[test]
+fn diagonal_pairs_on_differently_named_index_sets() {
+    let idx = |v: &str| json!({"op": "index", "args": [v, "c"]});
+    let cell = |e: Value| json!({"lhs": {"op": "faq", "output_idx": ["c"], "args": [], "ranges": {"c": {"from": "a"}}, "expr": e}, "rhs": 0.0});
+    let model = json!({
+        "esm": "2.1.0", "metadata": {"name": "two_sets"},
+        "index_sets": {"a": {"kind": "interval", "size": 2}, "b": {"kind": "interval", "size": 2}},
+        "models": {"Box": {
+            "variables": {
+                "x": {"type": "unknown", "shape": ["a"], "default": 0.0},
+                "y": {"type": "unknown", "shape": ["b"], "default": 0.0}
+            },
+            "equations": [
+                cell(json!({"op": "-", "args": [{"op": "+", "args": [idx("x"), idx("y")]}, 1]})),
+                cell(json!({"op": "-", "args": [idx("x"), {"op": "*", "args": [2, idx("y")]}]}))
+            ]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {"box": {"select": {"components": "Box"}}},
+        "schedule": {"solve": "box", "unknowns": ["Box.x", "Box.y"], "method": {"newton": {}}}
+    });
+    let p = run("two_index_sets", Some(&model), rc).unwrap();
+    let res = &p.plan_json()["operators"]["box"]["residuals"];
+    let got: Vec<&str> = res
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["unknown"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, ["Box.y", "Box.x"]);
+}
+
+/// spec/plan.md §7.1: the consistent initialization of a coupled node with
+/// two algebraic operators (the refusal fixture dae-initialize-two-operators
+/// with other `initialize` methods): `picard`, `converged.rel_change` and a
+/// `scale` naming a variable are refused at their keys, and an omitted
+/// `linsolve` resolves to dense_lu.
+#[test]
+fn dae_initialize_two_operators() {
+    let src = conformance().join("plans/refusals/dae-initialize-two-operators");
+    let model: Value =
+        serde_json::from_slice(&std::fs::read(src.join("model.esm")).unwrap()).unwrap();
+    let base: Value =
+        serde_json::from_slice(&std::fs::read(src.join("run.json")).unwrap()).unwrap();
+    let with = |ini: Value| {
+        let mut rc = base.clone();
+        rc["schedule"]["initialize"] = ini;
+        rc
+    };
+    for (case, ini, at) in [
+        (
+            "dae_init_picard",
+            json!({"picard": {"freeze": ["Box.y"]}}),
+            "/schedule/initialize/picard",
+        ),
+        (
+            "dae_init_rel_change",
+            json!({"newton": {}, "converged": {"rel_change": "Box.y", "tol": 1e-6}}),
+            "/schedule/initialize/converged/rel_change",
+        ),
+        (
+            "dae_init_scale",
+            json!({"newton": {}, "scale": {"Box.w": 2.0, "Box.y": "Box.k"}}),
+            "/schedule/initialize/scale/Box.y",
+        ),
+        (
+            "dae_init_sparse_block_lu",
+            json!({"newton": {}, "linsolve": {"sparse_block_lu": {}}}),
+            "/schedule/initialize/linsolve",
+        ),
+    ] {
+        assert_eq!(
+            refused(case, Some(&model), with(ini)),
+            (codes::UNSUPPORTED_DAE_INITIALIZE, at.to_string()),
+            "{case}"
+        );
+    }
+    let p = run(
+        "dae_init_auto",
+        Some(&model),
+        with(json!({"newton": {}, "scale": {"Box.w": 2.0}})),
+    )
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["initialize"]["linsolve"],
+        json!({"dense_lu": {}})
+    );
+}

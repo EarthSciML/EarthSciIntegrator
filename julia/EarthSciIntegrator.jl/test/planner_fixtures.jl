@@ -1188,4 +1188,83 @@ const PLAN_FILES = String[]
         @test v["c"]["default"] === 0.0
         @test v["k"]["default"] === nothing
     end
+
+    # §5.9.4: a residual's probe state takes the shape of its first
+    # candidate (Box.x over `a`), and the bands' row and column indices are
+    # the residual's cell names (`_r1`), not index-set names, so a second
+    # candidate of the same extents over another set (Box.y over `b`) is a
+    # diagonal partner too. Kuhn's search then gives residual 1 Box.y
+    # (residual 2 takes Box.x, which it can pair with only through it).
+    @testset "diagonal pairs with candidates on differently named index sets (§5.9.4)" begin
+        dir = mktempdir()
+        idx(v) = Dict("op" => "index", "args" => [v, "c"])
+        cell(e) = Dict(
+            "lhs" => Dict("op" => "faq", "output_idx" => ["c"], "args" => [], "ranges" => Dict("c" => Dict("from" => "a")), "expr" => e),
+            "rhs" => 0.0
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "two_sets"),
+            "index_sets" => Dict("a" => Dict("kind" => "interval", "size" => 2), "b" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "x" => Dict("type" => "unknown", "shape" => ["a"], "default" => 0.0),
+                        "y" => Dict("type" => "unknown", "shape" => ["b"], "default" => 0.0)
+                    ),
+                    "equations" => [
+                        cell(Dict("op" => "-", "args" => [Dict("op" => "+", "args" => [idx("x"), idx("y")]), 1])),
+                        cell(Dict("op" => "-", "args" => [idx("x"), Dict("op" => "*", "args" => [2, idx("y")])])),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(
+            joinpath(dir, "run.json"), JSON.json(
+                Dict(
+                    "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => 1),
+                    "operators" => Dict("box" => Dict("select" => Dict("components" => "Box"))),
+                    "schedule" => Dict("solve" => "box", "unknowns" => ["Box.x", "Box.y"], "method" => Dict("newton" => Dict()))
+                )
+            )
+        )
+        d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        res = JSON.parse(EarthSciIntegrator.plan_json(d))["operators"]["box"]["residuals"]
+        @test [r["unknown"] for r in res] == ["Box.y", "Box.x"]
+    end
+
+    # spec/plan.md §7.1: the consistent initialization of a coupled node with
+    # two algebraic operators (the refusal fixture dae-initialize-two-operators
+    # with other `initialize` methods): picard, converged.rel_change and a
+    # scale naming a variable are refused at their keys, and an omitted
+    # linsolve resolves to dense_lu.
+    @testset "the initialize of a DAE with two algebraic operators (§7.1)" begin
+        src = joinpath(CONF, "plans", "refusals", "dae-initialize-two-operators")
+        dir = mktempdir()
+        cp(joinpath(src, "model.esm"), joinpath(dir, "model.esm"))
+        base = JSON.parsefile(joinpath(src, "run.json"))
+        function plan_with(ini)
+            rc = deepcopy(base)
+            rc["schedule"]["initialize"] = ini
+            write(joinpath(dir, "run.json"), JSON.json(rc))
+            return EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        end
+        refused(ini) = try
+            plan_with(ini)
+            nothing
+        catch e
+            e isa PlannerRefusal || rethrow()
+            (e.code, e.at)
+        end
+        @test refused(Dict("picard" => Dict("freeze" => ["Box.y"]))) == ("unsupported_dae_initialize", "/schedule/initialize/picard")
+        @test refused(Dict("newton" => Dict(), "converged" => Dict("rel_change" => "Box.y", "tol" => 1.0e-6))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/converged/rel_change")
+        @test refused(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0, "Box.y" => "Box.k"))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/scale/Box.y")
+        @test refused(Dict("newton" => Dict(), "linsolve" => Dict("sparse_block_lu" => Dict()))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/linsolve")
+        d = plan_with(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0)))
+        @test JSON.parse(EarthSciIntegrator.plan_json(d))["schedule"]["initialize"]["linsolve"] == Dict("dense_lu" => Dict())
+    end
 end

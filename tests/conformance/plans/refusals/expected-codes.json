@@ -47,6 +47,10 @@
     "code": "bind_dt_leaf_without_dt0",
     "at": "/schedule/bind_dt"
   },
+  "dae-initialize-two-operators": {
+    "code": "unsupported_dae_initialize",
+    "at": "/schedule/initialize/linsolve"
+  },
   "dae-method-invalid": {
     "code": "dae_method_invalid",
     "at": "/schedule/alg"
@@ -160,6 +164,10 @@
     "at": "/schedule/solve"
   },
   "solve-pairing-ambiguous": {
+    "code": "solve_pairing_ambiguous",
+    "at": "/schedule"
+  },
+  "solve-pairing-ambiguous-second-cycle": {
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
   },

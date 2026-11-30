@@ -188,6 +188,37 @@ end
             @test only(g) ≈ sum([1.0, 2.0, 3.0, 4.0] ./ (1 .+ 3 .* z .^ 2)) rtol = 1.0e-12
         end
     end
+    # spec/methods.md §15.7: a scale_param action rescales a parameter, and
+    # a bound that reads it (adjoint_box's observed upper bound zcap = cap
+    # zmax) is evaluated again from the scaled value; the adjoint carries
+    # the recorded factor on the bound's cotangent.
+    @testset "scale_param re-evaluates a bound that reads the parameter" begin
+        dir = mktempdir()
+        cp(joinpath(PFIX, "adjoint_box", "model.esm"), joinpath(dir, "model.esm"))
+        rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+        rc["schedule"]["method"] = Dict(
+            "ptc" => Dict("dt0" => 1.0e-6), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 1,
+            "recover" => [Dict("scale_param" => "Box.cap", "by" => 1.5, "max" => 1), Dict("method" => Dict("newton" => Dict(), "maxiter" => 50))]
+        )
+        write(joinpath(dir, "scaled.run.json"), JSON.json(rc))
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(dir, "scaled.run.json")), out)
+        pp = AR.plan_problem(out)
+        cfg = Dict{String, Any}(
+            "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"], "step" => pp.plan["step"],
+            "adjoint" => rc["adjoint"]
+        )
+        run = AR.forward!(AR.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob))
+        @test run.retcode == "Success"
+        rec = _solve_record(run)
+        @test rec.recover == ["scale_param", "method"]
+        # z₁ at 1.5 cap zmax₁ = 0.375, not at the unscaled 0.25.
+        @test _end(run, pp, "Box.z") == [0.375, 0.0]
+        _, _, g = AR.gradient(run)
+        @test g[findfirst(==("Box.cap"), pp.prob.pnames)] ≈ 0.375 atol = 1.0e-14
+        err, D = _fd_error(run)
+        @test err <= 1.0e-6
+    end
     # The adjoint of an index-1 DAE (spec/adjoint.md §5.10, D127) with respect
     # to the initial state: ESDIRK steps with σM − J and the consistent
     # initialization as a §4.6 solve; finite differences of the frozen-tape

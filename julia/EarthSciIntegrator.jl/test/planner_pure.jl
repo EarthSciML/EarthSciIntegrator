@@ -297,4 +297,20 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         # Without a vertical axis, a model has no column terms.
         @test classify_bands([b("i", "j")], shapes, ax, sizes) == (:pointwise, nothing)
     end
+
+    @testset "pairing uniqueness: every alternating cycle (§5.9.6)" begin
+        amb = EarthSciIntegrator.ambiguous_bounded
+        # Residuals 1, 2 pair with the unbounded a, b; residuals 3, 4 with the
+        # bounded c, d. Both pairs of blocks form a cycle; the one through
+        # c and d is found whichever cycle a search meets first.
+        diag = [[1, 2], [1, 2], [3, 4], [3, 4]]
+        @test amb(4, diag, [2, 1, 4, 3], [false, false, true, true]) == (3, [3, 4, 7, 8])
+        @test amb(4, diag, [2, 1, 4, 3], [false, true, false, true]) == (2, [1, 2, 5, 6])
+        @test amb(4, diag, [2, 1, 4, 3], [false, false, false, false]) === nothing
+        # A unique pairing: no cycle, bounded or not.
+        @test amb(2, [[1], [2]], [1, 2], [true, true]) === nothing
+        # A bounded block outside the cycle (residual 3 reads only c).
+        @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [false, false, true]) === nothing
+        @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [true, false, true]) == (1, [1, 2, 4, 5])
+    end
 end

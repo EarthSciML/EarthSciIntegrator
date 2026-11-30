@@ -1,0 +1,151 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "ambiguous_second_cycle",
+    "description": "Two independent alternating cycles (spec/plan.md \u00a75.9.6): equations 1 and 2 each read the unbounded unknowns a and b, equations 3 and 4 each read the bounded unknowns c and d. A search that stops at the first cycle it finds sees only a and b; the cycle through c and d is refused."
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "a": {
+          "type": "unknown",
+          "default": 0.0
+        },
+        "b": {
+          "type": "unknown",
+          "default": 0.0
+        },
+        "c": {
+          "type": "unknown",
+          "default": 0.0,
+          "lb": 0
+        },
+        "d": {
+          "type": "unknown",
+          "default": 0.0,
+          "lb": 0
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "+",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      2,
+                      "a"
+                    ]
+                  },
+                  {
+                    "op": "*",
+                    "args": [
+                      1,
+                      "b"
+                    ]
+                  }
+                ]
+              },
+              1
+            ]
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "+",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      1,
+                      "a"
+                    ]
+                  },
+                  {
+                    "op": "*",
+                    "args": [
+                      2,
+                      "b"
+                    ]
+                  }
+                ]
+              },
+              2
+            ]
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "+",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      2,
+                      "c"
+                    ]
+                  },
+                  {
+                    "op": "*",
+                    "args": [
+                      1,
+                      "d"
+                    ]
+                  }
+                ]
+              },
+              1
+            ]
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "-",
+            "args": [
+              {
+                "op": "+",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      1,
+                      "c"
+                    ]
+                  },
+                  {
+                    "op": "*",
+                    "args": [
+                      2,
+                      "d"
+                    ]
+                  }
+                ]
+              },
+              2
+            ]
+          },
+          "rhs": 0.0
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}
