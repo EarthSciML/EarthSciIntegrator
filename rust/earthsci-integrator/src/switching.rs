@@ -38,40 +38,215 @@ const SCALAR_OPS: [&str; 33] = [
     "ifelse", "<", "<=", ">", ">=", "and", "or", "not",
 ];
 
-/// A comparison site (spec/methods.md §16.1): the operands `a` and `b` of
-/// `g = a − b` as the document writes them, and its cells.
+/// A comparison site (spec/methods.md §16.1), or one comparison of a site
+/// as a document writes it: the operands `a` and `b` of `g = a − b` as
+/// written, and its cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Site {
     pub a: Value,
     pub b: Value,
-    /// The index names of the enclosing `faq` the operands read (a `faq`
-    /// site); empty otherwise.
+    /// The index names of the enclosing `faq` the operands read, in its
+    /// output order (a `faq` site); empty otherwise.
     pub idx: Vec<String>,
-    /// The extents of its cells, column-major; empty for a scalar site.
+    /// The first value of each of `idx`'s ranges (1 but in a shifted
+    /// document's walk, §16.2); all 1 for an elementwise site.
+    pub lo: Vec<usize>,
+    /// The extents of its cells, column-major (the last value of each of
+    /// `idx`'s ranges); empty for a scalar site.
     pub ext: Vec<usize>,
     /// An elementwise site: its operands are arrays of the shape `shape`
     /// (index-set names), written without indices.
     pub shape: Vec<String>,
     pub elementwise: bool,
+    /// The comparison per cell with its index names numbered in order of
+    /// first appearance (§16.1), and those names by number.
+    pub key: String,
+    pub cnames: Vec<String>,
+    /// The same for `b OP a`.
+    pub fkey: String,
+    pub fnames: Vec<String>,
 }
 
 impl Site {
-    /// The key two comparisons of the same site share.
-    pub fn key(&self) -> String {
-        site_key(&self.a, &self.b, self)
-    }
-    /// The key of `b OP a`.
-    pub fn flipped_key(&self) -> String {
-        site_key(&self.b, &self.a, self)
-    }
     /// The number of its cells (1 for a scalar site).
     pub fn cells(&self) -> usize {
         self.ext.iter().product()
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        a: &Value,
+        b: &Value,
+        idx: Vec<String>,
+        lo: Vec<usize>,
+        ext: Vec<usize>,
+        shape: Vec<String>,
+        elementwise: bool,
+        (ca, cb, cidx): (&Value, &Value, &[String]),
+    ) -> Site {
+        let (key, cnames) = cell_key(ca, cb, cidx);
+        let (fkey, fnames) = cell_key(cb, ca, cidx);
+        Site {
+            a: a.clone(),
+            b: b.clone(),
+            idx,
+            lo,
+            ext,
+            shape,
+            elementwise,
+            key,
+            cnames,
+            fkey,
+            fnames,
+        }
+    }
+
+    /// The number of each of its cell dimensions among its key's names
+    /// (`fnames` when `flipped`).
+    fn numbers(&self, flipped: bool) -> Vec<usize> {
+        let names = if flipped { &self.fnames } else { &self.cnames };
+        let layout = if self.elementwise {
+            cell_names(self.ext.len())
+        } else {
+            self.idx.clone()
+        };
+        layout
+            .iter()
+            .map(|x| names.iter().position(|n| n == x).expect("a cell name"))
+            .collect()
+    }
 }
 
-fn site_key(a: &Value, b: &Value, s: &Site) -> String {
-    serde_json::to_string(&json!([a, b, s.idx, s.ext, s.elementwise])).expect("JSON")
+/// The names an elementwise site's cells are read at before numbering.
+fn cell_names(d: usize) -> Vec<String> {
+    (1..=d).map(|j| format!("#e{j}")).collect()
+}
+
+/// The key of the comparison `x OP y` per cell (§16.1): its operands with
+/// every name of `idx` replaced by its number in order of first appearance
+/// (`x` before `y`, depth first), as JSON, and those names by number.
+fn cell_key(x: &Value, y: &Value, idx: &[String]) -> (String, Vec<String>) {
+    fn ren(e: &Value, idx: &[String], names: &mut Vec<String>) -> Value {
+        match e {
+            Value::String(s) if idx.contains(s) => {
+                let j = match names.iter().position(|n| n == s) {
+                    Some(j) => j,
+                    None => {
+                        names.push(s.clone());
+                        names.len() - 1
+                    }
+                };
+                json!(format!("#{}", j + 1))
+            }
+            Value::Object(m) => {
+                let mut m = m.clone();
+                if let Some(Value::Array(a)) = m.get_mut("args") {
+                    for z in a.iter_mut() {
+                        *z = ren(z, idx, names);
+                    }
+                }
+                Value::Object(m)
+            }
+            _ => e.clone(),
+        }
+    }
+    let mut names = Vec::new();
+    let rx = ren(x, idx, &mut names);
+    let ry = ren(y, idx, &mut names);
+    let mut key = String::new();
+    canon(&json!([rx, ry]), &mut key);
+    (key, names)
+}
+
+/// A canonical JSON text of `v`, object keys sorted (documents write them
+/// in any order).
+fn canon(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canon(&m[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canon(x, out);
+            }
+            out.push(']');
+        }
+        _ => out.push_str(&v.to_string()),
+    }
+}
+
+/// The shift a comparison `occ` of site `s` (plan-wide `k`) reads when its
+/// key is `s`'s (`s`'s `b OP a` when `flipped`), spec/methods.md §16.2:
+/// `shift_K` for a scalar site or a comparison written elementwise in the
+/// site's own shape, `index(shift_K, i…)` in a `faq`, `i…` the `faq`'s
+/// names of the site's cell dimensions, when each one's range lies within
+/// the site's; `None` when the comparison is not one of the site's cells.
+pub fn site_shift(occ: &Site, s: &Site, k: usize, flipped: bool) -> Option<Value> {
+    if s.ext.is_empty() {
+        return Some(json!(shift_name(k)));
+    }
+    if occ.elementwise {
+        return (s.elementwise && occ.shape == s.shape).then(|| json!(shift_name(k)));
+    }
+    let mut args = vec![json!(shift_name(k))];
+    for (d, m) in s.numbers(flipped).into_iter().enumerate() {
+        let x = &occ.cnames[m];
+        let j = occ.idx.iter().position(|i| i == x)?;
+        if occ.lo[j] < 1 || occ.ext[j] > s.ext[d] {
+            return None;
+        }
+        args.push(json!(x));
+    }
+    Some(json!({"op": "index", "args": args}))
+}
+
+/// Sites by key (spec/methods.md §16.1): each one's key and its `b OP a`
+/// key indexed, so that a comparison finds its site without comparing it
+/// with every other.
+#[derive(Debug, Default)]
+pub struct SiteIndex {
+    pub sites: Vec<Site>,
+    by_key: HashMap<String, Vec<(usize, bool)>>,
+}
+
+impl SiteIndex {
+    /// Adds site `s` as the index's next; returns its (0-based) number.
+    pub fn add(&mut self, s: Site) -> usize {
+        let k = self.sites.len();
+        self.by_key
+            .entry(s.key.clone())
+            .or_default()
+            .push((k, false));
+        self.by_key
+            .entry(s.fkey.clone())
+            .or_default()
+            .push((k, true));
+        self.sites.push(s);
+        k
+    }
+
+    /// The first site (number, flipped, shift with plan-wide number
+    /// `knum(k)`) the comparison `occ` is a cell of.
+    pub fn find(&self, occ: &Site, knum: impl Fn(usize) -> usize) -> Option<(usize, bool, Value)> {
+        self.by_key.get(&occ.key)?.iter().find_map(|&(k, flipped)| {
+            site_shift(occ, &self.sites[k], knum(k), flipped).map(|sh| (k, flipped, sh))
+        })
+    }
 }
 
 /// A step into a JSON document.
@@ -252,11 +427,13 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The index names and extents of a `faq` that maps cells to cells:
-    /// no key but `op`, `args` (empty), `output_idx`, `ranges` and `expr`,
-    /// its ranges exactly its output indices, each `[1, n]` or `{"from": X}`
-    /// with `X` an index set of the document.
-    fn map_faq(&self, e: &Map<String, Value>) -> Option<(Vec<String>, Vec<usize>)> {
+    /// The index names, and the first and last value of each one's range,
+    /// of a `faq` that maps cells to cells: no key but `op`, `args`
+    /// (empty), `output_idx`, `ranges` and `expr`, its ranges exactly its
+    /// output indices, each `[1, n]` or `{"from": X}` with `X` an index set
+    /// of the document; with `offsets` (a shifted document's walk, §16.2),
+    /// also `[m, n]` with `1 ≤ m ≤ n`.
+    fn map_faq(&self, e: &Map<String, Value>, offsets: bool) -> Option<FaqCtx> {
         if e.keys()
             .any(|k| !matches!(k.as_str(), "op" | "args" | "output_idx" | "ranges" | "expr"))
             || e.get("args")
@@ -274,21 +451,29 @@ impl<'a> Names<'a> {
         if out.is_empty() || ranges.len() != out.len() {
             return None;
         }
-        let mut ext = Vec::new();
+        let (mut lo, mut ext) = (Vec::new(), Vec::new());
         for o in &out {
             let r = ranges.get(o)?;
-            let n = match r {
-                Value::Array(a) if a.len() == 2 && a[0].as_u64() == Some(1) => {
-                    a[1].as_u64()? as usize
+            let (m, n) = match r {
+                Value::Array(a) if a.len() == 2 => {
+                    let (m, n) = (a[0].as_u64()? as usize, a[1].as_u64()? as usize);
+                    if !(m == 1 || (offsets && 1 <= m && m <= n)) {
+                        return None;
+                    }
+                    (m, n)
                 }
-                Value::Object(f) => *self.sizes.get(f.get("from")?.as_str()?)?,
+                Value::Object(f) => (1, *self.sizes.get(f.get("from")?.as_str()?)?),
                 _ => return None,
             };
+            lo.push(m);
             ext.push(n);
         }
-        Some((out, ext))
+        Some((out, lo, ext))
     }
 }
+
+/// A `faq`'s index names with the first and last value of each one's range.
+type FaqCtx = (Vec<String>, Vec<usize>, Vec<usize>);
 
 /// The equations of `doc`, models in code-point order of their names, each
 /// model's in document order, with their paths.
@@ -320,35 +505,49 @@ fn equations(doc: &Value) -> Vec<(Vec<Seg>, &Value)> {
 /// of each `ifelse` it meets, through `and`, `or` and `not`, a comparison
 /// is a site when its operands are scalars (per cell, in a `faq`), or
 /// arrays of one declared shape written without indices (an elementwise
-/// site), and one of them varies.
-pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
+/// site), and one of them varies. With `offsets` (§16.2), a `faq`'s ranges
+/// may start above 1.
+pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
     let names = Names::new(doc);
     let mut out = Vec::new();
-    type Ctx = Option<(Vec<String>, Vec<usize>)>;
+    type Ctx = Option<FaqCtx>;
     fn site(a: &Value, b: &Value, ctx: &Ctx, names: &Names) -> Option<Site> {
         if !(names.varies(a, &mut Vec::new()) || names.varies(b, &mut Vec::new())) {
             return None;
         }
         let scalar = |e: &Value, idx: &[String]| names.scalar(e, idx, &mut Vec::new());
         if scalar(a, &[]) && scalar(b, &[]) {
-            return Some(Site {
-                a: a.clone(),
-                b: b.clone(),
-                idx: vec![],
-                ext: vec![],
-                shape: vec![],
-                elementwise: false,
-            });
+            return Some(Site::make(
+                a,
+                b,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                false,
+                (a, b, &[]),
+            ));
         }
         match ctx {
-            Some((idx, ext)) => (scalar(a, idx) && scalar(b, idx)).then(|| Site {
-                a: a.clone(),
-                b: b.clone(),
-                idx: idx.clone(),
-                ext: ext.clone(),
-                shape: vec![],
-                elementwise: false,
-            }),
+            Some((out, lo, ext)) => {
+                if !(scalar(a, out) && scalar(b, out)) {
+                    return None;
+                }
+                // Its cells: the `faq`'s index names the operands read, in
+                // output order.
+                let (_, read) = cell_key(a, b, out);
+                let keep: Vec<usize> = (0..out.len()).filter(|&j| read.contains(&out[j])).collect();
+                Some(Site::make(
+                    a,
+                    b,
+                    keep.iter().map(|&j| out[j].clone()).collect(),
+                    keep.iter().map(|&j| lo[j]).collect(),
+                    keep.iter().map(|&j| ext[j]).collect(),
+                    vec![],
+                    false,
+                    (a, b, out),
+                ))
+            }
             None => {
                 let (sa, sb) = (names.elementwise(a)?, names.elementwise(b)?);
                 let shape = match (sa, sb) {
@@ -360,14 +559,23 @@ pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
                     .iter()
                     .map(|x| names.sizes.get(x).copied())
                     .collect::<Option<Vec<_>>>()?;
-                Some(Site {
-                    a: a.clone(),
-                    b: b.clone(),
-                    idx: vec![],
+                // Per cell: every array of the shape read at the cell's
+                // indices.
+                let cn = cell_names(shape.len());
+                let (ia, ib) = (
+                    indexed(a, names, &shape, &cn),
+                    indexed(b, names, &shape, &cn),
+                );
+                Some(Site::make(
+                    a,
+                    b,
+                    vec![],
+                    vec![1; shape.len()],
                     ext,
                     shape,
-                    elementwise: true,
-                })
+                    true,
+                    (&ia, &ib, &cn),
+                ))
             }
         }
     }
@@ -386,7 +594,14 @@ pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
             }
         }
     }
-    fn walk(e: &Value, path: Vec<Seg>, ctx: &Ctx, names: &Names, out: &mut Vec<(Vec<Seg>, Site)>) {
+    fn walk(
+        e: &Value,
+        path: Vec<Seg>,
+        ctx: &Ctx,
+        w: (&Names, bool),
+        out: &mut Vec<(Vec<Seg>, Site)>,
+    ) {
+        let (names, offsets) = w;
         let Some(op) = e["op"].as_str() else { return };
         let sub = |k: &str, j: Option<usize>| {
             let mut p = path.clone();
@@ -398,13 +613,13 @@ pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
         };
         if ctx.is_none() && op == "makearray" {
             for (j, v) in e["values"].as_array().into_iter().flatten().enumerate() {
-                walk(v, sub("values", Some(j)), ctx, names, out);
+                walk(v, sub("values", Some(j)), ctx, w, out);
             }
             return;
         }
         if ctx.is_none() && op == "faq" {
-            if let Some(c) = e.as_object().and_then(|m| names.map_faq(m)) {
-                walk(&e["expr"], sub("expr", None), &Some(c), names, out);
+            if let Some(c) = e.as_object().and_then(|m| names.map_faq(m, offsets)) {
+                walk(&e["expr"], sub("expr", None), &Some(c), w, out);
             }
             return;
         }
@@ -416,29 +631,27 @@ pub fn occurrences(doc: &Value) -> Vec<(Vec<Seg>, Site)> {
             if op == "ifelse" && args.len() == 3 && j == 0 {
                 conds(x, sub("args", Some(0)), ctx, names, out);
             } else {
-                walk(x, sub("args", Some(j)), ctx, names, out);
+                walk(x, sub("args", Some(j)), ctx, w, out);
             }
         }
     }
     for (path, rhs) in equations(doc) {
-        walk(rhs, path, &None, &names, &mut out);
+        walk(rhs, path, &None, (&names, offsets), &mut out);
     }
     out
 }
 
 /// The sites of a right-hand-side document, each once, in order of first
-/// appearance; `b < a` is the site of `a < b`.
+/// appearance: a comparison that is a cell of a site found before it
+/// ([`SiteIndex::find`]) is that site; `b < a` is the site of `a < b`.
 pub fn discover(doc: &Value) -> Vec<Site> {
-    let mut out: Vec<Site> = Vec::new();
-    for (_, s) in occurrences(doc) {
-        if !out
-            .iter()
-            .any(|x| x.key() == s.key() || x.flipped_key() == s.key())
-        {
-            out.push(s);
+    let mut x = SiteIndex::default();
+    for (_, s) in occurrences(doc, false) {
+        if x.find(&s, |k| k).is_none() {
+            x.add(s);
         }
     }
-    out
+    x.sites
 }
 
 /// The name of site `k`'s shift state (plan-wide, 0-based `k`).
@@ -537,30 +750,24 @@ fn state_var(k: usize, s: &Site) -> Value {
 /// site) given its shift (spec/methods.md §16.2): `a OP b` becomes
 /// `a OP (b + s)` and `b OP a` becomes `b OP (a − s)`, where `s` is the
 /// site's shift state `shift_K` (its cell, `index(shift_K, i…)`, in a
-/// `faq`), declared in [`SWITCHING_MODEL`] with the site's shape, its
-/// derivative 0. A shift of 0 changes no comparison; `+∞` holds the
-/// comparison on the side `g < 0`, `−∞` on the side `g > 0`. `None` when
-/// the document has none of the sites' comparisons.
+/// `faq`; see [`site_shift`]), declared in [`SWITCHING_MODEL`] with the
+/// site's shape, its derivative 0. A shift of 0 changes no comparison;
+/// `+∞` holds the comparison on the side `g < 0`, `−∞` on the side
+/// `g > 0`. The walk takes `faq`s whose ranges start above 1, as a
+/// Jacobian's band fields do. `None` when the document has none of the
+/// sites' comparisons.
 pub fn with_shifts(doc: &Value, sites: &[(usize, Site)]) -> Result<Option<Value>, String> {
-    let mut by_key: HashMap<String, (usize, bool)> = HashMap::new();
-    for (k, s) in sites {
-        by_key.insert(s.key(), (*k, false));
-        by_key.insert(s.flipped_key(), (*k, true));
+    let mut x = SiteIndex::default();
+    for (_, s) in sites {
+        x.add(s.clone());
     }
     let mut out = doc.clone();
     let mut used = false;
-    for (path, s) in occurrences(doc) {
-        let Some(&(k, reversed)) = by_key.get(&s.key()) else {
+    for (path, s) in occurrences(doc, true) {
+        let Some((_, reversed, shift)) = x.find(&s, |j| sites[j].0) else {
             continue;
         };
         used = true;
-        let shift = if s.idx.is_empty() {
-            json!(shift_name(k))
-        } else {
-            let mut args = vec![json!(shift_name(k))];
-            args.extend(s.idx.iter().map(|i| json!(i)));
-            json!({"op": "index", "args": args})
-        };
         let node = at_mut(&mut out, &path);
         let second = node["args"][1].take();
         node["args"][1] = json!({"op": if reversed { "-" } else { "+" }, "args": [second, shift]});

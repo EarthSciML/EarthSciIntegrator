@@ -1099,6 +1099,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
     // schedule order, numbered plan-wide, a site two operators share once;
     // each site's cells take consecutive slots.
     let mut sites: Vec<(crate::switching::Site, usize)> = Vec::new();
+    let mut site_index = crate::switching::SiteIndex::default();
     let mut nslots = 0;
     let mut switch_progs: HashMap<String, SwitchingPrograms> = HashMap::new();
     for b in &built {
@@ -1117,21 +1118,20 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         }
         let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
         for s in found {
-            let k = match sites
-                .iter()
-                .position(|(x, _)| x.key() == s.key() || x.flipped_key() == s.key())
-            {
-                Some(k) => k,
+            let k = match site_index.find(&s, |k| k) {
+                Some((k, _, _)) => k,
                 None => {
                     let n = s.cells();
-                    sites.push((s, nslots));
+                    sites.push((s.clone(), nslots));
                     nslots += n;
-                    sites.len() - 1
+                    site_index.add(s)
                 }
             };
             mine.push((k, sites[k].0.clone()));
         }
+        // Two of the document's sites may be cells of one found before.
         mine.sort_by_key(|(k, _)| *k);
+        mine.dedup_by_key(|(k, _)| *k);
         let build = |d: &Value, path: &str| {
             build_json_program(d, tspan)
                 .map_err(|e| refuse(&b.name, path, format!("with its switching surfaces: {e}")))

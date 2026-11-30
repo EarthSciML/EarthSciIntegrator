@@ -30,19 +30,28 @@ const _SCALAR_OPS = Set{String}(
 )
 
 """
-A comparison site (spec/methods.md §16.1): the operands `a` and `b` of
-`g = a - b` as the document writes them; the index names of the enclosing
-`faq` the operands read (a `faq` site, else empty); the extents of its cells
-(empty for a scalar site); and, for an elementwise site (arrays of one
-declared shape written without indices), that shape.
+A comparison site (spec/methods.md §16.1), or one comparison of a site as a
+document writes it: the operands `a` and `b` of `g = a - b` as written; for
+a `faq` site, the index names of the enclosing `faq` the operands read, in
+its output order, with the first and last value of each one's range (`lo`,
+`ext`); for an elementwise site (arrays of one declared shape written
+without indices), that shape and its extents; the extents are empty for a
+scalar site. `key` is the comparison per cell with its index names numbered
+in order of first appearance, `cnames` those names by number (§16.1); `fkey`
+and `fnames` are the same for `b OP a`.
 """
 struct Site
     a::Any
     b::Any
     idx::Vector{String}
+    lo::Vector{Int}
     ext::Vector{Int}
     shape::Vector{String}
     elementwise::Bool
+    key::String
+    cnames::Vector{String}
+    fkey::String
+    fnames::Vector{String}
 end
 
 # A canonical JSON text of `x`, object keys sorted, for comparing operands.
@@ -68,13 +77,102 @@ function _canon(io::IO, x)
     end
     return
 end
-_site_key(a, b, s::Site) = sprint(io -> _canon(io, Any[a, b, s.idx, s.ext, s.elementwise]))
-"""The key two comparisons of the same site share."""
-site_key(s::Site) = _site_key(s.a, s.b, s)
-"""The key of `b OP a`."""
-flipped_key(s::Site) = _site_key(s.b, s.a, s)
 """The number of a site's cells (1 for a scalar site)."""
 site_cells(s::Site) = prod(s.ext; init = 1)
+
+# The names an elementwise site's cells are read at before numbering.
+_cell_names(d) = String["#e$j" for j in 1:d]
+
+# The key of the comparison `x OP y` per cell (§16.1): its operands with every
+# name of `idx` replaced by its number in order of first appearance (`x`
+# before `y`, depth first), as canonical JSON, and those names by number.
+function _cell_key(x, y, idx::Vector{String})
+    names = String[]
+    function ren(e)
+        if e isa AbstractString
+            e in idx || return e
+            j = findfirst(==(e), names)
+            j === nothing && (push!(names, String(e)); j = length(names))
+            return "#$j"
+        elseif e isa AbstractDict
+            d = Dict{String, Any}(String(k) => v for (k, v) in e)
+            a = get(e, "args", nothing)
+            a isa AbstractVector && (d["args"] = Any[ren(z) for z in a])
+            return d
+        end
+        return e
+    end
+    rx = ren(x)
+    ry = ren(y)
+    return sprint(io -> _canon(io, Any[rx, ry])), names
+end
+
+# A comparison `a OP b` as a site with its keys (§16.1).
+function _make_site(a, b, idx, lo, ext, shape, elementwise, ca, cb, cidx)
+    key, cnames = _cell_key(ca, cb, cidx)
+    fkey, fnames = _cell_key(cb, ca, cidx)
+    return Site(a, b, idx, lo, ext, shape, elementwise, key, cnames, fkey, fnames)
+end
+
+# The number of each of site `s`'s cell dimensions among its key's names
+# (`fnames` when `flipped`).
+function _numbers(s::Site, flipped::Bool)
+    names = flipped ? s.fnames : s.cnames
+    layout = s.elementwise ? _cell_names(length(s.ext)) : s.idx
+    return Int[findfirst(==(x), names) for x in layout]
+end
+
+"""
+    site_shift(occ, s, k, flipped) -> Union{Nothing, String, Dict}
+
+The shift a comparison `occ` of site `s` (plan-wide `k`) reads when its key
+is `s`'s (`s`'s `b OP a` when `flipped`), spec/methods.md §16.2: `shift_k`
+for a scalar site or a comparison written elementwise in the site's own
+shape, `index(shift_k, i…)` in a `faq`, `i…` the `faq`'s names of the site's
+cell dimensions, when each one's range lies within the site's; `nothing`
+when the comparison is not one of the site's cells.
+"""
+function site_shift(occ::Site, s::Site, k::Integer, flipped::Bool)
+    isempty(s.ext) && return shift_name(k)
+    occ.elementwise && return s.elementwise && occ.shape == s.shape ? shift_name(k) : nothing
+    args = Any[shift_name(k)]
+    for (d, m) in enumerate(_numbers(s, flipped))
+        x = occ.cnames[m]
+        j = findfirst(==(x), occ.idx)
+        (j !== nothing && occ.lo[j] >= 1 && occ.ext[j] <= s.ext[d]) || return nothing
+        push!(args, x)
+    end
+    return Dict{String, Any}("op" => "index", "args" => args)
+end
+
+"""
+Sites by key (spec/methods.md §16.1): `sites[k]` with each one's key and
+its `b OP a` key indexed, so that a comparison finds its site without
+comparing it with every other.
+"""
+struct SiteIndex
+    sites::Vector{Site}
+    bykey::Dict{String, Vector{Tuple{Int, Bool}}}
+end
+SiteIndex() = SiteIndex(Site[], Dict{String, Vector{Tuple{Int, Bool}}}())
+
+"""Adds site `s` as the index's next; returns its number."""
+function add_site!(x::SiteIndex, s::Site)
+    push!(x.sites, s)
+    k = length(x.sites)
+    push!(get!(Vector{Tuple{Int, Bool}}, x.bykey, s.key), (k, false))
+    push!(get!(Vector{Tuple{Int, Bool}}, x.bykey, s.fkey), (k, true))
+    return k
+end
+
+"""The first site of `x` (number, flipped, shift with plan-wide number `knum(k)`) the comparison `occ` is a cell of, or `nothing`."""
+function find_site(x::SiteIndex, occ::Site, knum = identity)
+    for (k, flipped) in get(x.bykey, occ.key, Tuple{Int, Bool}[])
+        sh = site_shift(occ, x.sites[k], knum(k), flipped)
+        sh === nothing || return (k, flipped, sh)
+    end
+    return nothing
+end
 
 _op(e) = e isa AbstractDict ? get(e, "op", nothing) : nothing
 _args(e) = e isa AbstractDict ? get(e, "args", Any[]) : Any[]
@@ -192,8 +290,10 @@ function _varies(n::_DocNames, e, seen::Vector{String})
     return false
 end
 
-# The index names and extents of a `faq` that maps cells to cells, or nothing.
-function _map_faq(n::_DocNames, e)
+# The index names, and the first and last value of each one's range, of a
+# `faq` that maps cells to cells, or nothing. Every range starts at 1 unless
+# `offsets` (a shifted document's walk, §16.2).
+function _map_faq(n::_DocNames, e, offsets::Bool)
     all(k -> k in ("op", "args", "output_idx", "ranges", "expr"), keys(e)) || return nothing
     a = get(e, "args", nothing)
     a isa AbstractVector && !isempty(a) && return nothing
@@ -203,21 +303,24 @@ function _map_faq(n::_DocNames, e)
     ranges = get(e, "ranges", nothing)
     ranges isa AbstractDict || return nothing
     (isempty(out) || length(ranges) != length(out)) && return nothing
+    lo = Int[]
     ext = Int[]
     for o in out
         r = get(ranges, o, nothing)
-        if r isa AbstractVector && length(r) == 2 && _isuint(r[1]) && r[1] == 1
-            _isuint(r[2]) || return nothing
+        if r isa AbstractVector && length(r) == 2 && _isuint(r[1]) && _isuint(r[2]) &&
+                (r[1] == 1 || (offsets && 1 <= r[1] <= r[2]))
+            push!(lo, Int(r[1]))
             push!(ext, Int(r[2]))
         elseif r isa AbstractDict
             x = get(r, "from", nothing)
             (x isa AbstractString && haskey(n.sizes, x)) || return nothing
+            push!(lo, 1)
             push!(ext, n.sizes[x])
         else
             return nothing
         end
     end
-    return out, ext
+    return out, lo, ext
 end
 
 """The equations' right-hand sides of `doc` with their paths, models in code-point order of their names, each model's equations in order."""
@@ -233,12 +336,17 @@ end
 
 function _site(n::_DocNames, a, b, ctx)
     (_varies(n, a, String[]) || _varies(n, b, String[])) || return nothing
-    if _scalar(n, a, String[], String[]) && _scalar(n, b, String[], String[])
-        return Site(a, b, String[], Int[], String[], false)
+    none = String[]
+    if _scalar(n, a, none, none) && _scalar(n, b, none, none)
+        return _make_site(a, b, none, Int[], Int[], none, false, a, b, none)
     end
     if ctx !== nothing
-        idx, ext = ctx
-        return _scalar(n, a, idx, String[]) && _scalar(n, b, idx, String[]) ? Site(a, b, idx, ext, String[], false) : nothing
+        out, lo, ext = ctx
+        (_scalar(n, a, out, none) && _scalar(n, b, out, none)) || return nothing
+        # Its cells: the `faq`'s index names the operands read, in output order.
+        _, read = _cell_key(a, b, out)
+        keep = findall(in(read), out)
+        return _make_site(a, b, out[keep], lo[keep], ext[keep], none, false, a, b, out)
     end
     oka, sa = _elementwise(n, a)
     okb, sb = _elementwise(n, b)
@@ -253,11 +361,16 @@ function _site(n::_DocNames, a, b, ctx)
         return nothing
     end
     all(x -> haskey(n.sizes, x), shape) || return nothing
-    return Site(a, b, String[], Int[n.sizes[x] for x in shape], copy(shape), true)
+    # Per cell: every array of the shape read at the cell's indices.
+    cn = _cell_names(length(shape))
+    return _make_site(
+        a, b, none, ones(Int, length(shape)), Int[n.sizes[x] for x in shape], copy(shape), true,
+        _indexed(a, n, shape, cn), _indexed(b, n, shape, cn), cn
+    )
 end
 
 """
-    occurrences(doc) -> Vector{Tuple{Vector{Any}, Site}}
+    occurrences(doc; offsets = false) -> Vector{Tuple{Vector{Any}, Site}}
 
 Every comparison of a switching surface in `doc` (spec/methods.md §16.1), in
 document order: the path to the comparison and its site. The walk descends
@@ -266,9 +379,10 @@ value of a `makearray`, and into the `expr` of a `faq` that maps cells to
 cells (not inside another); in the condition of each `ifelse` it meets,
 through `and`, `or` and `not`, a comparison is a site when its operands are
 scalars (per cell, in a `faq`), or arrays of one declared shape written
-without indices (an elementwise site), and one of them varies.
+without indices (an elementwise site), and one of them varies. With
+`offsets` (§16.2), a `faq`'s ranges may start above 1.
 """
-function occurrences(doc)
+function occurrences(doc; offsets::Bool = false)
     names = _DocNames(doc)
     out = Tuple{Vector{Any}, Site}[]
     function conds(c, path, ctx)
@@ -295,7 +409,7 @@ function occurrences(doc)
             return
         end
         if ctx === nothing && op == "faq"
-            c = _map_faq(names, e)
+            c = _map_faq(names, e, offsets)
             c === nothing || walk(e["expr"], vcat(path, Any["expr"]), c)
             return
         end
@@ -316,13 +430,17 @@ function occurrences(doc)
     return out
 end
 
-"""The sites of a right-hand-side document, each once, in order of first appearance; `b < a` is the site of `a < b`."""
+"""
+The sites of a right-hand-side document, each once, in order of first
+appearance: a comparison that is a cell of a site found before it
+([`find_site`](@ref)) is that site; `b < a` is the site of `a < b`.
+"""
 function discover(doc)
-    out = Site[]
+    x = SiteIndex()
     for (_, s) in occurrences(doc)
-        any(x -> site_key(x) == site_key(s) || flipped_key(x) == site_key(s), out) || push!(out, s)
+        find_site(x, s) === nothing && add_site!(x, s)
     end
-    return out
+    return x.sites
 end
 
 """The name of site `k`'s shift state (plan-wide, 1-based)."""
@@ -368,24 +486,24 @@ end
 `doc` with every comparison of a site in `sites` (`k => site`, plan-wide
 1-based `k`) given its shift (spec/methods.md §16.2): `a OP b` becomes
 `a OP (b + s)` and `b OP a` becomes `b OP (a - s)`, where `s` is the site's
-shift state `shift_k` (its cell, `index(shift_k, i…)`, in a `faq`),
-declared in [`SWITCHING_MODEL`](@ref) with the site's shape, its derivative
-0. `nothing` when the document has none of the sites' comparisons.
+shift state `shift_k` (its cell, `index(shift_k, i…)`, in a `faq`; see
+[`site_shift`](@ref)), declared in [`SWITCHING_MODEL`](@ref) with the site's
+shape, its derivative 0. The walk takes `faq`s whose ranges start above 1,
+as a Jacobian's band fields do. `nothing` when the document has none of the
+sites' comparisons.
 """
 function with_shifts(doc, sites::Vector{Pair{Int, Site}})
-    bykey = Dict{String, Tuple{Int, Bool}}()
-    for (k, s) in sites
-        bykey[site_key(s)] = (k, false)
-        bykey[flipped_key(s)] = (k, true)
+    x = SiteIndex()
+    for (_, s) in sites
+        add_site!(x, s)
     end
     out = _copyjson(doc)
     used = false
-    for (path, s) in occurrences(doc)
-        hit = get(bykey, site_key(s), nothing)
+    for (path, s) in occurrences(doc; offsets = true)
+        hit = find_site(x, s, j -> first(sites[j]))
         hit === nothing && continue
         used = true
-        k, reversed = hit
-        shift = isempty(s.idx) ? shift_name(k) : Dict{String, Any}("op" => "index", "args" => Any[shift_name(k), s.idx...])
+        _, reversed, shift = hit
         node = foldl((v, seg) -> v[seg], path; init = out)
         node["args"][2] = Dict{String, Any}("op" => reversed ? "-" : "+", "args" => Any[node["args"][2], shift])
     end

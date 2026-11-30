@@ -777,6 +777,7 @@ function plan_problem(
     # schedule order, numbered plan-wide, a site two operators share once;
     # each site's cells take consecutive slots.
     sites = Tuple{Site, Int}[]
+    siteindex = SiteIndex()
     nslots = 0
     swfound = Dict{String, Any}()
     for n in names
@@ -786,15 +787,18 @@ function plan_problem(
         isempty(found) && continue
         mine = Pair{Int, Site}[]
         for s in found
-            k = findfirst(x -> site_key(x[1]) == site_key(s) || flipped_key(x[1]) == site_key(s), sites)
-            if k === nothing
+            hit = find_site(siteindex, s)
+            k = if hit === nothing
                 push!(sites, (s, nslots + 1))
                 nslots += site_cells(s)
-                k = length(sites)
+                add_site!(siteindex, s)
+            else
+                first(hit)
             end
             push!(mine, k => sites[k][1])
         end
-        sort!(mine; by = first)
+        # Two of the document's sites may be cells of one found before.
+        unique!(first, sort!(mine; by = first))
         swfound[n] = (docjson, mine)
     end
     function switching_docs(n, plan_docs)

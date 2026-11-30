@@ -70,20 +70,22 @@ function _clip!(leaf::LeafNode, u)
 end
 
 """
-    method_step(leaf, f!, p, u, t, h, k1, adaptive) -> StepResult
+    method_step(leaf, f!, p, u, t, h, k1, adaptive, hist, sw; estimate = adaptive) -> StepResult
 
 One forward step attempt with the leaf's method: [`erk_step`](@ref),
 [`rosenbrock_step`](@ref), [`sdirk_step`](@ref) or [`one_stage_step`](@ref)
 (θ-method, IMEX Euler). `hist` is BackwardEuler's previous accepted step. `f!(out, u, t)` is the right-hand side with the
-step's parameters `p`.
+step's parameters `p`. `adaptive` sets the stages and the Newton mode;
+`estimate` whether the error estimate is formed (not on a location step,
+spec/methods.md §16.6).
 """
-function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = nothing, sw = nothing)
+function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = nothing, sw = nothing; estimate::Bool = adaptive)
     m = leaf.method
     m isa RosenbrockMethod &&
-        return rosenbrock_step(m, rosenbrock_context(leaf, sw), u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ)
-    m isa SDIRKMethod && return sdirk_step(m, implicit_context(leaf, sw), u, p, t, h, adaptive, hist; ψ = leaf.ψ)
+        return rosenbrock_step(m, rosenbrock_context(leaf, sw), u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate)
+    m isa SDIRKMethod && return sdirk_step(m, implicit_context(leaf, sw), u, p, t, h, adaptive, hist; ψ = leaf.ψ, estimate)
     m isa Union{ThetaMethod, IMEXEulerMethod} && return one_stage_step(m, implicit_context(leaf, sw), u, p, t, h; ψ = leaf.ψ)
-    return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ)
+    return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate)
 end
 
 """
@@ -158,7 +160,6 @@ function leaf_forward(
     lb = filter(b -> b.second === :leaf, leaf.bindings)
     leaf_bound = !isempty(lb)
     pstep(h) = apply_bindings(p, lb, h, 0.0, 0.0)
-    fp(pp) = (out, x, τ) -> eval_rhs!(out, leaf.ops, x, pp, τ)
     # Switching surfaces (spec/methods.md §16): the leaf's mode, its
     # operators in that mode, and the monitors at the current state.
     sw = leaf_switching(leaf, p)
@@ -173,13 +174,14 @@ function leaf_forward(
             cs.h = fix_dt_at_bounds(leaf.dt0, t, dtmin, dtmax)
         else
             # dtmax capped at the first stop, as OrdinaryDiffEqCore's
-            # _determine_initdt does (spec/methods.md §9).
+            # _determine_initdt does (spec/methods.md §9), from the field in
+            # the leaf's mode at the start (§16.3).
             # Its evaluations belong to the first step, which starts at t (§8.4.1).
             # (`let`: a closure over the loop's reassigned `u` and `t` would
             # box them for the whole function.)
             cs.h, n0 = let u = u, t = t
                 with_step_start(t) do
-                    initial_step(fp(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
+                    initial_step(fsw(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
                 end
             end
             nf += n0
@@ -215,14 +217,15 @@ function leaf_forward(
         is_event = ev !== nothing && h > ev[2]
         iter += 1
         # Limits and return codes (spec/methods.md §12), checked before the attempt
-        # in OrdinaryDiffEq's order (SciMLBase `check_error`).
+        # in OrdinaryDiffEq's order (SciMLBase `check_error`). A step sized by
+        # a located crossing's bracket is not held to dtmin (§16.6).
         if isnan(h)
             rec.retcode = "DtNaN"
             break
         elseif iter > leaf.maxiters
             rec.retcode = "MaxIters"
             break
-        elseif adaptive && dtmin > 0 && h <= dtmin && (!prev_accepted || t + h < ts)
+        elseif adaptive && ev === nothing && dtmin > 0 && h <= dtmin && (!prev_accepted || t + h < ts)
             rec.retcode = "DtLessThanMin"
             break
         elseif adaptive && !prev_accepted && h <= eps(abs(t))
@@ -290,7 +293,7 @@ function leaf_forward(
                     lo, hi = let u = u, t = t, hist = hist, fsal = fsal, fsal_h = fsal_h
                         step = x -> begin
                             kx = (fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
-                            r = with_step_start(() -> method_step(leaf, fsw(pstep(x)), pstep(x), u, t, x, kx, adaptive, hist, sw), t)
+                            r = with_step_start(() -> method_step(leaf, fsw(pstep(x)), pstep(x), u, t, x, kx, adaptive, hist, sw; estimate = false), t)
                             nf += r.nf
                             r.newton_fail || r.singular ? nothing : r.u
                         end

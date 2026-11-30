@@ -268,10 +268,12 @@ function names_outside_conditions(m::PlanModel, e::ASTExpr)
             haskey(seen, x) && return
             seen[x] = nothing
             if x.op == "ifelse"
-                # Every child but the condition: the arms, and any other field.
-                cond = isempty(x.args) ? nothing : x.args[1]
-                for c in EarthSciAST.child_exprs(x)
-                    c === cond || walk(c)
+                # Every child but the condition, by position: the arms, and
+                # any other field. `child_exprs` lists `args` first. (By
+                # position, since an arm equal to the condition, as in
+                # `ifelse(s, s, 0)`, is `===` to it.)
+                for (j, c) in enumerate(EarthSciAST.child_exprs(x))
+                    (j == 1 && !isempty(x.args)) || walk(c)
                 end
             else
                 foreach(walk, EarthSciAST.child_exprs(x))

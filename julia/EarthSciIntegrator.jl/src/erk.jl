@@ -214,13 +214,15 @@ function butcher_update(m::ButcherERK, u, h, K)
 end
 
 """
-    erk_step(m, f!, u, t, h, k1, adaptive, tol) -> StepResult
+    erk_step(m, f!, u, t, h, k1, adaptive, tol; estimate = adaptive) -> StepResult
 
 One forward step attempt of size `h` from `(u, t)`. `f!(out, u, t)` overwrites
-`out` with the leaf's right-hand side. With `adaptive` the error estimate of
-spec/methods.md §3.2 is formed and normed.
+`out` with the leaf's right-hand side. With `adaptive` every stage is
+evaluated, and with `estimate` the error estimate of spec/methods.md §3.2 is
+formed and normed (a location step, §16.6, takes an adaptive leaf's stages
+without it).
 """
-function erk_step(m::ButcherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t + m.c[1] * h, ψ = nothing)
+function erk_step(m::ButcherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t + m.c[1] * h, ψ = nothing, estimate::Bool = adaptive)
     est = m.tab.error_estimate
     fsal_method = m.tab.first_same_as_last
     nstages = (adaptive || (fsal_method && m.last_stage_is_end)) ? m.s : findlast(m.active)
@@ -231,7 +233,7 @@ function erk_step(m::ButcherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t +
     if m.last_stage_is_end && nstages == m.s
         fsal = K[m.s]
     end
-    if adaptive
+    if estimate
         if est === :embedded
             bt = something(m.tab.btilde)
             e = nothing
@@ -423,11 +425,11 @@ function shu_osher_combine(u, us, F, α, β, h)
     return acc === nothing ? zero(u) : acc
 end
 
-function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing)
+function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing, estimate::Bool = adaptive)
     us, F, nf = shu_osher_stages(m, f!, u, t, h)
     unew = us[m.s + 1]
     E = NaN
-    if adaptive
+    if estimate
         m.tab.error_estimate === :shu_osher_embedded ||
             throw(ConfigError("method $(m.tab.name) has no error estimate; give the leaf a dt (D52)"))
         ũ = shu_osher_combine(u, us, F, something(m.tab.embedded_alpha), something(m.tab.embedded_beta), h)

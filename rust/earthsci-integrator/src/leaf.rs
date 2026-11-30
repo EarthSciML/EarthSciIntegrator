@@ -1364,9 +1364,13 @@ impl<T: Scalar> LeafSpec<T> {
                     };
                     // Its evaluations at t0 and t0 + h belong to a first step
                     // from t0, which ends at the first stop at the latest
-                    // (operator-interface.md §8.4.1).
+                    // (operator-interface.md §8.4.1). They are of the field
+                    // in the leaf's mode at the start (spec/methods.md §16.3).
                     b.set_step(t0, inp.dtmax);
-                    let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| b.rhs(o, uu, pb, tt));
+                    let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| match sw {
+                        Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
+                        None => b.rhs(o, uu, pb, tt),
+                    });
                     out.rhs_calls += nf as u64;
                     h0
                 }
@@ -1409,14 +1413,20 @@ impl<T: Scalar> LeafSpec<T> {
             // Limits and return codes (spec/methods.md §12), checked before
             // every attempt in SciMLBase `check_error`'s order. A step at or
             // below dtmin is allowed only when the previous attempt was
-            // accepted and this one lands on the stop.
+            // accepted and this one lands on the stop, or when a located
+            // crossing's bracket sized it (spec/methods.md §16.6).
             if h.is_nan() {
                 out.retcode = Retcode::DtNaN;
                 break;
             } else if iter > maxiters {
                 out.retcode = Retcode::MaxIters;
                 break;
-            } else if adaptive && dtmin > 0.0 && h <= dtmin && (!prev_accepted || t + h < ts) {
+            } else if adaptive
+                && ev.is_none()
+                && dtmin > 0.0
+                && h <= dtmin
+                && (!prev_accepted || t + h < ts)
+            {
                 out.retcode = Retcode::DtLessThanMin;
                 break;
             } else if adaptive && !prev_accepted && h <= eps_f64(t) {
