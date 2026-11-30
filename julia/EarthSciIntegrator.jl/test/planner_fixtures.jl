@@ -1188,4 +1188,49 @@ const PLAN_FILES = String[]
         @test v["c"]["default"] === 0.0
         @test v["k"]["default"] === nothing
     end
+
+    # §5.9.4: a residual's probe state takes the shape of its first
+    # candidate (Box.x over `a`), and the bands' row and column indices are
+    # the residual's cell names (`_r1`), not index-set names, so a second
+    # candidate of the same extents over another set (Box.y over `b`) is a
+    # diagonal partner too. Kuhn's search then gives residual 1 Box.y
+    # (residual 2 takes Box.x, which it can pair with only through it).
+    @testset "diagonal pairs with candidates on differently named index sets (§5.9.4)" begin
+        dir = mktempdir()
+        idx(v) = Dict("op" => "index", "args" => [v, "c"])
+        cell(e) = Dict(
+            "lhs" => Dict("op" => "faq", "output_idx" => ["c"], "args" => [], "ranges" => Dict("c" => Dict("from" => "a")), "expr" => e),
+            "rhs" => 0.0
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "two_sets"),
+            "index_sets" => Dict("a" => Dict("kind" => "interval", "size" => 2), "b" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "x" => Dict("type" => "unknown", "shape" => ["a"], "default" => 0.0),
+                        "y" => Dict("type" => "unknown", "shape" => ["b"], "default" => 0.0)
+                    ),
+                    "equations" => [
+                        cell(Dict("op" => "-", "args" => [Dict("op" => "+", "args" => [idx("x"), idx("y")]), 1])),
+                        cell(Dict("op" => "-", "args" => [idx("x"), Dict("op" => "*", "args" => [2, idx("y")])])),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(
+            joinpath(dir, "run.json"), JSON.json(
+                Dict(
+                    "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => 1),
+                    "operators" => Dict("box" => Dict("select" => Dict("components" => "Box"))),
+                    "schedule" => Dict("solve" => "box", "unknowns" => ["Box.x", "Box.y"], "method" => Dict("newton" => Dict()))
+                )
+            )
+        )
+        d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        res = JSON.parse(EarthSciIntegrator.plan_json(d))["operators"]["box"]["residuals"]
+        @test [r["unknown"] for r in res] == ["Box.y", "Box.x"]
+    end
 end
