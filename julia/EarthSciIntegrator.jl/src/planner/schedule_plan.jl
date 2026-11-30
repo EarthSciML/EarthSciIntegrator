@@ -400,13 +400,21 @@ rules 2, 3, 5–9, 12, 13, 15 and 19 in rule order.
 function check_schedule(ctx, root::SNode)
     m, ops, config = ctx.model, ctx.ops, ctx.config
     nodes = allnodes(root)
+    # §7.1 (D129): an observed limit resolves to a scalar observed, and gets a
+    # limit document (§6.8).
     function observed_limit(l, at)
         need_kind(m, l, :observed, at, "step limit")
-        return refuse("unsupported_step_limit", at, "observed step limits need limit operators, U6 (M4b)")
+        isempty(get(m.shapes, String(l), String[])) ||
+            refuse("name_wrong_kind", at, "step limit $l is an array observed; a limit is a scalar")
+        String(l) in ctx.limits || push!(ctx.limits, String(l))
+        return nothing
     end
     # Unsupported constructs, tree order (§0.1).
     for n in nodes
-        n.kind == "map" && refuse("unsupported_map_operator", nptr(n), "map nodes need U6 (M4b)")
+        n.kind == "map" && haskey(config, "adjoint") && refuse(
+            "unsupported_map_adjoint", nptr(n),
+            "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)"
+        )
         n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit arrives at M7")
         # §0.1, D97: column lane pools are specified but not yet implemented
         # (spec/partitioning.md §2.5).
@@ -427,15 +435,27 @@ function check_schedule(ctx, root::SNode)
     for (i, l) in enumerate(get(step, "limits", Any[]))
         l isa AbstractString && observed_limit(l, jptr("/step/limits", i - 1))
     end
+    sort!(ctx.limits)
     # Rule 2: names.
     check_names(ctx, nodes)
     # Rule 3: operator names, per node its leaf list, frozen entries, then imex
     # entries (every leaf, whatever its alg; §7.1).
     for n in nodes, (o, p) in vcat(operator_refs(n), frozen_refs(n), imex_refs(n))
+        haskey(ctx.maps, o) && refuse(
+            "operator_kind_mismatch", p, "operator $o is a map operator; only a map node applies it (spec/plan.md §5.1.5)"
+        )
         haskey(ops, o) || refuse(
             "operator_undefined", p,
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
+    end
+    # Rule 3 for map nodes (§5.1.5, D129): a map operator.
+    for n in nodes
+        n.kind == "map" || continue
+        o = String(n.spec["map"])
+        haskey(ctx.maps, o) && continue
+        haskey(ops, o) && refuse("operator_kind_mismatch", nptr(n, "map"), "a map node applies a map operator, and $o is not one")
+        refuse("operator_undefined", nptr(n, "map"), "the map node names operator $o, which the run config does not define")
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
     # at most one leaf or coupled node (a frozen entry does not count).
@@ -443,7 +463,12 @@ function check_schedule(ctx, root::SNode)
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
     end
-    for o in sort!(collect(keys(ops)))
+    mapped = Set{String}(String(n.spec["map"]) for n in nodes if n.kind == "map")
+    for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
+        haskey(ctx.maps, o) && (o in mapped || refuse(
+            "operator_not_advanced", jptr("/operators", o), "map operator $o is applied by no map node of the schedule"
+        ))
+        haskey(ctx.maps, o) && continue
         o in advanced || refuse(
             "operator_not_advanced", isempty(ops[o].pointer) ? "/schedule" : ops[o].pointer,
             "operator $o is advanced by no node of the schedule"
@@ -943,10 +968,16 @@ function resolve_tree(ctx, n::SNode, stiff)
             out["n"] = n.spec["n"]
         else
             out["limits"] = Any[
-                Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
+                l isa AbstractString ? String(l) :
+                    Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
                     for (i, l) in enumerate(n.spec["limits"])
             ]
         end
+    elseif n.kind == "map"
+        # §7.1 (D129): the operator's bind_dt on the node.
+        o = String(n.spec["map"])
+        out["map"] = o
+        haskey(ctx.maps[o], "bind_dt") && (out["bind_dt"] = ctx.maps[o]["bind_dt"])
     elseif n.kind == "every"
         out["every"] = resolve_tree(ctx, n.children[1], stiff)
         out["period"] = plan_duration(ctx.model, n.spec["period"], nptr(n, "period"))

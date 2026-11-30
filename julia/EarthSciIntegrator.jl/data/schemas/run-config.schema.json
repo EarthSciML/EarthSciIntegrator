@@ -379,7 +379,8 @@
       "additionalProperties": false,
       "properties": {
         "id": {"$ref": "#/$defs/nodeId"},
-        "map": {"$ref": "#/$defs/operatorName"}
+        "map": {"$ref": "#/$defs/operatorName"},
+        "bind_dt": {"description": "Written by the planner from the map operator's bind_dt (spec/plan.md §7.1, D129); a run config may give it too.", "$ref": "#/$defs/bindDt"}
       }
     },
     "solveNode": {

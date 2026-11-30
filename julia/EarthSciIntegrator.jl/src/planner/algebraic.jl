@@ -979,6 +979,20 @@ function frozen_rhs(m::PlanModel, o)
     )
 end
 
+"""
+    observed_document(m, name, observeds) -> DerivedDocument
+
+§6.8 (D129): the document that evaluates `observeds`, built as §6.5's frozen
+residual document: no terms, every state the zero right-hand side, and
+`FrozenEval.frozen_m` holding the `m`-th observed. A map document (`name` the
+map operator, `observeds` its sources in target order) or a limit document
+(`name` the limit's observed, which is the one observed).
+"""
+function observed_document(m::PlanModel, name::AbstractString, observeds::Vector{String})
+    extra = Any[(frozen_state(k), frozen_declaration(m, o), frozen_rhs(m, o)) for (k, o) in enumerate(observeds)]
+    return DerivedDocument(_rhs_document(m, name, Term[], false; extra, extra_refs = observeds))
+end
+
 """Rename every reference to the names of `ren` in the right-hand sides and operator bindings of a document's equations."""
 function _rename_refs!(models::AbstractDict, ren::Dict{String, String})
     rn(x) = x isa AbstractString ? get(ren, x, x) : x isa AbstractVector ? Any[rn(v) for v in x] :

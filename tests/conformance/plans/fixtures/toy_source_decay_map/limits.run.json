@@ -1,0 +1,41 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "limits": [
+      "Box.dtcap",
+      {
+        "max": 0.3
+      }
+    ],
+    "resolution": 0.01
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "source",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "decay"
+      }
+    ]
+  },
+  "description": "The same with macro steps under limits: the observed Box.dtcap = cfl/(1 + u) and a fixed maximum, with a resolution (spec/run-config.md \u00a75, D129)."
+}

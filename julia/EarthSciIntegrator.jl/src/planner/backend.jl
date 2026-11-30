@@ -155,12 +155,14 @@ mutable struct DiffBackend <: PlanBackend
     # An algebraic operator's parameter products (spec/plan.md §6.6, D127),
     # by operator: (kind, document) pairs, and each product's plan-entry io.
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
+    # The map and limit documents (spec/plan.md §6.8, D129), by derived path.
+    observed_docs::Dict{String, Any}
 end
 DiffBackend() = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}()
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}()
 )
 
 """Bind `b` to the planning context `ctx`, dropping everything derived from another one."""
@@ -175,6 +177,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen)
     empty!(b.frozen_bands)
     empty!(b.products)
+    empty!(b.observed_docs)
     return b
 end
 
@@ -845,6 +848,17 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
             )
         end
     end
+    # §6.8 (D129): each map operator's document, of its sources in target
+    # order, and each observed step limit's.
+    for (kind, o, obs) in vcat(
+            Any[("map", o, Any[e["map"][t] for t in e["writes"]]) for (o, e) in ctx.maps],
+            Any[("limit", l, Any[l]) for l in ctx.limits]
+        )
+        d = observed_document(m, o, String.(obs))
+        path = "derived/$o.$kind.esm"
+        b.observed_docs[path] = d
+        derived[path] = Dict{String, Any}("kind" => kind, "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+    end
     # §8.1, in the order validation lists the checks; the first failure refuses.
     # `rhs_sum` is structural: it builds and evaluates nothing (D91).
     b.report["rhs_sum"] = Dict{String, Any}(
@@ -1085,6 +1099,9 @@ function derived_files(b::DiffBackend)
     end
     for (o, (docs, _)) in b.products, (kind, d) in docs
         out["derived/$o.$kind.esm"] = d.bytes
+    end
+    for (path, d) in b.observed_docs
+        out[path] = d.bytes
     end
     return out
 end

@@ -17,6 +17,10 @@ mutable struct PlanContext
     time::Tuple{Float64, Float64}
     terms::Vector{Term}
     ops::Dict{String, PlanOperator}
+    # §5.1.5 (D129): the map operators' plan entries, and every observed step
+    # limit (§6.8), in code-point order.
+    maps::Dict{String, Dict{String, Any}}
+    limits::Vector{String}
 end
 
 """
@@ -30,7 +34,10 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     m = plan_model(inp)
     axes = resolve_axes(m, inp.config)
     time = resolve_time(m, inp.config; tspan)
-    return PlanContext(inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}())
+    return PlanContext(
+        inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
+        Dict{String, Dict{String, Any}}(), String[]
+    )
 end
 
 """
@@ -74,6 +81,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     ctx.terms = build_terms(m)
     mark_used_forcing!(m, ctx.terms)                     # §4.1
     term_localities!(ctx, ctx.terms)
+    ctx.maps = map_operators(m, config)                  # §5.1.5, before selection's refusals
     ctx.ops = select_operators(m, ctx.terms, config)
     opnames = sort!([k for (k, op) in ctx.ops if !is_algebraic(op)])
     for o in opnames
@@ -212,7 +220,10 @@ function plan_dict(d::PlanDraft)
         "esm_integrator" => String(ctx.config["esm_integrator"]),
         "inputs" => inputs_json(ctx.inputs),
         "time" => Dict{String, Any}("start" => ctx.time[1], "end" => ctx.time[2]),
-        "operators" => Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing)) for (n, op) in ctx.ops),
+        "operators" => merge(
+            Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing)) for (n, op) in ctx.ops),
+            Dict{String, Any}(n => e for (n, e) in ctx.maps)
+        ),
         "schedule" => d.schedule,
         "step" => d.step,
         "partition" => d.partition,

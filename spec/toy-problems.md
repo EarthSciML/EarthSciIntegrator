@@ -179,7 +179,7 @@ The documents are in [`../tests/conformance/toys/`](../tests/conformance/toys/),
 | `advection_reaction` | `advection_reaction.esm` | model `Reaction` owns $A$ and $B$ and the exchange; model `Transport` authors `D(Reaction.A)` (periodic upwind, the seam cell reading cell 64), joined by `operator_compose`; `transport` = `{"components": "Transport"}`, `reaction` = `{"components": "Reaction"}` | `Reaction.A`, `Reaction.B`, species-major |
 | `source_decay_map` | `source_decay_map.esm` | model `Box`; the map is the observed `Box.u_decayed` reading `Box.dt` (eqice's form) | `Box.u` |
 
-`source_decay_map` is planned only from M4b, when `map` operators arrive (U6); at M2 its document is validated and its planning is a refusal fixture (`unsupported_map_operator`).
+`source_decay_map` is planned from M4b, when `map` operators arrive (D129; fixture `toy_source_decay_map`); at M2 its document was validated and its planning was a refusal fixture (`unsupported_map_operator`).
 
 ### 4.2 Cases
 

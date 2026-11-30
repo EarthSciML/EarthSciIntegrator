@@ -228,13 +228,8 @@ operator in code-point order that matches nothing.
 """
 function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDict)
     opdefs = get(config, "operators", Dict{String, Any}())
-    names = sort!(String.(collect(keys(opdefs))))
-    for n in names
-        haskey(opdefs[n], "map") && refuse(
-            "unsupported_map_operator", jptr("/operators", n),
-            "operator $n is a map operator; map operators need U6 (M4b)"
-        )
-    end
+    # Map operators take no terms (§5.1.5, D129).
+    names = sort!(String[String(k) for (k, d) in opdefs if !haskey(d, "map")])
     for n in names
         sel = opdefs[n]["select"]
         haskey(sel, "variables") || continue
@@ -313,6 +308,52 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
         )
     end
     return ops
+end
+
+"""
+    map_operators(m, config) -> Dict{String, Dict{String, Any}}
+
+§5.1.5 (D129): each map operator of the run config, operators and then
+targets in code-point order: the target a state (not a solved unknown;
+`name_unresolved`, `name_wrong_kind`, or `unsupported_map_parameter_target`
+for a parameter), the source an observed (`name_unresolved`,
+`name_wrong_kind`) of the target's shape (`map_shape_mismatch`), all at
+`/operators/<op>/map/<target>`. Each is its plan entry: `kind`, `map`,
+`writes` and `bind_dt` when given.
+"""
+function map_operators(m::PlanModel, config::AbstractDict)
+    opdefs = get(config, "operators", Dict{String, Any}())
+    out = Dict{String, Dict{String, Any}}()
+    for n in sort!(String[String(k) for (k, d) in opdefs if haskey(d, "map")])
+        mp = opdefs[n]["map"]
+        targets = sort!(String.(collect(keys(mp))))
+        for tg in targets
+            at = jptr("/operators", n, "map", tg)
+            src = String(mp[tg])
+            k = name_kind(m, tg)
+            k === nothing && refuse("name_unresolved", at, "map target $tg is not a name of the flattened model")
+            k === :parameter && refuse(
+                "unsupported_map_parameter_target", at,
+                "map target $tg is a parameter; a parameter that changes during a run is not yet specified (spec/plan.md §5.1.5)"
+            )
+            (k === :state && !is_solved(m, tg)) || refuse(
+                "name_wrong_kind", at, "map target $tg is $(is_solved(m, tg) ? "a solved algebraic unknown" : "a $k"), not a state"
+            )
+            ks = name_kind(m, src)
+            ks === nothing && refuse("name_unresolved", at, "map source $src is not a name of the flattened model")
+            ks === :observed || refuse("name_wrong_kind", at, "map source $src is a $ks, not an observed")
+            get(m.shapes, src, String[]) == get(m.shapes, tg, String[]) || refuse(
+                "map_shape_mismatch", at,
+                "map source $src has the shape $(get(m.shapes, src, String[])), its target $tg $(get(m.shapes, tg, String[]))"
+            )
+        end
+        e = Dict{String, Any}(
+            "kind" => "map", "map" => Dict{String, Any}(tg => String(mp[tg]) for tg in targets), "writes" => Any[targets...]
+        )
+        haskey(opdefs[n], "bind_dt") && (e["bind_dt"] = Dict{String, Any}(String(k) => String(v) for (k, v) in opdefs[n]["bind_dt"]))
+        out[n] = e
+    end
+    return out
 end
 
 """The plan's object for a term (§5.1.4)."""

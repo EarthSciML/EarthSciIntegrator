@@ -21,7 +21,7 @@
       "type": "object",
       "minProperties": 1,
       "propertyNames": {"$ref": "run-config.schema.json#/$defs/operatorName"},
-      "additionalProperties": {"$ref": "#/$defs/operatorPlan"}
+      "additionalProperties": {"oneOf": [{"$ref": "#/$defs/operatorPlan"}, {"$ref": "#/$defs/mapOperatorPlan"}]}
     },
     "forcing": {
       "description": "The model's used data-fed parameters (read by an operator or an ic equation), by flattened name (spec/plan.md §3, §4.1, D87). Present only when the model has one; a data-fed parameter nothing reads is not listed. The runtime supplies their values; the plan records what feeds each one, not where the data is.",
@@ -84,7 +84,7 @@
         "additionalProperties": false,
         "properties": {
           "kind": {"$ref": "#/$defs/derivedKind"},
-          "operator": {"$ref": "run-config.schema.json#/$defs/operatorName"},
+          "operator": {"description": "The operator; for a limit document, the limit observed's qualified name (spec/plan.md §6.8).", "anyOf": [{"$ref": "run-config.schema.json#/$defs/operatorName"}, {"$ref": "run-config.schema.json#/$defs/qualifiedName"}]},
           "sha256": {"$ref": "#/$defs/sha256"}
         }
       }
@@ -153,12 +153,24 @@
         "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition"
       ]
     },
+    "mapOperatorPlan": {
+      "description": "A map operator (spec/plan.md §5.1.5, D129): target -> source observed, the sorted targets as writes, and bind_dt when given; its document is derived/<op>.map.esm (§6.8).",
+      "type": "object",
+      "required": ["kind", "map", "writes"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "map"},
+        "map": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}},
+        "writes": {"$ref": "#/$defs/sortedNames"},
+        "bind_dt": {"$ref": "run-config.schema.json#/$defs/bindDt"}
+      }
+    },
     "operatorPlan": {
       "type": "object",
       "required": ["kind", "locality", "writes", "reads", "structure"],
       "additionalProperties": false,
       "properties": {
-        "kind": {"enum": ["rhs", "algebraic", "map", "limit", "condition"]},
+        "kind": {"enum": ["rhs", "algebraic", "condition"]},
         "locality": {
           "type": "object",
           "required": ["class"],
