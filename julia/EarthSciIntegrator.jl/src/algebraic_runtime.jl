@@ -235,6 +235,23 @@ struct SolveMethod
     block::Bool                      # linsolve block_lu or sparse_block_lu: one LU per block of the plan's structure
     scale::Dict{String, Any}         # unknown => number or name (D125)
     inexact::Bool                    # newton.inexact: Newton–Krylov with Eisenstat–Walker forcing (D126)
+    gmres::Any                       # linsolve gmres (D136): (precond, restart, rtol, maxiter), 0 for the defaults; else nothing
+end
+
+"""A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
+function _gmres_options(ls)
+    (ls isa AbstractDict && haskey(ls, "gmres")) || return nothing
+    o = ls["gmres"]
+    for k in keys(o)
+        k in ("precond", "restart", "rtol", "maxiter") ||
+            throw(UnsupportedError("solve: gmres option '$k' is not implemented (spec/methods.md §15.3)"))
+    end
+    pc = String(get(o, "precond", "bjacobi_ilu0"))
+    pc in ("bjacobi_ilu0", "none") || throw(UnsupportedError("solve: gmres precond '$pc' is not implemented (bjacobi_ilu0, none)"))
+    return (
+        precond = pc == "none" ? :none : :ilu0, restart = Int(get(o, "restart", 0)),
+        rtol = Float64(get(o, "rtol", 1.0e-12)), maxiter = Int(get(o, "maxiter", 0)),
+    )
 end
 
 function SolveMethod(m::AbstractDict, id)
@@ -260,7 +277,7 @@ function SolveMethod(m::AbstractDict, id)
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
         Float64(get(conv, "tol", 0.0)), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
-        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false))
+        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls)
     )
 end
 
@@ -278,7 +295,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, Int(get(mm, "maxiter", 100)),
-        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false))
+        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres
     )
 end
 
@@ -489,6 +506,185 @@ function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, 
     return s
 end
 
+"""
+The compressed rows of `M = σI − A`, the rows `held` the identity's
+(spec/methods.md §15.3, D136): per row, its pattern (the columns of its
+entries and its diagonal, ascending) and values.
+"""
+function _csr(A::AbstractDict, σ, held, n)
+    cols = [Int[i] for i in 1:n]
+    for ((r, c), _) in A
+        held[r] || c == r || push!(cols[r], c)
+    end
+    foreach(sort!, cols)
+    vals = [zeros(length(c)) for c in cols]
+    for ((r, c), v) in A
+        held[r] && continue
+        k = searchsortedfirst(cols[r], c)
+        vals[r][k] = -v
+    end
+    for i in 1:n
+        k = searchsortedfirst(cols[i], i)
+        vals[i][k] = held[i] ? 1.0 : vals[i][k] + σ
+    end
+    return cols, vals
+end
+
+"""ILU(0) of compressed rows `(cols, vals)` in place (spec/methods.md §15.3); `false` on a zero or non-finite pivot."""
+function _ilu0!(cols, vals)
+    n = length(cols)
+    diag = [searchsortedfirst(cols[i], i) for i in 1:n]
+    for i in 1:n
+        ci, vi = cols[i], vals[i]
+        for (p, k) in enumerate(ci)
+            k < i || break
+            piv = vals[k][diag[k]]
+            (iszero(piv) || !isfinite(piv)) && return false
+            vi[p] = vi[p] * (1 / piv)
+            ck, vk = cols[k], vals[k]
+            for q in (p + 1):length(ci)
+                j = ci[q]
+                j > k || continue
+                r = searchsortedfirst(ck, j)
+                (r <= length(ck) && ck[r] == j) || continue
+                vi[q] = vi[q] - vi[p] * vk[r]
+            end
+        end
+        piv = vi[diag[i]]
+        (iszero(piv) || !isfinite(piv)) && return false
+    end
+    return true
+end
+
+"""`P⁻¹ v` with ILU(0) factors (spec/methods.md §15.3)."""
+function _ilu0_solve(cols, vals, v)
+    n = length(v)
+    y = copy(v)
+    for i in 1:n
+        acc = y[i]
+        for (p, k) in enumerate(cols[i])
+            k < i || break
+            acc = acc - vals[i][p] * y[k]
+        end
+        y[i] = acc
+    end
+    x = zeros(n)
+    for i in n:-1:1
+        acc = y[i]
+        d = 0.0
+        for (p, j) in enumerate(cols[i])
+            if j > i
+                acc = acc - vals[i][p] * x[j]
+            elseif j == i
+                d = vals[i][p]
+            end
+        end
+        x[i] = acc / d
+    end
+    return x
+end
+
+"""
+    _gmres(A, σ, held, b, o, η) -> s or nothing
+
+`M s = b`, `M = σI − A` with the rows `held` the identity's, by restarted
+right-preconditioned GMRES (spec/methods.md §15.3, D136): options `o`
+(precond, restart, maxiter), tolerance `η ‖b‖₂`. `nothing` when the ILU(0)
+preconditioner meets a zero pivot.
+"""
+function _gmres(A::AbstractDict, σ, held, b, o, η)
+    n = length(b)
+    cols, vals = _csr(A, σ, held, n)
+    # Every sum left to right, in a fixed order (both runtimes alike).
+    function Mv(v)
+        out = zeros(n)
+        for i in 1:n
+            acc = 0.0
+            for (p, j) in enumerate(cols[i])
+                acc += vals[i][p] * v[j]
+            end
+            out[i] = acc
+        end
+        return out
+    end
+    function dot_(a, c)
+        acc = 0.0
+        for i in eachindex(a)
+            acc += a[i] * c[i]
+        end
+        return acc
+    end
+    nrm(a) = sqrt(dot_(a, a))
+    prec = if o.precond === :ilu0
+        fc, fv = deepcopy(cols), deepcopy(vals)
+        _ilu0!(fc, fv) || return nothing
+        v -> _ilu0_solve(fc, fv, v)
+    else
+        identity
+    end
+    m = o.restart > 0 ? o.restart : n
+    maxit = o.maxiter > 0 ? o.maxiter : n
+    nb = nrm(b)
+    s = zeros(n)
+    nb == 0 && return s
+    its = 0
+    while its < maxit
+        r = its == 0 ? copy(b) : b .- Mv(s)
+        β = nrm(r)
+        β <= η * nb && break
+        V = Vector{Float64}[r ./ β]
+        Z = Vector{Float64}[]
+        H = zeros(m + 1, m)
+        cs, sn = zeros(m), zeros(m)
+        g = zeros(m + 1)
+        g[1] = β
+        k = 0
+        done = false
+        for j in 1:min(m, maxit - its)
+            z = prec(V[j])
+            push!(Z, z)
+            w = Mv(z)
+            for i in 1:j
+                H[i, j] = dot_(w, V[i])
+                w .-= H[i, j] .* V[i]
+            end
+            hnext = nrm(w)
+            H[j + 1, j] = hnext
+            for i in 1:(j - 1)
+                t = cs[i] * H[i, j] + sn[i] * H[i + 1, j]
+                H[i + 1, j] = -sn[i] * H[i, j] + cs[i] * H[i + 1, j]
+                H[i, j] = t
+            end
+            dj = sqrt(H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j])   # not hypot: the same bits in both runtimes
+            cs[j], sn[j] = dj == 0 ? (1.0, 0.0) : (H[j, j] / dj, H[j + 1, j] / dj)
+            H[j, j] = dj
+            H[j + 1, j] = 0.0
+            g[j + 1] = -sn[j] * g[j]
+            g[j] = cs[j] * g[j]
+            k = j
+            its += 1
+            if abs(g[j + 1]) <= η * nb || hnext == 0
+                done = true
+                break
+            end
+            push!(V, w ./ hnext)
+        end
+        y = zeros(k)
+        for i in k:-1:1
+            acc = g[i]
+            for c in (i + 1):k
+                acc -= H[i, c] * y[c]
+            end
+            y[i] = H[i, i] == 0 ? 0.0 : acc / H[i, i]
+        end
+        for i in 1:k
+            s .+= y[i] .* Z[i]
+        end
+        done && break
+    end
+    return s
+end
+
 """Eisenstat–Walker choice 2 (spec/methods.md §15.3, D126): the forcing term from the last two residual 2-norms and the previous term."""
 function _forcing(nr, nr_prev, η_prev)
     nr_prev === nothing && return 0.5
@@ -559,7 +755,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
             b = copy(g)
             b[held] .= 0.0
-            s = _linsolve(A, inv(δ), held, b, B, m.pivot)
+            s = m.gmres === nothing ? _linsolve(A, inv(δ), held, b, B, m.pivot) : _gmres(A, inv(δ), held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -580,9 +776,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 nr = _norm2(r)
                 η = _forcing(nr, nr_prev, η_prev)
                 nr_prev, η_prev = nr, η
-                _krylov_step(A, held, -r, B, m, η)
+                m.gmres === nothing ? _krylov_step(A, held, -r, B, m, η) : _gmres(A, 0.0, held, -r, m.gmres, η)
             else
-                _linsolve(A, 0.0, held, -r, B, m.pivot)
+                m.gmres === nothing ? _linsolve(A, 0.0, held, -r, B, m.pivot) : _gmres(A, 0.0, held, -r, m.gmres, m.gmres.rtol)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k

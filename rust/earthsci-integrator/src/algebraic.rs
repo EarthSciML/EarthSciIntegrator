@@ -340,6 +340,276 @@ pub struct SolveMethod {
     /// `newton.inexact`: a Newton–Krylov step with Eisenstat–Walker forcing
     /// (D126).
     pub inexact: bool,
+    /// `linsolve` `gmres` (D136).
+    pub gmres: Option<GmresOpts>,
+}
+
+/// A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136):
+/// ILU(0) or no preconditioner, the restart length and total iterations (0:
+/// the number of unknowns), the tolerance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GmresOpts {
+    pub ilu0: bool,
+    pub restart: usize,
+    pub rtol: f64,
+    pub maxiter: usize,
+}
+
+impl GmresOpts {
+    fn parse(ls: Option<&Value>) -> Result<Option<GmresOpts>, Error> {
+        let Some(o) = ls.and_then(|l| l.get("gmres")) else {
+            return Ok(None);
+        };
+        if let Some(k) = o
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .find(|k| !["precond", "restart", "rtol", "maxiter"].contains(&k.as_str()))
+        {
+            return Err(Error::Unimplemented(format!(
+                "solve: gmres option {k:?} is not implemented (spec/methods.md §15.3)"
+            )));
+        }
+        let pc = o
+            .get("precond")
+            .and_then(Value::as_str)
+            .unwrap_or("bjacobi_ilu0");
+        if pc != "bjacobi_ilu0" && pc != "none" {
+            return Err(Error::Unimplemented(format!(
+                "solve: gmres precond {pc:?} is not implemented (bjacobi_ilu0, none)"
+            )));
+        }
+        Ok(Some(GmresOpts {
+            ilu0: pc == "bjacobi_ilu0",
+            restart: o.get("restart").and_then(Value::as_u64).unwrap_or(0) as usize,
+            rtol: o.get("rtol").and_then(Value::as_f64).unwrap_or(1e-12),
+            maxiter: o.get("maxiter").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }))
+    }
+}
+
+/// The compressed rows of `M = σI − A`, the rows `held` the identity's
+/// (spec/methods.md §15.3, D136): per row, its pattern (the columns of its
+/// entries and its diagonal, ascending) and values.
+fn csr(a: &Entries, sigma: f64, held: &[bool], n: usize) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
+    let mut cols: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    for &(r, c) in a.keys() {
+        if !held[r] && c != r {
+            cols[r].push(c);
+        }
+    }
+    for c in cols.iter_mut() {
+        c.sort_unstable();
+    }
+    let mut vals: Vec<Vec<f64>> = cols.iter().map(|c| vec![0.0; c.len()]).collect();
+    for (&(r, c), &v) in a {
+        if held[r] {
+            continue;
+        }
+        let k = cols[r].binary_search(&c).expect("in the pattern");
+        vals[r][k] = -v;
+    }
+    for i in 0..n {
+        let k = cols[i].binary_search(&i).expect("the diagonal");
+        vals[i][k] = if held[i] { 1.0 } else { vals[i][k] + sigma };
+    }
+    (cols, vals)
+}
+
+/// ILU(0) of compressed rows in place (spec/methods.md §15.3); `false` on a
+/// zero or non-finite pivot.
+fn ilu0(cols: &[Vec<usize>], vals: &mut [Vec<f64>]) -> bool {
+    let n = cols.len();
+    let diag: Vec<usize> = (0..n)
+        .map(|i| cols[i].binary_search(&i).expect("the diagonal"))
+        .collect();
+    for i in 0..n {
+        for p in 0..cols[i].len() {
+            let k = cols[i][p];
+            if k >= i {
+                break;
+            }
+            let piv = vals[k][diag[k]];
+            if piv == 0.0 || !piv.is_finite() {
+                return false;
+            }
+            vals[i][p] *= 1.0 / piv;
+            let lik = vals[i][p];
+            for q in p + 1..cols[i].len() {
+                let j = cols[i][q];
+                if j <= k {
+                    continue;
+                }
+                if let Ok(r) = cols[k].binary_search(&j) {
+                    let d = lik * vals[k][r];
+                    vals[i][q] -= d;
+                }
+            }
+        }
+        let piv = vals[i][diag[i]];
+        if piv == 0.0 || !piv.is_finite() {
+            return false;
+        }
+    }
+    true
+}
+
+/// `P⁻¹ v` with ILU(0) factors (spec/methods.md §15.3).
+fn ilu0_solve(cols: &[Vec<usize>], vals: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
+    let n = v.len();
+    let mut y = v.to_vec();
+    for i in 0..n {
+        let mut acc = y[i];
+        for (p, &k) in cols[i].iter().enumerate() {
+            if k >= i {
+                break;
+            }
+            acc -= vals[i][p] * y[k];
+        }
+        y[i] = acc;
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut acc = y[i];
+        let mut d = 0.0;
+        for (p, &j) in cols[i].iter().enumerate() {
+            if j > i {
+                acc -= vals[i][p] * x[j];
+            } else if j == i {
+                d = vals[i][p];
+            }
+        }
+        x[i] = acc / d;
+    }
+    x
+}
+
+/// `M s = b`, `M = σI − A` with the rows `held` the identity's, by
+/// restarted right-preconditioned GMRES (spec/methods.md §15.3, D136), to
+/// `eta ‖b‖₂`. `None` when the ILU(0) preconditioner meets a zero pivot.
+fn gmres(
+    a: &Entries,
+    sigma: f64,
+    held: &[bool],
+    b: &[f64],
+    o: &GmresOpts,
+    eta: f64,
+) -> Option<Vec<f64>> {
+    let n = b.len();
+    let (cols, vals) = csr(a, sigma, held, n);
+    // Every sum left to right, in a fixed order (both runtimes alike).
+    let mv = |v: &[f64]| -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                let mut acc = 0.0;
+                for (p, &j) in cols[i].iter().enumerate() {
+                    acc += vals[i][p] * v[j];
+                }
+                acc
+            })
+            .collect()
+    };
+    let dot = |x: &[f64], y: &[f64]| -> f64 {
+        let mut acc = 0.0;
+        for i in 0..x.len() {
+            acc += x[i] * y[i];
+        }
+        acc
+    };
+    let nrm = |x: &[f64]| dot(x, x).sqrt();
+    let factors = if o.ilu0 {
+        let mut fv = vals.clone();
+        if !ilu0(&cols, &mut fv) {
+            return None;
+        }
+        Some(fv)
+    } else {
+        None
+    };
+    let prec = |v: &[f64]| -> Vec<f64> {
+        match &factors {
+            Some(fv) => ilu0_solve(&cols, fv, v),
+            None => v.to_vec(),
+        }
+    };
+    let m = if o.restart > 0 { o.restart } else { n };
+    let maxit = if o.maxiter > 0 { o.maxiter } else { n };
+    let nb = nrm(b);
+    let mut s = vec![0.0; n];
+    if nb == 0.0 {
+        return Some(s);
+    }
+    let mut its = 0;
+    while its < maxit {
+        let r: Vec<f64> = if its == 0 {
+            b.to_vec()
+        } else {
+            let ms = mv(&s);
+            b.iter().zip(&ms).map(|(x, y)| x - y).collect()
+        };
+        let beta = nrm(&r);
+        if beta <= eta * nb {
+            break;
+        }
+        let mut vs: Vec<Vec<f64>> = vec![r.iter().map(|x| x / beta).collect()];
+        let mut zs: Vec<Vec<f64>> = Vec::new();
+        let mut h = vec![vec![0.0; m]; m + 1];
+        let (mut cs, mut sn) = (vec![0.0; m], vec![0.0; m]);
+        let mut g = vec![0.0; m + 1];
+        g[0] = beta;
+        let mut k = 0;
+        let mut done = false;
+        for j in 0..m.min(maxit - its) {
+            let z = prec(&vs[j]);
+            let mut w = mv(&z);
+            zs.push(z);
+            for i in 0..=j {
+                h[i][j] = dot(&w, &vs[i]);
+                let hij = h[i][j];
+                w.iter_mut().zip(&vs[i]).for_each(|(x, y)| *x -= hij * y);
+            }
+            let hnext = nrm(&w);
+            h[j + 1][j] = hnext;
+            for i in 0..j {
+                let t = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
+                h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
+                h[i][j] = t;
+            }
+            // Not hypot: the same bits in both runtimes.
+            let dj = (h[j][j] * h[j][j] + h[j + 1][j] * h[j + 1][j]).sqrt();
+            (cs[j], sn[j]) = if dj == 0.0 {
+                (1.0, 0.0)
+            } else {
+                (h[j][j] / dj, h[j + 1][j] / dj)
+            };
+            h[j][j] = dj;
+            h[j + 1][j] = 0.0;
+            g[j + 1] = -sn[j] * g[j];
+            g[j] *= cs[j];
+            k = j + 1;
+            its += 1;
+            if g[j + 1].abs() <= eta * nb || hnext == 0.0 {
+                done = true;
+                break;
+            }
+            vs.push(w.iter().map(|x| x / hnext).collect());
+        }
+        let mut y = vec![0.0; k];
+        for i in (0..k).rev() {
+            let mut acc = g[i];
+            for c in (i + 1)..k {
+                acc -= h[i][c] * y[c];
+            }
+            y[i] = if h[i][i] == 0.0 { 0.0 } else { acc / h[i][i] };
+        }
+        for (yi, z) in y.iter().zip(&zs) {
+            s.iter_mut().zip(z).for_each(|(x, zz)| *x += yi * zz);
+        }
+        if done {
+            break;
+        }
+    }
+    Some(s)
 }
 
 /// `ptc.growth`: a number, or infinite for "uncapped" (switched evolution
@@ -429,6 +699,7 @@ impl SolveMethod {
             maxiter: m.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
+            gmres: GmresOpts::parse(m.get("linsolve"))?,
             scale: m
                 .get("scale")
                 .and_then(Value::as_object)
@@ -476,6 +747,7 @@ impl SolveMethod {
             recover: vec![],
             scale: BTreeMap::new(),
             inexact: false,
+            gmres: None,
         }
     }
 }
@@ -905,7 +1177,11 @@ fn attempt<T: Scalar>(
                     .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
                     .collect();
                 let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
-                let Some(s) = linsolve(&a, 1.0 / delta, &held, &b, bl)? else {
+                let step = match &m.gmres {
+                    Some(o) => gmres(&a, 1.0 / delta, &held, &b, o, o.rtol),
+                    None => linsolve(&a, 1.0 / delta, &held, &b, bl)?,
+                };
+                let Some(s) = step else {
                     return Ok((z, false, k));
                 };
                 // A step that is not finite (a NaN or infinite Jacobian entry)
@@ -939,9 +1215,15 @@ fn attempt<T: Scalar>(
                     let nr = norm2(&rr);
                     let eta = forcing(nr, ew);
                     ew = Some((nr, eta));
-                    krylov_step(&a, &held, &b, bl, m, eta)?
+                    match &m.gmres {
+                        Some(o) => gmres(&a, 0.0, &held, &b, o, eta),
+                        None => krylov_step(&a, &held, &b, bl, m, eta)?,
+                    }
                 } else {
-                    linsolve(&a, 0.0, &held, &b, bl)?
+                    match &m.gmres {
+                        Some(o) => gmres(&a, 0.0, &held, &b, o, o.rtol),
+                        None => linsolve(&a, 0.0, &held, &b, bl)?,
+                    }
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));

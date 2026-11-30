@@ -241,4 +241,29 @@ end
         ur, _, _ = AR.replay(run)
         @test ur == run.u
     end
+    # D136: a solve node's gmres linsolve with ILU(0), or no preconditioner
+    # and a short restart, against the direct solve of the same run config.
+    @testset "gmres $fixture/$case" for (fixture, case) in (
+            ("toy_cubic_roots", "newton"), ("toy_cubic_roots", "ptc"), ("toy_box_lcp", "newton"),
+            ("toy_box_lcp", "newton_inexact"), ("toy_phase_joint", "ptc"), ("toy_picard_roots", "picard"),
+            ("picard_pairing", "picard"),
+        )
+        function go(ls)
+            rc = JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json"))
+            rc["model"] = joinpath(PFIX, fixture, rc["model"])
+            ls === nothing || (rc["schedule"]["method"]["linsolve"] = ls)
+            f = joinpath(mktempdir(), "rc.json")
+            write(f, JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(f), out)
+            run, _ = AR.build_plan_run(out)
+            AR.forward!(run)
+            @test run.retcode == "Success"
+            return run.outputs[end][2]
+        end
+        direct = go(nothing)
+        for ls in (Dict("gmres" => Dict()), Dict("gmres" => Dict("precond" => "none", "restart" => 2)))
+            @test isapprox(go(ls), direct; rtol = 1.0e-10, atol = 1.0e-10)
+        end
+    end
 end
