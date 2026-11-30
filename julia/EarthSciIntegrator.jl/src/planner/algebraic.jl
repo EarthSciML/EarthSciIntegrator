@@ -444,38 +444,50 @@ function canonical_pairing(m::PlanModel, sn::SolvingNode, diag::Vector{Vector{In
 end
 
 """
-The first alternating cycle (§5.9.6), as the residual and unknown blocks on
-it, or `nothing` when the pairing is unique: arcs residual → each diagonal
-partner it is not paired with, unknown → its residual; depth first from the
-residual blocks in order.
+    ambiguous_bounded(nr, diag, pair, bounded) -> (j, comp) or nothing
+
+§5.9.6's uniqueness test on the alternating graph: vertices `1:nr` the
+residual blocks and `nr .+ (1:nz)` the unknown blocks, arcs from each
+residual block to every diagonal partner it is not paired with and from
+each unknown block to its paired residual block. The first unknown block
+`j`, in index (code-point) order, that is bounded (`bounded[j]`) and lies in
+a strongly connected component of more than one vertex, that is on some
+alternating cycle, with that component's vertices in increasing order;
+`nothing` when there is none.
 """
-function alternating_cycle(sn::SolvingNode, diag, pair)
-    nr = length(sn.residuals)
-    partner = zeros(Int, length(sn.unknowns))
+function ambiguous_bounded(nr::Integer, diag, pair, bounded::AbstractVector{Bool})
+    nz = length(bounded)
+    N = nr + nz
+    partner = zeros(Int, nz)
     for (k, j) in enumerate(pair)
         partner[j] = k
     end
-    succ(v) = v <= nr ? [nr + j for j in diag[v] if j != pair[v]] : [partner[v - nr]]
-    state = zeros(Int, nr + length(sn.unknowns))   # 0 new, 1 on stack, 2 done
-    stack = Int[]
-    function dfs(v)
-        state[v] = 1
-        push!(stack, v)
-        for w in succ(v)
-            state[w] == 1 && return stack[findfirst(==(w), stack):end]
-            if state[w] == 0
-                c = dfs(w)
-                c === nothing || return c
+    succ = [Int[] for _ in 1:N]
+    pred = [Int[] for _ in 1:N]
+    arc(v, w) = (push!(succ[v], w); push!(pred[w], v))
+    for k in 1:nr, j in diag[k]
+        j == pair[k] || arc(k, nr + j)
+    end
+    for j in 1:nz
+        partner[j] == 0 || arc(nr + j, partner[j])
+    end
+    function reach(v, nbr)
+        seen = falses(N)
+        seen[v] = true
+        stack = [v]
+        while !isempty(stack)
+            for w in nbr[pop!(stack)]
+                seen[w] && continue
+                seen[w] = true
+                push!(stack, w)
             end
         end
-        pop!(stack)
-        state[v] = 2
-        return nothing
+        return seen
     end
-    for k in 1:nr
-        state[k] == 0 || continue
-        c = dfs(k)
-        c === nothing || return c
+    for j in 1:nz
+        bounded[j] || continue
+        comp = findall(reach(nr + j, succ) .& reach(nr + j, pred))
+        length(comp) > 1 && return (j, comp)
     end
     return nothing
 end
@@ -496,13 +508,14 @@ function pair_node!(b, ctx, sn::SolvingNode)
         "unsupported_solve_pairing", at,
         "node $(sn.node.id) has no diagonal pairing of its residuals with its unknowns; an element-level matching is not yet specified (spec/plan.md §5.9.5)"
     )
-    cyc = alternating_cycle(sn, diag, pair)
     nr = length(sn.residuals)
-    if cyc !== nothing
-        blocks = [v <= nr ? sn.residuals[v].id : sn.unknowns[v - nr] for v in cyc]
-        any(v -> v > nr && is_bounded(m, sn.unknowns[v - nr]), cyc) && refuse(
+    amb = ambiguous_bounded(nr, diag, pair, Bool[is_bounded(m, z) for z in sn.unknowns])
+    if amb !== nothing
+        j, comp = amb
+        blocks = [v <= nr ? sn.residuals[v].id : sn.unknowns[v - nr] for v in comp]
+        refuse(
             "solve_pairing_ambiguous", at,
-            "node $(sn.node.id) can pair its residuals with its bounded unknowns more than one way (around $(join(blocks, ", "))), and the pairing decides the complementarity conditions (spec/plan.md §5.9.6)"
+            "node $(sn.node.id) can pair its residuals with its bounded unknowns more than one way: the bounded unknown $(sn.unknowns[j]) lies on an alternating cycle among $(join(blocks, ", ")), and the pairing decides the complementarity conditions (spec/plan.md §5.9.6)"
         )
     end
     sn.pairing = String[sn.unknowns[j] for j in pair]

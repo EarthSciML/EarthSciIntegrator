@@ -163,6 +163,10 @@
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
   },
+  "solve-pairing-ambiguous-second-cycle": {
+    "code": "solve_pairing_ambiguous",
+    "at": "/schedule"
+  },
   "solve-scale-invalid": {
     "code": "solve_scale_invalid",
     "at": "/schedule/method/scale/Box.z"
