@@ -135,7 +135,10 @@ impl AlgebraicInfo {
     }
 
     /// Concatenates several operators' unknowns (a DAE's). One operator's
-    /// frozen documents serve a picard or rel_change initialization.
+    /// frozen documents serve a picard or rel_change initialization, and its
+    /// blocks a block linsolve; with two or more the planner refuses an
+    /// `initialize` that needs them (`unsupported_dae_initialize`,
+    /// spec/plan.md §7.1).
     pub fn concat(infos: &[&AlgebraicInfo]) -> AlgebraicInfo {
         let mut out = AlgebraicInfo {
             dofs: vec![],
@@ -990,6 +993,9 @@ fn attempt<T: Scalar>(
     Ok((z, false, m.maxiter))
 }
 
+/// A solve's lower and upper bounds and scales, per unknown DOF.
+type BoxScale = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// A solve with its `recover` ladder (§15.7) and, at convergence, the
 /// active set (spec/run-config.md §4.10).
 #[allow(clippy::too_many_arguments)]
@@ -1003,16 +1009,22 @@ pub fn run_solve<T: Scalar>(
     initial: &[f64],
     id: &str,
 ) -> Result<SolveOutcome, Error> {
-    // Referenced bounds and scales are evaluated once per invocation (D125).
-    let obs = info.observed(&r.state_f64(warm), p, r.t)?;
-    let (l, h) = info.values(p, &obs);
-    let d = info.scale(m, p, pnames, &obs, id)?;
-    if let Some(i) = (0..l.len()).find(|&i| l[i] > h[i]) {
-        return Err(Error::Run(format!(
-            "solve: the lower bound of {} exceeds its upper bound",
-            info.names[i]
-        )));
-    }
+    // Referenced bounds and scales are evaluated once per invocation (D125),
+    // and again from the scaled parameters after a scale_param action
+    // (§15.7).
+    let bounds = |pv: &[f64]| -> Result<BoxScale, Error> {
+        let obs = info.observed(&r.state_f64(warm), pv, r.t)?;
+        let (l, h) = info.values(pv, &obs);
+        let d = info.scale(m, pv, pnames, &obs, id)?;
+        if let Some(i) = (0..l.len()).find(|&i| l[i] > h[i]) {
+            return Err(Error::Run(format!(
+                "solve: the lower bound of {} exceeds its upper bound",
+                info.names[i]
+            )));
+        }
+        Ok((l, h, d))
+    };
+    let (mut l, mut h, mut d) = bounds(p)?;
     let fz = frozen_of(info, m)?;
     let bl = Blocks::new(info, m)?;
     let mut actions = Vec::new();
@@ -1038,6 +1050,7 @@ pub fn run_solve<T: Scalar>(
                         break;
                     }
                     pp[i] *= by;
+                    (l, h, d) = bounds(&pp)?;
                     actions.push("scale_param".to_string());
                     (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d)?;
                 }
@@ -1239,7 +1252,8 @@ fn obs_slot(info: &AlgebraicInfo, name: &str, e: usize) -> Result<(usize, usize)
 /// `lam` has the unknowns' cotangents zeroed (the warm start is not
 /// differentiated) and `−g_uᵀμ` added on the other states; `pbar` gains
 /// `−g_pᵀμ` (times `s`, the recorded scale of each parameter) and each
-/// referenced bound's cotangent.
+/// referenced bound's cotangent (times `s` likewise, since a bound is read
+/// at the scaled parameters).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_adjoint<T: Scalar>(
     r: &Residual<'_, T>,
@@ -1323,7 +1337,8 @@ pub fn solve_adjoint<T: Scalar>(
             &info.lower[i]
         };
         match b {
-            Some(Bound::Param(k)) => pbar[*k] += nu[i],
+            // A bound read at a scaled parameter (§15.7) carries its factor.
+            Some(Bound::Param(k)) => pbar[*k] += s.map_or(nu[i], |s| nu[i] * s[*k]),
             Some(Bound::Obs(name, e)) => {
                 let (m, e) = obs_slot(info, name, *e)?;
                 wf.push((m, e, nu[i]));
@@ -1338,10 +1353,14 @@ pub fn solve_adjoint<T: Scalar>(
         }
     }
     if !wf.is_empty() {
+        let mut pf = vec![0.0; pbar.len()];
         for Product(v) in &info.fvjp {
-            v.add(pbar, &xf, p, r.t, &[], &wf).map_err(|e| {
+            v.add(&mut pf, &xf, p, r.t, &[], &wf).map_err(|e| {
                 Error::Run(format!("solve adjoint: the frozen parameter product: {e}"))
             })?;
+        }
+        for (k, v) in pf.into_iter().enumerate() {
+            pbar[k] += s.map_or(v, |s| v * s[k]);
         }
     }
     Ok(())

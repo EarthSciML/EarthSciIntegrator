@@ -277,12 +277,18 @@ fn robertson_dae() {
 /// Plans the fixture case and runs it forward with its run config's
 /// `adjoint`: the run spec, the forward run and the state DOFs.
 fn adjoint_case(fixture: &str, case: &str) -> (RunSpec<f64>, ForwardRun<f64>, Dofs) {
+    let rcpath = fixtures().join(fixture).join(format!("{case}.run.json"));
+    adjoint_at(&rcpath, fixture, case)
+}
+
+/// Plans the run config at `rcpath`, loads the plan, and runs it forward
+/// with the run config's `adjoint`.
+fn adjoint_at(rcpath: &Path, fixture: &str, case: &str) -> (RunSpec<f64>, ForwardRun<f64>, Dofs) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("algebraic_runtime")
         .join(format!("{fixture}__{case}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let rcpath = fixtures().join(fixture).join(format!("{case}.run.json"));
-    plan(&rcpath, &Options::default(), &AstDiffBands)
+    plan(rcpath, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(&dir))
         .unwrap_or_else(|e| panic!("{fixture}/{case}: plan: {e}"));
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{fixture}/{case}: load: {e}"));
@@ -290,7 +296,7 @@ fn adjoint_case(fixture: &str, case: &str) -> (RunSpec<f64>, ForwardRun<f64>, Do
     let pj: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
     let rj: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&rcpath).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(rcpath).unwrap()).unwrap();
     let rc = RunConfig::from_value(&serde_json::json!({
         "esm_integrator": "0.1.0", "model": "model.esm",
         "schedule": pj["schedule"], "step": pj["step"], "adjoint": rj["adjoint"],
@@ -422,6 +428,53 @@ fn solve_adjoint_toys() {
             );
         }
     }
+}
+
+/// spec/methods.md §15.7: a scale_param action rescales a parameter, and a
+/// bound that reads it (adjoint_box's observed upper bound zcap = cap zmax)
+/// is evaluated again from the scaled value; the adjoint carries the
+/// recorded factor on the bound's cotangent.
+#[test]
+fn scale_param_reevaluates_a_bound() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join("scale_param_bound_input");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        fixtures().join("adjoint_box/model.esm"),
+        dir.join("model.esm"),
+    )
+    .unwrap();
+    let mut rc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures().join("adjoint_box/newton.run.json")).unwrap(),
+    )
+    .unwrap();
+    rc["schedule"]["method"] = serde_json::json!({
+        "ptc": {"dt0": 1e-6}, "converged": {"residual": 1e-12}, "maxiter": 1,
+        "recover": [{"scale_param": "Box.cap", "by": 1.5, "max": 1}, {"method": {"newton": {}, "maxiter": 50}}]
+    });
+    let rcpath = dir.join("scaled.run.json");
+    std::fs::write(&rcpath, serde_json::to_vec_pretty(&rc).unwrap()).unwrap();
+    let (spec, run, dofs) = adjoint_at(&rcpath, "adjoint_box", "scaled");
+    let TapeRecord::Solve { recover, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(recover, &["scale_param".to_string(), "method".to_string()]);
+    // z₁ at 1.5 cap zmax₁ = 0.375, not at the unscaled 0.25.
+    assert_eq!(at_end(&run, &dofs, "Box.z"), vec![0.375, 0.0]);
+    let p = spec.problem.p.clone();
+    let g = spec.gradient(&run, &p).unwrap();
+    let cap = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|x| x == "Box.cap")
+        .unwrap();
+    assert!((g.p[cap] - 0.375).abs() <= 1e-14, "{:?}", g.p);
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]),
+        "scale_param bound fd",
+    );
 }
 
 /// The adjoint of an index-1 DAE (spec/adjoint.md §5.10, D127) with respect
