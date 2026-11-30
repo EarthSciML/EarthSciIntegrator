@@ -27,9 +27,9 @@ const CR = EarthSciIntegrator
         ku + 1 <= m - 1 && @test_throws ArgumentError CR.addentry!(J, CR.column_dof(s, 0, 0) + 1, CR.column_dof(s, 0, ku + 1) + 1, 1.0)
         ncols > 1 && @test_throws ArgumentError CR.addentry!(J, CR.column_dof(s, 0, 0) + 1, CR.column_dof(s, 1, 0) + 1, 1.0)
         W = CR.form_W(J, 0.3)
+        Wd = CR.todense(W)                # before lu_factor, which factors W in place
         F = CR.lu_factor(W, true)
         @test CR.issuccess_lu(F)
-        Wd = CR.todense(W)
         b = 2 .* rand(rng, N) .- 1
         x, xt = CR.lu_solve(F, b), CR.lu_solve_transpose(F, b)
         swaps = 0
@@ -65,9 +65,30 @@ function _column_run(case; linsolve = nothing)
     return run, pp
 end
 
+"""Every `LeafNode` reachable from `x` through its fields."""
+function _leaves(x, acc = Any[], seen = IdDict())
+    haskey(seen, x) && return acc
+    seen[x] = true
+    x isa CR.LeafNode && return push!(acc, x)
+    if x isa AbstractVector || x isa Tuple
+        foreach(y -> _leaves(y, acc, seen), x)
+    elseif isstructtype(typeof(x)) && !(x isa AbstractArray || x isa AbstractDict || x isa Module || x isa Function)
+        for f in fieldnames(typeof(x))
+            isdefined(x, f) && _leaves(getfield(x, f), acc, seen)
+        end
+    end
+    return acc
+end
+
 @testset "column_imex $case" for case in ("rodas4", "trbdf2", "imex")
     run, pp = _column_run(case)
     @test run.retcode == "Success"
+    # The implicit leaf solves per column: two variables, A and B, coupled at
+    # one level, so kl = ku = 2 in level-major order (toy-problems.md §1.12).
+    leaf = only(l for l in _leaves(run.root) if l.linsolve.kind === :banded)
+    st = CR.structure(leaf.ops)
+    @test st isa CR.ColumnStructure
+    @test (st.ncols, st.n, st.nv, st.kl, st.ku) == (4, 2, 6, 2, 2)
     ref, _ = _column_run(case; linsolve = Dict("dense_lu" => Dict()))
     @test ref.retcode == "Success"
     u, ur = run.outputs[end][2], ref.outputs[end][2]

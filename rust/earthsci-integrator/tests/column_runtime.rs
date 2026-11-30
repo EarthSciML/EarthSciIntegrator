@@ -1,0 +1,63 @@
+//! The banded column solve (D128) on the column toy (spec/toy-problems.md
+//! §1.12), as julia/EarthSciIntegrator.jl/test/column_runtime.jl tests it.
+
+use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures/toy_column_imex")
+}
+
+/// Plans `case` (its column leaf's `linsolve` replaced when given), runs it.
+fn run_case(case: &str, linsolve: Option<Value>) -> ForwardRun<f64> {
+    let tag = if linsolve.is_some() { "dense" } else { "banded" };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("column_runtime")
+        .join(format!("{case}__{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fixture().join("model.esm"), dir.join("model.esm")).unwrap();
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture().join(format!("{case}.run.json"))).unwrap())
+            .unwrap();
+    if let Some(ls) = linsolve {
+        let sch = &mut rc["schedule"];
+        let leaf = if sch.get("sequence").is_some() {
+            sch["sequence"].as_array_mut().unwrap().last_mut().unwrap()
+        } else {
+            sch
+        };
+        leaf["linsolve"] = ls;
+    }
+    let rcpath = dir.join(format!("{case}.run.json"));
+    std::fs::write(&rcpath, serde_json::to_string(&rc).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&rcpath, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+    spec.forward(&spec.u0(), &spec.problem.p)
+        .unwrap_or_else(|e| panic!("{case}: forward: {e}"))
+}
+
+#[test]
+fn column_imex() {
+    for case in ["rodas4", "trbdf2", "imex"] {
+        let run = run_case(case, None);
+        let reference = run_case(case, Some(json!({"dense_lu": {}})));
+        let (u, ur) = (&run.outputs.last().unwrap().1, &reference.outputs.last().unwrap().1);
+        let u0 = &run.outputs[0].1;
+        assert_eq!(run.tape.records.len(), reference.tape.records.len(), "{case}");
+        for (a, b) in u.iter().zip(ur) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{case}: {a} vs {b}");
+        }
+        let (s, s0): (f64, f64) = (u.iter().sum(), u0.iter().sum());
+        assert!((s - s0).abs() <= 1e-12 * s0, "{case}: invariant {s} vs {s0}");
+    }
+}
