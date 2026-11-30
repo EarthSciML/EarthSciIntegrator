@@ -127,6 +127,40 @@ function _int_constant(x)
 end
 
 """
+    _name_offset(c, r) -> Union{Int, Nothing}
+
+The offset of the column index `c` from the row name `r` (§5.2.3, D133):
+`r` itself is 0; `+(a, k)` and `+(k, a)` add the integer constant `k` to the
+offset of `a`, and `-(a, k)` subtracts it, so nested offsets such as
+`(r + 1) + 1` fold to 2. Computed exactly in 64-bit signed integers; an
+overflow, or any other form, is `nothing`.
+"""
+function _name_offset(c, r::AbstractString)
+    c isa AbstractString && return c == r ? 0 : nothing
+    c isa AbstractDict || return nothing
+    op = get(c, "op", nothing)
+    (op in ("+", "-") && length(keys(c)) == 2) || return nothing
+    args = c["args"]
+    (args isa AbstractVector && length(args) == 2) || return nothing
+    a, b = args
+    try
+        if op == "+"
+            da, kb = _name_offset(a, r), _int_constant(b)
+            (da !== nothing && kb !== nothing) && return Base.Checked.checked_add(da, kb)
+            ka, db = _int_constant(a), _name_offset(b, r)
+            (ka !== nothing && db !== nothing) && return Base.Checked.checked_add(ka, db)
+        else
+            da, kb = _name_offset(a, r), _int_constant(b)
+            (da !== nothing && kb !== nothing) && return Base.Checked.checked_sub(da, kb)
+        end
+    catch e
+        e isa OverflowError && return nothing
+        rethrow()
+    end
+    return nothing
+end
+
+"""
     raw_offsets(c, r, lo, hi) -> Union{Vector{Int}, Nothing}
 
 The raw offsets of a column index `c` against the row index `r` over the
@@ -135,17 +169,9 @@ row range `[lo, hi]` (§5.2.3), or `nothing` when the reach covers the axis.
 function raw_offsets(c, r, lo::Int, hi::Int)
     c isa AbstractString && r isa AbstractString && c == r && return [0]
     _is_int_literal(c) && _is_int_literal(r) && c == r && return [0]
-    if r isa AbstractString && c isa AbstractDict && get(c, "op", nothing) in ("+", "-") &&
-            length(keys(c)) == 2 && length(c["args"]) == 2
-        a, b = c["args"]
-        if c["op"] == "+" && a == r && _is_int_literal(b)
-            return [Int(b)]                  # r + δ
-        elseif c["op"] == "+" && _is_int_literal(a) && b == r
-            return [Int(a)]                  # δ + r
-        elseif c["op"] == "-" && a == r && _is_int_literal(b)
-            b == typemin(Int) && return nothing   # −δ overflows: anything else
-            return [-Int(b)]                 # r − δ
-        end
+    if r isa AbstractString
+        δ = _name_offset(c, r)
+        δ === nothing || return [δ]          # an offset of r (nested offsets folded, D133)
     end
     k = _int_constant(c)
     if k !== nothing

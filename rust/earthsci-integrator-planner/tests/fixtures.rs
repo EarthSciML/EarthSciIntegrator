@@ -72,6 +72,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "map"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),
+    ("picard_pairing", "picard"),
+    ("picard_pairing", "newton"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.

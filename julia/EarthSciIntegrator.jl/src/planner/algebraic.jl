@@ -376,6 +376,14 @@ end
 """The probe's state for residual block `k` (§5.9.4)."""
 residual_probe_state(k::Integer) = "$PROBE_COMPONENT.res_$k"
 
+"""A `solve` node's `picard.freeze` observeds, in written order; empty for any other node."""
+function picard_freeze(n)
+    n.kind == "solve" || return String[]
+    meth = n.spec["method"]
+    haskey(meth, "picard") || return String[]
+    return String[String(o) for o in meth["picard"]["freeze"]]
+end
+
 """
     diagonal_pairs(b, ctx, sn) -> Vector{Vector{Int}}
 
@@ -840,12 +848,30 @@ function check_bounds_sign(b, ctx, sn::SolvingNode)
     return
 end
 
-"""The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without `coef`."""
+"""
+The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving
+unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without
+`coef`. For a `picard` node the probe holds its `freeze` observeds, as its
+frozen Jacobian document does (§6.5): the structure the iteration solves
+(D134).
+"""
 function residual_probe_bands(b, ctx, sn::SolvingNode, probe, at)
     m = ctx.model
     res = [(k, sn.residuals[k]) for (k, _) in probe]
     shapes = [get(m.shapes, z, String[]) for (_, z) in probe]
-    d = DerivedDocument(residual_probe_document(m, res, shapes, at))
+    doc = residual_probe_document(m, res, shapes, at)
+    freeze = picard_freeze(sn.node)
+    if !isempty(freeze)
+        ren = Dict{String, String}(String(o) => frozen_state(k) for (k, o) in enumerate(freeze))
+        _rename_refs!(doc["models"], ren)
+        v = component_model!(doc["models"], FROZEN_COMPONENT)
+        for (k, o) in enumerate(freeze)
+            x = frozen_state(k)
+            v["variables"][last_segment(x)] = frozen_declaration(m, String(o))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => zero_rhs(m, String(o))))
+        end
+    end
+    d = DerivedDocument(doc)
     return Dict{String, Any}[band_json(en) for en in document_bands(d.flat, "the residuals of node $(sn.node.id)"; coefficients = false)]
 end
 

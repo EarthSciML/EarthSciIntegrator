@@ -1034,7 +1034,44 @@ fn diagonal_pairs(info: &ModelInfo, sn: &SolvingNode) -> Result<Vec<Vec<usize>>>
         ));
         refs.extend(r.refs.iter().cloned());
     }
-    let doc = crate::derived::residual_probe_document(info, &extra, &refs);
+    let mut doc = crate::derived::residual_probe_document(info, &extra, &refs);
+    // A picard node's probe holds its freeze observeds, as its frozen
+    // Jacobian document does (§6.5): the structure the iteration solves
+    // (D134).
+    let freeze: Vec<String> = if matches!(sn.node.kind, Kind::Solve) {
+        sn.node.value["method"]["picard"]["freeze"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !freeze.is_empty() {
+        let ren: BTreeMap<String, String> = freeze
+            .iter()
+            .enumerate()
+            .map(|(k, o)| (o.clone(), frozen_state(k + 1)))
+            .collect();
+        rename_refs(&mut doc["models"], &ren);
+        let models = doc["models"].as_object_mut().expect("models");
+        let jm = models
+            .entry(crate::derived::FROZEN_COMPONENT.to_string())
+            .or_insert_with(|| json!({"variables": {}, "equations": []}));
+        for (k, o) in freeze.iter().enumerate() {
+            let x = frozen_state(k + 1);
+            let local = x
+                .rsplit_once('.')
+                .map_or(x.as_str(), |(_, v)| v)
+                .to_string();
+            jm["variables"][local] = frozen_declaration(info, o);
+            jm["equations"].as_array_mut().expect("equations").push(
+                json!({"lhs": {"op": "D", "args": [x], "wrt": "t"}, "rhs": frozen_zero(info, o)}),
+            );
+        }
+    }
     let entries = crate::astdiff::document_structure(doc).map_err(|m| {
         refuse(
             codes::BAND_MODEL_FAILED,
