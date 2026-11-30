@@ -90,14 +90,23 @@ end
     @testset "refusal fixtures" begin
         dir = joinpath(CONF, "plans", "refusals")
         expected = JSON.parsefile(joinpath(dir, "expected-codes.json"))
-        codes = Set(c["code"] for c in JSON.parsefile(joinpath(REPO, "spec", "planner-errors.json"))["codes"])
+        listed = JSON.parsefile(joinpath(REPO, "spec", "planner-errors.json"))["codes"]
+        codes = Set(c["code"] for c in listed)
+        # `planners`, where present, lists the only planners that raise a
+        # refusal; a fixture of a refusal Julia does not raise must plan.
+        julias = Set(c["code"] for c in listed if "julia" in get(c, "planners", ["julia"]))
+        @test "validation_time_band_model_failed" in julias && "axes_unresolved" in julias
         for name in sort!(collect(keys(expected)))
             want = expected[name]
             @test want["code"] in codes
             # With EarthSciASTDiff (the default backend): every refusal is decided.
             got = refusal(() -> EarthSciIntegrator.plan(joinpath(dir, name, "run.json")))
-            @test got == (want["code"], want["at"])
-            got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
+            if want["code"] in julias
+                @test got == (want["code"], want["at"])
+                got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
+            else
+                @test got === nothing
+            end
         end
         # Every code the planner raises is one spec/planner-errors.json lists.
         srcdir = joinpath(@__DIR__, "..", "src", "planner")
