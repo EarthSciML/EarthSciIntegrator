@@ -9,21 +9,27 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures/toy_column_imex")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/toy_column_imex")
 }
 
 /// Plans `case` (its column leaf's `linsolve` replaced when given), runs it.
 fn run_case(case: &str, linsolve: Option<Value>) -> ForwardRun<f64> {
-    let tag = if linsolve.is_some() { "dense" } else { "banded" };
+    let tag = if linsolve.is_some() {
+        "dense"
+    } else {
+        "banded"
+    };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("column_runtime")
         .join(format!("{case}__{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(fixture().join("model.esm"), dir.join("model.esm")).unwrap();
-    let mut rc: Value =
-        serde_json::from_str(&std::fs::read_to_string(fixture().join(format!("{case}.run.json"))).unwrap())
-            .unwrap();
+    let mut rc: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture().join(format!("{case}.run.json"))).unwrap(),
+    )
+    .unwrap();
     if let Some(ls) = linsolve {
         let sch = &mut rc["schedule"];
         let leaf = if sch.get("sequence").is_some() {
@@ -51,13 +57,26 @@ fn column_imex() {
     for case in ["rodas4", "trbdf2", "imex"] {
         let run = run_case(case, None);
         let reference = run_case(case, Some(json!({"dense_lu": {}})));
-        let (u, ur) = (&run.outputs.last().unwrap().1, &reference.outputs.last().unwrap().1);
+        let (u, ur) = (
+            &run.outputs.last().unwrap().1,
+            &reference.outputs.last().unwrap().1,
+        );
         let u0 = &run.outputs[0].1;
-        assert_eq!(run.tape.records.len(), reference.tape.records.len(), "{case}");
+        assert_eq!(
+            run.tape.records.len(),
+            reference.tape.records.len(),
+            "{case}"
+        );
         for (a, b) in u.iter().zip(ur) {
-            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{case}: {a} vs {b}");
+            assert!(
+                (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                "{case}: {a} vs {b}"
+            );
         }
         let (s, s0): (f64, f64) = (u.iter().sum(), u0.iter().sum());
-        assert!((s - s0).abs() <= 1e-12 * s0, "{case}: invariant {s} vs {s0}");
+        assert!(
+            (s - s0).abs() <= 1e-12 * s0,
+            "{case}: invariant {s} vs {s0}"
+        );
     }
 }

@@ -66,6 +66,9 @@ const CASES: &[(&str, &str)] = &[
     ("toy_robertson_dae", "trbdf2_adjoint"),
     ("toy_box_lcp", "newton_inexact"),
     ("toy_cubic_roots", "newton_inexact"),
+    ("toy_column_imex", "rodas4"),
+    ("toy_column_imex", "trbdf2"),
+    ("toy_column_imex", "imex"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -797,11 +800,14 @@ fn rhs_sum_catches_broken_splits() {
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
-    // argument bands (D105), so `argument_bands` is too.
-    for (fixture, case) in CASES
-        .iter()
-        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini" | "argument_bands"))
-    {
+    // argument bands (D105), so `argument_bands` is too, and none for
+    // `toy_column_imex`'s stencil seam (M4b, D128).
+    for (fixture, case) in CASES.iter().filter(|(f, _)| {
+        !matches!(
+            *f,
+            "forced_column" | "reseact_mini" | "argument_bands" | "toy_column_imex"
+        )
+    }) {
         let ours = planned(fixture, case);
         let hand = plan(&run_config(fixture, case), &Options::default(), &HandBands).unwrap();
         assert_eq!(

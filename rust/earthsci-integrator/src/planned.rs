@@ -1771,19 +1771,25 @@ fn build_operator(
         _ => Structure::Dense,
     };
     // A column operator's axis, at its dimension of each state (D128).
-    let column = match st["column"]["axis"].as_str() {
-        None => None,
-        Some(axis) => Some((
+    let column = st["column"]["axis"].as_str().map(|axis| {
+        (
             axis.to_string(),
             dofs.states
                 .keys()
-                .map(|x| shapes.get(x).and_then(|sh| sh.iter().position(|a| a == axis)))
+                .map(|x| {
+                    shapes
+                        .get(x)
+                        .and_then(|sh| sh.iter().position(|a| a == axis))
+                })
                 .collect(),
-        )),
-    };
+        )
+    });
     Ok(PlannedOperator {
         name: name.to_string(),
-        class: entry["locality"]["class"].as_str().unwrap_or("").to_string(),
+        class: entry["locality"]["class"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
         column,
         structure,
         blockable,

@@ -182,7 +182,9 @@ impl<T: Scalar> MatrixStorage<T> {
         let (ci, r) = column_local(ncols, n, nv, stride, row);
         let (cj, c) = column_local(ncols, n, nv, stride, col);
         if ci != cj {
-            return Err(format!("entry ({row}, {col}) couples columns {ci} and {cj}"));
+            return Err(format!(
+                "entry ({row}, {col}) couples columns {ci} and {cj}"
+            ));
         }
         if r + ku < c || c + kl < r {
             return Err(format!(
@@ -784,12 +786,12 @@ impl<T: Scalar> LinearSolver<T> {
             (LinsolveKind::Banded, Structure::Column { .. }) => {
                 Ok(LinearSolver::Banded(BandedLu::new(structure)))
             }
-            (LinsolveKind::Banded, _) => Err(
-                "banded needs column storage (operator-interface.md §4, §8.3)".into(),
-            ),
-            (LinsolveKind::DenseLu, Structure::Column { .. }) => Err(
-                "dense_lu with column matrix storage: the leaf's storage is per column".into(),
-            ),
+            (LinsolveKind::Banded, _) => {
+                Err("banded needs column storage (operator-interface.md §4, §8.3)".into())
+            }
+            (LinsolveKind::DenseLu, Structure::Column { .. }) => {
+                Err("dense_lu with column matrix storage: the leaf's storage is per column".into())
+            }
         }
     }
 
@@ -1005,7 +1007,14 @@ mod tests {
             (4, 3, 4, 2, 5, 2),
             (2, 2, 6, 2, 1, 4),
         ] {
-            let layout = Structure::Column { ncols, n, nv, stride, kl, ku };
+            let layout = Structure::Column {
+                ncols,
+                n,
+                nv,
+                stride,
+                kl,
+                ku,
+            };
             let nn = ncols * n * nv;
             let m = n * nv;
             let mut jb = MatrixStorage::<f64>::zeros(layout, nn);
@@ -1032,7 +1041,12 @@ mod tests {
             wd.shifted_negation(&jd, 0.3);
             let mut blu = BandedLu::new(layout);
             assert!(blu.factor(wb.data()));
-            swaps += blu.piv.iter().enumerate().filter(|(k, p)| k % m != **p).count();
+            swaps += blu
+                .piv
+                .iter()
+                .enumerate()
+                .filter(|(k, p)| k % m != **p)
+                .count();
             let b: Vec<f64> = (0..nn).map(|_| r.next()).collect();
             for col in 0..ncols {
                 // The column's matrix alone, level-major, under dense_lu.
@@ -1048,8 +1062,9 @@ mod tests {
                 let mut dlu = DenseLu::new(m);
                 assert!(dlu.factor(&a));
                 assert_eq!(&blu.piv[col * m..(col + 1) * m], &dlu.piv[..]);
-                let col_b: Vec<f64> =
-                    (0..m).map(|l| b[column_dof(ncols, n, nv, stride, col, l)]).collect();
+                let col_b: Vec<f64> = (0..m)
+                    .map(|l| b[column_dof(ncols, n, nv, stride, col, l)])
+                    .collect();
                 let mut xb = b.clone();
                 blu.solve(&mut xb);
                 let mut xd = col_b.clone();
