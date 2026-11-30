@@ -275,6 +275,11 @@ const PLAN_FILES = String[]
         p = JSON.parse(text)
         @test jcs(p) == text
         push!(PLAN_FILES, joinpath(dir, "plan.json"))
+        # The report's `warnings` (§5.2.1), the same in every planner: those
+        # of `<case>.expected-warnings.json`, or none without one.
+        wfile = joinpath(PFIX, fixture, "$case.expected-warnings.json")
+        @test JSON.parsefile(joinpath(dir, "plan.report.json"))["warnings"] ==
+            (isfile(wfile) ? JSON.parsefile(wfile) : Any[])
         exp = joinpath(PFIX, fixture, "$case.expected-plan.json")
         if isfile(exp)
             e = JSON.parse(read(exp, String))

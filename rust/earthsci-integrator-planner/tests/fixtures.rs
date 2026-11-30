@@ -59,6 +59,8 @@ const CASES: &[(&str, &str)] = &[
     ("box_scaled", "recover_method"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
+    ("argument_bands", "faces"),
+    ("argument_bands", "nofaces"),
     ("toy_phase_joint", "adjoint"),
     ("toy_robertson_dae", "kvaerno4_adjoint"),
     ("toy_robertson_dae", "trbdf2_adjoint"),
@@ -348,7 +350,26 @@ fn every_case() {
             }
         }
         check_golden(fixture, case, &p, &bytes);
+        check_warnings(fixture, case, &p);
     }
+}
+
+/// The report's `warnings` (§5.2.1), the same in every planner: those of
+/// `<case>.expected-warnings.json`, or none without one.
+fn check_warnings(fixture: &str, case: &str, p: &Planned) {
+    let path = conformance()
+        .join("plans/fixtures")
+        .join(fixture)
+        .join(format!("{case}.expected-warnings.json"));
+    let want: Value = match std::fs::read(&path) {
+        Ok(text) => serde_json::from_slice(&text).unwrap(),
+        Err(_) => json!([]),
+    };
+    same(
+        &p.report["warnings"],
+        &want,
+        &format!("{fixture}/{case}: plan.report.json warnings"),
+    );
 }
 
 /// The case's golden, written by the Julia planner (§9); a missing golden is
@@ -775,10 +796,11 @@ fn rhs_sum_catches_broken_splits() {
 #[test]
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
-    // for `forced_column`'s column contraction, so it is left out.
+    // for `forced_column`'s column contraction, so it is left out, and no
+    // argument bands (D105), so `argument_bands` is too.
     for (fixture, case) in CASES
         .iter()
-        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini"))
+        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini" | "argument_bands"))
     {
         let ours = planned(fixture, case);
         let hand = plan(&run_config(fixture, case), &Options::default(), &HandBands).unwrap();

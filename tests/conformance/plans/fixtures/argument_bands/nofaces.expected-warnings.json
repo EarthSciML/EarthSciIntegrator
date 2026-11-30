@@ -1,0 +1,8 @@
+[
+  {
+    "axis": "lev",
+    "code": "likely_face_set",
+    "index_set": "lev_nodes",
+    "message": "index set lev_nodes has one element more than axis lev: if it holds lev's faces, declare it in axes.faces"
+  }
+]

@@ -29,6 +29,8 @@ plans/fixtures/<fixture>/
   expected.md                    a section "## <case>" per case: what the golden must contain
   <case>.expected-plan.json      optional: the case's whole plan.json written by hand in RFC 8785
                                  form, with the derived documents' sha256 set to 64 zeros
+  <case>.expected-warnings.json  optional: the `warnings` list of the case's plan.report.json
+                                 (spec/plan.md §5.2.1), written by hand; absent, the list is empty
   <case>.golden/                 the golden, written by the Julia planner (tools/plan-goldens.jl):
     plan.json
     derived/*.esm
@@ -36,6 +38,8 @@ plans/fixtures/<fixture>/
 ```
 
 **Goldens.** The Julia planner writes `<case>.golden/`; a reviewer checks it against `expected.md` (and `<case>.expected-plan.json` where there is one) before it is checked in; the Rust planner must then write the same `plan.json` and `derived/*.esm` byte for byte (spec/plan.md §9). Every case with a `<case>.run.json` has a golden; a missing one fails both test suites (`julia/EarthSciIntegrator.jl/test/planner_fixtures.jl`, `rust/earthsci-integrator-planner/tests/fixtures.rs`), it is not skipped. Both suites compare `plan.json` and `derived/*.esm` byte for byte and the band values as §8.2 says: each suite evaluates its own band Jacobian at each sample's `t` and `u` in the golden's band-value file, and must have the same structural (row, column) set, each value within $10^{-10}$ of its row's largest magnitude. The file must have three samples at §5.5.1's quantiles of the interval, a `u` naming every DOF, and no (row, column) listed twice. `expected.md` describes contents, not bytes: the terms and their provenance and locality, each operator's locality, radius, `writes`, `reads`, structure and stiffness, the resolved schedule, step, partition, precision, derived documents and validation entries.
+
+**Warnings.** `plan.report.json` is not part of a golden, but its `warnings` list is the same in every planner, in the same order (spec/plan.md §5.2.1, D105). Both suites compare their report's `warnings` with `<case>.expected-warnings.json` (a JSON array of the warning objects, compared as JSON values, not bytes) and, for a case without one, require it to be empty.
 
 **Regenerating the goldens.** From the repository root:
 
@@ -59,9 +63,10 @@ The script rewrites `plan.json`, `derived/` and `validation/` of each `<case>.go
 | `emission_compose` | three places where the planners' derived documents of reseact differed (spec/plan.md §10 items 23–25): the position of an `operator_compose` merge whose operator, declared first, writes another component's state; a `const` table written with integral floats; an observed declared without a `shape` and defined by an `ifelse` over an array |
 | `interp_slope` | numbers of the Jacobian document that do not come from the model as written: the integral segment slopes and knots EarthSciASTDiff computes for the derivative of an `interp.linear` of a state, and a `const` table a band coefficient keeps (spec/plan.md §2.2) |
 | `inverse_decay` | a state with no `default`, started only by its `ic` equation, that the band coefficient divides by: the Jacobian document gives it the `default` `1.0` (spec/plan.md §6.2 item 4, D89) |
+| `argument_bands` | a term's locality read from what operator references read in their array arguments (argument bands, D105): a term pointwise by its state bands but column through a face difference of a parameter on the face set `lev_nodes`, a term reading no state but stencil through an upwind difference of an observed; `axes.faces` pairing `lev_nodes` with `lev`, and without it the `likely_face_set` warning; an argument's dimension on an index set that is no axis reaching nothing (spec/plan.md §5.2.1–§5.2.3) |
 | `cross_component_term` | a `couple` term that reads two other components' variables, which provenance alone cannot place (D65), selected by provenance label and by owner |
 | `toy_robertson`, `toy_photostationary_cells`, `toy_advection_reaction` | the toy problems' `.esm` versions under their M2 cases' run configs |
 
 ## Refusal fixtures: `plans/refusals/`
 
-One directory per refusal, holding `run.json` and, when the refusal is about the model, `model.esm`; other runs point at a fixture's model. `expected-codes.json` gives, per directory, the `code` (listed in spec/planner-errors.json) and `at`, the JSON pointer into `run.json` the refusal must report (`/model` for a refusal about the model). A planner passes a refusal fixture when it writes no plan and reports that code at that pointer; the message is not compared.
+One directory per refusal, holding `run.json` and, when the refusal is about the model, `model.esm`; other runs point at a fixture's model. `expected-codes.json` gives, per directory, the `code` (listed in spec/planner-errors.json) and `at`, the JSON pointer into `run.json` the refusal must report (`/model` for a refusal about the model). A planner passes a refusal fixture when it writes no plan and reports that code at that pointer; the message is not compared. A code that spec/planner-errors.json marks with `planners` (D107: `validation_time_band_model_failed` is `["julia"]`) is a check only those planners make: they must refuse its fixtures as above, and every other planner must plan them, since it skips the check. The planners are named `julia` and `rust`.

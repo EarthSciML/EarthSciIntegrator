@@ -31,6 +31,22 @@
     "code": "auto_stiffness_reads_forcing",
     "at": "/schedule"
   },
+  "axes-faces-cell-not-axis": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_nodes"
+  },
+  "axes-faces-is-axis": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lat"
+  },
+  "axes-faces-not-index-set": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_edges"
+  },
+  "axes-faces-size": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_nodes"
+  },
   "axes-too-many": {
     "code": "axes_unresolved",
     "at": "/axes"

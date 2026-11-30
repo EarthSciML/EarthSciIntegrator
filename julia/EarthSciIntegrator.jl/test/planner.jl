@@ -90,14 +90,23 @@ end
     @testset "refusal fixtures" begin
         dir = joinpath(CONF, "plans", "refusals")
         expected = JSON.parsefile(joinpath(dir, "expected-codes.json"))
-        codes = Set(c["code"] for c in JSON.parsefile(joinpath(REPO, "spec", "planner-errors.json"))["codes"])
+        listed = JSON.parsefile(joinpath(REPO, "spec", "planner-errors.json"))["codes"]
+        codes = Set(c["code"] for c in listed)
+        # `planners`, where present, lists the only planners that raise a
+        # refusal; a fixture of a refusal Julia does not raise must plan.
+        julias = Set(c["code"] for c in listed if "julia" in get(c, "planners", ["julia"]))
+        @test "validation_time_band_model_failed" in julias && "axes_unresolved" in julias
         for name in sort!(collect(keys(expected)))
             want = expected[name]
             @test want["code"] in codes
             # With EarthSciASTDiff (the default backend): every refusal is decided.
             got = refusal(() -> EarthSciIntegrator.plan(joinpath(dir, name, "run.json")))
-            @test got == (want["code"], want["at"])
-            got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
+            if want["code"] in julias
+                @test got == (want["code"], want["at"])
+                got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
+            else
+                @test got === nothing
+            end
         end
         # Every code the planner raises is one spec/planner-errors.json lists.
         srcdir = joinpath(@__DIR__, "..", "src", "planner")
@@ -827,6 +836,72 @@ end
         @test d.step == Dict("hit" => String[])
         @test EarthSciIntegrator.reference_steps(d.ctx, EarthSciIntegrator.build_snode(Dict("leaf" => "default_pointwise"), "root", "/schedule", false)) ==
             Dict("root" => 40.0)
+    end
+
+    @testset "unshaped operator-reference arguments (§5.2.2)" begin
+        # An observed declared with no `shape` key that a term passes to an
+        # operator reference, directly or through an observed's definition,
+        # is no argument variable and gets one `unshaped_argument` warning;
+        # one declared with `"shape": []`, a parameter, a shaped observed and
+        # an unshaped observed read but not passed get none. The shaped
+        # observed is an argument variable. Rust's test checks the same model.
+        idx(v) = Dict("op" => "index", "args" => [v, "i"])
+        pick(f, a) = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 3]),
+            "expr" => Dict("op" => "apply_operator", "args" => [], "name" => "pick", "bindings" => Dict("F" => f, "a" => a))
+        )
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "main"),
+            "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "M" => Dict(
+                    "operators" => Dict("pick" => Dict("params" => ["F", "a"], "body" => Dict("op" => "*", "args" => ["a", idx("F")]))),
+                    "variables" => Dict(
+                        "x" => Dict("type" => "unknown", "shape" => ["cell"], "default" => 1.0),
+                        "w" => Dict("type" => "parameter", "shape" => ["cell"], "default" => [0.5, 1.5, 2.5]),
+                        "q" => Dict("type" => "parameter", "default" => 2.0),
+                        "g" => Dict("type" => "unknown"), "g2" => Dict("type" => "unknown"), "k" => Dict("type" => "unknown"),
+                        "h" => Dict("type" => "unknown", "shape" => []),
+                        "s" => Dict("type" => "unknown", "shape" => ["cell"]), "r" => Dict("type" => "unknown", "shape" => ["cell"]),
+                    ),
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"),
+                            "rhs" => Dict(
+                                "op" => "+", "args" => [
+                                    pick("g", "h"), pick("s", "q"),
+                                    Dict(
+                                        "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 3]),
+                                        "expr" => Dict("op" => "*", "args" => [-1, "k", idx("r"), idx("x")])
+                                    ),
+                                ]
+                            )
+                        ),
+                        Dict("lhs" => "g", "rhs" => Dict("op" => "*", "args" => [2, "w"])),
+                        Dict("lhs" => "g2", "rhs" => Dict("op" => "*", "args" => [3, "w"])),
+                        Dict("lhs" => "k", "rhs" => Dict("op" => "*", "args" => [4, "q"])),
+                        Dict("lhs" => "h", "rhs" => Dict("op" => "*", "args" => [2, "q"])),
+                        Dict("lhs" => "s", "rhs" => Dict("op" => "*", "args" => [2, "w"])),
+                        Dict("lhs" => "r", "rhs" => pick("g2", 1)),
+                    ],
+                )
+            ),
+        )
+        tmp = mktempdir()
+        write(joinpath(tmp, "main.esm"), JSON.json(model))
+        write(
+            joinpath(tmp, "run.json"), JSON.json(
+                Dict("esm_integrator" => "0.1.0", "model" => "main.esm", "time" => Dict("start" => 0, "duration" => 1), "schedule" => "auto")
+            )
+        )
+        ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(joinpath(tmp, "run.json")), EarthSciIntegrator.DiffBackend())
+        terms = EarthSciIntegrator.build_terms(ctx.model)
+        @test length(terms) == 3
+        @test [EarthSciIntegrator.argument_variables(ctx.model, ctx.axes, t) for t in terms] == [String[], ["M.s"], String[]]
+        w = EarthSciIntegrator.unshaped_argument_warnings(ctx.model, terms)
+        @test [x["variable"] for x in w] == ["M.g", "M.g2"]
+        @test w[1]["code"] == "unshaped_argument"
+        @test w[1]["message"] == "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
     end
 
     @testset "time (§7.2, D74)" begin

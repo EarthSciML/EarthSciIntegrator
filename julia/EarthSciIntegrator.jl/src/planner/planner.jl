@@ -287,6 +287,6 @@ function plan_report(b::DiffBackend, ctx)
         ),
         "measured" => b.report,
         # §5.2.1: the same list, in the same order, in every planner's report.
-        "warnings" => face_set_warnings(ctx.model, ctx.axes)
+        "warnings" => [face_set_warnings(ctx.model, ctx.axes); unshaped_argument_warnings(ctx.model, ctx.terms)]
     )
 end

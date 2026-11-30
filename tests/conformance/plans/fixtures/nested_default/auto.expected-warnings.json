@@ -1,0 +1,8 @@
+[
+  {
+    "axis": "k",
+    "code": "likely_face_set",
+    "index_set": "m",
+    "message": "index set m has one element more than axis k: if it holds k's faces, declare it in axes.faces"
+  }
+]

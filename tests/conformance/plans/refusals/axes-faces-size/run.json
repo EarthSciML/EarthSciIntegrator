@@ -1,0 +1,15 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../fixtures/argument_bands/model.esm",
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lat"
+    }
+  },
+  "schedule": "auto"
+}
