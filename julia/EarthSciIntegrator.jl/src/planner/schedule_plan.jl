@@ -576,8 +576,15 @@ function block_storage(ctx, n::SNode)
     return length(unique([get(ctx.model.shapes, s, String[]) for s in written])) <= 1
 end
 
-"""The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell` for a leaf with `block_diagonal` storage, `global` otherwise."""
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) ? "cell" : "global"
+"""Whether a leaf has a `bind_dt: "leaf"` parameter, its own or an operator's."""
+binds_leaf_step(ctx, n::SNode) = any(b -> b[2] == "leaf", leaf_bindings(n, ctx.ops))
+
+"""
+The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
+for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
+(one scalar cannot hold several cells' step sizes), `global` otherwise.
+"""
+default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) ? "cell" : "global"
 
 """
     check_rule_19(ctx, nodes)
@@ -598,7 +605,7 @@ function check_rule_19(ctx, nodes)
                 cls === :pointwise && !block_storage(ctx, n) ? "its Jacobian storage is not block_diagonal, so it has no cells" :
                 nothing
             why === nothing || refuse("dt_scope_not_local", at, "node $(n.id): dt_scope \"$scope\": $why")
-            any(b -> b[2] == "leaf", leaf_bindings(n, ctx.ops)) && refuse(
+            binds_leaf_step(ctx, n) && refuse(
                 "dt_scope_bind_dt", at,
                 "leaf $(n.id): dt_scope \"$scope\" with a bind_dt \"leaf\" parameter, which cannot hold several step sizes at once"
             )
@@ -858,8 +865,9 @@ function resolve_leaf(ctx, n::SNode, stiff)
     c = Dict{String, Any}("reltol" => reltol)
     at_ = get(ctrl, "abstol", 1.0e-6)
     c["abstol"] = at_ isa AbstractDict ? Dict{String, Any}(String(k) => v for (k, v) in at_) : at_
-    # `cell` for a pointwise leaf with block_diagonal storage (D17, D97),
-    # `global` for every other leaf; a given scope is kept.
+    # `cell` for a pointwise leaf with block_diagonal storage and no bind_dt
+    # "leaf" parameter (D17, D97), `global` for every other leaf; a given
+    # scope is kept.
     c["dt_scope"] = given(ctrl, "dt_scope") ? ctrl["dt_scope"] : default_dt_scope(ctx, n)
     if adaptive
         c["controller"] = given(ctrl, "controller") ? ctrl["controller"] : "PI"

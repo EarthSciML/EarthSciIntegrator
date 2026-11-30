@@ -1063,20 +1063,35 @@ fn block_storage(n: &Node, cx: &CheckContext) -> bool {
     )
 }
 
-/// Rule 19 (spec/partitioning.md §2.1, §6.2; D97, D104), nodes in tree
-/// order, each checked for `dt_scope_not_local`, then `dt_scope_bind_dt`,
-/// then `reshard_without_shard_scope`.
-fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
+/// Whether a leaf has a `bind_dt: "leaf"` parameter, from its own
+/// `bind_dt` or an operator's. Such a leaf's omitted or `"auto"`
+/// `dt_scope` resolves to `global` (§5.5.3, D97), and a given `cell` or
+/// `shard` is refused (rule 19).
+pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
     let binds_leaf = |b: Option<&Value>| {
         b.and_then(Value::as_object)
             .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
     };
+    let Kind::Leaf { ops: names, .. } = &n.kind else {
+        return false;
+    };
+    binds_leaf(n.value.get("bind_dt"))
+        || names
+            .iter()
+            .any(|o| binds_leaf(ops.get(o).and_then(|op| op.bind_dt.as_ref())))
+}
+
+/// Rule 19 (spec/partitioning.md §2.1, §6.2; D97, D104), nodes in tree
+/// order, each checked for `dt_scope_not_local`, then `dt_scope_bind_dt`,
+/// then `reshard_without_shard_scope`.
+fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
-        let Kind::Leaf { ops, coupled } = &n.kind else {
+        let Kind::Leaf { coupled, .. } = &n.kind else {
             continue;
         };
         let scope_at = || ptr(&n.key_ptr("control"), "dt_scope");
         let storage = block_storage(n, cx);
+        let bound = binds_leaf_step(n, cx.ops);
         if let Some(scope) = local_scope(n) {
             let class = leaf_class(n, cx.ops);
             let why = if *coupled {
@@ -1095,10 +1110,6 @@ fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
                     format!("node {}: dt_scope \"{scope}\": {why}", n.id()),
                 ));
             }
-            let bound = binds_leaf(n.value.get("bind_dt"))
-                || ops
-                    .iter()
-                    .any(|o| binds_leaf(cx.ops.get(o).and_then(|op| op.bind_dt.as_ref())));
             if bound {
                 return Err(refuse(
                     codes::DT_SCOPE_BIND_DT,
@@ -1122,7 +1133,7 @@ fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
                 .and_then(|c| c.get("dt_scope"))
                 .and_then(Value::as_str)
                 .filter(|s| *s != "auto");
-            let resolved = given.unwrap_or(if storage { "cell" } else { "global" });
+            let resolved = given.unwrap_or(if storage && !bound { "cell" } else { "global" });
             if resolved != "shard" {
                 return Err(refuse(
                     codes::RESHARD_WITHOUT_SHARD_SCOPE,

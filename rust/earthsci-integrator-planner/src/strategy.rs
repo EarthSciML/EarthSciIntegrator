@@ -131,6 +131,10 @@ pub struct LeafFacts {
     pub coupled: bool,
     /// Whether any of its operators has `structure.depends_on_t` (§5.4).
     pub depends_on_t: bool,
+    /// Whether it has a `bind_dt: "leaf"` parameter, its own or an
+    /// operator's: one scalar cannot hold several cells' step sizes, so its
+    /// default `dt_scope` is `global` (spec/partitioning.md §2.1, D97).
+    pub binds_leaf_dt: bool,
 }
 
 /// The resolved method of a leaf (§5.5.3).
@@ -234,9 +238,11 @@ pub fn block_diagonal_storage(class: Class, uniform_shapes: bool, every_op_block
     class == Class::Pointwise && uniform_shapes && every_op_blocked
 }
 
-/// The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97).
+/// The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97):
+/// `cell` for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"`
+/// parameter, `global` otherwise.
 pub fn default_dt_scope(facts: &LeafFacts) -> &'static str {
-    if block_storage(facts) {
+    if block_storage(facts) && !facts.binds_leaf_dt {
         "cell"
     } else {
         "global"
@@ -328,8 +334,9 @@ pub fn resolve_leaf(given: &Value, facts: &LeafFacts, pointer: &str) -> Result<L
         alg,
         jacobian,
         linsolve,
-        // `cell` for a pointwise leaf with block_diagonal storage (D17,
-        // D97), `global` for every other leaf; a given scope is kept.
+        // `cell` for a pointwise leaf with block_diagonal storage and no
+        // bind_dt "leaf" parameter (D17, D97), `global` for every other
+        // leaf; a given scope is kept.
         dt_scope: given_scope.unwrap_or_else(|| default_dt_scope(facts).into()),
         imex_implicit,
     })
@@ -351,6 +358,7 @@ mod tests {
             block_vars: Some(Some(3)),
             depends_on_t: false,
             coupled: false,
+            binds_leaf_dt: false,
         }
     }
 

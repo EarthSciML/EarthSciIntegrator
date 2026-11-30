@@ -604,6 +604,58 @@ fn dt_scope_at_m3() {
     );
 }
 
+/// §5.5.3, D97: on a pointwise leaf with block_diagonal storage and a
+/// `bind_dt: "leaf"` parameter, its own or an operator's, an omitted or
+/// `"auto"` `dt_scope` resolves to `global`; a given `cell` or `shard` is
+/// refused, `dt_scope_bind_dt` (rule 19).
+#[test]
+fn dt_scope_with_bind_dt_leaf() {
+    let bound = |control: Value| {
+        let mut c = json!({"dt0": 0.0001});
+        for (k, v) in control.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        json!({"bind_dt": {"Kinetics.k1": "leaf"}, "control": c})
+    };
+    for (case, control) in [
+        ("bind-dt-omitted", json!({})),
+        ("bind-dt-auto", json!({"dt_scope": "auto"})),
+        ("bind-dt-global", json!({"dt_scope": "global"})),
+    ] {
+        let p = run(case, None, rob(json!({}), bound(control))).unwrap();
+        assert_eq!(
+            p.resolved_schedule["control"]["dt_scope"], "global",
+            "{case}"
+        );
+    }
+    // The binding on the operator rather than the leaf.
+    let mut rc = rob(json!({}), json!({"control": {"dt0": 0.0001}}));
+    rc["operators"]["kinetics"]["bind_dt"] = json!({"Kinetics.k1": "leaf"});
+    let p = run("bind-dt-operator", None, rc).unwrap();
+    assert_eq!(p.resolved_schedule["control"]["dt_scope"], "global");
+    for scope in ["cell", "shard"] {
+        assert_eq!(
+            refused(
+                &format!("bind-dt-{scope}"),
+                None,
+                rob(json!({}), bound(json!({"dt_scope": scope})))
+            ),
+            (codes::DT_SCOPE_BIND_DT, "/schedule/control/dt_scope".into()),
+            "{scope}"
+        );
+    }
+    // A reshard sees the resolved `global`.
+    let mut leaf = bound(json!({}));
+    leaf["partition"] = json!({"reshard": {"every": 2}});
+    assert_eq!(
+        refused("bind-dt-reshard", None, rob(json!({}), leaf)),
+        (
+            codes::RESHARD_WITHOUT_SHARD_SCOPE,
+            "/schedule/partition/reshard".into()
+        )
+    );
+}
+
 /// spec/plan.md §0.2: `plan.report.json` names the upstream versions this
 /// build was compiled against, not the ones the spec names: earthsci-ast's
 /// own constant, and the earthsci-astdiff version build.rs read from the

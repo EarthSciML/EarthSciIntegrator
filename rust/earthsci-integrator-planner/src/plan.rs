@@ -1132,6 +1132,7 @@ impl Planned {
             block_vars,
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
+            binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
         }
     }
 

@@ -749,6 +749,19 @@ end
         @test d.schedule["control"]["dt_scope"] == "global"
         @test plan_with("Kvaerno4"; control = Dict("dt_scope" => "auto"))().schedule["control"]["dt_scope"] == "cell"
         @test plan_with("Kvaerno4"; control = Dict("dt_scope" => "shard"))().schedule["control"]["dt_scope"] == "shard"
+        # D97: with a bind_dt "leaf" parameter an omitted or "auto" dt_scope
+        # resolves to global; a given cell or shard is refused (rule 19).
+        base["schedule"]["bind_dt"] = Dict("Photo.k" => "leaf")
+        given_scope = pop!(base["schedule"]["control"], "dt_scope")
+        for c in (Dict{String, Any}(), Dict("dt_scope" => "auto"))
+            @test plan_with("Kvaerno4"; control = merge(Dict{String, Any}("dt0" => 1.0e-4), c))().schedule["control"]["dt_scope"] == "global"
+        end
+        base["schedule"]["control"]["dt_scope"] = given_scope
+        for scope in ("cell", "shard")
+            @test refusal(plan_with("Kvaerno4"; control = Dict("dt0" => 1.0e-4, "dt_scope" => scope))) ==
+                ("dt_scope_bind_dt", "/schedule/control/dt_scope")
+        end
+        delete!(base["schedule"], "bind_dt")
         # Without structure.block the storage is dense: global by default, and
         # cell refused (rule 19, dt_scope_not_local).
         delete!(blk, "block")

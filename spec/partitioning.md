@@ -24,12 +24,13 @@ A leaf (spec/run-config.md §4.2) advances the sum of its operators over its int
 
 | Leaf | Allowed | Default (`"auto"` or omitted) |
 |---|---|---|
-| `leaf`, every operator pointwise, storage `block_diagonal` | `global`, `shard`, `cell` | `cell` (D17, D97) |
+| `leaf`, every operator pointwise, storage `block_diagonal`, no `bind_dt: "leaf"` parameter | `global`, `shard`, `cell` | `cell` (D17, D97) |
+| `leaf`, every operator pointwise, storage `block_diagonal`, a `bind_dt: "leaf"` parameter | `global` | `global` (D97) |
 | `leaf`, every operator pointwise, storage `dense` | `global` | `global` |
 | `leaf` whose class is `column` | `global` (`cell` and `shard` are specified in §2.5 and refused until column lane pools are implemented, `unsupported_dt_scope`) | `global` |
 | `leaf` whose class is `stencil` or `global`; any `coupled` node | `global` | `global` |
 
-A leaf's **class** is the coarsest locality of its operators (spec/plan.md §5.5.3). The planner refuses `cell` or `shard` where the table does not allow it: on a stencil or global leaf, on a pointwise leaf with `dense` storage, and on a `coupled` node, `dt_scope_not_local` at the node's `P/control/dt_scope` (spec/run-config.md §8 rule 19); on a column leaf, `unsupported_dt_scope` (rule 16). It also refuses `cell` or `shard` on a leaf with a `bind_dt: "leaf"` parameter, `dt_scope_bind_dt` at the same pointer (rule 19), since one scalar parameter cannot hold the step sizes of several cells at once. A `dt` given on the leaf (fixed, `"step"` or `"accumulated"`) leaves no controller, and `cell` and `shard` then differ from `global` only in their return codes and statistics (§2.3); they are allowed.
+A leaf's **class** is the coarsest locality of its operators (spec/plan.md §5.5.3). The planner refuses `cell` or `shard` where the table does not allow it: on a stencil or global leaf, on a pointwise leaf with `dense` storage, and on a `coupled` node, `dt_scope_not_local` at the node's `P/control/dt_scope` (spec/run-config.md §8 rule 19); on a column leaf, `unsupported_dt_scope` (rule 16). A leaf has a **`bind_dt: "leaf"` parameter** when its own `bind_dt` or one of its operators' binds a parameter to `"leaf"` (spec/run-config.md §4.4). One scalar parameter cannot hold the step sizes of several cells at once, so such a leaf's omitted or `"auto"` `dt_scope` resolves to `global`, and a `cell` or `shard` the run config gives is refused, `dt_scope_bind_dt` at the same pointer (rule 19). A `dt` given on the leaf (fixed, `"step"` or `"accumulated"`) leaves no controller, and `cell` and `shard` then differ from `global` only in their return codes and statistics (§2.3); they are allowed, except with a `bind_dt: "leaf"` parameter: that refusal does not look at `dt`, so it holds on a leaf that gives one too, where `cell` would gain nothing but per-cell statistics.
 
 ### 2.2 `global`
 
