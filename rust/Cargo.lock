@@ -676,9 +676,9 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "earthsci-ast"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "615a3af8df45118fe3ef9c860bc5a127175f2993cedf90d2f72bc126a92fd04b"
+checksum = "fc7756c5b70edb6cf968711643febf08e59e50ab805111aa45c7482abe9c36a1"
 dependencies = [
  "diffsol",
  "earthsciio",
@@ -686,6 +686,7 @@ dependencies = [
  "getrandom 0.3.4",
  "indexmap",
  "jsonschema",
+ "libm",
  "ndarray",
  "num-bigint 0.4.8",
  "num-rational",
@@ -703,8 +704,9 @@ dependencies = [
 
 [[package]]
 name = "earthsci-astdiff"
-version = "0.7.0"
-source = "git+https://github.com/EarthSciML/EarthSciASTDiff.git?rev=b5aa67e4b820c1d0bfe10a7cbfe35b550e3539e2#b5aa67e4b820c1d0bfe10a7cbfe35b550e3539e2"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2aca956603809f0fdd5c4e5ed5073888515afc71ae26da00f00875a5a6329b0"
 dependencies = [
  "earthsci-ast",
  "indexmap",

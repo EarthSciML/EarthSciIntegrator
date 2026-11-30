@@ -229,7 +229,7 @@ function _rhs_document(
     attach_operators!(models, m.operators)
     isets = Dict{String, Any}(k => Dict{String, Any}("kind" => "interval", "size" => n) for (k, n) in m.sizes)
     doc = Dict{String, Any}(
-        "esm" => "1.3.0", "metadata" => Dict{String, Any}("name" => String(name)),
+        "esm" => "2.6.0", "metadata" => Dict{String, Any}("name" => String(name)),
         "index_sets" => isets, "models" => models
     )
     dom = derived_domain(flat.domain)

@@ -21,11 +21,3 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.2.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.2.0" }
 
-# Unreleased dependency, pinned by git revision until it is released.
-# EarthSciASTDiff: upstream main (b5aa67e4b): the named-steps stack (#82-#85),
-# per-cell blocks over caller-named cell axes (#86), named steps on every axis
-# with differentiating joins and a chosen parameter set (#87), and an
-# earthsci-ast requirement that admits 0.16. Drop the pin when the release is
-# out (spec/plan.md §0.2).
-[patch.crates-io]
-earthsci-astdiff = { git = "https://github.com/EarthSciML/EarthSciASTDiff.git", rev = "b5aa67e4b820c1d0bfe10a7cbfe35b550e3539e2" }

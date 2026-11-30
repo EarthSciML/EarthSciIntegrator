@@ -60,7 +60,7 @@ DOCUMENTS = [
 ]
 PLAN_FIXTURES = FIXTURES / "plans" / "fixtures"
 REFUSALS = FIXTURES / "plans" / "refusals"
-ESM_VERSION = "0.15.0"  # EarthSciAST, esm 2.4.0 (spec/plan.md §0.2)
+ESM_VERSION = "0.17.0"  # EarthSciAST (spec/plan.md §0.2)
 
 
 def load(path):

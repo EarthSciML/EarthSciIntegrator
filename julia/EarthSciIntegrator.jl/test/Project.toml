@@ -20,12 +20,10 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
 
 [compat]
-EarthSciAST = "0.16"
-EarthSciASTDiff = "0.7"
+EarthSciAST = "0.17"
+EarthSciASTDiff = "0.8"
 OrdinaryDiffEqSDIRK = "2"
 SciMLBase = "3"
 
-# EarthSciASTDiff: upstream main (see ../Project.toml).
 [sources]
-EarthSciASTDiff = {url = "https://github.com/EarthSciML/EarthSciASTDiff.git", subdir = "pkg/EarthSciASTDiff.jl", rev = "b5aa67e4b820c1d0bfe10a7cbfe35b550e3539e2"}
 EarthSciIntegrator = {path = ".."}

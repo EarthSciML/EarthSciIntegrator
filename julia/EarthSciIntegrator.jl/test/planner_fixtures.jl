@@ -332,7 +332,7 @@ const PLAN_FILES = String[]
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
             if x["kind"] in ("rhs", "residual", "frozen_residual")
-                @test doc["esm"] == "1.3.0" && doc["metadata"] == Dict("name" => x["operator"])
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.

@@ -1,5 +1,5 @@
 {
-  "esm": "1.3.0",
+  "esm": "2.6.0",
   "metadata": {
     "name": "band_model_failed",
     "description": "spec/plan.md §5.2.2: EarthSciASTDiff has no derivative rule for erf, so the third term, (K.y, 0, 1), is band_model_failed. The two terms before it differentiate, so the refusal must be reported against that term, not the first."

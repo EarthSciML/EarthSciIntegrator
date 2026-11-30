@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The esm version a derived document declares (§6.1).
-pub const ESM_VERSION: &str = "1.3.0";
+pub const ESM_VERSION: &str = "2.6.0";
 
 /// The model the Jacobian document adds for its band fields (§6.2), and the
 /// top-level component name a model may not use (§6.1.4). EarthSciASTDiff's

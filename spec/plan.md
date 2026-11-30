@@ -44,6 +44,8 @@ M2 is specified against EarthSciAST **0.14.0** (esm format **2.3.0**, which read
 
 Planner stage C (operator references kept, §4 step 5, §6.1.5) is written against EarthSciAST **0.15.0** (esm 2.4.0 operators; EarthSciAST#766, #768, and §10 items 26 and 28: #772, the Rust crate keeps references at load and flatten, and #776, its merged registry's bodies in canonical number form) and against EarthSciASTDiff **0.7.0** (EarthSciASTDiff#77, §10 item 27: it differentiates references without expanding them, both bindings). These replace the 0.14.0 and 0.6.2 above, and conformance tier 0 runs on EarthSciAST's Python binding 0.15.0.
 
+M3 and M4b are written against EarthSciAST **0.17.0** and EarthSciASTDiff **0.8.0**: a time per lane (EarthSciAST#781, U19), lane reads of an array over another lane set at the lane's own cell, lane calls whose cost is their lanes' (#809, #816, #825), and nested reference calls (#784); EarthSciASTDiff's named steps and time companions for the time-derivative document (#81-#85, #87) and per-cell blocks over caller-named cell axes (#86, D123). Conformance tier 0 runs on the Python binding 0.17.0.
+
 ## 1. Files
 
 ```
@@ -381,7 +383,7 @@ The algebraic operator's plan entry lists its residuals in order, each `{"id", "
 
 A JSON object with exactly these keys:
 
-- `"esm": "1.3.0"`.
+- `"esm": "2.6.0"`, the format EarthSciAST 0.17.0 reads and writes: a derived document carries the source's expressions, so it declares a version that admits every op they may hold (operator references from 2.4.0, `gamma`, `loggamma`, `erf` and `erfc` from 2.6.0, which EarthSciAST refuses in a document that declares less). Until EarthSciAST 0.17 the planners wrote `"1.3.0"`.
 - `"metadata": {"name": "<operator>"}`.
 - `"index_sets"`: every index set of the flattened model, `{"kind": "interval", "size": N}` (§4 step 6 refused any other kind).
 - `"domain"`: when the flattened model has a `domain`, the fields of it that bear on evaluation, as EarthSciASTDiff writes them in its evaluation document (esm-jacobian-spec §8.1): `temporal` with those of `start`, `end` and `reference_time` the source gives (absent when it gives none), then `element_type` and `array_type` when given, each value as EarthSciAST serializes it. `independent_variable` and every other field are left out. So an operator's right-hand-side and Jacobian documents carry the same `domain`. Absent when the flattened model has none, or when none of these fields is given.
