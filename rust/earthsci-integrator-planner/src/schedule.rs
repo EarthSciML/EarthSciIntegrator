@@ -1140,6 +1140,28 @@ fn block_storage(n: &Node, cx: &CheckContext) -> bool {
 /// `bind_dt` or an operator's. Such a leaf's omitted or `"auto"`
 /// `dt_scope` resolves to `global` (§5.5.3, D97), and a given `cell` or
 /// `shard` is refused (rule 19).
+/// The first array state of the model, in canonical order, that is not over
+/// the index sets of the leaf's state variables (D135): EarthSciAST's cell
+/// lanes need every state the derived documents hold over the lane sets, and
+/// those hold every model state (spec/plan.md §6.1.2). `None` when there is
+/// none.
+pub fn lanes_uncovered(
+    n: &Node,
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+) -> Option<String> {
+    let written = crate::settings::leaf_states(n, ops);
+    let sets = info.shapes.get(written.first()?)?;
+    info.states
+        .iter()
+        .find(|s| {
+            !info.shapes.get(*s).is_some_and(|sh| {
+                sh.is_empty() || (sh.len() == sets.len() && sh.iter().all(|x| sets.contains(x)))
+            })
+        })
+        .cloned()
+}
+
 pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
     let binds_leaf = |b: Option<&Value>| {
         b.and_then(Value::as_object)
@@ -1168,13 +1190,15 @@ fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(scope) = local_scope(n) {
             let class = leaf_class(n, cx.ops);
             let why = if *coupled {
-                Some("a coupled node is not sharded")
+                Some("a coupled node is not sharded".to_string())
             } else if matches!(class, Class::Stencil | Class::Global) {
-                Some("its cells read each other within a step")
+                Some("its cells read each other within a step".to_string())
             } else if class == Class::Pointwise && !storage {
-                Some("its Jacobian storage is not block_diagonal, so it has no cells")
+                Some("its Jacobian storage is not block_diagonal, so it has no cells".to_string())
             } else {
-                None
+                lanes_uncovered(n, cx.ops, cx.info).map(|s| {
+                    format!("the model's state {s} is not over the leaf's cells, which cell lanes need (D135)")
+                })
             };
             if let Some(why) = why {
                 return Err(refuse(

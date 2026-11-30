@@ -1187,6 +1187,7 @@ impl Planned {
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
+            lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
         }
     }
 

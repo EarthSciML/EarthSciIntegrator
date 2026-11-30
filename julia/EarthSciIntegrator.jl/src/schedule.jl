@@ -128,6 +128,19 @@ mutable struct AdaptiveSubcycleNode <: Node
     limits::Any                      # a LimitSpec (interpreter.jl)
 end
 
+"""
+`every` (spec/run-config.md §4.9, D48, D50): the child fires on the
+invocation `[t, t+Δ]` that contains some `phase + k·period` (`k ≥ 0`), over
+the time since the end of its previous firing (or the run's start), ending at
+`t+Δ`; otherwise it is the identity. `hold: "tendency"` is not implemented.
+"""
+struct EveryNode <: Node
+    id::String
+    child::Node
+    period::Float64
+    phase::Float64
+end
+
 """`map`: applies a map operator (spec/run-config.md §4.10, operator-interface.md §7)."""
 struct MapNode{O <: AbstractMapOperator} <: Node
     id::String
@@ -139,6 +152,8 @@ end
 children(::LeafNode) = Node[]
 children(::MapNode) = Node[]
 children(n::AdaptiveSubcycleNode) = Node[n.child]
+children(n::EveryNode) = Node[n.child]
+nodekind(::EveryNode) = "every"
 children(n::Union{SequenceNode, StrangNode}) = n.children
 children(n::SubcycleNode) = Node[n.child]
 
@@ -253,6 +268,15 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))
         return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), Int(n))
+    elseif kind == "every"
+        for k in keys(spec)
+            k in ("id", "every", "period", "phase", "hold") || throw(ConfigError("unknown key '$k' on every node $id"))
+        end
+        get(spec, "hold", "none") == "none" ||
+            throw(UnsupportedError("every node $id: hold \"tendency\" is not implemented in this stage"))
+        P = parse_duration(spec["period"], prob, "every $id: period")
+        φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
+        return EveryNode(id, build_node(spec["every"], prob, "$path.every"), P, φ)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"

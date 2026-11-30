@@ -611,7 +611,25 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) ? "cell" : "global"
+default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) ? "cell" : "global"
+
+"""
+Whether every array state of the model is over the index sets of the leaf's
+state variables (D135): EarthSciAST's cell lanes need every state the
+derived documents hold over the lane sets, and those hold every model state
+(§6.1.2). The first array state over other index sets, or `nothing`.
+"""
+function lanes_uncovered(ctx, n::SNode)
+    written = unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n) if haskey(ctx.ops, o)); init = String[]))
+    isempty(written) && return nothing
+    sets = get(ctx.model.shapes, first(written), String[])
+    for s in sort(collect(ctx.model.states))
+        sh = get(ctx.model.shapes, s, String[])
+        (isempty(sh) || Set(sh) == Set(sets)) || return s
+    end
+    return nothing
+end
+lanes_cover(ctx, n::SNode) = lanes_uncovered(ctx, n) === nothing
 
 """
     check_rule_19(ctx, nodes)
@@ -630,6 +648,7 @@ function check_rule_19(ctx, nodes)
             why = n.kind == "coupled" ? "a coupled node is not sharded" :
                 cls in (:stencil, :global) ? "its cells read each other within a step" :
                 cls === :pointwise && !block_storage(ctx, n) ? "its Jacobian storage is not block_diagonal, so it has no cells" :
+                !lanes_cover(ctx, n) ? "the model's state $(lanes_uncovered(ctx, n)) is not over the leaf's cells, which cell lanes need (D135)" :
                 nothing
             why === nothing || refuse("dt_scope_not_local", at, "node $(n.id): dt_scope \"$scope\": $why")
             binds_leaf_step(ctx, n) && refuse(

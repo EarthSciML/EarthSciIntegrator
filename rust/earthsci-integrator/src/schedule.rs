@@ -56,11 +56,56 @@ pub enum SNode {
         child: Box<SNode>,
         limits: usize,
     },
+    /// `every` (spec/run-config.md §4.9): the child fires on the
+    /// invocation that contains some `phase + k·period`, over the time since
+    /// the end of its previous firing.
+    Every {
+        id: String,
+        child: Box<SNode>,
+        period: f64,
+        phase: f64,
+    },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
         id: String,
         idx: usize,
     },
+}
+
+/// Every `every` node's `(period, phase)`, in tree order.
+fn every_nodes(n: &SNode) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    match n {
+        SNode::Every {
+            child,
+            period,
+            phase,
+            ..
+        } => {
+            out.push((*period, *phase));
+            out.extend(every_nodes(child));
+        }
+        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+            for c in children {
+                out.extend(every_nodes(c));
+            }
+        }
+        SNode::Subcycle { child, .. } | SNode::AdaptiveSubcycle { child, .. } => {
+            out.extend(every_nodes(child))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
+/// product then sum) at or after `t`.
+pub fn next_firing(period: f64, phase: f64, t: f64) -> f64 {
+    let mut k = (((t - phase) / period).floor() as i64 - 1).max(0);
+    while phase + k as f64 * period < t {
+        k += 1;
+    }
+    phase + k as f64 * period
 }
 
 /// A built map node. Toy map operators take their `Δ` from the node's
@@ -322,6 +367,28 @@ impl<T: Scalar> Schedule<T> {
                     SNode::Strang { id, children: kids }
                 }
             }
+            Node::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                let id = id_or(id);
+                let period = parse_duration(period)?;
+                let phase = match phase {
+                    None => 0.0,
+                    Some(v) if v.as_f64() == Some(0.0) => 0.0,
+                    Some(v) => parse_duration(v)?,
+                };
+                let child =
+                    Box::new(self.build_node(child, &format!("{path}.every"), pb, needs)?);
+                SNode::Every {
+                    id,
+                    child,
+                    period,
+                    phase,
+                }
+            }
             Node::Subcycle {
                 id,
                 child,
@@ -382,9 +449,9 @@ fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<
         SNode::Sequence { id, children } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
-        SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
-            (id, vec![child.as_ref()])
-        }
+        SNode::Subcycle { id, child, .. }
+        | SNode::AdaptiveSubcycle { id, child, .. }
+        | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
     };
     if !seen.insert(id.clone()) {
         return Err(Error::Config(format!("duplicate node id {id:?}")));
@@ -1355,6 +1422,10 @@ struct Exec<'a, T: Scalar> {
     occ: HashMap<String, usize>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
+    /// The end of each `every` node's last firing, by id (§4.9), and the
+    /// run's start, the end of none.
+    every_last: HashMap<String, f64>,
+    t_start: f64,
 }
 
 /// What one macro step produced.
@@ -1721,6 +1792,18 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     self.exec(c, u, tm, t1, false)?;
                 }
             }
+            SNode::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                if next_firing(*period, *phase, t0) < t1 {
+                    let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
+                    self.exec(child, u, a, t1, false)?;
+                    self.every_last.insert(id.clone(), t1);
+                }
+            }
             SNode::AdaptiveSubcycle { id, child, limits } => {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
@@ -1932,6 +2015,11 @@ impl<T: Scalar> RunSpec<T> {
         };
         let node = rc.schedule_node()?;
         let mut schedule = Schedule::build(&node, &problem, needs)?;
+        if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
+            return Err(Error::Unimplemented(
+                "the adjoint through an every node is not implemented in the Rust runtime".into(),
+            ));
+        }
         for l in &mut schedule.limits {
             l.resolution = resolution;
         }
@@ -2156,6 +2244,17 @@ impl<T: Scalar> RunSpec<T> {
         let (bounds, reasons) = if limits.is_some() {
             limit_stops = tstops.clone();
             limit_stops.push(tspan.1);
+            // Under limits the firing times of `every` nodes are tstops
+            // (spec/run-config.md §4.9, §5).
+            for (period, phase) in every_nodes(&schedule.root) {
+                let mut tau = next_firing(period, phase, tspan.0);
+                while tau <= tspan.1 {
+                    if tau > tspan.0 {
+                        limit_stops.push(tau);
+                    }
+                    tau = next_firing(period, phase, f64::from_bits(tau.to_bits() + 1));
+                }
+            }
             limit_stops.sort_by(f64::total_cmp);
             limit_stops.dedup();
             (vec![tspan.0], vec![])
@@ -2335,6 +2434,7 @@ impl<T: Scalar> RunSpec<T> {
                 bounds.push(self.tspan.1);
             }
         }
+        let mut every_last: HashMap<String, f64> = HashMap::new();
         let mut k = 0;
         loop {
             if let (Some(lim), None) = (&self.limits, tape) {
@@ -2380,6 +2480,7 @@ impl<T: Scalar> RunSpec<T> {
                 index.as_ref(),
                 None,
                 tight_newton,
+                Some(&mut every_last),
             )?;
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
@@ -2437,7 +2538,7 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false)
+        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2451,6 +2552,7 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
         tight_newton: bool,
+        every: Option<&mut HashMap<String, f64>>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
         let stops = ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec();
@@ -2470,8 +2572,13 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
             occ: HashMap::new(),
             tight_newton,
+            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
+            t_start: self.tspan.0,
         };
         ex.exec(&self.schedule.root, u, t0, t1, true)?;
+        if let Some(m) = every {
+            *m = ex.every_last.clone();
+        }
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }

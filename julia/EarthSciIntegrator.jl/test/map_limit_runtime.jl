@@ -3,13 +3,22 @@
 
 using EarthSciIntegrator
 using Test
+using JSON
 @isdefined(REPO) || include("paths.jl")
 
 const ML = EarthSciIntegrator
 
-function _sdm_run(case)
+function _sdm_run(case; edit = nothing)
     out = mktempdir()
-    ML.write_plan(ML.plan(joinpath(PFIX, "toy_source_decay_map", "$case.run.json")), out)
+    rc = joinpath(PFIX, "toy_source_decay_map", "$case.run.json")
+    if edit !== nothing
+        d = JSON.parsefile(rc)
+        d["model"] = joinpath(PFIX, "toy_source_decay_map", d["model"])
+        edit(d)
+        rc = joinpath(mktempdir(), "$case.run.json")
+        write(rc, JSON.json(d))
+    end
+    ML.write_plan(ML.plan(rc), out)
     run, pp = ML.build_plan_run(out)
     ML.forward!(run)
     return run, pp
@@ -73,5 +82,24 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         end
         @test only(run.outputs[end][2]) == u
         @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == nsub
+    end
+    # spec/run-config.md §4.9: the map under `every`, period 1 s, on 0.5 s
+    # macro steps: it fires on [0, 0.5), [1, 1.5), [2, 2.5), [3, 3.5), each
+    # time over the time since its previous firing ended (D48).
+    @testset "every" begin
+        run, pp = _sdm_run("map"; edit = d -> (d["schedule"]["sequence"][2] = Dict("every" => Dict("map" => "decay"), "period" => 1)))
+        @test run.retcode == "Success"
+        u, last = 0.0, 0.0
+        for k in 0:7
+            ta, tb = 0.5k, 0.5(k + 1)
+            u += 0.5
+            if k % 2 == 0
+                u *= exp(-1 * 0.5 * (tb - last))
+                last = tb
+            end
+        end
+        @test only(run.outputs[end][2]) ≈ u rtol = 1.0e-14
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
     end
 end

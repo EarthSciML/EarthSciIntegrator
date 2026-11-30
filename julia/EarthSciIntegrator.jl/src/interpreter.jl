@@ -72,7 +72,25 @@ mutable struct Run
     # `step.limits` (spec/run-config.md §5, D132): the macro steps are then
     # found as the run goes, from `bounds = [t₀]`; `nothing` under `step.dt`.
     limits::Any
+    # `every` nodes (spec/run-config.md §4.9): the end of each one's last
+    # firing, by node id, and its value at the start of each macro step (so a
+    # macro step reruns or replays from its checkpoint alone).
+    every_last::Dict{String, Float64}
+    every_at::Vector{Dict{String, Float64}}
 end
+
+"""
+The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
+product then sum) at or after `t`, of an `every` node.
+"""
+function next_firing(n::EveryNode, t::Float64)
+    k = max(0, floor(Int, (t - n.phase) / n.period) - 1)
+    while n.phase + k * n.period < t
+        k += 1
+    end
+    return n.phase + k * n.period
+end
+
 
 # ---------------------------------------------------------------------------
 # Step limits (spec/run-config.md §5, §4.8; D132)
@@ -255,6 +273,17 @@ function build_run(
         # is landed on, and t_f is the last.
         bounds, reasons = [t0], String[]
         stops = sort!(unique!(vcat(stops, tf)))
+        # Under limits the firing times of `every` nodes are tstops
+        # (spec/run-config.md §4.9, §5).
+        for n in nodes
+            n isa EveryNode || continue
+            τ = next_firing(n, t0)
+            while τ <= tf
+                τ > t0 && push!(stops, τ)
+                τ = next_firing(n, nextfloat(τ))
+            end
+        end
+        sort!(unique!(stops))
     else
         bounds, reasons = macro_bounds(t0, tf, dt, stops)
     end
@@ -279,6 +308,8 @@ function build_run(
     sort!(unique!(bound))
     if haskey(config, "adjoint")
         adj = config["adjoint"]
+        any(n -> n isa EveryNode, nodes) &&
+            throw(UnsupportedError("the adjoint through an every node is not implemented in this stage"))
         for n in nodes
             n isa LeafNode && n.scope !== nothing && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
@@ -378,7 +409,8 @@ function build_run(
     return Run(
         prob, collect(Float64, p), collect(Float64, u0), root, leaves, (t0, tf), dt, bounds, reasons, outs, stops,
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
-        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0, limits
+        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0, limits,
+        Dict{String, Float64}(), Dict{String, Float64}[]
     )
 end
 
@@ -653,6 +685,14 @@ function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::
     return u
 end
 
+function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::Float64)
+    next_firing(node, ta) < tb || return u
+    a = get(run.every_last, node.id, run.tspan[1])
+    u = advance!(run, ctx, node.child, u, a, tb)
+    run.every_last[node.id] = tb
+    return u
+end
+
 function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     p = _params(run, ctx.mode)
@@ -716,6 +756,8 @@ function forward!(run::Run)
         resize!(run.bounds, 1)
         empty!(run.reasons)
     end
+    empty!(run.every_last)
+    empty!(run.every_at)
     try
         k = -1
         while true
@@ -730,6 +772,7 @@ function forward!(run::Run)
             end
             k + 2 > length(run.bounds) && break
             ta, tb = run.bounds[k + 1], run.bounds[k + 2]
+            push!(run.every_at, copy(run.every_last))
             push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
             ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
             u = advance!(run, ctx, run.root, u, ta, tb)
@@ -792,6 +835,7 @@ function rerun_macro(run::Run, k::Integer)
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
+    isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ForwardMode(tape, ctrls))
     held = scope_checkpoint(run)
     for (id, saved) in cp.units
@@ -819,6 +863,7 @@ function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace =
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
+    isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
     return advance!(run, ctx, run.root, u, ta, tb)
 end

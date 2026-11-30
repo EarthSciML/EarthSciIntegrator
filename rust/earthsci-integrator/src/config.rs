@@ -209,6 +209,13 @@ pub enum Node {
         n: Option<usize>,
         limits: Option<Value>,
     },
+    /// `every` (spec/run-config.md §4.9), `hold` none.
+    Every {
+        id: Option<String>,
+        child: Box<Node>,
+        period: Value,
+        phase: Option<Value>,
+    },
     Map {
         id: Option<String>,
         op: String,
@@ -243,6 +250,19 @@ struct SubNode {
     n: Option<usize>,
     #[serde(default)]
     limits: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EveryCfg {
+    #[serde(default)]
+    id: Option<String>,
+    every: Value,
+    period: Value,
+    #[serde(default)]
+    phase: Option<Value>,
+    #[serde(default)]
+    hold: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,8 +356,22 @@ impl Node {
                     bind_dt: m.bind_dt,
                 })
             }
+            "every" => {
+                let e: EveryCfg = serde_json::from_value(v.clone()).map_err(de)?;
+                if e.hold.as_deref().unwrap_or("none") != "none" {
+                    return Err(Error::Unimplemented(
+                        "every: hold \"tendency\" is not implemented".into(),
+                    ));
+                }
+                Ok(Node::Every {
+                    id: e.id,
+                    child: Box::new(Node::from_value(&e.every)?),
+                    period: e.period,
+                    phase: e.phase,
+                })
+            }
             other => Err(Error::Unimplemented(format!(
-                "schedule node {other:?} is not implemented at M1"
+                "schedule node {other:?} is not implemented"
             ))),
         }
     }

@@ -135,6 +135,10 @@ pub struct LeafFacts {
     /// operator's: one scalar cannot hold several cells' step sizes, so its
     /// default `dt_scope` is `global` (spec/partitioning.md §2.1, D97).
     pub binds_leaf_dt: bool,
+    /// Whether every model state's index sets are among the leaf's states'
+    /// (D135): the leaf's cell lanes span every state its derived documents
+    /// write.
+    pub lanes_cover: bool,
 }
 
 /// The resolved method of a leaf (§5.5.3).
@@ -242,7 +246,7 @@ pub fn block_diagonal_storage(class: Class, uniform_shapes: bool, every_op_block
 /// `cell` for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"`
 /// parameter, `global` otherwise.
 pub fn default_dt_scope(facts: &LeafFacts) -> &'static str {
-    if block_storage(facts) && !facts.binds_leaf_dt {
+    if block_storage(facts) && !facts.binds_leaf_dt && facts.lanes_cover {
         "cell"
     } else {
         "global"
@@ -359,6 +363,7 @@ mod tests {
             depends_on_t: false,
             coupled: false,
             binds_leaf_dt: false,
+            lanes_cover: true,
         }
     }
 

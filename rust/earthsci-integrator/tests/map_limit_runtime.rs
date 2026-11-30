@@ -121,3 +121,41 @@ fn planned_subcycle() {
         .collect();
     assert_eq!(got, nsub);
 }
+
+/// spec/run-config.md §4.9: the map under `every`, period 1 s, on 0.5 s macro
+/// steps: it fires on [0, 0.5), [1, 1.5), [2, 2.5), [3, 3.5), each time over
+/// the time since its previous firing ended (D48).
+#[test]
+fn every_node() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/toy_source_decay_map");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("map_limit_runtime/every");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("map.run.json")).unwrap()).unwrap();
+    rc["model"] = serde_json::json!(fx.join(rc["model"].as_str().unwrap()));
+    rc["schedule"]["sequence"][1] = serde_json::json!({"every": {"map": "decay"}, "period": 1});
+    let rcp = dir.join("every.run.json");
+    std::fs::write(&rcp, serde_json::to_string(&rc).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&rcp, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let lp = load_plan::<f64>(&out).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let (mut u, mut last) = (0.0f64, 0.0f64);
+    for k in 0..8 {
+        let tb = 0.5 * (k + 1) as f64;
+        u += 0.5;
+        if k % 2 == 0 {
+            u *= (-0.5 * (tb - last)).exp();
+            last = tb;
+        }
+    }
+    let got = run.outputs.last().unwrap().1[0];
+    assert!((got - u).abs() <= 1e-14 * u, "{got} vs {u}");
+    let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
