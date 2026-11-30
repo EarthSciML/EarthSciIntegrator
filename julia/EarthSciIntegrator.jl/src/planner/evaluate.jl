@@ -336,7 +336,13 @@ eval_rhs(B::BuiltDocument, u, t, F = nothing) = eval_slots(B, u, t, F)[B.perm]
 """The model [`observed_document`](@ref) declares its probe states in; a document that already has a component of this name is refused."""
 const OBSERVED_COMPONENT = "ObservedEval"
 
-"""The probe state of the `k`-th observed (1-based) in the code-point order of their flattened names: `ObservedEval.o_<k>`."""
+"""
+The probe state of the `k`-th observed (1-based) in the code-point order of
+their flattened names: `ObservedEval.o_<k>`. The state's name is 1-based in
+both planners (spec/operator-interface.md §8.5); like `probe_state`,
+each binding takes the position in its own language's indexing, so Julia's
+`observed_state(1)` and Rust's `observed_state(0)` are both `ObservedEval.o_1`.
+"""
 observed_state(k::Integer) = string(OBSERVED_COMPONENT, ".o_", k)
 
 """
@@ -357,10 +363,15 @@ declared with no `shape` is taken as a scalar. The same document as the Rust
 planner's `numeric::observed_document`.
 """
 function observed_document(doc::AbstractDict)
-    flat = EarthSciAST.flatten(load_wire(doc))
-    for key in ("models", "reaction_systems")
-        haskey(get(doc, key, Dict{String, Any}()), OBSERVED_COMPONENT) &&
-            error("the document already has a component $OBSERVED_COMPONENT, the name the observed probe states take")
+    # The top level with String keys, whatever the caller's key type, so
+    # the load and every read below see the document's own maps.
+    out = Dict{String, Any}(String(k) => v for (k, v) in doc)
+    flat = EarthSciAST.flatten(load_wire(out))
+    # Every component kind (models, reaction systems, data sources, ...)
+    # is a top-level map by name.
+    for (key, m) in out
+        m isa AbstractDict && any(c -> String(c) == OBSERVED_COMPONENT, keys(m)) &&
+            error("the document already has a component $OBSERVED_COMPONENT (in $key), the name the observed probe states take")
     end
     names = sort!(String[String(n) for n in keys(flat.observed_variables)])
     variables = Dict{String, Any}()
@@ -385,8 +396,7 @@ function observed_document(doc::AbstractDict)
         push!(equations, Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => rhs))
         push!(pairs, n => x)
     end
-    out = Dict{String, Any}(String(k) => v for (k, v) in doc)
-    models = Dict{String, Any}(String(k) => v for (k, v) in get(doc, "models", Dict{String, Any}()))
+    models = Dict{String, Any}(String(k) => v for (k, v) in get(out, "models", Dict{String, Any}()))
     models[OBSERVED_COMPONENT] = Dict{String, Any}("variables" => variables, "equations" => equations)
     out["models"] = models
     return out, pairs

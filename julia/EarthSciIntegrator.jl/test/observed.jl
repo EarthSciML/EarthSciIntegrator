@@ -59,6 +59,51 @@ observed_stateless() = Dict{String, Any}(
     ),
 )
 
+# `M.x` with no observeds at all (`D(x) = -k x`).
+observed_none() = Dict{String, Any}(
+    "esm" => "2.6.0",
+    "metadata" => Dict{String, Any}("name" => "observed_none"),
+    "models" => Dict{String, Any}(
+        "M" => Dict{String, Any}(
+            "variables" => Dict{String, Any}(
+                "x" => Dict{String, Any}("type" => "unknown", "default" => 2.0),
+                "k" => Dict{String, Any}("type" => "parameter", "default" => 0.5),
+            ),
+            "equations" => Any[Dict{String, Any}("lhs" => _D("x"), "rhs" => _op("*", -1, "k", "x"))],
+        ),
+    ),
+)
+
+# `M.x` (`D(x) = -s x`) with the data-fed parameter `s` (`default` 2) and the
+# observed `y = s x`.
+observed_fed() = Dict{String, Any}(
+    "esm" => "2.6.0",
+    "metadata" => Dict{String, Any}("name" => "observed_fed"),
+    "data_sources" => Dict{String, Any}(
+        "Scale" => Dict{String, Any}(
+            "kind" => "static",
+            "source" => Dict{String, Any}("url_template" => "data/observed_fed/scale.nc"),
+            "metadata" => Dict{String, Any}("esio_format" => "netcdf"),
+        ),
+    ),
+    "models" => Dict{String, Any}(
+        "M" => Dict{String, Any}(
+            "variables" => Dict{String, Any}(
+                "x" => Dict{String, Any}("type" => "unknown", "default" => 1.0),
+                "s" => Dict{String, Any}(
+                    "type" => "parameter", "default" => 2.0,
+                    "update" => Dict{String, Any}("kind" => "data", "source" => "Scale", "from" => Dict{String, Any}("file_variable" => "S")),
+                ),
+                "y" => Dict{String, Any}("type" => "unknown"),
+            ),
+            "equations" => Any[
+                Dict{String, Any}("lhs" => _D("x"), "rhs" => _op("*", -1, "s", "x")),
+                Dict{String, Any}("lhs" => "y", "rhs" => _op("*", "s", "x")),
+            ],
+        ),
+    ),
+)
+
 _param(O, name) = findfirst(s -> s.name == name, EarthSciIntegrator.EarthSciAST.parameters(O.built.prog))
 
 @testset "observed values (issue #91)" begin
@@ -72,6 +117,31 @@ _param(O, name) = findfirst(s -> s.name == name, EarthSciIntegrator.EarthSciAST.
         clash = observed_stateful()
         clash["models"][OBSERVED_COMPONENT] = Dict{String, Any}("variables" => Dict{String, Any}(), "equations" => Any[])
         @test_throws ErrorException observed_document(clash)
+        # So is a component of any other kind with that name.
+        clash = observed_fed()
+        clash["data_sources"][OBSERVED_COMPONENT] = clash["data_sources"]["Scale"]
+        @test_throws ErrorException observed_document(clash)
+        # A document whose top-level keys are Symbols keeps its models.
+        sym = Dict{Symbol, Any}(Symbol(k) => v for (k, v) in observed_stateful())
+        sdoc, spairs = observed_document(sym)
+        @test spairs == pairs
+        @test sdoc["models"]["M"] == observed_stateful()["models"]["M"]
+        @test !haskey(sdoc, :models)
+    end
+
+    @testset "a document with no observeds" begin
+        L = DofLayout(Dict("M.x" => 0), Dict("M.x" => Int[]), ["M.x"])
+        O = ObservedDocument(observed_none(), L, (0.0, 10.0))
+        @test isempty(observed_names(O))
+        @test isempty(observed_values(O, [2.0], copy(O.built.pvec), 1.0))
+        plain = build_document(load_wire(observed_none()), L, (0.0, 10.0))
+        @test eval_rhs(O.built, [2.0], 1.0) == eval_rhs(plain, [2.0], 1.0)
+    end
+
+    @testset "a data-fed parameter at its default" begin
+        L = DofLayout(Dict("M.x" => 0), Dict("M.x" => Int[]), ["M.x"])
+        O = ObservedDocument(observed_fed(), L, (0.0, 10.0))
+        @test observed_values(O, [3.0], copy(O.built.pvec), 0.0) == Dict("M.y" => [6.0])
     end
 
     @testset "a stateful document" begin

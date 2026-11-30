@@ -569,9 +569,12 @@ impl Program {
     /// `(u, p, t)` with the forcing `forcing`, where `u` is the state in
     /// canonical order (empty for a document with no states) and `p` the
     /// program's parameters in its order ([`Program::default_parameters`]
-    /// for the defaults). Each value is the observed over its declared
-    /// shape, column-major (first index fastest); one element for a
-    /// scalar. The observeds are evaluated by the compiled program, so an
+    /// for the defaults). `forcing` `None` is the program's default forcing
+    /// set, each data-fed parameter at its `default` (Julia's `F =
+    /// nothing`); `Some(f)` fills the forcing slots from `f` as
+    /// [`Program::forcing_set`] does. Each value is the observed over its
+    /// declared shape, column-major (first index fastest); one element for
+    /// a scalar. The observeds are evaluated by the compiled program, so an
     /// evaluation at the same `(u, p, t)` and forcing as the last one is
     /// not repeated. An error for a program not built by
     /// [`Program::with_observed`].
@@ -580,7 +583,7 @@ impl Program {
         u: &[f64],
         p: &[f64],
         t: f64,
-        forcing: &Forcing,
+        forcing: Option<&Forcing>,
     ) -> Result<BTreeMap<String, Vec<f64>>, String> {
         let Some(observed) = &self.observed else {
             return Err(
@@ -598,11 +601,15 @@ impl Program {
                 self.p.len()
             ));
         }
-        self.eval_with(
+        let fs = match forcing {
+            Some(f) => self.forcing_set(f)?,
+            None => self.forcing.clone(),
+        };
+        self.eval_with_set(
             |j| u[j],
             |i| p[i],
             t,
-            forcing,
+            &fs,
             |du| {
                 observed
                     .iter()
@@ -814,7 +821,11 @@ pub const OBSERVED_COMPONENT: &str = "ObservedEval";
 
 /// The probe state [`observed_document`] adds for the observed at position
 /// `k` (0-based) of the code-point order of the observeds' flattened names:
-/// `ObservedEval.o_<k+1>`.
+/// `ObservedEval.o_<k+1>`. The state's name is 1-based in both planners
+/// (spec/operator-interface.md §8.5); like [`crate::derived::probe_state`],
+/// each binding takes the position in its own language's indexing, so
+/// Rust's `observed_state(0)` and Julia's `observed_state(1)` are both
+/// `ObservedEval.o_1`.
 pub fn observed_state(k: usize) -> String {
     format!("{OBSERVED_COMPONENT}.o_{}", k + 1)
 }
@@ -848,16 +859,15 @@ pub fn observed_document(
     let top = out
         .as_object_mut()
         .ok_or("the document is not a JSON object")?;
-    for key in ["models", "reaction_systems"] {
-        if top
-            .get(key)
-            .and_then(|m| m.get(OBSERVED_COMPONENT))
-            .is_some()
-        {
-            return Err(format!(
-                "the document already has a component {OBSERVED_COMPONENT}, the name the observed probe states take"
-            ));
-        }
+    // Every component kind (models, reaction systems, data sources, ...)
+    // is a top-level map by name.
+    if let Some((key, _)) = top
+        .iter()
+        .find(|(_, m)| m.get(OBSERVED_COMPONENT).is_some())
+    {
+        return Err(format!(
+            "the document already has a component {OBSERVED_COMPONENT} (in {key}), the name the observed probe states take"
+        ));
     }
     let mut variables = Map::new();
     let mut equations = Vec::new();
