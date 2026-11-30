@@ -749,10 +749,14 @@ function plan_problem(
         push!(ops, n => op)
     end
     # §8.4.5: when an `ic` equation of the plan's model reads a data-fed
-    # parameter, the run starts from EarthSciAST's initial state of the model
-    # with its providers, not from the derived documents' (bound to defaults).
+    # parameter, the run starts from EarthSciAST's initial state with the
+    # model's providers, not from the derived documents' (bound to defaults).
+    # It is built from the first operator's derived document, which holds
+    # the model's `ic` equations and builds where the model's own implicit
+    # equations may not (D140).
     if mflat !== nothing && ic_reads(mflat, Set(keys(plan["forcing"])))
-        u0 = data_initial_state(mfile, F, tspan, L)
+        n1 = first(names)
+        u0 = data_initial_state(EarthSciAST.load_path(joinpath(dir, "derived/$n1.$(first_kind(n1)).esm")), F, tspan, L)
     end
     algebraic = Dict{String, Any}()
     for n in names
@@ -1023,19 +1027,19 @@ plan's `forcing` only), the one whose own solve a planned run reproduces
 data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan) =
     EarthSciAST.esm_problem(file, tspan; compiler = :native, providers = F.providers)
 
-"""The initial state of [`data_problem`](@ref), in the canonical order of `L` (§8.4.5)."""
+"""The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5)."""
 function data_initial_state(file, F, tspan, L::DofLayout)
     prob = try
         data_problem(file, F, tspan)
     catch e
         e isa InterruptException && rethrow()
-        throw(ConfigError("building the plan's model with its data, for the initial state, failed: " * sprint(showerror, e)))
+        throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
     end
     vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
     return Float64[
         prob.u0[
             get(vm, n) do
-                throw(ConfigError("the plan's model built with its data has no state element $n"))
+                throw(ConfigError("the derived document built with the model's data has no state element $n"))
             end,
         ] for n in L.names
     ]
