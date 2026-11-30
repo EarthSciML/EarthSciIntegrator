@@ -1045,14 +1045,16 @@ function bandvalues_json(b::DiffBackend, ctx, v::BandValues)
     return Dict{String, Any}("samples" => out)
 end
 
-"""§8.1 `non_empty`: the operator has a term, and a band when any of its terms references a state."""
+"""§8.1 `non_empty`: the operator has a term, and a band when any of its terms references a state outside an `ifelse` condition."""
 function non_empty_check(b::DiffBackend, ctx, op::PlanOperator)
     if is_algebraic(op)
         isempty(b.ops[op.name].entries) && refuse("validation_empty_operator", "/model", "algebraic operator $(op.name) has no band")
         return
     end
     isempty(op.terms) && refuse("validation_empty_operator", "/model", "operator $(op.name) has no term")
-    reads_state = any(t -> any(n -> is_state(ctx.model, n), t.refs), op.terms)
+    # A state read only in an `ifelse` condition gives a piecewise-constant
+    # term, with no band (spec/methods.md §16).
+    reads_state = any(t -> any(n -> is_state(ctx.model, n), names_outside_conditions(ctx.model, t.expr)), op.terms)
     reads_state && isempty(b.ops[op.name].entries) && refuse(
         "validation_empty_operator", "/model",
         "operator $(op.name) has no band although its terms reference a state"

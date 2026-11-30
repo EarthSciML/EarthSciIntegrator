@@ -51,6 +51,33 @@ fn build_program(
     Ok((prob, prog))
 }
 
+/// [`build_program`] of a document the runtime made (spec/methods.md §16.2).
+fn build_json_program(doc: &Value, tspan: (f64, f64)) -> Result<RhsProgram, String> {
+    let prob = esm_problem(
+        ProblemInput::Json(doc),
+        tspan,
+        ProblemOptions {
+            compiler: Some(Compiler::Native),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
+    rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))
+}
+
+/// The switching documents of an operator (spec/methods.md §16.2), built.
+struct SwitchingPrograms {
+    /// Its plan-wide surfaces, ascending.
+    ks: Vec<usize>,
+    /// The switching document.
+    g: RhsProgram,
+    /// The right-hand-side, Jacobian and time-derivative documents with
+    /// their comparisons shifted, where they have any.
+    rhs: Option<RhsProgram>,
+    jac: Option<RhsProgram>,
+    time: Option<RhsProgram>,
+}
+
 /// The canonical order of a program's states, leaving out the names `skip`
 /// accepts.
 fn program_dofs(prog: &RhsProgram, skip: impl Fn(&str) -> bool) -> Dofs {
@@ -71,6 +98,9 @@ pub(crate) enum ParamSource {
     /// ordinary parameter, which only `ic` equations read, at its `default`
     /// (spec/plan.md §6.3). It is not in `p` (§8.2).
     Fixed(f64),
+    /// The shift of a switching surface (spec/methods.md §16.2): `p` at this
+    /// index, past the plan's parameters, when `p` has it, and 0 otherwise.
+    Shift(usize),
 }
 
 /// A derived document's right-hand side (§8.1) and, for each of its
@@ -90,11 +120,18 @@ impl Document {
         forcing: &BTreeMap<String, PlanForcing>,
         timeline: Arc<ForcingTimeline>,
     ) -> Result<Document, String> {
+        let shift = |name: &str| {
+            name.strip_prefix(&format!("{}.shift_", crate::switching::SWITCHING_MODEL))
+                .and_then(|k| k.parse::<usize>().ok())
+                .filter(|&k| k >= 1)
+                .map(|k| ParamSource::Shift(params.len() + k - 1))
+        };
         let p_index = prog
             .parameters()
             .iter()
             .map(|ps| match params.iter().position(|q| *q == ps.name) {
                 Some(i) => Ok(ParamSource::P(i)),
+                None if shift(&ps.name).is_some() => Ok(shift(&ps.name).expect("checked")),
                 None if forcing.contains_key(&ps.name) => ps
                     .default
                     .map(ParamSource::Fixed)
@@ -150,6 +187,7 @@ impl Document {
             |i| match self.p_index[i] {
                 ParamSource::P(k) => p[k],
                 ParamSource::Fixed(x) => x,
+                ParamSource::Shift(k) => p.get(k).copied().unwrap_or(0.0),
             },
             t,
             forcing,
@@ -193,6 +231,10 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// The switching document (spec/methods.md §16.2) and, per plan-wide
+    /// surface `K` it evaluates, ascending, `(K, program offset of g_K)`;
+    /// `None` for an operator without switching surfaces.
+    pub(crate) switching: Option<(Document, Vec<(usize, usize)>)>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
@@ -326,6 +368,28 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         r.sort_unstable();
         r.dedup();
         Some(r)
+    }
+    fn switches(&self) -> Vec<usize> {
+        self.switching
+            .as_ref()
+            .map(|(_, ks)| ks.iter().map(|&(k, _)| k).collect())
+            .unwrap_or_default()
+    }
+    fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {
+        let Some((doc, ks)) = &self.switching else {
+            return;
+        };
+        let done = doc.eval(u, p, t, |du| {
+            for &(k, off) in ks {
+                out[k] = du[off];
+            }
+        });
+        if let Err(e) = done {
+            self.record("switching", e);
+            for &(k, _) in ks {
+                out[k] = f64::NAN;
+            }
+        }
     }
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
@@ -930,12 +994,118 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         info.doc = Some(Arc::new(doc));
         algebraic.insert(b.name.clone(), info);
     }
+    // The switching surfaces (spec/methods.md §16.1, §16.2): found in each
+    // term operator's right-hand-side document, operators in schedule order,
+    // and numbered plan-wide, a surface two operators share once.
+    let mut surfaces: Vec<crate::switching::Surface> = Vec::new();
+    let mut switch_progs: HashMap<String, SwitchingPrograms> = HashMap::new();
+    for b in &built {
+        if plan["operators"][&b.name]["kind"].as_str() != Some("rhs") {
+            continue;
+        }
+        let read = |path: &str| -> Result<Value, Error> {
+            let text =
+                std::fs::read_to_string(dir.join(path)).map_err(|e| refuse(&b.name, path, e))?;
+            serde_json::from_str(&text).map_err(|e| refuse(&b.name, path, e))
+        };
+        let doc = read(&b.rhs_path)?;
+        let found = crate::switching::discover(&doc);
+        if found.is_empty() {
+            continue;
+        }
+        let mut mine: Vec<(usize, crate::switching::Surface)> = Vec::new();
+        for s in found {
+            let flipped = crate::switching::Surface {
+                a: s.b.clone(),
+                b: s.a.clone(),
+            };
+            let k = match surfaces
+                .iter()
+                .position(|x| x.key() == s.key() || x.key() == flipped.key())
+            {
+                Some(k) => k,
+                None => {
+                    surfaces.push(s);
+                    surfaces.len() - 1
+                }
+            };
+            mine.push((k, surfaces[k].clone()));
+        }
+        mine.sort_by_key(|(k, _)| *k);
+        let build = |d: &Value, path: &str| {
+            build_json_program(d, tspan)
+                .map_err(|e| refuse(&b.name, path, format!("with its switching surfaces: {e}")))
+        };
+        let shifted = |d: &Value, path: &str| -> Result<Option<RhsProgram>, Error> {
+            match crate::switching::with_shifts(d, &mine).map_err(|e| refuse(&b.name, path, e))? {
+                Some(x) => build(&x, path).map(Some),
+                None => Ok(None),
+            }
+        };
+        let g = crate::switching::switching_document(&doc, &mine)
+            .map_err(|e| refuse(&b.name, &b.rhs_path, e))?;
+        let g = build(&g, &b.rhs_path)?;
+        let rhs = shifted(&doc, &b.rhs_path)?;
+        let jac = shifted(&read(&b.jac_path)?, &b.jac_path)?;
+        let time = match &b.time_path {
+            Some(tp) => shifted(&read(tp)?, tp)?,
+            None => None,
+        };
+        switch_progs.insert(
+            b.name.clone(),
+            SwitchingPrograms {
+                ks: mine.iter().map(|(k, _)| *k).collect(),
+                g,
+                rhs,
+                jac,
+                time,
+            },
+        );
+    }
     for b in built {
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
-        let rhs = Document::new(b.rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
+        let mut sp = switch_progs.remove(name);
+        let (rhs_prog, jac_prog, time_prog) = match &mut sp {
+            Some(sp) => (
+                sp.rhs.take().unwrap_or(b.rhs_prog),
+                sp.jac.take().unwrap_or(b.jac_prog),
+                sp.time.take().or(b.time_prog),
+            ),
+            None => (b.rhs_prog, b.jac_prog, b.time_prog),
+        };
+        let switching = match sp {
+            None => None,
+            Some(sp) => {
+                let offsets = sp
+                    .ks
+                    .iter()
+                    .map(|&k| {
+                        let f = crate::switching::function_name(k);
+                        sp.g.state_layout()
+                            .iter()
+                            .find(|bl| bl.name == f)
+                            .map(|bl| (k, bl.flat_offset))
+                            .ok_or_else(|| {
+                                refuse(name, rhs_path, format!("its switching document has no {f}"))
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let d = Document::new(sp.g, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, rhs_path, e))?;
+                d.eval(&m.u0, &m.p, tspan.0, |_| ()).map_err(|e| {
+                    refuse(
+                        name,
+                        rhs_path,
+                        format!("its switching functions at the initial state: {e}"),
+                    )
+                })?;
+                Some((d, offsets))
+            }
+        };
+        let rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
-        let jacobian = Document::new(b.jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
+        let jacobian = Document::new(jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, jac_path, e))?;
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
@@ -944,7 +1114,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
         }
-        let time_doc = match (b.time_prog, &b.time_path) {
+        let time_doc = match (time_prog, &b.time_path) {
             (Some(tp), Some(path)) => {
                 let d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
@@ -955,7 +1125,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             _ => None,
         };
         operators.push(Arc::new(build_operator(
-            name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc,
+            name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc, switching,
         )?));
     }
 
@@ -1604,6 +1774,7 @@ fn build_operator(
     rhs: Document,
     jacobian: Document,
     time_doc: Option<Document>,
+    switching: Option<(Document, Vec<(usize, usize)>)>,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -1730,6 +1901,7 @@ fn build_operator(
         jacobian,
         points,
         time,
+        switching,
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
     })

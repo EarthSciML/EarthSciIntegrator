@@ -1,0 +1,86 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "switch_leave",
+  "description": "spec/toy-problems.md \u00a71.12: x' = a below x_c and c t - b above, x(0) = 0, so x reaches x_c at t = 100 s, slides there while the upper side c t - b points into the surface, and leaves it upward at t = b / c = 150 s: x = a t up to t = 100, x_c up to t = 150, then x_c + c (t - 150)^2 / 2."
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "state"
+    },
+    "a": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 0.01,
+     "description": "rate below the threshold"
+    },
+    "b": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 0.015,
+     "description": "rate above the threshold"
+    },
+    "x_c": {
+     "type": "parameter",
+     "units": "1",
+     "default": 1.0,
+     "description": "threshold"
+    },
+    "c": {
+     "type": "parameter",
+     "units": "1/s^2",
+     "default": 0.0001,
+     "description": "growth of the rate above the threshold"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "x",
+         "x_c"
+        ]
+       },
+       "a",
+       {
+        "op": "-",
+        "args": [
+         {
+          "op": "*",
+          "args": [
+           "c",
+           "t"
+          ]
+         },
+         "b"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 200
+  }
+ }
+}

@@ -161,6 +161,7 @@ impl LaneDoc {
             *slot = match self.p_of[i] {
                 crate::planned::ParamSource::P(k) => p[k],
                 crate::planned::ParamSource::Fixed(v) => v,
+                crate::planned::ParamSource::Shift(k) => p.get(k).copied().unwrap_or(0.0),
             };
         }
         self.calls
@@ -580,6 +581,7 @@ impl LaneOps {
             .map(|s| match *s {
                 crate::planned::ParamSource::P(k) => p[k],
                 crate::planned::ParamSource::Fixed(v) => v,
+                crate::planned::ParamSource::Shift(k) => p.get(k).copied().unwrap_or(0.0),
             })
             .collect();
         let fs = d.prog.forcing_set(self.timeline.at(t))?;

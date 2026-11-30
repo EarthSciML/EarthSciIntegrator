@@ -250,6 +250,40 @@ end
 """The names (states, parameters, observeds) an expression references; `t` and index names are not names (§5.3)."""
 referenced_names(m::PlanModel, e::ASTExpr) = sort!([n for n in EarthSciAST.free_variables(e) if is_name(m, n)])
 
+"""
+    names_outside_conditions(m, e) -> Vector{String}
+
+The names `e` references outside the condition (first argument) of every
+`ifelse`: those whose values can move `e` continuously. A name read only in a
+condition gives `e` a piecewise-constant dependence, a switching surface
+(spec/methods.md §16), whose derivative is zero on each side (§8.1 `non_empty`).
+"""
+function names_outside_conditions(m::PlanModel, e::ASTExpr)
+    out = Set{String}()
+    seen = IdDict{OpExpr, Nothing}()
+    function walk(x)
+        if x isa VarExpr
+            push!(out, x.name)
+        elseif x isa OpExpr
+            haskey(seen, x) && return
+            seen[x] = nothing
+            if x.op == "ifelse"
+                # Every child but the condition: the arms, and any other field.
+                cond = isempty(x.args) ? nothing : x.args[1]
+                for c in EarthSciAST.child_exprs(x)
+                    c === cond || walk(c)
+                end
+            else
+                foreach(walk, EarthSciAST.child_exprs(x))
+            end
+        end
+        return
+    end
+    walk(e)
+    # Names bound inside the expression (faq indices) are not names of the model.
+    return sort!([n for n in out if is_name(m, n)])
+end
+
 """A component path: the name without its last dot-separated segment (§5.1.2)."""
 function component_of(name::AbstractString)
     i = findlast('.', name)
