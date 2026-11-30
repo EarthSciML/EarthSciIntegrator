@@ -863,7 +863,8 @@ A leaf over a unit of `m` cells of the scoped leaf `leaf`: its operators
 ([`UnitOperator`](@ref)) over the unit's state, `block_diagonal` storage of
 `m` cells, the leaf's tolerances, domain and method at the unit's DOFs, and
 an IMEX leaf's parts over the same unit operators. Under `shard`, its
-tolerances carry the unit's [`CellRatios`](@ref) (§6.2).
+tolerances carry the unit's [`CellRatios`](@ref) (§6.2). Its nonnegative DOFs
+are set per unit by [`unit_nonnegative!`](@ref).
 """
 function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
     n, nc = s.n, s.ncells
@@ -885,7 +886,9 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         abstol = Float64[leaf.tol.abstol[(i - 1) * nc + 1] for i in 1:n for _ in 1:m]
         tol = Tolerances(leaf.tol.reltol, abstol, collect(1:(n * m)), s.kind === :shard ? CellRatios(m) : nothing)
     end
-    nonneg = sort!(unique!(Int[(div(j - 1, nc)) * m + k for j in leaf.nonnegative for k in 1:m]))
+    # The unit's nonnegative DOFs depend on its cells: [`unit_nonnegative!`](@ref)
+    # sets them per unit.
+    nonneg = Int[]
     ul = LeafNode(
         leaf.id, leaf.opnames, OperatorSum(ops), leaf.tab, leaf.method, leaf.dt, tol, leaf.dt0, leaf.dtmin, leaf.dtmax,
         leaf.controller, leaf.maxiters, nonneg, leaf.on_violation, leaf.bindings, leaf.linsolve, leaf.check_stages, nothing,
@@ -916,10 +919,29 @@ function unit_clone(ul::LeafNode)
     end
     c = LeafNode(
         ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,
-        ul.maxiters, ul.nonnegative, ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
+        ul.maxiters, copy(ul.nonnegative), ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
         ul.scope
     )
     return c, target
+end
+
+"""
+    unit_nonnegative!(ul, nonneg, cells, n, nc)
+
+Set unit leaf `ul`'s nonnegative DOFs to those of its cells `cells`: unit DOF
+`(i, k)` (species `i`, the unit's `k`-th cell) is nonnegative exactly when
+the leaf's DOF of species `i` at cell `cells[k]` is (`nonneg`, a mask over the
+leaf's `n * nc` DOFs), in ascending order.
+"""
+function unit_nonnegative!(ul, nonneg::BitVector, cells::Vector{Int}, n::Int, nc::Int)
+    v = ul.nonnegative
+    empty!(v)
+    any(nonneg) || return v
+    m = length(cells)
+    for i in 1:n, (k, c) in enumerate(cells)
+        nonneg[(i - 1) * nc + c] && push!(v, (i - 1) * m + k)
+    end
+    return v
 end
 
 """The planned operator under a leaf's operator (`LeafOperator` or `PlannedOperator`), or `nothing`."""
@@ -927,21 +949,26 @@ _planned(o::PlannedOperator) = o
 _planned(o::LeafOperator) = o.op
 _planned(o) = nothing
 
-"""The lane programs of a scoped leaf's operators, built on first use; `nothing` when one operator is not a plan's."""
+"""
+The lane programs of a scoped leaf's operators, built on first use, by
+operator: `nothing` for an operator that is not a plan's (a hand-written one),
+which its unit operator evaluates over the leaf's whole state. `false` when no
+operator is a plan's.
+"""
 function scope_lanes!(leaf::LeafNode, s::ScopeState, pnames, tspan)
     s.whole_state && return nothing
     return lock(s.lock) do
         s.lanes === nothing || return s.lanes
         planned = [_planned(o) for o in leaf.ops.ops]
-        any(isnothing, planned) && return (s.lanes = false)
-        L = first(planned).layout
+        all(isnothing, planned) && return (s.lanes = false)
+        L = something(planned...).layout
         dofs = leaf.state === nothing ? collect(1:length(L.names)) : leaf.state.dofs
         species = String[]
         for x in sort!(collect(keys(L.offset)))
             o = L.offset[x]
             any(d -> o < d <= o + prod(L.extents[x]; init = 1), dofs) && push!(species, x)
         end
-        s.lanes = [lane_ops(op, species, s.capacity, pnames, tspan) for op in planned]
+        s.lanes = Any[op === nothing ? nothing : lane_ops(op, species, s.capacity, pnames, tspan) for op in planned]
     end
 end
 
@@ -979,6 +1006,13 @@ the model state at its start being `bg`, in macro step `k`: every unit
 integrated by [`leaf_forward`](@ref) on the executor threads, then merged
 (spec/partitioning.md §2.3, §2.4): the state, the counts summed, the first
 non-success in unit order, the per-cell or per-shard records of §11.
+
+Every unit is integrated, whatever another unit's outcome, so what the merge
+sees never depends on the thread count or the order of work: a unit that
+ends with a non-success code is merged like any other (its counts and
+records, in unit order), and the invocation's code is the first non-success
+in unit order. A unit whose integration throws contributes nothing to the
+merge; after the merge, the first such exception in unit order is rethrown.
 """
 function scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
@@ -1009,6 +1043,9 @@ function scoped_forward(
     lanes = scope_lanes!(leaf, s, pnames, tspan)
     lanes === false && (lanes = nothing)
     make_resident!(leaf, ta, tb)
+    # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
+    nnmask = falses(n * nc)
+    nnmask[leaf.nonnegative] .= true
     results = Any[nothing for _ in units]
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
@@ -1045,6 +1082,7 @@ function scoped_forward(
             target.xbg = x
             target.bg = bg
             target.batch = batch
+            unit_nonnegative!(ul, nnmask, cells, n, nc)
             xu = Float64[x[(sp - 1) * nc + c] for sp in 1:n for c in cells]
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
@@ -1060,10 +1098,10 @@ function scoped_forward(
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
                 e isa InterruptException && rethrow()
-                # The unit's failure; the executor takes no more units.
+                # The unit's failure; the executor goes on with the next unit,
+                # so every unit runs whatever the threads (see above).
                 UnitFailure(e)
             end
-            results[i] isa UnitFailure && break
         end
         return nothing
     end
@@ -1094,17 +1132,16 @@ function scoped_forward(
     acc, rej = Int[], Int[]
     shard_recs = ShardRecord[]
     failed = nothing
+    thrown = nothing
     # Clips by step index (numbered within each unit), as the leaf's 0-based
     # state-vector indices (spec/tape.md §2).
     clips = Dict{Int, Set{Int}}()
     for (i, cells) in enumerate(units)
         res = results[i]
-        # The first failure in unit order, a thrown error or a non-success
-        # code: an error is rethrown as itself unless an earlier unit's code
-        # is already the invocation's failure, so what is thrown does not
-        # depend on the thread count. A unit not run follows a failure.
-        if res === nothing || res isa UnitFailure
-            failed === nothing && res isa UnitFailure && throw(res.e)
+        # A unit that threw: the first in unit order is rethrown after the
+        # merge. (Every unit ran: a failure outside the units was thrown above.)
+        if res isa UnitFailure
+            thrown === nothing && (thrown = res.e)
             continue
         end
         out, cs, sig = res
@@ -1159,5 +1196,6 @@ function scoped_forward(
     for step in sort!(collect(keys(clips)))
         push!(rec.clips, step => sort!(collect(clips[step])))
     end
+    thrown === nothing || throw(thrown)
     return LeafOutcome(xnew, rec, nf, interior, 0.0)
 end
