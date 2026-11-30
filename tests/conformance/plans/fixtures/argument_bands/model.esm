@@ -1,0 +1,538 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "argument_bands",
+    "description": "Planner fixture for D105: terms whose locality comes from what operator references read in their array arguments (argument bands), a vertical face set paired with its cell axis by axes.faces, and an argument on an index set that is no axis, which reaches nothing."
+  },
+  "index_sets": {
+    "lon": {
+      "kind": "interval",
+      "size": 5
+    },
+    "lat": {
+      "kind": "interval",
+      "size": 3
+    },
+    "lev": {
+      "kind": "interval",
+      "size": 4
+    },
+    "lev_nodes": {
+      "kind": "interval",
+      "size": 5
+    },
+    "src": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Col": {
+      "operators": {
+        "divz": {
+          "params": [
+            "M"
+          ],
+          "body": {
+            "op": "-",
+            "args": [
+              {
+                "op": "index",
+                "args": [
+                  "M",
+                  "i",
+                  "j",
+                  {
+                    "op": "+",
+                    "args": [
+                      "k",
+                      1
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "index",
+                "args": [
+                  "M",
+                  "i",
+                  "j",
+                  "k"
+                ]
+              }
+            ]
+          }
+        },
+        "ddx": {
+          "params": [
+            "F",
+            "a",
+            "b"
+          ],
+          "body": {
+            "op": "-",
+            "args": [
+              {
+                "op": "index",
+                "args": [
+                  "F",
+                  "a",
+                  "j",
+                  "k"
+                ]
+              },
+              {
+                "op": "index",
+                "args": [
+                  "F",
+                  "b",
+                  "j",
+                  "k"
+                ]
+              }
+            ]
+          }
+        },
+        "regrid": {
+          "params": [
+            "E"
+          ],
+          "body": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [],
+            "ranges": {
+              "s": [
+                1,
+                2
+              ]
+            },
+            "expr": {
+              "op": "index",
+              "args": [
+                "E",
+                "i",
+                "j",
+                "s"
+              ]
+            }
+          }
+        }
+      },
+      "variables": {
+        "c": {
+          "type": "unknown",
+          "shape": [
+            "lon",
+            "lat",
+            "lev"
+          ],
+          "default": 1.0
+        },
+        "d": {
+          "type": "unknown",
+          "shape": [
+            "lon",
+            "lat",
+            "lev"
+          ],
+          "default": 2.0
+        },
+        "kc": {
+          "type": "parameter",
+          "default": 0.001
+        },
+        "kd": {
+          "type": "parameter",
+          "default": 0.002
+        },
+        "u": {
+          "type": "parameter",
+          "default": 0.5
+        },
+        "q": {
+          "type": "parameter",
+          "shape": [
+            "lon",
+            "lat",
+            "lev"
+          ],
+          "default": 3.0
+        },
+        "Mz": {
+          "type": "parameter",
+          "shape": [
+            "lon",
+            "lat",
+            "lev_nodes"
+          ],
+          "default": 0.25
+        },
+        "E": {
+          "type": "parameter",
+          "shape": [
+            "lon",
+            "lat",
+            "src"
+          ],
+          "default": 0.125
+        },
+        "Fx": {
+          "type": "unknown",
+          "shape": [
+            "lon",
+            "lat",
+            "lev"
+          ]
+        }
+      },
+      "equations": [
+        {
+          "lhs": "Fx",
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "i",
+              "j",
+              "k"
+            ],
+            "ranges": {
+              "i": [
+                1,
+                5
+              ],
+              "j": [
+                1,
+                3
+              ],
+              "k": [
+                1,
+                4
+              ]
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "u",
+                {
+                  "op": "index",
+                  "args": [
+                    "q",
+                    "i",
+                    "j",
+                    "k"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "c"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "+",
+            "args": [
+              {
+                "op": "faq",
+                "args": [],
+                "output_idx": [
+                  "i",
+                  "j",
+                  "k"
+                ],
+                "ranges": {
+                  "i": [
+                    1,
+                    5
+                  ],
+                  "j": [
+                    1,
+                    3
+                  ],
+                  "k": [
+                    1,
+                    4
+                  ]
+                },
+                "expr": {
+                  "op": "*",
+                  "args": [
+                    -1,
+                    {
+                      "op": "index",
+                      "args": [
+                        "c",
+                        "i",
+                        "j",
+                        "k"
+                      ]
+                    },
+                    {
+                      "op": "apply_operator",
+                      "args": [],
+                      "name": "divz",
+                      "bindings": {
+                        "M": "Mz"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "op": "faq",
+                "args": [],
+                "output_idx": [
+                  "i",
+                  "j",
+                  "k"
+                ],
+                "ranges": {
+                  "i": [
+                    1,
+                    5
+                  ],
+                  "j": [
+                    1,
+                    3
+                  ],
+                  "k": [
+                    1,
+                    4
+                  ]
+                },
+                "expr": {
+                  "op": "apply_operator",
+                  "args": [],
+                  "name": "regrid",
+                  "bindings": {
+                    "E": "E"
+                  }
+                }
+              },
+              {
+                "op": "faq",
+                "args": [],
+                "output_idx": [
+                  "i",
+                  "j",
+                  "k"
+                ],
+                "ranges": {
+                  "i": [
+                    1,
+                    5
+                  ],
+                  "j": [
+                    1,
+                    3
+                  ],
+                  "k": [
+                    1,
+                    4
+                  ]
+                },
+                "expr": {
+                  "op": "*",
+                  "args": [
+                    -1,
+                    "kc",
+                    {
+                      "op": "index",
+                      "args": [
+                        "c",
+                        "i",
+                        "j",
+                        "k"
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "d"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "+",
+            "args": [
+              {
+                "op": "makearray",
+                "args": [],
+                "regions": [
+                  [
+                    [
+                      2,
+                      5
+                    ],
+                    [
+                      1,
+                      3
+                    ],
+                    [
+                      1,
+                      4
+                    ]
+                  ],
+                  [
+                    [
+                      1,
+                      1
+                    ],
+                    [
+                      1,
+                      3
+                    ],
+                    [
+                      1,
+                      4
+                    ]
+                  ]
+                ],
+                "values": [
+                  {
+                    "op": "faq",
+                    "args": [],
+                    "output_idx": [
+                      "i",
+                      "j",
+                      "k"
+                    ],
+                    "ranges": {
+                      "i": [
+                        2,
+                        5
+                      ],
+                      "j": [
+                        1,
+                        3
+                      ],
+                      "k": [
+                        1,
+                        4
+                      ]
+                    },
+                    "expr": {
+                      "op": "*",
+                      "args": [
+                        -1,
+                        {
+                          "op": "apply_operator",
+                          "args": [],
+                          "name": "ddx",
+                          "bindings": {
+                            "F": "Fx",
+                            "a": "i",
+                            "b": {
+                              "op": "-",
+                              "args": [
+                                "i",
+                                1
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "op": "faq",
+                    "args": [],
+                    "output_idx": [
+                      "j",
+                      "k"
+                    ],
+                    "ranges": {
+                      "j": [
+                        1,
+                        3
+                      ],
+                      "k": [
+                        1,
+                        4
+                      ]
+                    },
+                    "expr": {
+                      "op": "*",
+                      "args": [
+                        -1,
+                        {
+                          "op": "apply_operator",
+                          "args": [],
+                          "name": "ddx",
+                          "bindings": {
+                            "F": "Fx",
+                            "a": 1,
+                            "b": 5
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "op": "faq",
+                "args": [],
+                "output_idx": [
+                  "i",
+                  "j",
+                  "k"
+                ],
+                "ranges": {
+                  "i": [
+                    1,
+                    5
+                  ],
+                  "j": [
+                    1,
+                    3
+                  ],
+                  "k": [
+                    1,
+                    4
+                  ]
+                },
+                "expr": {
+                  "op": "*",
+                  "args": [
+                    -1,
+                    "kd",
+                    {
+                      "op": "index",
+                      "args": [
+                        "d",
+                        "i",
+                        "j",
+                        "k"
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 3600
+    }
+  }
+}

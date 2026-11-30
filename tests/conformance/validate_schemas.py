@@ -187,6 +187,16 @@ def check_planner_fixtures(failures):
             model = load(case)["model"]
             if not (case.parent / model).is_file():
                 failures.append(f"{case.relative_to(ROOT)}: model '{model}' does not exist")
+        for warnings in sorted(folder.glob("*.expected-warnings.json")):
+            checked += 1
+            name = warnings.name[: -len(".expected-warnings.json")]
+            if not (folder / f"{name}.run.json").is_file():
+                failures.append(f"{warnings.relative_to(ROOT)}: no {name}.run.json")
+            got = load(warnings)
+            if not isinstance(got, list) or not all(
+                isinstance(w, dict) and isinstance(w.get("code"), str) for w in got
+            ):
+                failures.append(f"{warnings.relative_to(ROOT)}: not a list of warnings with a 'code'")
         for plan in sorted(folder.glob("*.expected-plan.json")):
             checked += 1
             raw = plan.read_text(encoding="utf-8")

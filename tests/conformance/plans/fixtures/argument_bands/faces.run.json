@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "lev_nodes declared as the faces of lev: the c * divz(Mz) term is column by its argument bands, the ddx(Fx) term stencil.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "transport": {
+      "select": {
+        "locality": [
+          "stencil",
+          "column"
+        ]
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "transport",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "chemistry",
+        "alg": "Tsit5"
+      }
+    ]
+  },
+  "step": {
+    "dt": 300
+  }
+}

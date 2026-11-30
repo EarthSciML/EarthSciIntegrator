@@ -1,0 +1,42 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "No axes.faces: lev_nodes is an other axis, so the c * divz(Mz) term is pointwise, and the plan report warns that lev_nodes is likely lev's face set.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "transport": {
+      "select": {
+        "locality": [
+          "stencil",
+          "column"
+        ]
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "transport",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "chemistry",
+        "alg": "Tsit5"
+      }
+    ]
+  },
+  "step": {
+    "dt": 300
+  }
+}
