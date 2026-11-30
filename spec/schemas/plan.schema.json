@@ -154,7 +154,7 @@
       ]
     },
     "mapOperatorPlan": {
-      "description": "A map operator (spec/plan.md §5.1.5, D129): target -> source observed, the sorted targets as writes, and bind_dt when given; its document is derived/<op>.map.esm (§6.8).",
+      "description": "A map operator (spec/plan.md §5.1.5, D132): target -> source observed, the sorted targets as writes, and bind_dt when given; its document is derived/<op>.map.esm (§6.8).",
       "type": "object",
       "required": ["kind", "map", "writes"],
       "additionalProperties": false,

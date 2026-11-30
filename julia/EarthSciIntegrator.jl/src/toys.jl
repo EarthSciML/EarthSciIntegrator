@@ -28,7 +28,7 @@ struct ToyProblem
     # The algebraic operators' unknowns and bounds, by operator name
     # (AlgebraicInfo, algebraic_runtime.jl); empty for a problem without any.
     algebraic::Dict{String, Any}
-    # A plan's observed step limits (spec/plan.md §6.8, D129): each limit
+    # A plan's observed step limits (spec/plan.md §6.8, D132): each limit
     # document's evaluator, by the observed's name.
     limits::Dict{String, Any}
 end

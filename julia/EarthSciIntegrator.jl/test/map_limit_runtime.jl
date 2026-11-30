@@ -1,4 +1,4 @@
-# A plan's maps and step limits (D129; spec/plan.md §6.8, spec/run-config.md
+# A plan's maps and step limits (D132; spec/plan.md §6.8, spec/run-config.md
 # §3.2, §4.8, §5) on toy_source_decay_map (spec/toy-problems.md §1.6).
 
 using EarthSciIntegrator

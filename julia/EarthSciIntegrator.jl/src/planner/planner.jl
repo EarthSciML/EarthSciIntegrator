@@ -17,7 +17,7 @@ mutable struct PlanContext
     time::Tuple{Float64, Float64}
     terms::Vector{Term}
     ops::Dict{String, PlanOperator}
-    # §5.1.5 (D129): the map operators' plan entries, and every observed step
+    # §5.1.5 (D132): the map operators' plan entries, and every observed step
     # limit (§6.8), in code-point order.
     maps::Dict{String, Dict{String, Any}}
     limits::Vector{String}

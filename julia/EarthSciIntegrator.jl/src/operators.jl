@@ -51,7 +51,7 @@ Base.:(==)(a::BlockDiagonalStructure, b::BlockDiagonalStructure) = a.ncells == b
     ColumnStructure(ncols, n, nv, stride, kl, ku)
 
 A leaf state of `n` variables of one shape that holds the vertical axis, of
-extent `nv` (operator-interface.md §4, D128): `ncols` columns of `m = n*nv`
+extent `nv` (operator-interface.md §4, D131): `ncols` columns of `m = n*nv`
 DOFs. `stride` is the product of the shape's extents before the vertical
 dimension. DOF `d` (0-based, species-major: variable `d ÷ ncells`, cell
 `d % ncells` column-major over the shape, `ncells = ncols*nv`) is in column
@@ -324,7 +324,7 @@ end
 """
     BandedJacobian(s::ColumnStructure)
 
-`column` storage (operator-interface.md §4, D128): per column of `s`, LAPACK
+`column` storage (operator-interface.md §4, D131): per column of `s`, LAPACK
 band storage of its `m × m` matrix with room for pivoting's fill, `ld =
 2kl + ku + 1` rows by `m` columns, column-major; local entry `(r, c)` (0-based)
 of column `col` at 0-based offset `col*ld*m + c*ld + kl + ku + r - c`.

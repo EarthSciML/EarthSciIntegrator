@@ -295,7 +295,7 @@ pub struct CheckContext<'a> {
     /// The operators that have `structure.block` (§5.4), for rule 19's
     /// storage test.
     pub blocks: &'a BTreeSet<String>,
-    /// The map operators' plan entries (§5.1.5, D129).
+    /// The map operators' plan entries (§5.1.5, D132).
     pub maps: &'a BTreeMap<String, Value>,
 }
 
@@ -321,7 +321,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
-/// A name in a `limits` list (§7.1, D129): `name_unresolved`, or
+/// A name in a `limits` list (§7.1, D132): `name_unresolved`, or
 /// `name_wrong_kind` when it is not a scalar observed, at its pointer.
 fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
     let name = l.as_str().unwrap_or_default();
@@ -350,7 +350,7 @@ fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
 }
 
 /// Every observed step limit, `step.limits` and every `subcycle`'s, each
-/// once, in code-point order (§6.8, D129).
+/// once, in code-point order (§6.8, D132).
 pub fn observed_limits(root: &Node, rc: &RunConfig) -> Vec<String> {
     let mut out = BTreeSet::new();
     let mut add = |v: Option<&Value>| {
@@ -689,7 +689,7 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
 /// not count toward "twice"). A default operator advanced nowhere is
 /// reported at `/schedule`.
 fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
-    // Rule 3 for map nodes (§5.1.5, D129): a map operator.
+    // Rule 3 for map nodes (§5.1.5, D132): a map operator.
     for n in root.preorder() {
         if !matches!(n.kind, Kind::Map) {
             continue;
@@ -1430,7 +1430,7 @@ pub fn write(
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
                     if l.is_string() {
-                        // An observed limit as written (§7.1, D129).
+                        // An observed limit as written (§7.1, D132).
                         list.push(l.clone());
                         continue;
                     }
@@ -1460,7 +1460,7 @@ pub fn write(
                 n.value.get("hold").cloned().unwrap_or(json!("none")),
             );
         }
-        // §7.1 (D129): the map operator's bind_dt on the node.
+        // §7.1 (D132): the map operator's bind_dt on the node.
         Kind::Map => {
             let o = n.value["map"].as_str().unwrap_or_default();
             out.insert("map".into(), json!(o));

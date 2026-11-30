@@ -228,7 +228,7 @@ operator in code-point order that matches nothing.
 """
 function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDict)
     opdefs = get(config, "operators", Dict{String, Any}())
-    # Map operators take no terms (§5.1.5, D129).
+    # Map operators take no terms (§5.1.5, D132).
     names = sort!(String[String(k) for (k, d) in opdefs if !haskey(d, "map")])
     for n in names
         sel = opdefs[n]["select"]
@@ -313,7 +313,7 @@ end
 """
     map_operators(m, config) -> Dict{String, Dict{String, Any}}
 
-§5.1.5 (D129): each map operator of the run config, operators and then
+§5.1.5 (D132): each map operator of the run config, operators and then
 targets in code-point order: the target a state (not a solved unknown;
 `name_unresolved`, `name_wrong_kind`, or `unsupported_map_parameter_target`
 for a parameter), the source an observed (`name_unresolved`,

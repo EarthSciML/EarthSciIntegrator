@@ -400,7 +400,7 @@ rules 2, 3, 5–9, 12, 13, 15 and 19 in rule order.
 function check_schedule(ctx, root::SNode)
     m, ops, config = ctx.model, ctx.ops, ctx.config
     nodes = allnodes(root)
-    # §7.1 (D129): an observed limit resolves to a scalar observed, and gets a
+    # §7.1 (D132): an observed limit resolves to a scalar observed, and gets a
     # limit document (§6.8).
     function observed_limit(l, at)
         need_kind(m, l, :observed, at, "step limit")
@@ -449,7 +449,7 @@ function check_schedule(ctx, root::SNode)
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
     end
-    # Rule 3 for map nodes (§5.1.5, D129): a map operator.
+    # Rule 3 for map nodes (§5.1.5, D132): a map operator.
     for n in nodes
         n.kind == "map" || continue
         o = String(n.spec["map"])
@@ -976,7 +976,7 @@ function resolve_tree(ctx, n::SNode, stiff)
             ]
         end
     elseif n.kind == "map"
-        # §7.1 (D129): the operator's bind_dt on the node.
+        # §7.1 (D132): the operator's bind_dt on the node.
         o = String(n.spec["map"])
         out["map"] = o
         haskey(ctx.maps[o], "bind_dt") && (out["bind_dt"] = ctx.maps[o]["bind_dt"])

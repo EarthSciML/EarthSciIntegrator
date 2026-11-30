@@ -81,9 +81,9 @@ pub struct Planned {
     pub term_localities: Vec<Locality>,
     /// The operators by name (passes 1–3).
     pub operators: BTreeMap<String, Operator>,
-    /// The map operators' plan entries (§5.1.5, D129).
+    /// The map operators' plan entries (§5.1.5, D132).
     pub maps: BTreeMap<String, Value>,
-    /// The map and limit documents (§6.8, D129): (path, kind, operator, bytes).
+    /// The map and limit documents (§6.8, D132): (path, kind, operator, bytes).
     pub observed_docs: Vec<(String, &'static str, String, Vec<u8>)>,
     /// Pass 4: each operator's structure.
     pub structures: BTreeMap<String, Structure>,
@@ -349,7 +349,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         .collect();
 
     // Pass 1 selection, then pass 2 per operator; pass 3 is in `select`.
-    // §5.1.5 (D129): map operators, before selection's refusals.
+    // §5.1.5 (D132): map operators, before selection's refusals.
     let maps = operators::maps(&rc, &info)?;
     let mut ops = operators::select(&rc, &info, &terms, &term_localities)?;
     for op in ops.values_mut() {
@@ -846,7 +846,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         );
     }
 
-    // §6.8 (D129): each map operator's document, of its sources in target
+    // §6.8 (D132): each map operator's document, of its sources in target
     // order, and each observed step limit's.
     let mut observed: Vec<(&'static str, String, Vec<String>)> = planned
         .maps

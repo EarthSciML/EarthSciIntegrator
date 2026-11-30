@@ -15,5 +15,5 @@ footprint `[[-1], [0]]`, the seam read as offset −1), `chemistry` (`{"class": 
 leaf over all three, `imex` implicit `vertical`, `chemistry` and explicit `horizontal`, `dt` 0.05, `linsolve`
 `{"banded": {}}`.
 
-The planner changes nothing for D128: the runtimes build the leaf's `column` storage (operator-interface.md §4,
+The planner changes nothing for D131: the runtimes build the leaf's `column` storage (operator-interface.md §4,
 §8.3) from `structure.column.axis` and the right-hand-side documents' shapes.

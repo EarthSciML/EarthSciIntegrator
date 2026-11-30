@@ -49,7 +49,7 @@ pub enum SNode {
         child: Box<SNode>,
         n: usize,
     },
-    /// A `subcycle` under `limits` (spec/run-config.md §4.8, D129): the
+    /// A `subcycle` under `limits` (spec/run-config.md §4.8, D132): the
     /// limits are `Schedule::limits[limits]`.
     AdaptiveSubcycle {
         id: String,
@@ -69,12 +69,12 @@ pub struct MapSpec<T: Scalar> {
     pub id: String,
     pub op: Arc<dyn MapOperator<T>>,
     pub bind: BindKind,
-    /// The node's `bind_dt` (a plan's map, D129): parameter index and kind,
+    /// The node's `bind_dt` (a plan's map, D132): parameter index and kind,
     /// set in the parameters the map reads.
     pub binds: Vec<(usize, BindKind)>,
 }
 
-/// One entry of a `limits` list (spec/run-config.md §5, D129): an observed's
+/// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
 /// limit document, or a fixed maximum in seconds.
 #[derive(Clone)]
 pub enum LimitEntry {
@@ -184,7 +184,7 @@ pub struct Schedule<T: Scalar> {
     pub leaves: Vec<LeafSpec<T>>,
     pub maps: Vec<MapSpec<T>>,
     pub solves: Vec<SolveSpec<T>>,
-    /// The adaptive subcycles' limits (D129).
+    /// The adaptive subcycles' limits (D132).
     pub limits: Vec<LimitSpec>,
 }
 
@@ -329,7 +329,7 @@ impl<T: Scalar> Schedule<T> {
                 limits,
             } => {
                 if let Some(l) = limits {
-                    // spec/run-config.md §4.8 (D129): adaptive substeps.
+                    // spec/run-config.md §4.8 (D132): adaptive substeps.
                     let id = id_or(id);
                     let spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
                     self.limits.push(spec);
@@ -465,7 +465,7 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
-    // D128: a banded leaf's storage is `column` (operator-interface.md §4,
+    // D131: a banded leaf's storage is `column` (operator-interface.md §4,
     // §8.3), from its column operators' axis and its own states.
     if wants_banded(l.linsolve.as_ref()) {
         structure = column_structure(&ops, &dofs, id)?;
@@ -551,7 +551,7 @@ fn build_leaf<T: Scalar>(
                     _ => e,
                 }
             })?;
-            // D128: a banded W holds the couplings inside each column only,
+            // D131: a banded W holds the couplings inside each column only,
             // so every operator it differentiates is pointwise or column.
             if matches!(ls, LinsolveKind::Banded) {
                 for (k, op) in ops.iter().enumerate() {
@@ -1084,7 +1084,7 @@ fn imex_partition(
     Ok(parts)
 }
 
-/// Whether a `linsolve` value asks for `banded` (D128).
+/// Whether a `linsolve` value asks for `banded` (D131).
 fn wants_banded(v: Option<&serde_json::Value>) -> bool {
     match v {
         Some(serde_json::Value::String(s)) => s == "banded",
@@ -1094,7 +1094,7 @@ fn wants_banded(v: Option<&serde_json::Value>) -> bool {
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D128): some operator is a column operator over the leaf's own
+/// §8.3, D131): some operator is a column operator over the leaf's own
 /// states (`column_over`), all of those agree, and the half-bandwidths are
 /// the largest distances below and above the diagonal, in level-major local
 /// indices, of the band entries of the leaf's `pointwise` and `column`
@@ -1562,7 +1562,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 };
                 let mut out = u.to_vec();
                 let mut mask = Vec::new();
-                // The node's bind_dt (D129).
+                // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p = if m.binds.is_empty() {
                     self.p
@@ -1811,7 +1811,7 @@ pub struct RunSpec<T: Scalar> {
     pub bounds: Vec<f64>,
     /// The reason for each macro step's size.
     pub reasons: Vec<&'static str>,
-    /// `step.limits` (spec/run-config.md §5, D129): the macro steps are
+    /// `step.limits` (spec/run-config.md §5, D132): the macro steps are
     /// then found from the state as the run goes (`bounds` is `[t0]`), and
     /// land on every one of `limit_stops` (the tstops, `t_f` last).
     pub limits: Option<LimitSpec>,
@@ -1897,7 +1897,7 @@ impl<T: Scalar> RunSpec<T> {
             }
         }
         let step = rc.step.clone().unwrap_or_default();
-        // spec/run-config.md §5 (D129): limits, the resolution (which also
+        // spec/run-config.md §5 (D132): limits, the resolution (which also
         // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
         let resolution = step.resolution.as_ref().map(parse_duration).transpose()?;
         let mut limits = match &step.limits {

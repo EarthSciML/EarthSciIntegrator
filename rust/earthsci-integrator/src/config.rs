@@ -212,7 +212,7 @@ pub enum Node {
     Map {
         id: Option<String>,
         op: String,
-        /// Model parameter ← step kind (spec/run-config.md §4.4, D129).
+        /// Model parameter ← step kind (spec/run-config.md §4.4, D132).
         bind_dt: Option<std::collections::BTreeMap<String, String>>,
     },
     /// A `solve` node (spec/run-config.md §4.10), as written.
@@ -251,7 +251,7 @@ struct MapNode {
     #[serde(default)]
     id: Option<String>,
     map: String,
-    /// Written by the planner from the map operator's `bind_dt` (D129).
+    /// Written by the planner from the map operator's `bind_dt` (D132).
     #[serde(default)]
     bind_dt: Option<std::collections::BTreeMap<String, String>>,
 }

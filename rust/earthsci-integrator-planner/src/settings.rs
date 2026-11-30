@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// §7.3: `step` with `dt` or `limits` (each `{"max": seconds}`) when given,
 /// `hit` always (sorted), and `hit_multiples` and `resolution` when given.
-/// An observed limit is written as given (D129). Rules 9 and 12 are
+/// An observed limit is written as given (D132). Rules 9 and 12 are
 /// checked with the schedule.
 pub fn step(rc: &RunConfig, info: &ModelInfo) -> Result<Value> {
     let given = rc

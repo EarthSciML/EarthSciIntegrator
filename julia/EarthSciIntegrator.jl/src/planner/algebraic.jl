@@ -982,7 +982,7 @@ end
 """
     observed_document(m, name, observeds) -> DerivedDocument
 
-§6.8 (D129): the document that evaluates `observeds`, built as §6.5's frozen
+§6.8 (D132): the document that evaluates `observeds`, built as §6.5's frozen
 residual document: no terms, every state the zero right-hand side, and
 `FrozenEval.frozen_m` holding the `m`-th observed. A map document (`name` the
 map operator, `observeds` its sources in target order) or a limit document

@@ -5,7 +5,7 @@ The model (spec/toy-problems.md §1.6, `tests/conformance/toys/source_decay_map.
 the observed `Box.dtcap = cfl / (1 + u)`, a step limit. `a` = 1, `r` = 0.5, `cfl` = 0.5; `solver.time_span` 0–4.
 
 **Operators.** `source` (`select` component `Box`): the one term of `D(u)`, pointwise. `decay`, a map operator
-(spec/plan.md §5.1.5, D129): `{"kind": "map", "map": {"Box.u": "Box.u_decayed"}, "writes": ["Box.u"],
+(spec/plan.md §5.1.5, D132): `{"kind": "map", "map": {"Box.u": "Box.u_decayed"}, "writes": ["Box.u"],
 "bind_dt": {"Box.dt": "node"}}`; no terms, locality or structure.
 
 **Derived documents.** `source.rhs.esm`, `source.jacobian.esm`, and `decay.map.esm` (§6.8): §6.5's frozen residual

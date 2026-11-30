@@ -127,7 +127,7 @@ impl Selector<'_> {
     }
 }
 
-/// §5.1.5 (D129): each map operator of the run config, operators and then
+/// §5.1.5 (D132): each map operator of the run config, operators and then
 /// targets in code-point order: the target a state that is not a solved
 /// unknown (`name_unresolved`, `name_wrong_kind`, or
 /// `unsupported_map_parameter_target` for a parameter), the source an
@@ -229,7 +229,7 @@ pub fn select(
         .and_then(Value::as_object)
         .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
         .unwrap_or_default();
-    // Map operators take no terms (§5.1.5, D129).
+    // Map operators take no terms (§5.1.5, D132).
     let declared: BTreeMap<&str, &Value> = declared
         .into_iter()
         .filter(|(_, op)| op.get("map").is_none())

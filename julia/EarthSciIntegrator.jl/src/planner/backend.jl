@@ -155,7 +155,7 @@ mutable struct DiffBackend <: PlanBackend
     # An algebraic operator's parameter products (spec/plan.md §6.6, D127),
     # by operator: (kind, document) pairs, and each product's plan-entry io.
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
-    # The map and limit documents (spec/plan.md §6.8, D129), by derived path.
+    # The map and limit documents (spec/plan.md §6.8, D132), by derived path.
     observed_docs::Dict{String, Any}
 end
 DiffBackend() = DiffBackend(
@@ -848,7 +848,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
             )
         end
     end
-    # §6.8 (D129): each map operator's document, of its sources in target
+    # §6.8 (D132): each map operator's document, of its sources in target
     # order, and each observed step limit's.
     for (kind, o, obs) in vcat(
             Any[("map", o, Any[e["map"][t] for t in e["writes"]]) for (o, e) in ctx.maps],

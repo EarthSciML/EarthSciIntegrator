@@ -420,7 +420,7 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
             ours.push(name);
         }
     }
-    // The map and limit documents (§6.8, D129).
+    // The map and limit documents (§6.8, D132).
     for (path, _, _, bytes) in &p.observed_docs {
         let name = path.trim_start_matches("derived/").to_string();
         let want = std::fs::read(golden.join("derived").join(&name))
@@ -815,7 +815,7 @@ fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
-    // `toy_column_imex`'s stencil seam (M4b, D128).
+    // `toy_column_imex`'s stencil seam (M4b, D131).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,

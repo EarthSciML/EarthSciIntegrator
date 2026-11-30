@@ -27,7 +27,7 @@
   "step": {
     "dt": 0.25
   },
-  "description": "IMEX Euler: the stencil advection explicit, the column diffusion and the pointwise exchange implicit, solved per column by the banded LU (D128).",
+  "description": "IMEX Euler: the stencil advection explicit, the column diffusion and the pointwise exchange implicit, solved per column by the banded LU (D131).",
   "schedule": {
     "leaf": [
       "horizontal",

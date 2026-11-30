@@ -37,7 +37,7 @@ pub struct ToyProblem<T: Scalar> {
     /// The algebraic operators' unknowns and bounds, by operator name
     /// (a plan's, spec/plan.md §5.9.7); empty for the hand-written toys.
     pub algebraic: std::collections::BTreeMap<String, crate::algebraic::AlgebraicInfo>,
-    /// A plan's observed step limits (spec/plan.md §6.8, D129): each limit
+    /// A plan's observed step limits (spec/plan.md §6.8, D132): each limit
     /// document's evaluator, by the observed's name; empty for the toys.
     pub limits: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
 }

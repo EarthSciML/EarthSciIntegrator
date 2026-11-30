@@ -197,7 +197,7 @@ pub struct PlannedOperator {
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
     /// for each state of `states`, the 0-based dimension of its shape that
-    /// is that axis, if any (D128).
+    /// is that axis, if any (D131).
     column: Option<(String, Vec<Option<usize>>)>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
@@ -329,7 +329,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
-        // §8.3, D128: the leaf's own state variables, whole, of one shape
+        // §8.3, D131: the leaf's own state variables, whole, of one shape
         // that holds the axis at one dimension.
         let (axis, dims) = self.column.as_ref()?;
         let mut shape: Option<(&Vec<usize>, usize)> = None;
@@ -628,7 +628,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
     if names.is_empty() {
         return Err(cfg("plan.json: the schedule names no operator".into()));
     }
-    // Map operators are built from their map documents below (§6.8, D129),
+    // Map operators are built from their map documents below (§6.8, D132),
     // not as term operators.
     names.retain(|(_, role)| !matches!(role, Role::Map));
     // Each operator's documents, by the plan's `derived` list.
@@ -1017,7 +1017,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         }
         state_dofs.insert(name.clone(), r.collect());
     }
-    // §6.8 (D129): the map operators and the observed step limits, each a
+    // §6.8 (D132): the map operators and the observed step limits, each a
     // document built as a frozen residual document.
     let mut maps: Vec<Arc<dyn crate::operator::MapOperator<T>>> = Vec::new();
     let mut limits: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
@@ -1382,7 +1382,7 @@ impl PlannedFrozen {
     }
 }
 
-/// A map operator a plan supplies (spec/plan.md §5.1.5, §6.8, D129): its map
+/// A map operator a plan supplies (spec/plan.md §5.1.5, §6.8, D132): its map
 /// document, evaluated as a frozen residual document, and each target's
 /// canonical DOFs, in target order. It takes no discrete decisions; its
 /// adjoint calls are refused, as the planner refuses an adjoint through a
@@ -1916,7 +1916,7 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // A column operator's axis, at its dimension of each state (D128).
+    // A column operator's axis, at its dimension of each state (D131).
     let column = st["column"]["axis"].as_str().map(|axis| {
         (
             axis.to_string(),

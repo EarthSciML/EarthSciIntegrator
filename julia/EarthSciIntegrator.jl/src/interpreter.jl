@@ -69,13 +69,13 @@ mutable struct Run
     retcode::String
     failure::String
     q::Float64                        # the integrated functional q(t_f) of a functional over time
-    # `step.limits` (spec/run-config.md §5, D129): the macro steps are then
+    # `step.limits` (spec/run-config.md §5, D132): the macro steps are then
     # found as the run goes, from `bounds = [t₀]`; `nothing` under `step.dt`.
     limits::Any
 end
 
 # ---------------------------------------------------------------------------
-# Step limits (spec/run-config.md §5, §4.8; D129)
+# Step limits (spec/run-config.md §5, §4.8; D132)
 
 """A `limits` list: each entry an observed's name or a `{"max": d}`'s `d`, and `step.resolution`."""
 mutable struct LimitSpec
@@ -191,7 +191,7 @@ function build_run(
     for k in keys(step)
         k in ("dt", "hit", "limits", "resolution", "hit_multiples") || throw(UnsupportedError("step.$k is not implemented in this stage"))
     end
-    # spec/run-config.md §5 (D129): limits, the resolution (which also
+    # spec/run-config.md §5 (D132): limits, the resolution (which also
     # floors adaptive subcycles' substeps, §4.8), multiples as tstops.
     res = haskey(step, "resolution") ? parse_duration(step["resolution"], prob, "step.resolution") : nothing
     for n in nodes
@@ -712,7 +712,7 @@ function forward!(run::Run)
         l.scope === nothing || reset!(l.scope)
     end
     if run.limits !== nothing
-        # Under step.limits the macro steps are found from the state (D129).
+        # Under step.limits the macro steps are found from the state (D132).
         resize!(run.bounds, 1)
         empty!(run.reasons)
     end

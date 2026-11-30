@@ -31,5 +31,5 @@
       }
     ]
   },
-  "description": "spec/toy-problems.md \u00a71.6: a ForwardEuler leaf, then the map u <- u exp(-r \u0394) with dt bound to the map node's \u0394 (D129)."
+  "description": "spec/toy-problems.md \u00a71.6: a ForwardEuler leaf, then the map u <- u exp(-r \u0394) with dt bound to the map node's \u0394 (D132)."
 }

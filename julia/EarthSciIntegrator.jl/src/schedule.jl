@@ -118,7 +118,7 @@ struct SubcycleNode <: Node
 end
 
 """
-`subcycle` under `limits` (spec/run-config.md §4.8, §5, D129): the child over
+`subcycle` under `limits` (spec/run-config.md §4.8, §5, D132): the child over
 substeps each the smallest of its limits at the substep's start, floored at
 `step.resolution` (set when the run is built), up to the end of the interval.
 """
@@ -260,7 +260,7 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
     elseif kind == "map"
         name = String(spec["map"])
         haskey(prob.maps, name) || throw(ConfigError("map node $id names '$name', which is not a map operator of $(prob.name)"))
-        # A plan writes the map operator's bind_dt on the node (D129).
+        # A plan writes the map operator's bind_dt on the node (D132).
         return MapNode(id, name, prob.maps[name], _bindings(spec, prob))
     else
         throw(UnsupportedError("schedule node '$kind' (node $id) is not implemented in this stage"))
@@ -615,7 +615,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # forms (all of them, except IMEX Euler's explicit part and every operator of
         # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
         jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : ops
-        # D128: a banded W holds the couplings inside each column only.
+        # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops
                 c = op isa LeafOperator ? op.op.class : ""

@@ -88,7 +88,7 @@ pub fn add_restricted<T: crate::Scalar>(
     }
 }
 
-/// A column operator's columns over a leaf's state vector (§8.3, D128):
+/// A column operator's columns over a leaf's state vector (§8.3, D131):
 /// the leaf's own state variables, `n` of them, all of one shape that holds
 /// the vertical axis `axis` (extent `nv`) at one dimension, before which the
 /// shape's extents multiply to `stride`; `ncols` columns.
@@ -171,7 +171,7 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// A column operator's columns over a leaf's state vector, the model
     /// state at `dofs` (ascending): `None` when the operator is not a
     /// column operator a plan supplies, or the leaf's own states are not all
-    /// whole and of one shape that holds its axis (§8.3, D128).
+    /// whole and of one shape that holds its axis (§8.3, D131).
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
         None
     }

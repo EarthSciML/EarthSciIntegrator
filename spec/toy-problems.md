@@ -106,7 +106,7 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 
 ### 1.12 `column_imex` (M4b)
 
-Implicit columns and IMEX Euler with the per-column banded solve (D128). Fixture `toy_column_imex`.
+Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
 
 - Index sets `x` (4, horizontal) and `lev` (6, vertical). States $A$ and $B$ over `x` × `lev`; $A$ starts at $1 + i/4 + k^2/8$ (an `ic`), $B$ at 0.25. Parameters $k_z = 40$, $v = 0.5$, $k_f = 3$, $k_b = 1.5$. Interval $[0, 1]$, macro step 0.25.
 - Three operators, by locality: `vertical` (column), $A_k' \mathrel{+}= k_z (A_{k+1} - 2A_k + A_{k-1})$ with zero flux at both ends; `horizontal` (stencil), periodic upwind advection of $A$ along `x` at speed $v$; `chemistry` (pointwise), $r = k_f A - k_b B$, $A' \mathrel{-}= r$, $B' \mathrel{+}= r$.
@@ -179,7 +179,7 @@ The documents are in [`../tests/conformance/toys/`](../tests/conformance/toys/),
 | `advection_reaction` | `advection_reaction.esm` | model `Reaction` owns $A$ and $B$ and the exchange; model `Transport` authors `D(Reaction.A)` (periodic upwind, the seam cell reading cell 64), joined by `operator_compose`; `transport` = `{"components": "Transport"}`, `reaction` = `{"components": "Reaction"}` | `Reaction.A`, `Reaction.B`, species-major |
 | `source_decay_map` | `source_decay_map.esm` | model `Box`; the map is the observed `Box.u_decayed` reading `Box.dt` (eqice's form) | `Box.u` |
 
-`source_decay_map` is planned from M4b, when `map` operators arrive (D129; fixture `toy_source_decay_map`); at M2 its document was validated and its planning was a refusal fixture (`unsupported_map_operator`).
+`source_decay_map` is planned from M4b, when `map` operators arrive (D132; fixture `toy_source_decay_map`); at M2 its document was validated and its planning was a refusal fixture (`unsupported_map_operator`).
 
 ### 4.2 Cases
 

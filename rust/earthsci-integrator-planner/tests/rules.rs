@@ -229,7 +229,7 @@ fn rule_2_names() {
 
 /// §7.1: observed limits are resolved after the schedule's unsupported
 /// constructs and before the operator rules: a map node naming a term
-/// operator is reported only after the limit (D129).
+/// operator is reported only after the limit (D132).
 #[test]
 fn step_limits() {
     let solve = json!({"sequence": [

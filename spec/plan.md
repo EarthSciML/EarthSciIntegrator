@@ -25,7 +25,7 @@ Every choice in this chapter that can change a byte of the output is stated exac
 | A used data-fed parameter (§4.1) without a nonzero `default` at every element | refused | `forcing_without_scale` |
 | Parameter `update` rules of any other kind, `schedule` included, and a `data` rule beside another rule (D75, amended by D87) | refused | `unsupported_parameter_update` |
 | A `loader_fields` entry that names no parameter of the flattened model (D87) | refused | `unsupported_forcing` |
-| **From M4b** (D129): `map` operators and `map` nodes, with their map documents (§6.8); observed step limits in `step.limits` or `subcycle.limits`, with their limit documents (§6.8) | planned | — |
+| **From M4b** (D132): `map` operators and `map` nodes, with their map documents (§6.8); observed step limits in `step.limits` or `subcycle.limits`, with their limit documents (§6.8) | planned | — |
 | A `map` target that is a parameter (a parameter that changes during the run); a run config with `adjoint` whose schedule has a `map` node (the map document's Jacobian, for `map_vjp`, is not yet emitted) | refused | `unsupported_map_parameter_target`, `unsupported_map_adjoint` |
 | `split_explicit`, `crossing` updates (spec/run-config.md §8 rule 16) | refused | `unsupported_split_explicit`, `unsupported_crossing_update` |
 | A state with a model bound (`lb`, `ub`, U18) other than `lb` 0 alone (`lb` 0 alone puts the state in its leaf's `domain.nonnegative`, spec/run-config.md §4.2; D95) | refused | `unsupported_state_bounds` |
@@ -34,7 +34,7 @@ Every choice in this chapter that can change a byte of the output is stated exac
 | Derived kinds `residual` (§6.4), `frozen_residual` and `frozen_jacobian` (§6.5), from M4b | emitted | — |
 | Derived kinds `vjp` and `frozen_vjp` of an algebraic operator (§6.6), when the run config has `adjoint` (D127) | emitted | — |
 | Derived kind `vjp` of a right-hand-side operator, and `second_order`, `param_jacobian`, `forcing_jacobian` (U7–U9, M4); `condition` (U6) | not emitted | — |
-| Derived kinds `map` and `limit` (§6.8, D129) | emitted | — |
+| Derived kinds `map` and `limit` (§6.8, D132) | emitted | — |
 | `column_block` structure (U9) | not emitted | — |
 
 A run config whose `adjoint` key is present is planned; its checkpoint schedule is a placeholder (§7.6) and no adjoint artifact is derived.
@@ -194,7 +194,7 @@ An operator is the set of its terms in term order, with the run config's `bind_d
 {"variable": "Chem.O3", "contribution": 1, "summand": 0, "provenance": "Transport", "locality": "stencil"}
 ```
 
-#### 5.1.5 Map operators (M4b, D129)
+#### 5.1.5 Map operators (M4b, D132)
 
 A run-config operator with `map` is a **map operator**. Its pairs are checked in code-point order of target, before selection's refusals: the target must resolve (`name_unresolved` at `/operators/<op>/map/<target>`) to a state variable (`name_wrong_kind`; a solved algebraic unknown is not one) or a parameter (`unsupported_map_parameter_target`, rule 16: a parameter that changes during a run is not yet specified for the runtimes); the source must resolve to an observed (`name_unresolved`, `name_wrong_kind`, at the same pointer); and the source's shape (its declared shape, §6.1.1, `[]` when it has none and is scalar) must equal the target's (`map_shape_mismatch`, rule 2, at the same pointer). The plan entry of a map operator is `{"kind": "map", "map": {target: source, …}, "writes": [targets, sorted]}`, with `bind_dt` as the run config gives it; it has no terms, locality, reads or structure. A map operator is **advanced** where a `map` node names it (rule 5); a map operator no `map` node names is `operator_not_advanced` at `/operators/<op>`, and a `map` node may name only a map operator (`operator_kind_mismatch` at `P/map`), as a `leaf` may name only a term operator.
 
@@ -498,7 +498,7 @@ $f_t$ is the partial derivative with forcing held fixed: time dependence that en
 
 The document is validated by `time_band_model` (§8.1) in a planner that differentiates exactly in $t$ (D107).
 
-### 6.8 The map and limit documents `<operator>.map.esm` and `<observed>.limit.esm` (M4b, D129)
+### 6.8 The map and limit documents `<operator>.map.esm` and `<observed>.limit.esm` (M4b, D132)
 
 A map operator (§5.1.5) and an observed step limit each give one document that evaluates observeds, built exactly as §6.5 builds a frozen residual document, for a list of observeds $O_1, O_2, \ldots$: §6.1's document with no terms, every state the zero right-hand side, plus in the model `FrozenEval` a state `FrozenEval.frozen_m` per $O_m$, declared with $O_m$'s shape and `default` 0.0, `D(FrozenEval.frozen_m) = O_m` read cell by cell.
 

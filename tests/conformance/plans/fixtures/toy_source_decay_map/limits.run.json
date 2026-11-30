@@ -37,5 +37,5 @@
       }
     ]
   },
-  "description": "The same with macro steps under limits: the observed Box.dtcap = cfl/(1 + u) and a fixed maximum, with a resolution (spec/run-config.md \u00a75, D129)."
+  "description": "The same with macro steps under limits: the observed Box.dtcap = cfl/(1 + u) and a fixed maximum, with a resolution (spec/run-config.md \u00a75, D132)."
 }
