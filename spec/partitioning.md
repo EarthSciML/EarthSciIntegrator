@@ -1,6 +1,6 @@
 # Partitioning and executors
 
-**Status:** M3 draft, 2026-11-24. Normative for both implementations (D1, D8). Shared memory only: one rank, its tiles, shards and threads. Ranks, halo exchange between ranks and cross-rank lane migration are M5's and M5b's (architecture §7, §14). Background: architecture §7, D6, D10, D17, D20; this chapter's decisions are D96–D104.
+**Status:** M3 draft, 2026-11-24. Normative for both implementations (D1, D8). Shared memory only: one rank, its tiles, shards and threads. Ranks, halo exchange between ranks and cross-rank lane migration are M5's and M5b's (architecture §7, §14). Background: architecture §7, D6, D10, D17, D20; this chapter's decisions are D96–D108.
 
 A leaf (spec/run-config.md §4.2) advances the sum of its operators over its interval. This chapter says how a runtime divides that work among threads without changing what is computed, and the one case, `dt_scope: shard`, in which the division is part of the numerics. It defines `dt_scope` (§2), lane pools (§3), executors (§4), the order of every reduction (§5), shard composition and re-sharding (§6), forcing at scale (§7), tiles for stencil leaves (§8), the invariance a runtime must show and the fixtures that check it (§9), the run-config and plan keys (§10), and what the tape records (§11).
 
@@ -82,7 +82,7 @@ Under `shard` and `global` every lane of a shard moves together (one $h$, one $t
 
 ### 3.3 The time of a lane (D98)
 
-A lane is evaluated at its own time. EarthSciAST's lane programs (Rust `RhsProgram::lanes`, Julia `lanes`; U3, EarthSciAST 0.5.0) take one scalar $t$ per call. Until they take a time per lane (U19), a runtime evaluates in one call only the lanes whose stage times are equal bit for bit, and the other lanes of the batch as padding of that call; it calls once per distinct time. That is always correct, since a lane's value depends only on its own inputs (rule 4). With U19 (EarthSciAST#781: Rust `LaneProgram::eval_times_into`, Julia `rhs!` with a vector of times) a batch is one call whatever its times; EarthSciAST.jl serves such a call by groups of equal time for now. Which lanes share a call never changes a value.
+A lane is evaluated at its own time. EarthSciAST's lane programs (Rust `RhsProgram::lanes`, Julia `lanes`; U3, EarthSciAST 0.5.0) took one scalar $t$ per call. With U19 (EarthSciAST#781, released in EarthSciAST 0.16.0: Rust `LaneProgram::eval_times_into`, Julia `rhs!` with a vector of times), which both runtimes use, a batch is one call whatever its times; EarthSciAST.jl serves such a call by groups of equal time for now. A runtime without U19 evaluates in one call only the lanes whose stage times are equal bit for bit, and the other lanes of the batch as padding of that call, calling once per distinct time. That is also correct, since a lane's value depends only on its own inputs (rule 4). Which lanes share a call never changes a value.
 
 The same holds for forcing: a lane's call takes the forcing set its own step selects (spec/operator-interface.md §8.4.1, §7 below), so lanes of one batch taking different sets are evaluated in separate calls until a lane program takes a set per lane.
 
@@ -137,7 +137,7 @@ Under `shard`, a leaf whose plan gives `reshard: {"every": k}` re-composes its s
 R_c = \sum_{\text{attempts}} \sum_{j \in c} \Big(\frac{e_j}{\mathrm{sc}_j}\Big)^2 ,
 ```
 
-summed over every step attempt (accepted or rejected) of the shard containing $c$ during the leaf's invocations in the previous macro step, the inner sum over the cell's DOFs in species order and the outer in attempt order, in f64. It is formed from the ratios the shard's error norm already computes (spec/methods.md §7): those of the norm whose value the controller accepts or rejects the attempt on, and of no other norm the method computes (not a Newton increment's, spec/methods.md §5.2). A method whose error estimate is the larger of two norms adds the ratios of the norm that gave it (the first on a tie). An attempt that computes no error estimate (a singular iteration matrix, a Newton iteration that fails, or a first step whose estimate is taken without a norm) adds nothing, and neither does an attempt whose error estimate is not finite, so $R_c$ is always finite. $R_c$ is part of the leaf's persistent state, kept with its units' controllers: it is saved in a checkpoint and restored from it (§11), so a resumed run re-shards exactly as the uninterrupted run does, and it is never shared between runs. The cells are sorted by $R_c$ descending, ties (equal bit patterns) by cell index ascending, and the sorted list is cut into $S$ contiguous shards as in §6.1; each new shard lists its cells in increasing cell order. The new shards' controllers start from the state of the old shard that held the new shard's first cell (its smallest), proposal included. `reshard: "none"` (the default) keeps the composition of §6.1 for the whole run. $R_c$ is deterministic within a language; across languages it agrees only to tolerance, so the compositions, and with them the trajectories, may differ to tolerance (D10).
+summed over every step attempt (accepted or rejected) of the shard containing $c$ during the leaf's invocations in the previous macro step, the inner sum over the cell's DOFs in species order and the outer in attempt order, in f64. It is formed from the ratios the shard's error norm already computes (spec/methods.md §7): those of the norm whose value the controller accepts or rejects the attempt on, and of no other norm the method computes (not a Newton increment's, spec/methods.md §5.2). A method whose error estimate is the larger of two norms adds the ratios of the norm that gave it (the first on a tie). An attempt that computes no error estimate (a singular iteration matrix, a Newton iteration that fails, or a first step whose estimate is taken without a norm) adds nothing, and neither does an attempt whose error estimate is not finite, so $R_c$ is always finite. An attempt rejected for a domain violation (spec/methods.md §8.5, §11), of its new state or, under `check_stages`, of a stage, adds its ratios like any other: its error estimate is computed before the domain check. $R_c$ is part of the leaf's persistent state, kept with its units' controllers: it is saved in a checkpoint and restored from it (§11), so a resumed run re-shards exactly as the uninterrupted run does, and it is never shared between runs. The cells are sorted by $R_c$ descending, ties (equal bit patterns) by cell index ascending, and the sorted list is cut into $S$ contiguous shards as in §6.1; each new shard lists its cells in increasing cell order. The new shards' controllers start from the state of the old shard that held the new shard's first cell (its smallest), proposal included. `reshard: "none"` (the default) keeps the composition of §6.1 for the whole run. $R_c$ is deterministic within a language; across languages it agrees only to tolerance, so the compositions, and with them the trajectories, may differ to tolerance (D10).
 
 ### 6.3 Order of work
 
@@ -173,7 +173,7 @@ Within one implementation, on one machine:
 | `global` | shard count, tile count, thread count, lane capacity, order of work |
 | `shard` | thread count, lane capacity, order of work (not the composition) |
 
-"Bitwise" covers the state at every output time, the per-cell (or per-shard) accepted and rejected counts, and the return code. Across implementations results agree to tolerance (D10; the `cross_language` check).
+"Bitwise" covers the state at every output time, the per-cell (or per-shard) accepted and rejected counts, and the return code. Result files (spec/schemas/result.schema.json) carry no per-cell or per-shard counts or codes, so this check runs inside each implementation, on the values its runtime returns (Rust `tests/conformance_m3.rs`, Julia `test/m3.jl`), not on result files. Across implementations results agree to tolerance (D10; the `cross_language` check).
 
 ### 9.2 The fixture model
 
@@ -185,21 +185,21 @@ Runtime cases are in [`../tests/conformance/m3/cases.json`](../tests/conformance
 
 | Check | Meaning |
 |---|---|
-| `invariance` | Run the case once per entry of `variants`, each an override of the leaf partitions (`shards`, `lanes`) and of the run-time thread count, and compare every run with the first: the output states, the per-cell (`cell`) or per-shard (`shard`) accepted and rejected counts and the return codes must be equal bit for bit. Each implementation on its own. |
+| `invariance` | Run the case once per entry of `variants`, each an override of the leaf partitions (`shards`, `lanes`) and of the run-time thread count, and compare every run with the first: the output states, the per-cell (`cell`) or per-shard (`shard`) accepted and rejected counts and the return codes must be equal bit for bit. Each implementation on its own, inside its own tests (§9.1): the counts and codes are not in result files. |
 | `scope_agreement` | The case's output states agree with the same implementation's result for the case named by `against`, which differs only in `dt_scope`, to `rtol` relative to each component's largest magnitude, as `reference` compares. The two integrate the same problem with different controllers, so they differ by about the integration tolerance. |
 
 Each runtime's own tests also check rule 4 of §3.1 on `reseact_mini`'s planned operators: for every cell, the lane-program value of `rhs`, `jac` and `ft` at capacities 1, 3 and 8, with the cell in every lane position and with padding, equals the whole-domain value bit for bit.
 
 ### 9.4 Planner fixtures
 
-Planner fixture `reseact_mini` (spec/plan.md §9) covers the plan keys of §10 and the time-derivative document (spec/plan.md §6.7). Refusal fixtures: `dt-scope-stencil` (`dt_scope: cell` on the transport leaf; `dt_scope_not_local`), `dt-scope-bind-dt` (`cell` on a leaf with a `bind_dt: "leaf"` parameter; `dt_scope_bind_dt`), `dt-scope-column` (`cell` on a column leaf; `unsupported_dt_scope`). Goldens are written by the Julia planner (spec/plan.md §9).
+Planner fixture `reseact_mini` (spec/plan.md §9) covers the plan keys of §10 and the time-derivative document (spec/plan.md §6.7). Refusal fixtures: `dt-scope-stencil` (`dt_scope: cell` on the transport leaf; `dt_scope_not_local`), `dt-scope-bind-dt` (`cell` on a leaf with a `bind_dt: "leaf"` parameter; `dt_scope_bind_dt`), `dt-scope-column` (`cell` on a column leaf; `unsupported_dt_scope`), `reshard-without-shard-scope` (a `reshard` on a leaf whose `dt_scope` is `cell`; `reshard_without_shard_scope`). Goldens are written by the Julia planner (spec/plan.md §9).
 
 ### 9.5 The M3 gate's agreement when step sequences differ (D108)
 
 The M3 gate (D96) compares the Julia and Rust runs of reseact at the gate's tolerances: transport `SSPRK43` with `reltol` $10^{-4}$, `abstol` $10^{-6}$; chemistry `Rosenbrock23` with `reltol` $10^{-4}$, `abstol` $10^{-9}$. Where the two runs take the same steps they must agree to $10^{-9}$ relative (the `cross_language` check). Where their step sequences differ, which a rounding difference in an error estimate is enough to cause, they are judged against a **truth run** instead, not against each other:
 
 - **Truth.** Julia on the same plan's model, schedule and step, with every leaf's tolerances $10^{3}$ times tighter than the gate's: chemistry `reltol` $10^{-7}$, `abstol` $10^{-12}$; transport `reltol` $10^{-7}$, `abstol` $10^{-9}$.
-- **Error of a run.** For each species, at every output time and cell, the difference $|x - x^st|$ between the run's value $x$ and the truth's $x^st$, measured two ways: relative to the value, $|x - x^st| / |x^st|$, and in the leaf's weighted error norm at the gate's tolerances, $|x - x^st| / (\mathrm{abstol} + \mathrm{reltol}\,\max(|x|, |x^st|))$. A species' error is the worst over output times and cells.
+- **Error of a run.** For each species, at every output time and cell, the difference $|x - x^\ast|$ between the run's value $x$ and the truth's $x^\ast$, measured two ways: relative to the value, $|x - x^\ast| / |x^\ast|$, and in the leaf's weighted error norm at the gate's tolerances, $|x - x^\ast| / (\mathrm{abstol} + \mathrm{reltol}\,\max(|x|, |x^\ast|))$. A species' error is the worst over output times and cells.
 - **Pass.** For every species, Rust's error in the weighted norm is at most twice Julia's (both runs at the gate's tolerances). Both measures are reported per species for both runtimes.
 
 The criterion was chosen by the user (2026-11-27) after the like-for-like comparison showed the two runtimes' step sequences diverging from a $1.6\times10^{-13}$ relative difference in one step size, with OH at a sunrise cell differing by 2.5 % of its value while every other species stayed within $10^{-4}$ of its largest value.
@@ -214,7 +214,7 @@ A `leaf` node's `partition` (spec/run-config.md §6.2) takes:
 |---|---|---|
 | `shards` | integer ≥ 1, or `"auto"` | shard count (M2) |
 | `shard_size` | integer ≥ 1 | cells per shard, turned into a count (M2) |
-| `lanes` | integer ≥ 1 | the lane capacity $L$; omitted, the runtime chooses. Changes no result (§3.1) |
+| `lanes` | integer ≥ 1 | the lane capacity $L$; omitted, the runtime chooses. Changes no result (§3.1). Read only on a pointwise or column leaf; on a stencil or global leaf, which has no lanes, it is accepted and ignored, and the plan does not carry it (§10.2) |
 | `reshard` | `"none"` or `{"every": k}`, $k \ge 1$ | §6.2; allowed only with `dt_scope: shard` (else `reshard_without_shard_scope`, rule 19) |
 
 `partition.shards` at the top level keeps its M2 meaning. Threads are not a run-config key (§4).

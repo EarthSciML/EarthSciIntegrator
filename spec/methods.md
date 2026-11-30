@@ -315,7 +315,7 @@ $\beta$ defaults to (`beta1`, `beta2`, `pid_beta3`). Accept when $\phi \ge$ `pid
 
 ### 8.5 Other rejections
 
-- **Domain violation** (§11) or **non-finite $E$** (§7): $h \leftarrow h \cdot q_{\min}$, as OrdinaryDiffEq does for `isoutofdomain` (OrdinaryDiffEqCore `src/integrators/integrator_utils.jl:136`, `:616`).
+- **Domain violation** (§11) or **non-finite $E$** (§7): $h \leftarrow h \cdot q_{\min}$, as OrdinaryDiffEq does for `isoutofdomain` (OrdinaryDiffEqCore `src/integrators/integrator_utils.jl:136`, `:616`). An attempt's error estimate $E$ is computed from the full step before the domain check, and the domain check is made whatever $E$ is. A domain rejection takes no controller decision on $E$, but a `dt_scope: shard` leaf still adds the attempt's ratios to its re-sharding signal (spec/partitioning.md §6.2).
 - **Newton failure** (§5.2): $h \leftarrow h/\texttt{failfactor}$. The next attempt's Newton rate starts at 1, as every attempt's does (§5.2 step 4).
 - **Singular $W$** (§4.2): always a rejection, with the size the controller's rejection rule gives at $E = 2$.
 

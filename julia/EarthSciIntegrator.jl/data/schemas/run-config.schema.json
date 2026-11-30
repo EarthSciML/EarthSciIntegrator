@@ -654,7 +654,7 @@
         "shards": {"oneOf": [{"type": "integer", "minimum": 1}, {"$ref": "#/$defs/auto"}]},
         "shard_size": {"type": "integer", "minimum": 1},
         "lanes": {
-          "description": "Lane capacity of the leaf's lane pools (spec/partitioning.md §3, §10.1). Omitted: the runtime chooses. Changes no result.",
+          "description": "Lane capacity of the leaf's lane pools (spec/partitioning.md §3, §10.1). Omitted: the runtime chooses. Changes no result. Ignored on a stencil or global leaf.",
           "type": "integer", "minimum": 1
         },
         "reshard": {
