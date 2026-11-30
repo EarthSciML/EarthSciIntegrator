@@ -196,7 +196,9 @@ def check_planner_fixtures(failures):
             if not isinstance(got, list) or not all(
                 isinstance(w, dict) and isinstance(w.get("code"), str) for w in got
             ):
-                failures.append(f"{warnings.relative_to(ROOT)}: not a list of warnings with a 'code'")
+                failures.append(
+                    f"{warnings.relative_to(ROOT)}: not a list of warnings with a 'code'"
+                )
         for plan in sorted(folder.glob("*.expected-plan.json")):
             checked += 1
             raw = plan.read_text(encoding="utf-8")
