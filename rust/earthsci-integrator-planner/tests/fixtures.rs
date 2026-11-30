@@ -40,6 +40,7 @@ const CASES: &[(&str, &str)] = &[
     ("reseact_mini", "cell"),
     ("reseact_mini", "shard"),
     ("reseact_mini", "coupled"),
+    ("reseact_mini", "coupled_rosenbrock"),
     ("toy_box_lcp", "newton"),
     ("toy_box_lcp", "ptc"),
     ("toy_cubic_roots", "newton"),

@@ -1243,35 +1243,43 @@ impl Planned {
     }
 
     /// The operators §6.7 gives a time-derivative document: those whose
-    /// `structure.depends_on_t` is true that a leaf whose resolved method is
-    /// a Rosenbrock method advances, in code-point order (D102).
+    /// `structure.depends_on_t` is true that a `leaf` or `coupled` node
+    /// whose resolved method is a Rosenbrock method advances (not through
+    /// its `frozen` entries alone), in code-point order (D102). The walk is
+    /// the schedule's: `sequence` and `strang` children, the `subcycle` and
+    /// `every` child.
     pub fn rosenbrock_time_operators(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
-        fn walk(v: &Value, out: &mut Vec<(String, Vec<String>)>) {
-            match v {
-                Value::Object(o) => {
-                    if let (Some(alg), Some(ops)) =
-                        (o.get("alg").and_then(Value::as_str), o.get("leaf"))
-                    {
-                        let names = match ops {
-                            Value::String(s) => vec![s.clone()],
-                            Value::Array(a) => a
-                                .iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect(),
-                            _ => vec![],
-                        };
-                        out.push((alg.to_string(), names));
-                    }
-                    o.values().for_each(|x| walk(x, out));
+        fn walk(n: &Value, out: &mut Vec<(String, Vec<String>)>) {
+            for k in ["leaf", "coupled"] {
+                let Some(ops) = n.get(k) else { continue };
+                let Some(alg) = n.get("alg").and_then(Value::as_str) else {
+                    continue;
+                };
+                let names = match ops {
+                    Value::String(s) => vec![s.clone()],
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                    _ => vec![],
+                };
+                out.push((alg.to_string(), names));
+            }
+            for k in ["sequence", "strang"] {
+                for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    walk(c, out);
                 }
-                Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-                _ => {}
+            }
+            for k in ["subcycle", "every"] {
+                if let Some(c) = n.get(k) {
+                    walk(c, out);
+                }
             }
         }
-        let mut leaves = Vec::new();
-        walk(&self.resolved_schedule, &mut leaves);
-        for (alg, ops) in leaves {
+        let mut nodes = Vec::new();
+        walk(&self.resolved_schedule, &mut nodes);
+        for (alg, ops) in nodes {
             if matches!(strategy::family(&alg), Some(Family::Rosenbrock)) {
                 for o in ops {
                     if self.structures.get(&o).is_some_and(|s| s.depends_on_t) {

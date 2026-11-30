@@ -77,6 +77,9 @@ pub struct Template<T: Scalar> {
     pub sources: Vec<UnitSource<T>>,
 }
 
+/// Unit leaves not in use, by unit size and evaluation mode.
+type UnitPool<T> = HashMap<(usize, bool), Vec<LeafSpec<T>>>;
+
 /// A scoped leaf's plan: its units and how to build a unit's leaf.
 pub struct ScopePlan<T: Scalar> {
     pub kind: ScopeKind,
@@ -96,8 +99,11 @@ pub struct ScopePlan<T: Scalar> {
     /// (§9.3). Tests only.
     pub whole_state: std::sync::atomic::AtomicBool,
     pub template: Template<T>,
-    /// Unit leaves not in use, by unit size.
-    pool: Mutex<HashMap<usize, Vec<LeafSpec<T>>>>,
+    /// Unit leaves not in use, by unit size and by whether they evaluate
+    /// over the whole model state ([`Self::whole_state`] when they were
+    /// made): a unit leaf's operators are fixed when it is made, so a run
+    /// after the oracle is switched takes only leaves made for its mode.
+    pool: Mutex<UnitPool<T>>,
     /// Tests only: panic in the lane that takes this unit, before it
     /// integrates it, or (with `test_panic_in_serve`) in the lane pool
     /// while serving an evaluation of this cell. `usize::MAX`: never.
@@ -105,6 +111,10 @@ pub struct ScopePlan<T: Scalar> {
     pub test_panic_unit: AtomicUsize,
     #[doc(hidden)]
     pub test_panic_in_serve: std::sync::atomic::AtomicBool,
+    /// Tests only: the integration of this unit returns an error.
+    /// `usize::MAX`: never.
+    #[doc(hidden)]
+    pub test_error_unit: AtomicUsize,
 }
 
 /// The cells a unit advances, and the model state at the invocation's
@@ -310,6 +320,7 @@ impl<T: Scalar> ScopePlan<T> {
             pool: Mutex::new(HashMap::new()),
             test_panic_unit: AtomicUsize::new(usize::MAX),
             test_panic_in_serve: std::sync::atomic::AtomicBool::new(false),
+            test_error_unit: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -323,13 +334,14 @@ impl<T: Scalar> ScopePlan<T> {
             .collect()
     }
 
-    /// A unit leaf for `m` cells: one from the pool, or a new one.
-    fn take_unit(&self, leaf: &LeafSpec<T>, m: usize) -> LeafSpec<T> {
+    /// A unit leaf for `m` cells evaluating through lane programs, or over
+    /// the whole model state when `whole`: one from the pool, or a new one.
+    fn take_unit(&self, leaf: &LeafSpec<T>, m: usize, whole: bool) -> LeafSpec<T> {
         if let Some(u) = self
             .pool
             .lock()
             .ok()
-            .and_then(|mut p| p.get_mut(&m).and_then(Vec::pop))
+            .and_then(|mut p| p.get_mut(&(m, whole)).and_then(Vec::pop))
         {
             return u;
         }
@@ -350,9 +362,7 @@ impl<T: Scalar> ScopePlan<T> {
                 let o: Arc<dyn Operator<T>> = Arc::new(UnitOperator {
                     base: base.clone(),
                     lanes: match src {
-                        UnitSource::Lanes(l) if !self.whole_state.load(Ordering::Relaxed) => {
-                            Some(l.clone())
-                        }
+                        UnitSource::Lanes(l) if !whole => Some(l.clone()),
                         _ => None,
                     },
                     target: target.clone(),
@@ -399,6 +409,7 @@ impl<T: Scalar> ScopePlan<T> {
             maxiters: tp.maxiters,
             domain,
             binds: Vec::new(),
+            // Set for each unit by `invoke`, from the leaf's.
             integrand: None,
             integrand_const: Vec::new(),
             imex_implicit: tp.imex_implicit.clone(),
@@ -419,9 +430,9 @@ impl<T: Scalar> ScopePlan<T> {
         u
     }
 
-    fn put_unit(&self, m: usize, u: LeafSpec<T>) {
+    fn put_unit(&self, m: usize, whole: bool, u: LeafSpec<T>) {
         if let Ok(mut p) = self.pool.lock() {
-            p.entry(m).or_default().push(u);
+            p.entry((m, whole)).or_default().push(u);
         }
     }
 }
@@ -570,9 +581,10 @@ pub fn invoke<T: Scalar>(
     // Under `cell` with lane programs, each executor runs a lane pool of
     // `capacity` lanes (§3.2): one thread per lane, each integrating the
     // cells it takes, their evaluations served together (U19).
+    let whole = plan.whole_state.load(Ordering::Relaxed);
     let pooled = plan.kind == ScopeKind::Cell
         && plan.capacity > 1
-        && !plan.whole_state.load(Ordering::Relaxed)
+        && !whole
         && plan
             .template
             .sources
@@ -580,6 +592,7 @@ pub fn invoke<T: Scalar>(
             .all(|s| matches!(s, UnitSource::Lanes(_)));
     let lanes_per = if pooled { plan.capacity } else { 1 };
     let panic_unit = plan.test_panic_unit.load(Ordering::Relaxed);
+    let error_unit = plan.test_error_unit.load(Ordering::Relaxed);
     let panic_cell = (panic_unit != usize::MAX && plan.test_panic_in_serve.load(Ordering::Relaxed))
         .then_some(panic_unit);
     let batchers: Vec<Option<Arc<crate::lanes::Batcher>>> = (0..threads)
@@ -587,6 +600,15 @@ pub fn invoke<T: Scalar>(
         .collect();
     let persist_units = &persist.units;
     let signal_in = &persist.signal;
+    // The leaf state's DOFs in the integrand of a functional over time
+    // (spec/adjoint.md §2.1): each unit integrates its own part of it.
+    let mut in_integrand = vec![false; n * nc];
+    if let Some((local, _)) = &leaf.integrand {
+        for &j in local {
+            in_integrand[j] = true;
+        }
+    }
+    let in_integrand = &in_integrand;
     let work = |k: usize| {
         let batch = batchers[k / lanes_per]
             .as_ref()
@@ -617,11 +639,22 @@ pub fn invoke<T: Scalar>(
             }
             let cells = &units[i];
             let m = cells.len();
-            let unit = held.entry(m).or_insert_with(|| plan.take_unit(leaf, m));
+            let unit = held
+                .entry(m)
+                .or_insert_with(|| plan.take_unit(leaf, m, whole));
             let model_dofs: Vec<usize> = (0..n)
                 .flat_map(|s| cells.iter().map(move |&c| leaf.dofs[s * nc + c]))
                 .collect();
             let mut x: Vec<T> = model_dofs.iter().map(|&d| bg[d]).collect();
+            // The integrand's DOFs among the unit's, ascending.
+            unit.integrand = leaf.integrand.as_ref().map(|(_, w)| {
+                let local = (0..n)
+                    .flat_map(|s| (0..m).map(move |k| (s, k)))
+                    .filter(|&(s, k)| in_integrand[s * nc + cells[k]])
+                    .map(|(s, k)| s * m + k)
+                    .collect();
+                (local, *w)
+            });
             let st = unit.unit.as_ref().expect("a unit leaf");
             st.target
                 .set(cells.clone(), model_dofs, bg.clone(), batch.clone());
@@ -632,7 +665,11 @@ pub fn invoke<T: Scalar>(
                 }
             }
             let mut p = persist_units[i].clone();
-            let out = unit.invoke(&mut x, &mut p, call);
+            let out = if i == error_unit {
+                Err(Error::Run(format!("test: an error integrating unit {i}")))
+            } else {
+                unit.invoke(&mut x, &mut p, call)
+            };
             let signal = st.signal.lock().map(|s| s.r.clone()).unwrap_or_default();
             let faults = st.target.faults();
             *results[i]
@@ -646,7 +683,7 @@ pub fn invoke<T: Scalar>(
             });
         }
         for (m, u) in held {
-            plan.put_unit(m, u);
+            plan.put_unit(m, whole, u);
         }
     };
     let total = threads * lanes_per;
@@ -662,8 +699,14 @@ pub fn invoke<T: Scalar>(
         });
     }
 
-    // Merge, units in order (§2.3, §2.4): counts summed; the first failure
-    // in unit order, an error or a non-success code, naming its unit.
+    // Merge, units in order (§2.3, §2.4). Every unit was integrated, and
+    // every unit that returned contributes, in unit order, whatever came
+    // before it: its state, its counts to the sums and its record (so the
+    // tape's per-cell counts are indexed by cell), and its part of the
+    // integral. The leaf's code is the first non-success code in unit
+    // order, naming its unit; an error a unit returned is returned after
+    // the merge, the first in unit order. None of this depends on the
+    // thread count.
     let mut merged = LeafOutcome {
         steps: Vec::new(),
         accepted: 0,
@@ -683,6 +726,7 @@ pub fn invoke<T: Scalar>(
         rejected: Vec::new(),
     };
     let mut shard_records = Vec::new();
+    let mut first_error: Option<Error> = None;
     let mut stop_states: Vec<(f64, Vec<T>)> = Vec::new();
     // Clips by step index, as the leaf's state-vector indices (spec/tape.md §2).
     let mut clips: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> =
@@ -696,9 +740,12 @@ pub fn invoke<T: Scalar>(
         let m = cells.len();
         let out = match r.out {
             Ok(o) => o,
-            // An earlier unit's non-success code is the invocation's failure.
-            Err(_) if merged.failure.is_some() => continue,
-            Err(e) => return Err(at_unit(e, &unit_name(plan.kind, i, cells))),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(at_unit(e, &unit_name(plan.kind, i, cells)));
+                }
+                continue;
+            }
         };
         for s in 0..n {
             for (k, &c) in cells.iter().enumerate() {
@@ -725,6 +772,7 @@ pub fn invoke<T: Scalar>(
         merged.accepted += out.accepted;
         merged.rejected += out.rejected;
         merged.rhs_calls += out.rhs_calls;
+        merged.integral += out.integral;
         if merged.failure.is_none() && out.retcode != Retcode::Success {
             merged.retcode = out.retcode;
             let mut why = unit_name(plan.kind, i, cells);
@@ -761,6 +809,12 @@ pub fn invoke<T: Scalar>(
             }
         }
     }
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+    // The integrand's constant part, constant over [t0, t1], as an
+    // unscoped leaf adds it.
+    merged.integral += leaf.psi_const(&bg) * (call.t1 - call.t0);
     merged.stop_states = stop_states;
     merged.clips = clips
         .into_iter()

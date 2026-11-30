@@ -46,6 +46,9 @@ struct LaneDoc {
     u_len: usize,
     aux_len: usize,
     pool: Mutex<Vec<Scratch>>,
+    /// Lane-program calls made, over the program's life (tests read it
+    /// through [`LaneOps::calls`]).
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 struct Scratch {
@@ -100,6 +103,7 @@ impl LaneDoc {
             u_fill,
             aux_fill,
             pool: Mutex::new(Vec::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -159,6 +163,8 @@ impl LaneDoc {
                 crate::planned::ParamSource::Fixed(v) => v,
             };
         }
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let res = self.prog.forcing_set(timeline.at(t)).and_then(|fs| {
             self.lanes
                 .eval_into(
@@ -375,6 +381,13 @@ impl LaneOps {
     /// The operator's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// How many lane-program calls the operator's documents have made.
+    #[doc(hidden)]
+    pub fn calls(&self) -> usize {
+        let n = |d: &LaneDoc| d.calls.load(std::sync::atomic::Ordering::Relaxed);
+        n(&self.rhs) + n(&self.jac) + self.ft.as_ref().map_or(0, |(d, _)| n(d))
     }
 
     /// `out += f` at the unit's cells: `x` the unit's state (species-major
@@ -652,12 +665,21 @@ impl LaneOps {
 impl LaneDoc {
     /// Evaluates `reqs` (one document, one forcing set, equal parameters),
     /// `capacity` at a time, each lane at its own time (U19); returns each
-    /// request's output column: the value of every block at its lane.
+    /// request's output column, the value of every block at its lane, or
+    /// why its evaluation failed.
+    ///
+    /// When a batched call fails, each of its lanes is evaluated again
+    /// alone, and a lane fails only if its own call fails
+    /// (spec/partitioning.md §3.2): which cells share a call depends on
+    /// scheduling, so a failure must not reach the other lanes of the call.
+    /// (A lane program refuses lanes at different times where an observed
+    /// of `t` has no per-lane form, `RhsError::MixedTimes`; alone, a lane
+    /// is never at mixed times.)
     fn eval_requests(
         &self,
         reqs: &[&Request],
         coords: &[Vec<i32>],
-    ) -> Result<Vec<Vec<f64>>, String> {
+    ) -> Vec<Result<Vec<f64>, String>> {
         let cap = self.lanes.capacity();
         let d = coords.first().map_or(0, Vec::len);
         let nblocks = self.u_len / cap.max(1);
@@ -671,46 +693,72 @@ impl LaneDoc {
             cells: vec![1; d.max(1) * cap],
         });
         let mut out = Vec::with_capacity(reqs.len());
-        let mut res = Ok(());
+        let column = |s: &Scratch, l: usize| (0..nblocks).map(|o| s.du[o * cap + l]).collect();
         for chunk in reqs.chunks(cap.max(1)) {
-            let nb = chunk.len();
-            let mut ts = Vec::with_capacity(nb);
-            for (l, r) in chunk.iter().enumerate() {
-                for (k, &(off, _)) in self.u_fill.iter().enumerate() {
-                    s.u[off * cap + l] = r.u[k];
+            match self.eval_chunk(&mut s, chunk, coords, d) {
+                Ok(()) => out.extend((0..chunk.len()).map(|l| Ok(column(&s, l)))),
+                Err(e) if chunk.len() == 1 => out.push(Err(e)),
+                Err(_) => {
+                    LANES_EVALUATED_ALONE
+                        .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+                    for r in chunk {
+                        out.push(
+                            self.eval_chunk(&mut s, std::slice::from_ref(r), coords, d)
+                                .map(|()| column(&s, 0)),
+                        );
+                    }
                 }
-                for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
-                    s.aux[off * cap + l] = r.aux[k];
-                }
-                s.cells[l * d..(l + 1) * d].copy_from_slice(&coords[r.cell]);
-                ts.push(r.t);
-            }
-            s.p.copy_from_slice(&chunk[0].p);
-            res = self
-                .lanes
-                .eval_times_into(
-                    &s.u,
-                    &s.aux,
-                    &s.p,
-                    &ts,
-                    &chunk[0].fs,
-                    &s.cells[..d * nb],
-                    nb,
-                    &mut s.du,
-                    &mut s.ws,
-                )
-                .map_err(|e| format!("EarthSciAST lane evaluation: {e}"));
-            if res.is_err() {
-                break;
-            }
-            for l in 0..nb {
-                out.push((0..nblocks).map(|o| s.du[o * cap + l]).collect());
             }
         }
         self.pool.lock().expect("lane pool").push(s);
-        res.map(|()| out)
+        out
+    }
+
+    /// One lane-program call over `chunk` (at most `capacity` requests),
+    /// lane `l` the request `chunk[l]`, its output in `s.du`.
+    fn eval_chunk(
+        &self,
+        s: &mut Scratch,
+        chunk: &[&Request],
+        coords: &[Vec<i32>],
+        d: usize,
+    ) -> Result<(), String> {
+        let cap = self.lanes.capacity();
+        let nb = chunk.len();
+        let mut ts = Vec::with_capacity(nb);
+        for (l, r) in chunk.iter().enumerate() {
+            for (k, &(off, _)) in self.u_fill.iter().enumerate() {
+                s.u[off * cap + l] = r.u[k];
+            }
+            for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
+                s.aux[off * cap + l] = r.aux[k];
+            }
+            s.cells[l * d..(l + 1) * d].copy_from_slice(&coords[r.cell]);
+            ts.push(r.t);
+        }
+        s.p.copy_from_slice(&chunk[0].p);
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lanes
+            .eval_times_into(
+                &s.u,
+                &s.aux,
+                &s.p,
+                &ts,
+                &chunk[0].fs,
+                &s.cells[..d * nb],
+                nb,
+                &mut s.du,
+                &mut s.ws,
+            )
+            .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
     }
 }
+
+/// How many lanes of failed batched calls were evaluated again alone, over
+/// the process: how the tests see that the path was taken.
+pub static LANES_EVALUATED_ALONE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The largest number of distinct times any one lane-program call of a pool
 /// has served, over the process: how the tests see that cells at different
@@ -724,7 +772,9 @@ pub static MIXED_TIME_LANES: std::sync::atomic::AtomicUsize =
 /// are served together, one lane-program call per document, forcing set and
 /// parameter vector, each lane at its own time (U19). A lane's result
 /// depends only on its own request (the lane programs' contract), so how
-/// lanes are grouped changes no value.
+/// lanes are grouped changes no value; if a batched call fails, each of its
+/// lanes is evaluated again alone, and a lane fails only if its own call
+/// fails, so how lanes are grouped changes no failure either.
 pub struct Batcher {
     state: std::sync::Mutex<BatchState>,
     cv: std::sync::Condvar,
@@ -865,17 +915,8 @@ impl Batcher {
                 .ops
                 .doc(first.doc)
                 .eval_requests(&reqs, &first.ops.coords);
-            match res {
-                Ok(cols) => {
-                    for (&k, col) in g.iter().zip(cols) {
-                        st.done[pending[k].0] = Some(Ok(col));
-                    }
-                }
-                Err(e) => {
-                    for &k in &g {
-                        st.done[pending[k].0] = Some(Err(e.clone()));
-                    }
-                }
+            for (&k, col) in g.iter().zip(res) {
+                st.done[pending[k].0] = Some(col);
             }
         }
     }

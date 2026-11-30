@@ -533,7 +533,7 @@ impl<T: Scalar> LeafSpec<T> {
 
     /// `w·Σ_j u_j` over the integrand's DOFs the leaf does not advance, in
     /// the model state `u`: the integrand's constant part.
-    fn psi_const(&self, u: &[T]) -> f64 {
+    pub(crate) fn psi_const(&self, u: &[T]) -> f64 {
         let Some((_, w)) = &self.integrand else {
             return 0.0;
         };

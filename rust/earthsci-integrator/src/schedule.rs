@@ -1908,6 +1908,20 @@ impl<T: Scalar> RunSpec<T> {
         }
     }
 
+    /// Tests only: make the integration of unit `unit` of a `dt_scope`
+    /// `cell` or `shard` leaf return an error.
+    #[doc(hidden)]
+    pub fn set_test_error(&self, unit: Option<usize>) {
+        for l in &self.schedule.leaves {
+            if let Some(sc) = &l.scope {
+                sc.test_error_unit.store(
+                    unit.unwrap_or(usize::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
     /// Tests only: evaluate the units of `dt_scope` `cell` and `shard`
     /// leaves over the whole model state instead of through lane programs,
     /// the oracle of spec/partitioning.md §9.3.

@@ -37,3 +37,11 @@ The chemistry is advanced by a `coupled` node `chem` (`TRBDF2`, `jacobian` `symb
 - **`dt_scope`** (spec/partitioning.md §2.1, D97): `"global"`. A `coupled` node is never sharded, so the pointwise `cell` default does not apply to it, although its operator's storage is `block_diagonal`.
 - **Partition** (§7.4): `shards` `{}` (a `coupled` node gets no entry); no `lanes` and no `reshard` key.
 - **Derived documents**: the four `rhs` and `jacobian` documents only (`TRBDF2` is not a Rosenbrock method).
+
+## coupled_rosenbrock
+
+As `coupled`, with `alg` `Rosenbrock23`.
+
+- **`dt_scope`**: `"global"`, as for `coupled`.
+- **Partition**: `shards` `{}`; no `lanes` and no `reshard` key.
+- **Derived documents** (§6.7, D102): besides the four `rhs` and `jacobian` documents, `derived/chemistry.time_derivative.esm`, the same document as in `cell`: §6.7 asks for one for every operator that depends on $t$ and that a `leaf` or `coupled` node advances with a Rosenbrock method. The chemistry's `structure` gains `time_bands`.
