@@ -69,6 +69,63 @@ mutable struct Run
     retcode::String
     failure::String
     q::Float64                        # the integrated functional q(t_f) of a functional over time
+    # `step.limits` (spec/run-config.md §5, D129): the macro steps are then
+    # found as the run goes, from `bounds = [t₀]`; `nothing` under `step.dt`.
+    limits::Any
+end
+
+# ---------------------------------------------------------------------------
+# Step limits (spec/run-config.md §5, §4.8; D129)
+
+"""A `limits` list: each entry an observed's name or a `{"max": d}`'s `d`, and `step.resolution`."""
+mutable struct LimitSpec
+    entries::Vector{Any}
+    resolution::Union{Nothing, Float64}
+end
+
+"""The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
+function limit_spec(list, prob::ToyProblem, what)
+    entries = Any[]
+    for l in list
+        if l isa AbstractString
+            haskey(prob.limits, l) ||
+                throw(ConfigError("$what: step limit $l has no limit document; observed limits come from a plan (spec/plan.md §6.8)"))
+            push!(entries, String(l))
+        else
+            push!(entries, parse_duration(l["max"], prob, "$what: limits max"))
+        end
+    end
+    return LimitSpec(entries, nothing)
+end
+
+"""
+    limit_step(prob, L, u, p, t, τ, tail) -> (h, reason, isstop)
+
+spec/run-config.md §5, "The step under limits, exactly": the smallest limit at
+`(u, p, t)` (entries in written order, `<`), floored at the resolution, against
+`τ − t`; the reason is the smallest entry's (its name, or `"max"`), or `tail`
+(`"tstop"`, or `"remaining"` for a subcycle) when `τ` is closer; then the stop
+rule of spec/methods.md §10. A NaN limit is `DtNaN`, a non-positive one
+`DtLessThanMin` (spec/methods.md §12).
+"""
+function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float64, tail::String)
+    best, src = Inf, tail
+    uf, pf = map(_f64, u), map(_f64, p)
+    for e in L.entries
+        v, s = e isa String ? (only(only(frozen_values(prob.limits[e], uf, pf, t))), e) : (Float64(e), "max")
+        isnan(v) && throw(RunFailure("DtNaN", "step limit $s is NaN at t = $t"))
+        v <= 0 && throw(RunFailure("DtLessThanMin", "step limit $s is $v at t = $t"))
+        if v < best
+            best, src = v, s
+        end
+    end
+    if L.resolution !== nothing
+        r = L.resolution
+        best = max(r, r * floor(best / r))
+    end
+    h, reason = best <= τ - t ? (best, src) : (τ - t, tail)
+    h, isstop = stop_rule(t, h, τ)
+    return h, reason, isstop
 end
 
 const _TOP_KEYS = Set(
@@ -132,7 +189,19 @@ function build_run(
 
     step = get(config, "step", Dict{String, Any}())
     for k in keys(step)
-        k in ("dt", "hit") || throw(UnsupportedError("step.$k is not implemented in this stage"))
+        k in ("dt", "hit", "limits", "resolution", "hit_multiples") || throw(UnsupportedError("step.$k is not implemented in this stage"))
+    end
+    # spec/run-config.md §5 (D129): limits, the resolution (which also
+    # floors adaptive subcycles' substeps, §4.8), multiples as tstops.
+    res = haskey(step, "resolution") ? parse_duration(step["resolution"], prob, "step.resolution") : nothing
+    for n in nodes
+        n isa AdaptiveSubcycleNode && (n.limits.resolution = res)
+    end
+    limits = nothing
+    if haskey(step, "limits")
+        haskey(step, "dt") && throw(ConfigError("step has both dt and limits"))
+        limits = limit_spec(step["limits"], prob, "step")
+        limits.resolution = res
     end
     # A plan writes `hit` always, `[]` by default (spec/plan.md §7.3). Its
     # entries name tstop sources (spec/run-config.md §5). The output times
@@ -146,8 +215,9 @@ function build_run(
             throw(ConfigError("step.hit: unknown tstop source '$h' (forcing_refresh, output, restart or events)"))
         h == "output" || h == "forcing_refresh" || throw(UnsupportedError("step.hit '$h' is not implemented in this stage"))
     end
-    haskey(step, "dt") || throw(UnsupportedError("a step without dt (macro steps from the root leaf's accepted steps, D49) is not implemented in this stage"))
-    dt = parse_duration(step["dt"], prob, "step.dt")
+    (haskey(step, "dt") || limits !== nothing) ||
+        throw(UnsupportedError("a step without dt or limits (macro steps from the root leaf's accepted steps, D49) is not implemented in this stage"))
+    dt = limits === nothing ? parse_duration(step["dt"], prob, "step.dt") : NaN
     t0, tf = Float64(tspan[1]), Float64(tspan[2])
 
     # Output times are exactly the listed ones, t_f alone by default; t_f is not
@@ -169,8 +239,26 @@ function build_run(
         ConfigError("an operator of the schedule reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
     )
     stops = sort!(unique!(vcat(outs, epochs, Float64[Float64(x) for x in tstops if t0 < x <= tf])))
-    bounds, reasons = macro_bounds(t0, tf, dt, stops)
-    for τ in stops
+    # `hit_multiples` (spec/run-config.md §5): every multiple k·m of it from
+    # model time zero in (t₀, t_f], each the binary64 product.
+    if haskey(step, "hit_multiples")
+        m = parse_duration(step["hit_multiples"], prob, "step.hit_multiples")
+        k = floor(Int, t0 / m)
+        while k * m <= tf
+            k * m > t0 && push!(stops, k * m)
+            k += 1
+        end
+        sort!(unique!(stops))
+    end
+    if limits !== nothing
+        # The macro steps are found as the run goes (forward!); every tstop
+        # is landed on, and t_f is the last.
+        bounds, reasons = [t0], String[]
+        stops = sort!(unique!(vcat(stops, tf)))
+    else
+        bounds, reasons = macro_bounds(t0, tf, dt, stops)
+    end
+    for τ in (limits === nothing ? stops : Float64[])
         # Output times are tstops. Under a fixed step.dt they must be macro-step
         # boundaries (spec/run-config.md §8 rule 9), except that when the root is a
         # single leaf they are stops inside its interval (spec/methods.md §10).
@@ -290,7 +378,7 @@ function build_run(
     return Run(
         prob, collect(Float64, p), collect(Float64, u0), root, leaves, (t0, tf), dt, bounds, reasons, outs, stops,
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
-        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0
+        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0, limits
     )
 end
 
@@ -565,6 +653,26 @@ function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::
     return u
 end
 
+function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64)
+    path = next_path!(ctx, node.id)
+    p = _params(run, ctx.mode)
+    a, n = ta, 0
+    while a != tb
+        h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
+        b = isstop ? tb : a + h
+        u = advance!(run, ctx, node.child, u, a, b)
+        a, n = b, n + 1
+    end
+    mode = ctx.mode
+    if mode isa ForwardMode
+        push!(mode.tape, SubcycleRecord(path, ta, tb - ta, n))
+    else
+        rec = tape_record(mode.tape, path, SubcycleRecord, ta, tb)
+        rec.n == n || throw(ReplayMismatchError("subcycle $path: tape has $(rec.n) substeps, the replay $n"))
+    end
+    return u
+end
+
 function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     δ = (tb - ta) / node.n
@@ -603,8 +711,24 @@ function forward!(run::Run)
     for l in values(run.leaves)
         l.scope === nothing || reset!(l.scope)
     end
+    if run.limits !== nothing
+        # Under step.limits the macro steps are found from the state (D129).
+        resize!(run.bounds, 1)
+        empty!(run.reasons)
+    end
     try
-        for k in 0:(length(run.bounds) - 2)
+        k = -1
+        while true
+            k += 1
+            if run.limits !== nothing && length(run.bounds) == k + 1
+                ta = run.bounds[k + 1]
+                ta == run.tspan[2] && break
+                τ = next_stop(run.tstops, ta)
+                h, reason, isstop = limit_step(run.prob, run.limits, u, run.p, ta, τ, "tstop")
+                push!(run.bounds, isstop ? τ : ta + h)
+                push!(run.reasons, reason)
+            end
+            k + 2 > length(run.bounds) && break
             ta, tb = run.bounds[k + 1], run.bounds[k + 2]
             push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
             ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)

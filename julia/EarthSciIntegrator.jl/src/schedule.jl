@@ -117,6 +117,17 @@ struct SubcycleNode <: Node
     n::Int
 end
 
+"""
+`subcycle` under `limits` (spec/run-config.md §4.8, §5, D129): the child over
+substeps each the smallest of its limits at the substep's start, floored at
+`step.resolution` (set when the run is built), up to the end of the interval.
+"""
+mutable struct AdaptiveSubcycleNode <: Node
+    id::String
+    child::Node
+    limits::Any                      # a LimitSpec (interpreter.jl)
+end
+
 """`map`: applies a map operator (spec/run-config.md §4.10, operator-interface.md §7)."""
 struct MapNode{O <: AbstractMapOperator} <: Node
     id::String
@@ -127,6 +138,7 @@ end
 
 children(::LeafNode) = Node[]
 children(::MapNode) = Node[]
+children(n::AdaptiveSubcycleNode) = Node[n.child]
 children(n::Union{SequenceNode, StrangNode}) = n.children
 children(n::SubcycleNode) = Node[n.child]
 
@@ -144,6 +156,7 @@ nodekind(::MapNode) = "map"
 nodekind(::SequenceNode) = "sequence"
 nodekind(::StrangNode) = "strang"
 nodekind(::SubcycleNode) = "subcycle"
+nodekind(::AdaptiveSubcycleNode) = "subcycle"
 
 # ---------------------------------------------------------------------------
 # Durations (spec/run-config.md §2.2)
@@ -231,7 +244,10 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
         return kind == "sequence" ? SequenceNode(id, kids) : StrangNode(id, kids)
     elseif kind == "subcycle"
-        haskey(spec, "limits") && throw(UnsupportedError("subcycle with limits (node $id): step limits need observed limit operators, which arrive with the planner"))
+        if haskey(spec, "limits")
+            haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
+            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), limit_spec(spec["limits"], prob, "subcycle $id"))
+        end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
@@ -244,7 +260,8 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
     elseif kind == "map"
         name = String(spec["map"])
         haskey(prob.maps, name) || throw(ConfigError("map node $id names '$name', which is not a map operator of $(prob.name)"))
-        return MapNode(id, name, prob.maps[name], Bindings())
+        # A plan writes the map operator's bind_dt on the node (D129).
+        return MapNode(id, name, prob.maps[name], _bindings(spec, prob))
     else
         throw(UnsupportedError("schedule node '$kind' (node $id) is not implemented in this stage"))
     end

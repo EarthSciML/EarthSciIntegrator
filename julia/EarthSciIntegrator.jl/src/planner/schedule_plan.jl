@@ -465,9 +465,11 @@ function check_schedule(ctx, root::SNode)
     end
     mapped = Set{String}(String(n.spec["map"]) for n in nodes if n.kind == "map")
     for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
-        haskey(ctx.maps, o) && (o in mapped || refuse(
-            "operator_not_advanced", jptr("/operators", o), "map operator $o is applied by no map node of the schedule"
-        ))
+        haskey(ctx.maps, o) && (
+            o in mapped || refuse(
+                "operator_not_advanced", jptr("/operators", o), "map operator $o is applied by no map node of the schedule"
+            )
+        )
         haskey(ctx.maps, o) && continue
         o in advanced || refuse(
             "operator_not_advanced", isempty(ops[o].pointer) ? "/schedule" : ops[o].pointer,

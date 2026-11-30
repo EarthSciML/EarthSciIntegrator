@@ -681,9 +681,16 @@ function plan_problem(
     # default, in code-point order of their names (§8.2).
     first_rhs = built[first(names)][1]
     L = canonical_layout(first_rhs)
+    # §6.8 (D129): the map and limit documents, by (name, kind).
+    observed = Dict{Tuple{String, String}, PlanDocument}()
+    for (path, e) in plan["derived"]
+        e["kind"] in ("map", "limit") || continue
+        observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
+    end
     defaults = Dict{String, Float64}()
     alldocs(n) = haskey(timed, n) ? (built[n]..., timed[n]) : built[n]
-    for n in names, d in alldocs(n), s in EarthSciAST.parameters(d.prog)
+    for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
+            s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
             throw(ConfigError("operator '$n': parameter $(s.name) of $(basename(d.path)) has no default (spec/operator-interface.md §8.2)"))
         # Defaults are compared as the Float64 the parameter vector holds, so
@@ -763,13 +770,35 @@ function plan_problem(
         info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, docjson, info), docjson, ext, vj, fv)
         algebraic[n] = info
     end
+    # §6.8 (D129): the map operators and the limits.
+    maps = Dict{String, AbstractMapOperator}()
+    limits = Dict{String, Any}()
+    for ((n, kind), d) in observed
+        ev = observed_eval(n, kind, d, L, pnames)
+        if kind == "map"
+            entry = plan["operators"][n]
+            targets = String.(entry["writes"])
+            length(targets) == length(ev.fdofs) ||
+                throw(ConfigError("map operator '$n': derived/$n.map.esm evaluates $(length(ev.fdofs)) observeds for $(length(targets)) targets"))
+            tdofs = [state_dofs(L, [x]) for x in targets]
+            for (x, ds, fd) in zip(targets, tdofs, ev.fdofs)
+                length(ds) == length(fd) ||
+                    throw(ConfigError("map operator '$n': target $x has $(length(ds)) elements, its source $(length(fd))"))
+            end
+            maps[n] = PlannedMap(n, ev, tdofs)
+        else
+            length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
+                throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
+            limits[n] = ev
+        end
+    end
     variables = Pair{String, Vector{Int}}[
         x => collect((L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))) for x in sort!(collect(keys(L.offset)))
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
     prob = ToyProblem(
-        name, length(L.names), u0, p, pnames, tspan, ops, Dict{String, AbstractMapOperator}(), variables,
-        Function[], nothing, false, algebraic
+        name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
+        Function[], nothing, false, algebraic, limits
     )
     return PlanProblem(prob, plan, L, F)
 end
@@ -880,6 +909,62 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     )
     return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points)
 end
+
+"""
+    observed_eval(name, kind, d, L, pnames) -> FrozenDocs
+
+A map or limit document (spec/plan.md §6.8, D129), built as a frozen
+residual document is: its layout is the model's states and the states
+`FrozenEval.frozen_m`, which evaluating it at a model state fills with the
+observeds' values ([`frozen_values`](@ref)).
+"""
+function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames)
+    Lf = canonical_layout(d)
+    r = bind_document(d, Lf, pnames, name)
+    at = Dict(n => i for (i, n) in enumerate(Lf.names))
+    tolf = Int[
+        get(at, n) do
+            throw(ConfigError("derived/$name.$kind.esm does not declare state element $n"))
+        end for n in L.names
+    ]
+    fdofs = Vector{Int}[]
+    while haskey(Lf.offset, "FrozenEval.frozen_$(length(fdofs) + 1)")
+        x = "FrozenEval.frozen_$(length(fdofs) + 1)"
+        push!(fdofs, collect((Lf.offset[x] + 1):(Lf.offset[x] + prod(Lf.extents[x]; init = 1))))
+    end
+    length(Lf.names) == length(L.names) + sum(length, fdofs; init = 0) ||
+        throw(ConfigError("derived/$name.$kind.esm declares states other than the model's and its FrozenEval states"))
+    return FrozenDocs(String[], r, nothing, length(Lf.names), tolf, fdofs, NTuple{3, Int}[])
+end
+
+"""
+    PlannedMap
+
+A map operator a plan supplies (spec/plan.md §5.1.5, §6.8, D129): its map
+document's evaluator and each target's canonical DOFs, in target order (the
+document's `FrozenEval.frozen_m` order). It takes no discrete decisions. Its
+adjoint calls are refused, as the planner refuses a run config with
+`adjoint` and a map node (`unsupported_map_adjoint`).
+"""
+struct PlannedMap <: AbstractMapOperator
+    name::String
+    F::Any                           # FrozenDocs (algebraic_runtime.jl)
+    targets::Vector{Vector{Int}}
+end
+opname(op::PlannedMap) = op.name
+mask_length(::PlannedMap, N) = 0
+function apply!(op::PlannedMap, out, mask, u, p, t, Δ)
+    eltype(u) === Float64 && eltype(p) === Float64 ||
+        throw(UnsupportedError("map $(op.name): a planned map is evaluated in Float64 only"))
+    for (ds, v) in zip(op.targets, frozen_values(op.F, u, p, t))
+        out[ds] .= v
+    end
+    return out
+end
+map_vjp!(op::PlannedMap, out_u, out_p, u, p, t, Δ, mask, w) =
+    throw(UnsupportedError("map $(op.name): the adjoint of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)"))
+map_jvp!(op::PlannedMap, out, u, p, t, Δ, mask, v_u, v_p) =
+    throw(UnsupportedError("map $(op.name): the tangent of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)"))
 
 """
 The [`ParamProduct`](@ref) of algebraic operator `name`'s product document
