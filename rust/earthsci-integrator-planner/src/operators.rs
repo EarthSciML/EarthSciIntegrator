@@ -6,7 +6,7 @@ use crate::locality::{Class, Locality};
 use crate::model::ModelInfo;
 use crate::runconfig::RunConfig;
 use crate::terms::Term;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An operator: a set of terms in term order, with its `bind_dt`.
@@ -127,6 +127,93 @@ impl Selector<'_> {
     }
 }
 
+/// §5.1.5 (D129): each map operator of the run config, operators and then
+/// targets in code-point order: the target a state that is not a solved
+/// unknown (`name_unresolved`, `name_wrong_kind`, or
+/// `unsupported_map_parameter_target` for a parameter), the source an
+/// observed (`name_unresolved`, `name_wrong_kind`) of the target's shape
+/// (`map_shape_mismatch`), all at `/operators/<op>/map/<target>`. Each is
+/// its plan entry: `kind`, `map`, `writes` and `bind_dt` when given.
+pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    let Some(declared) = rc.at("/operators").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    let names: BTreeSet<&String> = declared.keys().collect();
+    for name in names {
+        let op = &declared[name.as_str()];
+        let Some(mp) = op.get("map").and_then(Value::as_object) else {
+            continue;
+        };
+        let targets: BTreeSet<&String> = mp.keys().collect();
+        for tg in &targets {
+            let at = ptr(&ptr(&ptr("/operators", name), "map"), tg);
+            let src = mp[tg.as_str()].as_str().unwrap_or_default();
+            if !info.is_name(tg) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("map target {tg} is not a name of the flattened model"),
+                ));
+            }
+            if info.is_parameter(tg) {
+                return Err(refuse(
+                    codes::UNSUPPORTED_MAP_PARAMETER_TARGET,
+                    at,
+                    format!("map target {tg} is a parameter; a parameter that changes during a run is not yet specified (spec/plan.md §5.1.5)"),
+                ));
+            }
+            if !info.is_state(tg) || info.solved.contains(tg.as_str()) {
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("map target {tg} is not a state"),
+                ));
+            }
+            if !info.is_name(src) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("map source {src} is not a name of the flattened model"),
+                ));
+            }
+            if !info.is_observed(src) {
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("map source {src} is not an observed"),
+                ));
+            }
+            let ss = crate::algebraic::observed_shape(info, src);
+            let ts = info.shapes.get(tg.as_str()).cloned().unwrap_or_default();
+            if ss != ts {
+                return Err(refuse(
+                    codes::MAP_SHAPE_MISMATCH,
+                    at,
+                    format!("map source {src} has the shape {ss:?}, its target {tg} {ts:?}"),
+                ));
+            }
+        }
+        let mut e = Map::new();
+        e.insert("kind".into(), json!("map"));
+        e.insert(
+            "map".into(),
+            Value::Object(
+                targets
+                    .iter()
+                    .map(|t| ((*t).clone(), mp[t.as_str()].clone()))
+                    .collect(),
+            ),
+        );
+        e.insert("writes".into(), json!(targets));
+        if let Some(b) = op.get("bind_dt") {
+            e.insert("bind_dt".into(), b.clone());
+        }
+        out.insert(name.clone(), Value::Object(e));
+    }
+    Ok(out)
+}
+
 /// Selection (§5.1.3): every term goes to the one term operator whose
 /// selector matches it, or to the default operator of its locality.
 /// `localities` are the terms' classes (pass 2), in term order.
@@ -142,15 +229,11 @@ pub fn select(
         .and_then(Value::as_object)
         .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
         .unwrap_or_default();
-    for (name, op) in &declared {
-        if op.get("map").is_some() {
-            return Err(refuse(
-                codes::UNSUPPORTED_MAP_OPERATOR,
-                ptr("/operators", name),
-                format!("{name} is a map operator; map operators need U6 (M4b)"),
-            ));
-        }
-    }
+    // Map operators take no terms (§5.1.5, D129).
+    let declared: BTreeMap<&str, &Value> = declared
+        .into_iter()
+        .filter(|(_, op)| op.get("map").is_none())
+        .collect();
     let mut selectors = Vec::new();
     for (name, op) in &declared {
         let sel = &op["select"];

@@ -12,8 +12,9 @@ pub mod codes {
     pub const UNSUPPORTED_PARAMETER_UPDATE: &str = "unsupported_parameter_update";
     pub const UNSUPPORTED_FORCING: &str = "unsupported_forcing";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
-    pub const UNSUPPORTED_MAP_OPERATOR: &str = "unsupported_map_operator";
-    pub const UNSUPPORTED_STEP_LIMIT: &str = "unsupported_step_limit";
+    pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
+    pub const UNSUPPORTED_MAP_ADJOINT: &str = "unsupported_map_adjoint";
+    pub const MAP_SHAPE_MISMATCH: &str = "map_shape_mismatch";
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
     pub const UNSUPPORTED_CROSSING_UPDATE: &str = "unsupported_crossing_update";
     pub const UNSUPPORTED_DT_SCOPE: &str = "unsupported_dt_scope";
@@ -91,8 +92,9 @@ pub mod codes {
         UNSUPPORTED_PARAMETER_UPDATE,
         UNSUPPORTED_FORCING,
         UNSUPPORTED_INDEX_SET,
-        UNSUPPORTED_MAP_OPERATOR,
-        UNSUPPORTED_STEP_LIMIT,
+        UNSUPPORTED_MAP_PARAMETER_TARGET,
+        UNSUPPORTED_MAP_ADJOINT,
+        MAP_SHAPE_MISMATCH,
         UNSUPPORTED_SPLIT_EXPLICIT,
         UNSUPPORTED_CROSSING_UPDATE,
         UNSUPPORTED_DT_SCOPE,

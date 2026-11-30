@@ -69,6 +69,9 @@ const CASES: &[(&str, &str)] = &[
     ("toy_column_imex", "rodas4"),
     ("toy_column_imex", "trbdf2"),
     ("toy_column_imex", "imex"),
+    ("toy_source_decay_map", "map"),
+    ("toy_source_decay_map", "limits"),
+    ("toy_source_decay_map", "subcycle"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -416,6 +419,17 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
             );
             ours.push(name);
         }
+    }
+    // The map and limit documents (§6.8, D129).
+    for (path, _, _, bytes) in &p.observed_docs {
+        let name = path.trim_start_matches("derived/").to_string();
+        let want = std::fs::read(golden.join("derived").join(&name))
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: golden derived/{name}: {e}"));
+        assert!(
+            &want == bytes,
+            "{fixture}/{case}: derived/{name} differs from the golden"
+        );
+        ours.push(name);
     }
     ours.sort();
     assert_eq!(files, ours, "{fixture}/{case}: derived documents");

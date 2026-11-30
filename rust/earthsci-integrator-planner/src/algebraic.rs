@@ -1481,7 +1481,7 @@ pub fn frozen_state(k: usize) -> String {
 }
 
 /// The shape of observed `o` (empty when it has none).
-fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
+pub fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
     info.flat
         .observed_variables
         .get(o)

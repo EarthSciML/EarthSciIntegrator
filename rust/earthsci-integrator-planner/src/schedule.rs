@@ -295,6 +295,8 @@ pub struct CheckContext<'a> {
     /// The operators that have `structure.block` (§5.4), for rule 19's
     /// storage test.
     pub blocks: &'a BTreeSet<String>,
+    /// The map operators' plan entries (§5.1.5, D129).
+    pub maps: &'a BTreeMap<String, Value>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
@@ -319,9 +321,8 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
-/// A name in a `limits` list: resolved first (`name_unresolved`;
-/// `name_wrong_kind` when it is not an observed), then refused,
-/// `unsupported_step_limit`, at its pointer (§7.1).
+/// A name in a `limits` list (§7.1, D129): `name_unresolved`, or
+/// `name_wrong_kind` when it is not a scalar observed, at its pointer.
 fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
     let name = l.as_str().unwrap_or_default();
     if !info.is_name(name) {
@@ -338,11 +339,34 @@ fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
             format!("the step limit {name} is not an observed"),
         ));
     }
-    Err(refuse(
-        codes::UNSUPPORTED_STEP_LIMIT,
-        at,
-        format!("the observed step limit {name} needs a limit operator (U6, M4b)"),
-    ))
+    if !crate::algebraic::observed_shape(info, name).is_empty() {
+        return Err(refuse(
+            codes::NAME_WRONG_KIND,
+            at,
+            format!("the step limit {name} is an array observed; a limit is a scalar"),
+        ));
+    }
+    Ok(())
+}
+
+/// Every observed step limit, `step.limits` and every `subcycle`'s, each
+/// once, in code-point order (§6.8, D129).
+pub fn observed_limits(root: &Node, rc: &RunConfig) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |v: Option<&Value>| {
+        for l in v.and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = l.as_str() {
+                out.insert(s.to_string());
+            }
+        }
+    };
+    add(rc.at("/step/limits"));
+    for n in root.preorder() {
+        if matches!(n.kind, Kind::Subcycle(_)) {
+            add(n.value.get("limits"));
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The observeds in `step.limits`, entries in written order, after the
@@ -381,11 +405,11 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     }
                 }
             }
-            Kind::Map => {
+            Kind::Map if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
-                    codes::UNSUPPORTED_MAP_OPERATOR,
+                    codes::UNSUPPORTED_MAP_ADJOINT,
                     n.pointer.clone(),
-                    "map nodes need U6 (M4b)",
+                    "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)",
                 ))
             }
             Kind::SplitExplicit => {
@@ -640,6 +664,13 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
         named.extend(frozen_ops(n));
         named.extend(imex_ops(n));
         for (op, at) in named {
+            if cx.maps.contains_key(&op) {
+                return Err(refuse(
+                    codes::OPERATOR_KIND_MISMATCH,
+                    at,
+                    format!("operator {op} is a map operator; only a map node applies it (spec/plan.md §5.1.5)"),
+                ));
+            }
             if !cx.ops.contains_key(&op) {
                 return Err(refuse(
                     codes::OPERATOR_UNDEFINED,
@@ -658,6 +689,29 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
 /// not count toward "twice"). A default operator advanced nowhere is
 /// reported at `/schedule`.
 fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
+    // Rule 3 for map nodes (§5.1.5, D129): a map operator.
+    for n in root.preorder() {
+        if !matches!(n.kind, Kind::Map) {
+            continue;
+        }
+        let o = n.value["map"].as_str().unwrap_or_default();
+        if cx.maps.contains_key(o) {
+            continue;
+        }
+        return Err(if cx.ops.contains_key(o) {
+            refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                n.key_ptr("map"),
+                format!("a map node applies a map operator, and {o} is not one"),
+            )
+        } else {
+            refuse(
+                codes::OPERATOR_UNDEFINED,
+                n.key_ptr("map"),
+                format!("the map node names operator {o}, which the run config does not define"),
+            )
+        });
+    }
     let mut advanced: BTreeSet<String> = BTreeSet::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
     for n in root.preorder() {
@@ -686,7 +740,26 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
         }
         advanced.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
     }
-    for (name, op) in cx.ops {
+    let mapped: BTreeSet<&str> = root
+        .preorder()
+        .into_iter()
+        .filter(|n| matches!(n.kind, Kind::Map))
+        .filter_map(|n| n.value["map"].as_str())
+        .collect();
+    let mut all: Vec<&String> = cx.ops.keys().chain(cx.maps.keys()).collect();
+    all.sort();
+    for name in all {
+        if cx.maps.contains_key(name) {
+            if !mapped.contains(name.as_str()) {
+                return Err(refuse(
+                    codes::OPERATOR_NOT_ADVANCED,
+                    ptr("/operators", name),
+                    format!("map operator {name} is applied by no map node of the schedule"),
+                ));
+            }
+            continue;
+        }
+        let op = &cx.ops[name];
         if !advanced.contains(name) {
             let at = if op.is_default {
                 "/schedule".to_string()
@@ -1177,6 +1250,7 @@ pub fn write(
     n: &Node,
     info: &ModelInfo,
     ops: &BTreeMap<String, Operator>,
+    maps: &BTreeMap<String, Value>,
     strategy: &dyn Fn(&Node) -> Result<LeafStrategy>,
     algebraic: &BTreeMap<String, Value>,
 ) -> Result<Value> {
@@ -1340,14 +1414,14 @@ pub fn write(
             };
             let list: Result<Vec<Value>> = children
                 .iter()
-                .map(|c| write(c, info, ops, strategy, algebraic))
+                .map(|c| write(c, info, ops, maps, strategy, algebraic))
                 .collect();
             out.insert(key.into(), Value::Array(list?));
         }
         Kind::Subcycle(child) => {
             out.insert(
                 "subcycle".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             if let Some(k) = n.value.get("n") {
                 out.insert("n".into(), k.clone());
@@ -1355,6 +1429,11 @@ pub fn write(
             if let Some(Value::Array(limits)) = n.value.get("limits") {
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
+                    if l.is_string() {
+                        // An observed limit as written (§7.1, D129).
+                        list.push(l.clone());
+                        continue;
+                    }
                     let at = ptr(&ptr(&n.key_ptr("limits"), i), "max");
                     list.push(json!({"max": dur(&l["max"], at)?}));
                 }
@@ -1364,7 +1443,7 @@ pub fn write(
         Kind::Every(child) => {
             out.insert(
                 "every".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             out.insert(
                 "period".into(),
@@ -1381,8 +1460,16 @@ pub fn write(
                 n.value.get("hold").cloned().unwrap_or(json!("none")),
             );
         }
+        // §7.1 (D129): the map operator's bind_dt on the node.
+        Kind::Map => {
+            let o = n.value["map"].as_str().unwrap_or_default();
+            out.insert("map".into(), json!(o));
+            if let Some(b) = maps.get(o).and_then(|e| e.get("bind_dt")) {
+                out.insert("bind_dt".into(), b.clone());
+            }
+        }
         // Refused by `check`.
-        Kind::SplitExplicit | Kind::Map | Kind::Solve => {}
+        Kind::SplitExplicit | Kind::Solve => {}
     }
     Ok(Value::Object(out))
 }

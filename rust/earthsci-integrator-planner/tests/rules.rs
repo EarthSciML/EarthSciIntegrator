@@ -227,8 +227,9 @@ fn rule_2_names() {
     );
 }
 
-/// §7.1: observed limits come after the schedule's unsupported constructs,
-/// and a limit's name is resolved before it is refused.
+/// §7.1: observed limits are resolved after the schedule's unsupported
+/// constructs and before the operator rules: a map node naming a term
+/// operator is reported only after the limit (D129).
 #[test]
 fn step_limits() {
     let solve = json!({"sequence": [
@@ -238,10 +239,7 @@ fn step_limits() {
     rc["schedule"] = solve;
     assert_eq!(
         refused("limits-after-solve", None, rc),
-        (
-            codes::UNSUPPORTED_MAP_OPERATOR,
-            "/schedule/sequence/0".into()
-        )
+        (codes::NAME_WRONG_KIND, "/step/limits/0".into())
     );
     assert_eq!(
         refused(
