@@ -101,6 +101,10 @@ pub(crate) enum ParamSource {
     Fixed(f64),
 }
 
+/// A shifted document's blocks `(own offset, the plan document's offset,
+/// length)` and the plan document's output length (spec/methods.md §16.2).
+type Remap = (Vec<(usize, usize, usize)>, usize);
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
@@ -115,7 +119,7 @@ pub(crate) struct Document {
     /// A shifted document: its blocks `(own offset, the plan document's
     /// offset, length)` and the plan document's output length, so that its
     /// output is handed on in the plan document's layout.
-    remap: Option<(Vec<(usize, usize, usize)>, usize)>,
+    remap: Option<Remap>,
 }
 
 impl Document {

@@ -63,6 +63,22 @@ fn run_cells(case: &str, alg: &str) -> (Vec<(f64, Vec<f64>)>, Outcome) {
         .iter()
         .map(|(t, u)| (*t, js.iter().map(|&j| u[j]).collect()))
         .collect();
+    // The outputs bit for bit, one line per output, for comparing with the
+    // Julia implementation's (julia/EarthSciIntegrator.jl/test/switching.jl
+    // writes the same lines). Run with `--test-threads=1`, or the lines of
+    // tests running at once interleave.
+    if let Ok(path) = std::env::var("SWITCHING_DUMP") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        for (t, x) in &xs {
+            let bits: Vec<String> = x.iter().map(|v| format!("{:016x}", v.to_bits())).collect();
+            writeln!(f, "{case} {alg} {t:?} {}", bits.join(" ")).unwrap();
+        }
+    }
     if std::env::var("SWDBG").is_ok() {
         eprintln!("{case}/{alg}: {xs:?}");
         for r in &fwd.tape.records {

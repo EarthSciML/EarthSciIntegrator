@@ -263,49 +263,87 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
 end
 
 """
-The switching documents of a planned operator (spec/methods.md §16.2): its
-plan-wide surfaces `ks`, ascending; the number of the plan's parameters
-(`p` longer than that carries shifts); the switching document `g` and, per
-surface, the slot of its function `g_K`; the right-hand-side, Jacobian and
-time-derivative documents with their comparisons shifted, where they have
-any, and the forcing sets each last evaluated with.
+A shifted document (spec/methods.md §16.2): the document; per site, the
+slot of its shift state's first cell in the document's `u`, where its values
+start in `p`, and its cells; and, per slot of the plan document it shifts,
+its own slot, so that its output is handed on in the plan document's layout.
+"""
+struct ShiftedDoc
+    d::PlanDocument
+    shifts::Vector{NTuple{3, Int}}
+    remap::Vector{Int}
+end
+
+"""
+The switching documents of a planned operator (spec/methods.md §16.2): per
+site, its first plan-wide slot, the slot of its function `g_K`'s first cell
+in the switching document `g`, and its cells; the number of the plan's
+parameters (`p` longer than that carries shifts); the right-hand-side,
+Jacobian and time-derivative documents with their comparisons shifted, where
+they have any; and the forcing sets each last evaluated with.
 """
 struct SwitchingDocs
-    ks::Vector{Int}
+    sites::Vector{NTuple{3, Int}}
     nparams::Int
     g::PlanDocument
-    gslots::Vector{Pair{Int, Int}}
-    rhs::Union{Nothing, PlanDocument}
-    jac::Union{Nothing, PlanDocument}
-    time::Union{Nothing, PlanDocument}
+    rhs::Union{Nothing, ShiftedDoc}
+    jac::Union{Nothing, ShiftedDoc}
+    time::Union{Nothing, ShiftedDoc}
     g_fs::EpochSetRef
     rhs_fs::EpochSetRef
     jac_fs::EpochSetRef
     time_fs::EpochSetRef
 end
 
-# The document of `kind` (:rhs, :jac, :time) a call with parameters `p`
-# evaluates, and the forcing-set cache it takes: the shifted one when `p`
-# carries shifts (spec/methods.md §16.2).
-function _call_doc(op, kind::Symbol, p)
-    sw = op.sw
-    if sw !== nothing && length(p) > sw.nparams
-        d = getfield(sw, kind)
-        d === nothing || return d, getfield(sw, Symbol(kind, :_fs))
-    end
-    kind === :rhs && return op.rhs, op.rhs_fs
-    kind === :jac && return op.jac, op.jac_fs
-    return op.time, op.time_fs
-end
 _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
 
-switches(op::PlannedOperator) = op.sw === nothing ? Int[] : op.sw.ks
+"""
+    evaluate_kind(f, op, kind, u, p, t)
+
+`f(du)` with `du` the output of `op`'s document of `kind` (`:rhs`, `:jac`,
+`:time`) at `(u, p, t)`, in that plan document's slot order: the shifted
+document, with its shift states from `p` (0 past its end), when `p` carries
+shifts (spec/methods.md §16.2), the plan document otherwise.
+"""
+function evaluate_kind(f, op, kind::Symbol, u, p, t)
+    sw = op.sw
+    if sw !== nothing && length(p) > sw.nparams
+        sd = getfield(sw, kind)
+        if sd !== nothing
+            d = sd.d
+            fs = _doc_forcing(op, d, getfield(sw, Symbol(kind, :_fs)), t)
+            _check_f64(u, p)
+            w = _acquire(d)
+            try
+                U, P = w.U, w.P
+                fill!(U, 0.0)
+                @inbounds for i in eachindex(d.perm)
+                    U[d.perm[i]] = u[i]
+                end
+                @inbounds for j in eachindex(d.pidx)
+                    P[j] = p[d.pidx[j]]
+                end
+                for (slot, at, n) in sd.shifts, c in 0:(n - 1)
+                    U[slot + c] = at + c <= length(p) ? p[at + c] : 0.0
+                end
+                EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), fs === nothing ? w.fs : fs)
+                return f(w.du[sd.remap])
+            finally
+                _release(d, w)
+            end
+        end
+    end
+    d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (op.jac, op.jac_fs) : (op.time, op.time_fs)
+    return evaluate(f, d, u, p, t, _doc_forcing(op, d, ref, t))
+end
+
+switches(op::PlannedOperator) = op.sw === nothing ? Int[] : Int[k for (slot, _, n) in op.sw.sites for k in slot:(slot + n - 1)]
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op.sw
     sw === nothing && return out
     return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t)) do du
-        for (k, slot) in sw.gslots
-            out[k] = du[slot]
+        for (slot, gs, n) in sw.sites, c in 0:(n - 1)
+            out[slot + c] = du[gs + c]
         end
         out
     end
@@ -350,8 +388,7 @@ provides(op::PlannedOperator, call::Symbol) =
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
     op.time === nothing && throw(UnsupportedError("operator $(op.name) depends on t and its plan gives it no time-derivative document (spec/plan.md §6.7)"))
-    d, ref = _call_doc(op, :time, p)
-    return evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
+    return evaluate_kind(op, :time, u, p, t) do du
         @inbounds for (_, s, r) in op.time_points
             out[r] += du[s]
         end
@@ -360,8 +397,8 @@ function ft!(op::PlannedOperator, out, u, p, t)
 end
 
 function rhs!(op::PlannedOperator, out, u, p, t)
-    d, ref = _call_doc(op, :rhs, p)
-    return evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
+    d = op.rhs
+    return evaluate_kind(op, :rhs, u, p, t) do du
         @inbounds for i in op.writes
             out[i] += du[d.perm[i]]
         end
@@ -385,8 +422,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
         c.valid && c.t === tt && c.fkey == fkey && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
-    d, ref = _call_doc(op, :jac, p)
-    vals = evaluate(d, u, p, tt, _doc_forcing(op, d, ref, tt)) do du
+    vals = evaluate_kind(op, :jac, u, p, tt) do du
         Float64[du[s] for (s, _, _) in op.points]
     end
     lock(c.lock) do
@@ -491,9 +527,9 @@ switches(o::LeafOperator) = switches(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
 
 function rhs!(o::LeafOperator, out, x, p, t)
-    d, ref = _call_doc(o.op, :rhs, p)
+    d = o.op.rhs
     return with_full_state(o, x) do u
-        evaluate(d, u, p, t, _doc_forcing(o.op, d, ref, t)) do du
+        evaluate_kind(o.op, :rhs, u, p, t) do du
             @inbounds for (i, c) in zip(o.writes, o.op.writes)
                 out[i] += du[d.perm[c]]
             end
@@ -529,9 +565,8 @@ function ft!(o::LeafOperator, out, x, p, t)
     op = o.op
     op.time === nothing && throw(UnsupportedError("operator $(op.name) depends on t and its plan gives it no time-derivative document (spec/plan.md §6.7)"))
     loc = o.leaf.loc
-    d, ref = _call_doc(op, :time, p)
     return with_full_state(o, x) do u
-        evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
+        evaluate_kind(op, :time, u, p, t) do du
             @inbounds for (_, s, r) in op.time_points
                 # A time band of a state outside the leaf adds nothing to the
                 # leaf's f_t.
@@ -737,47 +772,68 @@ function plan_problem(
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, readers; cache_root = root, url_overrides, flat = mflat)
     end
-    # The switching surfaces (spec/methods.md §16.1, §16.2): found in each
-    # term operator's right-hand-side document, operators in schedule order,
-    # and numbered plan-wide, a surface two operators share once.
-    surfaces = Surface[]
+    # The switching surfaces (spec/methods.md §16.1, §16.2): the comparison
+    # sites of each term operator's right-hand-side document, operators in
+    # schedule order, numbered plan-wide, a site two operators share once;
+    # each site's cells take consecutive slots.
+    sites = Tuple{Site, Int}[]
+    nslots = 0
     swfound = Dict{String, Any}()
     for n in names
         first_kind(n) == "rhs" || continue
         docjson = JSON.parsefile(joinpath(dir, "derived/$n.rhs.esm"))
         found = discover(docjson)
         isempty(found) && continue
-        mine = Pair{Int, Surface}[]
+        mine = Pair{Int, Site}[]
         for s in found
-            k = findfirst(x -> surface_key(x) == surface_key(s) || surface_key(x) == surface_key(s.b, s.a), surfaces)
-            k === nothing && (push!(surfaces, s); k = length(surfaces))
-            push!(mine, k => surfaces[k])
+            k = findfirst(x -> site_key(x[1]) == site_key(s) || flipped_key(x[1]) == site_key(s), sites)
+            if k === nothing
+                push!(sites, (s, nslots + 1))
+                nslots += site_cells(s)
+                k = length(sites)
+            end
+            push!(mine, k => sites[k][1])
         end
         sort!(mine; by = first)
         swfound[n] = (docjson, mine)
     end
-    spnames = vcat(pnames, String[shift_name(k) for k in eachindex(surfaces)])
-    function switching_docs(n)
+    function switching_docs(n, plan_docs)
         haskey(swfound, n) || return nothing
         docjson, mine = swfound[n]
         function bj(d, kind)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; json = d), L, spnames, n)
+                bind_document(build_plan_document(label, n, tspan; json = d), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
             end
         end
-        shifted(d, kind) = (x = with_shifts(d, mine); x === nothing ? nothing : bj(x, kind))
+        first_slot(d, name) = d.slots[name] # a scalar's slot, or the first cell's
+        cell1(name, s) = isempty(s.ext) ? name : element_name(name, first(cells(s.ext)))
+        function shifted(d, kind, plan_doc)
+            x = with_shifts(d, mine)
+            x === nothing && return nothing
+            sd = bj(x, kind)
+            shifts = NTuple{3, Int}[
+                (first_slot(sd, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
+            ]
+            remap = zeros(Int, plan_doc.nslots)
+            for (name, slot) in plan_doc.slots
+                remap[slot] = get(sd.slots, name) do
+                    throw(ConfigError("operator '$n': its shifted $kind document has no $name"))
+                end
+            end
+            return ShiftedDoc(sd, shifts, remap)
+        end
         g = bj(switching_document(docjson, mine), "rhs")
-        gslots = Pair{Int, Int}[k => g.slots[function_name(k)] for (k, _) in mine]
-        srhs = shifted(docjson, "rhs")
-        sjac = shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian")
-        stime = haskey(timed, n) ? shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative") : nothing
+        gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
+        r, j, tdoc = plan_docs
+        srhs = shifted(docjson, "rhs", r)
+        sjac = shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
+        stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
         return SwitchingDocs(
-            Int[k for (k, _) in mine], length(pnames), g, gslots, srhs, sjac, stime,
-            EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
+            gsites, length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
         )
     end
     ops = Dict{String, AbstractOperator}()
@@ -792,7 +848,7 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n))
+        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)))
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end

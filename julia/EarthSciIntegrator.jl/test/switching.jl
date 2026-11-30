@@ -12,7 +12,10 @@ using JSON
 const SW = EarthSciIntegrator
 
 """`x` at each output time of the case's run config with its method replaced by `alg`, the run, and its replay's outputs."""
-function _switch_run(case, alg)
+_switch_run(case, alg) = ((xs, run, routs) = _switch_cells(case, alg); ([(t, x[1]) for (t, x) in xs], run, routs))
+
+"""Every cell of `x` at each output time, as [`_switch_run`](@ref)."""
+function _switch_cells(case, alg)
     src = joinpath(CONF, "switching", "$case.TRBDF2.run.json")
     rc = JSON.parsefile(src)
     rc["schedule"]["alg"] = alg
@@ -24,8 +27,18 @@ function _switch_run(case, alg)
     SW.write_plan(SW.plan(rcp), out)
     run, pp = SW.build_plan_run(out; saveat = collect(0.0:5.0:200.0))
     SW.forward!(run)
-    j = only(SW.layout_dofs(pp, ["M.x"]))
-    xs = [(t, u[j]) for (t, u) in run.outputs]
+    js = SW.layout_dofs(pp, ["M.x"])
+    xs = [(t, u[js]) for (t, u) in run.outputs]
+    # The outputs bit for bit, one line per output, for comparing with the
+    # Rust implementation's (rust/earthsci-integrator/tests/switching.rs).
+    dump = get(ENV, "SWITCHING_DUMP", "")
+    if !isempty(dump)
+        open(dump, "a") do io
+            for (t, x) in xs
+                println(io, case, " ", alg, " ", t, " ", join((string(reinterpret(UInt64, v); base = 16, pad = 16) for v in x), " "))
+            end
+        end
+    end
     _, routs, _ = SW.replay(run)
     return xs, run, routs
 end
@@ -88,7 +101,7 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         e = sh["models"]["M"]["equations"][1]["rhs"]
         @test e["args"][1]["args"][2] == Dict("op" => "+", "args" => Any["M.x_c", "SwitchingEval.shift_1"])
         @test e["args"][3]["args"][1]["args"][2] == Dict("op" => "-", "args" => Any["M.x", "SwitchingEval.shift_1"])
-        @test sh["models"]["SwitchingEval"]["variables"]["shift_1"]["type"] == "parameter"
+        @test sh["models"]["SwitchingEval"]["variables"]["shift_1"]["type"] == "unknown"
         g = SW.switching_document(rhs, [1 => found[1]])
         @test g["models"]["M"]["equations"][1]["rhs"] == 0.0
         @test g["models"]["SwitchingEval"]["equations"][1]["rhs"] == Dict("op" => "-", "args" => Any["M.x", "M.x_c"])
@@ -141,5 +154,33 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             e
         end
         @test err isa SW.UnsupportedError && occursin("sliding mode", err.msg) && occursin("Rosenbrock", err.msg)
+    end
+
+    @testset "one surface per cell: cells slide, cross and leave" begin
+        # The exact solution of cell `c` of switch_cells (spec/toy-problems.md §1.13).
+        exact(c, t) = c == 1 ? (t <= 100 ? 0.01t : 1.0) :
+            c == 2 ? (t <= 125 ? 0.008t : 1 + 0.1 * (t - 125)) :
+            c == 3 ? (t <= 80 ? 0.0125t : t <= 150 ? 1.0 : 1 + 5.0e-5 * (t - 150) * (t - 150)) :
+            (t <= 175 ? 0.02t : 3.5)
+        for case in ("cells", "cells_elementwise"), alg in _SW_METHODS
+            xs, run, routs = _switch_cells(case, alg)
+            for (t, x) in xs
+                @test length(x) == 4
+                for c in 1:4
+                    @test abs(x[c] - exact(c, t)) <= 1.0e-7 * max(exact(c, t), 1.0)
+                end
+            end
+            @test _bitwise(routs, run.outputs)
+        end
+    end
+
+    @testset "coupled sliding modes are refused" begin
+        err = try
+            _switch_run("coupled", "TRBDF2")
+            nothing
+        catch e
+            e
+        end
+        @test err isa SW.UnsupportedError && occursin("coupled", err.msg)
     end
 end

@@ -2,19 +2,22 @@
 # implementation's `switching` module does them.
 #
 # Two halves:
-# - the documents (`discover`, `with_shifts`, `switching_document`): a plan's
-#   right-hand-side document names its switching functions in the conditions
-#   of its `ifelse`s. The runtime finds them when it loads the plan, rewrites
-#   the operator's documents so that a parameter per surface can hold each
-#   comparison on one side (the shift), and builds a document that evaluates
-#   the switching functions themselves;
+# - the documents (`occurrences`, `discover`, `with_shifts`,
+#   `switching_document`): a plan's right-hand-side document names its
+#   switching functions in the conditions of its `ifelse`s, a scalar one or one
+#   per cell of an array expression (a comparison site). The runtime finds the
+#   sites when it loads the plan, rewrites the operator's documents so that a
+#   shift state per site (an array for an array site) can hold each comparison
+#   on one side, and builds a document that evaluates the switching functions
+#   themselves, an array per array site;
 # - the leaf (`SwitchState`, `Switched`): an adaptive leaf integrates each
-#   smooth piece with its comparisons held on one side, locates the step on
-#   which a switching function changes sign, decides on the surface whether
-#   the trajectory crosses it or slides along it, and integrates the sliding
-#   (Filippov) vector field while both sides point into the surface.
+#   smooth piece with every surface (a site's cell) held on one side, locates
+#   the step on which a switching function changes sign, decides on the
+#   surface whether the trajectory crosses it or slides along it, and
+#   integrates the sliding (Filippov) vector field while both sides point into
+#   it.
 
-"""The model component of the shift parameters `shift_K` and switching functions `g_K` the runtime adds (spec/methods.md §16.2)."""
+"""The model component of the shift states `shift_K` and switching functions `g_K` the runtime adds (spec/methods.md §16.2)."""
 const SWITCHING_MODEL = "SwitchingEval"
 
 const _COMPARISONS = ("<", "<=", ">", ">=")
@@ -26,10 +29,20 @@ const _SCALAR_OPS = Set{String}(
     ]
 )
 
-"""A switching surface `g = a - b = 0` (spec/methods.md §16.1): the operands of the comparison as the document writes them."""
-struct Surface
+"""
+A comparison site (spec/methods.md §16.1): the operands `a` and `b` of
+`g = a - b` as the document writes them; the index names of the enclosing
+`faq` the operands read (a `faq` site, else empty); the extents of its cells
+(empty for a scalar site); and, for an elementwise site (arrays of one
+declared shape written without indices), that shape.
+"""
+struct Site
     a::Any
     b::Any
+    idx::Vector{String}
+    ext::Vector{Int}
+    shape::Vector{String}
+    elementwise::Bool
 end
 
 # A canonical JSON text of `x`, object keys sorted, for comparing operands.
@@ -55,24 +68,36 @@ function _canon(io::IO, x)
     end
     return
 end
-surface_key(a, b) = sprint(io -> _canon(io, Any[a, b]))
-surface_key(s::Surface) = surface_key(s.a, s.b)
+_site_key(a, b, s::Site) = sprint(io -> _canon(io, Any[a, b, s.idx, s.ext, s.elementwise]))
+"""The key two comparisons of the same site share."""
+site_key(s::Site) = _site_key(s.a, s.b, s)
+"""The key of `b OP a`."""
+flipped_key(s::Site) = _site_key(s.b, s.a, s)
+"""The number of a site's cells (1 for a scalar site)."""
+site_cells(s::Site) = prod(s.ext; init = 1)
 
 _op(e) = e isa AbstractDict ? get(e, "op", nothing) : nothing
 _args(e) = e isa AbstractDict ? get(e, "args", Any[]) : Any[]
+_isuint(x) = x isa Integer && !(x isa Bool) && x >= 0
 
-"""What a document says about its variables (full names `Model.var`)."""
+"""What a document says about its variables (full names `Model.var`), its states, observeds and index sets."""
 struct _DocNames
-    shaped::Dict{String, Bool}
+    shapes::Dict{String, Vector{String}}
     states::Set{String}
     observed::Dict{String, Any}
+    sizes::Dict{String, Int}
 end
 
 function _DocNames(doc)
-    n = _DocNames(Dict{String, Bool}(), Set{String}(), Dict{String, Any}())
+    n = _DocNames(Dict{String, Vector{String}}(), Set{String}(), Dict{String, Any}(), Dict{String, Int}())
+    for (x, d) in get(doc, "index_sets", Dict())
+        sz = get(d, "size", nothing)
+        _isuint(sz) && (n.sizes[x] = Int(sz))
+    end
     for (mname, m) in get(doc, "models", Dict())
         for (v, d) in get(m, "variables", Dict())
-            n.shaped["$mname.$v"] = haskey(d, "shape")
+            sh = get(d, "shape", nothing)
+            n.shapes["$mname.$v"] = sh isa AbstractVector ? String[x for x in sh if x isa AbstractString] : String[]
         end
         for eq in get(m, "equations", Any[])
             lhs = eq["lhs"]
@@ -88,26 +113,62 @@ end
 
 # Whether `e` is a scalar: a number, `t`, an unshaped variable (an observed
 # only when its definition is a scalar too), or one of the scalar operators
-# over scalars (spec/methods.md §16.1).
-function _scalar(n::_DocNames, e, seen::Vector{String})
+# over scalars. In a `faq`, an index name of `idx`, and an `index` of a
+# declared array at those names or integers, one per dimension, are scalars
+# too (one per cell).
+function _scalar(n::_DocNames, e, idx::Vector{String}, seen::Vector{String})
     e isa Number && !(e isa Bool) && return true
     if e isa AbstractString
-        e == "t" && return true
-        get(n.shaped, e, true) && return false
-        e in seen && return false
+        (e == "t" || e in idx) && return true
+        sh = get(n.shapes, e, nothing)
+        (sh === nothing || !isempty(sh) || e in seen) && return false
         d = get(n.observed, e, nothing)
         d === nothing && return true
         push!(seen, e)
-        r = _scalar(n, d, seen)
+        r = _scalar(n, d, String[], seen)
         pop!(seen)
         return r
     end
     e isa AbstractDict || return false
     op = get(e, "op", nothing)
-    (op isa AbstractString && op in _SCALAR_OPS) || return false
+    op isa AbstractString || return false
     all(k -> k == "op" || k == "args", keys(e)) || return false
-    a = get(e, "args", nothing)
-    return a isa AbstractVector && all(x -> _scalar(n, x, seen), a)
+    args = get(e, "args", nothing)
+    args isa AbstractVector || return false
+    if op == "index" && !isempty(idx)
+        v = isempty(args) ? nothing : args[1]
+        v isa AbstractString || return false
+        rank = length(get(n.shapes, v, String[]))
+        return rank > 0 && length(args) == rank + 1 &&
+            all(x -> _isuint(x) || (x isa AbstractString && x in idx), args[2:end])
+    end
+    return op in _SCALAR_OPS && all(x -> _scalar(n, x, idx, seen), args)
+end
+
+# The shape of an elementwise operand: `(true, nothing)` for a scalar,
+# `(true, S)` for an expression of declared arrays of one shape `S` and
+# scalars written without indices, `(false, nothing)` otherwise.
+function _elementwise(n::_DocNames, e)
+    _scalar(n, e, String[], String[]) && return true, nothing
+    if e isa AbstractString
+        sh = get(n.shapes, e, nothing)
+        return sh !== nothing && !isempty(sh) ? (true, sh) : (false, nothing)
+    end
+    e isa AbstractDict || return false, nothing
+    op = get(e, "op", nothing)
+    (op isa AbstractString && op in _SCALAR_OPS && all(k -> k == "op" || k == "args", keys(e))) || return false, nothing
+    args = get(e, "args", nothing)
+    args isa AbstractVector || return false, nothing
+    shape = nothing
+    for x in args
+        ok, sh = _elementwise(n, x)
+        ok || return false, nothing
+        if sh !== nothing
+            shape !== nothing && shape != sh && return false, nothing
+            shape = sh
+        end
+    end
+    return true, shape
 end
 
 # Whether `e` can change along a trajectory: it reads `t` or a state,
@@ -131,166 +192,273 @@ function _varies(n::_DocNames, e, seen::Vector{String})
     return false
 end
 
-"""The equations of `doc`, models in code-point order of their names, each model's in document order."""
-_equations(doc) = Any[eq for k in sort!(collect(keys(doc["models"]))) for eq in get(doc["models"][k], "equations", Any[])]
+# The index names and extents of a `faq` that maps cells to cells, or nothing.
+function _map_faq(n::_DocNames, e)
+    all(k -> k in ("op", "args", "output_idx", "ranges", "expr"), keys(e)) || return nothing
+    a = get(e, "args", nothing)
+    a isa AbstractVector && !isempty(a) && return nothing
+    oi = get(e, "output_idx", nothing)
+    (oi isa AbstractVector && all(x -> x isa AbstractString, oi)) || return nothing
+    out = String[x for x in oi]
+    ranges = get(e, "ranges", nothing)
+    ranges isa AbstractDict || return nothing
+    (isempty(out) || length(ranges) != length(out)) && return nothing
+    ext = Int[]
+    for o in out
+        r = get(ranges, o, nothing)
+        if r isa AbstractVector && length(r) == 2 && _isuint(r[1]) && r[1] == 1
+            _isuint(r[2]) || return nothing
+            push!(ext, Int(r[2]))
+        elseif r isa AbstractDict
+            x = get(r, "from", nothing)
+            (x isa AbstractString && haskey(n.sizes, x)) || return nothing
+            push!(ext, n.sizes[x])
+        else
+            return nothing
+        end
+    end
+    return out, ext
+end
+
+"""The equations' right-hand sides of `doc` with their paths, models in code-point order of their names, each model's equations in order."""
+function _equations(doc)
+    out = Tuple{Vector{Any}, Any}[]
+    for k in sort!(collect(keys(doc["models"])))
+        for (j, eq) in enumerate(get(doc["models"][k], "equations", Any[]))
+            push!(out, (Any["models", k, "equations", j, "rhs"], eq["rhs"]))
+        end
+    end
+    return out
+end
+
+function _site(n::_DocNames, a, b, ctx)
+    (_varies(n, a, String[]) || _varies(n, b, String[])) || return nothing
+    if _scalar(n, a, String[], String[]) && _scalar(n, b, String[], String[])
+        return Site(a, b, String[], Int[], String[], false)
+    end
+    if ctx !== nothing
+        idx, ext = ctx
+        return _scalar(n, a, idx, String[]) && _scalar(n, b, idx, String[]) ? Site(a, b, idx, ext, String[], false) : nothing
+    end
+    oka, sa = _elementwise(n, a)
+    okb, sb = _elementwise(n, b)
+    (oka && okb) || return nothing
+    shape = if sa !== nothing && sb !== nothing
+        sa == sb ? sa : return nothing
+    elseif sa !== nothing
+        sa
+    elseif sb !== nothing
+        sb
+    else
+        return nothing
+    end
+    all(x -> haskey(n.sizes, x), shape) || return nothing
+    return Site(a, b, String[], Int[n.sizes[x] for x in shape], copy(shape), true)
+end
 
 """
-    discover(doc) -> Vector{Surface}
+    occurrences(doc) -> Vector{Tuple{Vector{Any}, Site}}
 
-The switching surfaces of a right-hand-side document (spec/methods.md §16.1),
-in order of first appearance: the comparisons `a < b`, `a <= b`, `a > b`,
-`a >= b` in the conditions of its `ifelse`s (through `and`, `or` and `not`)
-whose operands are scalars, at least one of which varies along a
-trajectory. An `ifelse` inside an array construct (`faq`, `makearray`, ...)
-or an expression template is left out, as is one whose operands are arrays.
-`b < a` is the surface of `a < b`.
+Every comparison of a switching surface in `doc` (spec/methods.md §16.1), in
+document order: the path to the comparison and its site. The walk descends
+from each equation's right-hand side through scalar operators, into each
+value of a `makearray`, and into the `expr` of a `faq` that maps cells to
+cells (not inside another); in the condition of each `ifelse` it meets,
+through `and`, `or` and `not`, a comparison is a site when its operands are
+scalars (per cell, in a `faq`), or arrays of one declared shape written
+without indices (an elementwise site), and one of them varies.
 """
-function discover(doc)
+function occurrences(doc)
     names = _DocNames(doc)
-    out = Surface[]
-    keys_ = Set{String}()
-    function conds(c)
+    out = Tuple{Vector{Any}, Site}[]
+    function conds(c, path, ctx)
         op = _op(c)
         op isa AbstractString || return
         args = _args(c)
         if op in _COMPARISONS && length(args) == 2
-            a, b = args[1], args[2]
-            if _scalar(names, a, String[]) && _scalar(names, b, String[]) &&
-                    (_varies(names, a, String[]) || _varies(names, b, String[])) &&
-                    !(surface_key(a, b) in keys_) && !(surface_key(b, a) in keys_)
-                push!(keys_, surface_key(a, b))
-                push!(out, Surface(a, b))
-            end
+            s = _site(names, args[1], args[2], ctx)
+            s === nothing || push!(out, (path, s))
         elseif op in ("and", "or", "not")
-            foreach(conds, args)
+            for (j, x) in enumerate(args)
+                conds(x, vcat(path, Any["args", j]), ctx)
+            end
         end
         return
     end
-    function walk(e)
+    function walk(e, path, ctx)
         op = _op(e)
-        (op isa AbstractString && op in _SCALAR_OPS) || return
+        op isa AbstractString || return
+        if ctx === nothing && op == "makearray"
+            for (j, v) in enumerate(get(e, "values", Any[]))
+                walk(v, vcat(path, Any["values", j]), ctx)
+            end
+            return
+        end
+        if ctx === nothing && op == "faq"
+            c = _map_faq(names, e)
+            c === nothing || walk(e["expr"], vcat(path, Any["expr"]), c)
+            return
+        end
+        op in _SCALAR_OPS || return
         args = _args(e)
-        if op == "ifelse" && length(args) == 3
-            conds(args[1])
-            walk(args[2])
-            walk(args[3])
-        else
-            foreach(walk, args)
+        for (j, x) in enumerate(args)
+            if op == "ifelse" && length(args) == 3 && j == 1
+                conds(x, vcat(path, Any["args", 1]), ctx)
+            else
+                walk(x, vcat(path, Any["args", j]), ctx)
+            end
         end
         return
     end
-    for eq in _equations(doc)
-        walk(eq["rhs"])
+    for (path, rhs) in _equations(doc)
+        walk(rhs, path, nothing)
     end
     return out
 end
 
-"""The name of shift parameter `k` (plan-wide, 1-based) as a document reads it."""
+"""The sites of a right-hand-side document, each once, in order of first appearance; `b < a` is the site of `a < b`."""
+function discover(doc)
+    out = Site[]
+    for (_, s) in occurrences(doc)
+        any(x -> site_key(x) == site_key(s) || flipped_key(x) == site_key(s), out) || push!(out, s)
+    end
+    return out
+end
+
+"""The name of site `k`'s shift state (plan-wide, 1-based)."""
 shift_name(k::Integer) = "$(SWITCHING_MODEL).shift_$k"
-"""The name of switching function `k`'s field in a switching document."""
+"""The name of site `k`'s switching function in a switching document."""
 function_name(k::Integer) = "$(SWITCHING_MODEL).g_$k"
 
-"""
-    with_shifts(doc, surfaces) -> Union{Nothing, Dict}
-
-`doc` with every comparison of a surface in `surfaces` (`k => surface`,
-plan-wide 1-based `k`) given its shift (spec/methods.md §16.2): `a OP b`
-becomes `a OP (b + shift_k)` and `b OP a` becomes `b OP (a - shift_k)`,
-wherever it appears in the document's equations, and the shift parameters
-are declared, at default 0, in [`SWITCHING_MODEL`](@ref). `nothing` when the
-document has none of the surfaces' comparisons.
-"""
-function with_shifts(doc, surfaces::Vector{Pair{Int, Surface}})
-    bykey = Dict{String, Tuple{Int, Bool}}()
-    for (k, s) in surfaces
-        bykey[surface_key(s.a, s.b)] = (k, false)
-        bykey[surface_key(s.b, s.a)] = (k, true)
-    end
-    used = Set{Int}()
-    function rewrite(e)
-        if e isa AbstractVector
-            return Any[rewrite(x) for x in e]
-        elseif e isa AbstractDict
-            op = get(e, "op", nothing)
-            args = get(e, "args", nothing)
-            if op isa AbstractString && op in _COMPARISONS && args isa AbstractVector && length(args) == 2
-                hit = get(bykey, surface_key(args[1], args[2]), nothing)
-                if hit !== nothing
-                    k, reversed = hit
-                    push!(used, k)
-                    d = Dict{String, Any}(k2 => v for (k2, v) in e)
-                    d["args"] = Any[args[1], Dict{String, Any}("op" => reversed ? "-" : "+", "args" => Any[args[2], shift_name(k)])]
-                    return d
-                end
-            end
-            return Dict{String, Any}(k2 => rewrite(v) for (k2, v) in e)
-        end
-        return e
-    end
-    haskey(doc["models"], SWITCHING_MODEL) && error("the document already has a component $SWITCHING_MODEL")
-    out = Dict{String, Any}(k => v for (k, v) in doc)
-    models = Dict{String, Any}()
-    for (mname, m) in doc["models"]
-        mm = Dict{String, Any}(k => v for (k, v) in m)
-        haskey(m, "equations") && (mm["equations"] = rewrite(m["equations"]))
-        models[mname] = mm
-    end
-    isempty(used) && return nothing
-    models[SWITCHING_MODEL] = Dict{String, Any}(
-        "variables" => Dict{String, Any}(
-            "shift_$k" => Dict{String, Any}("type" => "parameter", "default" => 0.0) for k in sort!(collect(used))
-        ),
-        "equations" => Any[],
+_site_sets(k, s::Site) = s.elementwise ? copy(s.shape) : String["switching_$(k)_$d" for d in eachindex(s.ext)]
+_zeros(ext) = isempty(ext) ? 0.0 :
+    Dict{String, Any}("op" => "makearray", "args" => Any[], "regions" => Any[Any[Any[1, n] for n in ext]], "values" => Any[0.0])
+function _over_cells(e, idx, ext)
+    faq = Dict{String, Any}(
+        "op" => "faq", "args" => Any[], "output_idx" => Any[idx...],
+        "ranges" => Dict{String, Any}(i => Any[1, n] for (i, n) in zip(idx, ext)), "expr" => e
     )
-    out["models"] = models
-    return out
+    return Dict{String, Any}("op" => "makearray", "args" => Any[], "regions" => Any[Any[Any[1, n] for n in ext]], "values" => Any[faq])
+end
+_state_var(k, s::Site) = isempty(s.ext) ? Dict{String, Any}("type" => "unknown", "default" => 0.0) :
+    Dict{String, Any}("type" => "unknown", "default" => 0.0, "shape" => Any[_site_sets(k, s)...])
+
+# A deep copy of a parsed JSON document, as plain Dicts and Vectors.
+_copyjson(x::AbstractDict) = Dict{String, Any}(String(k) => _copyjson(v) for (k, v) in x)
+_copyjson(x::AbstractVector) = Any[_copyjson(v) for v in x]
+_copyjson(x) = x
+
+function _add_component!(doc, sites, vars, eqs)
+    haskey(doc["models"], SWITCHING_MODEL) && error("the document already has a component $SWITCHING_MODEL")
+    doc["models"][SWITCHING_MODEL] = Dict{String, Any}("variables" => vars, "equations" => eqs)
+    get(doc, "index_sets", nothing) isa AbstractDict || (doc["index_sets"] = Dict{String, Any}())
+    for (k, s) in sites
+        s.elementwise && continue
+        for (x, n) in zip(_site_sets(k, s), s.ext)
+            haskey(doc["index_sets"], x) && error("the document already has an index set $x")
+            doc["index_sets"][x] = Dict{String, Any}("kind" => "interval", "size" => n)
+        end
+    end
+    return doc
 end
 
 """
-    switching_document(doc, surfaces) -> Dict
+    with_shifts(doc, sites) -> Union{Nothing, Dict}
 
-The switching document of a right-hand-side document (spec/methods.md
-§16.2): the document with every state's derivative 0 and, in
-[`SWITCHING_MODEL`](@ref), a state `g_k` per surface whose derivative is
-`a - b`, so the program's output at `g_k` is the switching function. The
-observed equations stay.
+`doc` with every comparison of a site in `sites` (`k => site`, plan-wide
+1-based `k`) given its shift (spec/methods.md §16.2): `a OP b` becomes
+`a OP (b + s)` and `b OP a` becomes `b OP (a - s)`, where `s` is the site's
+shift state `shift_k` (its cell, `index(shift_k, i…)`, in a `faq`),
+declared in [`SWITCHING_MODEL`](@ref) with the site's shape, its derivative
+0. `nothing` when the document has none of the sites' comparisons.
 """
-function switching_document(doc, surfaces::Vector{Pair{Int, Surface}})
-    haskey(doc["models"], SWITCHING_MODEL) && error("the document already has a component $SWITCHING_MODEL")
-    out = Dict{String, Any}(k => v for (k, v) in doc)
-    models = Dict{String, Any}()
-    for (mname, m) in doc["models"]
-        mm = Dict{String, Any}(k => v for (k, v) in m)
-        if haskey(m, "equations")
-            mm["equations"] = Any[
-                _op(eq["lhs"]) == "D" ? Dict{String, Any}("lhs" => eq["lhs"], "rhs" => 0.0) : eq for eq in m["equations"]
-            ]
+function with_shifts(doc, sites::Vector{Pair{Int, Site}})
+    bykey = Dict{String, Tuple{Int, Bool}}()
+    for (k, s) in sites
+        bykey[site_key(s)] = (k, false)
+        bykey[flipped_key(s)] = (k, true)
+    end
+    out = _copyjson(doc)
+    used = false
+    for (path, s) in occurrences(doc)
+        hit = get(bykey, site_key(s), nothing)
+        hit === nothing && continue
+        used = true
+        k, reversed = hit
+        shift = isempty(s.idx) ? shift_name(k) : Dict{String, Any}("op" => "index", "args" => Any[shift_name(k), s.idx...])
+        node = foldl((v, seg) -> v[seg], path; init = out)
+        node["args"][2] = Dict{String, Any}("op" => reversed ? "-" : "+", "args" => Any[node["args"][2], shift])
+    end
+    used || return nothing
+    vars = Dict{String, Any}()
+    eqs = Any[]
+    for (k, s) in sites
+        vars["shift_$k"] = _state_var(k, s)
+        push!(eqs, Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any["shift_$k"], "wrt" => "t"), "rhs" => _zeros(s.ext)))
+    end
+    return _add_component!(out, sites, vars, eqs)
+end
+
+# `e` with every array variable of `shape` written without indices read at
+# the index names `idx` (an elementwise site's operand, per cell).
+function _indexed(e, names::_DocNames, shape, idx)
+    if e isa AbstractString && get(names.shapes, e, nothing) == shape
+        return Dict{String, Any}("op" => "index", "args" => Any[e, idx...])
+    elseif e isa AbstractDict && haskey(e, "op")
+        d = Dict{String, Any}(k => v for (k, v) in e)
+        a = get(e, "args", nothing)
+        a isa AbstractVector && (d["args"] = Any[_indexed(x, names, shape, idx) for x in a])
+        return d
+    end
+    return e
+end
+
+"""
+    switching_document(doc, sites) -> Dict
+
+The switching document of a right-hand-side document (spec/methods.md §16.2):
+the document with every state's derivative 0 and, in
+[`SWITCHING_MODEL`](@ref), a state `g_k` per site with the site's shape,
+whose derivative is `a - b` (per cell for an array site), so the program's
+output at `g_k` is the switching function. The observed equations stay.
+"""
+function switching_document(doc, sites::Vector{Pair{Int, Site}})
+    names = _DocNames(doc)
+    out = _copyjson(doc)
+    for (_, m) in out["models"]
+        for eq in get(m, "equations", Any[])
+            if _op(eq["lhs"]) == "D"
+                st = eq["lhs"]["args"][1]
+                ext = Int[get(names.sizes, x, 0) for x in get(names.shapes, st, String[])]
+                eq["rhs"] = _zeros(ext)
+            end
         end
-        models[mname] = mm
     end
     vars = Dict{String, Any}()
     eqs = Any[]
-    for (k, s) in surfaces
-        vars["g_$k"] = Dict{String, Any}("type" => "unknown", "default" => 0.0)
-        push!(
-            eqs, Dict{String, Any}(
-                "lhs" => Dict{String, Any}("op" => "D", "args" => Any["g_$k"], "wrt" => "t"),
-                "rhs" => Dict{String, Any}("op" => "-", "args" => Any[s.a, s.b]),
-            )
-        )
+    for (k, s) in sites
+        vars["g_$k"] = _state_var(k, s)
+        diff = Dict{String, Any}("op" => "-", "args" => Any[s.a, s.b])
+        rhs = if isempty(s.ext)
+            diff
+        elseif s.elementwise
+            idx = String["switching_i$d" for d in eachindex(s.ext)]
+            _over_cells(_indexed(diff, names, s.shape, idx), idx, s.ext)
+        else
+            _over_cells(diff, s.idx, s.ext)
+        end
+        push!(eqs, Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any["g_$k"], "wrt" => "t"), "rhs" => rhs))
     end
-    models[SWITCHING_MODEL] = Dict{String, Any}("variables" => vars, "equations" => eqs)
-    out["models"] = models
-    return out
+    return _add_component!(out, sites, vars, eqs)
 end
 
 # ---------------------------------------------------------------------------
 # The leaf (spec/methods.md §16.3–§16.6)
 
-"""The plan-wide switching surfaces of an operator, ascending (none by default)."""
+"""The plan-wide slots of an operator's switching surfaces, ascending (none by default)."""
 switches(::AbstractOperator) = Int[]
 switches(s::OperatorSum) = sort!(unique!(reduce(vcat, (switches(op) for op in s.ops); init = Int[])))
-"""`out[K] = g_K(u, p, t)` for each of the operator's switching surfaces `K` (spec/methods.md §16.2)."""
+"""`out[K] = g_K(u, p, t)` for each slot `K` of the operator's switching surfaces (spec/methods.md §16.2)."""
 switching!(::AbstractOperator, out, u, p, t) = out
 function switching!(s::OperatorSum, out, u, p, t)
     for op in s.ops
@@ -299,20 +467,21 @@ function switching!(s::OperatorSum, out, u, p, t)
     return out
 end
 
-"""A leaf's mode (§16.3): the side each surface is held on (-1: `g < 0`, +1: `g > 0`) and the surface it slides on (0: none)."""
+"""A leaf's mode (§16.3): the side each surface is held on (-1: `g < 0`, +1: `g > 0`) and the surfaces it slides on, ascending."""
 struct SwMode
     side::Vector{Int8}
-    sliding::Int
+    sliding::Vector{Int}
 end
 Base.:(==)(a::SwMode, b::SwMode) = a.side == b.side && a.sliding == b.sliding
-_held(m::SwMode, i::Int, s) = (side = copy(m.side); side[i] = Int8(s); SwMode(side, m.sliding == i ? 0 : m.sliding))
+_held(m::SwMode, i::Int, s) = (side = copy(m.side); side[i] = Int8(s); SwMode(side, Int[j for j in m.sliding if j != i]))
+_base(m::SwMode) = (side = copy(m.side); side[m.sliding] .= Int8(-1); SwMode(side, Int[]))
 
 """
-The switching state of a leaf invocation: its surfaces (plan-wide, ascending),
-the number of the plan's parameters and the length of `p` with every shift
-slot the leaf reads, its mode, whether its method can slide (not a Rosenbrock
-method, §16.5), the step size the central differences scale with, and its
-operators.
+The switching state of a leaf invocation: its surfaces (plan-wide slots,
+ascending), the number of the plan's parameters and the length of `p` with
+every shift slot the leaf reads, its mode, whether its method can slide (not a
+Rosenbrock method, §16.5), the step size the central differences scale with,
+and its operators.
 """
 mutable struct SwitchState{O}
     ks::Vector{Int}
@@ -328,7 +497,7 @@ end
 function SwitchState(ops, nparams::Int, can_slide::Bool)
     ks = switches(ops)
     isempty(ks) && return nothing
-    return SwitchState(ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), 0), can_slide, 1.0, ops)
+    return SwitchState(ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), Int[]), can_slide, 1.0, ops)
 end
 
 """Part `ops` of a leaf's operators evaluated in the leaf's mode (§16.3); `s.ops` is the whole leaf."""
@@ -347,14 +516,16 @@ forcing_boundary(w::Switched, t) = forcing_boundary(w.ops, t)
 # same values (§16.4).
 const _CBRT_EPS = 6.055454452393343e-6
 const _SQRT_EPS = 1.4901161193847656e-8
+# The relative size above which one sliding surface's switch moves another's
+# switching function: the two are coupled (§16.5).
+const _COUPLED = 1.0e-6
 
-"""`p` with the shifts of `mode`."""
+"""`p` with the shifts of the sides of `mode`."""
 function _ext(s::SwitchState, p, mode::SwMode)
     n = length(p)
     q = zeros(Float64, max(s.np, n))
     q[1:n] .= p
     for (i, k) in enumerate(s.ks)
-        mode.sliding == i && continue
         q[n + k] = mode.side[i] < 0 ? Inf : -Inf
     end
     return q
@@ -379,42 +550,56 @@ function _dg(s::SwitchState, i::Int, v, u, p, t)
     return (gp - gm) / (2.0 * e)
 end
 
-"""`out = f_part(u, p, t)` in `mode` (§16.3): every surface held on its side, and on the sliding surface the Filippov combination of its two sides."""
+_alpha(dm, dp) = (den = dm - dp; den > 0 ? clamp(dm / den, 0.0, 1.0) : dm <= 0 ? 0.0 : 1.0)
+
+"""The fields of `mode`'s sliding surfaces at `(u, t)` (§16.5): `f₀`, and per sliding surface `(i, f_i, D₋, D₊, α)`."""
+function _slide(s::SwitchState, mode::SwMode, u, p, t)
+    b0 = _base(mode)
+    f0 = eval_rhs!(zeros(Float64, length(u)), s.ops, u, _ext(s, p, b0), t)
+    each = Tuple{Int, Vector{Float64}, Float64, Float64, Float64}[]
+    for i in mode.sliding
+        bi = SwMode(copy(b0.side), Int[])
+        bi.side[i] = 1
+        fi = eval_rhs!(zeros(Float64, length(u)), s.ops, u, _ext(s, p, bi), t)
+        dm = _dg(s, i, f0, u, p, t)
+        dp = _dg(s, i, fi, u, p, t)
+        push!(each, (i, fi, dm, dp, _alpha(dm, dp)))
+    end
+    return f0, each
+end
+
+"""`out = f_part(u, p, t)` in `mode` (§16.3, §16.5)."""
 function _eval_mode!(s::SwitchState, mode::SwMode, part, out, u, p, t)
-    if mode.sliding == 0
+    if isempty(mode.sliding)
         eval_rhs!(out, part, u, _ext(s, p, mode), t)
         return out
     end
-    i = mode.sliding
-    α, fm, fp = _alpha(s, mode, i, u, p, t)
+    f0, each = _slide(s, mode, u, p, t)
+    fs = Tuple{Float64, Vector{Float64}}[(a, fi) for (_, fi, _, _, a) in each]
     if part !== s.ops
-        fm = zeros(Float64, length(u))
-        fp = zeros(Float64, length(u))
-        eval_rhs!(fm, part, u, _ext(s, p, _held(mode, i, -1)), t)
-        eval_rhs!(fp, part, u, _ext(s, p, _held(mode, i, 1)), t)
+        b0 = _base(mode)
+        f0 = eval_rhs!(zeros(Float64, length(u)), part, u, _ext(s, p, b0), t)
+        fs = map(each) do (i, _, _, _, a)
+            bi = SwMode(copy(b0.side), Int[])
+            bi.side[i] = 1
+            (a, eval_rhs!(zeros(Float64, length(u)), part, u, _ext(s, p, bi), t))
+        end
     end
-    wm, wp = 1.0 - α, α
     @inbounds for j in eachindex(out)
-        out[j] = wm * fm[j] + wp * fp[j]
+        x = f0[j]
+        for (a, fi) in fs
+            x += a * (fi[j] - f0[j])
+        end
+        out[j] = x
     end
     return out
 end
 
-"""`(D₋, D₊, f₋, f₊)` of surface `i` at `(u, t)` in `mode` (§16.4)."""
+"""`(D₋, D₊)` of surface `i`, not sliding, at `(u, t)` in `mode` (§16.4)."""
 function _sides(s::SwitchState, mode::SwMode, i::Int, u, p, t)
-    fm = zeros(Float64, length(u))
-    fp = zeros(Float64, length(u))
-    _eval_mode!(s, _held(mode, i, -1), s.ops, fm, u, p, t)
-    _eval_mode!(s, _held(mode, i, 1), s.ops, fp, u, p, t)
-    return _dg(s, i, fm, u, p, t), _dg(s, i, fp, u, p, t), fm, fp
-end
-
-"""The weight `α` of the side `g > 0` on sliding surface `i` (§16.5), and the two sides' fields."""
-function _alpha(s::SwitchState, mode::SwMode, i::Int, u, p, t)
-    dm, dp, fm, fp = _sides(s, mode, i, u, p, t)
-    den = dm - dp
-    a = den > 0 ? clamp(dm / den, 0.0, 1.0) : dm <= 0 ? 0.0 : 1.0
-    return a, fm, fp
+    fm = _eval_mode!(s, _held(mode, i, -1), s.ops, zeros(Float64, length(u)), u, p, t)
+    fp = _eval_mode!(s, _held(mode, i, 1), s.ops, zeros(Float64, length(u)), u, p, t)
+    return _dg(s, i, fm, u, p, t), _dg(s, i, fp, u, p, t)
 end
 
 eval_rhs!(out, w::Switched, u, p, t) = _eval_mode!(w.s, w.s.mode, w.ops, out, u, p, t)
@@ -423,33 +608,40 @@ function rhs!(w::Switched, out, u, p, t)
     out .+= f
     return out
 end
-"""The Jacobian in the leaf's mode (§16.5): of the held sides; while sliding, of the side with the larger weight."""
+"""The Jacobian in the leaf's mode (§16.5): of the held sides; each sliding surface held on the side with the larger weight."""
 function jac!(w::Switched, out, u, p, t)
     s, mode = w.s, w.s.mode
-    if mode.sliding != 0
-        i = mode.sliding
-        a, _, _ = _alpha(s, mode, i, u, p, t)
-        mode = _held(mode, i, a >= 0.5 ? 1 : -1)
+    m = _base(mode)
+    if !isempty(mode.sliding)
+        _, each = _slide(s, mode, u, p, t)
+        for (i, _, _, _, a) in each
+            m.side[i] = a >= 0.5 ? 1 : -1
+        end
     end
-    return jac!(w.ops, out, u, _ext(s, p, mode), t)
+    return jac!(w.ops, out, u, _ext(s, p, m), t)
 end
 """`∂f/∂t` in the leaf's mode, for a Rosenbrock leaf, which never slides (§16.5)."""
 ft!(w::Switched, out, u, p, t) = ft!(w.ops, out, u, _ext(w.s, p, w.s.mode), t)
 
 """
-The monitors of §16.6 at `(u, t)`: per surface, `side · g` (`Inf` for the
-sliding surface), then, while sliding, `D₋` and `-D₊` of the sliding surface
-(`Inf` otherwise).
+The monitors of §16.6 at `(u, t)`: per surface, `side · g` (`Inf` for a
+sliding surface); then per surface `D₋` and `-D₊` while it slides (`Inf`
+otherwise).
 """
 function monitors(s::SwitchState, u, p, t)
     mode = s.mode
+    n = length(s.ks)
     g = switching_values(s, u, p, t)
-    m = Float64[mode.sliding == i ? Inf : Float64(mode.side[i]) * g[i] for i in eachindex(s.ks)]
-    if mode.sliding != 0
-        dm, dp, _, _ = _sides(s, mode, mode.sliding, u, p, t)
-        push!(m, dm, -dp)
-    else
-        push!(m, Inf, Inf)
+    m = fill(Inf, 3n)
+    for i in 1:n
+        i in mode.sliding || (m[i] = Float64(mode.side[i]) * g[i])
+    end
+    if !isempty(mode.sliding)
+        _, each = _slide(s, mode, u, p, t)
+        for (i, _, dm, dp, _) in each
+            m[n + 2i - 1] = dm
+            m[n + 2i] = -dp
+        end
     end
     return m
 end
@@ -461,7 +653,7 @@ sw_phi(start, m) = minimum((m[j] for j in eachindex(start) if start[j] >= 0); in
 
 """The decision of §16.4 for surface `i`, reached at `(u, t)`: `0` to slide, else the side."""
 function _reached(s::SwitchState, mode::SwMode, i::Int, g, u, p, t)
-    dm, dp, _, _ = _sides(s, mode, i, u, p, t)
+    dm, dp = _sides(s, mode, i, u, p, t)
     dm > 0 && dp < 0 && return 0
     dm > 0 && return 1
     dp < 0 && return -1
@@ -470,12 +662,12 @@ function _reached(s::SwitchState, mode::SwMode, i::Int, g, u, p, t)
     return Int(mode.side[i])
 end
 
-function _apply!(s::SwitchState, i::Int, r::Int)
+function _apply!(s::SwitchState, i::Int, r::Int, u, p, t)
     mode = s.mode
     if r != 0
         side = copy(mode.side)
         side[i] = Int8(r)
-        s.mode = SwMode(side, mode.sliding)
+        s.mode = SwMode(side, copy(mode.sliding))
         return
     end
     s.can_slide || throw(
@@ -485,22 +677,31 @@ function _apply!(s::SwitchState, i::Int, r::Int)
                 "field (spec/methods.md §16.5); use an SDIRK or explicit method"
         )
     )
-    mode.sliding != 0 && mode.sliding != i && throw(
-        UnsupportedError(
-            "the trajectory slides on two switching surfaces at once ($(s.ks[mode.sliding]) and $(s.ks[i])), " *
-                "which is not supported (spec/methods.md §16.7)"
-        )
-    )
-    s.mode = SwMode(copy(mode.side), i)
+    m = SwMode(copy(mode.side), sort!(vcat(mode.sliding, i)))
+    if length(m.sliding) > 1
+        _, each = _slide(s, m, u, p, t)
+        for (j, fj, _, _, _) in each, (k, _, dmk, dpk, _) in each
+            (j == k || (j != i && k != i)) && continue
+            c = _dg(s, k, fj, u, p, t) - dmk
+            abs(c) > _COUPLED * (abs(dmk) + abs(dpk)) && throw(
+                UnsupportedError(
+                    "the sliding modes on switching surfaces $(s.ks[j]) and $(s.ks[k]) are coupled: the switch on " *
+                        "one moves the other's switching function, a sliding mode on two surfaces at once, which is " *
+                        "not supported (spec/methods.md §16.7)"
+                )
+            )
+        end
+    end
+    s.mode = m
     return
 end
 
 """The mode at the start of an invocation, at `(u, t)` (§16.3)."""
 function sw_start!(s::SwitchState, u, p, t)
     g = switching_values(s, u, p, t)
-    s.mode = SwMode(Int8[x < 0 ? -1 : 1 for x in g], 0)
+    s.mode = SwMode(Int8[x < 0 ? -1 : 1 for x in g], Int[])
     for (i, x) in enumerate(g)
-        x == 0 && _apply!(s, i, _reached(s, s.mode, i, x, u, p, t))
+        x == 0 && _apply!(s, i, _reached(s, s.mode, i, x, u, p, t), u, p, t)
     end
     return s
 end
@@ -509,15 +710,17 @@ end
 function sw_after!(s::SwitchState, start, stop, u, p, t)
     n = length(s.ks)
     cross(j) = start[j] >= 0 && stop[j] < 0
-    i = s.mode.sliding
-    if i != 0 && (cross(n + 2) || cross(n + 1))
-        side = copy(s.mode.side)
-        side[i] = cross(n + 2) ? 1 : -1
-        s.mode = SwMode(side, 0)
+    for i in copy(s.mode.sliding)
+        up = cross(n + 2i)
+        if up || cross(n + 2i - 1)
+            side = copy(s.mode.side)
+            side[i] = up ? 1 : -1
+            s.mode = SwMode(side, Int[j for j in s.mode.sliding if j != i])
+        end
     end
     g = switching_values(s, u, p, t)
     for (i, gi) in enumerate(g)
-        cross(i) && _apply!(s, i, _reached(s, s.mode, i, gi, u, p, t))
+        cross(i) && _apply!(s, i, _reached(s, s.mode, i, gi, u, p, t), u, p, t)
     end
     return s
 end

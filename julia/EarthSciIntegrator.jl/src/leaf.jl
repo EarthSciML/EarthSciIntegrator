@@ -107,7 +107,6 @@ changed, which drops the stored first-same-as-last value.
 """
 function sw_after_step!(sw::SwitchState, mon, u, p, ta, t, h)
     return with_step_start(ta) do
-        sw.scale = h
         stop = monitors(sw, u, p, t)
         sw_crossed(mon, stop) || return stop, false
         before = sw.mode
@@ -247,7 +246,6 @@ function leaf_forward(
         k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
         begin_attempt!(leaf.tol)
         res = let u = u, t = t, hist = hist
-            sw === nothing || (sw.scale = h)
             with_step_start(() -> method_step(leaf, fsw(pp), pp, u, t, h, k1, adaptive, hist, sw), t)
         end
         nf += res.nf
@@ -291,7 +289,6 @@ function leaf_forward(
                     # the next attempt ends there.
                     lo, hi = let u = u, t = t, hist = hist, fsal = fsal, fsal_h = fsal_h
                         step = x -> begin
-                            sw.scale = x
                             kx = (fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
                             r = with_step_start(() -> method_step(leaf, fsw(pstep(x)), pstep(x), u, t, x, kx, adaptive, hist, sw), t)
                             nf += r.nf
@@ -411,7 +408,6 @@ function leaf_replay(
         if isstop && h < eps(abs(t))
             tk1_next = nothing
         else
-            sw === nothing || (sw.scale = h)
             if qacc !== nothing && leaf.ψ !== nothing
                 u, dq = leaf_step(leaf, u, pp, t, h, mask, tk1; withq = true, sw)
                 qinv = qinv + dq

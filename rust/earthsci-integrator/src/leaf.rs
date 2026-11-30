@@ -1144,9 +1144,6 @@ impl<T: Scalar> LeafSpec<T> {
             // The forcing of each call is the one this step takes
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
-            if let Some(s) = sw {
-                s.set_scale(h);
-            }
             let reuse = cache.filter(|&(_, hb)| !leaf_bound || hb == h);
             let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
@@ -1257,7 +1254,6 @@ impl<T: Scalar> LeafSpec<T> {
          -> Result<(), Error> {
             let Some(s) = sw else { return Ok(()) };
             b.set_step(ta, h);
-            s.set_scale(h);
             let end = s.monitors(u, call.p, t);
             if crate::switching::Switched::<T>::crossed(mon, &end) {
                 let before = s.mode.borrow().clone();
