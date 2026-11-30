@@ -535,6 +535,19 @@ function check_schedule(ctx, root::SNode)
             "step has neither dt nor limits, and the schedule root is not a single adaptive leaf or coupled node"
         )
     end
+    # Rule 12: step.after names a child of the root sequence, a solve node
+    # with only solve nodes before it (D138).
+    if haskey(step, "after")
+        a = String(step["after"])
+        j = root.kind == "sequence" ? findfirst(c -> c.id == a, root.children) : nothing
+        j === nothing && refuse("step_after_invalid", "/step/after", "step.after $a is not a child of the schedule's root sequence")
+        for c in root.children[1:j]
+            c.kind == "solve" || refuse(
+                "step_after_invalid", "/step/after",
+                "node $(c.id), at or before step.after $a in the root sequence, is not a solve node: it would run before its step size is known"
+            )
+        end
+    end
     # §7.3 (rule 17): an operator that reads a discrete data-fed parameter
     # needs forcing_refresh in step.hit, checked after rule 12.
     check_forcing_refresh(ctx, step)

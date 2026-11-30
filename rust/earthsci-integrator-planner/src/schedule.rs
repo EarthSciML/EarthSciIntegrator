@@ -1016,6 +1016,32 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
+    // step.after names a child of the root sequence, a solve node with only
+    // solve nodes before it (D138).
+    if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
+        let kids = if matches!(root.kind, Kind::Sequence(_)) {
+            root.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!("step.after {a} is not a child of the schedule's root sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!(
+                    "node {}, at or before step.after {a} in the root sequence, is not a solve node: it would run before its step size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
     if has("dt") || has("limits") {
         return Ok(());
     }

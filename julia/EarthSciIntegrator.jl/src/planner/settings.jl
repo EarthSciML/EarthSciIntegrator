@@ -23,6 +23,7 @@ function resolve_step(m::PlanModel, config::AbstractDict)
     out["hit"] = sort!(unique!(String.(get(step, "hit", String[]))))
     haskey(step, "hit_multiples") && (out["hit_multiples"] = plan_duration(m, step["hit_multiples"], "/step/hit_multiples"))
     haskey(step, "resolution") && (out["resolution"] = plan_duration(m, step["resolution"], "/step/resolution"))
+    haskey(step, "after") && (out["after"] = String(step["after"]))
     return out
 end
 

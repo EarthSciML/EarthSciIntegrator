@@ -215,6 +215,10 @@
     "code": "unsupported_split_explicit",
     "at": "/schedule/sequence/0"
   },
+  "step-after-not-solve": {
+    "code": "step_after_invalid",
+    "at": "/step/after"
+  },
   "step-control-missing": {
     "code": "step_control_missing",
     "at": "/step"

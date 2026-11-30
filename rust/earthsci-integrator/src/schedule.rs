@@ -132,6 +132,10 @@ pub enum LimitEntry {
 pub struct LimitSpec {
     pub entries: Vec<LimitEntry>,
     pub resolution: Option<f64>,
+    /// For `step.limits`, the number of leading children of the root
+    /// sequence run before the limits are evaluated (`step.after`, D138);
+    /// 0 for none.
+    pub after: usize,
 }
 
 impl LimitSpec {
@@ -163,6 +167,7 @@ impl LimitSpec {
         Ok(LimitSpec {
             entries,
             resolution: None,
+            after: 0,
         })
     }
 
@@ -221,6 +226,34 @@ impl LimitSpec {
         let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
         Ok((h, reason, isstop))
     }
+}
+
+/// `step.after` (spec/run-config.md §5, D138): the position (1-based) of
+/// child `id` of the root `sequence`, which with every child before it must
+/// be a `solve` node.
+fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
+    let SNode::Sequence { children, .. } = root else {
+        return Err(Error::Config(
+            "step.after: the schedule root is not a sequence".into(),
+        ));
+    };
+    let j = children
+        .iter()
+        .position(|c| c.id() == id)
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "step.after: {id} is not a child of the root sequence"
+            ))
+        })?;
+    for c in &children[..=j] {
+        if !matches!(c, SNode::Solve { .. }) {
+            return Err(Error::Config(format!(
+                "step.after: child {} of the root sequence, at or before {id}, is not a solve node",
+                c.id()
+            )));
+        }
+    }
+    Ok(j + 1)
 }
 
 /// A built schedule: the node tree plus its leaves and maps.
@@ -440,6 +473,22 @@ impl<T: Scalar> Schedule<T> {
             .iter()
             .map(|l| (l.id.clone(), l.alg.clone()))
             .collect()
+    }
+}
+
+impl SNode {
+    /// The node's id.
+    pub fn id(&self) -> &str {
+        match self {
+            SNode::Leaf { id, .. }
+            | SNode::Map { id, .. }
+            | SNode::Solve { id, .. }
+            | SNode::Sequence { id, .. }
+            | SNode::Strang { id, .. }
+            | SNode::Subcycle { id, .. }
+            | SNode::AdaptiveSubcycle { id, .. }
+            | SNode::Every { id, .. } => id,
+        }
     }
 }
 
@@ -1438,6 +1487,8 @@ pub struct MacroOut<T> {
     pub rhs_calls: u64,
     /// The increment of the integrated auxiliary state `q` (spec/adjoint.md §2.1).
     pub integral: f64,
+    /// Under `step.after` (D138), the macro step's end and its reason.
+    pub lead_step: Option<(f64, String)>,
 }
 
 impl<'a, T: Scalar> Exec<'a, T> {
@@ -2023,6 +2074,15 @@ impl<T: Scalar> RunSpec<T> {
         for l in &mut schedule.limits {
             l.resolution = resolution;
         }
+        match (&step.after, &mut limits) {
+            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a)?,
+            (Some(_), None) => {
+                return Err(Error::Config(
+                    "step.after needs step.limits (spec/run-config.md §5)".into(),
+                ))
+            }
+            _ => {}
+        }
 
         // Adjoint settings.
         let mut wrt_u0 = false;
@@ -2437,6 +2497,9 @@ impl<T: Scalar> RunSpec<T> {
         let mut every_last: HashMap<String, f64> = HashMap::new();
         let mut k = 0;
         loop {
+            // step.after (D138): the leading solve nodes run inside the
+            // macro step, before the limits give its end.
+            let mut lead: Option<(usize, f64)> = None;
             if let (Some(lim), None) = (&self.limits, tape) {
                 if bounds.len() == k + 1 {
                     let ta = bounds[k];
@@ -2447,15 +2510,20 @@ impl<T: Scalar> RunSpec<T> {
                         .first()
                         .copied()
                         .unwrap_or(self.tspan.1);
-                    let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
-                    bounds.push(if isstop { tau } else { ta + h });
-                    reasons.push(reason);
+                    if lim.after > 0 {
+                        lead = Some((lim.after, tau));
+                    } else {
+                        let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                        bounds.push(if isstop { tau } else { ta + h });
+                        reasons.push(reason);
+                    }
                 }
             }
-            if k + 1 >= bounds.len() {
+            if lead.is_none() && k + 1 >= bounds.len() {
                 break;
             }
-            let (ta, tb) = (bounds[k], bounds[k + 1]);
+            let ta = bounds[k];
+            let tb = if lead.is_some() { f64::NAN } else { bounds[k + 1] };
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
@@ -2481,7 +2549,16 @@ impl<T: Scalar> RunSpec<T> {
                 None,
                 tight_newton,
                 Some(&mut every_last),
+                lead,
             )?;
+            let (tb, delta) = match &mo.lead_step {
+                Some((t1, reason)) => {
+                    bounds.push(*t1);
+                    reasons.push(reason.clone());
+                    (*t1, t1 - ta)
+                }
+                None => (tb, delta),
+            };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
             out.outputs.extend(mo.stop_states);
@@ -2538,7 +2615,7 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false, None)
+        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2553,9 +2630,16 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
+        lead: Option<(usize, f64)>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
-        let stops = ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec();
+        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
+            if t1.is_nan() {
+                return vec![];
+            }
+            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+        };
+        let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
             p,
@@ -2575,7 +2659,36 @@ impl<T: Scalar> RunSpec<T> {
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
         };
-        ex.exec(&self.schedule.root, u, t0, t1, true)?;
+        let mut lead_step = None;
+        match (lead, &self.schedule.root, &self.limits) {
+            (Some((j, tau)), SNode::Sequence { children, .. }, Some(lim)) => {
+                // step.after (D138): the leading solve nodes at t0, then the
+                // limits on their result give the macro step's end; their
+                // records carry its Δ.
+                for c in &children[..j] {
+                    ex.exec(c, u, t0, t0, false)?;
+                }
+                let (h, reason, isstop) = lim.step(u, p, t0, tau, "tstop")?;
+                let t1 = if isstop { tau } else { t0 + h };
+                for r in &mut ex.tape_out {
+                    if let TapeRecord::Solve { dt, .. } = r {
+                        *dt = t1 - t0;
+                    }
+                }
+                ex.macro_dt = t1 - t0;
+                ex.stops = stops_in(t0, t1);
+                for c in &children[j..] {
+                    ex.exec(c, u, t0, t1, false)?;
+                }
+                lead_step = Some((t1, reason));
+            }
+            (Some(_), _, _) => {
+                return Err(Error::Config(
+                    "step.after: the schedule root is not a sequence".into(),
+                ))
+            }
+            _ => ex.exec(&self.schedule.root, u, t0, t1, true)?,
+        }
         if let Some(m) = every {
             *m = ex.every_last.clone();
         }
@@ -2596,6 +2709,7 @@ impl<T: Scalar> RunSpec<T> {
                 .collect(),
             rhs_calls: ex.rhs_calls,
             integral: ex.integral,
+            lead_step,
         })
     }
 }

@@ -105,6 +105,14 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 - Roots: $z = (0.2367329038645632,\ 0.4238537990697833,\ 0.5673642266809228,\ 0.6823278038280195)$.
 - Variant `picard_faces.esm` (D137): the same over `cell` × `face` (2 × 2), $c = ((0.25, 0.5), (0.75, 1.0))$ (rows by cell), so the same four roots; case `l1_by_face` converges on the relative change of $\nu$ under `norm: {"l1_by": "face"}` (`stride` 2, `count` 2).
 
+### 1.13 `solve_limit` (M4b)
+
+Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solve_limit`.
+
+- Scalar algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = 1$, so $z = 0.6823278038280195$; state $x$, $x(0) = 1$, $x' = -z x$; the observed step limit $\mathrm{lim} = 0.1/(z + 0.01)$; `step.limits` `["Box.lim", {"max": 1}]`, `resolution` 0.01, on $[0, 1]$.
+- Schedule `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`.
+- Case `after` (`step.after: "z_solve"`): every macro step sees the solved $z$, $\mathrm{lim} = 0.14444$, floored to 0.14: seven steps of 0.14 (reason `Box.lim`), then 0.02 (`tstop`); $x(1) = (1 - 0.14 z)^7 (1 - 0.02 z)$. Case `before` (the default): the first step sees the warm start $z = 0$, $\mathrm{lim} = 10$, so one step of 1 (`max`); $x(1) = 1 - z$.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

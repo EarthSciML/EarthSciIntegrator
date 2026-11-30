@@ -11,10 +11,16 @@ use earthsci_integrator_planner::{plan, Options};
 use std::path::Path;
 
 fn run_case(case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    run_fixture("toy_source_decay_map", case)
+}
+
+fn run_fixture(fixture: &str, case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
     let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/plans/fixtures/toy_source_decay_map");
+        .join("../../tests/conformance/plans/fixtures")
+        .join(fixture);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("map_limit_runtime")
+        .join(fixture)
         .join(case);
     let _ = std::fs::remove_dir_all(&dir);
     plan(
@@ -158,4 +164,49 @@ fn every_node() {
     assert!((got - u).abs() <= 1e-14 * u, "{got} vs {u}");
     let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
+/// step.after (D138) on toy_solve_limit (spec/toy-problems.md §1.13): the
+/// limit lim = 0.1/(z + 0.01) is evaluated after the solve of z + z³ = 1.
+#[test]
+fn limits_after_solve() {
+    let z = 0.6823278038280195;
+    let (run, _) = run_fixture("toy_solve_limit", "after");
+    let m = macros(&run);
+    // 0.1/(z + 0.01) = 0.1444, floored to 0.14: seven steps, then 0.02.
+    assert_eq!(m.len(), 8, "{m:?}");
+    for (k, (_, dt, reason)) in m.iter().enumerate() {
+        if k < 7 {
+            assert!((dt - 0.14).abs() < 1e-12 && reason == "Box.lim", "{k}: {dt} {reason}");
+        } else {
+            assert!((dt - 0.02).abs() < 1e-12 && reason == "tstop", "{k}: {dt} {reason}");
+        }
+    }
+    // The solve's record carries its macro step's Δ.
+    let solve_dts: Vec<f64> = run
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Solve { dt, .. } => Some(*dt),
+            _ => None,
+        })
+        .collect();
+    let macro_dts: Vec<f64> = m.iter().map(|x| x.1).collect();
+    assert_eq!(solve_dts, macro_dts);
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 1.0);
+    let mut want = 1.0;
+    for (_, dt, _) in &m {
+        want *= 1.0 - z * dt;
+    }
+    assert!((x[0] - want).abs() < 1e-12, "{x:?} {want}");
+    // Before the solve (the default), the first step sees z = 0: lim = 10,
+    // so the maximum 1 s is the whole run.
+    let (run, _) = run_fixture("toy_solve_limit", "before");
+    let m = macros(&run);
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!((m[0].1, m[0].2.as_str()), (1.0, "max"));
+    let x = &run.outputs.last().unwrap().1;
+    assert!((x[0] - (1.0 - z)).abs() < 1e-12, "{x:?}");
 }

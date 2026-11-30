@@ -636,9 +636,11 @@
           "items": {"enum": ["forcing_refresh", "output", "restart", "events"]}
         },
         "hit_multiples": {"$ref": "#/$defs/duration"},
-        "resolution": {"$ref": "#/$defs/duration"}
+        "resolution": {"$ref": "#/$defs/duration"},
+        "after": {"description": "With limits: the id of a child of the root sequence, a solve node with only solve nodes before it, after which the limits are evaluated (spec/run-config.md §5, D138).", "$ref": "#/$defs/identifier"}
       },
-      "not": {"required": ["dt", "limits"]}
+      "not": {"required": ["dt", "limits"]},
+      "dependentRequired": {"after": ["limits"]}
     },
 
     "partition": {

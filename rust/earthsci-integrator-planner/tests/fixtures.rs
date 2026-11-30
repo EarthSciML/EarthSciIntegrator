@@ -56,6 +56,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_picard_roots", "rel_change"),
     ("toy_picard_roots", "newton_rel_change"),
     ("toy_picard_roots", "l1_by_face"),
+    ("toy_solve_limit", "after"),
+    ("toy_solve_limit", "before"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("adjoint_cubic", "newton"),

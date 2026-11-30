@@ -55,6 +55,9 @@ pub fn step(rc: &RunConfig, info: &ModelInfo) -> Result<Value> {
             out.insert(k.into(), json!(duration(v, &ptr("/step", k), info)?));
         }
     }
+    if let Some(a) = given.get("after") {
+        out.insert("after".into(), a.clone());
+    }
     Ok(Value::Object(out))
 }
 

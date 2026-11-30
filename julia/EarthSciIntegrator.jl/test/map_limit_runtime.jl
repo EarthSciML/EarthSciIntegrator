@@ -102,4 +102,37 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         ur, _, _ = ML.replay(run)
         @test ur == run.u
     end
+    @testset "limits after a solve node (D138)" begin
+        # toy_solve_limit (spec/toy-problems.md §1.13): lim = 0.1/(z + 0.01)
+        # with z + z³ = 1, evaluated after the solve.
+        z = 0.6823278038280195
+        function _run(case)
+            out = mktempdir()
+            ML.write_plan(ML.plan(joinpath(PFIX, "toy_solve_limit", "$case.run.json")), out)
+            run, pp = ML.build_plan_run(out)
+            ML.forward!(run)
+            return run, pp
+        end
+        run, pp = _run("after")
+        @test run.retcode == "Success"
+        Δ = diff(run.bounds)
+        @test length(Δ) == 8 && all(abs.(Δ[1:7] .- 0.14) .< 1.0e-12) && abs(Δ[8] - 0.02) < 1.0e-12
+        @test run.reasons == vcat(fill("Box.lim", 7), ["tstop"])
+        sd = [r.dt for r in run.tape.records if r isa ML.SolveRecord]
+        @test sd == Δ
+        x = run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]
+        @test only(x) ≈ prod(1 .- z .* Δ) atol = 1.0e-12
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+        run, pp = _run("before")
+        @test run.reasons == ["max"] && run.bounds == [0.0, 1.0]
+        @test only(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]) ≈ 1 - z atol = 1.0e-12
+        e = try
+            ML.plan(joinpath(CONF, "plans", "refusals", "step-after-not-solve", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
+    end
 end

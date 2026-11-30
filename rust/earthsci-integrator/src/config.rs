@@ -74,6 +74,9 @@ pub struct Step {
     pub hit_multiples: Option<Value>,
     #[serde(default)]
     pub resolution: Option<Value>,
+    /// The root sequence child after which `limits` are evaluated (D138).
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 /// The `adjoint` key (§7.2).

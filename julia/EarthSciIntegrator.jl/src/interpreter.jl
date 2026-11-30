@@ -95,10 +95,30 @@ end
 # ---------------------------------------------------------------------------
 # Step limits (spec/run-config.md §5, §4.8; D132)
 
-"""A `limits` list: each entry an observed's name or a `{"max": d}`'s `d`, and `step.resolution`."""
+"""
+A `limits` list: each entry an observed's name or a `{"max": d}`'s `d`, and
+`step.resolution`; for `step.limits`, `after`, the number of leading
+children of the root sequence run before the limits are evaluated (D138),
+0 for none.
+"""
 mutable struct LimitSpec
     entries::Vector{Any}
     resolution::Union{Nothing, Float64}
+    after::Int
+end
+
+"""
+`step.after` (spec/run-config.md §5, D138): the position of child `id` of
+the root `sequence`, which with every child before it must be a `solve` node.
+"""
+function after_count(root, id::String)
+    root isa SequenceNode || throw(ConfigError("step.after: the schedule root is not a sequence"))
+    j = findfirst(c -> c.id == id, root.children)
+    j === nothing && throw(ConfigError("step.after: $id is not a child of the root sequence"))
+    for c in root.children[1:j]
+        c isa SolveNode || throw(ConfigError("step.after: child $(c.id) of the root sequence, at or before $id, is not a solve node"))
+    end
+    return j
 end
 
 """The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
@@ -113,7 +133,7 @@ function limit_spec(list, prob::ToyProblem, what)
             push!(entries, parse_duration(l["max"], prob, "$what: limits max"))
         end
     end
-    return LimitSpec(entries, nothing)
+    return LimitSpec(entries, nothing, 0)
 end
 
 """
@@ -207,7 +227,7 @@ function build_run(
 
     step = get(config, "step", Dict{String, Any}())
     for k in keys(step)
-        k in ("dt", "hit", "limits", "resolution", "hit_multiples") || throw(UnsupportedError("step.$k is not implemented in this stage"))
+        k in ("dt", "hit", "limits", "resolution", "hit_multiples", "after") || throw(UnsupportedError("step.$k is not implemented in this stage"))
     end
     # spec/run-config.md §5 (D132): limits, the resolution (which also
     # floors adaptive subcycles' substeps, §4.8), multiples as tstops.
@@ -220,7 +240,9 @@ function build_run(
         haskey(step, "dt") && throw(ConfigError("step has both dt and limits"))
         limits = limit_spec(step["limits"], prob, "step")
         limits.resolution = res
+        haskey(step, "after") && (limits.after = after_count(root, String(step["after"])))
     end
+    haskey(step, "after") && limits === nothing && throw(ConfigError("step.after needs step.limits (spec/run-config.md §5)"))
     # A plan writes `hit` always, `[]` by default (spec/plan.md §7.3). Its
     # entries name tstop sources (spec/run-config.md §5). The output times
     # are always tstops here, so `output` asks for nothing more; the other
@@ -762,20 +784,48 @@ function forward!(run::Run)
         k = -1
         while true
             k += 1
+            lead = 0
             if run.limits !== nothing && length(run.bounds) == k + 1
                 ta = run.bounds[k + 1]
                 ta == run.tspan[2] && break
+                lead = run.limits.after
+                if lead > 0
+                    # step.after (D138): the leading solve nodes run first,
+                    # at ta, and the limits are evaluated on their result.
+                    push!(run.every_at, copy(run.every_last))
+                    push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+                    ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
+                    n0 = length(run.tape.records)
+                    for c in run.root.children[1:lead]
+                        u = advance!(run, ctx, c, u, ta, ta)
+                    end
+                end
                 τ = next_stop(run.tstops, ta)
                 h, reason, isstop = limit_step(run.prob, run.limits, u, run.p, ta, τ, "tstop")
                 push!(run.bounds, isstop ? τ : ta + h)
                 push!(run.reasons, reason)
+                if lead > 0
+                    # The leading solves' records carry the macro step's Δ.
+                    tb = run.bounds[k + 2]
+                    for i in (n0 + 1):length(run.tape.records)
+                        r = run.tape.records[i]
+                        run.tape.records[i] = SolveRecord(r.path, r.t, tb - ta, r.z, r.iterations, r.recover, r.active)
+                    end
+                end
             end
             k + 2 > length(run.bounds) && break
             ta, tb = run.bounds[k + 1], run.bounds[k + 2]
-            push!(run.every_at, copy(run.every_last))
-            push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
-            ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
-            u = advance!(run, ctx, run.root, u, ta, tb)
+            if lead == 0
+                push!(run.every_at, copy(run.every_last))
+                push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
+                u = advance!(run, ctx, run.root, u, ta, tb)
+            else
+                ctx.Δmacro = tb - ta
+                for c in run.root.children[(lead + 1):end]
+                    u = advance!(run, ctx, c, u, ta, tb)
+                end
+            end
             push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
             tb in run.output_times && push!(run.outputs, (tb, copy(u)))
         end
