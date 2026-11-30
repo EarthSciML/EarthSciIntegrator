@@ -421,33 +421,18 @@ pub fn argument_probe_document(
     term_document(info, "probe", terms, true, args)
 }
 
-/// The variables term `t` reads as operator-reference arguments (§5.2.2,
-/// D105): every name in a binding of an operator reference that `t`'s
+/// Every name in a binding of an operator reference that term `t`'s
 /// expression holds, or that the definition of an observed `t` reads holds,
-/// transitively, that is not a state and is an array with a dimension on a
-/// horizontal or the vertical axis or on a declared face set. (A dimension
-/// on any other index set reaches nothing, §5.2.3, so an array with only
-/// such dimensions is never differentiated.)
-pub fn argument_variables(
-    info: &ModelInfo,
-    axes: &crate::axes::Axes,
-    t: &Term,
-) -> BTreeSet<String> {
-    fn walk(v: &Value, info: &ModelInfo, axes: &crate::axes::Axes, out: &mut BTreeSet<String>) {
+/// transitively, that is not a state (§5.2.2, D105).
+pub fn reference_arguments(info: &ModelInfo, t: &Term) -> BTreeSet<String> {
+    fn walk(v: &Value, info: &ModelInfo, out: &mut BTreeSet<String>) {
         match v {
             Value::Object(o) => {
                 if o.get("op").and_then(Value::as_str) == Some("apply_operator") {
                     if let Some(Value::Object(bs)) = o.get("bindings") {
                         for b in bs.values() {
                             crate::model::collect_strings(b, &mut |s| {
-                                let arg = !info.is_state(s)
-                                    && (info.is_observed(s) || info.is_parameter(s))
-                                    && info.array_shapes.get(s).is_some_and(|sh| {
-                                        sh.iter().any(|x| {
-                                            axes.role(axes.cell_axis(x)) != crate::axes::Role::Other
-                                        })
-                                    });
-                                if arg {
+                                if !info.is_state(s) {
                                     out.insert(s.to_string());
                                 }
                             });
@@ -455,25 +440,83 @@ pub fn argument_variables(
                     }
                 }
                 for x in o.values() {
-                    walk(x, info, axes, out);
+                    walk(x, info, out);
                 }
             }
             Value::Array(a) => {
                 for x in a {
-                    walk(x, info, axes, out);
+                    walk(x, info, out);
                 }
             }
             _ => {}
         }
     }
     let mut out = BTreeSet::new();
-    walk(&expr_json(&t.expr), info, axes, &mut out);
+    walk(&expr_json(&t.expr), info, &mut out);
     for o in live_observeds(info, &t.names) {
         if let Some(d) = info.observed_defs.get(&o) {
-            walk(&expr_json(d), info, axes, &mut out);
+            walk(&expr_json(d), info, &mut out);
         }
     }
     out
+}
+
+/// The variables term `t` reads as operator-reference arguments (§5.2.2,
+/// D105): every name of [`reference_arguments`] that is an observed or a
+/// parameter with a declared shape that has a dimension on a horizontal or
+/// the vertical axis or on a declared face set. (A dimension on any other
+/// index set reaches nothing, §5.2.3, so an array with only such
+/// dimensions is never differentiated.)
+pub fn argument_variables(
+    info: &ModelInfo,
+    axes: &crate::axes::Axes,
+    t: &Term,
+) -> BTreeSet<String> {
+    reference_arguments(info, t)
+        .into_iter()
+        .filter(|s| {
+            (info.is_observed(s) || info.is_parameter(s))
+                && info.array_shapes.get(s).is_some_and(|sh| {
+                    sh.iter()
+                        .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)
+                })
+        })
+        .collect()
+}
+
+/// The plan report's `unshaped_argument` warnings (§5.2.2): one per
+/// observed, in code-point order, that some term passes to an operator
+/// reference ([`reference_arguments`]) and that is declared with no `shape`
+/// key. Such an observed may be an array by esm-spec §4.3.4's inference,
+/// which neither EarthSciAST binding performs when it flattens, so it is
+/// never an argument variable and its term's argument bands miss it. The
+/// same list as Julia's.
+pub fn unshaped_argument_warnings(info: &ModelInfo, terms: &[Term]) -> Vec<Value> {
+    let mut names = BTreeSet::new();
+    for t in terms {
+        for v in reference_arguments(info, t) {
+            if info
+                .flat
+                .observed_variables
+                .get(&v)
+                .is_some_and(|o| o.shape.is_none())
+            {
+                names.insert(v);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|v| {
+            json!({
+                "code": "unshaped_argument",
+                "variable": v,
+                "message": format!(
+                    "observed {v} is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+                ),
+            })
+        })
+        .collect()
 }
 
 /// Whether the serialized left-hand side `lhs` defines `v` (`v`,
@@ -854,6 +897,83 @@ mod tests {
         assert_eq!(
             m["variables"]["s"],
             json!({"type": "unknown", "shape": ["cell"]})
+        );
+    }
+
+    /// §5.2.2: an observed declared with no `shape` key that a term passes
+    /// to an operator reference, directly or through an observed's
+    /// definition, is no argument variable and gets one `unshaped_argument`
+    /// warning; one declared with `"shape": []`, a parameter, a shaped
+    /// observed and an unshaped observed read but not passed get none. The
+    /// shaped observed is an argument variable. Julia's test checks the same
+    /// model.
+    #[test]
+    fn unshaped_arguments_warn() {
+        let dir = std::env::temp_dir().join(format!("esi-unshaped-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let i = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let pick = |f: &str, a: Value| {
+            json!({"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                   "expr": {"op": "apply_operator", "args": [], "name": "pick", "bindings": {"F": f, "a": a}}})
+        };
+        let main = json!({"esm": "2.4.0", "metadata": {"name": "main"},
+        "index_sets": {"cell": {"kind": "interval", "size": 3}},
+        "models": {"M": {
+            "operators": {"pick": {"params": ["F", "a"], "body": {"op": "*", "args": ["a", i("F")]}}},
+            "variables": {
+                "x": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "w": {"type": "parameter", "shape": ["cell"], "default": [0.5, 1.5, 2.5]},
+                "q": {"type": "parameter", "default": 2.0},
+                "g": {"type": "unknown"},
+                "g2": {"type": "unknown"},
+                "k": {"type": "unknown"},
+                "h": {"type": "unknown", "shape": []},
+                "s": {"type": "unknown", "shape": ["cell"]},
+                "r": {"type": "unknown", "shape": ["cell"]},
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {"op": "+", "args": [
+                    pick("g", json!("h")),
+                    pick("s", json!("q")),
+                    {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                     "expr": {"op": "*", "args": [-1, "k", i("r"), i("x")]}},
+                ]}},
+                {"lhs": "g", "rhs": {"op": "*", "args": [2, "w"]}},
+                {"lhs": "g2", "rhs": {"op": "*", "args": [3, "w"]}},
+                {"lhs": "k", "rhs": {"op": "*", "args": [4, "q"]}},
+                {"lhs": "h", "rhs": {"op": "*", "args": [2, "q"]}},
+                {"lhs": "s", "rhs": {"op": "*", "args": [2, "w"]}},
+                {"lhs": "r", "rhs": pick("g2", json!(1))},
+            ],
+        }}});
+        std::fs::write(dir.join("main.esm"), main.to_string()).unwrap();
+        let run = json!({"esm_integrator": crate::runconfig::SPEC_VERSION, "model": "main.esm", "time": {"start": 0, "duration": 1}, "schedule": "auto"});
+        std::fs::write(dir.join("run.json"), run.to_string()).unwrap();
+        let rc = crate::runconfig::read(&dir.join("run.json")).unwrap();
+        let info = crate::model::read(&rc).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let axes = crate::axes::resolve(&rc, &info).unwrap();
+        let ts = crate::terms::terms(&info).unwrap();
+        assert_eq!(ts.len(), 3);
+        let args: Vec<BTreeSet<String>> = ts
+            .iter()
+            .map(|t| argument_variables(&info, &axes, t))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                BTreeSet::new(),
+                BTreeSet::from(["M.s".to_string()]),
+                BTreeSet::new()
+            ]
+        );
+        let w = unshaped_argument_warnings(&info, &ts);
+        let names: Vec<&str> = w.iter().map(|x| x["variable"].as_str().unwrap()).collect();
+        assert_eq!(names, ["M.g", "M.g2"]);
+        assert_eq!(w[0]["code"], "unshaped_argument");
+        assert_eq!(
+            w[0]["message"],
+            "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
         );
     }
 

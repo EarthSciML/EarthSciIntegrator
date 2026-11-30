@@ -295,7 +295,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     // §4 step 8: the axes, then the time.
     let axes = axes::resolve(&rc, &info)?;
     // §5.2.1: the report's `likely_face_set` warnings (D105).
-    let warnings = axes::face_set_warnings(&info, &axes);
+    let mut warnings = axes::face_set_warnings(&info, &axes);
     let interval = time::resolve(&rc, &info, options.time.as_ref())?;
 
     // Pass 1: terms.
@@ -305,6 +305,8 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     // are the ones pass 3 finds. The derived documents, probes included,
     // declare data-fed parameters by it (§6.3).
     info.set_used(terms.iter().map(|t| &t.names));
+    // §5.2.2: then the report's `unshaped_argument` warnings.
+    warnings.extend(crate::derived::unshaped_argument_warnings(&info, &terms));
 
     // Each term's locality, before selection, which reads it (§4 "Order of
     // refusals" item 2, D81).

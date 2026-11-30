@@ -406,25 +406,19 @@ document_bytes(doc::AbstractDict) = EarthSciASTDiff.stable_json(doc)
 # Argument bands (§5.2.2, D105)
 
 """
-    argument_variables(m, axes, t) -> Vector{String}
+    reference_arguments(m, t) -> Set{String}
 
-The variables term `t` reads as operator-reference arguments (§5.2.2,
-D105): every name in a binding of an operator reference that `t`'s
-expression holds, or that the definition of an observed `t` reads holds,
-transitively, that is not a state and is an array with a dimension on a
-horizontal or the vertical axis or on a declared face set. (A dimension on
-any other index set reaches nothing, §5.2.3, so an array with only such
-dimensions is never differentiated.) Sorted by code point.
+Every name in a binding of an operator reference that term `t`'s expression
+holds, or that the definition of an observed `t` reads holds, transitively,
+that is not a state (§5.2.2, D105).
 """
-function argument_variables(m::PlanModel, axes::Axes, t::Term)
+function reference_arguments(m::PlanModel, t::Term)
     out = Set{String}()
     function walk(e)
         e isa OpExpr || return
         if e.op == APPLY_OPERATOR && e.bindings !== nothing
             for b in values(e.bindings), v in EarthSciAST.free_variables(b)
-                is_state(m, v) && continue
-                (is_observed(m, v) || is_param(m, v)) && haskey(m.shapes, v) || continue
-                any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[v]) && push!(out, v)
+                is_state(m, v) || push!(out, v)
             end
         end
         EarthSciAST.foreach_child(walk, e)
@@ -434,7 +428,49 @@ function argument_variables(m::PlanModel, axes::Axes, t::Term)
     for o in live_observeds(m, t.refs), r in get(m.observed_rhs, o, ASTExpr[])
         walk(r)
     end
-    return sort!(collect(out))
+    return out
+end
+
+"""
+    argument_variables(m, axes, t) -> Vector{String}
+
+The variables term `t` reads as operator-reference arguments (§5.2.2,
+D105): every name of [`reference_arguments`](@ref) that is an observed or a
+parameter with a declared shape that has a dimension on a horizontal or the
+vertical axis or on a declared face set. (A dimension on any other index set
+reaches nothing, §5.2.3, so an array with only such dimensions is never
+differentiated.) Sorted by code point.
+"""
+function argument_variables(m::PlanModel, axes::Axes, t::Term)
+    return sort!(
+        [
+            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_param(m, v)) && haskey(m.shapes, v) &&
+                any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[v])
+        ]
+    )
+end
+
+"""
+    unshaped_argument_warnings(m, terms) -> Vector{Dict{String, Any}}
+
+The plan report's `unshaped_argument` warnings (§5.2.2): one per observed,
+in code-point order, that some term passes to an operator reference
+([`reference_arguments`](@ref)) and that is declared with no `shape` key.
+Such an observed may be an array by esm-spec §4.3.4's inference, which
+neither EarthSciAST binding performs when it flattens, so it is never an
+argument variable and its term's argument bands miss it.
+"""
+function unshaped_argument_warnings(m::PlanModel, terms)
+    names = Set{String}()
+    for t in terms, v in reference_arguments(m, t)
+        is_observed(m, v) && m.flat.observed_variables[v].shape === nothing && push!(names, v)
+    end
+    return [
+        Dict{String, Any}(
+            "code" => "unshaped_argument", "variable" => v,
+            "message" => "observed $v is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+        ) for v in sort!(collect(names))
+    ]
 end
 
 """Whether the serialized left-hand side `lhs` defines `v` (`v`, `index(v, …)`, or either inside a `faq`)."""
