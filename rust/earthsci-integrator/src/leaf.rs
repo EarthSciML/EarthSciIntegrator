@@ -1239,7 +1239,7 @@ impl<T: Scalar> LeafSpec<T> {
         // The mode at the invocation's start, and the monitors there
         // (spec/methods.md §16.3, §16.6), with the parameters as the
         // invocation receives them.
-        let run_err = |e: String| Error::Run(format!("leaf {}: {e}", self.id));
+        let run_err = |e: String| Error::Unimplemented(format!("leaf {}: {e}", self.id));
         let mut mon: Vec<f64> = Vec::new();
         if let Some(s) = sw {
             b.set_step(t0, t1 - t0);

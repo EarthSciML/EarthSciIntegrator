@@ -1766,6 +1766,7 @@ fn solve_blocks(
 
 /// One operator from its plan entry and documents (§8.2, §8.3). `ncells` is
 /// the number of cells of the states' one shape, when they share one.
+#[allow(clippy::too_many_arguments)]
 fn build_operator(
     name: &str,
     entry: &Value,

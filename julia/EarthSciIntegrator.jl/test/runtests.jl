@@ -412,4 +412,5 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("m2.jl")
     include("m2_data.jl")
     include("m3.jl")
+    include("switching.jl")
 end

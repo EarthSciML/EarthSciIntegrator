@@ -83,13 +83,16 @@ and flattened once, and the problem is built as its program (EarthSciAST's
 than loading and lowering the document again. A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
-function build_plan_document(path::AbstractString, opname::AbstractString, tspan)
+function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing)
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
+    # `json` is a document the runtime made from the one at `path`
+    # (spec/methods.md §16.2), built in its place.
     prob, prog, u0 = try
-        flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
+        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(JSON.json(json))
+        flat = EarthSciAST.flatten(file)
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
@@ -255,6 +258,57 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
     time_fs::EpochSetRef
+    # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
+    sw::Any
+end
+
+"""
+The switching documents of a planned operator (spec/methods.md §16.2): its
+plan-wide surfaces `ks`, ascending; the number of the plan's parameters
+(`p` longer than that carries shifts); the switching document `g` and, per
+surface, the slot of its function `g_K`; the right-hand-side, Jacobian and
+time-derivative documents with their comparisons shifted, where they have
+any, and the forcing sets each last evaluated with.
+"""
+struct SwitchingDocs
+    ks::Vector{Int}
+    nparams::Int
+    g::PlanDocument
+    gslots::Vector{Pair{Int, Int}}
+    rhs::Union{Nothing, PlanDocument}
+    jac::Union{Nothing, PlanDocument}
+    time::Union{Nothing, PlanDocument}
+    g_fs::EpochSetRef
+    rhs_fs::EpochSetRef
+    jac_fs::EpochSetRef
+    time_fs::EpochSetRef
+end
+
+# The document of `kind` (:rhs, :jac, :time) a call with parameters `p`
+# evaluates, and the forcing-set cache it takes: the shifted one when `p`
+# carries shifts (spec/methods.md §16.2).
+function _call_doc(op, kind::Symbol, p)
+    sw = op.sw
+    if sw !== nothing && length(p) > sw.nparams
+        d = getfield(sw, kind)
+        d === nothing || return d, getfield(sw, Symbol(kind, :_fs))
+    end
+    kind === :rhs && return op.rhs, op.rhs_fs
+    kind === :jac && return op.jac, op.jac_fs
+    return op.time, op.time_fs
+end
+_doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
+
+switches(op::PlannedOperator) = op.sw === nothing ? Int[] : op.sw.ks
+function switching!(op::PlannedOperator, out, u, p, t)
+    sw = op.sw
+    sw === nothing && return out
+    return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t)) do du
+        for (k, slot) in sw.gslots
+            out[k] = du[slot]
+        end
+        out
+    end
 end
 
 forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_start(op.forcing, t)
@@ -296,7 +350,8 @@ provides(op::PlannedOperator, call::Symbol) =
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
     op.time === nothing && throw(UnsupportedError("operator $(op.name) depends on t and its plan gives it no time-derivative document (spec/plan.md §6.7)"))
-    return evaluate(op.time, u, p, t, op_time_forcing(op, t)) do du
+    d, ref = _call_doc(op, :time, p)
+    return evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
         @inbounds for (_, s, r) in op.time_points
             out[r] += du[s]
         end
@@ -305,8 +360,8 @@ function ft!(op::PlannedOperator, out, u, p, t)
 end
 
 function rhs!(op::PlannedOperator, out, u, p, t)
-    d = op.rhs
-    return evaluate(d, u, p, t, op_forcing(op, t, false)) do du
+    d, ref = _call_doc(op, :rhs, p)
+    return evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
         @inbounds for i in op.writes
             out[i] += du[d.perm[i]]
         end
@@ -330,7 +385,8 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
         c.valid && c.t === tt && c.fkey == fkey && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
-    vals = evaluate(op.jac, u, p, tt, op_forcing(op, tt, true)) do du
+    d, ref = _call_doc(op, :jac, p)
+    vals = evaluate(d, u, p, tt, _doc_forcing(op, d, ref, tt)) do du
         Float64[du[s] for (s, _, _) in op.points]
     end
     lock(c.lock) do
@@ -431,10 +487,13 @@ function with_full_state(f, o::LeafOperator, x)
     end
 end
 
+switches(o::LeafOperator) = switches(o.op)
+switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
+
 function rhs!(o::LeafOperator, out, x, p, t)
-    d = o.op.rhs
+    d, ref = _call_doc(o.op, :rhs, p)
     return with_full_state(o, x) do u
-        evaluate(d, u, p, t, op_forcing(o.op, t, false)) do du
+        evaluate(d, u, p, t, _doc_forcing(o.op, d, ref, t)) do du
             @inbounds for (i, c) in zip(o.writes, o.op.writes)
                 out[i] += du[d.perm[c]]
             end
@@ -470,8 +529,9 @@ function ft!(o::LeafOperator, out, x, p, t)
     op = o.op
     op.time === nothing && throw(UnsupportedError("operator $(op.name) depends on t and its plan gives it no time-derivative document (spec/plan.md §6.7)"))
     loc = o.leaf.loc
+    d, ref = _call_doc(op, :time, p)
     return with_full_state(o, x) do u
-        evaluate(op.time, u, p, t, op_time_forcing(op, t)) do du
+        evaluate(d, u, p, t, _doc_forcing(op, d, ref, t)) do du
             @inbounds for (_, s, r) in op.time_points
                 # A time band of a state outside the leaf adds nothing to the
                 # leaf's f_t.
@@ -677,6 +737,49 @@ function plan_problem(
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, readers; cache_root = root, url_overrides, flat = mflat)
     end
+    # The switching surfaces (spec/methods.md §16.1, §16.2): found in each
+    # term operator's right-hand-side document, operators in schedule order,
+    # and numbered plan-wide, a surface two operators share once.
+    surfaces = Surface[]
+    swfound = Dict{String, Any}()
+    for n in names
+        first_kind(n) == "rhs" || continue
+        docjson = JSON.parsefile(joinpath(dir, "derived/$n.rhs.esm"))
+        found = discover(docjson)
+        isempty(found) && continue
+        mine = Pair{Int, Surface}[]
+        for s in found
+            k = findfirst(x -> surface_key(x) == surface_key(s) || surface_key(x) == surface_key(s.b, s.a), surfaces)
+            k === nothing && (push!(surfaces, s); k = length(surfaces))
+            push!(mine, k => surfaces[k])
+        end
+        sort!(mine; by = first)
+        swfound[n] = (docjson, mine)
+    end
+    spnames = vcat(pnames, String[shift_name(k) for k in eachindex(surfaces)])
+    function switching_docs(n)
+        haskey(swfound, n) || return nothing
+        docjson, mine = swfound[n]
+        function bj(d, kind)
+            label = joinpath(dir, "derived/$n.$kind.esm")
+            return try
+                bind_document(build_plan_document(label, n, tspan; json = d), L, spnames, n)
+            catch e
+                e isa ConfigError || rethrow()
+                throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
+            end
+        end
+        shifted(d, kind) = (x = with_shifts(d, mine); x === nothing ? nothing : bj(x, kind))
+        g = bj(switching_document(docjson, mine), "rhs")
+        gslots = Pair{Int, Int}[k => g.slots[function_name(k)] for (k, _) in mine]
+        srhs = shifted(docjson, "rhs")
+        sjac = shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian")
+        stime = haskey(timed, n) ? shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative") : nothing
+        return SwitchingDocs(
+            Int[k for (k, _) in mine], length(pnames), g, gslots, srhs, sjac, stime,
+            EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
+        )
+    end
     ops = Dict{String, AbstractOperator}()
     u0 = nothing
     for n in names
@@ -689,7 +792,7 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc)
+        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n))
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
@@ -876,7 +979,7 @@ end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
-    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef()
+    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(), op.sw
 )
 
 """
@@ -910,7 +1013,7 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, sw = nothing)
     st = entry["structure"]
     bands = BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
@@ -949,7 +1052,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef()
+        bandpts, time, tpoints, trows, EpochSetRef(), sw
     )
 end
 

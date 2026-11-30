@@ -369,7 +369,7 @@ enum Reached {
 /// The cube root of the machine epsilon, the relative size of the central
 /// differences of §16.4.
 fn cbrt_eps() -> f64 {
-    f64::EPSILON.cbrt()
+    6.055454452393343e-6
 }
 
 /// A leaf's evaluations in its mode (spec/methods.md §16.3–§16.5), over a
@@ -472,7 +472,11 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     /// The central difference of §16.4: `∇g_i · v + ∂g_i/∂t` at `(u, t)`.
     /// The step of the central differences of §16.4 at `t`.
     fn eps(&self, t: f64) -> f64 {
-        cbrt_eps() * self.scale.get().max(f64::EPSILON.sqrt() * t.abs().max(1.0))
+        cbrt_eps()
+            * self
+                .scale
+                .get()
+                .max(1.4901161193847656e-8 * t.abs().max(1.0))
     }
 
     fn dg(&self, i: usize, v: &[T], u: &[T], p: &[f64], t: f64) -> f64 {

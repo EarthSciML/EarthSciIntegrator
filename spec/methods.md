@@ -466,3 +466,69 @@ An attempt fails when `maxiter` iterations pass without convergence, the residua
 
 A node with a bounded unknown classifies its active set and sets components at a bound to the bound exactly (spec/run-config.md §4.10), then writes $z$ into the state.
 
+
+## 16. Switching surfaces (issue #81)
+
+An `ifelse` whose condition compares state-dependent values makes $f$ discontinuous across a **switching surface**. A model states such a discontinuity as its physics has it (WRF's `cldfra = ifelse(rh >= 1, 1, …)`); the integrator, not the document, decides how to integrate through it. A step that straddles the surface is a step over a non-smooth $f$, and an implicit step's stage equations may have no root at all: with $u' = a$ below $x_c$ and $u' = -b$ above it ($a, b > 0$), both sides point into the surface, and the solution reaching $x_c$ stays there. That is a **sliding mode**, and its solution is Filippov's: on the surface, the convex combination of the two sides' fields that keeps the trajectory on it. This section specifies how an adaptive leaf finds its surfaces, holds each smooth piece, locates the crossing, decides whether the trajectory crosses or slides, and integrates the sliding field. Both implementations do the same arithmetic in the same order, and a forward run and its replay take the same decisions at the same states.
+
+### 16.1 Switching functions
+
+The runtime finds the switching surfaces of an operator a plan supplies when it loads the plan, from the operator's right-hand-side document (spec/plan.md §6.1). Walking the right-hand side of each equation (the document's models in code-point order of their names, each model's equations in order, each expression's arguments in order), it descends only through scalar operators (`+`, `-`, `*`, `/`, `^`, the elementary functions, `min`, `max`, `abs`, `sign`, `floor`, `ceil`, `ifelse`, the comparisons and `and`, `or`, `not`), so an `ifelse` inside `faq`, `makearray`, an `index`, a template reference (`apply_operator`) or any other array construct is not visited. In the condition of each `ifelse` it visits it takes, through `and`, `or` and `not`, every comparison `a < b`, `a <= b`, `a > b` or `a >= b` whose two operands are **scalar** and at least one of which **varies**. Each such comparison defines the switching function $g = a - b$:
+
+- an operand is scalar when it is a number, `t`, a variable declared without a `shape` (an observed one only when its definition is scalar too), or a scalar operator, with no key other than `op` and `args`, over scalar operands;
+- an operand varies when it reads `t` or a state (a variable whose derivative is an equation's left-hand side), directly or through observeds' definitions. A comparison of parameters alone never changes sign; one that reads only a data-fed parameter changes only at a forcing-epoch boundary, which no step crosses (§10).
+
+Two comparisons with the same operands, as JSON, define one surface; `b < a` is the surface of `a < b`. Surfaces are numbered plan-wide in the order the runtime meets them, operators in the order the resolved schedule names them, so two operators that test the same predicate share one surface. `==` and `!=` define none. An operator whose right-hand side reads a state only in conditions has no band (spec/plan.md §8.1 `non_empty`).
+
+### 16.2 Documents
+
+For an operator with switching surfaces the runtime builds, besides its plan documents and with EarthSciAST's native compiler as spec/operator-interface.md §8.1 builds those:
+
+- its right-hand-side, Jacobian and time-derivative documents with every comparison of a surface $K$ **shifted** wherever it appears in their equations: `a OP b` becomes `a OP (b + shift_K)`, and `b OP a` becomes `b OP (a - shift_K)`, with the parameters `shift_K` declared, default 0, in a component `SwitchingEval` the runtime adds. A document with none of the comparisons is used as it is;
+- the **switching document**: the right-hand-side document with every state's derivative 0, its observed equations kept, and in `SwitchingEval` a state `g_K` per surface of the operator whose derivative is $a - b$, so the program's output at `g_K` is $g_K$.
+
+The shift of surface $K$ is read from the parameter vector at position $n_p + K$ ($n_p$ the plan's number of parameters, $K$ counted from 1), and is 0 when the vector is shorter, so an evaluation with the plan's parameters is unchanged: a shift of 0 changes no comparison. A shift of $+\infty$ **holds** every comparison of the surface on the side $g < 0$, and $-\infty$ on the side $g > 0$, whatever the state.
+
+### 16.3 Modes
+
+A leaf has switching surfaces when it is adaptive, is not a DAE's node (§14), advances its operators over the whole state (`dt_scope: global`), and some operator of it has surfaces; its surfaces are the union of its operators'. The rest of this section concerns such a leaf. A leaf's **mode** holds each of its surfaces on a side, $\sigma_i \in \{-1, +1\}$, and may **slide** on one surface. Every evaluation of $f$, $J$ and $f_t$ inside a step is made in the leaf's mode: with the parameters extended by the shifts of the held sides. On a sliding surface $i$, with $f_\pm$ the field with surface $i$ held on side $\pm$ (the other surfaces held on theirs),
+
+$$f = (1 - \alpha) f_- + \alpha f_+,\qquad \alpha = \operatorname{clamp}\!\left(\frac{D_-}{D_- - D_+}, 0, 1\right),$$
+
+with $\alpha = 0$ when $D_- - D_+ \le 0$ and $D_- \le 0$, and $\alpha = 1$ when $D_- - D_+ \le 0$ and $D_- > 0$; $D_\pm$ is the rate of change of $g_i$ along $f_\pm$ (§16.4). Each part of an IMEX leaf takes the same $\alpha$, computed from the whole field. The mode at the start of an invocation is $\sigma_i = -1$ where $g_i < 0$ and $+1$ elsewhere, and a surface on which the state lies exactly ($g_i = 0$) is decided as a surface reached (§16.4). The mode is not carried from one invocation to the next.
+
+### 16.4 Rates and decisions
+
+$D_\pm = \nabla g_i \cdot f_\pm + \partial g_i / \partial t$ is the central difference $\big(g_i(u + \varepsilon f_\pm, t + \varepsilon) - g_i(u - \varepsilon f_\pm, t - \varepsilon)\big) / 2\varepsilon$, with $\varepsilon = \sqrt[3]{\epsilon}\,\max\!\big(s, \sqrt{\epsilon}\max(|t|, 1)\big)$. Here $\sqrt[3]{\epsilon} = 6.055454452393343 \times 10^{-6}$ and $\sqrt{\epsilon} = 2^{-26}$ are written as these literals, and $s$ is the size of the step being taken, or of the step that just ended for the decisions after it, or the length of the invocation's interval for the decisions at its start. The difference is exact up to rounding for a switching function affine in $u$ and $t$.
+
+A surface $i$ **reached** at $(u, t)$ is decided from $D_\pm$ there. It slides when $D_- > 0$ and $D_+ < 0$ (both sides point into it). Otherwise it is held on $+1$ when $D_- > 0$ (the trajectory crosses upward) and on $-1$ when $D_+ < 0$. When neither side's field moves $g$ through the surface ($D_- \le 0 \le D_+$), it is held on the side of the sign of $g_i(u, t)$, and keeps its side where $g_i = 0$.
+
+### 16.5 Jacobian, time derivative and the methods that slide
+
+The Jacobian in a step is that of the held sides; while sliding, it is that of the side with the larger weight ($+$ when $\alpha \ge \tfrac12$). For an SDIRK, ESDIRK, θ-method or IMEX Euler step it is the Newton matrix, so it changes the iteration, not its solution. A Rosenbrock method needs the exact Jacobian and $f_t$ of the field it integrates, and those of the sliding field involve the second derivatives of $g$. A Rosenbrock leaf therefore locates crossings but refuses a sliding mode: a surface reached that would slide ends the run, naming the surface (Julia `UnsupportedError`, Rust `Error::Unimplemented`). Explicit Runge–Kutta leaves need neither.
+
+### 16.6 Monitors and location
+
+The **monitors** at $(u, t)$ are, per surface, $\sigma_i g_i(u, t)$ ($+\infty$ for the sliding surface), then $D_-$ and $-D_+$ of the sliding surface ($+\infty$ when not sliding). A step from $(u_n, t_n)$ **crosses** when a monitor that is $\ge 0$ at its start is $< 0$ at its end. A monitor that is negative at a step's start is not tested: the trajectory, just held on a new side, has not yet left the surface.
+
+The leaf keeps the monitors at its current state. After an attempt that the controller would accept (§8), and before the controller's accept updates anything, the monitors at its end $u_{n+1}$ (before any clip) are evaluated. When the step crosses, it is not taken: the crossing is **located**, and the attempt is neither accepted nor counted as rejected. Location brackets the smallest crossing step size in $(\mathrm{lo}, \mathrm{hi}]$, starting from $(0, h)$, by the Illinois variant of regula falsi on $\varphi(x)$: the smallest monitor at the end of the step of size $x$ from $(u_n, t_n)$, among those $\ge 0$ at its start. With $\mathrm{tol} = 100\,\epsilon(\max(|t_n|, |t_n + h|))$:
+
+- $\varphi_{\mathrm{lo}}$ starts as the smallest such monitor at $(u_n, t_n)$, and $\varphi_{\mathrm{hi}}$ as $\varphi(h)$, the step of size $h$ taken again;
+- each iterate is $x = \mathrm{lo} + (\mathrm{hi} - \mathrm{lo})\,\varphi_{\mathrm{lo}}/(\varphi_{\mathrm{lo}} - \varphi_{\mathrm{hi}})$, replaced by the midpoint when it is not strictly inside the bracket, then kept at least $\mathrm{tol}/4$ from each end;
+- the step of size $x$ is taken from $(u_n, t_n)$ in the leaf's mode as the attempt was (the same first stage and Newton mode, no error estimate). When $\varphi(x) < 0$, NaN, or the step fails, $x$ becomes $\mathrm{hi}$; otherwise it becomes $\mathrm{lo}$. An end kept twice in a row has its $\varphi$ halved;
+- location stops when $\mathrm{hi} - \mathrm{lo} \le \mathrm{tol}$, or after 200 iterates.
+
+The next attempt from $t_n$ then has size at most $\mathrm{hi}$, still subject to the stop rule of §10, which wins when a stop comes first. An attempt from $t_n$ longer than $\mathrm{lo}$ is the **event step**: it is not tested for crossing, and when the controller accepts it, its proposal is computed from the controller's size before it was shortened, as for a stop step that follows a rejection (§8.6). A rejected event step shrinks as any rejected step does, and a later step that crosses is located again.
+
+After every accepted step, the skipped tiny stop steps of §10 included, the monitors at its end (after any clip) are compared with those at its start. When it crossed, a sliding surface whose $-D_+$ crossed is left to side $+1$, or whose $D_-$ crossed to side $-1$; then every other surface whose monitor crossed is decided as a surface reached (§16.4), and the monitors are evaluated again in the new mode. A change of mode drops the stored first-same-as-last value (§3.3), which is the old mode's field. BackwardEuler's divided-difference history is kept, so the step after a switch is tested against the kink. Replay (spec/tape.md §3) takes the same decisions after each recorded step, so it reproduces the forward run bitwise.
+
+Every evaluation of the switching functions and the monitors takes the parameters as the invocation receives them (without `bind_dt: "leaf"` bindings), and the forcing of the step it belongs to (spec/operator-interface.md §8.4.1).
+
+### 16.7 Not in v1
+
+- The adjoint of a leaf with switching surfaces, and Julia's frozen-tape tangent through one, are refused (Julia `UnsupportedError`, Rust `Error::Unimplemented`). Holding the branches the tape records (spec/adjoint.md §1) would differentiate each held piece, but a sliding step's derivative also needs that of $\alpha$, and a located step's needs the crossing time's dependence on the state and parameters.
+- Sliding on two surfaces at once (a codimension-two sliding mode) ends the run, naming the surfaces.
+- Fixed-`dt` leaves, leaves under `dt_scope` `cell` or `shard`, DAE nodes, and comparisons inside array constructs (§16.1), which are a surface per cell, are integrated without location: the step controller meets the discontinuity.
+- The mode is decided afresh at each invocation's start (§16.3). A trajectory sliding when an invocation ends lies within rounding of its surface, on either side, and the first step of the next invocation may cross back and be located.
+- A sliding trajectory drifts from its surface by the integration error; it is not projected back.
+- $D_\pm$ is a central difference of $g$ (§16.4), not the derivative of a derived document.
