@@ -37,7 +37,35 @@ const CASES: &[(&str, &str)] = &[
     ("unnamed_lift", "auto"),
     ("toy_photostationary_cells", "kvaerno4"),
     ("toy_robertson", "rodas4"),
+    ("reseact_mini", "cell"),
+    ("reseact_mini", "shard"),
+    ("reseact_mini", "coupled"),
+    ("reseact_mini", "coupled_rosenbrock"),
+    ("toy_box_lcp", "newton"),
+    ("toy_box_lcp", "ptc"),
+    ("toy_cubic_roots", "newton"),
+    ("toy_cubic_roots", "ptc"),
+    ("toy_phase_joint", "ptc"),
+    ("toy_phase_joint", "per_cell"),
+    ("toy_robertson_dae", "rodas4"),
+    ("toy_robertson_dae", "trbdf2"),
+    ("toy_robertson_dae", "kvaerno4"),
+    ("toy_robertson_dae", "inconsistent"),
     ("nested_default", "auto"),
+    ("toy_picard_roots", "picard"),
+    ("toy_picard_roots", "rel_change"),
+    ("toy_picard_roots", "newton_rel_change"),
+    ("box_scaled", "scaled_ptc"),
+    ("box_scaled", "recover_method"),
+    ("adjoint_cubic", "newton"),
+    ("adjoint_box", "newton"),
+    ("argument_bands", "faces"),
+    ("argument_bands", "nofaces"),
+    ("toy_phase_joint", "adjoint"),
+    ("toy_robertson_dae", "kvaerno4_adjoint"),
+    ("toy_robertson_dae", "trbdf2_adjoint"),
+    ("toy_box_lcp", "newton_inexact"),
+    ("toy_cubic_roots", "newton_inexact"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -322,7 +350,26 @@ fn every_case() {
             }
         }
         check_golden(fixture, case, &p, &bytes);
+        check_warnings(fixture, case, &p);
     }
+}
+
+/// The report's `warnings` (§5.2.1), the same in every planner: those of
+/// `<case>.expected-warnings.json`, or none without one.
+fn check_warnings(fixture: &str, case: &str, p: &Planned) {
+    let path = conformance()
+        .join("plans/fixtures")
+        .join(fixture)
+        .join(format!("{case}.expected-warnings.json"));
+    let want: Value = match std::fs::read(&path) {
+        Ok(text) => serde_json::from_slice(&text).unwrap(),
+        Err(_) => json!([]),
+    };
+    same(
+        &p.report["warnings"],
+        &want,
+        &format!("{fixture}/{case}: plan.report.json warnings"),
+    );
 }
 
 /// The case's golden, written by the Julia planner (§9); a missing golden is
@@ -356,7 +403,7 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
     files.sort();
     let mut ours: Vec<String> = Vec::new();
     for (op, d) in &p.documents {
-        for (kind, bytes) in [("jacobian", &d.jacobian), ("rhs", &d.rhs)] {
+        for (kind, bytes) in d.kinds() {
             let name = format!("{op}.{kind}.esm");
             let want = std::fs::read(golden.join("derived").join(&name))
                 .unwrap_or_else(|e| panic!("{fixture}/{case}: golden derived/{name}: {e}"));
@@ -469,6 +516,7 @@ fn band_model_catches_errors() {
                 sample: s,
                 base: &base,
                 names: &names,
+                scale: None,
             };
             validation::band_model(&f, &at, jb, pattern, &rows)
         };
@@ -748,8 +796,12 @@ fn rhs_sum_catches_broken_splits() {
 #[test]
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
-    // for `forced_column`'s column contraction, so it is left out.
-    for (fixture, case) in CASES.iter().filter(|(f, _)| *f != "forced_column") {
+    // for `forced_column`'s column contraction, so it is left out, and no
+    // argument bands (D105), so `argument_bands` is too.
+    for (fixture, case) in CASES
+        .iter()
+        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini" | "argument_bands"))
+    {
         let ours = planned(fixture, case);
         let hand = plan(&run_config(fixture, case), &Options::default(), &HandBands).unwrap();
         assert_eq!(
@@ -994,7 +1046,7 @@ fn cross_component_term_by_owner() {
     // leaf is `root.0` (expected.md).
     same(
         &p.resolved_schedule,
-        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
+        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
         "schedule",
     );
     same(&p.partition["shards"], &json!({"root.0": 1}), "shards");
@@ -1147,9 +1199,9 @@ fn pointwise_chemistry() {
         );
         same(&p.precision, &json!({"root": f64s()}), "precision");
         let schedule = if case == "auto" {
-            json!({"alg": "Rosenbrock23", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root", "jacobian": "symbolic", "leaf": ["default_pointwise"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}})
+            json!({"alg": "Rosenbrock23", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root", "jacobian": "symbolic", "leaf": ["default_pointwise"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}})
         } else {
-            json!({"alg": "Rodas4", "control": {"abstol": 1e-9, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.000001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root", "jacobian": "symbolic", "leaf": ["chemistry"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}})
+            json!({"alg": "Rodas4", "control": {"abstol": 1e-9, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.000001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root", "jacobian": "symbolic", "leaf": ["chemistry"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}})
         };
         same(&p.resolved_schedule, &schedule, case);
         same(
@@ -1457,7 +1509,7 @@ fn reseact_shaped() {
                 &json!({"id": "root", "sequence": [
                     {"alg": "SSPRK43", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "leaf": ["default_stencil"]},
                     {"alg": "Tsit5", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.1", "leaf": ["default_column"]},
-                    {"alg": "Rosenbrock23", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.2", "jacobian": "symbolic", "leaf": ["default_pointwise"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}
+                    {"alg": "Rosenbrock23", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.2", "jacobian": "symbolic", "leaf": ["default_pointwise"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}
                 ]}),
                 "schedule",
             );

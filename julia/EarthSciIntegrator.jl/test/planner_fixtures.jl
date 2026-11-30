@@ -275,6 +275,11 @@ const PLAN_FILES = String[]
         p = JSON.parse(text)
         @test jcs(p) == text
         push!(PLAN_FILES, joinpath(dir, "plan.json"))
+        # The report's `warnings` (§5.2.1), the same in every planner: those
+        # of `<case>.expected-warnings.json`, or none without one.
+        wfile = joinpath(PFIX, fixture, "$case.expected-warnings.json")
+        @test JSON.parsefile(joinpath(dir, "plan.report.json"))["warnings"] ==
+            (isfile(wfile) ? JSON.parsefile(wfile) : Any[])
         exp = joinpath(PFIX, fixture, "$case.expected-plan.json")
         if isfile(exp)
             e = JSON.parse(read(exp, String))
@@ -302,7 +307,23 @@ const PLAN_FILES = String[]
             end
         end
         # Derived documents (§6, §7.7): one rhs and one jacobian per operator, hashed as written.
-        @test sort!(collect(keys(p["derived"]))) == sort!(["derived/$o.$k.esm" for o in ops for k in ("rhs", "jacobian")])
+        # An algebraic operator's first document is its residual document (§6.4).
+        first_kind(o) = p["operators"][o]["kind"] == "algebraic" ? "residual" : "rhs"
+        # A solving node that names observeds adds the frozen documents (§6.5):
+        # a frozen residual document, and with `frozen_bands` (picard) a frozen
+        # Jacobian document.
+        frozen_kinds(o) = haskey(p["operators"][o], "frozen_bands") ? ("frozen_residual", "frozen_jacobian") :
+            haskey(p["derived"], "derived/$o.frozen_residual.esm") ? ("frozen_residual",) : ()
+        # With `adjoint`, an algebraic operator's parameter products (§6.6,
+        # D127), each named by its plan-entry io.
+        product_kinds(o) = Tuple(k for k in ("vjp", "frozen_vjp") if haskey(p["operators"][o], k))
+        # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
+        time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
+        @test sort!(collect(keys(p["derived"]))) ==
+            sort!(["derived/$o.$k.esm" for o in ops for k in (first_kind(o), "jacobian", time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)])
+        for o in ops, k in product_kinds(o)
+            @test haskey(p, "checkpoint_schedule") && p["operators"][o]["kind"] == "algebraic"
+        end
         for (path, x) in p["derived"]
             bytes = read(joinpath(dir, path))
             @test x["sha256"] == bytes2hex(EarthSciIntegrator.sha256(bytes))
@@ -310,13 +331,25 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] == "rhs"
-                @test doc["esm"] == "1.3.0" && doc["metadata"] == Dict("name" => x["operator"])
+            if x["kind"] in ("rhs", "residual", "frozen_residual")
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
+            elseif x["kind"] in ("vjp", "frozen_vjp")
+                # EarthSciASTDiff's product document (§6.6): its inputs and
+                # outputs are the plan entry's, declared in `VjpEval`.
+                @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "VjpEval")
+                @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
+                io = p["operators"][x["operator"]][x["kind"]]
+                vvars = keys(doc["models"]["VjpEval"]["variables"])
+                @test all(v -> v in vvars, values(io["lam"])) && all(v -> v in vvars, values(io["vjp"]))
             else
                 # EarthSciASTDiff's evaluation document, as it writes it (§6.2).
                 @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "JacobianEval")
                 @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
-                nb = length(p["operators"][x["operator"]]["structure"]["bands"])
+                entry = p["operators"][x["operator"]]
+                nb = length(
+                    x["kind"] == "time_derivative" ? entry["structure"]["time_bands"] :
+                        x["kind"] == "frozen_jacobian" ? entry["frozen_bands"] : entry["structure"]["bands"]
+                )
                 # The band fields, plus the observeds subtree sharing hoists
                 # (`Jcse<n>`, esm-jacobian-spec §8.1; D90).
                 jvars = collect(keys(doc["models"]["JacobianEval"]["variables"]))
@@ -349,7 +382,10 @@ const PLAN_FILES = String[]
         # §8: the validation entries, and the band-value files (§8.2).
         @test p["validation"] == vcat(
             Any[Dict("check" => "rhs_sum", "passed" => true)],
-            Any[Dict("check" => c, "operator" => o, "passed" => true) for o in ops for c in ("band_model", "non_empty")]
+            Any[
+                Dict("check" => c, "operator" => o, "passed" => true) for o in ops
+                    for c in ("band_model", "non_empty")
+            ]
         )
         for o in ops
             bv = JSON.parsefile(joinpath(dir, "validation", "$o.bandvalues.json"))
@@ -1156,5 +1192,84 @@ const PLAN_FILES = String[]
         @test v["b"]["default"] === 1.0
         @test v["c"]["default"] === 0.0
         @test v["k"]["default"] === nothing
+    end
+
+    # §5.9.4: a residual's probe state takes the shape of its first
+    # candidate (Box.x over `a`), and the bands' row and column indices are
+    # the residual's cell names (`_r1`), not index-set names, so a second
+    # candidate of the same extents over another set (Box.y over `b`) is a
+    # diagonal partner too. Kuhn's search then gives residual 1 Box.y
+    # (residual 2 takes Box.x, which it can pair with only through it).
+    @testset "diagonal pairs with candidates on differently named index sets (§5.9.4)" begin
+        dir = mktempdir()
+        idx(v) = Dict("op" => "index", "args" => [v, "c"])
+        cell(e) = Dict(
+            "lhs" => Dict("op" => "faq", "output_idx" => ["c"], "args" => [], "ranges" => Dict("c" => Dict("from" => "a")), "expr" => e),
+            "rhs" => 0.0
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "two_sets"),
+            "index_sets" => Dict("a" => Dict("kind" => "interval", "size" => 2), "b" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "x" => Dict("type" => "unknown", "shape" => ["a"], "default" => 0.0),
+                        "y" => Dict("type" => "unknown", "shape" => ["b"], "default" => 0.0)
+                    ),
+                    "equations" => [
+                        cell(Dict("op" => "-", "args" => [Dict("op" => "+", "args" => [idx("x"), idx("y")]), 1])),
+                        cell(Dict("op" => "-", "args" => [idx("x"), Dict("op" => "*", "args" => [2, idx("y")])])),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        write(
+            joinpath(dir, "run.json"), JSON.json(
+                Dict(
+                    "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => 1),
+                    "operators" => Dict("box" => Dict("select" => Dict("components" => "Box"))),
+                    "schedule" => Dict("solve" => "box", "unknowns" => ["Box.x", "Box.y"], "method" => Dict("newton" => Dict()))
+                )
+            )
+        )
+        d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        res = JSON.parse(EarthSciIntegrator.plan_json(d))["operators"]["box"]["residuals"]
+        @test [r["unknown"] for r in res] == ["Box.y", "Box.x"]
+    end
+
+    # spec/plan.md §7.1: the consistent initialization of a coupled node with
+    # two algebraic operators (the refusal fixture dae-initialize-two-operators
+    # with other `initialize` methods): picard, converged.rel_change and a
+    # scale naming a variable are refused at their keys, and an omitted
+    # linsolve resolves to dense_lu.
+    @testset "the initialize of a DAE with two algebraic operators (§7.1)" begin
+        src = joinpath(CONF, "plans", "refusals", "dae-initialize-two-operators")
+        dir = mktempdir()
+        cp(joinpath(src, "model.esm"), joinpath(dir, "model.esm"))
+        base = JSON.parsefile(joinpath(src, "run.json"))
+        function plan_with(ini)
+            rc = deepcopy(base)
+            rc["schedule"]["initialize"] = ini
+            write(joinpath(dir, "run.json"), JSON.json(rc))
+            return EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+        end
+        refused(ini) = try
+            plan_with(ini)
+            nothing
+        catch e
+            e isa PlannerRefusal || rethrow()
+            (e.code, e.at)
+        end
+        @test refused(Dict("picard" => Dict("freeze" => ["Box.y"]))) == ("unsupported_dae_initialize", "/schedule/initialize/picard")
+        @test refused(Dict("newton" => Dict(), "converged" => Dict("rel_change" => "Box.y", "tol" => 1.0e-6))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/converged/rel_change")
+        @test refused(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0, "Box.y" => "Box.k"))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/scale/Box.y")
+        @test refused(Dict("newton" => Dict(), "linsolve" => Dict("sparse_block_lu" => Dict()))) ==
+            ("unsupported_dae_initialize", "/schedule/initialize/linsolve")
+        d = plan_with(Dict("newton" => Dict(), "scale" => Dict("Box.w" => 2.0)))
+        @test JSON.parse(EarthSciIntegrator.plan_json(d))["schedule"]["initialize"]["linsolve"] == Dict("dense_lu" => Dict())
     end
 end

@@ -4,7 +4,7 @@
 # planner.jl.
 
 using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config_schema, classify_bands, reduce_offset,
-    raw_offsets, Axes
+    raw_offsets, Axes, argument_band
 
 @isdefined(REPO) || include("paths.jl")
 
@@ -180,8 +180,9 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
             [BandEntry("h", "q", [(1, 8), (1, 3)], Union{String, Int}["i", "j"], Any["i", "j", 1])],
             shapes2, ax, sizes
         ) == (:column, nothing)
-        # An "other" axis (neither horizontal nor vertical) covered: global.
-        @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["n"]))[1] === :global
+        # An "other" axis (neither horizontal nor vertical) covered: it lies
+        # inside the cell, so the class is kept (D123, amending D82).
+        @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["n"]))[1] === :pointwise
         @test cls(BandEntry("w", "s", [(1, 8), (1, 3), (1, 4), (1, 5)], Union{String, Int}["i", "j", "k", "m"], Any["m"])) ==
             (:pointwise, nothing)
     end
@@ -242,6 +243,36 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         @test classify_bands(adv[[1, 6, 7, 8]], shapes, Axes(["cell"], nothing), Dict("cell" => 64)) == (:pointwise, nothing)
     end
 
+    @testset "face sets and argument bands (§5.2.3, D105)" begin
+        sizes = Dict("lon" => 6, "lat" => 3, "lev" => 4, "lev_nodes" => 5, "src" => 9)
+        shapes = Dict(
+            "m" => ["lon", "lat", "lev"], "Mz" => ["lon", "lat", "lev_nodes"], "F" => ["src"],
+            "G" => ["src", "lev"], "s" => String[]
+        )
+        ax = Axes(["lon", "lat"], "lev", Dict("lev_nodes" => "lev"))
+        noax = Axes(["lon", "lat"], "lev")
+        ijk = Union{String, Int}["i", "j", "k"]
+        r3 = [(1, 6), (1, 3), (1, 4)]
+        up = Dict{String, Any}("op" => "+", "args" => Any["k", 1])
+        mz(arg) = (b = BandEntry("m", "Mz", r3, ijk, Any["i", "j", up]); arg ? argument_band(b, "m") : b)
+        # A declared face set pairs with its cell axis: face k + 1 from cell k is offset +1, column.
+        @test classify_bands([mz(true)], shapes, ax, sizes) == (:column, nothing)
+        @test classify_bands([mz(false)], shapes, ax, sizes) == (:column, nothing)
+        # Undeclared, lev_nodes is an other index set, which lies inside a cell
+        # (D123; `likely_face_set` warns about it, D105): an ordinary band covering
+        # it keeps the class, and an argument band's reach on it is nothing.
+        @test classify_bands([mz(false)], shapes, noax, sizes)[1] === :pointwise
+        @test classify_bands([mz(true)], shapes, noax, sizes) == (:pointwise, nothing)
+        # An argument band's dimensions on other axes reach nothing; the others still do.
+        F = argument_band(BandEntry("m", "F", r3, ijk, Any[Dict{String, Any}("op" => "+", "args" => Any["i", "j"])]), "m")
+        @test classify_bands([F], shapes, ax, sizes) == (:pointwise, nothing)
+        G = argument_band(BandEntry("m", "G", r3, ijk, Any["i", up]), "m")
+        @test classify_bands([G], shapes, ax, sizes) == (:column, nothing)
+        # A scalar row reading an argument on an axis is global, on other axes only nothing.
+        @test classify_bands([argument_band(BandEntry("s", "Mz", Tuple{Int, Int}[], Union{String, Int}[], Any[1, 1, 1]), "s")], shapes, ax, sizes)[1] === :global
+        @test classify_bands([argument_band(BandEntry("s", "F", Tuple{Int, Int}[], Union{String, Int}[], Any[1]), "s")], shapes, ax, sizes) == (:pointwise, nothing)
+    end
+
     @testset "class and radius (§5.2.4)" begin
         sizes = Dict("lon" => 6, "lat" => 3)
         shapes = Dict("q" => ["lon", "lat"])
@@ -265,5 +296,21 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
             (:stencil, Dict("lon" => (3, 2), "lat" => (0, 0)))
         # Without a vertical axis, a model has no column terms.
         @test classify_bands([b("i", "j")], shapes, ax, sizes) == (:pointwise, nothing)
+    end
+
+    @testset "pairing uniqueness: every alternating cycle (§5.9.6)" begin
+        amb = EarthSciIntegrator.ambiguous_bounded
+        # Residuals 1, 2 pair with the unbounded a, b; residuals 3, 4 with the
+        # bounded c, d. Both pairs of blocks form a cycle; the one through
+        # c and d is found whichever cycle a search meets first.
+        diag = [[1, 2], [1, 2], [3, 4], [3, 4]]
+        @test amb(4, diag, [2, 1, 4, 3], [false, false, true, true]) == (3, [3, 4, 7, 8])
+        @test amb(4, diag, [2, 1, 4, 3], [false, true, false, true]) == (2, [1, 2, 5, 6])
+        @test amb(4, diag, [2, 1, 4, 3], [false, false, false, false]) === nothing
+        # A unique pairing: no cycle, bounded or not.
+        @test amb(2, [[1], [2]], [1, 2], [true, true]) === nothing
+        # A bounded block outside the cycle (residual 3 reads only c).
+        @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [false, false, true]) === nothing
+        @test amb(3, [[1, 2], [1, 2], [3]], [1, 2, 3], [true, false, true]) == (1, [1, 2, 4, 5])
     end
 end

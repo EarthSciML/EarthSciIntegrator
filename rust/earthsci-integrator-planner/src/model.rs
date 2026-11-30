@@ -32,6 +32,11 @@ pub struct ModelInfo {
     /// Each state's index sets (its declared shape, or for a lifted state
     /// the shape `flatten` records, §6.1.3); empty for a scalar.
     pub shapes: BTreeMap<String, Vec<String>>,
+    /// Every array variable's index sets: the states' as in `shapes`, and
+    /// the declared shape of every parameter and observed that has a
+    /// non-empty one. Pass 2's locality reads it, an argument band's column
+    /// being a parameter or observed (spec/plan.md §5.2.2, D105).
+    pub array_shapes: BTreeMap<String, Vec<String>>,
     /// Observed definitions: observed name → its right-hand side.
     pub observed_defs: BTreeMap<String, Expr>,
     /// The merged operator registry the flattened model's references
@@ -49,6 +54,13 @@ pub struct ModelInfo {
     /// term belongs to some operator, so this is the union of the
     /// operators' `forcing` (§5.3) and the `ic` equations' data-fed reads.
     pub used: BTreeSet<String>,
+    /// The flattened model's algebraic equations (spec/plan.md §5.9.1), in
+    /// flattened equation order.
+    pub residuals: Vec<crate::algebraic::Residual>,
+    /// The solved unknowns (§4): the algebraic unknowns some algebraic
+    /// equation reads, directly or through observeds. They are among
+    /// `states`.
+    pub solved: BTreeSet<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -410,12 +422,6 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
 
     // Step 6.
     let scope = |code, m: String| Err(refuse(code, "/model", m));
-    if let Some(name) = flat.algebraic_variables.keys().next() {
-        return scope(
-            codes::UNSUPPORTED_ALGEBRAIC_EQUATION,
-            format!("the flattened model has the algebraic unknown {name}; algebraic operators arrive at M4b"),
-        );
-    }
     if !flat.continuous_events.is_empty() || !flat.discrete_events.is_empty() {
         return scope(
             codes::UNSUPPORTED_EVENT,
@@ -536,11 +542,14 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         .iter()
         .flat_map(|m| m.keys())
         .chain(file.reaction_systems.iter().flat_map(|r| r.keys()));
-    if top_level.into_iter().any(|k| k == JACOBIAN_MODEL) {
-        return scope(
-            codes::RESERVED_COMPONENT_NAME,
-            format!("the model has a top-level component named {JACOBIAN_MODEL}, which the Jacobian document reserves"),
-        );
+    let top_level: Vec<&String> = top_level.collect();
+    for n in [JACOBIAN_MODEL, crate::derived::FROZEN_COMPONENT] {
+        if top_level.iter().any(|k| k.as_str() == n) {
+            return scope(
+                codes::RESERVED_COMPONENT_NAME,
+                format!("the model has a top-level component named {n}, which the derived documents reserve"),
+            );
+        }
     }
 
     let mut states = BTreeSet::new();
@@ -564,12 +573,23 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         index_sets,
         states: states.into_iter().collect(),
         shapes: BTreeMap::new(),
+        array_shapes: BTreeMap::new(),
         observed_defs,
         operators,
         domain: None,
         data_fed,
         used: BTreeSet::new(),
+        residuals: Vec::new(),
+        solved: BTreeSet::new(),
     };
+    // §4: the solved unknowns are states of the plan (D121).
+    info.solved = crate::algebraic::solved_unknowns(&info);
+    for z in info.solved.clone() {
+        if !info.states.contains(&z) {
+            info.states.push(z);
+        }
+    }
+    info.states.sort();
     // Every reference resolves, through every body it reaches, against the
     // merged registry (esm-spec §9.6.4 rule 7), so the derived documents'
     // `operators` blocks (§6.1.5) can always be written.
@@ -600,7 +620,22 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
             .unwrap_or_default();
         info.shapes.insert(s, declared);
     }
+    let declared = |v: &earthsci_ast::ModelVariable| v.shape.clone().filter(|s| !s.is_empty());
+    let mut arrays: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (n, v) in info
+        .flat
+        .parameters
+        .iter()
+        .chain(info.flat.observed_variables.iter())
+    {
+        if let Some(s) = declared(v) {
+            arrays.insert(n.clone(), s);
+        }
+    }
+    arrays.extend(info.shapes.iter().map(|(k, v)| (k.clone(), v.clone())));
+    info.array_shapes = arrays;
     check_shapes(&info)?;
+    info.residuals = crate::algebraic::residuals(&info)?;
     Ok(info)
 }
 

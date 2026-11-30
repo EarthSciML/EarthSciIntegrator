@@ -75,7 +75,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     mark_used_forcing!(m, ctx.terms)                     # §4.1
     term_localities!(ctx, ctx.terms)
     ctx.ops = select_operators(m, ctx.terms, config)
-    opnames = sort!(collect(keys(ctx.ops)))
+    opnames = sort!([k for (k, op) in ctx.ops if !is_algebraic(op)])
     for o in opnames
         operator_locality!(ctx.ops[o], axes)
     end
@@ -95,6 +95,9 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
         build_snode(sched, "root", "/schedule", false)
     end
     check_schedule(ctx, root)
+    # §5.9: the pairing of each solving node, the algebraic operators' passes
+    # 2–4 on their residual documents, rule 18's sign check.
+    algebraic_structure!(ctx, root)
     # §7.3–§7.6.
     step = resolve_step(m, config)
     partition = resolve_partition(ctx, root)
@@ -108,39 +111,10 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
         is_leaflike(n) && get(n.spec, "alg", "auto") == "auto" || continue
         check_rosenbrock_precision(n, _resolved_alg(schedule, n.id), precision[n.id], psources[n.id])
     end
-    check_time_derivative(ctx, root, schedule)
-    # §6: derived documents, then §8 validation.
-    derived = derived_and_validation(backend, ctx)
+    # §6: derived documents (§6.7's time-derivative documents for the
+    # operators Rosenbrock leaves advance), then §8 validation.
+    derived = derived_and_validation(backend, ctx, schedule)
     return PlanDraft(ctx, stiff, schedule, step, partition, precision, derived)
-end
-
-"""
-    check_time_derivative(ctx, root, schedule)
-
-§5.5.3, D94: a leaf whose method, given or resolved, is a Rosenbrock method
-needs `ft` from every operator that depends on t, which a plan's operators do
-not provide until U17 (spec/operator-interface.md §8.3), so it is refused,
-`unsupported_time_derivative`. Leaves in tree order, operators in the leaf's
-order; refused at the leaf's `alg`. `"auto"` resolves such a leaf to TRBDF2
-(`resolve_leaf`), so only a given method is refused; the pointer at the leaf
-for a resolved one is a guard.
-"""
-function check_time_derivative(ctx, root::SNode, schedule)
-    for n in allnodes(root)
-        is_leaflike(n) || continue
-        alg = _resolved_alg(schedule, n.id)
-        TABLEAUS[alg].family === :rosenbrock || continue
-        i = findfirst(o -> op_depends_on_t(ctx, o), leaf_ops(n))
-        i === nothing && continue
-        op = leaf_ops(n)[i]
-        given = get(n.spec, "alg", "auto") != "auto"
-        at, how = given ? (nptr(n, "alg"), "") : (nptr(n), ", which the planner chose for alg \"auto\",")
-        refuse(
-            "unsupported_time_derivative", at,
-            "leaf $(n.id): operator $op depends on t, so $alg$how needs its time derivative ft, which a plan's operators do not provide at M2 (U17); name a method that is not a Rosenbrock method, such as TRBDF2"
-        )
-    end
-    return
 end
 
 """
@@ -170,12 +144,12 @@ function _resolved_alg(tree, id)
     return nothing
 end
 
-"""§4 step 7 (§6.1.4): a top-level component named `JacobianEval` is refused, since the Jacobian document uses that name."""
+"""§4 step 7 (§6.1.4): a top-level component named `JacobianEval` or `FrozenEval` is refused, since the derived documents use those names."""
 function check_reserved_names(file::EarthSciAST.EsmFile)
-    for d in (file.models, file.reaction_systems)
-        d !== nothing && haskey(d, "JacobianEval") && refuse(
+    for n in (PROBE_COMPONENT, FROZEN_COMPONENT), d in (file.models, file.reaction_systems)
+        d !== nothing && haskey(d, n) && refuse(
             "reserved_component_name", "/model",
-            "the model has a top-level component named JacobianEval, which the Jacobian document reserves (spec/plan.md §6.1.4)"
+            "the model has a top-level component named $n, which the derived documents reserve (spec/plan.md §6.1.4)"
         )
     end
     return
@@ -184,6 +158,20 @@ end
 """The plan's object for an operator (§3, §5)."""
 function operator_json(m::PlanModel, op::PlanOperator, stiff)
     op.structure === nothing && throw(PlannerStageError("operator $(op.name)'s structure (§5.4) needs EarthSciASTDiff"))
+    if is_algebraic(op)
+        d = Dict{String, Any}(
+            "kind" => "algebraic", "locality" => locality_json(op), "writes" => op.writes, "reads" => op.reads,
+            "residuals" => Any[Dict{String, Any}("id" => r.id, "origin" => r.origin, "unknown" => z) for (r, z) in zip(op.residuals, op.pairing)],
+            "structure" => op.structure
+        )
+        f = forcing_among(m, op.reads)
+        isempty(f) || (d["forcing"] = f)
+        bj = bounds_json(m, op)
+        bj === nothing || (d["bounds"] = bj)
+        # §6.5: the frozen observeds, in order (D125).
+        isempty(op.frozen) || (d["frozen"] = Any[op.frozen...])
+        return d
+    end
     d = Dict{String, Any}(
         "kind" => "rhs",
         "locality" => locality_json(op),
@@ -224,7 +212,7 @@ function plan_dict(d::PlanDraft)
         "esm_integrator" => String(ctx.config["esm_integrator"]),
         "inputs" => inputs_json(ctx.inputs),
         "time" => Dict{String, Any}("start" => ctx.time[1], "end" => ctx.time[2]),
-        "operators" => Dict{String, Any}(n => operator_json(ctx.model, op, d.stiffness[n]) for (n, op) in ctx.ops),
+        "operators" => Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing)) for (n, op) in ctx.ops),
         "schedule" => d.schedule,
         "step" => d.step,
         "partition" => d.partition,
@@ -232,6 +220,16 @@ function plan_dict(d::PlanDraft)
         "derived" => derived,
         "validation" => validation
     )
+    # §6.5: a picard operator's frozen Jacobian band list.
+    if ctx.backend isa DiffBackend
+        for (n, fb) in ctx.backend.frozen_bands
+            out["operators"][n]["frozen_bands"] = Any[fb...]
+        end
+        # §6.6: the parameter products' inputs and outputs (D127).
+        for (n, (_, ios)) in ctx.backend.products, (k, io) in ios
+            out["operators"][n][k] = io
+        end
+    end
     fj = forcing_json(ctx.model)
     fj === nothing || (out["forcing"] = fj)
     haskey(ctx.config, "adjoint") && (out["checkpoint_schedule"] = Dict{String, Any}("kind" => "all", "macro_steps" => 0))
@@ -268,7 +266,7 @@ function write_plan(d::PlanDraft, dir::AbstractString; bandvalues::Bool = false)
     for (path, bytes) in derived_files(b)
         write(joinpath(dir, path), bytes)
     end
-    write(joinpath(dir, "plan.report.json"), EarthSciASTDiff.stable_json(plan_report(b)))
+    write(joinpath(dir, "plan.report.json"), EarthSciASTDiff.stable_json(plan_report(b, d.ctx)))
     if bandvalues
         mkpath(joinpath(dir, "validation"))
         for (o, v) in b.bandvalues
@@ -279,7 +277,7 @@ function write_plan(d::PlanDraft, dir::AbstractString; bandvalues::Bool = false)
 end
 
 """`plan.report.json` (§1): the planner, the upstream versions it was built with, and the measured errors behind the validation checks. Its format is not specified."""
-function plan_report(b::DiffBackend)
+function plan_report(b::DiffBackend, ctx)
     vers(m) = string(pkgversion(m))
     return Dict{String, Any}(
         "planner" => Dict{String, Any}("name" => "EarthSciIntegrator.jl", "version" => vers(@__MODULE__)),
@@ -287,6 +285,8 @@ function plan_report(b::DiffBackend)
             "EarthSciAST" => vers(EarthSciAST), "EarthSciASTDiff" => vers(EarthSciASTDiff),
             "ForwardDiff" => vers(ForwardDiff)
         ),
-        "measured" => b.report
+        "measured" => b.report,
+        # §5.2.1: the same list, in the same order, in every planner's report.
+        "warnings" => [face_set_warnings(ctx.model, ctx.axes); unshaped_argument_warnings(ctx.model, ctx.terms)]
     )
 end

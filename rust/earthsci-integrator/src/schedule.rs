@@ -6,6 +6,7 @@
 //! (controller off), which the adjoint and the frozen-tape finite
 //! differences use.
 
+use crate::algebraic::{run_solve, DaeSpec, Residual, SolveMethod, SolveSpec};
 use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
@@ -48,6 +49,11 @@ pub enum SNode {
         child: Box<SNode>,
         n: usize,
     },
+    /// A `solve` node (spec/run-config.md §4.10).
+    Solve {
+        id: String,
+        idx: usize,
+    },
 }
 
 /// A built map node. Toy map operators take their `Δ` from the node's
@@ -63,6 +69,7 @@ pub struct Schedule<T: Scalar> {
     pub root: SNode,
     pub leaves: Vec<LeafSpec<T>>,
     pub maps: Vec<MapSpec<T>>,
+    pub solves: Vec<SolveSpec<T>>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -82,6 +89,7 @@ impl<T: Scalar> Schedule<T> {
             },
             leaves: Vec::new(),
             maps: Vec::new(),
+            solves: Vec::new(),
         };
         let root = s.build_node(node, "root", pb, needs)?;
         s.root = root;
@@ -106,6 +114,41 @@ impl<T: Scalar> Schedule<T> {
                 SNode::Leaf {
                     id,
                     idx: self.leaves.len() - 1,
+                }
+            }
+            Node::Solve { id, spec } => {
+                let id = id_or(id);
+                let name = spec["solve"].as_str().unwrap_or_default();
+                let op = pb.operator(name).ok_or_else(|| {
+                    Error::Config(format!("solve node {id}: no operator named {name:?}"))
+                })?;
+                let info = pb.algebraic.get(name).cloned().ok_or_else(|| {
+                    Error::Config(format!(
+                        "solve node {id}: {name:?} is not an algebraic operator"
+                    ))
+                })?;
+                let warm = spec
+                    .get("warm_start")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("previous");
+                if warm != "previous" && warm != "initial" {
+                    return Err(Error::Config(format!(
+                        "solve node {id}: warm_start {warm:?}"
+                    )));
+                }
+                let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
+                self.solves.push(SolveSpec {
+                    id: id.clone(),
+                    ops: vec![op],
+                    initial,
+                    pnames: pb.param_names.clone(),
+                    info,
+                    method: SolveMethod::from_json(&spec["method"], &id)?,
+                    warm_initial: warm == "initial",
+                });
+                SNode::Solve {
+                    id,
+                    idx: self.solves.len() - 1,
                 }
             }
             Node::Map { id, op } => {
@@ -187,7 +230,7 @@ impl<T: Scalar> Schedule<T> {
 
 fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
     let (id, kids): (&String, Vec<&SNode>) = match n {
-        SNode::Leaf { id, .. } | SNode::Map { id, .. } => (id, vec![]),
+        SNode::Leaf { id, .. } | SNode::Map { id, .. } | SNode::Solve { id, .. } => (id, vec![]),
         SNode::Sequence { id, children } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
@@ -224,6 +267,7 @@ fn build_leaf<T: Scalar>(
     let names = l
         .leaf
         .as_ref()
+        .or(l.coupled.as_ref())
         .ok_or_else(|| Error::Config(format!("leaf {id}: no operators")))?
         .names();
     let mut ops = Vec::new();
@@ -406,11 +450,12 @@ fn build_leaf<T: Scalar>(
             "leaf {id}: frozen tendencies are not implemented at M1"
         )));
     }
-    if l.partition.is_some() {
-        return Err(Error::Unimplemented(format!(
-            "leaf {id}: partition is not implemented at M1 (single shard)"
-        )));
-    }
+    // The structure before dense_lu stores it dense: a scoped leaf's cells.
+    let cells_structure = Structure::common(
+        ops.iter()
+            .map(|o| o.structure_over(&dofs, pb.n).unwrap_or(Structure::Dense))
+            .collect::<Vec<_>>(),
+    );
     // jacobian and linsolve are accepted and unused by explicit methods.
     let rosenbrock = matches!(method, LeafMethod::Ros(..));
 
@@ -525,6 +570,61 @@ fn build_leaf<T: Scalar>(
         )));
     }
 
+    // A coupled node with algebraic operators is an index-1 DAE
+    // (spec/methods.md §14): its algebraic rows, operators and
+    // consistent-initialization method.
+    let dae = if l.coupled.is_some() && names.iter().any(|n| pb.algebraic.contains_key(n)) {
+        let alg: Vec<&String> = names
+            .iter()
+            .filter(|n| pb.algebraic.contains_key(*n))
+            .collect();
+        let infos: Vec<&crate::algebraic::AlgebraicInfo> =
+            alg.iter().map(|n| &pb.algebraic[*n]).collect();
+        let info = crate::algebraic::AlgebraicInfo::concat(&infos);
+        if info.bounded() {
+            return Err(Error::Config(format!(
+                "coupled node {id}: a bounded unknown in a DAE is not specified (unsupported_dae_bounds)"
+            )));
+        }
+        let zset: std::collections::HashSet<usize> = info.dofs.iter().copied().collect();
+        let init = match &l.initialize {
+            Some(v) => SolveMethod::from_json(v, id)?,
+            None => SolveMethod::default_initialize(),
+        };
+        Some(DaeSpec {
+            initial: info.dofs.iter().map(|&d| pb.u0[d]).collect(),
+            pnames: pb.param_names.clone(),
+            mass: dofs.iter().map(|d| zset.contains(d)).collect(),
+            ops: alg.iter().filter_map(|n| pb.operator(n)).collect(),
+            info,
+            init,
+        })
+    } else {
+        None
+    };
+    let scope = scope_plan(
+        l,
+        id,
+        &ScopeInputs {
+            ops: &ops,
+            dofs: &dofs,
+            cells: cells_structure,
+            dense: structure == Structure::Dense,
+            alg: &alg,
+            method: &method,
+            dt_mode,
+            tol: &tol,
+            controller: &controller,
+            dt0,
+            dtmin,
+            dtmax,
+            maxiters: ctl.maxiters,
+            domain: &domain,
+            imex_implicit: &imex_implicit,
+            binds: &binds,
+            needs,
+        },
+    )?;
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
@@ -547,7 +647,173 @@ fn build_leaf<T: Scalar>(
         imex_implicit,
         work: Default::default(),
         bound_work: Default::default(),
+        scope,
+        unit: None,
+        dae,
     })
+}
+
+/// What [`scope_plan`] reads from a leaf being built.
+struct ScopeInputs<'a, T: Scalar> {
+    ops: &'a [Arc<dyn crate::operator::Operator<T>>],
+    dofs: &'a [usize],
+    cells: Structure,
+    dense: bool,
+    alg: &'a str,
+    method: &'a LeafMethod,
+    dt_mode: DtMode,
+    tol: &'a Tolerances,
+    controller: &'a Option<Controller>,
+    dt0: Option<f64>,
+    dtmin: f64,
+    dtmax: Option<f64>,
+    maxiters: Option<u64>,
+    domain: &'a Option<DomainSpec>,
+    imex_implicit: &'a [bool],
+    binds: &'a [(usize, BindKind)],
+    needs: Needs,
+}
+
+/// A leaf's `dt_scope` `cell` or `shard` (spec/partitioning.md §2): the
+/// plan of its units, or `None` for `global`. The leaf's partition gives
+/// its shards, lane capacity and re-sharding (§10).
+fn scope_plan<T: Scalar>(
+    l: &LeafNode,
+    id: &str,
+    x: &ScopeInputs<'_, T>,
+) -> Result<Option<Arc<crate::scope::ScopePlan<T>>>, Error> {
+    use crate::scope::{ScopeKind, ScopePlan, Template, UnitSource};
+    let scope = l.control.as_ref().and_then(|c| c.dt_scope.as_deref());
+    let part = l.partition.as_ref();
+    let num = |k: &str| {
+        part.and_then(|p| p.get(k))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let reshard = part
+        .and_then(|p| p.get("reshard"))
+        .filter(|r| r.as_str() != Some("none"))
+        .map(|r| {
+            r.get("every")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&k| k >= 1)
+                .ok_or_else(|| Error::Config(format!("leaf {id}: partition.reshard {r}")))
+        })
+        .transpose()?;
+    let kind = match scope {
+        Some("cell") => ScopeKind::Cell,
+        Some("shard") => ScopeKind::Shard,
+        _ => {
+            if reshard.is_some() {
+                return Err(Error::Config(format!(
+                    "leaf {id}: partition.reshard needs dt_scope \"shard\" (spec/partitioning.md §6.2)"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    if reshard.is_some() && kind != ScopeKind::Shard {
+        return Err(Error::Config(format!(
+            "leaf {id}: partition.reshard needs dt_scope \"shard\" (spec/partitioning.md §6.2)"
+        )));
+    }
+    let Structure::BlockDiagonal { ncells, n } = x.cells else {
+        return Err(Error::Config(format!(
+            "leaf {id}: dt_scope {scope:?} needs a leaf of pointwise operators over cells \
+             (block_diagonal storage; spec/partitioning.md §2.1)"
+        )));
+    };
+    if x.needs.adjoint {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: the adjoint of a dt_scope {scope:?} leaf arrives with M4 (spec/partitioning.md §11)"
+        )));
+    }
+    if x.binds.iter().any(|b| b.1 == BindKind::Leaf) {
+        return Err(Error::Config(format!(
+            "leaf {id}: dt_scope {scope:?} with a bind_dt \"leaf\" parameter (spec/partitioning.md §2.1)"
+        )));
+    }
+    // Per-species tolerances and domain: equal over a species' cells.
+    let mut abstol = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = x.tol.abstol[i * ncells];
+        if (0..ncells).any(|c| x.tol.abstol[i * ncells + c].to_bits() != a.to_bits()) {
+            return Err(Error::Config(format!(
+                "leaf {id}: dt_scope {scope:?} needs abstol equal over each species' cells"
+            )));
+        }
+        abstol.push(a);
+    }
+    let domain = match x.domain {
+        None => None,
+        Some(d) => {
+            let mut species = Vec::new();
+            for i in 0..n {
+                let listed = (0..ncells)
+                    .filter(|c| d.dofs.binary_search(&(i * ncells + c)).is_ok())
+                    .count();
+                if listed == ncells {
+                    species.push(i);
+                } else if listed != 0 {
+                    return Err(Error::Config(format!(
+                        "leaf {id}: dt_scope {scope:?} needs domain.nonnegative to list whole species"
+                    )));
+                }
+            }
+            Some((species, d.clip, d.check_stages))
+        }
+    };
+    let nshards = num("shards").unwrap_or(1) as usize;
+    // Under `cell` the lanes are a lane pool's (spec/partitioning.md §3.2;
+    // 8 when the plan gives none); under `shard` a shard's cells are
+    // evaluated `lanes` at a time.
+    let capacity = match kind {
+        ScopeKind::Cell => num("lanes").map_or(8, |l| l as usize).min(ncells),
+        ScopeKind::Shard => {
+            let largest = ncells.div_ceil(nshards.max(1));
+            num("lanes").map_or(largest, |l| l as usize).min(largest)
+        }
+    }
+    .max(1);
+    let species: Vec<usize> = (0..n).map(|i| x.dofs[i * ncells]).collect();
+    let mut sources = Vec::with_capacity(x.ops.len());
+    for o in x.ops {
+        let planned = o
+            .as_any()
+            .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>());
+        sources.push(match planned {
+            Some(p) => UnitSource::Lanes(Arc::new(
+                crate::lanes::LaneOps::new(p, &species, capacity)
+                    .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?,
+            )),
+            None => UnitSource::Whole,
+        });
+    }
+    let template = Template {
+        alg: x.alg.to_string(),
+        method: x.method.clone(),
+        dt_mode: x.dt_mode,
+        abstol,
+        reltol: x.tol.reltol,
+        controller: x.controller.clone(),
+        dt0: x.dt0,
+        dtmin: x.dtmin,
+        dtmax: x.dtmax,
+        maxiters: x.maxiters,
+        domain,
+        imex_implicit: x.imex_implicit.to_vec(),
+        dense: x.dense,
+        ops: x.ops.to_vec(),
+        sources,
+    };
+    Ok(Some(Arc::new(ScopePlan::new(
+        kind,
+        ncells,
+        n,
+        nshards,
+        reshard.map(|k| k as usize),
+        capacity,
+        template,
+    ))))
 }
 
 /// The structure of a leaf's state vector (operator-interface.md §2, §8.3)
@@ -758,12 +1024,8 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
         Some(o) => return Err(Error::Config(format!("leaf {id}: controller {o:?}"))),
     };
     match c.dt_scope.as_deref() {
-        None | Some("auto") | Some("global") => {}
-        Some(o) => {
-            return Err(Error::Unimplemented(format!(
-                "leaf {id}: dt_scope {o:?} arrives at M3; M1 runs dt_scope global"
-            )))
-        }
+        None | Some("auto") | Some("global") | Some("cell") | Some("shard") => {}
+        Some(o) => return Err(Error::Config(format!("leaf {id}: dt_scope {o:?}"))),
     }
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
@@ -793,6 +1055,24 @@ pub enum AdjRecord<T> {
         t: f64,
         dt: f64,
         mask: Vec<u8>,
+    },
+    /// A `solve` invocation (spec/adjoint.md §4.6): the model state before
+    /// it, its converged unknowns and active set, the recover actions.
+    Solve {
+        solve: usize,
+        u_before: Vec<f64>,
+        t: f64,
+        z: Vec<f64>,
+        active: std::collections::BTreeMap<String, crate::tape::ActiveSet>,
+        recover: Vec<String>,
+    },
+    /// An index-1 DAE's consistent initialization (spec/adjoint.md §5.10):
+    /// the model state before it and the initialized unknowns.
+    DaeInit {
+        leaf: usize,
+        u_before: Vec<f64>,
+        t: f64,
+        z: Vec<f64>,
     },
 }
 
@@ -871,6 +1151,54 @@ impl<'a, T: Scalar> Exec<'a, T> {
             SNode::Leaf { id, idx } => {
                 let path = self.path(id);
                 let leaf = &self.sched.leaves[*idx];
+                // An index-1 DAE starts every invocation from a consistent z
+                // (spec/methods.md §14.4).
+                if let Some(d) = &leaf.dae {
+                    let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+                    let warm: Vec<f64> = d.info.dofs.iter().map(|&j| uf[j]).collect();
+                    let r = Residual {
+                        ops: &d.ops,
+                        dofs: &d.info.dofs,
+                        u: &uf,
+                        t: t0,
+                    };
+                    let o = run_solve(
+                        &r, &d.info, self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                    )?;
+                    if !o.ok {
+                        return Err(Error::Run(format!(
+                            "leaf {}: the consistent initialization did not converge at t = {t0} (InitialFailure)",
+                            leaf.id
+                        )));
+                    }
+                    let mut z = o.z;
+                    if self.replay.is_some() {
+                        if let Some(adj) = &mut self.adj {
+                            // Its reverse is a §4.6 solve at the invocation's
+                            // start, after the leaf's steps (spec/adjoint.md
+                            // §5.10, D127).
+                            adj.push(AdjRecord::DaeInit {
+                                leaf: *idx,
+                                u_before: uf.clone(),
+                                t: t0,
+                                z: z.clone(),
+                            });
+                        } else if self.tight_newton {
+                            let nz = z.len();
+                            z = crate::algebraic::replay_held(
+                                &r,
+                                &d.info,
+                                &z,
+                                self.p,
+                                &vec![false; nz],
+                                &vec![false; nz],
+                            )?;
+                        }
+                    }
+                    for (&j, &v) in d.info.dofs.iter().zip(&z) {
+                        u[j] = T::from_f64(v);
+                    }
+                }
                 let rec = self.recorded(&path)?;
                 // Replay takes the recorded steps and reproduces the recorded
                 // rejected count, which leaves no other trace (spec/tape.md §2).
@@ -917,6 +1245,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     replay,
                     record_stages: self.adj.is_some(),
                     tight_newton: self.tight_newton,
+                    macro_step: self.macro_index,
                 };
                 let out = leaf.invoke(u, &mut self.persist[*idx], &call)?;
                 self.rhs_calls += out.rhs_calls;
@@ -931,8 +1260,23 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     rejected: replayed_rejected.unwrap_or(out.rejected),
                     retcode: out.retcode,
                     clips: out.clips.clone(),
+                    cells: match &out.units {
+                        Some(crate::leaf::UnitOutcome::Cells(c)) => Some(c.clone()),
+                        _ => None,
+                    },
+                    shards: match &out.units {
+                        Some(crate::leaf::UnitOutcome::Shards(s)) => Some(s.clone()),
+                        _ => None,
+                    },
                 });
                 if out.retcode != Retcode::Success {
+                    // Under `dt_scope` `cell` or `shard`, the unit that failed
+                    // and why its operators did (spec/partitioning.md §2.3).
+                    let unit = out
+                        .failure
+                        .as_ref()
+                        .map(|f| format!(", at {f}"))
+                        .unwrap_or_default();
                     // Why an operator's evaluation failed, when one did.
                     let faults: String = leaf
                         .ops
@@ -940,7 +1284,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
                         .collect();
                     return Err(Error::Run(format!(
-                        "leaf {} ({}) returned {:?} at {path}{faults}",
+                        "leaf {} ({}) returned {:?} at {path}{unit}{faults}",
                         leaf.id, leaf.alg, out.retcode
                     )));
                 }
@@ -992,6 +1336,104 @@ impl<'a, T: Scalar> Exec<'a, T> {
             SNode::Sequence { children, .. } => {
                 for c in children {
                     self.exec(c, u, t0, t1, false)?;
+                }
+            }
+            SNode::Solve { id, idx } => {
+                let path = self.path(id);
+                let s = &self.sched.solves[*idx];
+                let z = match self.recorded(&path)? {
+                    // Replay: the recorded converged unknowns, bit for bit, on
+                    // the replay for the reverse pass; at perturbed inputs the
+                    // recorded active set held and the free rows converged
+                    // to roundoff (spec/adjoint.md §4.6, §7.2; D127).
+                    Some(TapeRecord::Solve {
+                        z, active, recover, ..
+                    }) => {
+                        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+                        if let Some(adj) = &mut self.adj {
+                            adj.push(AdjRecord::Solve {
+                                solve: *idx,
+                                u_before: uf,
+                                t: t0,
+                                z: z.clone(),
+                                active: active.clone(),
+                                recover: recover.clone(),
+                            });
+                            z.clone()
+                        } else if self.tight_newton {
+                            let (held, up) = crate::algebraic::held_set(&s.info, active);
+                            let (pp, _) = crate::algebraic::recorded_scaling(
+                                &s.method, recover, &s.pnames, self.p,
+                            );
+                            let r = Residual {
+                                ops: &s.ops,
+                                dofs: &s.info.dofs,
+                                u: &uf,
+                                t: t0,
+                            };
+                            crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
+                        } else {
+                            z.clone()
+                        }
+                    }
+                    Some(_) => {
+                        return Err(Error::Run(format!("replay: {path} is not a solve record")))
+                    }
+                    None => {
+                        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+                        let warm: Vec<f64> = if s.warm_initial {
+                            s.initial.clone()
+                        } else {
+                            s.info.dofs.iter().map(|&j| uf[j]).collect()
+                        };
+                        let r = Residual {
+                            ops: &s.ops,
+                            dofs: &s.info.dofs,
+                            u: &uf,
+                            t: t0,
+                        };
+                        let o = run_solve(
+                            &r, &s.info, self.p, &s.pnames, &s.method, &warm, &s.initial, id,
+                        )?;
+                        if !o.ok {
+                            return Err(Error::Run(format!(
+                                "solve node {id} ({path}) did not converge at t = {t0} (SolveFailure)"
+                            )));
+                        }
+                        let active = crate::algebraic::active_sets(&s.info, &o);
+                        self.tape_out.push(TapeRecord::Solve {
+                            path: path.clone(),
+                            t: t0,
+                            dt: delta,
+                            z: o.z.clone(),
+                            iterations: o.iterations,
+                            recover: o.recover.clone(),
+                            active,
+                        });
+                        o.z
+                    }
+                };
+                if self.replay.is_some() {
+                    if let Some(TapeRecord::Solve {
+                        iterations,
+                        recover,
+                        active,
+                        ..
+                    }) = self.recorded(&path)?
+                    {
+                        self.tape_out.push(TapeRecord::Solve {
+                            path: path.clone(),
+                            t: t0,
+                            dt: delta,
+                            z: z.clone(),
+                            iterations: *iterations,
+                            recover: recover.clone(),
+                            active: active.clone(),
+                        });
+                    }
+                }
+                for (&j, &v) in s.info.dofs.iter().zip(&z) {
+                    u[j] = T::from_f64(v);
                 }
             }
             SNode::Strang { children, .. } => {
@@ -1435,6 +1877,61 @@ impl<T: Scalar> RunSpec<T> {
             wrt_u0,
             wrt_p,
         })
+    }
+
+    /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
+    /// integrates its units on (spec/partitioning.md §4, D99): a run-time
+    /// option, which changes no result. Default 1.
+    pub fn set_threads(&self, threads: usize) {
+        for l in &self.schedule.leaves {
+            if let Some(sc) = &l.scope {
+                sc.threads
+                    .store(threads.max(1), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Tests only: make a `dt_scope` `cell` or `shard` leaf panic in the
+    /// executor lane that takes unit `unit`, or, with `in_serve`, in its lane
+    /// pool while serving an evaluation of cell `unit`.
+    #[doc(hidden)]
+    pub fn set_test_panic(&self, unit: Option<usize>, in_serve: bool) {
+        for l in &self.schedule.leaves {
+            if let Some(sc) = &l.scope {
+                sc.test_panic_unit.store(
+                    unit.unwrap_or(usize::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                sc.test_panic_in_serve
+                    .store(in_serve, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Tests only: make the integration of unit `unit` of a `dt_scope`
+    /// `cell` or `shard` leaf return an error.
+    #[doc(hidden)]
+    pub fn set_test_error(&self, unit: Option<usize>) {
+        for l in &self.schedule.leaves {
+            if let Some(sc) = &l.scope {
+                sc.test_error_unit.store(
+                    unit.unwrap_or(usize::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// Tests only: evaluate the units of `dt_scope` `cell` and `shard`
+    /// leaves over the whole model state instead of through lane programs,
+    /// the oracle of spec/partitioning.md §9.3.
+    pub fn set_whole_state_units(&self, whole: bool) {
+        for l in &self.schedule.leaves {
+            if let Some(sc) = &l.scope {
+                sc.whole_state
+                    .store(whole, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     /// The initial state in `T`.

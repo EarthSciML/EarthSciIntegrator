@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The esm version a derived document declares (§6.1).
-pub const ESM_VERSION: &str = "1.3.0";
+pub const ESM_VERSION: &str = "2.6.0";
 
 /// The model the Jacobian document adds for its band fields (§6.2), and the
 /// top-level component name a model may not use (§6.1.4). EarthSciASTDiff's
@@ -206,6 +206,7 @@ fn tree(
     live: &BTreeSet<String>,
     forcing: &BTreeSet<String>,
     rhs: &dyn Fn(usize, &str) -> Value,
+    zrhs: &BTreeMap<String, Value>,
 ) -> Tree {
     let flat = &info.flat;
     let mut tree = Tree::default();
@@ -247,6 +248,14 @@ fn tree(
                 json!({"lhs": expr_json(&eq.lhs), "rhs": expr_json(&eq.rhs)}),
             );
         }
+    }
+    // §6.1.2: each solved unknown's state equation, after the flattened
+    // model's equations and before the `ic` equations, in code-point order:
+    // its residual in its solving operator's residual document (§6.4), zero
+    // elsewhere.
+    for z in &info.solved {
+        let r = zrhs.get(z).cloned().unwrap_or_else(|| zero(info, z));
+        tree.push(z, json!({"lhs": d_of(z), "rhs": r}));
     }
     for (x, e) in &flat.field_ics {
         tree.push(x, ic_equation(x, e));
@@ -365,13 +374,17 @@ pub fn domain_json(domain: &Domain) -> Result<Option<Value>> {
 /// The right-hand-side document of an operator named `name` whose terms are
 /// `terms` (§6.1). Also the document of a single term (§5.2.2).
 pub fn rhs_document(info: &ModelInfo, name: &str, terms: &[&Term]) -> Value {
-    term_document(info, name, terms, false)
+    term_document(info, name, terms, false, &BTreeSet::new())
 }
 
 /// The component of the probe document's new states (§5.2.2): the name
 /// §6.1.4 reserves for the Jacobian document, so no name of the model can
 /// clash with them.
 pub const PROBE_COMPONENT: &str = JACOBIAN_MODEL;
+
+/// The model of the frozen documents' frozen states (spec/plan.md §6.5),
+/// reserved as `JacobianEval` is (§6.1.4).
+pub const FROZEN_COMPONENT: &str = "FrozenEval";
 
 /// The probe document's new state for the term at position `k` (0-based)
 /// of the slice passed to [`probe_document`]: `JacobianEval.term_<k+1>`.
@@ -391,19 +404,167 @@ pub fn probe_state(k: usize) -> String {
 /// are carried as in every derived document (§6.1.5).
 pub fn probe_document(info: &ModelInfo, terms: &[Term]) -> Value {
     let terms: Vec<&Term> = terms.iter().collect();
-    term_document(info, "probe", &terms, true)
+    term_document(info, "probe", &terms, true, &BTreeSet::new())
+}
+
+/// §5.2.2's argument probe: the probe document of `terms`
+/// ([`probe_document`]) in which every variable of `args` is instead a
+/// state of its own shape with the zero right-hand side: its definition (an
+/// observed's equation) and its data rule (a data-fed parameter's) are
+/// dropped. Its bands with row `probe_state(k)` and column in `args` are
+/// the `k`-th term's argument bands (D105).
+pub fn argument_probe_document(
+    info: &ModelInfo,
+    terms: &[&Term],
+    args: &BTreeSet<String>,
+) -> Value {
+    term_document(info, "probe", terms, true, args)
+}
+
+/// Every name in a binding of an operator reference that term `t`'s
+/// expression holds, or that the definition of an observed `t` reads holds,
+/// transitively, that is not a state (§5.2.2, D105).
+pub fn reference_arguments(info: &ModelInfo, t: &Term) -> BTreeSet<String> {
+    fn walk(v: &Value, info: &ModelInfo, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("op").and_then(Value::as_str) == Some("apply_operator") {
+                    if let Some(Value::Object(bs)) = o.get("bindings") {
+                        for b in bs.values() {
+                            crate::model::collect_strings(b, &mut |s| {
+                                if !info.is_state(s) {
+                                    out.insert(s.to_string());
+                                }
+                            });
+                        }
+                    }
+                }
+                for x in o.values() {
+                    walk(x, info, out);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x, info, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(&expr_json(&t.expr), info, &mut out);
+    for o in live_observeds(info, &t.names) {
+        if let Some(d) = info.observed_defs.get(&o) {
+            walk(&expr_json(d), info, &mut out);
+        }
+    }
+    out
+}
+
+/// The variables term `t` reads as operator-reference arguments (§5.2.2,
+/// D105): every name of [`reference_arguments`] that is an observed or a
+/// parameter with a declared shape that has a dimension on a horizontal or
+/// the vertical axis or on a declared face set. (A dimension on any other
+/// index set reaches nothing, §5.2.3, so an array with only such
+/// dimensions is never differentiated.)
+pub fn argument_variables(
+    info: &ModelInfo,
+    axes: &crate::axes::Axes,
+    t: &Term,
+) -> BTreeSet<String> {
+    reference_arguments(info, t)
+        .into_iter()
+        .filter(|s| {
+            (info.is_observed(s) || info.is_parameter(s))
+                && info.array_shapes.get(s).is_some_and(|sh| {
+                    sh.iter()
+                        .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)
+                })
+        })
+        .collect()
+}
+
+/// The plan report's `unshaped_argument` warnings (§5.2.2): one per
+/// observed, in code-point order, that some term passes to an operator
+/// reference ([`reference_arguments`]) and that is declared with no `shape`
+/// key. Such an observed may be an array by esm-spec §4.3.4's inference,
+/// which neither EarthSciAST binding performs when it flattens, so it is
+/// never an argument variable and its term's argument bands miss it. The
+/// same list as Julia's.
+pub fn unshaped_argument_warnings(info: &ModelInfo, terms: &[Term]) -> Vec<Value> {
+    let mut names = BTreeSet::new();
+    for t in terms {
+        for v in reference_arguments(info, t) {
+            if info
+                .flat
+                .observed_variables
+                .get(&v)
+                .is_some_and(|o| o.shape.is_none())
+            {
+                names.insert(v);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|v| {
+            json!({
+                "code": "unshaped_argument",
+                "variable": v,
+                "message": format!(
+                    "observed {v} is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Whether the serialized left-hand side `lhs` defines `v` (`v`,
+/// `index(v, …)`, or either inside a `faq`).
+fn wire_defines(lhs: &Value, v: &str) -> bool {
+    let lhs = match lhs {
+        Value::Object(o) if o.get("op").and_then(Value::as_str) == Some("faq") => {
+            o.get("expr").unwrap_or(lhs)
+        }
+        _ => lhs,
+    };
+    match lhs {
+        Value::String(s) => s == v,
+        Value::Object(o) => {
+            o.get("op").and_then(Value::as_str) == Some("index")
+                && o.get("args")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    == Some(v)
+        }
+        _ => false,
+    }
 }
 
 /// [`rhs_document`] (`probe` false) or [`probe_document`] (`probe` true) of
-/// `terms`, so the two documents are built by the same code.
-fn term_document(info: &ModelInfo, name: &str, terms: &[&Term], probe: bool) -> Value {
+/// `terms`, so the two documents are built by the same code; with `args`,
+/// the argument probe ([`argument_probe_document`]).
+fn term_document(
+    info: &ModelInfo,
+    name: &str,
+    terms: &[&Term],
+    probe: bool,
+    args: &BTreeSet<String>,
+) -> Value {
     let mut by_eq: BTreeMap<usize, Vec<&Term>> = BTreeMap::new();
     let mut names = BTreeSet::new();
     for t in terms {
         by_eq.entry(t.equation).or_default().push(t);
         names.extend(t.names.iter().cloned());
     }
-    let live = live_observeds(info, &names);
+    // §6.1.1: the observeds the terms reference and those every `ic`
+    // equation (all are written) references, with their definitions'.
+    let mut live_roots = names.clone();
+    for (_, e) in &info.flat.field_ics {
+        live_roots.extend(info.names_in(e));
+    }
+    let live = live_observeds(info, &live_roots);
     let forcing = forcing_of(info, &names);
     let rhs = |i: usize, x: &str| {
         let ts = match by_eq.get(&i) {
@@ -412,7 +573,7 @@ fn term_document(info: &ModelInfo, name: &str, terms: &[&Term], probe: bool) -> 
         };
         state_rhs(info, i, x, ts)
     };
-    let mut tree = tree(info, &live, &forcing, &rhs);
+    let mut tree = tree(info, &live, &forcing, &rhs, &BTreeMap::new());
     if probe {
         for (k, t) in terms.iter().enumerate() {
             let x = probe_state(k);
@@ -423,6 +584,18 @@ fn term_document(info: &ModelInfo, name: &str, terms: &[&Term], probe: bool) -> 
             for (_, e) in info.flat.field_ics.iter().filter(|(s, _)| *s == t.variable) {
                 tree.push(&x, ic_equation(&x, e));
             }
+        }
+        for v in args {
+            let shape = &info.array_shapes[v];
+            tree.declare(v, json!({"type": "unknown", "shape": shape}));
+            let c = tree.at(component_of(v));
+            c.equations.retain(|eq| !wire_defines(&eq["lhs"], v));
+            let region: Vec<Value> = shape
+                .iter()
+                .map(|s| json!([1, info.index_sets[s]]))
+                .collect();
+            let rhs = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
+            c.equations.push(json!({"lhs": d_of(v), "rhs": rhs}));
         }
     }
     let mut models = tree.to_json();
@@ -469,6 +642,34 @@ pub fn jacobian_document(sv: &SysView, entries: &[JacEntry]) -> Result<Value> {
     models.values_mut().for_each(drop_ic);
     default_states(models)?;
     Ok(doc)
+}
+
+/// §6.6: EarthSciASTDiff's `vjp` product on the parameters axis of the view
+/// `sv` (a residual or frozen residual document), written as §6.2 writes
+/// the Jacobian document (no `ic` equations, every state a `default`), and
+/// its inputs and outputs for the plan entry (`lam`, `vjp`).
+pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
+    let msg =
+        |e: earthsci_astdiff::BandError| PlanError::Internal(format!("vjp_document: {}", e.0));
+    let entries =
+        earthsci_astdiff::jacobian_bands_view(sv, earthsci_astdiff::Wrt::Parameters, None)
+            .map_err(msg)?;
+    let (mut doc, io) = earthsci_astdiff::vjp_document(
+        sv,
+        &entries,
+        earthsci_astdiff::Wrt::Parameters,
+        &earthsci_astdiff::ProductOptions::default(),
+    )
+    .map_err(msg)?;
+    let Some(Value::Object(models)) = doc.get_mut("models") else {
+        return Err(PlanError::Internal("vjp_document wrote no models".into()));
+    };
+    models.values_mut().for_each(drop_ic);
+    default_states(models)?;
+    let map = |m: &earthsci_astdiff::IoMap| -> Value {
+        Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+    };
+    Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
 }
 
 /// Gives every state of `models` without a `default` the `default` `1.0`
@@ -536,6 +737,71 @@ fn drop_ic(model: &mut Value) {
     if let Some(Value::Object(subs)) = model.get_mut("subsystems") {
         subs.values_mut().for_each(drop_ic);
     }
+}
+
+/// The document of no terms whose solved unknowns' equations are `zrhs`
+/// (zero for the others), with the new `JacobianEval` states `extra`
+/// (`(name, declaration, right-hand side)`), keeping the observeds that
+/// `refs` reach: §6.4's residual document, or §5.9.4's residual probe.
+fn solved_document(
+    info: &ModelInfo,
+    name: &str,
+    zrhs: &BTreeMap<String, Value>,
+    extra: &[(String, Value, Value)],
+    refs: &BTreeSet<String>,
+) -> Value {
+    let live = live_observeds(info, refs);
+    let forcing = forcing_of(info, refs);
+    let rhs = |i: usize, x: &str| state_rhs(info, i, x, &[]);
+    let mut tree = tree(info, &live, &forcing, &rhs, zrhs);
+    for (x, decl, r) in extra {
+        tree.declare(x, decl.clone());
+        tree.push(x, json!({"lhs": d_of(x), "rhs": r}));
+    }
+    let mut models = tree.to_json();
+    info.operators
+        .attach_operators(&mut models)
+        .expect("every reference resolves against the merged registry");
+    document(info, name, models, data_sources_stub(info, &forcing))
+}
+
+/// §6.4: the residual document of algebraic operator `op`.
+pub fn residual_document(
+    info: &ModelInfo,
+    name: &str,
+    op: &crate::operators::Operator,
+    at: &str,
+) -> Result<Value> {
+    let mut zrhs = BTreeMap::new();
+    let mut refs = BTreeSet::new();
+    for (r, z) in op.residuals.iter().zip(&op.pairing) {
+        zrhs.insert(
+            z.clone(),
+            crate::algebraic::residual_rhs(info, r, &info.shapes[z], at)?,
+        );
+        refs.extend(r.refs.iter().cloned());
+    }
+    Ok(solved_document(info, name, &zrhs, &[], &refs))
+}
+
+/// §6.5: the frozen residual document of operator `name`, with the frozen
+/// states `extra`, keeping the observeds `refs` reach.
+pub fn frozen_residual_document(
+    info: &ModelInfo,
+    name: &str,
+    extra: &[(String, Value, Value)],
+    refs: &BTreeSet<String>,
+) -> Value {
+    solved_document(info, name, &BTreeMap::new(), extra, refs)
+}
+
+/// §5.9.4: the residual probe with the states `extra`.
+pub fn residual_probe_document(
+    info: &ModelInfo,
+    extra: &[(String, Value, Value)],
+    refs: &BTreeSet<String>,
+) -> Value {
+    solved_document(info, "probe", &BTreeMap::new(), extra, refs)
 }
 
 #[cfg(test)]
@@ -631,6 +897,83 @@ mod tests {
         assert_eq!(
             m["variables"]["s"],
             json!({"type": "unknown", "shape": ["cell"]})
+        );
+    }
+
+    /// §5.2.2: an observed declared with no `shape` key that a term passes
+    /// to an operator reference, directly or through an observed's
+    /// definition, is no argument variable and gets one `unshaped_argument`
+    /// warning; one declared with `"shape": []`, a parameter, a shaped
+    /// observed and an unshaped observed read but not passed get none. The
+    /// shaped observed is an argument variable. Julia's test checks the same
+    /// model.
+    #[test]
+    fn unshaped_arguments_warn() {
+        let dir = std::env::temp_dir().join(format!("esi-unshaped-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let i = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let pick = |f: &str, a: Value| {
+            json!({"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                   "expr": {"op": "apply_operator", "args": [], "name": "pick", "bindings": {"F": f, "a": a}}})
+        };
+        let main = json!({"esm": "2.4.0", "metadata": {"name": "main"},
+        "index_sets": {"cell": {"kind": "interval", "size": 3}},
+        "models": {"M": {
+            "operators": {"pick": {"params": ["F", "a"], "body": {"op": "*", "args": ["a", i("F")]}}},
+            "variables": {
+                "x": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "w": {"type": "parameter", "shape": ["cell"], "default": [0.5, 1.5, 2.5]},
+                "q": {"type": "parameter", "default": 2.0},
+                "g": {"type": "unknown"},
+                "g2": {"type": "unknown"},
+                "k": {"type": "unknown"},
+                "h": {"type": "unknown", "shape": []},
+                "s": {"type": "unknown", "shape": ["cell"]},
+                "r": {"type": "unknown", "shape": ["cell"]},
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {"op": "+", "args": [
+                    pick("g", json!("h")),
+                    pick("s", json!("q")),
+                    {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                     "expr": {"op": "*", "args": [-1, "k", i("r"), i("x")]}},
+                ]}},
+                {"lhs": "g", "rhs": {"op": "*", "args": [2, "w"]}},
+                {"lhs": "g2", "rhs": {"op": "*", "args": [3, "w"]}},
+                {"lhs": "k", "rhs": {"op": "*", "args": [4, "q"]}},
+                {"lhs": "h", "rhs": {"op": "*", "args": [2, "q"]}},
+                {"lhs": "s", "rhs": {"op": "*", "args": [2, "w"]}},
+                {"lhs": "r", "rhs": pick("g2", json!(1))},
+            ],
+        }}});
+        std::fs::write(dir.join("main.esm"), main.to_string()).unwrap();
+        let run = json!({"esm_integrator": crate::runconfig::SPEC_VERSION, "model": "main.esm", "time": {"start": 0, "duration": 1}, "schedule": "auto"});
+        std::fs::write(dir.join("run.json"), run.to_string()).unwrap();
+        let rc = crate::runconfig::read(&dir.join("run.json")).unwrap();
+        let info = crate::model::read(&rc).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let axes = crate::axes::resolve(&rc, &info).unwrap();
+        let ts = crate::terms::terms(&info).unwrap();
+        assert_eq!(ts.len(), 3);
+        let args: Vec<BTreeSet<String>> = ts
+            .iter()
+            .map(|t| argument_variables(&info, &axes, t))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                BTreeSet::new(),
+                BTreeSet::from(["M.s".to_string()]),
+                BTreeSet::new()
+            ]
+        );
+        let w = unshaped_argument_warnings(&info, &ts);
+        let names: Vec<&str> = w.iter().map(|x| x["variable"].as_str().unwrap()).collect();
+        assert_eq!(names, ["M.g", "M.g2"]);
+        assert_eq!(w[0]["code"], "unshaped_argument");
+        assert_eq!(
+            w[0]["message"],
+            "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
         );
     }
 

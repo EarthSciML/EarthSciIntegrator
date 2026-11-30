@@ -279,6 +279,7 @@ impl Implicit {
             nf: 0,
             newton_iters: 0,
             newton_solves: 0,
+            mass: None,
         })
     }
 
@@ -297,7 +298,7 @@ impl Implicit {
     ) -> Option<f64> {
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
-        w.w.shifted_negation(&w.jac, T::from_f64(sigma));
+        w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
         w.lu.factor(&w.w).then_some(sigma)
     }
 
@@ -307,7 +308,11 @@ impl Implicit {
     /// adjoint linearizes at (SDIRK: `Z_i = τ_i + γ z_i`, with `Z_1 = u_n` for
     /// an explicit first stage; θ-method and IMEX Euler: `[u_n, u_{n+1}]`)
     /// and `w.z` the stage unknowns (linearized IMEX Euler: `[Δ]`).
-    /// `norm(e, u_a, u_b)` is §7's norm; the error is formed when `want_err`.
+    /// `norm(e, u_a, u_b)` is §7's norm of the error estimate, formed when
+    /// `want_err`; `increment_norm` is the same norm of the Newton
+    /// increments (§5.2). They are separate so that a caller can tell the
+    /// norm the step is accepted or rejected on from the others
+    /// (spec/partitioning.md §6.2).
     #[allow(clippy::too_many_arguments)]
     pub fn step<T: Scalar>(
         &self,
@@ -320,6 +325,7 @@ impl Implicit {
         mode: NewtonMode,
         want_err: bool,
         norm: &mut NormFn<'_, T>,
+        increment_norm: &mut NormFn<'_, T>,
     ) -> ImplicitOutcome {
         let n = un.len();
         let hh = T::from_f64(h);
@@ -374,7 +380,7 @@ impl Implicit {
                         w,
                         f,
                         Part::All,
-                        norm,
+                        increment_norm,
                         un,
                         *gamma,
                         sigma,
@@ -411,6 +417,14 @@ impl Implicit {
                                 let coef = T::from_f64(bti);
                                 for j in 0..n {
                                     w.r[j] += coef * w.z[i][j];
+                                }
+                            }
+                        }
+                        // With a mass mask, e = (M − hγJ)⁻¹ M e_raw (§14.3).
+                        if let Some(m) = &w.mass {
+                            for (x, &a) in w.r.iter_mut().zip(m.iter()) {
+                                if a {
+                                    *x = T::zero();
                                 }
                             }
                         }
@@ -475,7 +489,7 @@ impl Implicit {
                     w,
                     f,
                     Part::All,
-                    norm,
+                    increment_norm,
                     un,
                     th,
                     sigma,
@@ -540,7 +554,7 @@ impl Implicit {
                     w,
                     f,
                     Part::Implicit,
-                    norm,
+                    increment_norm,
                     un,
                     1.0,
                     sigma,
@@ -597,8 +611,14 @@ fn newton<T: Scalar>(
         f(part, &mut w.fs, &w.ustep, ts);
         w.nf += 1;
         w.newton_iters += 1;
+        // M z: dropped on an algebraic row (spec/methods.md §14.3).
         for j in 0..n {
-            w.r[j] = (hh * w.fs[j] - w.zc[j]) * sg;
+            let zj = if w.mass.as_ref().is_some_and(|m| m[j]) {
+                T::zero()
+            } else {
+                w.zc[j]
+            };
+            w.r[j] = (hh * w.fs[j] - zj) * sg;
         }
         w.lu.solve(&mut w.r);
         for j in 0..n {
@@ -661,6 +681,8 @@ fn newton<T: Scalar>(
 /// Workspace and outputs of an implicit step.
 #[derive(Debug, Clone)]
 pub struct ImplicitWork<T> {
+    /// An index-1 DAE's algebraic rows (spec/methods.md §14.3), else `None`.
+    pub mass: Option<Vec<bool>>,
     /// Stage states (see [`Implicit::step`]).
     pub y: Vec<Vec<T>>,
     /// Stage unknowns `z_i`.
@@ -733,6 +755,7 @@ mod tests {
                 NewtonMode::Fixed,
                 false,
                 &mut norm,
+                &mut { norm },
             );
             assert_eq!(o, ImplicitOutcome::Done(None));
             u.copy_from_slice(&w.unew);
@@ -783,6 +806,7 @@ mod tests {
             h,
             NewtonMode::Adaptive,
             true,
+            &mut { nrm },
             &mut nrm,
         );
         let ImplicitForm::Sdirk {
@@ -824,6 +848,7 @@ mod tests {
             h,
             NewtonMode::Fixed,
             false,
+            &mut { nrm },
             &mut nrm,
         );
         assert_eq!(o, ImplicitOutcome::Singular);
@@ -841,6 +866,7 @@ mod tests {
             1.0,
             NewtonMode::Fixed,
             false,
+            &mut { nrm },
             &mut nrm,
         );
         assert_eq!(o, ImplicitOutcome::NewtonFailure);

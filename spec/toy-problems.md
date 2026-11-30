@@ -1,6 +1,6 @@
 # Toy problems and the M1 conformance cases
 
-**Status:** M1 draft, 2026-10-23; §4 (the `.esm` versions and the M2 end-to-end cases) added 2026-10-25. Normative for both implementations.
+**Status:** M1 draft, 2026-10-23; §4 (the `.esm` versions and the M2 end-to-end cases) added 2026-10-25; §5 (reseact-shaped problems for partitioning, M3) added 2026-11-24. Normative for both implementations.
 
 M1's gate (architecture §14) is conformance tiers 2 and 3 on toy problems. The problems are written by hand in each language behind the operator interface ([`operator-interface.md`](operator-interface.md)), not compiled from `.esm` documents (D53): at M1 Rust had no public reentrant right-hand side (U4, since released in EarthSciAST 0.5.0). `.esm` versions of the same problems join the suite at M2 (§4), planned and run end to end, and must give the same results.
 
@@ -64,6 +64,45 @@ A leaf and a map in sequence, with an exact discrete solution. It tests `map`, `
 - Operator `source`: $u' = a$.
 - Map operator `decay`: $u \leftarrow u\, e^{-r \Delta}$, with $\Delta$ the length of the map node's interval (spec/run-config.md §4.4).
 - With schedule `sequence[leaf source (ForwardEuler, dt "step"), map decay]` and macro step $\Delta$, the exact discrete solution is $u_{n+1} = (u_n + a\Delta)\, e^{-r\Delta}$.
+
+### 1.7 `cubic_roots` (M4b)
+
+An unbounded `solve` per cell with an exact answer. It tests `newton`, `ptc`, the diagonal pairing (spec/plan.md §5.9) and the residual document.
+
+- Unknown $z \in \mathbb{R}^4$ over index set `cell`, an algebraic unknown with `default` 0; parameter $c_i = i$.
+- Algebraic equation `0 ~ c - z - z^3` (elementwise), so $g = c - z - z^3$ and $\partial g_i/\partial z_i = -1 - 3z_i^2 < 0$.
+- Roots: $z = (0.6823278038280193,\ 1,\ 1.2134116627622296,\ 1.378796700129551)$.
+
+### 1.8 `box_lcp` (M4b)
+
+A bounded `solve` with both bounds active (D95). It tests the projected and semismooth methods, a referenced upper bound and the active set.
+
+- Unknown $z \in \mathbb{R}^2$ over index set `k`, `lb` 0, `ub` the parameter $z_{\max} = (0.25,\ 10)$ (a reference), `default` 0.
+- One array algebraic equation `0 ~ b - A z`, written as a `faq` over `k` with the product contracted over a second index, $b = (1, -2)$, $A = \begin{pmatrix} 2 & 1 \\ 1 & 2 \end{pmatrix}$, so its one residual block pairs with $z$ by a diagonal band whose column index is contracted (spec/plan.md §5.9.4).
+- Solution $z = (0.25,\ 0)$: $z_1$ at its upper bound with $g_1 = 0.5 \ge 0$, $z_2$ at its lower bound with $g_2 = -2.25 \le 0$; nondegenerate. Active set: `upper` [0], `lower` [1].
+- *Informative.* The same system written as two scalar unknowns and two scalar equations, each reading both, has two diagonal pairings that give different answers, and is refused (`solve_pairing_ambiguous`, spec/plan.md §5.9.6); it is the refusal fixture for that code.
+
+### 1.9 `phase_joint` (M4b)
+
+A joint bounded solve of an unbounded and a bounded unknown of different shapes, the form MOSAIC's Kelvin and MESA solves take when solved together (D120).
+
+- Index sets `cell` (2) and `salt` (2). Unknowns: water $w$ over `cell`, unbounded; solid $s$ over `cell` × `salt`, `lb` 0. Both `default` 0 except $w$, `default` 1.
+- Parameters: totals $T = \begin{pmatrix} 2 & 1 \\ 0.5 & 1 \end{pmatrix}$ (cell × salt), $K = (1, 10)$, $\kappa = 0.5$.
+- Algebraic equations: `0 ~ κ Σ_j (T_j - s_j) - w` over `cell`, and `0 ~ (T_j - s_j)/(K_j w) - 1` over `cell` × `salt` (the rate $S - 1$).
+- Solution: cell 1, $w = 1$, $s = (1, 0)$ (salt 1 saturated, salt 2 at $S = 0.1$); cell 2, $w = 0.75$, $s = (0, 0)$ ($S = (0.667, 0.133)$). The pairing is unique by extents: the `cell` residual with $w$, the `cell` × `salt` residual with $s$.
+
+### 1.10 `robertson_dae` (M4b)
+
+§1.3 as an index-1 DAE (D122): $y_3$ is an algebraic unknown and its equation is the conservation law `0 ~ 1 - y1 - y2 - y3`; $y_1$, $y_2$ keep §1.3's equations. A `coupled` node with `Rodas4`, `TRBDF2` or `Kvaerno4` integrates it; the reference is §1.3's solution, whose $y_1, y_2$ the DAE matches to the integration tolerance and whose $y_3$ it matches exactly up to the conservation law. Its initial state $y_3 = 0$ is consistent; a variant with the `default` of $y_3$ set to 0.5 tests the consistent initialization (§14.4 of spec/methods.md), which must return $y_3 = 0$ before the first step.
+
+### 1.11 `picard_roots` (M4b)
+
+A `picard` solve per cell, and `converged.rel_change`. It tests the frozen documents (spec/plan.md §6.5, D124).
+
+- Unknown $z \in \mathbb{R}^4$ over index set `cell`, an algebraic unknown with `default` 0; parameter $c_i = i/4$; observed $\nu = 1 + z^2$ (elementwise).
+- Algebraic equation `0 ~ c - ν z`, written with its unknown on the left (`ν z - c ~ 0`), so $g = c - z - z^3$.
+- Picard freezes $\nu$: its Jacobian is $-\nu$, and the iteration is $z \leftarrow c/(1 + z^2)$, which contracts at rate $2c z/(1+z^2)^2$ at the root, 0.64 in the slowest cell.
+- Roots: $z = (0.2367329038645632,\ 0.4238537990697833,\ 0.5673642266809228,\ 0.6823278038280195)$.
 
 ## 2. Cases
 
@@ -193,3 +232,38 @@ The runtimes' own tests add the check of spec/operator-interface.md §8.4.2 item
 - **Cases.** Interval $[0, 3600]$, `output.saveat` 600. `m2.data_points.tsit5`: one adaptive `Tsit5` leaf; `reference` at `rtol` 1e-12, `cross_language`. The runtimes' tests add a variant run with `N_STN` bound to 5 at load, which must be refused before the first step for the extent mismatch (spec/operator-interface.md §8.4.2 item 4).
 
 The Rust CSV reader this case needs arrived with EarthSciIO's document providers (spec/plan.md §10 item 19).
+
+## 5. reseact-shaped problems for partitioning (M3)
+
+M3's runtime cases (spec/partitioning.md §9) run small reseact-shaped problems with each `dt_scope` and check that results do not depend on how the work is divided. They have no M1 counterpart and no exact solution: their checks are `invariance` and `scope_agreement` (spec/partitioning.md §9.3), each implementation on its own, and `cross_language`.
+
+### 5.1 `reseact_mini`
+
+[`../tests/conformance/toys/reseact_mini.esm`](../tests/conformance/toys/reseact_mini.esm), esm 1.3.0, written with its data by [`make_data.py`](../tests/conformance/toys/make_data.py) (CI regenerates both and compares the document's text and the data's decoded values). Model `Mini`, `domain.temporal.reference_time` `2016-01-01T00:00:00Z`, index sets `lon` (6), `lat` (4), `lev` (5) and `rec` (2, a record axis), 120 cells, 360 DOFs; `solver.time_span` $[79200, 90000]$ (22:00 on 1 January to 01:00 on 2 January 2016).
+
+- States `NO2`, `NO`, `O3` over `[lon, lat, lev]`, defaults 10, 5 and 40.
+- A data-fed parameter `TS[rec, lon, lat]` (`default` 290) from source `Met`: `kind` `grid`, `url_template` `data/reseact_mini/met_{date:%Y%m%d}.nc`, hourly records, 24 per daily file, `metadata.esio_format` `"netcdf"`, file variable `TS(time, lon, lat)` with $T_{h,i,j} = 285 + 2i + 1.5j + 3 \sin(2\pi h/24)$ for hour $h$ from the origin and 1-based $i$, $j$. The observed `w` $= t/3600 - \lfloor t/3600 \rfloor$ blends the two records, as reseact's GEOS-FP fields are blended.
+- With 1-based cell indices $(i, j, k)$:
+  - photolysis $J = j_0 \max\big(0, \sin(\omega t + (\pi/3)(i - 1))\big)\,(1 - 0.15(k - 1))$, $j_0 = 10^{-2}$, $\omega = 2\pi/10800$: a sun that rises and sets at a different time in each longitude and weakens with level, so cells switch between day and night stiffness at different times;
+  - thermal rate $k_T = k_0 (1 + 0.01(T - 290))$, $k_0 = 4.4 \times 10^{-4}$, $T = T_1 + w (T_2 - T_1)$ the blend of `TS` at the cell's column;
+  - $r = J\,\mathrm{NO_2} - k_T\,\mathrm{NO}\,\mathrm{O_3}$; chemistry $\mathrm{NO_2}' = -r$, $\mathrm{NO}' = r + e_0 \max(0, 2 - k)$ (an NO source at the surface, $e_0 = 0.002$), $\mathrm{O_3}' = r - v_d\,\mathrm{O_3}$ ($v_d = 1.5 \times 10^{-5}$): pointwise;
+  - periodic first-order upwind advection along `lon`, $-(u/\Delta x)(X_{i} - X_{i-1})$ with cell 1 reading cell 6, $u = 10.5$, $\Delta x = 20000.5$: stencil;
+  - a column mean along `lev`, $k_{\text{mix}}(\bar X - X_k)$, $k_{\text{mix}} = 5 \times 10^{-4}$: column.
+
+  The three parts are summands of one equation per species, so a run config selects them by locality, as reseact.esm's own run config does: `transport` = stencil and column, `chemistry` = pointwise.
+
+### 5.2 Cases
+
+[`../tests/conformance/m3/cases.json`](../tests/conformance/m3/cases.json), generated by [`make_cases.py`](../tests/conformance/m3/make_cases.py). Every `reseact_mini` case runs $[79200, 90000]$ with the prototype's split: `step.dt` 300, `hit` `["forcing_refresh", "output"]`, `output.saveat` 1800; transport `SSPRK43` (`reltol` 1e-4, `abstol` 1e-6, `dt0` 15, `dt_scope` `global`), then chemistry (`reltol` 1e-4, `abstol` 1e-9, `dt0` 0.5, `domain.nonnegative` `"all"`, `on_violation` `"reject"`). The run crosses a daily file boundary at midnight and an epoch boundary every hour. Results are reported in the layout `Mini.NO2`, `Mini.NO`, `Mini.O3`.
+
+| id | chemistry | `dt_scope`, partition | checks |
+|---|---|---|---|
+| `m3.reseact_mini.global` | `Rosenbrock23`, `block_lu` without pivoting | `global`, 4 shards | `invariance` (shards 1–120, lanes 1–8, threads 1–4), `cross_language` |
+| `m3.reseact_mini.cell` | `Rosenbrock23` | `cell`, 4 shards, 8 lanes | `invariance`, `scope_agreement` with `m3.reseact_mini.global` at 1e-3, `cross_language` |
+| `m3.reseact_mini.global_trbdf2` | `TRBDF2` | `global`, 4 shards | `invariance`, `cross_language` |
+| `m3.reseact_mini.cell_trbdf2` | `TRBDF2` | `cell`, 4 shards, 8 lanes | `invariance`, `scope_agreement` with `m3.reseact_mini.global_trbdf2` at 1e-3, `cross_language` |
+| `m3.reseact_mini.shard` | `TRBDF2` | `shard`, 4 shards, `reshard` every 2 | `invariance` (lanes and threads only), `scope_agreement` with `m3.reseact_mini.global_trbdf2` at 1e-3, `cross_language` |
+
+`photostationary_cells` (§1.4, its `.esm` of §4.1) runs one `TRBDF2` leaf (`reltol` 1e-6, `abstol` 1e-9, 3 shards) on $[0, 3600]$ with `step.dt` 600 and output every 600 s, as `m3.photostationary_cells.global` and `m3.photostationary_cells.cell`; the second checks `scope_agreement` with the first at 1e-5. Its cells' photolysis is phase-shifted, so their step sequences differ under `cell`.
+
+`cross_language` uses `rtol` 1e-9 and `rtol_steps_differ` 1e-3 throughout. The `Rosenbrock23` cases need the time-derivative document (spec/plan.md §6.7), since the chemistry depends on $t$; the `TRBDF2` cases do not.

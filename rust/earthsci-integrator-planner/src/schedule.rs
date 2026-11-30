@@ -292,6 +292,9 @@ pub struct CheckContext<'a> {
     pub info: &'a ModelInfo,
     pub ops: &'a BTreeMap<String, Operator>,
     pub interval: Interval,
+    /// The operators that have `structure.block` (§5.4), for rule 19's
+    /// storage test.
+    pub blocks: &'a BTreeSet<String>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
@@ -302,6 +305,8 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_2(root, cx)?;
     rule_3(root, cx)?;
     rule_5(root, cx)?;
+    // Rule 19, then rule 18's checks that need no derivative (spec/plan.md §7.1).
+    crate::algebraic::check_schedule(root, cx.ops, cx.info)?;
     rule_6(root, cx)?;
     rule_7(root)?;
     rule_8(root)?;
@@ -310,6 +315,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     forcing_refresh_hit(cx)?;
     rule_13(root)?;
     rule_15(root, cx)?;
+    rule_19(root, cx)?;
     Ok(())
 }
 
@@ -359,22 +365,20 @@ fn check_step_limits(cx: &CheckContext) -> Result<()> {
 fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
         match n.kind {
-            Kind::Leaf { .. } => {
-                // §0.1, D94: both runtimes run dt_scope global only until M3.
-                let scope = n
-                    .value
-                    .get("control")
-                    .and_then(|c| c.get("dt_scope"))
-                    .and_then(Value::as_str);
-                if let Some(scope @ ("cell" | "shard")) = scope {
-                    return Err(refuse(
-                        codes::UNSUPPORTED_DT_SCOPE,
-                        ptr(&n.key_ptr("control"), "dt_scope"),
-                        format!(
-                            "leaf {}: dt_scope \"{scope}\" arrives at M3; at M2 the runtimes step every leaf with dt_scope \"global\" (give \"global\" or omit dt_scope)",
-                            n.id()
-                        ),
-                    ));
+            Kind::Leaf { coupled: false, .. } => {
+                // Column lane pools are specified but not yet implemented
+                // (spec/partitioning.md §2.5, D97).
+                if let Some(scope) = local_scope(n) {
+                    if leaf_class(n, cx.ops) == Class::Column {
+                        return Err(refuse(
+                            codes::UNSUPPORTED_DT_SCOPE,
+                            ptr(&n.key_ptr("control"), "dt_scope"),
+                            format!(
+                                "leaf {}: dt_scope \"{scope}\" on a column leaf needs column lane pools, which are not yet implemented (spec/partitioning.md §2.5)",
+                                n.id()
+                            ),
+                        ));
+                    }
                 }
             }
             Kind::Map => {
@@ -382,13 +386,6 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     codes::UNSUPPORTED_MAP_OPERATOR,
                     n.pointer.clone(),
                     "map nodes need U6 (M4b)",
-                ))
-            }
-            Kind::Solve => {
-                return Err(refuse(
-                    codes::UNSUPPORTED_SOLVE_NODE,
-                    n.pointer.clone(),
-                    "solve nodes need U6 (M4b)",
                 ))
             }
             Kind::SplitExplicit => {
@@ -637,6 +634,9 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
                     .map(|(i, o)| (o.clone(), n.op_ptr(i))),
             );
         }
+        if matches!(n.kind, Kind::Solve) {
+            named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
+        }
         named.extend(frozen_ops(n));
         named.extend(imex_ops(n));
         for (op, at) in named {
@@ -672,6 +672,17 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
                 }
                 advanced.insert(op.clone());
             }
+        }
+        if matches!(n.kind, Kind::Solve) {
+            let op = crate::algebraic::solve_op(n);
+            if first.insert(op.clone(), n.id().to_string()).is_some() {
+                return Err(refuse(
+                    codes::OPERATOR_ADVANCED_TWICE,
+                    n.key_ptr("solve"),
+                    format!("{op} is advanced by two nodes"),
+                ));
+            }
+            advanced.insert(op);
         }
         advanced.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
     }
@@ -1024,6 +1035,120 @@ fn rule_15(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
+/// A leaf's or coupled node's `control.dt_scope` when it is `cell` or
+/// `shard`.
+fn local_scope(n: &Node) -> Option<&str> {
+    n.value
+        .get("control")
+        .and_then(|c| c.get("dt_scope"))
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "cell" | "shard"))
+}
+
+/// Whether a leaf's Jacobian storage is `block_diagonal`
+/// (spec/operator-interface.md §8.3): every operator pointwise with
+/// `structure.block`, and the leaf's states all of one shape.
+fn block_storage(n: &Node, cx: &CheckContext) -> bool {
+    let Kind::Leaf { ops: names, .. } = &n.kind else {
+        return false;
+    };
+    let shapes: BTreeSet<&Vec<String>> = crate::settings::leaf_states(n, cx.ops)
+        .iter()
+        .filter_map(|s| cx.info.shapes.get(s))
+        .collect();
+    crate::strategy::block_diagonal_storage(
+        leaf_class(n, cx.ops),
+        shapes.len() <= 1,
+        names.iter().all(|o| cx.blocks.contains(o)),
+    )
+}
+
+/// Whether a leaf has a `bind_dt: "leaf"` parameter, from its own
+/// `bind_dt` or an operator's. Such a leaf's omitted or `"auto"`
+/// `dt_scope` resolves to `global` (§5.5.3, D97), and a given `cell` or
+/// `shard` is refused (rule 19).
+pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
+    let binds_leaf = |b: Option<&Value>| {
+        b.and_then(Value::as_object)
+            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
+    };
+    let Kind::Leaf { ops: names, .. } = &n.kind else {
+        return false;
+    };
+    binds_leaf(n.value.get("bind_dt"))
+        || names
+            .iter()
+            .any(|o| binds_leaf(ops.get(o).and_then(|op| op.bind_dt.as_ref())))
+}
+
+/// Rule 19 (spec/partitioning.md §2.1, §6.2; D97, D104), nodes in tree
+/// order, each checked for `dt_scope_not_local`, then `dt_scope_bind_dt`,
+/// then `reshard_without_shard_scope`.
+fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
+    for n in root.preorder() {
+        let Kind::Leaf { coupled, .. } = &n.kind else {
+            continue;
+        };
+        let scope_at = || ptr(&n.key_ptr("control"), "dt_scope");
+        let storage = block_storage(n, cx);
+        let bound = binds_leaf_step(n, cx.ops);
+        if let Some(scope) = local_scope(n) {
+            let class = leaf_class(n, cx.ops);
+            let why = if *coupled {
+                Some("a coupled node is not sharded")
+            } else if matches!(class, Class::Stencil | Class::Global) {
+                Some("its cells read each other within a step")
+            } else if class == Class::Pointwise && !storage {
+                Some("its Jacobian storage is not block_diagonal, so it has no cells")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(refuse(
+                    codes::DT_SCOPE_NOT_LOCAL,
+                    scope_at(),
+                    format!("node {}: dt_scope \"{scope}\": {why}", n.id()),
+                ));
+            }
+            if bound {
+                return Err(refuse(
+                    codes::DT_SCOPE_BIND_DT,
+                    scope_at(),
+                    format!(
+                        "leaf {}: dt_scope \"{scope}\" with a bind_dt \"leaf\" parameter, which cannot hold several step sizes at once",
+                        n.id()
+                    ),
+                ));
+            }
+        }
+        let reshard = n
+            .value
+            .get("partition")
+            .and_then(|p| p.get("reshard"))
+            .filter(|r| r.as_str() != Some("none"));
+        if reshard.is_some() {
+            let given = n
+                .value
+                .get("control")
+                .and_then(|c| c.get("dt_scope"))
+                .and_then(Value::as_str)
+                .filter(|s| *s != "auto");
+            let resolved = given.unwrap_or(if storage && !bound { "cell" } else { "global" });
+            if resolved != "shard" {
+                return Err(refuse(
+                    codes::RESHARD_WITHOUT_SHARD_SCOPE,
+                    ptr(&n.key_ptr("partition"), "reshard"),
+                    format!(
+                        "leaf {}: partition.reshard needs dt_scope \"shard\", not \"{resolved}\"",
+                        n.id()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The class of a leaf: the coarsest locality of its operators.
 pub fn leaf_class(n: &Node, ops: &BTreeMap<String, Operator>) -> Class {
     match &n.kind {
@@ -1053,7 +1178,15 @@ pub fn write(
     info: &ModelInfo,
     ops: &BTreeMap<String, Operator>,
     strategy: &dyn Fn(&Node) -> Result<LeafStrategy>,
+    algebraic: &BTreeMap<String, Value>,
 ) -> Result<Value> {
+    // A resolved `solve` node, or a DAE's `initialize`, by node id
+    // (spec/plan.md §7.1), resolved by the caller.
+    if matches!(n.kind, Kind::Solve) {
+        return algebraic.get(n.id()).cloned().ok_or_else(|| {
+            crate::error::PlanError::Internal(format!("solve node {} is not resolved", n.id()))
+        });
+    }
     let mut out = Map::new();
     out.insert("id".into(), json!(n.id()));
     let dur = |v: &Value, at: String| duration(v, &at, info).map(|x| json!(x));
@@ -1195,6 +1328,9 @@ pub fn write(
             if let Some(b) = given("bind_dt") {
                 out.insert("bind_dt".into(), b.clone());
             }
+            if let Some(init) = algebraic.get(n.id()) {
+                out.insert("initialize".into(), init.clone());
+            }
         }
         Kind::Sequence(children) | Kind::Strang(children) => {
             let key = if matches!(n.kind, Kind::Sequence(_)) {
@@ -1204,12 +1340,15 @@ pub fn write(
             };
             let list: Result<Vec<Value>> = children
                 .iter()
-                .map(|c| write(c, info, ops, strategy))
+                .map(|c| write(c, info, ops, strategy, algebraic))
                 .collect();
             out.insert(key.into(), Value::Array(list?));
         }
         Kind::Subcycle(child) => {
-            out.insert("subcycle".into(), write(child, info, ops, strategy)?);
+            out.insert(
+                "subcycle".into(),
+                write(child, info, ops, strategy, algebraic)?,
+            );
             if let Some(k) = n.value.get("n") {
                 out.insert("n".into(), k.clone());
             }
@@ -1223,7 +1362,10 @@ pub fn write(
             }
         }
         Kind::Every(child) => {
-            out.insert("every".into(), write(child, info, ops, strategy)?);
+            out.insert(
+                "every".into(),
+                write(child, info, ops, strategy, algebraic)?,
+            );
             out.insert(
                 "period".into(),
                 dur(&n.value["period"], n.key_ptr("period"))?,

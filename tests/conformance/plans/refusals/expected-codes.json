@@ -4,7 +4,15 @@
     "at": "/schedule/alg"
   },
   "algebraic-equation": {
-    "code": "unsupported_algebraic_equation",
+    "code": "operator_not_advanced",
+    "at": "/schedule"
+  },
+  "algebraic-unknown-solved-twice": {
+    "code": "algebraic_unknown_solved_twice",
+    "at": "/schedule/sequence/1"
+  },
+  "algebraic-unknown-unsolved": {
+    "code": "algebraic_unknown_unsolved",
     "at": "/model"
   },
   "ambiguous-term-owner": {
@@ -23,6 +31,22 @@
     "code": "auto_stiffness_reads_forcing",
     "at": "/schedule"
   },
+  "axes-faces-cell-not-axis": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_nodes"
+  },
+  "axes-faces-is-axis": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lat"
+  },
+  "axes-faces-not-index-set": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_edges"
+  },
+  "axes-faces-size": {
+    "code": "axes_unresolved",
+    "at": "/axes/faces/lev_nodes"
+  },
   "axes-too-many": {
     "code": "axes_unresolved",
     "at": "/axes"
@@ -39,6 +63,14 @@
     "code": "bind_dt_leaf_without_dt0",
     "at": "/schedule/bind_dt"
   },
+  "dae-initialize-two-operators": {
+    "code": "unsupported_dae_initialize",
+    "at": "/schedule/initialize/linsolve"
+  },
+  "dae-method-invalid": {
+    "code": "dae_method_invalid",
+    "at": "/schedule/alg"
+  },
   "data-update-with-schedule": {
     "code": "unsupported_parameter_update",
     "at": "/model"
@@ -47,9 +79,17 @@
     "code": "unsupported_event",
     "at": "/model"
   },
-  "dt-scope-cell": {
-    "code": "unsupported_dt_scope",
+  "dt-scope-bind-dt": {
+    "code": "dt_scope_bind_dt",
     "at": "/schedule/control/dt_scope"
+  },
+  "dt-scope-column": {
+    "code": "unsupported_dt_scope",
+    "at": "/schedule/sequence/1/control/dt_scope"
+  },
+  "dt-scope-stencil": {
+    "code": "dt_scope_not_local",
+    "at": "/schedule/sequence/0/control/dt_scope"
   },
   "duplicate-node-id": {
     "code": "duplicate_node_id",
@@ -79,6 +119,14 @@
     "code": "unsupported_step_limit",
     "at": "/step/limits/0"
   },
+  "operator-kind-mismatch": {
+    "code": "operator_kind_mismatch",
+    "at": "/schedule/leaf"
+  },
+  "operator-mixes-kinds": {
+    "code": "operator_mixes_kinds",
+    "at": "/operators/rober"
+  },
   "operator-not-advanced": {
     "code": "operator_not_advanced",
     "at": "/operators/dep"
@@ -103,9 +151,9 @@
     "code": "reserved_component_name",
     "at": "/model"
   },
-  "rosenbrock-time-dependent": {
-    "code": "unsupported_time_derivative",
-    "at": "/schedule/alg"
+  "reshard-without-shard-scope": {
+    "code": "reshard_without_shard_scope",
+    "at": "/schedule/partition/reshard"
   },
   "schedule-update": {
     "code": "unsupported_parameter_update",
@@ -115,9 +163,37 @@
     "code": "selector_matches_nothing",
     "at": "/operators/ghost/select"
   },
+  "solve-bounds-moving": {
+    "code": "solve_bounds_invalid",
+    "at": "/schedule/unknowns/1"
+  },
+  "solve-bounds-rel-change": {
+    "code": "solve_bounds_invalid",
+    "at": "/schedule/method/converged/rel_change"
+  },
+  "solve-bounds-sign": {
+    "code": "solve_bounds_sign",
+    "at": "/schedule/unknowns/0"
+  },
   "solve-node": {
-    "code": "unsupported_solve_node",
-    "at": "/schedule/sequence/0"
+    "code": "operator_kind_mismatch",
+    "at": "/schedule/solve"
+  },
+  "solve-pairing-ambiguous": {
+    "code": "solve_pairing_ambiguous",
+    "at": "/schedule"
+  },
+  "solve-pairing-ambiguous-second-cycle": {
+    "code": "solve_pairing_ambiguous",
+    "at": "/schedule"
+  },
+  "solve-scale-invalid": {
+    "code": "solve_scale_invalid",
+    "at": "/schedule/method/scale/Box.z"
+  },
+  "solve-structurally-singular": {
+    "code": "solve_structurally_singular",
+    "at": "/schedule"
   },
   "solver-external-mismatch": {
     "code": "solver_external_mismatch",
@@ -154,6 +230,26 @@
   "tstop-off-fixed-step": {
     "code": "tstop_off_fixed_step",
     "at": "/step/hit_multiples"
+  },
+  "unsupported-bound-reference": {
+    "code": "unsupported_bound_reference",
+    "at": "/schedule/sequence/0/unknowns/0"
+  },
+  "unsupported-dae-bounds": {
+    "code": "unsupported_dae_bounds",
+    "at": "/schedule"
+  },
+  "unsupported-solve-option": {
+    "code": "unsupported_solve_option",
+    "at": "/schedule/method/linesearch"
+  },
+  "unsupported-solve-pairing": {
+    "code": "unsupported_solve_pairing",
+    "at": "/schedule"
+  },
+  "validation-band-nonfinite": {
+    "code": "validation_band_model_failed",
+    "at": "/model"
   },
   "wrt-matches-nothing": {
     "code": "wrt_matches_nothing",

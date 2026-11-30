@@ -128,8 +128,12 @@ function leaf_forward(
             # dtmax capped at the first stop, as OrdinaryDiffEqCore's
             # _determine_initdt does (spec/methods.md §9).
             # Its evaluations belong to the first step, which starts at t (§8.4.1).
-            cs.h, n0 = with_step_start(t) do
-                initial_step(fp(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
+            # (`let`: a closure over the loop's reassigned `u` and `t` would
+            # box them for the whole function.)
+            cs.h, n0 = let u = u, t = t
+                with_step_start(t) do
+                    initial_step(fp(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
+                end
             end
             nf += n0
         end
@@ -185,8 +189,14 @@ function leaf_forward(
         end
         pp = pstep(h)
         k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
-        res = with_step_start(() -> method_step(leaf, fp(pp), pp, u, t, h, k1, adaptive, hist), t)
+        begin_attempt!(leaf.tol)
+        res = let u = u, t = t, hist = hist
+            with_step_start(() -> method_step(leaf, fp(pp), pp, u, t, h, k1, adaptive, hist), t)
+        end
         nf += res.nf
+        # A shard unit's re-sharding signal (spec/partitioning.md §6.2): the
+        # ratios of the attempt's error estimate, when it has a finite one.
+        adaptive && !res.newton_fail && !res.singular && add_cell_ratios!(leaf.tol, res.E)
         unew = res.u
         # A negative stage state under domain.check_stages is a violation whatever
         # on_violation says, since a stage cannot be clipped (spec/methods.md §11).

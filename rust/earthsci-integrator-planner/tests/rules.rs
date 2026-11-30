@@ -232,13 +232,16 @@ fn rule_2_names() {
 #[test]
 fn step_limits() {
     let solve = json!({"sequence": [
-        {"solve": "kinetics", "unknowns": ["Kinetics.y2"], "method": {"newton": {}}},
+        {"map": "kinetics"},
         {"leaf": "kinetics", "alg": "Rodas4"}]});
     let mut rc = rob(json!({"step": {"limits": ["Kinetics.y1"]}}), json!({}));
     rc["schedule"] = solve;
     assert_eq!(
         refused("limits-after-solve", None, rc),
-        (codes::UNSUPPORTED_SOLVE_NODE, "/schedule/sequence/0".into())
+        (
+            codes::UNSUPPORTED_MAP_OPERATOR,
+            "/schedule/sequence/0".into()
+        )
     );
     assert_eq!(
         refused(
@@ -558,59 +561,99 @@ fn lift_onto_declared_unnamed_grid() {
     }
 }
 
-/// §0.1, §7.1, D94: `dt_scope` `cell` and `shard` wait for M3 and are refused
-/// at the leaf's `control/dt_scope`, in tree order with the other
-/// unsupported constructs; `global` and `"auto"` plan, and an omitted or
-/// `"auto"` `dt_scope` resolves to `global`, the pointwise leaf included.
+/// §5.5.3, D97: `cell` and `shard` plan on a pointwise leaf with
+/// block_diagonal storage, and an omitted or `"auto"` `dt_scope` resolves to
+/// `cell` there; rule 19 refuses `cell` with a `bind_dt: "leaf"` parameter
+/// and a `reshard` without `shard` scope, at the leaf's pointers.
 #[test]
-fn dt_scope_at_m2() {
-    for scope in ["cell", "shard"] {
-        assert_eq!(
-            refused(
-                &format!("dt-scope-{scope}"),
-                None,
-                rob(json!({}), json!({"control": {"dt_scope": scope}}))
-            ),
-            (
-                codes::UNSUPPORTED_DT_SCOPE,
-                "/schedule/control/dt_scope".into()
-            ),
-            "{scope}"
-        );
-    }
-    // In a sequence, the refusal points into the child, and a map node
-    // earlier in tree order is refused first.
-    let mut rc = rob(json!({}), json!({}));
-    rc["schedule"] = json!({"sequence": [
-        {"leaf": "kinetics", "alg": "Rodas4", "control": {"dt_scope": "cell"}}
-    ]});
-    assert_eq!(
-        refused("dt-scope-seq", None, rc.clone()),
-        (
-            codes::UNSUPPORTED_DT_SCOPE,
-            "/schedule/sequence/0/control/dt_scope".into()
-        )
-    );
-    rc["schedule"]["sequence"]
-        .as_array_mut()
-        .unwrap()
-        .insert(0, json!({"map": "m"}));
-    assert_eq!(
-        refused("dt-scope-after-map", None, rc).0,
-        codes::UNSUPPORTED_MAP_OPERATOR
-    );
-    for (case, control) in [
-        ("dt-scope-global", json!({"dt_scope": "global"})),
-        ("dt-scope-auto", json!({"dt_scope": "auto"})),
-        ("dt-scope-omitted", json!({})),
+fn dt_scope_at_m3() {
+    for (case, control, want) in [
+        ("dt-scope-global", json!({"dt_scope": "global"}), "global"),
+        ("dt-scope-auto", json!({"dt_scope": "auto"}), "cell"),
+        ("dt-scope-omitted", json!({}), "cell"),
+        ("dt-scope-cell", json!({"dt_scope": "cell"}), "cell"),
+        ("dt-scope-shard", json!({"dt_scope": "shard"}), "shard"),
     ] {
         let p = run(case, None, rob(json!({}), json!({"control": control}))).unwrap();
         assert_eq!(p.operators["kinetics"].locality.class.as_str(), "pointwise");
+        assert_eq!(p.resolved_schedule["control"]["dt_scope"], want, "{case}");
+    }
+    let p = run(
+        "dt-scope-reshard",
+        None,
+        rob(
+            json!({}),
+            json!({"control": {"dt_scope": "shard"}, "partition": {"shards": 1, "reshard": {"every": 2}}}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["partition"]["reshard"],
+        json!({"root": {"every": 2}})
+    );
+    assert_eq!(
+        refused(
+            "reshard-cell",
+            None,
+            rob(json!({}), json!({"partition": {"reshard": {"every": 2}}}))
+        ),
+        (
+            codes::RESHARD_WITHOUT_SHARD_SCOPE,
+            "/schedule/partition/reshard".into()
+        )
+    );
+}
+
+/// §5.5.3, D97: on a pointwise leaf with block_diagonal storage and a
+/// `bind_dt: "leaf"` parameter, its own or an operator's, an omitted or
+/// `"auto"` `dt_scope` resolves to `global`; a given `cell` or `shard` is
+/// refused, `dt_scope_bind_dt` (rule 19).
+#[test]
+fn dt_scope_with_bind_dt_leaf() {
+    let bound = |control: Value| {
+        let mut c = json!({"dt0": 0.0001});
+        for (k, v) in control.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        json!({"bind_dt": {"Kinetics.k1": "leaf"}, "control": c})
+    };
+    for (case, control) in [
+        ("bind-dt-omitted", json!({})),
+        ("bind-dt-auto", json!({"dt_scope": "auto"})),
+        ("bind-dt-global", json!({"dt_scope": "global"})),
+    ] {
+        let p = run(case, None, rob(json!({}), bound(control))).unwrap();
         assert_eq!(
             p.resolved_schedule["control"]["dt_scope"], "global",
             "{case}"
         );
     }
+    // The binding on the operator rather than the leaf.
+    let mut rc = rob(json!({}), json!({"control": {"dt0": 0.0001}}));
+    rc["operators"]["kinetics"]["bind_dt"] = json!({"Kinetics.k1": "leaf"});
+    let p = run("bind-dt-operator", None, rc).unwrap();
+    assert_eq!(p.resolved_schedule["control"]["dt_scope"], "global");
+    for scope in ["cell", "shard"] {
+        assert_eq!(
+            refused(
+                &format!("bind-dt-{scope}"),
+                None,
+                rob(json!({}), bound(json!({"dt_scope": scope})))
+            ),
+            (codes::DT_SCOPE_BIND_DT, "/schedule/control/dt_scope".into()),
+            "{scope}"
+        );
+    }
+    // A reshard sees the resolved `global`.
+    let mut leaf = bound(json!({}));
+    leaf["partition"] = json!({"reshard": {"every": 2}});
+    assert_eq!(
+        refused("bind-dt-reshard", None, rob(json!({}), leaf)),
+        (
+            codes::RESHARD_WITHOUT_SHARD_SCOPE,
+            "/schedule/partition/reshard".into()
+        )
+    );
 }
 
 /// spec/plan.md §0.2: `plan.report.json` names the upstream versions this
@@ -648,4 +691,101 @@ fn report_names_the_built_versions() {
         assert_ne!(up["earthsci-astdiff"], "unknown");
     }
     assert_eq!(p.report["version"], env!("CARGO_PKG_VERSION"));
+}
+
+/// §5.9.4: a residual's probe state takes the shape of its first candidate
+/// (Box.x over `a`), and the bands' row and column indices are the
+/// residual's cell names (`_r1`), not index-set names, so a second
+/// candidate of the same extents over another set (Box.y over `b`) is a
+/// diagonal partner too. Kuhn's search then gives residual 1 Box.y.
+#[test]
+fn diagonal_pairs_on_differently_named_index_sets() {
+    let idx = |v: &str| json!({"op": "index", "args": [v, "c"]});
+    let cell = |e: Value| json!({"lhs": {"op": "faq", "output_idx": ["c"], "args": [], "ranges": {"c": {"from": "a"}}, "expr": e}, "rhs": 0.0});
+    let model = json!({
+        "esm": "2.1.0", "metadata": {"name": "two_sets"},
+        "index_sets": {"a": {"kind": "interval", "size": 2}, "b": {"kind": "interval", "size": 2}},
+        "models": {"Box": {
+            "variables": {
+                "x": {"type": "unknown", "shape": ["a"], "default": 0.0},
+                "y": {"type": "unknown", "shape": ["b"], "default": 0.0}
+            },
+            "equations": [
+                cell(json!({"op": "-", "args": [{"op": "+", "args": [idx("x"), idx("y")]}, 1]})),
+                cell(json!({"op": "-", "args": [idx("x"), {"op": "*", "args": [2, idx("y")]}]}))
+            ]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {"box": {"select": {"components": "Box"}}},
+        "schedule": {"solve": "box", "unknowns": ["Box.x", "Box.y"], "method": {"newton": {}}}
+    });
+    let p = run("two_index_sets", Some(&model), rc).unwrap();
+    let res = &p.plan_json()["operators"]["box"]["residuals"];
+    let got: Vec<&str> = res
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["unknown"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, ["Box.y", "Box.x"]);
+}
+
+/// spec/plan.md §7.1: the consistent initialization of a coupled node with
+/// two algebraic operators (the refusal fixture dae-initialize-two-operators
+/// with other `initialize` methods): `picard`, `converged.rel_change` and a
+/// `scale` naming a variable are refused at their keys, and an omitted
+/// `linsolve` resolves to dense_lu.
+#[test]
+fn dae_initialize_two_operators() {
+    let src = conformance().join("plans/refusals/dae-initialize-two-operators");
+    let model: Value =
+        serde_json::from_slice(&std::fs::read(src.join("model.esm")).unwrap()).unwrap();
+    let base: Value =
+        serde_json::from_slice(&std::fs::read(src.join("run.json")).unwrap()).unwrap();
+    let with = |ini: Value| {
+        let mut rc = base.clone();
+        rc["schedule"]["initialize"] = ini;
+        rc
+    };
+    for (case, ini, at) in [
+        (
+            "dae_init_picard",
+            json!({"picard": {"freeze": ["Box.y"]}}),
+            "/schedule/initialize/picard",
+        ),
+        (
+            "dae_init_rel_change",
+            json!({"newton": {}, "converged": {"rel_change": "Box.y", "tol": 1e-6}}),
+            "/schedule/initialize/converged/rel_change",
+        ),
+        (
+            "dae_init_scale",
+            json!({"newton": {}, "scale": {"Box.w": 2.0, "Box.y": "Box.k"}}),
+            "/schedule/initialize/scale/Box.y",
+        ),
+        (
+            "dae_init_sparse_block_lu",
+            json!({"newton": {}, "linsolve": {"sparse_block_lu": {}}}),
+            "/schedule/initialize/linsolve",
+        ),
+    ] {
+        assert_eq!(
+            refused(case, Some(&model), with(ini)),
+            (codes::UNSUPPORTED_DAE_INITIALIZE, at.to_string()),
+            "{case}"
+        );
+    }
+    let p = run(
+        "dae_init_auto",
+        Some(&model),
+        with(json!({"newton": {}, "scale": {"Box.w": 2.0}})),
+    )
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["initialize"]["linsolve"],
+        json!({"dense_lu": {}})
+    );
 }

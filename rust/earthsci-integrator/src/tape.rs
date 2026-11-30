@@ -3,7 +3,7 @@
 use crate::Scalar;
 use earthsci_integrator_solvers::controller::ControllerState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A leaf's return code (spec/methods.md §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,14 @@ pub enum TapeRecord {
         /// nothing are omitted, and the key when nothing clipped.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         clips: Vec<(usize, Vec<usize>)>,
+        /// Under `dt_scope: cell`, each cell's accepted and rejected counts,
+        /// in canonical cell order, in place of `steps`; under `shard`, each
+        /// shard's steps and counts, and its cells when §11 lists them
+        /// (spec/partitioning.md §11).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cells: Option<UnitCounts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shards: Option<Vec<ShardRecord>>,
     },
     Subcycle {
         path: String,
@@ -72,6 +80,35 @@ pub enum TapeRecord {
         /// The reason for the macro step's size (spec/run-config.md §5).
         reason: String,
     },
+    /// A `solve` invocation (spec/tape.md §2, §5): the converged unknowns in
+    /// the plan's DOF order, the iterations of the attempt that converged,
+    /// the `recover` actions taken, and the active set per bounded unknown.
+    Solve {
+        path: String,
+        #[serde(with = "num")]
+        t: f64,
+        #[serde(with = "num")]
+        dt: f64,
+        z: Vec<f64>,
+        iterations: usize,
+        recover: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        active: BTreeMap<String, ActiveSet>,
+    },
+}
+
+/// One bounded unknown's active set (spec/tape.md §2): element indices,
+/// 0-based within the unknown, at the lower and the upper bound, and the
+/// degenerate ones among them; an empty list is omitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveSet {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upper: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degenerate: Vec<usize>,
 }
 
 impl TapeRecord {
@@ -81,7 +118,8 @@ impl TapeRecord {
             TapeRecord::Leaf { path, .. }
             | TapeRecord::Subcycle { path, .. }
             | TapeRecord::Map { path, .. }
-            | TapeRecord::Macro { path, .. } => path,
+            | TapeRecord::Macro { path, .. }
+            | TapeRecord::Solve { path, .. } => path,
         }
     }
 
@@ -101,6 +139,8 @@ impl TapeRecord {
                     rejected,
                     retcode,
                     clips,
+                    cells,
+                    shards,
                 },
                 R::Leaf {
                     path: path2,
@@ -111,6 +151,8 @@ impl TapeRecord {
                     rejected: rejected2,
                     retcode: retcode2,
                     clips: clips2,
+                    cells: cells2,
+                    shards: shards2,
                 },
             ) => {
                 path == path2
@@ -125,6 +167,36 @@ impl TapeRecord {
                     && rejected == rejected2
                     && retcode == retcode2
                     && clips == clips2
+                    && cells == cells2
+                    && shards.as_ref().map(|v| {
+                        v.iter()
+                            .map(|r| {
+                                (
+                                    &r.cells,
+                                    r.steps
+                                        .iter()
+                                        .map(|s| [s[0].to_bits(), s[1].to_bits()])
+                                        .collect::<Vec<_>>(),
+                                    r.accepted,
+                                    r.rejected,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }) == shards2.as_ref().map(|v| {
+                        v.iter()
+                            .map(|r| {
+                                (
+                                    &r.cells,
+                                    r.steps
+                                        .iter()
+                                        .map(|s| [s[0].to_bits(), s[1].to_bits()])
+                                        .collect::<Vec<_>>(),
+                                    r.accepted,
+                                    r.rejected,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
             }
             (
                 R::Subcycle { path, t, dt, n },
@@ -158,6 +230,35 @@ impl TapeRecord {
                     reason: reason2,
                 },
             ) => path == path2 && b(t, t2) && b(dt, dt2) && reason == reason2,
+            (
+                R::Solve {
+                    path,
+                    t,
+                    dt,
+                    z,
+                    iterations,
+                    recover,
+                    active,
+                },
+                R::Solve {
+                    path: path2,
+                    t: t2,
+                    dt: dt2,
+                    z: z2,
+                    iterations: iterations2,
+                    recover: recover2,
+                    active: active2,
+                },
+            ) => {
+                path == path2
+                    && b(t, t2)
+                    && b(dt, dt2)
+                    && z.len() == z2.len()
+                    && z.iter().zip(z2).all(|(x, y)| b(x, y))
+                    && iterations == iterations2
+                    && recover == recover2
+                    && active == active2
+            }
             _ => false,
         }
     }
@@ -306,6 +407,26 @@ impl Tape {
     }
 }
 
+/// Per-cell counts of a `dt_scope: cell` leaf invocation
+/// (spec/partitioning.md §11), in canonical cell order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCounts {
+    pub accepted: Vec<u64>,
+    pub rejected: Vec<u64>,
+}
+
+/// One shard of a `dt_scope: shard` leaf invocation (spec/partitioning.md
+/// §11): its cells when the composition changed, its steps and counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShardRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Vec<usize>>,
+    #[serde(with = "num_pairs")]
+    pub steps: Vec<[f64; 2]>,
+    pub accepted: u64,
+    pub rejected: u64,
+}
+
 /// A leaf's persistent state (spec/methods.md §8.6), part of checkpoints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeafPersist {
@@ -313,6 +434,25 @@ pub struct LeafPersist {
     pub proposal: Option<f64>,
     /// The controller's history, for adaptive leaves.
     pub ctrl: Option<ControllerState>,
+    /// Under `dt_scope: cell`, each cell's own persistent state, by
+    /// canonical cell; under `shard`, each shard's, in the order of the
+    /// leaf's current composition, which `shards` holds (cells ascending).
+    /// Empty under `global` and before a scoped leaf's first invocation
+    /// (spec/partitioning.md §2.3, §2.4, §11).
+    pub units: Vec<LeafPersist>,
+    /// Under `dt_scope: shard`, the current composition.
+    pub shards: Vec<Vec<usize>>,
+    /// Under `dt_scope: shard`, the re-sharding signal `R_c` of each cell
+    /// (spec/partitioning.md §6.2), summed over the step attempts of the
+    /// macro step `signal_step`, in attempt order; empty before the leaf's
+    /// first invocation.
+    pub signal: Vec<f64>,
+    /// The macro step `signal` sums over.
+    pub signal_step: Option<usize>,
+    /// Under `dt_scope: shard`, each shard's cells at its last tape record,
+    /// by shard: a record lists a shard's cells only on its first record or
+    /// when they changed since (spec/partitioning.md §11).
+    pub recorded: Vec<Vec<usize>>,
 }
 
 impl LeafPersist {
@@ -321,6 +461,11 @@ impl LeafPersist {
         LeafPersist {
             proposal: None,
             ctrl,
+            units: Vec::new(),
+            shards: Vec::new(),
+            signal: Vec::new(),
+            signal_step: None,
+            recorded: Vec::new(),
         }
     }
 
@@ -331,7 +476,23 @@ impl LeafPersist {
         let cs = |c: &Option<ControllerState>| {
             c.map(|c| (b(c.eold), b(c.pid_eps[0]), b(c.pid_eps[1]), c.accepted_any))
         };
-        ob(self.proposal) == ob(o.proposal) && cs(&self.ctrl) == cs(&o.ctrl)
+        ob(self.proposal) == ob(o.proposal)
+            && cs(&self.ctrl) == cs(&o.ctrl)
+            && self.units.len() == o.units.len()
+            && self
+                .units
+                .iter()
+                .zip(&o.units)
+                .all(|(a, b)| a.bitwise_eq(b))
+            && self.shards == o.shards
+            && self.signal.len() == o.signal.len()
+            && self
+                .signal
+                .iter()
+                .zip(&o.signal)
+                .all(|(x, y)| b(*x) == b(*y))
+            && self.signal_step == o.signal_step
+            && self.recorded == o.recorded
     }
 }
 
@@ -383,6 +544,8 @@ mod tests {
                     rejected: 1,
                     retcode: Retcode::Success,
                     clips: vec![(1, vec![0, 3])],
+                    cells: None,
+                    shards: None,
                 },
                 TapeRecord::Map {
                     path: "0/root.1".into(),
@@ -417,6 +580,8 @@ mod tests {
             rejected: 0,
             retcode: Retcode::Success,
             clips: vec![],
+            cells: None,
+            shards: None,
         };
         assert!(!serde_json::to_string(&no_clip).unwrap().contains("clips"));
         let back = Tape::from_jsonl(&s).unwrap();
@@ -441,6 +606,8 @@ mod tests {
                     rejected: 0,
                     retcode: Retcode::DtNaN,
                     clips: vec![],
+                    cells: None,
+                    shards: None,
                 },
                 TapeRecord::Macro {
                     path: "0".into(),

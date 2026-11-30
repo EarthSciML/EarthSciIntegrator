@@ -119,13 +119,20 @@
     },
 
     "axes": {
-      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): one or two horizontal axes, in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one, horizontal.",
+      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): one or two horizontal axes, in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one, horizontal; no face sets.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {
         "horizontal": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "minItems": 1, "maxItems": 2, "uniqueItems": true},
-        "vertical": {"$ref": "#/$defs/identifier"}
+        "vertical": {"$ref": "#/$defs/identifier"},
+        "faces": {
+          "description": "Face index sets, each mapped to the horizontal or vertical axis it staggers off: cell i owns face i, its low face, and a face set has one element more than its axis (spec/plan.md §5.2.1, §5.2.3; D105).",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/identifier"},
+          "additionalProperties": {"$ref": "#/$defs/identifier"}
+        }
       }
     },
 
@@ -262,7 +269,10 @@
       "type": "object",
       "required": ["coupled"],
       "$ref": "#/$defs/leafOptions",
-      "properties": {"coupled": {"$ref": "#/$defs/operatorRefs"}},
+      "properties": {
+        "coupled": {"$ref": "#/$defs/operatorRefs"},
+        "initialize": {"description": "Consistent initialization of an index-1 DAE: the method solving g(u, z) = 0 for z at the start of every invocation (spec/run-config.md §4.3, D122). Used only on a coupled node with algebraic operators.", "$ref": "#/$defs/nonlinearMethod"}
+      },
       "unevaluatedProperties": false
     },
     "sequenceNode": {
@@ -405,7 +415,10 @@
           "additionalProperties": false,
           "properties": {
             "dt0": {"$ref": "#/$defs/positiveNumber"},
-            "growth": {"type": "number", "exclusiveMinimum": 1}
+            "growth": {
+              "description": "The cap on the pseudo-time step's growth factor, or \"uncapped\" for switched evolution relaxation (spec/methods.md §15.4, D125).",
+              "oneOf": [{"type": "number", "exclusiveMinimum": 1}, {"const": "uncapped"}]
+            }
           }
         },
         "linsolve": {"$ref": "#/$defs/linsolve"},
@@ -422,6 +435,12 @@
           "dependentRequired": {"rel_change": ["tol"]}
         },
         "maxiter": {"type": "integer", "minimum": 1},
+        "scale": {
+          "description": "A positive scale per unknown of the node: a number, or a parameter or state-free observed name, scalar or of the unknown's shape (spec/run-config.md §4.10, D125).",
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+          "additionalProperties": {"oneOf": [{"type": "number", "exclusiveMinimum": 0}, {"$ref": "#/$defs/qualifiedName"}]}
+        },
         "recover": {
           "description": "Ladder tried in order when an attempt fails (§6.3).",
           "type": "array",
@@ -439,7 +458,23 @@
                   "max": {"type": "integer", "minimum": 1}
                 }
               },
-              {"const": "revert_warm_start"}
+              {"const": "revert_warm_start"},
+              {
+                "description": "An attempt with another method: newton or ptc with its options, linesearch and maxiter (spec/methods.md §15.7, D125).",
+                "type": "object", "required": ["method"], "additionalProperties": false,
+                "properties": {
+                  "method": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                      "newton": {"$ref": "#/$defs/newtonOptions"},
+                      "ptc": {"$ref": "#/$defs/nonlinearMethod/properties/ptc"},
+                      "linesearch": {"enum": ["none", "backtracking"]},
+                      "maxiter": {"type": "integer", "minimum": 1}
+                    },
+                    "oneOf": [{"required": ["newton"]}, {"required": ["ptc"]}]
+                  }
+                }
+              }
             ]
           }
         }
@@ -454,7 +489,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "inexact": {"description": "Eisenstat–Walker forcing terms.", "type": "boolean"}
+        "inexact": {"description": "An inexact Newton–Krylov step: GMRES preconditioned by the linsolve, to the Eisenstat–Walker forcing term (spec/methods.md §15.3, D126).", "type": "boolean"}
       }
     },
 
@@ -488,7 +523,10 @@
         "dtmin": {"$ref": "#/$defs/duration"},
         "dtmax": {"$ref": "#/$defs/duration"},
         "controller": {"enum": ["auto", "PI", "I", "PID"]},
-        "dt_scope": {"enum": ["auto", "global", "shard", "cell"]},
+        "dt_scope": {
+          "description": "Which DOFs share one step-size controller (spec/partitioning.md §2): the leaf, each shard or each cell. auto or omitted: cell for a pointwise leaf with block_diagonal storage and no bind_dt leaf parameter, global otherwise (D17, D97).",
+          "enum": ["auto", "global", "shard", "cell"]
+        },
         "maxiters": {"type": "integer", "minimum": 1}
       }
     },
@@ -614,7 +652,18 @@
       "additionalProperties": false,
       "properties": {
         "shards": {"oneOf": [{"type": "integer", "minimum": 1}, {"$ref": "#/$defs/auto"}]},
-        "shard_size": {"type": "integer", "minimum": 1}
+        "shard_size": {"type": "integer", "minimum": 1},
+        "lanes": {
+          "description": "Lane capacity of the leaf's lane pools (spec/partitioning.md §3, §10.1). Omitted: the runtime chooses. Changes no result. Ignored on a stencil or global leaf.",
+          "type": "integer", "minimum": 1
+        },
+        "reshard": {
+          "description": "Re-sharding under dt_scope shard (spec/partitioning.md §6.2): none (the default), or re-compose the shards every k macro steps.",
+          "oneOf": [
+            {"const": "none"},
+            {"type": "object", "additionalProperties": false, "required": ["every"], "properties": {"every": {"type": "integer", "minimum": 1}}}
+          ]
+        }
       }
     },
     "grid2": {

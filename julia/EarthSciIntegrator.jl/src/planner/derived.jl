@@ -124,6 +124,9 @@ clash with them.
 """
 const PROBE_COMPONENT = "JacobianEval"
 
+"""The model of the frozen documents' frozen states (spec/plan.md §6.5), reserved as `JacobianEval` is (§6.1.4)."""
+const FROZEN_COMPONENT = "FrozenEval"
+
 """The probe document's new state for the `k`-th term (§5.2.2)."""
 probe_state(k::Integer) = "$PROBE_COMPONENT.term_$k"
 
@@ -141,13 +144,23 @@ they reach are carried as in every derived document (§6.1.5).
 """
 probe_document(m::PlanModel, terms::AbstractVector) = _rhs_document(m, "probe", terms, true)
 
-function _rhs_document(m::PlanModel, name::AbstractString, terms::AbstractVector, probe::Bool)
+function _rhs_document(
+        m::PlanModel, name::AbstractString, terms::AbstractVector, probe::Bool;
+        zrhs::AbstractDict = Dict{String, Any}(), extra::AbstractVector = Any[], extra_refs::AbstractVector = String[]
+    )
     flat = m.flat
-    live = live_observeds(m, reduce(vcat, (t.refs for t in terms); init = String[]))
+    # §6.1.1: the observeds the terms reference and those every `ic` equation
+    # (all are written) references, with their definitions'.
+    refs_all = vcat(reduce(vcat, (t.refs for t in terms); init = String[]), extra_refs)
+    roots = copy(refs_all)
+    for (_, e) in flat.field_ics
+        append!(roots, String[n for n in EarthSciAST.free_variables(e)])
+    end
+    live = live_observeds(m, roots)
     models = Dict{String, Any}()
     # §6.3: the data-fed parameters this document's terms read, directly or
     # through live observeds, are its forcing slots.
-    fed = forcing_among(m, observed_closure(m, reduce(vcat, (t.refs for t in terms); init = String[])))
+    fed = forcing_among(m, observed_closure(m, refs_all))
     for dict in (flat.state_variables, flat.parameters, flat.observed_variables), (vname, v) in dict
         (is_state(m, vname) || is_param(m, vname) || vname in live) || continue
         is_forcing(m, vname) && !(vname in m.used_forcing) && continue        # unused: not declared
@@ -190,6 +203,22 @@ function _rhs_document(m::PlanModel, name::AbstractString, terms::AbstractVector
             end
         end
     end
+    # §6.1.2: each solved unknown's state equation, after the flattened
+    # model's equations and before the `ic` equations, in code-point order:
+    # its residual in its solving operator's residual document (§6.4), zero
+    # elsewhere.
+    for z in m.solved
+        lhs = Dict{String, Any}("op" => "D", "args" => Any[z], "wrt" => "t")
+        push!(component_model!(models, component_of(z))["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => get(zrhs, z, zero_rhs(m, z))))
+    end
+    # §5.9.4: the residual probe's states.
+    if !isempty(extra)
+        for (x, decl, rhs) in extra
+            v = component_model!(models, component_of(x))
+            v["variables"][last_segment(x)] = decl
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => rhs))
+        end
+    end
     for (x, e) in flat.field_ics
         push!(
             component_model!(models, component_of(x))["equations"],
@@ -200,7 +229,7 @@ function _rhs_document(m::PlanModel, name::AbstractString, terms::AbstractVector
     attach_operators!(models, m.operators)
     isets = Dict{String, Any}(k => Dict{String, Any}("kind" => "interval", "size" => n) for (k, n) in m.sizes)
     doc = Dict{String, Any}(
-        "esm" => "1.3.0", "metadata" => Dict{String, Any}("name" => String(name)),
+        "esm" => "2.6.0", "metadata" => Dict{String, Any}("name" => String(name)),
         "index_sets" => isets, "models" => models
     )
     dom = derived_domain(flat.domain)
@@ -372,3 +401,135 @@ end
 
 """The bytes of a derived document: EarthSciASTDiff's `stable_json` (§2.2)."""
 document_bytes(doc::AbstractDict) = EarthSciASTDiff.stable_json(doc)
+
+# ---------------------------------------------------------------------------
+# Argument bands (§5.2.2, D105)
+
+"""
+    reference_arguments(m, t) -> Set{String}
+
+Every name in a binding of an operator reference that term `t`'s expression
+holds, or that the definition of an observed `t` reads holds, transitively,
+that is not a state (§5.2.2, D105).
+"""
+function reference_arguments(m::PlanModel, t::Term)
+    out = Set{String}()
+    function walk(e)
+        e isa OpExpr || return
+        if e.op == APPLY_OPERATOR && e.bindings !== nothing
+            for b in values(e.bindings), v in EarthSciAST.free_variables(b)
+                is_state(m, v) || push!(out, v)
+            end
+        end
+        EarthSciAST.foreach_child(walk, e)
+        return
+    end
+    walk(t.expr)
+    for o in live_observeds(m, t.refs), r in get(m.observed_rhs, o, ASTExpr[])
+        walk(r)
+    end
+    return out
+end
+
+"""
+    argument_variables(m, axes, t) -> Vector{String}
+
+The variables term `t` reads as operator-reference arguments (§5.2.2,
+D105): every name of [`reference_arguments`](@ref) that is an observed or a
+parameter with a declared shape that has a dimension on a horizontal or the
+vertical axis or on a declared face set. (A dimension on any other index set
+reaches nothing, §5.2.3, so an array with only such dimensions is never
+differentiated.) Sorted by code point.
+"""
+function argument_variables(m::PlanModel, axes::Axes, t::Term)
+    return sort!(
+        [
+            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_param(m, v)) && haskey(m.shapes, v) &&
+                any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[v])
+        ]
+    )
+end
+
+"""
+    unshaped_argument_warnings(m, terms) -> Vector{Dict{String, Any}}
+
+The plan report's `unshaped_argument` warnings (§5.2.2): one per observed,
+in code-point order, that some term passes to an operator reference
+([`reference_arguments`](@ref)) and that is declared with no `shape` key.
+Such an observed may be an array by esm-spec §4.3.4's inference, which
+neither EarthSciAST binding performs when it flattens, so it is never an
+argument variable and its term's argument bands miss it.
+"""
+function unshaped_argument_warnings(m::PlanModel, terms)
+    names = Set{String}()
+    for t in terms, v in reference_arguments(m, t)
+        is_observed(m, v) && m.flat.observed_variables[v].shape === nothing && push!(names, v)
+    end
+    return [
+        Dict{String, Any}(
+            "code" => "unshaped_argument", "variable" => v,
+            "message" => "observed $v is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+        ) for v in sort!(collect(names))
+    ]
+end
+
+"""Whether the serialized left-hand side `lhs` defines `v` (`v`, `index(v, …)`, or either inside a `faq`)."""
+function _wire_defines(lhs, v::AbstractString)
+    lhs isa AbstractDict && get(lhs, "op", nothing) == "faq" && haskey(lhs, "expr") && (lhs = lhs["expr"])
+    lhs isa AbstractString && return lhs == v
+    return lhs isa AbstractDict && get(lhs, "op", nothing) == "index" && !isempty(lhs["args"]) && lhs["args"][1] == v
+end
+
+"""
+    argument_probe_document(m, terms, args) -> Dict
+
+§5.2.2's argument probe: the probe document of `terms` ([`probe_document`](@ref))
+in which every variable of `args` is instead a state of its own shape with
+the zero right-hand side: its definition (an observed's equation) and its
+data rule (a data-fed parameter's) are dropped. Its bands with row
+`probe_state(k)` and column in `args` are the `k`-th term's argument bands.
+"""
+function argument_probe_document(m::PlanModel, terms::AbstractVector, args)
+    doc = probe_document(m, terms)
+    models = doc["models"]
+    for v in args
+        comp = component_model!(models, component_of(v))
+        comp["variables"][last_segment(v)] = Dict{String, Any}("type" => "unknown", "shape" => Any[m.shapes[v]...])
+        filter!(eq -> !_wire_defines(eq["lhs"], v), comp["equations"])
+        push!(comp["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[v], "wrt" => "t"), "rhs" => zero_rhs(m, v)))
+    end
+    attach_operators!(models, m.operators)
+    return doc
+end
+
+"""
+    residual_document(m, name, op) -> Dict
+
+§6.4: the residual document of algebraic operator `op`: §6.1's document with
+no terms, each unknown paired with a residual of `op` (`op.pairing`) given
+that residual, written cell by cell, as its state equation.
+"""
+function residual_document(m::PlanModel, name::AbstractString, op)
+    zrhs = Dict{String, Any}()
+    for (r, z) in zip(op.residuals, op.pairing)
+        zrhs[z] = residual_rhs(m, r, get(m.shapes, z, String[]), op.pointer == "" ? "/schedule" : op.pointer)
+    end
+    return _rhs_document(m, name, Term[], false; zrhs, extra_refs = reduce(vcat, (r.refs for r in op.residuals); init = String[]))
+end
+
+"""
+    residual_probe_document(m, residuals, shapes, at) -> Dict
+
+§5.9.4's probe: §6.1's document with no terms, and residual `k` (of
+`residuals`, `(k, r)` pairs) as the right-hand side of a new state
+`JacobianEval.res_k` declared with `shapes[k]` and `default` 0.0.
+"""
+function residual_probe_document(m::PlanModel, residuals, shapes, at)
+    extra = Any[]
+    for ((k, r), shape) in zip(residuals, shapes)
+        decl = Dict{String, Any}("type" => "unknown", "default" => 0.0)
+        isempty(shape) || (decl["shape"] = Any[shape...])
+        push!(extra, (residual_probe_state(k), decl, residual_rhs(m, r, shape, at)))
+    end
+    return _rhs_document(m, "probe", Term[], false; extra, extra_refs = reduce(vcat, (r.refs for (_, r) in residuals); init = String[]))
+end

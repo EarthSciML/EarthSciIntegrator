@@ -652,7 +652,7 @@ impl Program {
 
     /// Evaluates `f(u, p, t)` with the parameters at their defaults and
     /// hands the program-layout result to `g`.
-    fn with_du<R>(
+    pub(crate) fn with_du<R>(
         &self,
         u: &[f64],
         t: f64,
@@ -677,6 +677,41 @@ impl Program {
             }
             out
         })
+    }
+
+    /// `S_r` (spec/plan.md §8.2, D106) at `(u, t)` with `forcing`: for every
+    /// canonical DOF, the sum of the absolute values of the operator's terms
+    /// there. `self` is the program of the probe document of the operator's
+    /// terms `vars` (each term's variable, in term order), whose state
+    /// `JacobianEval.term_k` holds the `k`-th term alone (§5.2.2).
+    pub fn summand_magnitudes(
+        &self,
+        dofs: &Dofs,
+        vars: &[&str],
+        u: &[f64],
+        t: f64,
+        forcing: &Forcing,
+    ) -> Result<Vec<f64>, String> {
+        self.with_du(u, t, forcing, |du| {
+            let mut s = vec![0.0; dofs.n];
+            for (k, x) in vars.iter().enumerate() {
+                let name = crate::derived::probe_state(k);
+                let (Some(block), Some(range)) = (self.block(du, &name), dofs.dofs_of(x)) else {
+                    return Err(format!("the terms' probe has no {name} for {x}"));
+                };
+                if block.len() != range.len() {
+                    return Err(format!(
+                        "{name} has {} cells, {x} {}",
+                        block.len(),
+                        range.len()
+                    ));
+                }
+                for (i, v) in block.iter().enumerate() {
+                    s[range.start + i] += v.abs();
+                }
+            }
+            Ok(s)
+        })?
     }
 
     /// The block of variable `name` in a program-layout vector.
@@ -823,6 +858,47 @@ pub fn band_jacobian(
         let mut out = Sparse::new();
         for (k, r, c) in points {
             *out.entry((r, c)).or_insert(0.0) += du[k];
+        }
+        out
+    })
+}
+
+/// `f_t` from a time-derivative document (spec/plan.md §6.7) at `(u, t)`,
+/// in canonical order: band field `J_k`'s cell `f` adds into the canonical
+/// position of its row variable's cell `f` (esm-jacobian-spec §8).
+pub fn time_derivative(
+    doc: &Program,
+    dofs: &Dofs,
+    entries: &[JacEntry],
+    u: &[f64],
+    t: f64,
+    forcing: &Forcing,
+) -> Result<Vec<f64>, String> {
+    let mut places = Vec::new();
+    for (k, en) in entries.iter().enumerate() {
+        let name = band_field(k + 1);
+        let (base, len) = doc
+            .block_range(&name)
+            .ok_or_else(|| format!("the time-derivative document's program has no {name}"))?;
+        let rows = dofs
+            .dofs_of(&en.u)
+            .ok_or_else(|| format!("time band {}: its row {} is not a state", k + 1, en.u))?;
+        if rows.len() != len {
+            return Err(format!(
+                "time band {}: the field {name} has {len} cells, its row {} {}",
+                k + 1,
+                en.u,
+                rows.len()
+            ));
+        }
+        places.push((base, rows.start, len));
+    }
+    doc.with_du(u, t, forcing, |du| {
+        let mut out = vec![0.0; dofs.n];
+        for &(base, start, len) in &places {
+            for f in 0..len {
+                out[start + f] += du[base + f];
+            }
         }
         out
     })

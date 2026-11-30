@@ -175,6 +175,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn fault(&self) -> Option<String> {
         None
     }
+    /// The operator as `Any`, for a runtime that evaluates operators it built
+    /// itself in another way (spec/partitioning.md §3: a plan's operators
+    /// over lists of cells). `None` for every other operator.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 
     /// `out += f_k(u, p, t)`.
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);
@@ -191,6 +197,32 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// (an operator that adds through [`MatrixStorage::add`] fills either).
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         unimplemented!("{}: jac", self.name())
+    }
+    /// Each nonzero entry of `J_k(u)` whose row and column are both among
+    /// `dofs` (ascending), handed to `f` as `(row position, column
+    /// position, value)`, positions into `dofs`; `u` is the model state. A
+    /// solve's Jacobian over its unknowns (spec/methods.md §15) is made of
+    /// these, so it never forms a matrix over the model state when the
+    /// operator knows its entries (a plan's, §8). The default fills a dense
+    /// model-sized matrix with [`jac`](Operator::jac).
+    fn jac_entries(
+        &self,
+        dofs: &[usize],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        f: &mut dyn FnMut(usize, usize, T),
+    ) {
+        let mut m = MatrixStorage::<T>::zeros(Structure::Dense, u.len());
+        self.jac(&mut m, u, p, t);
+        for (b, &c) in dofs.iter().enumerate() {
+            for (a, &r) in dofs.iter().enumerate() {
+                let v = m.get(r, c);
+                if v != T::zero() {
+                    f(a, b, v);
+                }
+            }
+        }
     }
     /// `J_k(u)` at a leaf's rows and columns, added into the leaf's storage
     /// over its state vector (§4, §8.3): leaf index `i` is model DOF

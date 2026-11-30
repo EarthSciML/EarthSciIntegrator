@@ -15,12 +15,15 @@ use std::collections::BTreeSet;
 const BEFORE_BANDS: &[&str] = &[
     "toy-model",
     "solver-external-mismatch",
-    "algebraic-equation",
     "discrete-event",
     "schedule-update",
     "reserved-component-name",
     "axes-unresolved",
     "axes-too-many",
+    "axes-faces-not-index-set",
+    "axes-faces-is-axis",
+    "axes-faces-cell-not-axis",
+    "axes-faces-size",
     "time-interval-empty",
     "time-interval-missing",
     "time-invalid-date",
@@ -37,6 +40,18 @@ fn refusal_fixtures() {
         let path = dir.join(name).join("run.json");
         let got = plan(&path, &Options::default(), &AstDiffBands);
         let (code, at) = (want["code"].as_str().unwrap(), want["at"].as_str().unwrap());
+        // A refusal only other planners raise (`planners` in
+        // spec/planner-errors.json, tests/conformance/README.md): this
+        // planner skips that check and plans the fixture.
+        if !raised_by_rust(code) {
+            match got {
+                Ok(_) => passed += 1,
+                Err(e) => failures.push(format!(
+                    "{name}: {code} is not a Rust refusal, so want a plan, got {e}"
+                )),
+            }
+            continue;
+        }
         match got {
             Err(PlanError::Refused(r)) if r.code == code && r.pointer == at => passed += 1,
             Err(e) => failures.push(format!("{name}: want {code} at {at}, got {e}")),
@@ -51,6 +66,34 @@ fn refusal_fixtures() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(passed, expected.as_object().unwrap().len());
+}
+
+/// Whether the Rust planner raises `code`: spec/planner-errors.json lists,
+/// in `planners`, the only planners that raise a refusal; absent, every
+/// planner does.
+fn raised_by_rust(code: &str) -> bool {
+    let path = conformance().join("../../spec/planner-errors.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let entry = v["codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == code)
+        .unwrap_or_else(|| panic!("{code} is not in spec/planner-errors.json"));
+    match entry.get("planners") {
+        None => true,
+        Some(p) => p.as_array().unwrap().iter().any(|x| x == "rust"),
+    }
+}
+
+/// The `planners` field read as the refusal fixtures read it: the
+/// time-derivative check is Julia's alone (D107), every other code is
+/// Rust's too.
+#[test]
+fn planners_field() {
+    assert!(!raised_by_rust("validation_time_band_model_failed"));
+    assert!(raised_by_rust(codes::AXES_UNRESOLVED));
+    assert!(raised_by_rust(codes::BAND_MODEL_FAILED));
 }
 
 /// `band_model_failed` (§5.2.2) is reported against the term it concerns.
