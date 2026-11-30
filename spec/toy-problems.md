@@ -106,7 +106,7 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 
 ### 1.12 `column_imex` (M4b)
 
-Implicit columns and IMEX Euler with the per-column banded solve (D128). Fixture `toy_column_imex`.
+Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
 
 - Index sets `x` (4, horizontal) and `lev` (6, vertical). States $A$ and $B$ over `x` × `lev`; $A$ starts at $1 + i/4 + k^2/8$ (an `ic`), $B$ at 0.25. Parameters $k_z = 40$, $v = 0.5$, $k_f = 3$, $k_b = 1.5$. Interval $[0, 1]$, macro step 0.25.
 - Three operators, by locality: `vertical` (column), $A_k' \mathrel{+}= k_z (A_{k+1} - 2A_k + A_{k-1})$ with zero flux at both ends; `horizontal` (stencil), periodic upwind advection of $A$ along `x` at speed $v$; `chemistry` (pointwise), $r = k_f A - k_b B$, $A' \mathrel{-}= r$, $B' \mathrel{+}= r$.

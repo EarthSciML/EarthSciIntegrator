@@ -1,4 +1,4 @@
-//! The banded column solve (D128) on the column toy (spec/toy-problems.md
+//! The banded column solve (D131) on the column toy (spec/toy-problems.md
 //! §1.12), as julia/EarthSciIntegrator.jl/test/column_runtime.jl tests it.
 
 use earthsci_integrator::planned::load_plan;

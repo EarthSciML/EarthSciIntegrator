@@ -27,7 +27,7 @@
   "step": {
     "dt": 0.25
   },
-  "description": "An implicit column leaf (vertical diffusion and the pointwise exchange, Rodas4 with a banded solve, D128) after an explicit stencil leaf.",
+  "description": "An implicit column leaf (vertical diffusion and the pointwise exchange, Rodas4 with a banded solve, D131) after an explicit stencil leaf.",
   "schedule": {
     "sequence": [
       {

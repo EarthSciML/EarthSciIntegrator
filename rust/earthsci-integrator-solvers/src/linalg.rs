@@ -41,7 +41,7 @@ pub enum Structure {
     /// `ncells` cells of `n` DOFs each, species-major: DOF `i` of cell `c`
     /// is at index `i·ncells + c`. The Jacobian is zero between cells.
     BlockDiagonal { ncells: usize, n: usize },
-    /// `column` storage (spec/operator-interface.md §4, D128): `n` variables
+    /// `column` storage (spec/operator-interface.md §4, D131): `n` variables
     /// of one shape that holds the vertical axis, of extent `nv`, so
     /// `ncols` columns of `m = n·nv` DOFs. `stride` is the product of the
     /// shape's extents before the vertical dimension. The state is
@@ -105,7 +105,7 @@ pub enum MatrixStorage<T> {
         n: usize,
         data: Vec<T>,
     },
-    /// `column` storage (D128): per column of `layout` (a
+    /// `column` storage (D131): per column of `layout` (a
     /// [`Structure::Column`]), LAPACK band storage of its `m × m` matrix
     /// with room for pivoting's fill, `ld = 2kl + ku + 1` rows by `m`
     /// columns, column-major: local entry `(r, c)` of column `col` at
@@ -607,7 +607,7 @@ impl<T: Scalar> BlockLu<T> {
     }
 }
 
-/// A per-column banded LU with partial pivoting (`banded`, D128;
+/// A per-column banded LU with partial pivoting (`banded`, D131;
 /// spec/methods.md §4.2): `dense_lu`'s arithmetic on each column's
 /// level-major matrix restricted to the band. As in LAPACK's `gbtrf`, the
 /// exchange of rows `k` and `p` swaps their entries in columns `k` onward
@@ -766,7 +766,7 @@ pub enum LinsolveKind {
     DenseLu,
     /// `block_lu`, with `pivot`.
     BlockLu { pivot: bool },
-    /// `banded`, per column with partial pivoting (D128).
+    /// `banded`, per column with partial pivoting (D131).
     Banded,
 }
 
@@ -992,7 +992,7 @@ mod tests {
         assert_eq!(wb.get(3, 3), 2.0);
     }
 
-    /// `banded` (D128) against `dense_lu` on the same matrix: the leaf's
+    /// `banded` (D131) against `dense_lu` on the same matrix: the leaf's
     /// species-major state permuted to each column's level-major order. The
     /// factorization and the forward solve agree bitwise (methods.md §4.2),
     /// the transposed solve to roundoff.

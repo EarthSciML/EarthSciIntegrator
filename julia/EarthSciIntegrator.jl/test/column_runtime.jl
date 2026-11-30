@@ -1,4 +1,4 @@
-# The banded column solve (D128; spec/operator-interface.md §4, spec/methods.md
+# The banded column solve (D131; spec/operator-interface.md §4, spec/methods.md
 # §4.2) and the column toy (spec/toy-problems.md §1.12).
 
 using EarthSciIntegrator

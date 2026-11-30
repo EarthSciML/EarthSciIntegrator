@@ -258,7 +258,7 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     class::String                # its locality class (spec/plan.md §5.2)
     # A column operator's vertical axis (`structure.column.axis`) and, for each
     # state of the layout whose shape holds it, its 1-based dimension there
-    # (read from the right-hand-side document; D128), else `nothing`.
+    # (read from the right-hand-side document; D131), else `nothing`.
     column::Union{Nothing, Tuple{String, Dict{String, Int}}}
 end
 
@@ -530,7 +530,7 @@ function bind_planned_leaf(ops, prob, id)
 end
 
 """
-The `column` storage (spec/operator-interface.md §4, §8.3, D128) of a leaf of
+The `column` storage (spec/operator-interface.md §4, §8.3, D131) of a leaf of
 planned operators `ops` over state variables `vars` (`loc` the leaf index of
 each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none:
 some operator has `structure.column`, all of those name one axis, and the
@@ -734,7 +734,7 @@ function plan_problem(
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
         # A column operator's index-set names, for the `column` storage of a
-        # banded leaf (spec/operator-interface.md §8.3, D128).
+        # banded leaf (spec/operator-interface.md §8.3, D131).
         dj = haskey(plan["operators"][n]["structure"], "column") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
         op = planned_operator(n, plan["operators"][n], L, r, j, tdoc; docjson = dj)

@@ -318,7 +318,7 @@ function lu_solve_transpose(F::BlockLU, b::AbstractVector)
 end
 
 # ---------------------------------------------------------------------------
-# Banded, per column (`banded`, D128): `dense_lu`'s arithmetic on each column's
+# Banded, per column (`banded`, D131): `dense_lu`'s arithmetic on each column's
 # level-major matrix, restricted to the band (spec/methods.md §4.2). As in
 # LAPACK's gbtrf/gbtrs, a row exchange at column k swaps columns k onward only;
 # the multipliers of earlier columns stay where they were computed, and the

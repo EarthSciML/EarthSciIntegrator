@@ -315,7 +315,7 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
-    // D128: a banded leaf's storage is `column` (operator-interface.md §4,
+    // D131: a banded leaf's storage is `column` (operator-interface.md §4,
     // §8.3), from its column operators' axis and its own states.
     if wants_banded(l.linsolve.as_ref()) {
         structure = column_structure(&ops, &dofs, id)?;
@@ -401,7 +401,7 @@ fn build_leaf<T: Scalar>(
                     _ => e,
                 }
             })?;
-            // D128: a banded W holds the couplings inside each column only,
+            // D131: a banded W holds the couplings inside each column only,
             // so every operator it differentiates is pointwise or column.
             if matches!(ls, LinsolveKind::Banded) {
                 for (k, op) in ops.iter().enumerate() {
@@ -934,7 +934,7 @@ fn imex_partition(
     Ok(parts)
 }
 
-/// Whether a `linsolve` value asks for `banded` (D128).
+/// Whether a `linsolve` value asks for `banded` (D131).
 fn wants_banded(v: Option<&serde_json::Value>) -> bool {
     match v {
         Some(serde_json::Value::String(s)) => s == "banded",
@@ -944,7 +944,7 @@ fn wants_banded(v: Option<&serde_json::Value>) -> bool {
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D128): some operator is a column operator over the leaf's own
+/// §8.3, D131): some operator is a column operator over the leaf's own
 /// states (`column_over`), all of those agree, and the half-bandwidths are
 /// the largest distances below and above the diagonal, in level-major local
 /// indices, of the band entries of the leaf's `pointwise` and `column`

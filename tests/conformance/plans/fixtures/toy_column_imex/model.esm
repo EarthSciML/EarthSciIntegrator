@@ -2,7 +2,7 @@
  "esm": "1.3.0",
  "metadata": {
   "name": "toy_column_imex",
-  "description": "M4b toy (spec/toy-problems.md \u00a71.12): two species over x \u00d7 lev; A diffuses vertically (column, zero flux), advects periodically along x (stencil, upwind) and converts reversibly to B (pointwise). The banded column solve (D128), with an implicit column leaf and with IMEX Euler."
+  "description": "M4b toy (spec/toy-problems.md \u00a71.12): two species over x \u00d7 lev; A diffuses vertically (column, zero flux), advects periodically along x (stencil, upwind) and converts reversibly to B (pointwise). The banded column solve (D131), with an implicit column leaf and with IMEX Euler."
  },
  "index_sets": {
   "x": {

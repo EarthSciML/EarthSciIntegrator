@@ -197,7 +197,7 @@ pub struct PlannedOperator {
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
     /// for each state of `states`, the 0-based dimension of its shape that
-    /// is that axis, if any (D128).
+    /// is that axis, if any (D131).
     column: Option<(String, Vec<Option<usize>>)>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
@@ -329,7 +329,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
-        // §8.3, D128: the leaf's own state variables, whole, of one shape
+        // §8.3, D131: the leaf's own state variables, whole, of one shape
         // that holds the axis at one dimension.
         let (axis, dims) = self.column.as_ref()?;
         let mut shape: Option<(&Vec<usize>, usize)> = None;
@@ -1770,7 +1770,7 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // A column operator's axis, at its dimension of each state (D128).
+    // A column operator's axis, at its dimension of each state (D131).
     let column = st["column"]["axis"].as_str().map(|axis| {
         (
             axis.to_string(),

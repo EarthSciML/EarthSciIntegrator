@@ -801,7 +801,7 @@ fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
-    // `toy_column_imex`'s stencil seam (M4b, D128).
+    // `toy_column_imex`'s stencil seam (M4b, D131).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,

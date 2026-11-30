@@ -598,7 +598,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # forms (all of them, except IMEX Euler's explicit part and every operator of
         # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
         jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : ops
-        # D128: a banded W holds the couplings inside each column only.
+        # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops
                 c = op isa LeafOperator ? op.op.class : ""
