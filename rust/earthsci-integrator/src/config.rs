@@ -212,6 +212,8 @@ pub enum Node {
     Map {
         id: Option<String>,
         op: String,
+        /// Model parameter ← step kind (spec/run-config.md §4.4, D129).
+        bind_dt: Option<std::collections::BTreeMap<String, String>>,
     },
     /// A `solve` node (spec/run-config.md §4.10), as written.
     Solve {
@@ -249,6 +251,9 @@ struct MapNode {
     #[serde(default)]
     id: Option<String>,
     map: String,
+    /// Written by the planner from the map operator's `bind_dt` (D129).
+    #[serde(default)]
+    bind_dt: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Node {
@@ -328,6 +333,7 @@ impl Node {
                 Ok(Node::Map {
                     id: m.id,
                     op: m.map,
+                    bind_dt: m.bind_dt,
                 })
             }
             other => Err(Error::Unimplemented(format!(

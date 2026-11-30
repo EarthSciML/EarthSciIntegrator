@@ -1,0 +1,123 @@
+//! A plan's maps and step limits (D129; spec/plan.md §6.8, spec/run-config.md
+//! §3.2, §4.8, §5) on toy_source_decay_map (spec/toy-problems.md §1.6), as
+//! julia/EarthSciIntegrator.jl/test/map_limit_runtime.jl tests them.
+
+use earthsci_integrator::leaf::stop_rule;
+use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use std::path::Path;
+
+fn run_case(case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/toy_source_decay_map");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("map_limit_runtime")
+        .join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(
+        &fx.join(format!("{case}.run.json")),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir))
+    .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+    let run = spec
+        .forward(&spec.u0(), &spec.problem.p)
+        .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+    (run, spec)
+}
+
+/// a = 1, r = 0.5: ForwardEuler u + aΔ, then the map u ← u e^{-rΔ}.
+fn sdm_step(u: f64, d: f64) -> f64 {
+    (u + 1.0 * d) * (-0.5 * d).exp()
+}
+
+fn macros(run: &ForwardRun<f64>) -> Vec<(f64, f64, String)> {
+    run.tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Macro { t, dt, reason, .. } => Some((*t, *dt, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn planned_map() {
+    let (run, _) = run_case("map");
+    let mut u = 0.0;
+    for _ in 0..8 {
+        u = sdm_step(u, 0.5);
+    }
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 4.0);
+    assert!((x[0] - u).abs() <= 1e-14 * u, "{} vs {u}", x[0]);
+}
+
+#[test]
+fn planned_limits() {
+    let (run, spec) = run_case("limits");
+    // spec/run-config.md §5 by hand: min(cfl/(1+u), 0.3), floored at 0.01.
+    let (mut u, mut t) = (0.0f64, 0.0f64);
+    let mut want = Vec::new();
+    while t != 4.0 {
+        let (mut l, mut src) = (0.5 / (1.0 + u), "Box.dtcap");
+        if 0.3 < l {
+            (l, src) = (0.3, "max");
+        }
+        l = 0.01f64.max(0.01 * (l / 0.01).floor());
+        let (h, reason) = if l <= 4.0 - t {
+            (l, src)
+        } else {
+            (4.0 - t, "tstop")
+        };
+        let (h, isstop) = stop_rule(t, h, 4.0);
+        let tb = if isstop { 4.0 } else { t + h };
+        u = sdm_step(u, tb - t);
+        want.push((t, tb - t, reason.to_string()));
+        t = tb;
+    }
+    assert_eq!(macros(&run), want);
+    assert!(want.iter().any(|w| w.2 == "max") && want.iter().any(|w| w.2 == "Box.dtcap"));
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    // The tape replays the run exactly.
+    let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
+#[test]
+fn planned_subcycle() {
+    let (run, _) = run_case("subcycle");
+    let mut u = 0.0f64;
+    let mut nsub = Vec::new();
+    for k in 0..4 {
+        let (mut a, mut n, end) = (k as f64, 0usize, k as f64 + 1.0);
+        while a != end {
+            let (h, isstop) = stop_rule(a, (0.5 / (1.0 + u)).min(end - a), end);
+            let b = if isstop { end } else { a + h };
+            u += 1.0 * (b - a);
+            a = b;
+            n += 1;
+        }
+        nsub.push(n);
+        u *= (-0.5f64).exp();
+    }
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    let got: Vec<usize> = run
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Subcycle { n, .. } => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, nsub);
+}

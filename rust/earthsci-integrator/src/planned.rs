@@ -628,16 +628,9 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
     if names.is_empty() {
         return Err(cfg("plan.json: the schedule names no operator".into()));
     }
-    for (name, role) in &names {
-        let what = match role {
-            Role::Term | Role::Algebraic => continue,
-            Role::Map => "a map node",
-        };
-        return Err(Error::Unimplemented(format!(
-            "operator {name}: the schedule runs it from {what}, which a plan's operators do not \
-             support at M2 (operator-interface.md §8)"
-        )));
-    }
+    // Map operators are built from their map documents below (§6.8, D129),
+    // not as term operators.
+    names.retain(|(_, role)| !matches!(role, Role::Map));
     // Each operator's documents, by the plan's `derived` list.
     let mut docs: HashMap<(String, String), String> = HashMap::new();
     for (path, d) in plan["derived"].as_object().into_iter().flatten() {
@@ -1024,6 +1017,80 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         }
         state_dofs.insert(name.clone(), r.collect());
     }
+    // §6.8 (D129): the map operators and the observed step limits, each a
+    // document built as a frozen residual document.
+    let mut maps: Vec<Arc<dyn crate::operator::MapOperator<T>>> = Vec::new();
+    let mut limits: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    let mut observed: Vec<(&(String, String), &String)> = docs
+        .iter()
+        .filter(|((_, k), _)| k == "map" || k == "limit")
+        .collect();
+    observed.sort();
+    for ((o, kind), path) in observed {
+        let entry = &plan["operators"][o.as_str()];
+        let (targets, names): (Vec<String>, Vec<String>) = if kind == "map" {
+            entry["writes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|t| {
+                    let src = entry["map"][t].as_str().unwrap_or_default().to_string();
+                    (t.to_string(), src)
+                })
+                .unzip()
+        } else {
+            (vec![], vec![o.clone()])
+        };
+        let f = PlannedFrozen::load(
+            dir,
+            tspan,
+            o,
+            &json!({ "frozen": names }),
+            &m.dofs,
+            &m.params,
+            &forcing,
+            &timeline,
+            &[],
+            path,
+            None,
+        )?;
+        if kind == "map" {
+            let mut tdofs = Vec::new();
+            for (t, fd) in targets.iter().zip(&f.fdofs) {
+                let r = m
+                    .dofs
+                    .dofs_of(t)
+                    .ok_or_else(|| refuse(o, path, format!("its target {t} is not a state")))?;
+                if r.len() != fd.len() {
+                    return Err(refuse(
+                        o,
+                        path,
+                        format!(
+                            "its target {t} has {} elements, its source {}",
+                            r.len(),
+                            fd.len()
+                        ),
+                    ));
+                }
+                tdofs.push(r.collect());
+            }
+            maps.push(Arc::new(PlannedMap {
+                name: o.clone(),
+                frozen: f,
+                targets: tdofs,
+            }));
+        } else {
+            if f.fdofs.len() != 1 || f.fdofs[0].len() != 1 {
+                return Err(refuse(
+                    o,
+                    path,
+                    "a limit document evaluates one scalar observed",
+                ));
+            }
+            limits.insert(o.clone(), Arc::new(f));
+        }
+    }
     let by_cell = m.shapes.values().all(|s| s.len() == 1 && s[0] == "cell");
     let problem = ToyProblem {
         name: plan["inputs"]["model"]["path"]
@@ -1038,9 +1105,10 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         variables,
         cells: by_cell.then_some(cell_of),
         operators,
-        maps: vec![],
+        maps,
         invariants: vec![],
         algebraic,
+        limits,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
@@ -1311,6 +1379,84 @@ impl PlannedFrozen {
             uf[j] = x[i];
         }
         uf
+    }
+}
+
+/// A map operator a plan supplies (spec/plan.md §5.1.5, §6.8, D129): its map
+/// document, evaluated as a frozen residual document, and each target's
+/// canonical DOFs, in target order. It takes no discrete decisions; its
+/// adjoint calls are refused, as the planner refuses an adjoint through a
+/// map (`unsupported_map_adjoint`).
+struct PlannedMap {
+    name: String,
+    frozen: PlannedFrozen,
+    targets: Vec<Vec<usize>>,
+}
+
+impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn writes(&self) -> Vec<usize> {
+        let mut w: Vec<usize> = self.targets.iter().flatten().copied().collect();
+        w.sort_unstable();
+        w
+    }
+    fn apply(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, _dt: f64, _mask: &mut Vec<u8>) {
+        use crate::algebraic::FrozenEval;
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        match self.frozen.values(&uf, p, t) {
+            Ok(vals) => {
+                for (ds, v) in self.targets.iter().zip(vals) {
+                    for (&d, x) in ds.iter().zip(v) {
+                        out[d] = T::from_f64(x);
+                    }
+                }
+            }
+            // A failed evaluation makes the targets non-finite, which the
+            // next step refuses.
+            Err(_) => {
+                for &d in self.targets.iter().flatten() {
+                    out[d] = T::from_f64(f64::NAN);
+                }
+            }
+        }
+    }
+    fn apply_frozen(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, dt: f64, _mask: &[u8]) {
+        let mut m = Vec::new();
+        self.apply(out, u, p, t, dt, &mut m);
+    }
+    fn map_vjp(
+        &self,
+        _out_u: &mut [T],
+        _out_p: &mut [f64],
+        _u: &[T],
+        _p: &[f64],
+        _t: f64,
+        _dt: f64,
+        _mask: &[u8],
+        _w: &[T],
+    ) {
+        panic!(
+            "map {}: the adjoint of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)",
+            self.name
+        )
+    }
+    fn map_jvp(
+        &self,
+        _out: &mut [T],
+        _u: &[T],
+        _p: &[f64],
+        _t: f64,
+        _dt: f64,
+        _mask: &[u8],
+        _v_u: &[T],
+        _v_p: &[f64],
+    ) {
+        panic!(
+            "map {}: the tangent of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)",
+            self.name
+        )
     }
 }
 

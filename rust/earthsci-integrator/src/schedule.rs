@@ -49,6 +49,13 @@ pub enum SNode {
         child: Box<SNode>,
         n: usize,
     },
+    /// A `subcycle` under `limits` (spec/run-config.md §4.8, D129): the
+    /// limits are `Schedule::limits[limits]`.
+    AdaptiveSubcycle {
+        id: String,
+        child: Box<SNode>,
+        limits: usize,
+    },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
         id: String,
@@ -62,6 +69,113 @@ pub struct MapSpec<T: Scalar> {
     pub id: String,
     pub op: Arc<dyn MapOperator<T>>,
     pub bind: BindKind,
+    /// The node's `bind_dt` (a plan's map, D129): parameter index and kind,
+    /// set in the parameters the map reads.
+    pub binds: Vec<(usize, BindKind)>,
+}
+
+/// One entry of a `limits` list (spec/run-config.md §5, D129): an observed's
+/// limit document, or a fixed maximum in seconds.
+#[derive(Clone)]
+pub enum LimitEntry {
+    Observed(String, Arc<dyn crate::algebraic::FrozenEval>),
+    Max(f64),
+}
+
+/// A `limits` list and `step.resolution`.
+#[derive(Clone)]
+pub struct LimitSpec {
+    pub entries: Vec<LimitEntry>,
+    pub resolution: Option<f64>,
+}
+
+impl LimitSpec {
+    /// The limits of a resolved `limits` list, the observed ones from the
+    /// problem's limit documents.
+    pub fn parse<T: Scalar>(
+        v: &serde_json::Value,
+        pb: &ToyProblem<T>,
+        what: &str,
+    ) -> Result<Self, Error> {
+        let mut entries = Vec::new();
+        for l in v.as_array().into_iter().flatten() {
+            match (l.as_str(), l.get("max")) {
+                (Some(name), _) => {
+                    let f = pb.limits.get(name).ok_or_else(|| {
+                        Error::Config(format!(
+                            "{what}: step limit {name} has no limit document; observed limits come from a plan (spec/plan.md §6.8)"
+                        ))
+                    })?;
+                    entries.push(LimitEntry::Observed(name.to_string(), f.clone()));
+                }
+                (None, Some(m)) => entries.push(LimitEntry::Max(parse_duration(m)?)),
+                _ => return Err(Error::Config(format!("{what}: limits entry {l}"))),
+            }
+        }
+        if entries.is_empty() {
+            return Err(Error::Config(format!("{what}: an empty limits list")));
+        }
+        Ok(LimitSpec {
+            entries,
+            resolution: None,
+        })
+    }
+
+    /// spec/run-config.md §5, "The step under limits, exactly": the
+    /// smallest limit at `(u, p, t)` (entries in written order, `<`),
+    /// floored at the resolution, against `tau − t`; its reason (the
+    /// observed's name, or `max`), or `tail` when `tau` is closer; then the
+    /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
+    /// NaN limit is `DtNaN`, a non-positive one `DtLessThanMin`.
+    pub fn step<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+    ) -> Result<(f64, String, bool), Error> {
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let (mut best, mut src) = (f64::INFINITY, tail.to_string());
+        for e in &self.entries {
+            let (v, s) = match e {
+                LimitEntry::Observed(name, f) => {
+                    let v = f
+                        .values(&uf, p, t)
+                        .map_err(|m| Error::Run(format!("step limit {name}: {m}")))?;
+                    let v = v.first().and_then(|x| x.first()).copied().ok_or_else(|| {
+                        Error::Run(format!("step limit {name}: its document gives no value"))
+                    })?;
+                    (v, name.clone())
+                }
+                LimitEntry::Max(d) => (*d, "max".to_string()),
+            };
+            if v.is_nan() {
+                return Err(Error::Run(format!(
+                    "DtNaN: step limit {s} is NaN at t = {t}"
+                )));
+            }
+            if v <= 0.0 {
+                return Err(Error::Run(format!(
+                    "DtLessThanMin: step limit {s} is {v} at t = {t}"
+                )));
+            }
+            if v < best {
+                best = v;
+                src = s;
+            }
+        }
+        if let Some(r) = self.resolution {
+            best = r.max(r * (best / r).floor());
+        }
+        let (h, reason) = if best <= tau - t {
+            (best, src)
+        } else {
+            (tau - t, tail.to_string())
+        };
+        let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
+        Ok((h, reason, isstop))
+    }
 }
 
 /// A built schedule: the node tree plus its leaves and maps.
@@ -70,6 +184,8 @@ pub struct Schedule<T: Scalar> {
     pub leaves: Vec<LeafSpec<T>>,
     pub maps: Vec<MapSpec<T>>,
     pub solves: Vec<SolveSpec<T>>,
+    /// The adaptive subcycles' limits (D129).
+    pub limits: Vec<LimitSpec>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -90,6 +206,7 @@ impl<T: Scalar> Schedule<T> {
             leaves: Vec::new(),
             maps: Vec::new(),
             solves: Vec::new(),
+            limits: Vec::new(),
         };
         let root = s.build_node(node, "root", pb, needs)?;
         s.root = root;
@@ -151,15 +268,38 @@ impl<T: Scalar> Schedule<T> {
                     idx: self.solves.len() - 1,
                 }
             }
-            Node::Map { id, op } => {
+            Node::Map { id, op, bind_dt } => {
                 let id = id_or(id);
                 let m = pb.map(op).ok_or_else(|| {
                     Error::Config(format!("map node {id}: no map operator named {op:?}"))
                 })?;
+                let mut binds = Vec::new();
+                for (name, kind) in bind_dt.iter().flatten() {
+                    let i = pb
+                        .param_names
+                        .iter()
+                        .position(|p| p == name)
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "map node {id}: bind_dt names unknown parameter {name:?}"
+                            ))
+                        })?;
+                    let k = match kind.as_str() {
+                        "leaf" | "node" => BindKind::Node,
+                        "macro" => BindKind::Macro,
+                        o => {
+                            return Err(Error::Config(format!(
+                                "map node {id}: bind_dt value {o:?}"
+                            )))
+                        }
+                    };
+                    binds.push((i, k));
+                }
                 self.maps.push(MapSpec {
                     id: id.clone(),
                     op: m,
                     bind: BindKind::Node,
+                    binds,
                 });
                 SNode::Map {
                     id,
@@ -188,10 +328,18 @@ impl<T: Scalar> Schedule<T> {
                 n,
                 limits,
             } => {
-                if limits.is_some() {
-                    return Err(Error::Unimplemented(
-                        "subcycle with limits needs limit operators (M2); use n".into(),
-                    ));
+                if let Some(l) = limits {
+                    // spec/run-config.md §4.8 (D129): adaptive substeps.
+                    let id = id_or(id);
+                    let spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                    self.limits.push(spec);
+                    let child =
+                        Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
+                    return Ok(SNode::AdaptiveSubcycle {
+                        id,
+                        child,
+                        limits: self.limits.len() - 1,
+                    });
                 }
                 let n = n.ok_or_else(|| Error::Config("subcycle needs n".into()))?;
                 if n < 1 {
@@ -234,7 +382,9 @@ fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<
         SNode::Sequence { id, children } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
-        SNode::Subcycle { id, child, .. } => (id, vec![child.as_ref()]),
+        SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
+            (id, vec![child.as_ref()])
+        }
     };
     if !seen.insert(id.clone()) {
         return Err(Error::Config(format!("duplicate node id {id:?}")));
@@ -1412,15 +1562,30 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 };
                 let mut out = u.to_vec();
                 let mut mask = Vec::new();
+                // The node's bind_dt (D129).
+                let pb: Vec<f64>;
+                let p = if m.binds.is_empty() {
+                    self.p
+                } else {
+                    let mut q = self.p.to_vec();
+                    for &(i, k) in &m.binds {
+                        q[i] = match k {
+                            BindKind::Macro => self.macro_dt,
+                            _ => delta,
+                        };
+                    }
+                    pb = q;
+                    &pb
+                };
                 match self.recorded(&path)? {
                     Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, self.p, t0, dt, mk);
+                        m.op.apply_frozen(&mut out, u, p, t0, dt, mk);
                         mask = mk.clone();
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, self.p, t0, dt, &mut mask),
+                    None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
@@ -1556,6 +1721,24 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     self.exec(c, u, tm, t1, false)?;
                 }
             }
+            SNode::AdaptiveSubcycle { id, child, limits } => {
+                let path = self.path(id);
+                let spec = &self.sched.limits[*limits];
+                let (mut a, mut n) = (t0, 0usize);
+                while a != t1 {
+                    let (h, _, isstop) = spec.step(u, self.p, a, t1, "remaining")?;
+                    let b = if isstop { t1 } else { a + h };
+                    self.exec(child, u, a, b, false)?;
+                    a = b;
+                    n += 1;
+                }
+                self.tape_out.push(TapeRecord::Subcycle {
+                    path,
+                    t: t0,
+                    dt: delta,
+                    n,
+                });
+            }
             SNode::Subcycle { id, child, n } => {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
@@ -1628,6 +1811,11 @@ pub struct RunSpec<T: Scalar> {
     pub bounds: Vec<f64>,
     /// The reason for each macro step's size.
     pub reasons: Vec<&'static str>,
+    /// `step.limits` (spec/run-config.md §5, D129): the macro steps are
+    /// then found from the state as the run goes (`bounds` is `[t0]`), and
+    /// land on every one of `limit_stops` (the tstops, `t_f` last).
+    pub limits: Option<LimitSpec>,
+    pub limit_stops: Vec<f64>,
     pub functional: Option<FunctionalSpec>,
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
@@ -1709,17 +1897,26 @@ impl<T: Scalar> RunSpec<T> {
             }
         }
         let step = rc.step.clone().unwrap_or_default();
-        if step.limits.is_some() || step.hit_multiples.is_some() || step.resolution.is_some() {
-            return Err(Error::Unimplemented(
-                "step.limits, hit_multiples and resolution need the planner's limit operators (M2)"
-                    .into(),
-            ));
-        }
-        let macro_dt = match &step.dt {
-            Some(v) => parse_duration(v)?,
-            None => {
+        // spec/run-config.md §5 (D129): limits, the resolution (which also
+        // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
+        let resolution = step.resolution.as_ref().map(parse_duration).transpose()?;
+        let mut limits = match &step.limits {
+            Some(l) => {
+                if step.dt.is_some() {
+                    return Err(Error::Config("step has both dt and limits".into()));
+                }
+                let mut s = LimitSpec::parse(l, &problem, "step")?;
+                s.resolution = resolution;
+                Some(s)
+            }
+            None => None,
+        };
+        let macro_dt = match (&step.dt, &limits) {
+            (Some(v), _) => parse_duration(v)?,
+            (None, Some(_)) => f64::NAN,
+            (None, None) => {
                 return Err(Error::Unimplemented(
-                    "a step without dt (the root leaf's steps as macro steps, D49) is not implemented at M1".into(),
+                    "a step without dt or limits (the root leaf's steps as macro steps, D49) is not implemented".into(),
                 ))
             }
         };
@@ -1735,6 +1932,9 @@ impl<T: Scalar> RunSpec<T> {
         };
         let node = rc.schedule_node()?;
         let mut schedule = Schedule::build(&node, &problem, needs)?;
+        for l in &mut schedule.limits {
+            l.resolution = resolution;
+        }
 
         // Adjoint settings.
         let mut wrt_u0 = false;
@@ -1937,9 +2137,33 @@ impl<T: Scalar> RunSpec<T> {
             tstops.sort_by(f64::total_cmp);
             tstops.dedup();
         }
-        let (bounds, reasons) = macro_bounds(tspan.0, tspan.1, macro_dt, &tstops);
+        // `hit_multiples`: every multiple k·m from model time zero in
+        // (t0, t_f], each the binary64 product.
+        if let Some(m) = &step.hit_multiples {
+            let m = parse_duration(m)?;
+            let mut k = (tspan.0 / m).floor() as i64;
+            while k as f64 * m <= tspan.1 {
+                let x = k as f64 * m;
+                if x > tspan.0 {
+                    tstops.push(x);
+                }
+                k += 1;
+            }
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+        }
+        let mut limit_stops = Vec::new();
+        let (bounds, reasons) = if limits.is_some() {
+            limit_stops = tstops.clone();
+            limit_stops.push(tspan.1);
+            limit_stops.sort_by(f64::total_cmp);
+            limit_stops.dedup();
+            (vec![tspan.0], vec![])
+        } else {
+            macro_bounds(tspan.0, tspan.1, macro_dt, &tstops)
+        };
         let is_bound = |x: f64| bounds.binary_search_by(|b| b.total_cmp(&x)).is_ok();
-        for &x in &stop_times {
+        for &x in stop_times.iter().filter(|_| limits.is_none()) {
             // Output times are tstops: macro-step boundaries under a fixed
             // step.dt (run-config §8 rule 9), or stops inside the interval of a
             // root leaf that substeps (spec/methods.md §10). A "step" or
@@ -1960,7 +2184,7 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         }
-        if let Some(f) = &functional {
+        if let Some(f) = functional.as_ref().filter(|_| limits.is_none()) {
             for &x in &f.times {
                 if !is_bound(x) {
                     return Err(Error::Config(format!(
@@ -1979,6 +2203,8 @@ impl<T: Scalar> RunSpec<T> {
             refresh_times: extra,
             bounds,
             reasons,
+            limits: limits.take(),
+            limit_stops,
             functional,
             wrt_u0,
             wrt_p,
@@ -2093,8 +2319,43 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
         };
         let index = tape.map(|tp| tp.index());
-        for k in 0..self.bounds.len() - 1 {
-            let (ta, tb) = (self.bounds[k], self.bounds[k + 1]);
+        let mut bounds = self.bounds.clone();
+        let mut reasons: Vec<String> = self.reasons.iter().map(|r| r.to_string()).collect();
+        if self.limits.is_some() {
+            if let Some(tp) = tape {
+                // A replay holds the recorded macro steps (spec/tape.md §3).
+                for r in &tp.records {
+                    if let TapeRecord::Macro { t, reason, .. } = r {
+                        if *t != t0 {
+                            bounds.push(*t);
+                        }
+                        reasons.push(reason.clone());
+                    }
+                }
+                bounds.push(self.tspan.1);
+            }
+        }
+        let mut k = 0;
+        loop {
+            if let (Some(lim), None) = (&self.limits, tape) {
+                if bounds.len() == k + 1 {
+                    let ta = bounds[k];
+                    if ta == self.tspan.1 {
+                        break;
+                    }
+                    let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
+                        .first()
+                        .copied()
+                        .unwrap_or(self.tspan.1);
+                    let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                    bounds.push(if isstop { tau } else { ta + h });
+                    reasons.push(reason);
+                }
+            }
+            if k + 1 >= bounds.len() {
+                break;
+            }
+            let (ta, tb) = (bounds[k], bounds[k + 1]);
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
@@ -2128,7 +2389,7 @@ impl<T: Scalar> RunSpec<T> {
                 path: k.to_string(),
                 t: ta,
                 dt: delta,
-                reason: self.reasons[k].to_string(),
+                reason: reasons[k].clone(),
             });
             out.checkpoints.push(Checkpoint {
                 macro_index: k + 1,
@@ -2143,6 +2404,7 @@ impl<T: Scalar> RunSpec<T> {
             {
                 out.outputs.push((tb, u.clone()));
             }
+            k += 1;
         }
         let (a, r) = out.tape.step_counts();
         out.accepted = a;
