@@ -1,0 +1,42 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "dt": 1,
+    "resolution": 0.1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "subcycle": {
+          "leaf": "source",
+          "alg": "ForwardEuler",
+          "dt": "step"
+        },
+        "limits": [
+          "Box.dtcap"
+        ],
+        "resolution": 0.05
+      },
+      {
+        "map": "decay"
+      }
+    ]
+  },
+  "description": "The subcycle with its own resolution 0.05 s, not step.resolution 0.1 s (D142)."
+}

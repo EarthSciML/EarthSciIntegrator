@@ -126,6 +126,7 @@ mutable struct AdaptiveSubcycleNode <: Node
     id::String
     child::Node
     limits::Any                      # a LimitSpec (interpreter.jl)
+    resolution::Any                  # its own resolution (D142): seconds, :none, or nothing for step.resolution
 end
 
 """
@@ -261,7 +262,9 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
     elseif kind == "subcycle"
         if haskey(spec, "limits")
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
-            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), limit_spec(spec["limits"], prob, "subcycle $id"))
+            r = get(spec, "resolution", nothing)
+            res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
+            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), limit_spec(spec["limits"], prob, "subcycle $id"), res)
         end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
         n = spec["n"]

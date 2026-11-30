@@ -1484,9 +1484,20 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     }
 
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<crate::algebraic::Entries, String> {
+        let o = self.values(x, p, t)?;
+        self.jacobian_at(x, &o, p, t)
+    }
+
+    fn jacobian_at(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+    ) -> Result<crate::algebraic::Entries, String> {
         let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
         let mut uf = self.state(x);
-        for (ds, v) in self.fdofs.iter().zip(self.values(x, p, t)?) {
+        for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
             for (&d, y) in ds.iter().zip(v) {
                 uf[d] = y;
             }

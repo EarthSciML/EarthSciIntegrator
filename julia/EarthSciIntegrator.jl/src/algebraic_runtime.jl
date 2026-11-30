@@ -69,10 +69,13 @@ function frozen_values(F::FrozenDocs, x, p, t)
     end
 end
 
-"""The Jacobian over the unknowns with the frozen observeds held at their values at `x` (spec/methods.md §15.5), dense."""
-function frozen_jacobian(F::FrozenDocs, x, nz, p, t)
+"""
+The Jacobian over the unknowns with the frozen observeds held at their values
+at `x` (spec/methods.md §15.5), or at `vals` when given (D139), dense.
+"""
+function frozen_jacobian(F::FrozenDocs, x, nz, p, t; vals = nothing)
     uf = frozen_state_vector(F, x)
-    for (ds, v) in zip(F.fdofs, frozen_values(F, x, p, t))
+    for (ds, v) in zip(F.fdofs, vals === nothing ? frozen_values(F, x, p, t) : vals)
         uf[ds] = v
     end
     A = Dict{Tuple{Int, Int}, Float64}()
@@ -744,7 +747,7 @@ One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 attempt converges when every criterion given is met; the change is measured
 from the previous iterate, so the starting iterate cannot meet it.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)))
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[])
     dofs = info.dofs
     F = _frozen(info, m)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
@@ -762,9 +765,38 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     B = SolveBlocks(info, m)
     δ = m.dt0
     nr_prev, η_prev = nothing, 0.5
+    obar = nothing
     for k in 1:m.maxiter
-        A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
-            residual_jacobian(ops, dofs, u, z, p, t)
+        # underrelax_frozen (D139): the picard step solves the frozen system
+        # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
+        # G + (J(Ō_k) − J(O)) z, exact when the residual is affine in the
+        # unknowns with the frozen observeds held.
+        gk, rk = g, r
+        if m.kind === :picard && !isempty(frelax)
+            x = _with_z(u, dofs, z)
+            ov = frozen_values(F, x, p, t)
+            ob = deepcopy(ov)
+            if obar !== nothing
+                for (i, w) in frelax
+                    ob[i] = w .* ov[i] .+ (1 - w) .* obar[i]
+                end
+            end
+            obar = ob
+            A = frozen_jacobian(F, x, length(z), p, t; vals = ob)
+            Ao = frozen_jacobian(F, x, length(z), p, t; vals = ov)
+            sh = zeros(length(z))
+            for ((rw, c), v) in A
+                sh[rw] += v * z[c]
+            end
+            for ((rw, c), v) in Ao
+                sh[rw] -= v * z[c]
+            end
+            gk = g .+ d .* sh
+            rk = _R(z, gk, l, h)
+        else
+            A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
+                residual_jacobian(ops, dofs, u, z, p, t)
+        end
         for (rc, v) in A
             A[rc] = v * d[rc[1]]
         end
@@ -788,15 +820,15 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         else
             # The generalized Jacobian of R (§15.3): an identity row where
             # `mid` takes a bound, else -G_z's row.
-            held = BitVector([(z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) for i in eachindex(z)])
+            held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
             s = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
-                nr = _norm2(r)
+                nr = _norm2(rk)
                 η = _forcing(nr, nr_prev, η_prev)
                 nr_prev, η_prev = nr, η
-                m.gmres === nothing ? _krylov_step(A, held, -r, B, m, η) : _gmres(A, 0.0, held, -r, m.gmres, η)
+                m.gmres === nothing ? _krylov_step(A, held, -rk, B, m, η) : _gmres(A, 0.0, held, -rk, m.gmres, η)
             else
-                m.gmres === nothing ? _linsolve(A, 0.0, held, -r, B, m.pivot) : _gmres(A, 0.0, held, -r, m.gmres, m.gmres.rtol)
+                m.gmres === nothing ? _linsolve(A, 0.0, held, -rk, B, m.pivot) : _gmres(A, 0.0, held, -rk, m.gmres, m.gmres.rtol)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
@@ -862,6 +894,16 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
         if a isa AbstractDict && haskey(a, "underrelax")
             push!(actions, "underrelax")
             z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d)
+        elseif a isa AbstractDict && haskey(a, "underrelax_frozen")
+            names = info.frozen === nothing ? String[] : info.frozen.names
+            fr = Tuple{Int, Float64}[]
+            for (o, w) in a["underrelax_frozen"]
+                i = findfirst(==(String(o)), names)
+                i === nothing && throw(ConfigError("solve: recover underrelax_frozen $o is not a frozen observed"))
+                push!(fr, (i, Float64(w)))
+            end
+            push!(actions, "underrelax_frozen")
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr)
         elseif a isa AbstractDict && haskey(a, "scale_param")
             i = findfirst(==(String(a["scale_param"])), pnames)
             i === nothing && throw(ConfigError("solve: recover scale_param $(a["scale_param"]) is not a scalar parameter"))

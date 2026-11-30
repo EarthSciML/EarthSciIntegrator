@@ -39,6 +39,10 @@ pub trait FrozenEval: Send + Sync {
     /// The Jacobian over the `nz` unknowns with the frozen observeds held at
     /// their values at `x` (spec/methods.md §15.5), by position.
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<Entries, String>;
+    /// [`FrozenEval::jacobian`] with the frozen observeds held at `frozen`
+    /// (each column-major, in order) instead of their values at `x`.
+    fn jacobian_at(&self, x: &[f64], frozen: &[Vec<f64>], p: &[f64], t: f64)
+        -> Result<Entries, String>;
     /// The frozen observeds `O_m`, in order (the plan entry's `frozen`).
     fn names(&self) -> &[String];
 }
@@ -307,6 +311,10 @@ pub enum MethodKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recover {
     Underrelax(f64),
+    /// `underrelax_frozen` (D139): an attempt whose picard iteration holds
+    /// each listed frozen observed (its position among the frozen
+    /// observeds) at ω O(z_k) + (1 − ω) Ō_{k−1}.
+    UnderrelaxFrozen(Vec<(usize, f64)>),
     ScaleParam {
         param: String,
         by: f64,
@@ -656,6 +664,17 @@ impl SolveMethod {
         {
             if let Some(w) = a.get("underrelax").and_then(Value::as_f64) {
                 recover.push(Recover::Underrelax(w));
+            } else if let Some(o) = a.get("underrelax_frozen").and_then(Value::as_object) {
+                let mut v = Vec::new();
+                for (name, w) in o {
+                    let i = frozen.iter().position(|x| x == name).ok_or_else(|| {
+                        Error::Config(format!(
+                            "solve: recover underrelax_frozen {name} is not a picard.freeze observed"
+                        ))
+                    })?;
+                    v.push((i, w.as_f64().unwrap_or(1.0)));
+                }
+                recover.push(Recover::UnderrelaxFrozen(v));
             } else if let Some(p) = a.get("scale_param").and_then(Value::as_str) {
                 recover.push(Recover::ScaleParam {
                     param: p.to_string(),
@@ -1154,6 +1173,7 @@ fn attempt<T: Scalar>(
     h: &[f64],
     omega: f64,
     d: &[f64],
+    frelax: &[(usize, f64)],
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
     // The iteration works on the scaled residual D·G (§15.1, D125); the
@@ -1187,14 +1207,60 @@ fn attempt<T: Scalar>(
     let mut o = observed(&z)?;
     let mut delta = m.dt0;
     let mut ew: Option<(f64, f64)> = None;
+    // underrelax_frozen (D139): the relaxed frozen observeds Ō_{k−1}.
+    let mut obar: Option<Vec<Vec<f64>>> = None;
     for k in 1..=m.maxiter {
+        // With relaxed frozen observeds, the picard step solves the frozen
+        // system at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)): its
+        // Jacobian at Ō_k, and the residual at Ō_k, G + (J(Ō_k) − J(O)) z,
+        // which is exact when the residual is affine in the unknowns with
+        // the frozen observeds held, as a picard iteration presumes.
+        let mut shift: Option<Vec<f64>> = None;
         let mut a = match (m.kind, fz) {
+            (MethodKind::Picard, Some(f)) if !frelax.is_empty() => {
+                let x = r.state_f64(&z);
+                let ok_ = f.values(&x, p, r.t).map_err(fail)?;
+                let ob: Vec<Vec<f64>> = match &obar {
+                    None => ok_.clone(),
+                    Some(prev) => {
+                        let mut ob = ok_.clone();
+                        for &(i, w) in frelax {
+                            for (e, (a, b)) in ok_[i].iter().zip(&prev[i]).enumerate() {
+                                ob[i][e] = w * a + (1.0 - w) * b;
+                            }
+                        }
+                        ob
+                    }
+                };
+                let jo = f.jacobian_at(&x, &ok_, p, r.t).map_err(fail)?;
+                let jb = f.jacobian_at(&x, &ob, p, r.t).map_err(fail)?;
+                let mut sh = vec![0.0; nz];
+                for (&(row, col), v) in &jb {
+                    sh[row] += v * z[col];
+                }
+                for (&(row, col), v) in &jo {
+                    sh[row] -= v * z[col];
+                }
+                shift = Some(sh);
+                obar = Some(ob);
+                jb
+            }
             (MethodKind::Picard, Some(f)) => f.jacobian(&r.state_f64(&z), p, r.t).map_err(fail)?,
             _ => r.gz(&z, p),
         };
         for ((row, _), v) in a.iter_mut() {
             *v *= d[*row];
         }
+        // The residual the step solves: G, or G at the relaxed frozen
+        // observeds (scaled as G is).
+        let (gk, rk) = match &shift {
+            None => (g.clone(), rr.clone()),
+            Some(sh) => {
+                let gt: Vec<f64> = (0..nz).map(|i| g[i] + d[i] * sh[i]).collect();
+                let rt = reform(&z, &gt, l, h);
+                (gt, rt)
+            }
+        };
         match m.kind {
             MethodKind::Ptc => {
                 // (δ⁻¹I − G_z) s = G; a component held at a bound by an
@@ -1233,12 +1299,12 @@ fn attempt<T: Scalar>(
             MethodKind::Newton | MethodKind::Picard => {
                 // The generalized Jacobian of R (§15.3).
                 let held: Vec<bool> = (0..nz)
-                    .map(|i| z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i])
+                    .map(|i| z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i])
                     .collect();
-                let b: Vec<f64> = rr.iter().map(|x| -x).collect();
+                let b: Vec<f64> = rk.iter().map(|x| -x).collect();
                 let step = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
-                    let nr = norm2(&rr);
+                    let nr = norm2(&rk);
                     let eta = forcing(nr, ew);
                     ew = Some((nr, eta));
                     match &m.gmres {
@@ -1336,7 +1402,7 @@ pub fn run_solve<T: Scalar>(
     let fz = frozen_of(info, m)?;
     let bl = Blocks::new(info, m)?;
     let mut actions = Vec::new();
-    let (mut z, mut ok, mut it) = attempt(r, fz, &bl, warm, p, m, &l, &h, 1.0, &d)?;
+    let (mut z, mut ok, mut it) = attempt(r, fz, &bl, warm, p, m, &l, &h, 1.0, &d, &[])?;
     let mut pp = p.to_vec();
     for a in &m.recover {
         if ok {
@@ -1345,7 +1411,11 @@ pub fn run_solve<T: Scalar>(
         match a {
             Recover::Underrelax(w) => {
                 actions.push("underrelax".to_string());
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, *w, &d)?;
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, *w, &d, &[])?;
+            }
+            Recover::UnderrelaxFrozen(fr) => {
+                actions.push("underrelax_frozen".to_string());
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr)?;
             }
             Recover::ScaleParam { param, by, max } => {
                 let i = pnames.iter().position(|x| x == param).ok_or_else(|| {
@@ -1360,18 +1430,18 @@ pub fn run_solve<T: Scalar>(
                     pp[i] *= by;
                     (l, h, d) = bounds(&pp)?;
                     actions.push("scale_param".to_string());
-                    (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d)?;
+                    (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, &[])?;
                 }
             }
             Recover::RevertWarmStart => {
                 actions.push("revert_warm_start".to_string());
-                (z, ok, it) = attempt(r, fz, &bl, initial, &pp, m, &l, &h, 1.0, &d)?;
+                (z, ok, it) = attempt(r, fz, &bl, initial, &pp, m, &l, &h, 1.0, &d, &[])?;
             }
             Recover::Method(mm) => {
                 // An attempt with another method from the warm start (D125).
                 actions.push("method".to_string());
                 let m2 = m.recover_method(mm);
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d)?;
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[])?;
             }
         }
     }

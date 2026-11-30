@@ -210,3 +210,54 @@ fn limits_after_solve() {
     let x = &run.outputs.last().unwrap().1;
     assert!((x[0] - (1.0 - z)).abs() < 1e-12, "{x:?}");
 }
+
+/// A subcycle's own resolution (D142): 0.05 s floors its substeps, not
+/// step.resolution's 0.1 s; "none" leaves them unfloored, as case
+/// subcycle does without a step.resolution.
+#[test]
+fn subcycle_resolution() {
+    let sub = |res: Option<f64>| -> (f64, Vec<usize>) {
+        let mut u = 0.0f64;
+        let mut nsub = Vec::new();
+        for k in 0..4 {
+            let (mut a, mut n, end) = (k as f64, 0usize, k as f64 + 1.0);
+            while a != end {
+                let mut l = 0.5 / (1.0 + u);
+                if let Some(r) = res {
+                    l = r.max(r * (l / r).floor());
+                }
+                let (h, isstop) = stop_rule(a, l.min(end - a), end);
+                let b = if isstop { end } else { a + h };
+                u += 1.0 * (b - a);
+                a = b;
+                n += 1;
+            }
+            nsub.push(n);
+            u *= (-0.5f64).exp();
+        }
+        (u, nsub)
+    };
+    let subs = |run: &ForwardRun<f64>| -> Vec<usize> {
+        run.tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect()
+    };
+    let (run, _) = run_case("subcycle_own_resolution");
+    let (u, n) = sub(Some(0.05));
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    assert_eq!(subs(&run), n);
+    // The substeps differ from step.resolution's (the state does not: a
+    // constant source is exact under ForwardEuler at any substep).
+    assert_eq!(n, [3, 5, 6, 6]);
+    assert_eq!(sub(Some(0.1)).1, [3, 5, 7, 8]);
+    let (run, _) = run_case("subcycle_no_resolution");
+    let (u, n) = sub(None);
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    assert_eq!(subs(&run), n);
+    assert_eq!(n, [3, 4, 5, 6]);
+}

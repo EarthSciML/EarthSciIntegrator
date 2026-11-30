@@ -664,6 +664,48 @@ pub fn check_schedule(
                     frozen_name(o.as_str().unwrap_or_default(), at, "frozen observed")?;
                 }
             }
+            // underrelax_frozen names picard.freeze observeds of a picard
+            // node (D139).
+            for (i, a) in meth
+                .get("recover")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let Some(uf) = a.get("underrelax_frozen").and_then(Value::as_object) else {
+                    continue;
+                };
+                let at = ptr(&ptr(&ptr(&n.key_ptr(key), "recover"), i), "underrelax_frozen");
+                let Some(fr) = meth
+                    .get("picard")
+                    .and_then(|p| p.get("freeze"))
+                    .and_then(Value::as_array)
+                else {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_SOLVE_OPTION,
+                        at,
+                        format!(
+                            "underrelax_frozen under-relaxes picard's frozen observeds; node {} has no picard method (D139)",
+                            n.id()
+                        ),
+                    ));
+                };
+                let mut names: Vec<&String> = uf.keys().collect();
+                names.sort();
+                for o in names {
+                    if !fr.iter().any(|x| x.as_str() == Some(o.as_str())) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            ptr(&at, o),
+                            format!(
+                                "underrelax_frozen {o} is not one of picard.freeze of node {} (D139)",
+                                n.id()
+                            ),
+                        ));
+                    }
+                }
+            }
             // Scale keys are unknowns of the node; values parameters or
             // observeds (D125).
             if let Some(sc) = meth.get("scale").and_then(Value::as_object) {

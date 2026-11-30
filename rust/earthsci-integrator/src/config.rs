@@ -211,6 +211,8 @@ pub enum Node {
         child: Box<Node>,
         n: Option<usize>,
         limits: Option<Value>,
+        /// Its own resolution under limits, a duration or "none" (D142).
+        resolution: Option<Value>,
     },
     /// `every` (spec/run-config.md §4.9), `hold` none.
     Every {
@@ -253,6 +255,8 @@ struct SubNode {
     n: Option<usize>,
     #[serde(default)]
     limits: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +353,7 @@ impl Node {
                     child: Box::new(Node::from_value(&s.subcycle)?),
                     n: s.n,
                     limits: s.limits,
+                    resolution: s.resolution,
                 })
             }
             "map" => {

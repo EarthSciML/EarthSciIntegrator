@@ -233,7 +233,8 @@ function build_run(
     # floors adaptive subcycles' substeps, §4.8), multiples as tstops.
     res = haskey(step, "resolution") ? parse_duration(step["resolution"], prob, "step.resolution") : nothing
     for n in nodes
-        n isa AdaptiveSubcycleNode && (n.limits.resolution = res)
+        # A subcycle's own resolution, or none, else step.resolution (D142).
+        n isa AdaptiveSubcycleNode && (n.limits.resolution = n.resolution === nothing ? res : n.resolution === :none ? nothing : n.resolution)
     end
     limits = nothing
     if haskey(step, "limits")

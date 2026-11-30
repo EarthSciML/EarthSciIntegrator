@@ -135,6 +135,21 @@ end
         r = 5 / sqrt(30)
         @test AR._rel_met(o, prev, r * 1.000001, nothing) && !AR._rel_met(o, prev, r * 0.999999, nothing)
     end
+    @testset "picard underrelax_frozen (D139)" begin
+        # §1.11 with c = 2.5 i: plain Picard diverges; ν under-relaxed by 0.5 converges.
+        run, pp = _run_case("toy_picard_roots", "underrelax_frozen")
+        @test _end(run, pp, "Picard.z") ≈ [1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2.0] atol = 1.0e-11
+        rec = _solve_record(run)
+        @test rec.recover == ["underrelax_frozen"]
+        @test rec.iterations <= 60
+        e = try
+            AR.plan(joinpath(CONF, "plans", "refusals", "underrelax-frozen-not-frozen", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa AR.PlannerRefusal && (e.code, e.at) == ("name_wrong_kind", "/schedule/method/recover/0/underrelax_frozen/Picard.c")
+    end
     @testset "box_scaled $case" for case in ("scaled_ptc", "recover_method")
         run, pp = _run_case("box_scaled", case)
         # z[1] at the state-free observed upper bound 1.5 zmax[1] = 0.375,

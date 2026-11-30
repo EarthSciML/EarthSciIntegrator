@@ -682,6 +682,21 @@ function check_algebraic_schedule(ctx, nodes)
                 frozen_name(o, nptr(n, key, "picard", "freeze", i - 1), "frozen observed")
             end
         end
+        # underrelax_frozen names picard.freeze observeds of a picard node (D139).
+        for (i, a) in enumerate(get(meth, "recover", Any[]))
+            (a isa AbstractDict && haskey(a, "underrelax_frozen")) || continue
+            haskey(meth, "picard") || refuse(
+                "unsupported_solve_option", nptr(n, key, "recover", i - 1, "underrelax_frozen"),
+                "underrelax_frozen under-relaxes picard's frozen observeds; node $(n.id) has no picard method (D139)"
+            )
+            fr = String.(meth["picard"]["freeze"])
+            for o in sort!(String.(collect(keys(a["underrelax_frozen"]))))
+                o in fr || refuse(
+                    "name_wrong_kind", nptr(n, key, "recover", i - 1, "underrelax_frozen", o),
+                    "underrelax_frozen $o is not one of picard.freeze of node $(n.id) (D139)"
+                )
+            end
+        end
         # Scale keys are unknowns of the node; values parameters or observeds (D125).
         zs = Set(node_unknowns(ctx, n))
         sc = get(meth, "scale", Dict{String, Any}())

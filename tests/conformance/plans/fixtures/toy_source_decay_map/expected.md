@@ -17,3 +17,7 @@ observed's definition. With an observed limit, also `Box.dtcap.limit.esm`, the s
   `{"bind_dt": {"Box.dt": "node"}, "id": "root.1", "map": "decay"}`.
 - `limits`: the same schedule; `step` `{"limits": ["Box.dtcap", {"max": 0.3}], "resolution": 0.01, "hit": []}`.
 - `subcycle`: `step.dt` 1; the source leaf under `subcycle` with `limits: ["Box.dtcap"]`, then the map.
+
+## subcycle_own_resolution, subcycle_no_resolution
+
+As `subcycle`, with `step.resolution` 0.1 s and the subcycle's own `resolution` (D142): 0.05 s, written in seconds on the resolved subcycle node; or `"none"`, written as given. `step` carries `resolution` 0.1.

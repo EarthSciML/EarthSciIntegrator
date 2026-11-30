@@ -136,6 +136,9 @@ pub struct LimitSpec {
     /// sequence run before the limits are evaluated (`step.after`, D138);
     /// 0 for none.
     pub after: usize,
+    /// A subcycle's own `resolution` (D142): set when it gives one, so
+    /// `step.resolution` does not replace it.
+    pub own_resolution: bool,
 }
 
 impl LimitSpec {
@@ -168,6 +171,7 @@ impl LimitSpec {
             entries,
             resolution: None,
             after: 0,
+            own_resolution: false,
         })
     }
 
@@ -427,11 +431,21 @@ impl<T: Scalar> Schedule<T> {
                 child,
                 n,
                 limits,
+                resolution,
             } => {
                 if let Some(l) = limits {
                     // spec/run-config.md §4.8 (D132): adaptive substeps.
                     let id = id_or(id);
-                    let spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                    let mut spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                    // Its own resolution, or none (D142).
+                    if let Some(r) = resolution {
+                        spec.own_resolution = true;
+                        spec.resolution = if r.as_str() == Some("none") {
+                            None
+                        } else {
+                            Some(parse_duration(r)?)
+                        };
+                    }
                     self.limits.push(spec);
                     let child =
                         Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
@@ -2071,7 +2085,7 @@ impl<T: Scalar> RunSpec<T> {
                 "the adjoint through an every node is not implemented in the Rust runtime".into(),
             ));
         }
-        for l in &mut schedule.limits {
+        for l in schedule.limits.iter_mut().filter(|l| !l.own_resolution) {
             l.resolution = resolution;
         }
         match (&step.after, &mut limits) {

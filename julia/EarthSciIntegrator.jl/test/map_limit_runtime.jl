@@ -83,6 +83,14 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         @test only(run.outputs[end][2]) == u
         @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == nsub
     end
+    # D142: a subcycle's own resolution (0.05 s) instead of step.resolution
+    # (0.1 s), or none; the state is exact either way (a constant source),
+    # the substeps differ.
+    @testset "subcycle resolution $case" for (case, n) in (("subcycle_own_resolution", [3, 5, 6, 6]), ("subcycle_no_resolution", [3, 4, 5, 6]))
+        run, pp = _sdm_run(case)
+        @test run.retcode == "Success"
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == n
+    end
     # spec/run-config.md §4.9: the map under `every`, period 1 s, on 0.5 s
     # macro steps: it fires on [0, 0.5), [1, 1.5), [2, 2.5), [3, 3.5), each
     # time over the time since its previous firing ended (D48).

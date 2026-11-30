@@ -1006,6 +1006,11 @@ function resolve_tree(ctx, n::SNode, stiff)
                     Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
                     for (i, l) in enumerate(n.spec["limits"])
             ]
+            # Its own resolution (D142): seconds, or "none".
+            if haskey(n.spec, "resolution")
+                r = n.spec["resolution"]
+                out["resolution"] = r == "none" ? "none" : plan_duration(ctx.model, r, nptr(n, "resolution"))
+            end
         end
     elseif n.kind == "map"
         # §7.1 (D132): the operator's bind_dt on the node.

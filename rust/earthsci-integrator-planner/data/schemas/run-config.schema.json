@@ -301,9 +301,11 @@
         "id": {"$ref": "#/$defs/nodeId"},
         "subcycle": {"$ref": "#/$defs/node"},
         "n": {"type": "integer", "minimum": 1},
-        "limits": {"$ref": "#/$defs/limits"}
+        "limits": {"$ref": "#/$defs/limits"},
+        "resolution": {"description": "With limits: the substeps' resolution, a duration or \"none\"; default step.resolution (spec/run-config.md §4.8, D142).", "anyOf": [{"$ref": "#/$defs/duration"}, {"const": "none"}]}
       },
-      "oneOf": [{"required": ["n"]}, {"required": ["limits"]}]
+      "oneOf": [{"required": ["n"]}, {"required": ["limits"]}],
+      "dependentRequired": {"resolution": ["limits"]}
     },
     "everyNode": {
       "type": "object",
@@ -457,6 +459,15 @@
               {
                 "type": "object", "required": ["underrelax"], "additionalProperties": false,
                 "properties": {"underrelax": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}}
+              },
+              {
+                "description": "A picard attempt that under-relaxes the listed picard.freeze observeds, each by its factor (spec/methods.md §15.7, D139).",
+                "type": "object", "required": ["underrelax_frozen"], "additionalProperties": false,
+                "properties": {"underrelax_frozen": {
+                  "type": "object", "minProperties": 1,
+                  "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+                  "additionalProperties": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+                }}
               },
               {
                 "type": "object", "required": ["scale_param", "by"], "additionalProperties": false,

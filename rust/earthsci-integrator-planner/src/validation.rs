@@ -323,7 +323,8 @@ pub(crate) fn band_model_with(
         // others the row reads (a velocity near a sign change), so that its
         // step is too. The central difference in column c alone at the
         // row-scaled step h = ε^(1/3) max(|u_c|, |b_c|, U_rc), U_rc the
-        // largest |J^B_rc' u_c'| / |J^B_rc| over the row's pattern columns:
+        // largest |J^B_rc' u_c'| / |J^B_rc| over the row's pattern columns
+        // (M_r in place of a zero |J^B_rc|):
         // the size u_c would need to weigh as much as the row's largest
         // contribution, where rounding is ε^(2/3) relative to the entry. τ
         // is taken at that step; a step that leaves the right-hand side's
@@ -332,12 +333,15 @@ pub(crate) fn band_model_with(
         open.retain(|&i| {
             let (r, c) = entries[i].0;
             let vb = jb.get(&(r, c)).copied().unwrap_or(0.0);
-            if vb == 0.0 {
+            // A zero band value (a coefficient that vanishes here) takes
+            // the row's largest band magnitude M_r in its place.
+            let scale_j = if vb != 0.0 { vb.abs() } else { m[&r] };
+            if scale_j == 0.0 {
                 return true;
             }
             let big_u = cols_of[&r]
                 .iter()
-                .map(|&c2| (jb.get(&(r, c2)).copied().unwrap_or(0.0) * u[c2]).abs() / vb.abs())
+                .map(|&c2| (jb.get(&(r, c2)).copied().unwrap_or(0.0) * u[c2]).abs() / scale_j)
                 .fold(0.0f64, f64::max);
             let h = cbrt_eps * u[c].abs().max(base[c].abs()).max(big_u);
             let h = (u[c] + h) - u[c];
@@ -539,6 +543,23 @@ mod tests {
         // A band value wrong by 1e-5 relative still fails.
         let e = check(f, &u, &jb(5e7 * (1.0 + 1e-5))).unwrap_err();
         assert!(e.contains("row-scaled step"), "{e}");
+    }
+
+    #[test]
+    fn rounding_bound_zero_entry_is_accepted_at_the_row_scaled_step() {
+        // D141: a zero band value in a row whose terms (about 5e-6) cancel
+        // (β·x2 against a constant, and x1 entering and leaving through
+        // 1e7·x1), at a column x1 near 5e-22 (step about 3e-27; a difference near 7e4): the change
+        // in f is only the row's rounding grain, so the difference is that
+        // grain over the step. At the row-scaled step (from M_r = 1.8e9)
+        // it is within τ; a true dependence of 1e4 (above 1e-6 M_r) fails.
+        let f = |v: &[f64]| vec![((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0], v[1]];
+        let u = [5e-22, 3e-15];
+        let jb = sparse(&[((0, 0), 0.0), ((0, 1), 1.8e9), ((1, 1), 1.0)]);
+        let r = check(f, &u, &jb).expect("zero entry within the rounding grain");
+        assert_eq!(r.accepted_by, [0, 0, 0, 0, 1]);
+        let g = |v: &[f64]| vec![((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0] + 1e4 * v[0], v[1]];
+        assert!(check(g, &u, &jb).is_err());
     }
 
     #[test]

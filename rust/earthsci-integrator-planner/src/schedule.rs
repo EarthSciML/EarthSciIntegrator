@@ -1488,6 +1488,15 @@ pub fn write(
                     list.push(json!({"max": dur(&l["max"], at)?}));
                 }
                 out.insert("limits".into(), Value::Array(list));
+                // Its own resolution (D142): seconds, or "none".
+                if let Some(r) = n.value.get("resolution") {
+                    let v = if r.as_str() == Some("none") {
+                        json!("none")
+                    } else {
+                        json!(dur(r, n.key_ptr("resolution"))?)
+                    };
+                    out.insert("resolution".into(), v);
+                }
             }
         }
         Kind::Every(child) => {

@@ -103,6 +103,7 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 - Algebraic equation `0 ~ c - ν z`, written with its unknown on the left (`ν z - c ~ 0`), so $g = c - z - z^3$.
 - Picard freezes $\nu$: its Jacobian is $-\nu$, and the iteration is $z \leftarrow c/(1 + z^2)$, which contracts at rate $2c z/(1+z^2)^2$ at the root, 0.64 in the slowest cell.
 - Roots: $z = (0.2367329038645632,\ 0.4238537990697833,\ 0.5673642266809228,\ 0.6823278038280195)$.
+- Variant `picard_stiff.esm` (D139): $c_i = 2.5 i$, roots $(1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2)$, where plain Picard diverges (its rate $2z^2/(1+z^2)$ exceeds 1 at every root); case `underrelax_frozen` recovers with $\nu$ under-relaxed by 0.5.
 - Variant `picard_faces.esm` (D137): the same over `cell` × `face` (2 × 2), $c = ((0.25, 0.5), (0.75, 1.0))$ (rows by cell), so the same four roots; case `l1_by_face` converges on the relative change of $\nu$ under `norm: {"l1_by": "face"}` (`stride` 2, `count` 2).
 
 ### 1.13 `solve_limit` (M4b)

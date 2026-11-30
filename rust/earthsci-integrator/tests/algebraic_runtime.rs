@@ -223,6 +223,21 @@ fn picard_faces_l1_by() {
 }
 
 #[test]
+fn picard_underrelax_frozen() {
+    // §1.11 with c = 2.5 i: plain Picard z ← c/ν(z) diverges; the recover
+    // ladder's underrelax_frozen holds ν at 0.5 ν(z_k) + 0.5 ν̄_{k−1} (D139).
+    let want = [1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2.0];
+    let (run, lp) = run_case("toy_picard_roots", "underrelax_frozen");
+    let z = at_end(&run, &lp, "Picard.z");
+    assert!(close(&z, &want, 1e-11), "{z:?}");
+    let TapeRecord::Solve { recover, iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(recover, &vec!["underrelax_frozen".to_string()]);
+    assert!(*iterations <= 60, "{iterations}");
+}
+
+#[test]
 fn box_lcp() {
     for case in ["newton", "newton_inexact", "ptc"] {
         let (run, lp) = run_case("toy_box_lcp", case);

@@ -152,7 +152,7 @@ A bound parameter is a constant of the adjoint's frozen tape, so it cannot appea
 
 ### 4.8 `subcycle`
 
-`{"subcycle": node, "n": k}` runs the child `k` times with Δ/k: substep $i$ starts at $t + i\,(Δ/k)$, and the last ends at $t + Δ$ exactly. `{"subcycle": node, "limits": [...]}` runs it adaptively: each substep is the minimum of the limits evaluated at the substep's start state and the time remaining, floored at `step.resolution`. The substep sequence is recorded on the tape.
+`{"subcycle": node, "n": k}` runs the child `k` times with Δ/k: substep $i$ starts at $t + i\,(Δ/k)$, and the last ends at $t + Δ$ exactly. `{"subcycle": node, "limits": [...]}` runs it adaptively: each substep is the minimum of the limits evaluated at the substep's start state and the time remaining, floored at the subcycle's own `resolution` when it gives one (a duration, or `"none"` for no floor, D142), else at `step.resolution`. The substep sequence is recorded on the tape.
 
 ### 4.9 `every`
 

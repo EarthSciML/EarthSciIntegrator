@@ -29,3 +29,9 @@ As `picard`, with `converged` `{"rel_change": "Picard.nu", "tol": 1e-12}` and `m
 The model `picard_faces.esm` (spec/toy-problems.md §1.11 variant, `cell` × `face`, 2 × 2), `picard` freezing `Picard.nu`, `converged` `{"rel_change": "Picard.nu", "tol": 1e-12, "norm": {"l1_by": "face"}}` (D137). The plan writes the norm `{"l1_by": "face", "stride": 2, "count": 2}`: `face` is `nu`'s second index set, after `cell` of extent 2. The documents are `picard`'s over the larger shape.
 
 **Derived.** picard.frozen_jacobian.esm, picard.frozen_residual.esm, picard.jacobian.esm, picard.residual.esm
+
+## underrelax_frozen
+
+The model `picard_stiff.esm` (§1.11 with $c_i = 2.5 i$), `picard` freezing `Picard.nu`, `converged` `{"residual": 1e-12}`, `maxiter` 100, `recover` `[{"underrelax_frozen": {"Picard.nu": 0.5}}]` as given (D139). The documents are `picard`'s.
+
+**Derived.** picard.frozen_jacobian.esm, picard.frozen_residual.esm, picard.jacobian.esm, picard.residual.esm
