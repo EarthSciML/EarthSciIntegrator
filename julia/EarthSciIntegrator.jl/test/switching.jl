@@ -42,7 +42,11 @@ function _exact(case, t)
     return xc + 1.0e-4 * (t - 150) * (t - 150) / 2
 end
 
-_bitwise(a, b) = length(a) == length(b) && all(i -> a[i][1] === b[i][1] && SW.bitwise_same(a[i][2], b[i][2]), eachindex(a))
+# The replay's outputs (which leave out the run's start) are the forward run's, bitwise.
+function _bitwise(rep, fwd)
+    fwd = [o for o in fwd if o[1] > first(fwd)[1]]
+    return length(rep) == length(fwd) && all(i -> rep[i][1] === fwd[i][1] && SW.bitwise_same(rep[i][2], fwd[i][2]), eachindex(rep))
+end
 
 # Methods that integrate a sliding mode; a Rosenbrock method locates crossings
 # but refuses to slide (spec/methods.md §16.5). BackwardEuler slides too, but
