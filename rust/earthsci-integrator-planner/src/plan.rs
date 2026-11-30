@@ -1281,7 +1281,8 @@ impl Planned {
                     }
                 }
             };
-            let resolved = crate::algebraic::resolve_method(&meth, ls);
+            let mut resolved = crate::algebraic::resolve_method(&meth, ls);
+            crate::algebraic::resolve_l1_by(&self.model, &mut resolved);
             if solve {
                 let mut unknowns: Vec<String> = n.value["unknowns"]
                     .as_array()

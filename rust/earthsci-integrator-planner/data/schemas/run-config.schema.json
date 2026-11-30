@@ -431,9 +431,16 @@
           "properties": {
             "residual": {"$ref": "#/$defs/positiveNumber"},
             "rel_change": {"$ref": "#/$defs/qualifiedName"},
-            "tol": {"$ref": "#/$defs/positiveNumber"}
+            "tol": {"$ref": "#/$defs/positiveNumber"},
+            "norm": {
+              "description": "The rel_change norm: 'l2' (default), or the 2-norm over the slices along one of the observed's index sets of each slice's 1-norm (spec/methods.md §15.2, D137).",
+              "oneOf": [
+                {"const": "l2"},
+                {"type": "object", "additionalProperties": false, "required": ["l1_by"], "properties": {"l1_by": {"type": "string", "minLength": 1}, "stride": {"description": "Written by the planner (spec/plan.md §7.1).", "type": "integer", "minimum": 1}, "count": {"description": "Written by the planner.", "type": "integer", "minimum": 1}}}
+              ]
+            }
           },
-          "dependentRequired": {"rel_change": ["tol"]}
+          "dependentRequired": {"rel_change": ["tol"], "norm": ["rel_change"]}
         },
         "maxiter": {"type": "integer", "minimum": 1},
         "scale": {

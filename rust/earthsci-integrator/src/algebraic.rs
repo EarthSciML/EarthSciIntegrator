@@ -330,6 +330,9 @@ pub struct SolveMethod {
     /// (spec/plan.md §6.5).
     pub rel_change: Option<usize>,
     pub rel_tol: f64,
+    /// `converged.norm` `l1_by` as the plan resolves it (D137): `(stride,
+    /// count)`; `None` for the 2-norm.
+    pub rel_norm: Option<(usize, usize)>,
     pub maxiter: usize,
     pub recover: Vec<Recover>,
     /// `linsolve` `block_lu` or `sparse_block_lu`: one LU per block of the
@@ -696,6 +699,15 @@ impl SolveMethod {
                 .and_then(|c| c.get("tol"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
+            rel_norm: conv
+                .and_then(|c| c.get("norm"))
+                .filter(|n| n.is_object())
+                .map(|n| {
+                    (
+                        n["stride"].as_u64().unwrap_or(1) as usize,
+                        n["count"].as_u64().unwrap_or(1) as usize,
+                    )
+                }),
             maxiter: m.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
@@ -742,6 +754,7 @@ impl SolveMethod {
             tol: 1e-10,
             rel_change: None,
             rel_tol: 0.0,
+            rel_norm: None,
             block: false,
             maxiter: 100,
             recover: vec![],
@@ -1105,11 +1118,24 @@ fn frozen_of<'a>(
     Ok(Some(f.as_ref()))
 }
 
-/// `converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖₂ ≤ tol ‖O_k‖₂`.
-fn rel_met(o: &[f64], prev: &[f64], tol: f64) -> bool {
-    let d: f64 = o.iter().zip(prev).map(|(a, b)| (a - b) * (a - b)).sum();
-    let n: f64 = o.iter().map(|a| a * a).sum();
-    d.sqrt() <= tol * n.sqrt()
+/// `converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖ ≤ tol ‖O_k‖`, the
+/// 2-norm over O's elements, or under an `l1_by` norm `(stride, count)`
+/// (D137) the 2-norm over the slices of each slice's 1-norm.
+fn rel_met(o: &[f64], prev: &[f64], tol: f64, norm: Option<(usize, usize)>) -> bool {
+    let Some((stride, count)) = norm else {
+        let d: f64 = o.iter().zip(prev).map(|(a, b)| (a - b) * (a - b)).sum();
+        let n: f64 = o.iter().map(|a| a * a).sum();
+        return d.sqrt() <= tol * n.sqrt();
+    };
+    let mut d = vec![0.0; count];
+    let mut a = vec![0.0; count];
+    for (i, (x, y)) in o.iter().zip(prev).enumerate() {
+        let b = (i / stride) % count;
+        d[b] += (x - y).abs();
+        a[b] += x.abs();
+    }
+    let n2 = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    n2(&d) <= tol * n2(&a)
 }
 
 /// One attempt from `z0` with under-relaxation `omega` (§15.2–§15.5). With
@@ -1265,7 +1291,7 @@ fn attempt<T: Scalar>(
             }
         } else {
             let onew = observed(&z)?;
-            let met = conv(&z, &g) <= m.tol && rel_met(&onew, &o, m.rel_tol);
+            let met = conv(&z, &g) <= m.tol && rel_met(&onew, &o, m.rel_tol, m.rel_norm);
             o = onew;
             if met {
                 return Ok((z, true, k));
@@ -1763,4 +1789,28 @@ pub fn replay_held<T: Scalar>(
         }
     }
     Ok(z)
+}
+
+#[cfg(test)]
+mod rel_norm_tests {
+    use super::rel_met;
+
+    #[test]
+    fn l1_by_slices() {
+        // Two slices of stride 2 (elements 0, 1 | 2, 3): change (3, 4 | 0, 0)
+        // has slice 1-norms (7, 0), the value (1, 2 | 3, 4) has (3, 7):
+        // 7 / √58 ≈ 0.919, against the 2-norm's 5 / √30 ≈ 0.913.
+        let o = [1.0, 2.0, 3.0, 4.0];
+        let prev = [-2.0, -2.0, 3.0, 4.0];
+        let r = 7.0 / 58f64.sqrt();
+        assert!(rel_met(&o, &prev, r * 1.000001, Some((2, 2))));
+        assert!(!rel_met(&o, &prev, r * 0.999999, Some((2, 2))));
+        let r2 = 5.0 / 30f64.sqrt();
+        assert!(rel_met(&o, &prev, r2 * 1.000001, None));
+        assert!(!rel_met(&o, &prev, r2 * 0.999999, None));
+        // stride 1, count 2: slices (0, 2 | 1, 3), change 1-norms (3, 4).
+        let r = 5.0 / (16f64 + 36.0).sqrt();
+        assert!(rel_met(&o, &prev, r * 1.000001, Some((1, 2))));
+        assert!(!rel_met(&o, &prev, r * 0.999999, Some((1, 2))));
+    }
 }

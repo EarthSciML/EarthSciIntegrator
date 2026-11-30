@@ -698,6 +698,17 @@ function check_algebraic_schedule(ctx, nodes)
         conv = get(meth, "converged", Dict{String, Any}())
         # A rel_change observed need only be an observed (§6.5).
         haskey(conv, "rel_change") && need_kind(m, conv["rel_change"], :observed, nptr(n, key, "converged", "rel_change"), "rel_change observed")
+        # An l1_by norm names an index set of the rel_change observed (D137).
+        nm = get(conv, "norm", "l2")
+        if nm isa AbstractDict
+            at = nptr(n, key, "converged", "norm", "l1_by")
+            X = String(nm["l1_by"])
+            haskey(m.sizes, X) || refuse("name_unresolved", at, "l1_by $X is not an index set of the flattened model")
+            o = String(conv["rel_change"])
+            X in get(m.shapes, o, String[]) || refuse(
+                "name_wrong_kind", at, "l1_by $X is not an index set of the rel_change observed $o, of shape $(get(m.shapes, o, String[]))"
+            )
+        end
     end
     for n in nodes
         n.kind == "solve" || continue
@@ -895,10 +906,25 @@ function resolve_method(ctx, meth::AbstractDict, op)
     haskey(meth, "ptc") || (out["linesearch"] = get(meth, "linesearch", "none"))
     c = get(meth, "converged", Dict{String, Any}("residual" => 1.0e-10))
     out["converged"] = Dict{String, Any}(k => v for (k, v) in c)
+    nm = get(c, "norm", "l2")
+    nm isa AbstractDict && (out["converged"]["norm"] = l1_by_norm(ctx.model, String(c["rel_change"]), String(nm["l1_by"])))
     out["maxiter"] = get(meth, "maxiter", 100)
     haskey(meth, "scale") && (out["scale"] = Dict{String, Any}(String(k) => v for (k, v) in meth["scale"]))
     haskey(meth, "recover") && (out["recover"] = Any[resolve_recover(a) for a in meth["recover"]])
     return out
+end
+
+"""
+An `l1_by` norm resolved (§7.1, D137): with `stride` the product of the
+extents of the observed's index sets before `X` and `count` the extent of
+`X`, element `i` (0-based, column-major) of the observed lies in slice
+`(i ÷ stride) mod count`.
+"""
+function l1_by_norm(m::PlanModel, o, X)
+    sh = m.shapes[o]
+    j = findfirst(==(X), sh)
+    stride = prod(Int[m.sizes[Y] for Y in sh[1:(j - 1)]]; init = 1)
+    return Dict{String, Any}("l1_by" => X, "stride" => stride, "count" => m.sizes[X])
 end
 
 """A `recover` action as written, but a `{"method": M}` step with `M`'s method key, `linesearch` and `maxiter` defaulted (§7.1, D125)."""

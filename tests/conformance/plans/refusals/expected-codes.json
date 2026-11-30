@@ -155,6 +155,10 @@
     "code": "precision_rhs_below_state",
     "at": "/precision/default"
   },
+  "rel-change-l1-by-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/method/converged/norm/l1_by"
+  },
   "reserved-component-name": {
     "code": "reserved_component_name",
     "at": "/model"

@@ -710,6 +710,31 @@ pub fn check_schedule(
             {
                 let at = ptr(&ptr(&n.key_ptr(key), "converged"), "rel_change");
                 need_observed(info, o, at, "rel_change observed")?;
+                // An l1_by norm names an index set of the observed (D137).
+                if let Some(x) = meth["converged"]
+                    .get("norm")
+                    .and_then(|v| v.get("l1_by"))
+                    .and_then(Value::as_str)
+                {
+                    let at = ptr(&ptr(&ptr(&n.key_ptr(key), "converged"), "norm"), "l1_by");
+                    if !info.index_sets.contains_key(x) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("l1_by {x} is not an index set of the flattened model"),
+                        ));
+                    }
+                    let sh = info.array_shapes.get(o).cloned().unwrap_or_default();
+                    if !sh.iter().any(|y| y == x) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!(
+                                "l1_by {x} is not an index set of the rel_change observed {o}, of shape {sh:?}"
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1323,6 +1348,36 @@ pub fn pair_node(info: &ModelInfo, sn: &SolvingNode) -> Result<Vec<String>> {
 /// The default consistent initialization of a DAE (spec/run-config.md §4.3).
 pub fn default_initialize() -> Value {
     json!({"newton": {}, "linesearch": "backtracking", "converged": {"residual": 1.0e-10}, "maxiter": 100})
+}
+
+/// An `l1_by` norm resolved (spec/plan.md §7.1, D137): with `stride` the
+/// product of the extents of the observed's index sets before `x` and
+/// `count` the extent of `x`, element `i` (0-based, column-major) of the
+/// observed lies in slice `(i / stride) % count`.
+pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
+    let Some(c) = method.get_mut("converged").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let (Some(o), Some(x)) = (
+        c.get("rel_change").and_then(Value::as_str).map(str::to_string),
+        c.get("norm")
+            .and_then(|v| v.get("l1_by"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    ) else {
+        return;
+    };
+    let sh = info.array_shapes.get(&o).cloned().unwrap_or_default();
+    let stride: i64 = sh
+        .iter()
+        .take_while(|y| **y != x)
+        .map(|y| info.index_sets[y])
+        .product();
+    let count = info.index_sets[&x];
+    c.insert(
+        "norm".into(),
+        json!({"l1_by": x, "stride": stride, "count": count}),
+    );
 }
 
 /// A solve method (or a DAE's `initialize`) with every option defaulted;

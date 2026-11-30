@@ -204,6 +204,25 @@ fn picard_roots() {
 }
 
 #[test]
+fn picard_faces_l1_by() {
+    // §1.11 over cell × face under PISM's norm (D137): the same four roots,
+    // column-major over (cell, face), c = ((0.25, 0.5), (0.75, 1.0)).
+    let want = [
+        0.2367329038645632,
+        0.5673642266809228,
+        0.4238537990697833,
+        0.6823278038280195,
+    ];
+    let (run, lp) = run_case("toy_picard_roots", "l1_by_face");
+    let z = at_end(&run, &lp, "Picard.z");
+    assert!(close(&z, &want, 1e-11), "{z:?}");
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert!((30..=100).contains(iterations), "{iterations}");
+}
+
+#[test]
 fn box_lcp() {
     for case in ["newton", "newton_inexact", "ptc"] {
         let (run, lp) = run_case("toy_box_lcp", case);

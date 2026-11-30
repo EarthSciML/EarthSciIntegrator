@@ -229,6 +229,7 @@ struct SolveMethod
     tol::Float64                     # converged.residual; Inf when only rel_change is given
     relchange::Int                   # the rel_change observed's m among the frozen observeds (spec/plan.md §6.5); 0 for none
     rctol::Float64
+    rcnorm::Any                      # converged.norm l1_by (D137): (stride, count); nothing for the 2-norm
     maxiter::Int
     recover::Vector{Any}
     pivot::Bool
@@ -275,11 +276,14 @@ function SolveMethod(m::AbstractDict, id)
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
-        Float64(get(conv, "tol", 0.0)), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
+        Float64(get(conv, "tol", 0.0)), _rel_norm(get(conv, "norm", "l2")), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls)
     )
 end
+
+"""`converged.norm` as the plan resolves it (spec/plan.md §7.1, D137): `nothing` for `l2`, else `(stride, count)`."""
+_rel_norm(nm) = nm isa AbstractDict ? (Int(nm["stride"]), Int(nm["count"])) : nothing
 
 """`ptc.growth`: a number, or `Inf` for "uncapped" (switched evolution relaxation, D125)."""
 _growth(g) = g == "uncapped" ? Inf : Float64(g)
@@ -294,7 +298,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
     p = get(mm, "ptc", Dict{String, Any}())
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
-        Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, Int(get(mm, "maxiter", 100)),
+        Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres
     )
 end
@@ -717,8 +721,22 @@ function _frozen(info::AlgebraicInfo, m::SolveMethod)
     return F
 end
 
-"""`converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖₂ ≤ tol ‖O_k‖₂`."""
-_rel_met(o, oprev, tol) = sqrt(sum(abs2, o .- oprev)) <= tol * sqrt(sum(abs2, o))
+"""
+`converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖ ≤ tol ‖O_k‖`, the 2-norm
+over O's elements, or under an `l1_by` norm `(stride, count)` (D137) the
+2-norm over the slices of each slice's 1-norm.
+"""
+_rel_met(o, oprev, tol, ::Nothing) = sqrt(sum(abs2, o .- oprev)) <= tol * sqrt(sum(abs2, o))
+function _rel_met(o, oprev, tol, (stride, count)::Tuple{Int, Int})
+    d = zeros(count)
+    a = zeros(count)
+    for i in eachindex(o)
+        b = mod(div(i - 1, stride), count) + 1
+        d[b] += abs(o[i] - oprev[i])
+        a[b] += abs(o[i])
+    end
+    return sqrt(sum(abs2, d)) <= tol * sqrt(sum(abs2, a))
+end
 
 """
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
@@ -806,7 +824,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             conv(z, g) <= m.tol && return z, true, k
         else
             onew = O(z)
-            met = conv(z, g) <= m.tol && _rel_met(onew, o, m.rctol)
+            met = conv(z, g) <= m.tol && _rel_met(onew, o, m.rctol, m.rcnorm)
             o = onew
             met && return z, true, k
         end

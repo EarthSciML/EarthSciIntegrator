@@ -120,6 +120,21 @@ end
         it = _solve_record(run).iterations
         @test case == "newton_rel_change" ? it <= 8 : 30 <= it <= 100
     end
+    @testset "picard_faces l1_by (D137)" begin
+        run, pp = _run_case("toy_picard_roots", "l1_by_face")
+        # §1.11 over cell × face, column-major, c = ((0.25, 0.5), (0.75, 1.0)).
+        @test _end(run, pp, "Picard.z") ≈ [0.2367329038645632, 0.5673642266809228, 0.4238537990697833, 0.6823278038280195] atol = 1.0e-11
+        @test 30 <= _solve_record(run).iterations <= 100
+        # The norm itself: slices of stride 2 have change 1-norms (7, 0) and
+        # value 1-norms (3, 7); stride 1, count 2 slices (1, 3 | 2, 4).
+        o, prev = [1.0, 2.0, 3.0, 4.0], [-2.0, -2.0, 3.0, 4.0]
+        r = 7 / sqrt(58)
+        @test AR._rel_met(o, prev, r * 1.000001, (2, 2)) && !AR._rel_met(o, prev, r * 0.999999, (2, 2))
+        r = 5 / sqrt(52)
+        @test AR._rel_met(o, prev, r * 1.000001, (1, 2)) && !AR._rel_met(o, prev, r * 0.999999, (1, 2))
+        r = 5 / sqrt(30)
+        @test AR._rel_met(o, prev, r * 1.000001, nothing) && !AR._rel_met(o, prev, r * 0.999999, nothing)
+    end
     @testset "box_scaled $case" for case in ("scaled_ptc", "recover_method")
         run, pp = _run_case("box_scaled", case)
         # z[1] at the state-free observed upper bound 1.5 zmax[1] = 0.375,
