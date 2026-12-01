@@ -19,6 +19,12 @@
     },
     "time": {"$ref": "#/$defs/time"},
     "axes": {"$ref": "#/$defs/axes"},
+    "inline": {
+      "description": "Assembly components whose observeds the planner expands through sums and linear factors when it forms terms, so that each term is owned by the component it reads (spec/run-config.md §3.5, D144).",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
     "operators": {
       "type": "object",
       "propertyNames": {

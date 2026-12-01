@@ -95,6 +95,14 @@ Terms no selector matches fall into **default operators**, one per locality, nam
 
 A step limit (in `step.limits` or `subcycle.limits`) is a qualified observed whose value is the largest admissible step in seconds, such as a CFL bound, or `{"max": duration}`. The planner compiles each observed limit as a `limit` operator (architecture §3.2 pass 1).
 
+### 3.5 Assembly components: `inline`
+
+`"inline": ["<component>", …]` names **assembly components**: components whose observeds only gather other components' tendencies, by sums and by factors that do not themselves carry a tendency (D144). EqWeFiC's `EqWeatherScm` sums each state's tendency from the dynamics and physics schemes (`du_dt = du_dt_dyn + pbl_dudt`, `du_dt_dyn = Cor.du_dt + Cur.du_dt + Ray.du_dt`), and `WRFMoistThetaTendency` (`Thm`) converts the summed physics tendencies of θ and qv into one of θm, $(1 + \epsilon q_v)\,\dot\theta + \epsilon\theta\,\dot q_v$. Without `inline`, every term of such a model is one summand owned by the assembly, and no schedule can split the processes.
+
+When forming terms (spec/plan.md §5.1.1), the planner replaces each observed of a listed component (an entry covers its subcomponents, as in `components` selectors) that the term reads in a **linear position** by its definition, decomposes the result again, and distributes the factors: a summand, the operand of a negation, the one argument of a product that carries an expanding observed, or the numerator of a quotient. Each resulting term is owned by the one component, other than the dependent variable's and the inline components, whose names it reads (spec/plan.md §5.1.2), so `components` selectors then split the model by process. An inline observed that expands to two or more summands, read anywhere else (inside a function, a denominator, a power, an `ifelse`, an `index` or a contraction, or as one of two or more expanding factors of a product), is refused (`inline_not_linear`): the term is not linear in it, and distributing would change the physics. Operator references are never expanded: an `apply_operator` stays one summand wherever it stands. An entry that names no component of the flattened model is `inline_component_unresolved` (rule 2).
+
+The expansion is exact algebra (distribution and re-association of sums), so the sum of the operators' right-hand sides is the model's right-hand side; floating-point sums may differ in the last bits, within the tolerance of spec/plan.md §8.1's sum check.
+
 ## 4. The schedule
 
 The schedule is a tree of nodes. Every node advances the model over an interval `[t, t+Δ]` that its parent gives it; the root receives the macro step (§5). Exactly one combinator key identifies a node's kind.

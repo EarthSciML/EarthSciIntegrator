@@ -65,31 +65,126 @@ Term(variable, contribution, summand, expr, origins, provenance, owner, lifted, 
 provenance_label(origins) = join((o.component !== nothing ? o.component : "coupling:$(o.coupling)" for o in origins), "+")
 
 """
-    term_owner(m, variable, origins, refs) -> Union{String, Nothing}
+    term_owner(m, variable, origins, refs; inline = String[], expanded = false) -> Union{String, Nothing}
 
 spec/plan.md §5.1.2 (D65): the single component origin, else the one
 component other than the dependent variable's whose names the term
 references; the dependent variable's component when it references none;
-`nothing` (no owner) when it references two or more.
+`nothing` (no owner) when it references two or more. With D144, a term that
+came from an expansion (`expanded`) skips the first rule, and the second
+leaves out the components `inline` covers.
 """
-function term_owner(m::PlanModel, variable::AbstractString, origins, refs)
-    length(origins) == 1 && origins[1].component !== nothing && return origins[1].component
+function term_owner(m::PlanModel, variable::AbstractString, origins, refs; inline = String[], expanded::Bool = false)
+    !expanded && length(origins) == 1 && origins[1].component !== nothing && return origins[1].component
     own = component_of(variable)
-    R = sort!(unique!([component_of(n) for n in refs if component_of(n) != own]))
+    R = sort!(unique!([component_of(n) for n in refs if component_of(n) != own && !_covered(inline, component_of(n))]))
     isempty(R) && return own
     length(R) == 1 && return R[1]
     return nothing
 end
 
+"""Whether some component of `inline` covers `P` (§5.1.2)."""
+_covered(inline, P::AbstractString) = any(C -> P == C || startswith(P, C * "."), inline)
+
+# ---------------------------------------------------------------------------
+# D144: expansion through the observeds of the run config's `inline`
+# components (spec/plan.md §5.1.1).
+
+"""An inline observed read where the term is not linear in it."""
+struct InlineNotLinear <: Exception
+    observed::String
+end
+
+mutable struct Inliner
+    m::PlanModel
+    inline::Vector{String}
+    counts::Dict{String, Int}
+    expanded::Bool
+end
+
+_is_inline_observed(x::Inliner, n::AbstractString) = haskey(x.m.observed_defs, n) && _covered(x.inline, component_of(n))
+
+"""The number of summands the inline observed `o` expands to."""
+function _inline_count(x::Inliner, o::String)
+    haskey(x.counts, o) && return x.counts[o]
+    x.counts[o] = 1   # a cycle among observeds is not a valid model; guard anyway
+    was = x.expanded
+    n = length(_inline_expand(x, x.m.observed_defs[o]))
+    x.expanded = was
+    x.counts[o] = n
+    return n
+end
+
+"""The first, in code-point order, of the inline observeds `e` reads anywhere that expand to two or more summands."""
+function _inline_carries(x::Inliner, e::ASTExpr)
+    for n in sort!(collect(EarthSciAST.free_variables(e)))
+        _is_inline_observed(x, n) && _inline_count(x, n) >= 2 && return n
+    end
+    return nothing
+end
+
+_inline_expand(x::Inliner, e::ASTExpr) = reduce(vcat, (_inline_summand(x, s) for s in additive_terms(e)); init = ASTExpr[])
+
+"""A copy of the operator node `e` with argument `k` replaced by `t`."""
+function _with_arg(e::OpExpr, k::Int, t::ASTExpr)
+    c = OpExpr((getfield(e, f) for f in fieldnames(OpExpr))...)
+    c.args = copy(e.args)
+    c.args[k] = t
+    return c
+end
+
+function _inline_summand(x::Inliner, s::ASTExpr)
+    if s isa VarExpr
+        if _is_inline_observed(x, s.name)
+            x.expanded = true
+            return _inline_expand(x, x.m.observed_defs[s.name])
+        end
+        return ASTExpr[s]
+    end
+    s isa OpExpr || return ASTExpr[s]
+    n = length(s.args)
+    if s.op == "-" && n == 1
+        return ASTExpr[_negate(t) for t in _inline_expand(x, s.args[1])]
+    elseif s.op == "*"
+        carrying = Tuple{Int, String}[]
+        for (k, a) in enumerate(s.args)
+            o = _inline_carries(x, a)
+            o === nothing || push!(carrying, (k, o))
+        end
+        isempty(carrying) && return ASTExpr[s]
+        length(carrying) >= 2 && throw(InlineNotLinear(carrying[2][2]))
+        k = carrying[1][1]
+        return ASTExpr[_with_arg(s, k, t) for t in _inline_expand(x, s.args[k])]
+    elseif s.op == "/" && n == 2
+        o = _inline_carries(x, s.args[2])
+        o === nothing || throw(InlineNotLinear(o))
+        _inline_carries(x, s.args[1]) === nothing && return ASTExpr[s]
+        return ASTExpr[_with_arg(s, 1, t) for t in _inline_expand(x, s.args[1])]
+    elseif s.op == "apply_operator"
+        return ASTExpr[s]   # an operator reference is one summand, never entered (§5.1.1)
+    end
+    o = _inline_carries(x, s)
+    o === nothing || throw(InlineNotLinear(o))
+    return ASTExpr[s]
+end
+
 """
-    build_terms(m) -> Vector{Term}
+    build_terms(m; inline = String[]) -> Vector{Term}
 
 Every term of the flattened model in term order (§5.1.1): flattened-equation
 order, then contribution, then summand. Equations defining observeds and
 `ic` equations are not split.
 """
-function build_terms(m::PlanModel)
+function build_terms(m::PlanModel; inline::Vector{String} = String[])
     terms = Term[]
+    # D144: each inline entry must name a component of the flattened model.
+    for (i, c) in enumerate(inline)
+        p = c * "."
+        any(n -> startswith(n, p), m.states) || any(n -> startswith(n, p), keys(m.observed_defs)) ||
+            any(n -> startswith(n, p), m.params) ||
+            refuse("inline_component_unresolved", "/inline/$(i - 1)", "$c is no component of the flattened model")
+    end
+    x = Inliner(m, inline, Dict{String, Int}(), false)
     for (ei, var, lifted) in m.state_eqs
         for (c, contrib) in enumerate(m.contributions[ei])
             isempty(contrib.origins) && refuse(
@@ -98,12 +193,27 @@ function build_terms(m::PlanModel)
             )
             label = provenance_label(contrib.origins)
             s = 0
-            for t in additive_terms(contrib.expr)
+            x.expanded = false
+            summands = if isempty(inline)
+                additive_terms(contrib.expr)
+            else
+                try
+                    _inline_expand(x, contrib.expr)
+                catch err
+                    err isa InlineNotLinear || rethrow()
+                    refuse(
+                        "inline_not_linear", "/inline",
+                        "contribution $(c - 1) of the equation for $var reads the inline observed $(err.observed), which expands to two or more summands, where it is not linear in it"
+                    )
+                end
+            end
+            for t in summands
                 is_zero_literal(t) && continue
                 refs = referenced_names(m, t)
                 push!(
                     terms, Term(
-                        var, c - 1, s, t, contrib.origins, label, term_owner(m, var, contrib.origins, refs),
+                        var, c - 1, s, t, contrib.origins, label,
+                        term_owner(m, var, contrib.origins, refs; inline, expanded = x.expanded),
                         lifted, ei, refs, nothing, nothing
                     )
                 )

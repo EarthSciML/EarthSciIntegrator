@@ -14,6 +14,7 @@ Every choice in this chapter that can change a byte of the output is stated exac
 |---|---|---|
 | Ordinary differential equations `D(x, t)`, scalar and arrayed, with `faq`/`makearray` right-hand sides, pointwise lifts, observeds, `ic` equations | planned | — |
 | `operator_compose`, `couple`, `variable_map` couplings (EarthSciAST flattens them) | planned | — |
+| **From M7** (D144): the run config's `inline` assembly components, expanded through sums and linear factors when terms are formed (§5.1.1) | planned | `inline_component_unresolved`, `inline_not_linear` |
 | Term operators (`select`), default operators, `bind_dt` | planned | — |
 | The schedule grammar of spec/run-config.md §4 except `split_explicit` (`map` from M4b) | planned | — |
 | **From M4b:** algebraic equations (implicit equations of the flattened model), algebraic operators, `solve` nodes and `coupled` nodes with algebraic operators (index-1 DAEs), with their pairing (§5.9, D120), residual documents (§6.4, D121) and the refusals of spec/run-config.md §8 rules 18 and 19, one fixture per case | planned | `solve_bounds_invalid`, `solve_bounds_sign`, `operator_mixes_kinds`, `operator_kind_mismatch`, `algebraic_unknown_unsolved`, `algebraic_unknown_solved_twice`, `solve_structurally_singular`, `solve_pairing_ambiguous`, `dae_method_invalid` |
@@ -149,6 +150,15 @@ For each equation of the flattened model, in order, whose left-hand side differe
 - `-` with one argument $a$: each summand $t$ of $a$ as `{"op": "-", "args": [t]}`;
 - anything else, including `*`, `faq`, `makearray`, `index` and an operator reference (`apply_operator`, whatever its definition's body): itself, as one summand. A term is never split inside a definition's body.
 
+**Inline components** (D144, spec/run-config.md §3.5). When the run config has `inline`, each contribution's expression is **expanded** instead of only decomposed. Its summands (by the rule above) are expanded one by one, in order, and the expansions concatenated. A summand $s$ expands as follows, an **inline observed** being an observed of the flattened model whose component (the name without its last segment) some `inline` entry covers (§5.1.2), and an observed **expanding** when its definition's expansion has two or more summands (counting before literal zeros are dropped):
+- a name of an inline observed: the expansion of its definition;
+- `-` with one argument $a$: each summand $t$ of $a$'s expansion as `{"op": "-", "args": [t]}`;
+- `*`: when exactly one argument $a_k$ reads an expanding inline observed (anywhere in it), one summand per summand $t$ of $a_k$'s expansion, the node with argument $k$ replaced by $t$ and every other field as it stands; when none does, $s$ itself; when two or more do, `inline_not_linear`;
+- `/` with two arguments: when the denominator reads an expanding inline observed, `inline_not_linear`; else, when the numerator reads one, one summand per summand $t$ of its expansion, the node with the numerator replaced by $t$; else $s$ itself;
+- `apply_operator`: $s$ itself (an operator reference is never entered);
+- anything else: `inline_not_linear` when it reads an expanding inline observed anywhere, else $s$ itself.
+`inline_not_linear` is at `/inline`, naming the dependent variable, the contribution and the first such observed in code-point order. An inline observed read in a non-linear position that does not expand (θ in the factor $1 + \epsilon q_v$) stays a reference. Before any term is formed, each `inline` entry, in written order, must be a prefix, followed by a dot, of some state, parameter or observed name of the flattened model, else `inline_component_unresolved` at `/inline/<i>`. Without `inline`, or with an empty list, the expansion is the decomposition and no plan changes.
+
 A summand that is a numeric literal equal to zero is dropped (esm-libraries-spec §4.7.5 lets a binding drop a literal-zero contribution's operand). Only a literal is dropped: in `a - 0` the second summand is `{"op": "-", "args": [0]}`, an operation and not a numeric literal, so it is kept as a term. Each remaining summand is a **term**, identified by `(variable, contribution, summand)`: the dependent variable's flattened name and the two 0-based indices. For a lifted equation the contribution expressions are the per-cell bodies EarthSciAST records (the `faq` wrapper is around their sum), so terms are per-cell expressions; Rust identifies lifted equations by `equation_lifted`, Julia by the lift's shape (esm-libraries-spec §4.7.5). Equations defining observeds and `ic` equations are not split into terms.
 
 A term's **provenance label** is built from its contribution's `origins`: `{"component": P}` gives `P`; `{"coupling": k}` gives `coupling:k`; several origins (a collapsed contribution) are joined by `+` in their recorded order, e.g. `SuperFast+coupling:4`. An empty `origins` list is refused (`term_origin_unknown`), since only a caller's edit of a flattened system produces one.
@@ -157,8 +167,8 @@ A term's **provenance label** is built from its contribution's `origins`: `{"com
 
 A term's **owner** is the component a `components` selector attributes it to (D65):
 
-1. If its contribution has exactly one origin and it is a component `P`: `P`.
-2. Otherwise, let $R$ be the set of components owning the names the term references (states, parameters, observeds; a name's component is the name without its last dot-separated segment), excluding the dependent variable's own component, `t` and index names. If $R$ is empty, the owner is the dependent variable's component; if $R$ has one element, that one; if two or more, the term has **no owner**.
+1. If its contribution has exactly one origin and it is a component `P`, and the contribution's expansion replaced no inline observed (D144): `P`.
+2. Otherwise, let $R$ be the set of components owning the names the term references (states, parameters, observeds; a name's component is the name without its last dot-separated segment), excluding the dependent variable's own component, `t` and index names and every component an `inline` entry covers (D144). If $R$ is empty, the owner is the dependent variable's component; if $R$ has one element, that one; if two or more, the term has **no owner**.
 
 A component $C$ in a selector **covers** a component $P$ when $P = C$ or $P$ begins with $C$ followed by a dot.
 
@@ -184,7 +194,7 @@ Selection's refusals come in this order, the first one found ending planning:
 3. per term, in term order, `term_selected_twice` or `ambiguous_term_owner` as above;
 4. `selector_matches_nothing`, for the first such operator in code-point order.
 
-Architecture §3.2's inlining of an assembly component's observeds, for EqWeFiC's summed tendencies, is not done at M2: such a term belongs to the assembly component by rule 1 (D65).
+Architecture §3.2's inlining of an assembly component's observeds, for EqWeFiC's summed tendencies, was not done at M2 (D65); from M7 it is the run config's `inline` (§5.1.1, D144).
 
 #### 5.1.4 Operators
 
