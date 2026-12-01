@@ -333,10 +333,14 @@ const PLAN_FILES = String[]
         product_kinds(o) = Tuple(k for k in ("vjp", "frozen_vjp") if haskey(p["operators"][o], k))
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
+        # An operator the schedule runs only frozen has no Jacobian document,
+        # no `band_model` check and no band values (D151).
+        fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
+        jac_kinds(o) = o in fonly ? () : ("jacobian",)
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), "jacobian", time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
             )
         )
@@ -384,8 +388,9 @@ const PLAN_FILES = String[]
                 a = b.ops[o]
                 jfields = EarthSciIntegrator.band_fields(L, a.bands)
                 rb = EarthSciIntegrator.rhs_built!(b, ctx, ctx.ops[o])
-                jb = EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o])
-                for (dd, built, fields) in ((a.rhs, rb, Vector{Int}[]), (a.jac, jb, jfields))
+                docs = Any[(a.rhs, rb, Vector{Int}[])]
+                o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))
+                for (dd, built, fields) in docs
                     parsed = EarthSciAST.load_string(dd.bytes)
                     @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
                     B = EarthSciIntegrator.build_document(parsed, L, ctx.time; fields)
@@ -403,10 +408,11 @@ const PLAN_FILES = String[]
             Any[Dict("check" => "rhs_sum", "passed" => true)],
             Any[
                 Dict("check" => c, "operator" => o, "passed" => true) for o in ops
-                    for c in ("band_model", "non_empty")
+                    for c in (o in fonly ? ("non_empty",) : ("band_model", "non_empty"))
             ]
         )
         for o in ops
+            o in fonly && (@test !isfile(joinpath(dir, "validation", "$o.bandvalues.json")); continue)
             bv = JSON.parsefile(joinpath(dir, "validation", "$o.bandvalues.json"))
             @test length(bv["samples"]) == 3
             s = bv["samples"][1]
@@ -425,6 +431,7 @@ const PLAN_FILES = String[]
             end
             for o in ops
                 path = joinpath(golden, "validation", "$o.bandvalues.json")
+                o in fonly && (@test !isfile(path); continue)
                 @test isfile(path)
                 isfile(path) || continue
                 @test golden_bandvalues_mismatch(d, o, JSON.parsefile(path)) === nothing
