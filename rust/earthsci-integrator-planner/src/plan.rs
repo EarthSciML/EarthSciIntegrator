@@ -902,13 +902,16 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         .push(json!({"check": "rhs_sum", "passed": true}));
     let mut per_op = Map::new();
     for (name, op) in &planned.operators {
-        // non_empty: a term, and a band when some term reads a state. It
-        // needs no numbers, so it is checked first: an operator with no band
-        // would otherwise fail band_model (§8.1).
-        let reads_state = op
-            .terms
-            .iter()
-            .any(|&i| planned.terms[i].names.iter().any(|n| info.is_state(n)));
+        // non_empty: a term, and a band when some term reads a state outside
+        // the condition of an `ifelse` (a state read only there gives a
+        // piecewise-constant term, with no band). It needs no numbers, so it
+        // is checked first: an operator with no band would otherwise fail
+        // band_model (§8.1).
+        let reads_state = op.terms.iter().any(|&i| {
+            info.names_outside_conditions(&planned.terms[i].expr)
+                .iter()
+                .any(|n| info.is_state(n))
+        });
         let empty = if op.is_algebraic() {
             planned.structures[name].bands.is_empty()
         } else {
@@ -1198,7 +1201,9 @@ impl Planned {
                             .map(|o| self.operators[o].locality.class)
                             .collect();
                         cls.contains(&Class::Column)
-                            && cls.iter().all(|c| matches!(c, Class::Column | Class::Pointwise))
+                            && cls
+                                .iter()
+                                .all(|c| matches!(c, Class::Column | Class::Pointwise))
                     }),
         }
     }

@@ -241,6 +241,17 @@ pub trait Operator<T: Scalar>: Send + Sync {
         None
     }
 
+    /// The switching surfaces of `f_k` (spec/methods.md §16): the
+    /// plan-wide index `K` of each, ascending. Their shifts are read from
+    /// `p[n + K]`, `n` the plan's number of parameters, and are 0 when `p`
+    /// is shorter. Empty for an operator without any.
+    fn switches(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// `out[K] = g_K(u, p, t)` for each of its switching surfaces `K`
+    /// (spec/methods.md §16.2); `out` is long enough for every one.
+    fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}
+
     /// `out += f_k(u, p, t)`.
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);
     /// `out += J_k(u) v`.

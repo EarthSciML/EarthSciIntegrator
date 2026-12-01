@@ -51,6 +51,34 @@ fn build_program(
     Ok((prob, prog))
 }
 
+/// [`build_program`] of a document the runtime made (spec/methods.md §16.2).
+fn build_json_program(doc: &Value, tspan: (f64, f64)) -> Result<RhsProgram, String> {
+    let prob = esm_problem(
+        ProblemInput::Json(doc),
+        tspan,
+        ProblemOptions {
+            compiler: Some(Compiler::Native),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
+    rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))
+}
+
+/// The switching documents of an operator (spec/methods.md §16.2), built.
+struct SwitchingPrograms {
+    /// Its sites: plan-wide index, first slot (spec/methods.md §16.3) and
+    /// cells, by index.
+    ks: Vec<(usize, usize, usize)>,
+    /// The switching document.
+    g: RhsProgram,
+    /// The right-hand-side, Jacobian and time-derivative documents with
+    /// their comparisons shifted, where they have any.
+    rhs: Option<RhsProgram>,
+    jac: Option<RhsProgram>,
+    time: Option<RhsProgram>,
+}
+
 /// The canonical order of a program's states, leaving out the names `skip`
 /// accepts.
 fn program_dofs(prog: &RhsProgram, skip: impl Fn(&str) -> bool) -> Dofs {
@@ -73,6 +101,10 @@ pub(crate) enum ParamSource {
     Fixed(f64),
 }
 
+/// A shifted document's blocks `(own offset, the plan document's offset,
+/// length)` and the plan document's output length (spec/methods.md §16.2).
+type Remap = (Vec<(usize, usize, usize)>, usize);
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
@@ -80,6 +112,14 @@ pub(crate) struct Document {
     pub(crate) p_index: Vec<ParamSource>,
     /// The forcing epochs of the run (§8.4).
     pub(crate) timeline: Arc<ForcingTimeline>,
+    /// A shifted document (spec/methods.md §16.2): per site, the program
+    /// offset of its shift state, where its values start in `p` and its
+    /// cells; empty for a plan document.
+    shifts: Vec<(usize, usize, usize)>,
+    /// A shifted document: its blocks `(own offset, the plan document's
+    /// offset, length)` and the plan document's output length, so that its
+    /// output is handed on in the plan document's layout.
+    remap: Option<Remap>,
 }
 
 impl Document {
@@ -120,6 +160,8 @@ impl Document {
             prog: Arc::new(prog),
             p_index,
             timeline,
+            shifts: Vec::new(),
+            remap: None,
         })
     }
 
@@ -145,22 +187,96 @@ impl Document {
         forcing: &Forcing,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        self.prog.eval_with(
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        if self.remap.is_none() {
+            return self.prog.eval_with(|j| u[j].to_f64(), pv, t, forcing, g);
+        }
+        // A shifted document: its shift states from `p` (0 past its end),
+        // its output in the plan document's layout.
+        let vals: Vec<Vec<f64>> = self
+            .shifts
+            .iter()
+            .map(|&(_, at, len)| {
+                (0..len)
+                    .map(|c| p.get(at + c).copied().unwrap_or(0.0))
+                    .collect()
+            })
+            .collect();
+        let extra: Vec<(usize, &[f64])> = self
+            .shifts
+            .iter()
+            .zip(&vals)
+            .map(|(&(off, _, _), v)| (off, &v[..]))
+            .collect();
+        let fs = self.prog.forcing_set(forcing)?;
+        let (blocks, n) = self.remap.as_ref().expect("checked");
+        self.prog.eval_with_extra(
             |j| u[j].to_f64(),
-            |i| match self.p_index[i] {
-                ParamSource::P(k) => p[k],
-                ParamSource::Fixed(x) => x,
-            },
+            pv,
             t,
-            forcing,
-            g,
+            &fs,
+            &extra,
+            |du| {
+                let mut out = vec![0.0; *n];
+                for &(own, at, len) in blocks {
+                    out[at..at + len].copy_from_slice(&du[own..own + len]);
+                }
+                g(&out)
+            },
         )
+    }
+
+    /// This document as the shifted version of the plan document `plan`
+    /// (spec/methods.md §16.2): `shifts` gives, per site, the name of its
+    /// shift state, where its values start in `p` and its cells.
+    fn shifted_of(
+        mut self,
+        plan: &RhsProgram,
+        shifts: &[(String, usize, usize)],
+    ) -> Result<Document, String> {
+        let own = self.prog.program().state_layout();
+        let find = |name: &str| own.iter().find(|b| b.name == name);
+        let mut blocks = Vec::new();
+        for b in plan.state_layout() {
+            let len = b.shape.iter().product::<usize>().max(1);
+            let o =
+                find(&b.name).ok_or_else(|| format!("its shifted document has no {}", b.name))?;
+            blocks.push((o.flat_offset, b.flat_offset, len));
+        }
+        self.shifts = shifts
+            .iter()
+            .map(|(name, at, len)| {
+                find(name)
+                    .map(|b| (b.flat_offset, *at, *len))
+                    .ok_or_else(|| format!("its shifted document has no {name}"))
+            })
+            .collect::<Result<_, _>>()?;
+        self.remap = Some((blocks, plan.n_states()));
+        Ok(self)
     }
 }
 
 /// A time-derivative document and, per band field, `(program offset, row
 /// variable's first canonical DOF, cells)`.
 pub(crate) type TimeDocument = (Document, Vec<(usize, usize, usize)>);
+
+/// An operator's switching documents (spec/methods.md §16.2).
+pub(crate) struct Switching {
+    /// The switching document and, per site, `(first slot, program offset
+    /// of g_K, cells)`.
+    g: Document,
+    sites: Vec<(usize, usize, usize)>,
+    /// The plan's number of parameters: a longer `p` carries shifts.
+    n_params: usize,
+    /// The right-hand-side, Jacobian and time-derivative documents with
+    /// their comparisons shifted, where they have any.
+    rhs: Option<Document>,
+    jac: Option<Document>,
+    time: Option<Document>,
+}
 
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
@@ -199,6 +315,9 @@ pub struct PlannedOperator {
     /// for each state of `states`, the 0-based dimension of its shape that
     /// is that axis, if any (D131).
     column: Option<(String, Vec<Option<usize>>)>,
+    /// The switching surfaces (spec/methods.md §16.2), `None` for an
+    /// operator without any.
+    pub(crate) switching: Option<Switching>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
@@ -206,6 +325,23 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    /// The shifted documents when `p` carries shifts (spec/methods.md §16.2).
+    fn shifted(&self, p: &[f64]) -> Option<&Switching> {
+        self.switching.as_ref().filter(|s| p.len() > s.n_params)
+    }
+    /// The right-hand-side document a call with `p` evaluates.
+    fn rhs_doc(&self, p: &[f64]) -> &Document {
+        self.shifted(p)
+            .and_then(|s| s.rhs.as_ref())
+            .unwrap_or(&self.rhs)
+    }
+    /// The Jacobian document a call with `p` evaluates.
+    fn jac_doc(&self, p: &[f64]) -> &Document {
+        self.shifted(p)
+            .and_then(|s| s.jac.as_ref())
+            .unwrap_or(&self.jacobian)
+    }
+
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
         let mut f = self.fault.lock().expect("fault");
@@ -231,7 +367,7 @@ impl PlannedOperator {
         acc.resize(out.len(), 0.0);
         // Each output's contributions are summed in f64, then added into
         // out once.
-        let done = self.jacobian.eval(u, p, t, |du| {
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
             for &(k, r, c) in &self.points {
                 if transpose {
                     acc[c] += du[k] * v[r].to_f64();
@@ -378,6 +514,33 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         r.dedup();
         Some(r)
     }
+    fn switches(&self) -> Vec<usize> {
+        self.switching
+            .as_ref()
+            .map(|s| {
+                s.sites
+                    .iter()
+                    .flat_map(|&(slot, _, n)| slot..slot + n)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {
+        let Some(s) = &self.switching else {
+            return;
+        };
+        let done = s.g.eval(u, p, t, |du| {
+            for &(slot, off, n) in &s.sites {
+                out[slot..slot + n].copy_from_slice(&du[off..off + n]);
+            }
+        });
+        if let Err(e) = done {
+            self.record("switching", e);
+            for &(slot, _, n) in &s.sites {
+                out[slot..slot + n].iter_mut().for_each(|x| *x = f64::NAN);
+            }
+        }
+    }
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
@@ -406,7 +569,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
 
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
-        let done = self.rhs.eval(u, p, t, |du| {
+        let done = self.rhs_doc(p).eval(u, p, t, |du| {
             for &(dof, off) in &self.rhs_writes {
                 out[dof] += T::from_f64(du[off]);
             }
@@ -451,7 +614,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 })
                 .collect()
         });
-        let done = self.jacobian.eval(u, p, t, |du| {
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
             for &(k, a, b) in at.iter() {
                 out.add(a, b, T::from_f64(du[k]));
             }
@@ -467,6 +630,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let Some((doc, places)) = &self.time else {
             return;
         };
+        let doc = self.shifted(p).and_then(|s| s.time.as_ref()).unwrap_or(doc);
         let done = doc.eval(u, p, t, |du| {
             for &(base, start, len) in places {
                 for f in 0..len {
@@ -499,7 +663,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 dofs.binary_search(&c).ok()?,
             ))
         };
-        let done = self.jacobian.eval(u, p, t, |du| {
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
             for (k, a, b) in self.points.iter().filter_map(at) {
                 f(a, b, T::from_f64(du[k]));
             }
@@ -515,7 +679,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         // A block_diagonal operator's points stay inside their cell (checked
         // when it was built), so either storage takes every point.
-        let done = self.jacobian.eval(u, p, t, |du| {
+        let done = self.jac_doc(p).eval(u, p, t, |du| {
             for &(k, r, c) in &self.points {
                 out.add(r, c, T::from_f64(du[k]));
             }
@@ -978,12 +1142,142 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         info.doc = Some(Arc::new(doc));
         algebraic.insert(b.name.clone(), info);
     }
+    // The switching surfaces (spec/methods.md §16.1, §16.2): the comparison
+    // sites of each term operator's right-hand-side document, operators in
+    // schedule order, numbered plan-wide, a site two operators share once;
+    // each site's cells take consecutive slots.
+    let mut sites: Vec<(crate::switching::Site, usize)> = Vec::new();
+    let mut site_index = crate::switching::SiteIndex::default();
+    let mut nslots = 0;
+    let mut switch_progs: HashMap<String, SwitchingPrograms> = HashMap::new();
+    for b in &built {
+        if plan["operators"][&b.name]["kind"].as_str() != Some("rhs") {
+            continue;
+        }
+        let read = |path: &str| -> Result<Value, Error> {
+            let text =
+                std::fs::read_to_string(dir.join(path)).map_err(|e| refuse(&b.name, path, e))?;
+            serde_json::from_str(&text).map_err(|e| refuse(&b.name, path, e))
+        };
+        let doc = read(&b.rhs_path)?;
+        let found = crate::switching::discover(&doc);
+        if found.is_empty() {
+            continue;
+        }
+        let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
+        for s in found {
+            let k = match site_index.find(&s, |k| k) {
+                Some((k, _, _)) => k,
+                None => {
+                    let n = s.cells();
+                    sites.push((s.clone(), nslots));
+                    nslots += n;
+                    site_index.add(s)
+                }
+            };
+            mine.push((k, sites[k].0.clone()));
+        }
+        // Two of the document's sites may be cells of one found before.
+        mine.sort_by_key(|(k, _)| *k);
+        mine.dedup_by_key(|(k, _)| *k);
+        let build = |d: &Value, path: &str| {
+            build_json_program(d, tspan)
+                .map_err(|e| refuse(&b.name, path, format!("with its switching surfaces: {e}")))
+        };
+        let shifted = |d: &Value, path: &str| -> Result<Option<RhsProgram>, Error> {
+            match crate::switching::with_shifts(d, &mine).map_err(|e| refuse(&b.name, path, e))? {
+                Some(x) => build(&x, path).map(Some),
+                None => Ok(None),
+            }
+        };
+        let g = crate::switching::switching_document(&doc, &mine)
+            .map_err(|e| refuse(&b.name, &b.rhs_path, e))?;
+        let g = build(&g, &b.rhs_path)?;
+        let rhs = shifted(&doc, &b.rhs_path)?;
+        let jac = shifted(&read(&b.jac_path)?, &b.jac_path)?;
+        let time = match &b.time_path {
+            Some(tp) => shifted(&read(tp)?, tp)?,
+            None => None,
+        };
+        switch_progs.insert(
+            b.name.clone(),
+            SwitchingPrograms {
+                ks: mine
+                    .iter()
+                    .map(|(k, s)| (*k, sites[*k].1, s.cells()))
+                    .collect(),
+                g,
+                rhs,
+                jac,
+                time,
+            },
+        );
+    }
     for b in built {
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
-        let rhs = Document::new(b.rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
+        let switching = match switch_progs.remove(name) {
+            None => None,
+            Some(sp) => {
+                let doc = |prog: RhsProgram, path: &str| {
+                    Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
+                        .map_err(|e| refuse(name, path, e))
+                };
+                let shifts: Vec<(String, usize, usize)> = sp
+                    .ks
+                    .iter()
+                    .map(|&(k, slot, n)| {
+                        (crate::switching::shift_name(k), m.params.len() + slot, n)
+                    })
+                    .collect();
+                let shifted = |prog: Option<RhsProgram>, plan_prog: &RhsProgram, path: &str| {
+                    prog.map(|pg| {
+                        doc(pg, path)?
+                            .shifted_of(plan_prog, &shifts)
+                            .map_err(|e| refuse(name, path, e))
+                    })
+                    .transpose()
+                };
+                let sites = sp
+                    .ks
+                    .iter()
+                    .map(|&(k, slot, n)| {
+                        let f = crate::switching::function_name(k);
+                        sp.g.state_layout()
+                            .iter()
+                            .find(|bl| bl.name == f)
+                            .map(|bl| (slot, bl.flat_offset, n))
+                            .ok_or_else(|| {
+                                refuse(name, rhs_path, format!("its switching document has no {f}"))
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let g = doc(sp.g, rhs_path)?;
+                g.eval(&m.u0, &m.p, tspan.0, |_| ()).map_err(|e| {
+                    refuse(
+                        name,
+                        rhs_path,
+                        format!("its switching functions at the initial state: {e}"),
+                    )
+                })?;
+                let time = match (&b.time_prog, &b.time_path) {
+                    (Some(tp), Some(path)) => shifted(sp.time, tp, path)?,
+                    _ => None,
+                };
+                Some(Switching {
+                    g,
+                    sites,
+                    n_params: m.params.len(),
+                    rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
+                    jac: shifted(sp.jac, &b.jac_prog, jac_path)?,
+                    time,
+                })
+            }
+        };
+        let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
+        let rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
-        let jacobian = Document::new(b.jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
+        let jacobian = Document::new(jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, jac_path, e))?;
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
@@ -992,7 +1286,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
         }
-        let time_doc = match (b.time_prog, &b.time_path) {
+        let time_doc = match (time_prog, &b.time_path) {
             (Some(tp), Some(path)) => {
                 let d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
@@ -1003,7 +1297,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             _ => None,
         };
         operators.push(Arc::new(build_operator(
-            name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc,
+            name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc, switching,
         )?));
     }
 
@@ -1818,6 +2112,7 @@ fn build_operator(
     rhs: Document,
     jacobian: Document,
     time_doc: Option<Document>,
+    switching: Option<Switching>,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -1963,6 +2258,7 @@ fn build_operator(
         jacobian,
         points,
         time,
+        switching,
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
     })

@@ -93,6 +93,20 @@ rosenbrock_context(l::LeafNode) = RosenbrockContext(
     l.check_stages ? l.nonnegative : Int[], l.dae === nothing ? nothing : l.dae.mass
 )
 
+"""The contexts with the leaf's operators in the mode of its switching state `sw` (spec/methods.md §16.3); `sw === nothing` is the leaf's own."""
+rosenbrock_context(l::LeafNode, ::Nothing) = rosenbrock_context(l)
+rosenbrock_context(l::LeafNode, sw) = RosenbrockContext(
+    Switched(l.ops, sw), l.linsolve, structure(l.ops), depends_on_t(l.ops),
+    l.check_stages ? l.nonnegative : Int[], nothing
+)
+implicit_context(l::LeafNode, ::Nothing) = implicit_context(l)
+implicit_context(l::LeafNode, sw) = l.imex === nothing ?
+    ImplicitContext(Switched(l.ops, sw), nothing, Switched(l.ops, sw), l.linsolve, structure(l.ops), something(l.tol), nothing) :
+    ImplicitContext(
+        Switched(l.ops, sw), l.imex[1] === nothing ? nothing : Switched(l.imex[1], sw), Switched(l.imex[2], sw),
+        l.linsolve, structure(l.ops), something(l.tol)
+    )
+
 """The [`ImplicitContext`](@ref) of an SDIRK, θ-method or IMEX Euler leaf."""
 implicit_context(l::LeafNode) = l.imex === nothing ?
     ImplicitContext(l.ops, nothing, l.ops, l.linsolve, structure(l.ops), something(l.tol), l.dae === nothing ? nothing : l.dae.mass) :

@@ -137,10 +137,12 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         rc = decay_config(write_toy("data_decay_ic_alg.esm", doc))
         rc["operators"]["alg"] = Dict("select" => Dict("components" => "Alg"))
         rc["step"]["dt"] = 3600    # the hourly data's refresh times are on the macro steps
-        rc["schedule"] = Dict("sequence" => [
-            Dict("solve" => "alg", "unknowns" => ["Alg.z"], "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12))),
-            rc["schedule"],
-        ])
+        rc["schedule"] = Dict(
+            "sequence" => [
+                Dict("solve" => "alg", "unknowns" => ["Alg.z"], "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12))),
+                rc["schedule"],
+            ]
+        )
         dir = plan_data_case("data.decay_ic_alg", rc, tspan)
         run, pp = build_plan_run(dir; tspan)
         @test run.u0 == [0.0, 1.0, 1.25, 1.5]     # Alg.z's default, then S_i

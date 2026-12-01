@@ -41,8 +41,13 @@ pub trait FrozenEval: Send + Sync {
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<Entries, String>;
     /// [`FrozenEval::jacobian`] with the frozen observeds held at `frozen`
     /// (each column-major, in order) instead of their values at `x`.
-    fn jacobian_at(&self, x: &[f64], frozen: &[Vec<f64>], p: &[f64], t: f64)
-        -> Result<Entries, String>;
+    fn jacobian_at(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+    ) -> Result<Entries, String>;
     /// The frozen observeds `O_m`, in order (the plan entry's `frozen`).
     fn names(&self) -> &[String];
 }

@@ -427,6 +427,10 @@ pub struct Program {
     /// Each canonical state's block: (canonical start, program offset,
     /// length). Every state of the DOF order has one.
     map: Vec<(usize, usize, usize)>,
+    /// Each observed [`Program::observed`] reports: its flattened name and
+    /// its probe state's block (program offset, length). `None` unless the
+    /// program was built by [`Program::with_observed`].
+    observed: Option<Vec<(String, usize, usize)>>,
     pool: Mutex<Vec<Scratch>>,
 }
 
@@ -520,8 +524,99 @@ impl Program {
             sets: Mutex::new(Vec::new()),
             blocks,
             map,
+            observed: None,
             pool: Mutex::new(Vec::new()),
         })
+    }
+
+    /// [`Program::new`] of the document `doc` with every observed of its
+    /// flattened model readable by [`Program::observed`], without making
+    /// the observed a state: the program is built from
+    /// [`observed_document`]`(doc)`, which adds one new state per observed
+    /// whose right-hand side is the observed itself. The observed keeps its
+    /// definition and stays an observed, so one observed may read another
+    /// and the document's own states and right-hand side are unchanged
+    /// ([`Program::eval`] gives what [`Program::new`]'s program gives). A
+    /// document with no states (an algebraic assembly) is accepted: `dofs`
+    /// is then empty.
+    pub fn with_observed(
+        doc: &serde_json::Value,
+        tspan: (f64, f64),
+        dofs: &Dofs,
+    ) -> Result<Program, String> {
+        let (probe, names) = observed_document(doc)?;
+        let mut prog = Program::new(&probe, tspan, dofs)?;
+        let observed = names
+            .into_iter()
+            .map(|(name, state)| {
+                let (off, len) = prog
+                    .block_range(&state)
+                    .ok_or_else(|| format!("the program has no probe state {state} for {name}"))?;
+                Ok((name, off, len))
+            })
+            .collect::<Result<_, String>>()?;
+        prog.observed = Some(observed);
+        Ok(prog)
+    }
+
+    /// The observeds [`Program::observed`] reports, by flattened name in
+    /// code-point order; empty unless built by [`Program::with_observed`].
+    pub fn observed_names(&self) -> impl Iterator<Item = &str> {
+        self.observed.iter().flatten().map(|(n, _, _)| n.as_str())
+    }
+
+    /// The value of every observed of [`Program::observed_names`] at
+    /// `(u, p, t)` with the forcing `forcing`, where `u` is the state in
+    /// canonical order (empty for a document with no states) and `p` the
+    /// program's parameters in its order ([`Program::default_parameters`]
+    /// for the defaults). `forcing` `None` is the program's default forcing
+    /// set, each data-fed parameter at its `default` (Julia's `F =
+    /// nothing`); `Some(f)` fills the forcing slots from `f` as
+    /// [`Program::forcing_set`] does. Each value is the observed over its
+    /// declared shape, column-major (first index fastest); one element for
+    /// a scalar. The observeds are evaluated by the compiled program, so an
+    /// evaluation at the same `(u, p, t)` and forcing as the last one is
+    /// not repeated. An error for a program not built by
+    /// [`Program::with_observed`].
+    pub fn observed(
+        &self,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        forcing: Option<&Forcing>,
+    ) -> Result<BTreeMap<String, Vec<f64>>, String> {
+        let Some(observed) = &self.observed else {
+            return Err(
+                "this program reports no observeds: build it with Program::with_observed".into(),
+            );
+        };
+        let n: usize = self.map.iter().map(|&(_, _, len)| len).sum();
+        if u.len() != n {
+            return Err(format!("the state has {} values for {n} DOFs", u.len()));
+        }
+        if p.len() != self.p.len() {
+            return Err(format!(
+                "{} parameter values for the program's {} parameters",
+                p.len(),
+                self.p.len()
+            ));
+        }
+        let fs = match forcing {
+            Some(f) => self.forcing_set(f)?,
+            None => self.forcing.clone(),
+        };
+        self.eval_with_set(
+            |j| u[j],
+            |i| p[i],
+            t,
+            &fs,
+            |du| {
+                observed
+                    .iter()
+                    .map(|(name, off, len)| (name.clone(), du[*off..off + len].to_vec()))
+                    .collect()
+            },
+        )
     }
 
     /// The compiled program.
@@ -609,6 +704,22 @@ impl Program {
         fs: &ForcingSet,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        self.eval_with_extra(u, p, t, fs, &[], g)
+    }
+
+    /// [`Program::eval_with_set`], with states the DOF order does not hold
+    /// set too: each `(offset, values)` writes `values` into the program's
+    /// `u` from `offset` (a runtime's input, such as the shifts of
+    /// spec/methods.md §16.2). Every other such state is 0.
+    pub fn eval_with_extra<R>(
+        &self,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let popped = self.pool.lock().expect("workspace pool").pop();
         let mut s = popped.unwrap_or_else(|| {
             let n = self.prog.n_states();
@@ -634,6 +745,12 @@ impl Program {
             let x = p(i);
             same &= slot.to_bits() == x.to_bits();
             *slot = x;
+        }
+        for &(off, xs) in extra {
+            for (k, &x) in xs.iter().enumerate() {
+                same &= s.u[off + k].to_bits() == x.to_bits();
+                s.u[off + k] = x;
+            }
         }
         s.t = t;
         s.epoch = fs.epoch();
@@ -718,6 +835,98 @@ impl Program {
     pub fn block<'v>(&self, v: &'v [f64], name: &str) -> Option<&'v [f64]> {
         self.blocks.get(name).map(|(off, len)| &v[*off..off + len])
     }
+}
+
+/// The model [`observed_document`] declares its probe states in. A
+/// document that already has a component of this name is refused.
+pub const OBSERVED_COMPONENT: &str = "ObservedEval";
+
+/// The probe state [`observed_document`] adds for the observed at position
+/// `k` (0-based) of the code-point order of the observeds' flattened names:
+/// `ObservedEval.o_<k+1>`. The state's name is 1-based in both planners
+/// (spec/operator-interface.md §8.5); like [`crate::derived::probe_state`],
+/// each binding takes the position in its own language's indexing, so
+/// Rust's `observed_state(0)` and Julia's `observed_state(1)` are both
+/// `ObservedEval.o_1`.
+pub fn observed_state(k: usize) -> String {
+    format!("{OBSERVED_COMPONENT}.o_{}", k + 1)
+}
+
+/// The document `doc` with one new state per observed of its flattened
+/// model, so that a program built from it reports the observeds' values in
+/// its right-hand side: the observed at position `k` of the code-point
+/// order of their flattened names gets the state [`observed_state`]`(k)`,
+/// declared in the model [`OBSERVED_COMPONENT`] with the observed's
+/// declared shape and `default` `0.0`, whose right-hand side is the
+/// observed itself (`D(s) = o`, or for an array the `faq` of `o` over its
+/// shape). Nothing else changes: each observed keeps its definition, which
+/// is compiled as it is in `doc` (no definition is substituted or
+/// expanded), so an observed that reads another still reads that
+/// observed's value, and the document's own states keep their equations.
+/// Also returns each observed's flattened name with its probe state, in
+/// that order. An observed declared with no `shape` is taken as a scalar.
+pub fn observed_document(
+    doc: &serde_json::Value,
+) -> Result<(serde_json::Value, Vec<(String, String)>), String> {
+    use serde_json::{json, Map, Value};
+    let file = earthsci_ast::load_document(doc).map_err(|e| format!("EarthSciAST load: {e}"))?;
+    let flat = earthsci_ast::flatten(&file).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
+    let mut observeds: Vec<(&String, Vec<String>)> = flat
+        .observed_variables
+        .iter()
+        .map(|(n, v)| (n, v.shape.clone().unwrap_or_default()))
+        .collect();
+    observeds.sort();
+    let mut out = doc.clone();
+    let top = out
+        .as_object_mut()
+        .ok_or("the document is not a JSON object")?;
+    // Every component kind (models, reaction systems, data sources, ...)
+    // is a top-level map by name.
+    if let Some((key, _)) = top
+        .iter()
+        .find(|(_, m)| m.get(OBSERVED_COMPONENT).is_some())
+    {
+        return Err(format!(
+            "the document already has a component {OBSERVED_COMPONENT} (in {key}), the name the observed probe states take"
+        ));
+    }
+    let mut variables = Map::new();
+    let mut equations = Vec::new();
+    let mut pairs = Vec::with_capacity(observeds.len());
+    for (k, (name, shape)) in observeds.into_iter().enumerate() {
+        let x = observed_state(k);
+        let local = x.rsplit_once('.').map_or(x.as_str(), |(_, v)| v);
+        let mut decl = json!({"type": "unknown", "default": 0.0});
+        let rhs = if shape.is_empty() {
+            json!(name)
+        } else {
+            decl["shape"] = json!(shape);
+            let idx: Vec<String> = (1..=shape.len()).map(|i| format!("_o{i}")).collect();
+            let mut args = vec![json!(name)];
+            args.extend(idx.iter().map(|i| json!(i)));
+            json!({
+                "op": "faq",
+                "args": [],
+                "output_idx": idx,
+                "ranges": Value::Object(crate::model::lifted_ranges(&idx, &shape)),
+                "expr": {"op": "index", "args": args},
+            })
+        };
+        variables.insert(local.to_string(), decl);
+        equations.push(json!({"lhs": {"op": "D", "args": [x], "wrt": "t"}, "rhs": rhs}));
+        pairs.push((name.clone(), x));
+    }
+    let models = top
+        .entry("models")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("the document's models are not a JSON object")?;
+    models.insert(
+        OBSERVED_COMPONENT.to_string(),
+        json!({"variables": variables, "equations": equations}),
+    );
+    Ok((out, pairs))
 }
 
 /// A band Jacobian: `(row DOF, column DOF)` to the summed band values

@@ -154,6 +154,10 @@ struct BuiltDocument
     # The problem those arrays belong to, which is told when they are
     # rewritten (EarthSciAST's `notify_forcing_refresh!(prob, name)`).
     prob::Any
+    # The slots of each state `probes` named to `build_document`, in that
+    # order (column-major over its extents): the observeds' probe states of
+    # an [`ObservedDocument`](@ref); empty otherwise.
+    probes::Vector{Vector{Int}}
 end
 
 """
@@ -226,9 +230,10 @@ end
 """
 Build `file` (a loaded EarthSciAST document or a flattened model) as
 [`BuiltDocument`](@ref) describes and map its state layout to canonical
-order; `fields` gives each band field's extents for a Jacobian document.
-The program's `u` is the problem's flat layout, so the problem's `var_map`
-names the slots of both.
+order; `fields` gives each band field's extents for a Jacobian document,
+and `probes` each probe state's name and extents (`state => extents`, see
+[`ObservedDocument`](@ref)). The program's `u` is the problem's flat layout,
+so the problem's `var_map` names the slots of both.
 
 A document with data-fed parameters (spec/plan.md §6.3) binds each one at
 construction to its `default`, so its initial state is the planner's. Its
@@ -239,7 +244,7 @@ rebuild an `ic` equation that reads a data-fed array parameter, so when one
 does, the program is built without the `ic` equations, and the initial state
 is taken from a second build that keeps them.
 """
-function build_document(file, L::DofLayout, time; fields = Vector{Int}[])
+function build_document(file, L::DofLayout, time; fields = Vector{Int}[], probes = Pair{String, Vector{Int}}[])
     flat = file isa EarthSciAST.FlattenedSystem ? file : EarthSciAST.flatten(file)
     fed = fed_parameters(flat)
     arrays = Dict{String, Array{Float64}}(n => default_array(flat, n) for n in fed)
@@ -267,6 +272,7 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[])
         error("EarthSciAST's state layout of a derived document has no element $name")
     perm = Int[slot(n) for n in L.names]
     fslots = [Int[slot(element_name("JacobianEval.J_$k", c)) for c in cells(ext)] for (k, ext) in enumerate(fields)]
+    pslots = [Int[slot(element_name(x, c)) for c in cells(ext)] for (x, ext) in probes]
     u0 = u0prob === nothing ? prob.u0 : u0prob.u0
     # `f!` is called with the program's parameter vector (see
     # [`BuiltDocument`](@ref)), which must hold the problem's parameters in
@@ -282,7 +288,7 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[])
     end
     return BuiltDocument(
         prog, EarthSciAST.rhs_workspace(prog), EarthSciAST.default_forcing_set(prog), pvec,
-        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob
+        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob, pslots
     )
 end
 
@@ -323,6 +329,126 @@ end
 
 """The document's right-hand side at `(u, t)` in canonical order, with forcing `F` (see [`eval_slots`](@ref))."""
 eval_rhs(B::BuiltDocument, u, t, F = nothing) = eval_slots(B, u, t, F)[B.perm]
+
+# ---------------------------------------------------------------------------
+# Observed values (issue #91)
+
+"""The model [`observed_document`](@ref) declares its probe states in; a document that already has a component of this name is refused."""
+const OBSERVED_COMPONENT = "ObservedEval"
+
+"""
+The probe state of the `k`-th observed (1-based) in the code-point order of
+their flattened names: `ObservedEval.o_<k>`. The state's name is 1-based in
+both planners (spec/operator-interface.md §8.5); like `probe_state`,
+each binding takes the position in its own language's indexing, so Julia's
+`observed_state(1)` and Rust's `observed_state(0)` are both `ObservedEval.o_1`.
+"""
+observed_state(k::Integer) = string(OBSERVED_COMPONENT, ".o_", k)
+
+"""
+    observed_document(doc) -> (doc′, pairs)
+
+The document `doc` (a JSON object) with one new state per observed of its
+flattened model, so that a program built from it reports the observeds'
+values in its right-hand side: the `k`-th observed in the code-point order
+of their flattened names gets the state [`observed_state`](@ref)`(k)`,
+declared in the model `ObservedEval` with the observed's declared shape and
+`default` `0.0`, whose right-hand side is the observed itself (`D(s) = o`,
+or for an array the `faq` of `o` over its shape). Nothing else changes: each
+observed keeps its definition, compiled as it is in `doc` (no definition is
+substituted or expanded), so an observed that reads another still reads that
+observed's value, and the document's own states keep their equations. Also
+returns `observed => probe state` for each, in that order. An observed
+declared with no `shape` is taken as a scalar. The same document as the Rust
+planner's `numeric::observed_document`.
+"""
+function observed_document(doc::AbstractDict)
+    # The top level with String keys, whatever the caller's key type, so
+    # the load and every read below see the document's own maps.
+    out = Dict{String, Any}(String(k) => v for (k, v) in doc)
+    flat = EarthSciAST.flatten(load_wire(out))
+    # Every component kind (models, reaction systems, data sources, ...)
+    # is a top-level map by name.
+    for (key, m) in out
+        m isa AbstractDict && any(c -> String(c) == OBSERVED_COMPONENT, keys(m)) &&
+            error("the document already has a component $OBSERVED_COMPONENT (in $key), the name the observed probe states take")
+    end
+    names = sort!(String[String(n) for n in keys(flat.observed_variables)])
+    variables = Dict{String, Any}()
+    equations = Any[]
+    pairs = Pair{String, String}[]
+    for (k, n) in enumerate(names)
+        x = observed_state(k)
+        shape = something(flat.observed_variables[n].shape, String[])
+        decl = Dict{String, Any}("type" => "unknown", "default" => 0.0)
+        rhs = if isempty(shape)
+            n
+        else
+            decl["shape"] = Any[String(s) for s in shape]
+            idx = ["_o$i" for i in eachindex(shape)]
+            Dict{String, Any}(
+                "op" => "faq", "args" => Any[], "output_idx" => Any[idx...],
+                "ranges" => Dict{String, Any}(i => Dict{String, Any}("from" => String(s)) for (i, s) in zip(idx, shape)),
+                "expr" => Dict{String, Any}("op" => "index", "args" => Any[n, idx...]),
+            )
+        end
+        variables["o_$k"] = decl
+        push!(equations, Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => rhs))
+        push!(pairs, n => x)
+    end
+    models = Dict{String, Any}(String(k) => v for (k, v) in get(out, "models", Dict{String, Any}()))
+    models[OBSERVED_COMPONENT] = Dict{String, Any}("variables" => variables, "equations" => equations)
+    out["models"] = models
+    return out, pairs
+end
+
+"""
+    ObservedDocument(doc, L, time)
+
+The document `doc` (a JSON object) built ([`build_document`](@ref)) from
+[`observed_document`](@ref)`(doc)` for the DOF layout `L`, so that
+[`observed_values`](@ref) reads every observed of its flattened model
+without making the observed a state; `L` is empty for a document with no
+states (an algebraic assembly). Its right-hand side over `L` is the
+document's own. `names[k]` is the `k`-th observed's flattened name, in
+code-point order. The Rust planner's `numeric::Program::with_observed`.
+"""
+struct ObservedDocument
+    built::BuiltDocument
+    names::Vector{String}
+end
+
+function ObservedDocument(doc::AbstractDict, L::DofLayout, time)
+    probe, pairs = observed_document(doc)
+    flat = EarthSciAST.flatten(load_wire(probe))
+    ext(x) = Int[Int(flat.index_sets[X].size) for X in something(flat.state_variables[x].shape, String[])]
+    B = build_document(flat, L, time; probes = Pair{String, Vector{Int}}[x => ext(x) for (_, x) in pairs])
+    return ObservedDocument(B, first.(pairs))
+end
+
+"""The observeds [`observed_values`](@ref) reports, by flattened name in code-point order."""
+observed_names(O::ObservedDocument) = O.names
+
+"""
+    observed_values(O, u, p, t, F = nothing) -> Dict{String, Vector{Float64}}
+
+Every observed of `O` at `(u, p, t)` with the forcing `F` (as
+[`eval_slots`](@ref) takes it), where `u` is the state in canonical order
+(empty for a document with no states) and `p` the program's parameters in its
+order (`O.built.pvec` for the defaults): each observed's value over its
+declared shape, column-major (first index fastest), one element for a scalar.
+The observeds are evaluated by the compiled program. The Rust planner's
+`numeric::Program::observed`.
+"""
+function observed_values(O::ObservedDocument, u::AbstractVector{Float64}, p::AbstractVector{Float64}, t, F = nothing)
+    B = O.built
+    length(u) == length(B.perm) || error("the state has $(length(u)) values for $(length(B.perm)) DOFs")
+    length(p) == length(B.pvec) || error("$(length(p)) parameter values for the program's $(length(B.pvec)) parameters")
+    du = zeros(B.nslots)
+    fs = F === nothing ? B.fs : EarthSciAST.forcing_set(B.prog, [F[s.name] for s in EarthSciAST.forcing_slots(B.prog)])
+    EarthSciAST.rhs!(du, B.prog, B.ws, _slots(B, u), B.aux, collect(p), t, fs)
+    return Dict{String, Vector{Float64}}(n => du[s] for (n, s) in zip(O.names, B.probes))
+end
 
 struct BandModelTag end
 

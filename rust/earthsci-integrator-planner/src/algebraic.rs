@@ -676,7 +676,10 @@ pub fn check_schedule(
                 let Some(uf) = a.get("underrelax_frozen").and_then(Value::as_object) else {
                     continue;
                 };
-                let at = ptr(&ptr(&ptr(&n.key_ptr(key), "recover"), i), "underrelax_frozen");
+                let at = ptr(
+                    &ptr(&ptr(&n.key_ptr(key), "recover"), i),
+                    "underrelax_frozen",
+                );
                 let Some(fr) = meth
                     .get("picard")
                     .and_then(|p| p.get("freeze"))
@@ -1401,7 +1404,9 @@ pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
         return;
     };
     let (Some(o), Some(x)) = (
-        c.get("rel_change").and_then(Value::as_str).map(str::to_string),
+        c.get("rel_change")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         c.get("norm")
             .and_then(|v| v.get("l1_by"))
             .and_then(Value::as_str)

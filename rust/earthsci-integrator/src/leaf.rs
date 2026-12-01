@@ -913,6 +913,64 @@ impl<T: Scalar> LeafSpec<T> {
         }
     }
 
+    /// Locates the first crossing of the step from `(u, t)` of size `h`
+    /// (spec/methods.md §16.6): the bracket `(lo, hi]` of step sizes, at
+    /// most `100 eps(max(|t|, |t + h|))` wide, such that the step of size
+    /// `lo` does not cross and the step of size `hi` does. `step(x)` takes
+    /// the step of size `x` from `(u, t)` and gives its end state, `None`
+    /// when it fails. The Illinois variant of regula falsi on `φ` (the
+    /// smallest monitor that starts at or above 0), bisection where `φ` is
+    /// not known.
+    fn locate(
+        &self,
+        s: &crate::switching::Switched<'_, '_, T>,
+        mon: &[f64],
+        p: &[f64],
+        h: f64,
+        t: f64,
+        mut step: impl FnMut(f64) -> Option<Vec<T>>,
+    ) -> (f64, f64) {
+        use crate::switching::Switched;
+        let tol = landing_tol(t, t + h);
+        let (mut lo, mut hi) = (0.0, h);
+        let mut flo = Switched::<T>::phi(mon, mon);
+        let mut fhi = f64::NAN;
+        if let Some(un) = step(h) {
+            fhi = Switched::<T>::phi(mon, &s.monitors(&un, p, t + h));
+        }
+        let mut kept = 0i8;
+        for _ in 0..200 {
+            if hi - lo <= tol {
+                break;
+            }
+            let mut x = lo + (hi - lo) * (flo / (flo - fhi));
+            if !(x > lo && x < hi) {
+                x = 0.5 * (lo + hi);
+            }
+            x = x.max(lo + 0.25 * tol).min(hi - 0.25 * tol);
+            let f = match step(x) {
+                Some(un) => Switched::<T>::phi(mon, &s.monitors(&un, p, t + x)),
+                None => f64::NAN,
+            };
+            if f.is_nan() || f < 0.0 {
+                hi = x;
+                fhi = f;
+                if kept == -1 {
+                    flo *= 0.5;
+                }
+                kept = -1;
+            } else {
+                lo = x;
+                flo = f;
+                if kept == 1 {
+                    fhi *= 0.5;
+                }
+                kept = 1;
+            }
+        }
+        (lo, hi)
+    }
+
     /// Runs one invocation over `[t0, t1]`, updating the model state `u` and
     /// the persistent state.
     ///
@@ -1006,6 +1064,21 @@ impl<T: Scalar> LeafSpec<T> {
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal } = lw;
         let b = self.bound(background);
+        // Switching surfaces (spec/methods.md §16): an adaptive leaf over the
+        // whole state's operators, not a DAE's, locates them and slides.
+        let sw = if self.dt_mode == DtMode::Adaptive && self.dae.is_none() && self.unit.is_none() {
+            let can_slide = !matches!(self.method, LeafMethod::Ros(..));
+            crate::switching::Switched::new(&b, call.p.len(), can_slide)
+        } else {
+            None
+        };
+        if sw.is_some() && call.record_stages {
+            return Err(Error::Unimplemented(format!(
+                "leaf {}: the adjoint of a leaf with switching surfaces (spec/methods.md §16.7)",
+                self.id
+            )));
+        }
+        let sw = sw.as_ref();
         let mut out = LeafOutcome {
             steps: Vec::new(),
             accepted: 0,
@@ -1072,7 +1145,10 @@ impl<T: Scalar> LeafSpec<T> {
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
             let reuse = cache.filter(|&(_, hb)| !leaf_bound || hb == h);
-            let mut f = |o: &mut [T], uu: &[T], tt: f64| b.rhs(o, uu, pb, tt);
+            let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
+                Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
+                None => b.rhs(o, uu, pb, tt),
+            };
             let tol = &self.tol;
             let mut norm = |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
             let norm: Option<&mut NormFn<'_, T>> = if want_err { Some(&mut norm) } else { None };
@@ -1088,9 +1164,14 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                 }
                 (LeafMethod::Ros(m, _), MethodWork::Ros(w)) => {
-                    let mut jac =
-                        |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| b.jac(o, uu, pb, tt);
-                    let mut ftf = |o: &mut [T], uu: &[T], tt: f64| b.ft(o, uu, pb, tt);
+                    let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw {
+                        Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
+                        None => b.jac(o, uu, pb, tt),
+                    };
+                    let mut ftf = |o: &mut [T], uu: &[T], tt: f64| match sw {
+                        Some(s) => s.ft(o, uu, pb, tt),
+                        None => b.ft(o, uu, pb, tt),
+                    };
                     let ft: Option<&mut RhsFn<'_, T>> =
                         if forms_ft { Some(&mut ftf) } else { None };
                     let reuse = if m.fsal { reuse } else { None };
@@ -1112,11 +1193,14 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                 }
                 (LeafMethod::Imp(m, _), MethodWork::Imp(w)) => {
-                    let mut fp = |part: Part, o: &mut [T], uu: &[T], tt: f64| {
-                        b.rhs_part(part, o, uu, pb, tt)
+                    let mut fp = |part: Part, o: &mut [T], uu: &[T], tt: f64| match sw {
+                        Some(s) => s.rhs_part(part, o, uu, pb, tt),
+                        None => b.rhs_part(part, o, uu, pb, tt),
                     };
-                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
-                        b.jac_part(part, o, uu, pb, tt)
+                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw
+                    {
+                        Some(s) => s.jac_part(part, o, uu, pb, tt),
+                        None => b.jac_part(part, o, uu, pb, tt),
                     };
                     let mut nrm =
                         |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
@@ -1148,6 +1232,40 @@ impl<T: Scalar> LeafSpec<T> {
                 }
                 _ => unreachable!("the leaf's workspace matches its method"),
             }
+        };
+        // The mode at the invocation's start, and the monitors there
+        // (spec/methods.md §16.3, §16.6), with the parameters as the
+        // invocation receives them.
+        let run_err = |e: String| Error::Unimplemented(format!("leaf {}: {e}", self.id));
+        let mut mon: Vec<f64> = Vec::new();
+        if let Some(s) = sw {
+            b.set_step(t0, t1 - t0);
+            s.set_scale(t1 - t0);
+            s.start(u, call.p, t0).map_err(run_err)?;
+            mon = s.monitors(u, call.p, t0);
+        }
+        // After every accepted step (spec/methods.md §16.6): when a monitor
+        // crossed, the decisions at its end; a change of mode drops the
+        // stored first-same-as-last value, which is the old mode's field.
+        let after_step = |cache: &mut Option<(f64, f64)>,
+                          mon: &mut Vec<f64>,
+                          u: &[T],
+                          (ta, t, h): (f64, f64, f64)|
+         -> Result<(), Error> {
+            let Some(s) = sw else { return Ok(()) };
+            b.set_step(ta, h);
+            let end = s.monitors(u, call.p, t);
+            if crate::switching::Switched::<T>::crossed(mon, &end) {
+                let before = s.mode.borrow().clone();
+                s.after(mon, &end, u, call.p, t).map_err(run_err)?;
+                if *s.mode.borrow() != before {
+                    *cache = None;
+                }
+                *mon = s.monitors(u, call.p, t);
+            } else {
+                *mon = end;
+            }
+            Ok(())
         };
         // Replay: the recorded steps, controller off (spec/tape.md §3).
         if let Some((steps, clips)) = call.replay {
@@ -1201,6 +1319,7 @@ impl<T: Scalar> LeafSpec<T> {
                     stop: (is_stop && interior).then_some(tnew),
                 };
                 self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+                after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             }
             if let Some((k, _)) = clips.next() {
                 return Err(Error::Run(format!(
@@ -1245,9 +1364,13 @@ impl<T: Scalar> LeafSpec<T> {
                     };
                     // Its evaluations at t0 and t0 + h belong to a first step
                     // from t0, which ends at the first stop at the latest
-                    // (operator-interface.md §8.4.1).
+                    // (operator-interface.md §8.4.1). They are of the field
+                    // in the leaf's mode at the start (spec/methods.md §16.3).
                     b.set_step(t0, inp.dtmax);
-                    let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| b.rhs(o, uu, pb, tt));
+                    let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| match sw {
+                        Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
+                        None => b.rhs(o, uu, pb, tt),
+                    });
                     out.rhs_calls += nf as u64;
                     h0
                 }
@@ -1271,25 +1394,39 @@ impl<T: Scalar> LeafSpec<T> {
         // accepted a step: the first attempt of the run counts as following a
         // rejection, as in OrdinaryDiffEq (its `accept_step` starts false).
         let mut prev_accepted = persist.ctrl.as_ref().is_some_and(|c| c.accepted_any);
+        // A located crossing (spec/methods.md §16.6): the step's start and
+        // the bracket `(lo, hi]` of sizes its first crossing lies in.
+        let mut event: Option<(f64, f64, f64)> = None;
         loop {
             if t >= t1 {
                 break;
             }
             let (ts, interior) = stops.next_after(t);
-            let hc = if adaptive { fix(hctrl, t) } else { fixed_dt };
+            let hc0 = if adaptive { fix(hctrl, t) } else { fixed_dt };
+            // After a located crossing, the step from its start is at most
+            // the bracket's end; one longer than its start is the event step.
+            let ev = event.filter(|&(te, _, hi)| te == t && hi <= hc0);
+            let hc = ev.map_or(hc0, |(_, _, hi)| hi);
             let (h, is_stop) = stop_rule(t, hc, ts);
+            let is_event = ev.is_some_and(|(_, lo, _)| h > lo);
             iter += 1;
             // Limits and return codes (spec/methods.md §12), checked before
             // every attempt in SciMLBase `check_error`'s order. A step at or
             // below dtmin is allowed only when the previous attempt was
-            // accepted and this one lands on the stop.
+            // accepted and this one lands on the stop, or when a located
+            // crossing's bracket sized it (spec/methods.md §16.6).
             if h.is_nan() {
                 out.retcode = Retcode::DtNaN;
                 break;
             } else if iter > maxiters {
                 out.retcode = Retcode::MaxIters;
                 break;
-            } else if adaptive && dtmin > 0.0 && h <= dtmin && (!prev_accepted || t + h < ts) {
+            } else if adaptive
+                && ev.is_none()
+                && dtmin > 0.0
+                && h <= dtmin
+                && (!prev_accepted || t + h < ts)
+            {
                 out.retcode = Retcode::DtLessThanMin;
                 break;
             } else if adaptive && !prev_accepted && h <= eps_f64(t) {
@@ -1310,6 +1447,7 @@ impl<T: Scalar> LeafSpec<T> {
                     stop: interior.then_some(tnew),
                 };
                 self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+                after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
                 t = tnew;
                 continue;
             }
@@ -1352,6 +1490,26 @@ impl<T: Scalar> LeafSpec<T> {
                     match ev.decision {
                         // h is the step attempted, shortened if it was a stop step.
                         Decision::Reject => Some(ctrl.reject(&ev, h)),
+                        Decision::Accept
+                            if sw.is_some_and(|s| {
+                                !is_event && {
+                                    let end = s.monitors(w.unew(), call.p, tnew);
+                                    crate::switching::Switched::<T>::crossed(&mon, &end)
+                                }
+                            }) =>
+                        {
+                            // spec/methods.md §16.6: the step crosses a
+                            // switching surface. It is not taken; the
+                            // crossing is located and the next attempt
+                            // ends there.
+                            let s = sw.expect("checked");
+                            let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
+                                let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                                (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
+                            });
+                            event = Some((t, lo, hi));
+                            continue;
+                        }
                         Decision::Accept => {
                             // D61 (spec/methods.md §8.6): after a stop step
                             // shortened from the controller's size hc, the
@@ -1363,7 +1521,11 @@ impl<T: Scalar> LeafSpec<T> {
                             // after an accepted step its second call (in
                             // loopheader!) saves the shortened size, raised
                             // to dtmin by the fix_dt_at_bounds! before it.
+                            // The event step of a located crossing
+                            // (spec/methods.md §16.6) proposes from the
+                            // controller's size before it was shortened.
                             let hb = match (is_stop, prev_accepted) {
+                                _ if is_event => hc0,
                                 (false, _) => h,
                                 (true, true) => fix(h, t),
                                 (true, false) => hc,
@@ -1406,6 +1568,7 @@ impl<T: Scalar> LeafSpec<T> {
                 stop: (is_stop && interior).then_some(tnew),
             };
             self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+            after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             prev_accepted = true;
             t = tnew;
         }
@@ -1713,6 +1876,16 @@ impl<T: Scalar> Bound<'_, T> {
             let mu = Self::pairs(x);
             for op in self.leaf.part_ops(part) {
                 op.hess_p(out, uu, p, t, &mu);
+            }
+        })
+    }
+
+    /// `out[K] = g_K(u, p, t)` for every switching surface `K` of the
+    /// leaf's operators (spec/methods.md §16.2).
+    pub fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {
+        self.model(u, &[], |uu, _| {
+            for op in &self.leaf.ops {
+                op.switching(out, uu, p, t);
             }
         })
     }

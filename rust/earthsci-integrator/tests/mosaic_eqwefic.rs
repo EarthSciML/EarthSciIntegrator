@@ -94,7 +94,10 @@ fn mosaic_eqwefic() {
     // Kelvin.
     let rel = "components/aerosol/mosaic/aerosol_phase_state.esm";
     let ps = read(&src.join(rel));
-    for t in ps["models"]["MosaicAerosolPhaseState"]["tests"].as_array().unwrap() {
+    for t in ps["models"]["MosaicAerosolPhaseState"]["tests"]
+        .as_array()
+        .unwrap()
+    {
         let id = t["id"].as_str().unwrap();
         if !id.starts_with("kelvin_root") {
             continue;
@@ -110,9 +113,16 @@ fn mosaic_eqwefic() {
         let mut want = Vec::new();
         flat(&ov["ah2o_a"], &mut want);
         ran += 1;
-        match solve(&dir.join("couplings/mosaic_kelvin_equilibrium.run.json"), "Kelvin.aw") {
+        match solve(
+            &dir.join("couplings/mosaic_kelvin_equilibrium.run.json"),
+            "Kelvin.aw",
+        ) {
             Ok(z) => {
-                let err = z.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                let err = z
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
                 if err > 1e-10 {
                     failures.push(format!("kelvin {id}: error {err:e}"));
                 }
@@ -172,10 +182,17 @@ fn mosaic_eqwefic() {
         }
         let dir = case_dir(&src, "mesa", id, rel, &doc);
         ran += 1;
-        match solve(&dir.join("couplings/mosaic_mesa_equilibrium.run.json"), "Mesa.e_salt") {
+        match solve(
+            &dir.join("couplings/mosaic_mesa_equilibrium.run.json"),
+            "Mesa.e_salt",
+        ) {
             Ok(z) => {
                 let scale = want.iter().fold(1.0f64, |m, x| m.max(x.abs()));
-                let err = z.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                let err = z
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
                 if z.len() != want.len() || err > 1e-7 * scale {
                     failures.push(format!("mesa {id}: error {err:e} (scale {scale:e})"));
                 }

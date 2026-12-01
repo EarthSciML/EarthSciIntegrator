@@ -248,14 +248,11 @@ fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
             "step.after: the schedule root is not a sequence".into(),
         ));
     };
-    let j = children
-        .iter()
-        .position(|c| c.id() == id)
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "step.after: {id} is not a child of the root sequence"
-            ))
-        })?;
+    let j = children.iter().position(|c| c.id() == id).ok_or_else(|| {
+        Error::Config(format!(
+            "step.after: {id} is not a child of the root sequence"
+        ))
+    })?;
     for c in &children[..=j] {
         if !matches!(c, SNode::Solve { .. }) {
             return Err(Error::Config(format!(
@@ -2578,7 +2575,11 @@ impl<T: Scalar> RunSpec<T> {
                 break;
             }
             let ta = bounds[k];
-            let tb = if lead.is_some() { f64::NAN } else { bounds[k + 1] };
+            let tb = if lead.is_some() {
+                f64::NAN
+            } else {
+                bounds[k + 1]
+            };
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
