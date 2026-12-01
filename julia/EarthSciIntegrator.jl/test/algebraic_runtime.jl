@@ -120,6 +120,36 @@ end
         it = _solve_record(run).iterations
         @test case == "newton_rel_change" ? it <= 8 : 30 <= it <= 100
     end
+    @testset "picard_faces l1_by (D137)" begin
+        run, pp = _run_case("toy_picard_roots", "l1_by_face")
+        # §1.11 over cell × face, column-major, c = ((0.25, 0.5), (0.75, 1.0)).
+        @test _end(run, pp, "Picard.z") ≈ [0.2367329038645632, 0.5673642266809228, 0.4238537990697833, 0.6823278038280195] atol = 1.0e-11
+        @test 30 <= _solve_record(run).iterations <= 100
+        # The norm itself: slices of stride 2 have change 1-norms (7, 0) and
+        # value 1-norms (3, 7); stride 1, count 2 slices (1, 3 | 2, 4).
+        o, prev = [1.0, 2.0, 3.0, 4.0], [-2.0, -2.0, 3.0, 4.0]
+        r = 7 / sqrt(58)
+        @test AR._rel_met(o, prev, r * 1.000001, (2, 2)) && !AR._rel_met(o, prev, r * 0.999999, (2, 2))
+        r = 5 / sqrt(52)
+        @test AR._rel_met(o, prev, r * 1.000001, (1, 2)) && !AR._rel_met(o, prev, r * 0.999999, (1, 2))
+        r = 5 / sqrt(30)
+        @test AR._rel_met(o, prev, r * 1.000001, nothing) && !AR._rel_met(o, prev, r * 0.999999, nothing)
+    end
+    @testset "picard underrelax_frozen (D139)" begin
+        # §1.11 with c = 2.5 i: plain Picard diverges; ν under-relaxed by 0.5 converges.
+        run, pp = _run_case("toy_picard_roots", "underrelax_frozen")
+        @test _end(run, pp, "Picard.z") ≈ [1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2.0] atol = 1.0e-11
+        rec = _solve_record(run)
+        @test rec.recover == ["underrelax_frozen"]
+        @test rec.iterations <= 60
+        e = try
+            AR.plan(joinpath(CONF, "plans", "refusals", "underrelax-frozen-not-frozen", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa AR.PlannerRefusal && (e.code, e.at) == ("name_wrong_kind", "/schedule/method/recover/0/underrelax_frozen/Picard.c")
+    end
     @testset "box_scaled $case" for case in ("scaled_ptc", "recover_method")
         run, pp = _run_case("box_scaled", case)
         # z[1] at the state-free observed upper bound 1.5 zmax[1] = 0.375,
@@ -240,5 +270,30 @@ end
         @test mis <= 1.0e-12
         ur, _, _ = AR.replay(run)
         @test ur == run.u
+    end
+    # D136: a solve node's gmres linsolve with ILU(0), or no preconditioner
+    # and a short restart, against the direct solve of the same run config.
+    @testset "gmres $fixture/$case" for (fixture, case) in (
+            ("toy_cubic_roots", "newton"), ("toy_cubic_roots", "ptc"), ("toy_box_lcp", "newton"),
+            ("toy_box_lcp", "newton_inexact"), ("toy_phase_joint", "ptc"), ("toy_picard_roots", "picard"),
+            ("picard_pairing", "picard"),
+        )
+        function go(ls)
+            rc = JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json"))
+            rc["model"] = joinpath(PFIX, fixture, rc["model"])
+            ls === nothing || (rc["schedule"]["method"]["linsolve"] = ls)
+            f = joinpath(mktempdir(), "rc.json")
+            write(f, JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(f), out)
+            run, _ = AR.build_plan_run(out)
+            AR.forward!(run)
+            @test run.retcode == "Success"
+            return run.outputs[end][2]
+        end
+        direct = go(nothing)
+        for ls in (Dict("gmres" => Dict()), Dict("gmres" => Dict("precond" => "none", "restart" => 2)))
+            @test isapprox(go(ls), direct; rtol = 1.0e-10, atol = 1.0e-10)
+        end
     end
 end

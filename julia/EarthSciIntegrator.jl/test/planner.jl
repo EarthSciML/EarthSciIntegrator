@@ -445,7 +445,7 @@ end
                     ]
                 ), "step" => Dict("dt" => 60)
             )
-        ) == ("unsupported_map_operator", "/schedule/sequence/1")
+        ) == ("operator_undefined", "/schedule/sequence/1/map")
 
         # Rule 5 (D84): a frozen entry advances its operator, but does not count toward "twice".
         two = Dict("a" => Dict("select" => Dict("variables" => "Kinetics.y1")), "b" => Dict("select" => Dict("variables" => ["Kinetics.y2", "Kinetics.y3"])))
@@ -603,7 +603,8 @@ end
                 )
             )
         ) === nothing
-        # Observed step.limits come after the schedule's unsupported constructs.
+        # Observed step.limits are resolved after the schedule's unsupported
+        # constructs and before the operator rules (D132).
         @test try_plan(
             Dict(
                 "model" => cross, "schedule" => Dict(
@@ -613,7 +614,7 @@ end
                 ), "step" => Dict("limits" => ["Chem.ratio"])
             )
         ) ==
-            ("unsupported_map_operator", "/schedule/sequence/0")
+            ("operator_kind_mismatch", "/schedule/sequence/0/map")
         @test try_plan(Dict("model" => cross, "schedule" => leaf("default_pointwise"), "step" => Dict("limits" => [Dict("max" => 60), "Chem.k"]))) ==
             ("name_wrong_kind", "/step/limits/1")
         # Rule 9 for the adjoint's observation times (D83): output.saveat multiples from time zero.
@@ -706,7 +707,7 @@ end
         end
         cellseq = Dict("sequence" => Any[leaf("kinetics"; control = Dict("dt_scope" => "cell"))])
         pushfirst!(cellseq["sequence"], Dict("map" => "m"))
-        @test try_plan(Dict("operators" => kin, "schedule" => cellseq))[1] == "unsupported_map_operator"
+        @test try_plan(Dict("operators" => kin, "schedule" => cellseq))[1] == "operator_undefined"
         # A reshard other than "none" needs dt_scope shard (rule 19).
         @test try_plan(Dict("operators" => kin, "schedule" => leaf("kinetics"; partition = Dict("reshard" => Dict("every" => 2))))) ==
             ("reshard_without_shard_scope", "/schedule/partition/reshard")

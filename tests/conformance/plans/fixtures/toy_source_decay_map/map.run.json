@@ -1,0 +1,35 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "source",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "decay"
+      }
+    ]
+  },
+  "description": "spec/toy-problems.md \u00a71.6: a ForwardEuler leaf, then the map u <- u exp(-r \u0394) with dt bound to the map node's \u0394 (D132)."
+}

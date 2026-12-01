@@ -47,10 +47,48 @@ end
 
 Base.:(==)(a::BlockDiagonalStructure, b::BlockDiagonalStructure) = a.ncells == b.ncells && a.n == b.n
 
+"""
+    ColumnStructure(ncols, n, nv, stride, kl, ku)
+
+A leaf state of `n` variables of one shape that holds the vertical axis, of
+extent `nv` (operator-interface.md §4, D131): `ncols` columns of `m = n*nv`
+DOFs. `stride` is the product of the shape's extents before the vertical
+dimension. DOF `d` (0-based, species-major: variable `d ÷ ncells`, cell
+`d % ncells` column-major over the shape, `ncells = ncols*nv`) is in column
+`(c % stride) + stride*(c ÷ (stride*nv))` at level `(c ÷ stride) % nv`, local
+index `level*n + variable` (level-major). `kl` and `ku` are the half-bandwidths
+of each column's matrix in local indices.
+"""
+struct ColumnStructure <: Structure
+    ncols::Int
+    n::Int
+    nv::Int
+    stride::Int
+    kl::Int
+    ku::Int
+end
+
+ncells(s::ColumnStructure) = s.ncols * s.nv
+
+"""`(column, local)` (both 0-based) of the 0-based leaf DOF `d`."""
+@inline function column_local(s::ColumnStructure, d::Integer)
+    v, c = divrem(d, ncells(s))
+    q, r = divrem(c, s.stride)       # r: the position before the vertical dimension
+    q, k = divrem(q, s.nv)           # k: the level; q: the position after it
+    return r + s.stride * q, k * s.n + v
+end
+
+"""The 0-based leaf DOF of local index `l` of column `col` (both 0-based)."""
+@inline function column_dof(s::ColumnStructure, col::Integer, l::Integer)
+    k, v = divrem(l, s.n)
+    q, r = divrem(col, s.stride)
+    return v * ncells(s) + r + s.stride * (k + s.nv * q)
+end
+
 """The coarsest structure every structure in `ss` shares (operator-interface.md §2)."""
 function leaf_structure(ss)
     s1 = first(ss)
-    s1 isa BlockDiagonalStructure && all(s -> s == s1, ss) && return s1
+    s1 isa Union{BlockDiagonalStructure, ColumnStructure} && all(s -> s == s1, ss) && return s1
     return DenseStructure()
 end
 
@@ -283,6 +321,38 @@ same cell.
     return S
 end
 
+"""
+    BandedJacobian(s::ColumnStructure)
+
+`column` storage (operator-interface.md §4, D131): per column of `s`, LAPACK
+band storage of its `m × m` matrix with room for pivoting's fill, `ld =
+2kl + ku + 1` rows by `m` columns, column-major; local entry `(r, c)` (0-based)
+of column `col` at 0-based offset `col*ld*m + c*ld + kl + ku + r - c`.
+"""
+struct BandedJacobian{T} <: JacobianStorage
+    s::ColumnStructure
+    m::Int
+    ld::Int
+    data::Vector{T}
+end
+function BandedJacobian{T}(s::ColumnStructure) where {T}
+    m, ld = s.n * s.nv, 2 * s.kl + s.ku + 1
+    return BandedJacobian{T}(s, m, ld, zeros(T, ld * m * s.ncols))
+end
+
+"""0-based offset of local entry `(r, c)` of column `col` in [`BandedJacobian`](@ref) storage."""
+@inline _band_at(S::BandedJacobian, col, r, c) = col * S.ld * S.m + c * S.ld + S.s.kl + S.s.ku + r - c
+
+@inline function addentry!(S::BandedJacobian, i::Integer, j::Integer, v)
+    ci, r = column_local(S.s, i - 1)
+    cj, c = column_local(S.s, j - 1)
+    ci == cj || throw(ArgumentError("entry ($i, $j) couples columns $ci and $cj of a column Jacobian"))
+    -S.s.ku <= r - c <= S.s.kl ||
+        throw(ArgumentError("entry ($i, $j) lies outside its column's band (kl = $(S.s.kl), ku = $(S.s.ku))"))
+    S.data[_band_at(S, ci, r, c) + 1] += v
+    return S
+end
+
 """Dense `N × N` copy of a Jacobian storage, for tests."""
 todense(S::DenseJacobian) = copy(S.A)
 function todense(S::BlockJacobian{T}) where {T}
@@ -293,9 +363,20 @@ function todense(S::BlockJacobian{T}) where {T}
     end
     return A
 end
+function todense(S::BandedJacobian{T}) where {T}
+    s = S.s
+    A = zeros(T, ncells(s) * s.n, ncells(s) * s.n)
+    for col in 0:(s.ncols - 1), c in 0:(S.m - 1), r in max(0, c - s.ku):min(S.m - 1, c + s.kl)
+        A[column_dof(s, col, r) + 1, column_dof(s, col, c) + 1] = S.data[_band_at(S, col, r, c) + 1]
+    end
+    return A
+end
 
 """The matrix storage a leaf of this structure owns (operator-interface.md §4)."""
 jacobian_storage(::DenseStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
+# A column leaf's storage is `column` only under `banded` (linsolve.jl); for
+# any other caller it is dense.
+jacobian_storage(::ColumnStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
 jacobian_storage(s::BlockDiagonalStructure, ::Type{T}, N) where {T} = BlockJacobian{T}(s.ncells, s.n)
 
 # ---------------------------------------------------------------------------

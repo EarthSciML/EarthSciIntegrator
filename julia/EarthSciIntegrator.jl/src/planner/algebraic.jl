@@ -376,6 +376,14 @@ end
 """The probe's state for residual block `k` (§5.9.4)."""
 residual_probe_state(k::Integer) = "$PROBE_COMPONENT.res_$k"
 
+"""A `solve` node's `picard.freeze` observeds, in written order; empty for any other node."""
+function picard_freeze(n)
+    n.kind == "solve" || return String[]
+    meth = n.spec["method"]
+    haskey(meth, "picard") || return String[]
+    return String[String(o) for o in meth["picard"]["freeze"]]
+end
+
 """
     diagonal_pairs(b, ctx, sn) -> Vector{Vector{Int}}
 
@@ -674,6 +682,21 @@ function check_algebraic_schedule(ctx, nodes)
                 frozen_name(o, nptr(n, key, "picard", "freeze", i - 1), "frozen observed")
             end
         end
+        # underrelax_frozen names picard.freeze observeds of a picard node (D139).
+        for (i, a) in enumerate(get(meth, "recover", Any[]))
+            (a isa AbstractDict && haskey(a, "underrelax_frozen")) || continue
+            haskey(meth, "picard") || refuse(
+                "unsupported_solve_option", nptr(n, key, "recover", i - 1, "underrelax_frozen"),
+                "underrelax_frozen under-relaxes picard's frozen observeds; node $(n.id) has no picard method (D139)"
+            )
+            fr = String.(meth["picard"]["freeze"])
+            for o in sort!(String.(collect(keys(a["underrelax_frozen"]))))
+                o in fr || refuse(
+                    "name_wrong_kind", nptr(n, key, "recover", i - 1, "underrelax_frozen", o),
+                    "underrelax_frozen $o is not one of picard.freeze of node $(n.id) (D139)"
+                )
+            end
+        end
         # Scale keys are unknowns of the node; values parameters or observeds (D125).
         zs = Set(node_unknowns(ctx, n))
         sc = get(meth, "scale", Dict{String, Any}())
@@ -690,6 +713,17 @@ function check_algebraic_schedule(ctx, nodes)
         conv = get(meth, "converged", Dict{String, Any}())
         # A rel_change observed need only be an observed (§6.5).
         haskey(conv, "rel_change") && need_kind(m, conv["rel_change"], :observed, nptr(n, key, "converged", "rel_change"), "rel_change observed")
+        # An l1_by norm names an index set of the rel_change observed (D137).
+        nm = get(conv, "norm", "l2")
+        if nm isa AbstractDict
+            at = nptr(n, key, "converged", "norm", "l1_by")
+            X = String(nm["l1_by"])
+            haskey(m.sizes, X) || refuse("name_unresolved", at, "l1_by $X is not an index set of the flattened model")
+            o = String(conv["rel_change"])
+            X in get(m.shapes, o, String[]) || refuse(
+                "name_wrong_kind", at, "l1_by $X is not an index set of the rel_change observed $o, of shape $(get(m.shapes, o, String[]))"
+            )
+        end
     end
     for n in nodes
         n.kind == "solve" || continue
@@ -840,12 +874,30 @@ function check_bounds_sign(b, ctx, sn::SolvingNode)
     return
 end
 
-"""The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without `coef`."""
+"""
+The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving
+unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without
+`coef`. For a `picard` node the probe holds its `freeze` observeds, as its
+frozen Jacobian document does (§6.5): the structure the iteration solves
+(D134).
+"""
 function residual_probe_bands(b, ctx, sn::SolvingNode, probe, at)
     m = ctx.model
     res = [(k, sn.residuals[k]) for (k, _) in probe]
     shapes = [get(m.shapes, z, String[]) for (_, z) in probe]
-    d = DerivedDocument(residual_probe_document(m, res, shapes, at))
+    doc = residual_probe_document(m, res, shapes, at)
+    freeze = picard_freeze(sn.node)
+    if !isempty(freeze)
+        ren = Dict{String, String}(String(o) => frozen_state(k) for (k, o) in enumerate(freeze))
+        _rename_refs!(doc["models"], ren)
+        v = component_model!(doc["models"], FROZEN_COMPONENT)
+        for (k, o) in enumerate(freeze)
+            x = frozen_state(k)
+            v["variables"][last_segment(x)] = frozen_declaration(m, String(o))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => zero_rhs(m, String(o))))
+        end
+    end
+    d = DerivedDocument(doc)
     return Dict{String, Any}[band_json(en) for en in document_bands(d.flat, "the residuals of node $(sn.node.id)"; coefficients = false)]
 end
 
@@ -869,10 +921,25 @@ function resolve_method(ctx, meth::AbstractDict, op)
     haskey(meth, "ptc") || (out["linesearch"] = get(meth, "linesearch", "none"))
     c = get(meth, "converged", Dict{String, Any}("residual" => 1.0e-10))
     out["converged"] = Dict{String, Any}(k => v for (k, v) in c)
+    nm = get(c, "norm", "l2")
+    nm isa AbstractDict && (out["converged"]["norm"] = l1_by_norm(ctx.model, String(c["rel_change"]), String(nm["l1_by"])))
     out["maxiter"] = get(meth, "maxiter", 100)
     haskey(meth, "scale") && (out["scale"] = Dict{String, Any}(String(k) => v for (k, v) in meth["scale"]))
     haskey(meth, "recover") && (out["recover"] = Any[resolve_recover(a) for a in meth["recover"]])
     return out
+end
+
+"""
+An `l1_by` norm resolved (§7.1, D137): with `stride` the product of the
+extents of the observed's index sets before `X` and `count` the extent of
+`X`, element `i` (0-based, column-major) of the observed lies in slice
+`(i ÷ stride) mod count`.
+"""
+function l1_by_norm(m::PlanModel, o, X)
+    sh = m.shapes[o]
+    j = findfirst(==(X), sh)
+    stride = prod(Int[m.sizes[Y] for Y in sh[1:(j - 1)]]; init = 1)
+    return Dict{String, Any}("l1_by" => X, "stride" => stride, "count" => m.sizes[X])
 end
 
 """A `recover` action as written, but a `{"method": M}` step with `M`'s method key, `linesearch` and `maxiter` defaulted (§7.1, D125)."""
@@ -977,6 +1044,20 @@ function frozen_rhs(m::PlanModel, o)
         "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
         "expr" => Dict{String, Any}("op" => "index", "args" => Any[o, names...])
     )
+end
+
+"""
+    observed_document(m, name, observeds) -> DerivedDocument
+
+§6.8 (D132): the document that evaluates `observeds`, built as §6.5's frozen
+residual document: no terms, every state the zero right-hand side, and
+`FrozenEval.frozen_m` holding the `m`-th observed. A map document (`name` the
+map operator, `observeds` its sources in target order) or a limit document
+(`name` the limit's observed, which is the one observed).
+"""
+function observed_document(m::PlanModel, name::AbstractString, observeds::Vector{String})
+    extra = Any[(frozen_state(k), frozen_declaration(m, o), frozen_rhs(m, o)) for (k, o) in enumerate(observeds)]
+    return DerivedDocument(_rhs_document(m, name, Term[], false; extra, extra_refs = observeds))
 end
 
 """Rename every reference to the names of `ren` in the right-hand sides and operator bindings of a document's equations."""

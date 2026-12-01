@@ -107,17 +107,25 @@
     "code": "forcing_without_scale",
     "at": "/model"
   },
-  "map-operator": {
-    "code": "unsupported_map_operator",
-    "at": "/operators/decay"
+  "map-adjoint": {
+    "code": "unsupported_map_adjoint",
+    "at": "/schedule/sequence/1"
+  },
+  "map-node-term-operator": {
+    "code": "operator_kind_mismatch",
+    "at": "/schedule/sequence/1/map"
+  },
+  "map-parameter-target": {
+    "code": "unsupported_map_parameter_target",
+    "at": "/operators/decay/map/Box.a"
+  },
+  "map-source-not-observed": {
+    "code": "name_wrong_kind",
+    "at": "/operators/decay/map/Box.u"
   },
   "node-id-reserved": {
     "code": "node_id_reserved",
     "at": "/schedule/sequence/0/id"
-  },
-  "observed-step-limit": {
-    "code": "unsupported_step_limit",
-    "at": "/step/limits/0"
   },
   "operator-kind-mismatch": {
     "code": "operator_kind_mismatch",
@@ -146,6 +154,10 @@
   "precision-rhs-below-state": {
     "code": "precision_rhs_below_state",
     "at": "/precision/default"
+  },
+  "rel-change-l1-by-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/method/converged/norm/l1_by"
   },
   "reserved-component-name": {
     "code": "reserved_component_name",
@@ -203,9 +215,17 @@
     "code": "unsupported_split_explicit",
     "at": "/schedule/sequence/0"
   },
+  "step-after-not-solve": {
+    "code": "step_after_invalid",
+    "at": "/step/after"
+  },
   "step-control-missing": {
     "code": "step_control_missing",
     "at": "/step"
+  },
+  "step-limit-not-observed": {
+    "code": "name_wrong_kind",
+    "at": "/step/limits/0"
   },
   "term-selected-twice": {
     "code": "term_selected_twice",
@@ -230,6 +250,10 @@
   "tstop-off-fixed-step": {
     "code": "tstop_off_fixed_step",
     "at": "/step/hit_multiples"
+  },
+  "underrelax-frozen-not-frozen": {
+    "code": "name_wrong_kind",
+    "at": "/schedule/method/recover/0/underrelax_frozen/Picard.c"
   },
   "unsupported-bound-reference": {
     "code": "unsupported_bound_reference",

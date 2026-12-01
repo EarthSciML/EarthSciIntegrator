@@ -33,7 +33,7 @@
 
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
-    kind::Symbol      # :dense_lu or :block_lu
+    kind::Symbol      # :dense_lu, :block_lu or :banded
     pivot::Bool
 end
 
@@ -68,14 +68,24 @@ function parse_linsolve(x, s::Structure, id)
         get(opts, "refine", 0) == 0 ||
             throw(UnsupportedError("leaf $id: block_lu refine = $(opts["refine"]) (iterative refinement) is not implemented in this stage"))
         return LinsolveSpec(:block_lu, Bool(get(opts, "pivot", true)))
+    elseif kind == "banded"
+        s isa ColumnStructure || throw(
+            ConfigError(
+                "leaf $id: linsolve banded needs column storage (operator-interface.md §4, §8.3: " *
+                    "the leaf's state variables of one shape holding the vertical axis of its column operators)"
+            )
+        )
+        isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
+        return LinsolveSpec(:banded, true)
     else
-        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu and block_lu are)"))
+        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu and banded are)"))
     end
 end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
-    ls.kind === :block_lu ? BlockJacobian{T}(s.ncells, s.n) : DenseJacobian{T}(N)
+    ls.kind === :block_lu ? BlockJacobian{T}(s.ncells, s.n) :
+    ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
 
 _singular_pivot(x) = (v = primal(x); iszero(v) || isnan(v))
 
@@ -307,7 +317,152 @@ function lu_solve_transpose(F::BlockLU, b::AbstractVector)
     return x
 end
 
-issuccess_lu(F::Union{DenseLU, BlockLU}) = F.ok
+# ---------------------------------------------------------------------------
+# Banded, per column (`banded`, D131): `dense_lu`'s arithmetic on each column's
+# level-major matrix, restricted to the band (spec/methods.md §4.2). As in
+# LAPACK's gbtrf/gbtrs, a row exchange at column k swaps columns k onward only;
+# the multipliers of earlier columns stay where they were computed, and the
+# forward solve applies exchange k just before eliminating column k. The
+# factors and the solve then give each entry the same operations in the same
+# order as `dense_lu`, which applies every exchange to the whole row and then
+# solves; only skipped exact zeros differ. The transposed solve is its own
+# (spec/methods.md §4.2): Uᵀ by ascending columns as `dense_lu`'s, then for
+# j = m-1, …, 0, `y_j ← y_j - l_ij y_i` over ascending i in j+1..j+kl, then
+# exchange j undone.
+
+"""Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based)."""
+struct BandedLU{T}
+    s::ColumnStructure
+    m::Int
+    ld::Int
+    F::Vector{T}
+    perm::Vector{Int}
+    ok::Bool
+end
+
+function form_W(J::BandedJacobian, α, mass = nothing)
+    s, m, ld = J.s, J.m, J.ld
+    T = promote_type(eltype(J.data), typeof(α))
+    W = Vector{T}(undef, length(J.data))
+    @inbounds for x in eachindex(W)
+        W[x] = -J.data[x]
+    end
+    @inbounds for col in 0:(s.ncols - 1), c in 0:(m - 1)
+        if mass === nothing || !mass[column_dof(s, col, c) + 1]
+            o = _band_at(J, col, c, c) + 1
+            W[o] = α - J.data[o]
+        end
+    end
+    return BandedJacobian{T}(s, m, ld, W)
+end
+
+function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
+    s, m, ld = W.s, W.m, W.ld
+    kl, ku = s.kl, s.ku
+    a = W.data
+    perm = Vector{Int}(undef, m * s.ncols)
+    @inbounds for col in 0:(s.ncols - 1)
+        at(r, c) = _band_at(W, col, r, c) + 1
+        for k in 0:(m - 1)
+            rmax, cmax = min(k + kl, m - 1), min(k + kl + ku, m - 1)
+            p = k
+            if pivot
+                best = abs(primal(a[at(k, k)]))
+                for i in (k + 1):rmax
+                    v = abs(primal(a[at(i, k)]))
+                    if v > best
+                        best, p = v, i
+                    end
+                end
+            end
+            perm[col * m + k + 1] = p
+            if p != k
+                for j in k:cmax
+                    a[at(k, j)], a[at(p, j)] = a[at(p, j)], a[at(k, j)]
+                end
+            end
+            piv = a[at(k, k)]
+            _singular_pivot(piv) && return BandedLU{T}(s, m, ld, a, perm, false)
+            pinv = inv(piv)
+            for i in (k + 1):rmax
+                a[at(i, k)] = a[at(i, k)] * pinv
+            end
+            for j in (k + 1):cmax
+                akj = a[at(k, j)]
+                for i in (k + 1):rmax
+                    a[at(i, j)] = a[at(i, j)] - a[at(i, k)] * akj
+                end
+            end
+        end
+    end
+    return BandedLU{T}(s, m, ld, a, perm, true)
+end
+
+function lu_solve(F::BandedLU, b::AbstractVector)
+    s, m, a = F.s, F.m, F.F
+    kl, ku = s.kl, s.ku
+    T = promote_type(eltype(a), eltype(b))
+    x = Vector{T}(undef, length(b))
+    y = Vector{T}(undef, m)
+    @inbounds for col in 0:(s.ncols - 1)
+        at(r, c) = col * F.ld * m + c * F.ld + kl + ku + r - c + 1
+        for l in 0:(m - 1)
+            y[l + 1] = b[column_dof(s, col, l) + 1]
+        end
+        for k in 0:(m - 1)
+            p = F.perm[col * m + k + 1]
+            p != k && ((y[k + 1], y[p + 1]) = (y[p + 1], y[k + 1]))
+            for i in (k + 1):min(k + kl, m - 1)
+                y[i + 1] = y[i + 1] - a[at(i, k)] * y[k + 1]
+            end
+        end
+        for j in (m - 1):-1:0
+            y[j + 1] = y[j + 1] / a[at(j, j)]
+            for i in max(0, j - kl - ku):(j - 1)
+                y[i + 1] = y[i + 1] - a[at(i, j)] * y[j + 1]
+            end
+        end
+        for l in 0:(m - 1)
+            x[column_dof(s, col, l) + 1] = y[l + 1]
+        end
+    end
+    return x
+end
+
+function lu_solve_transpose(F::BandedLU, b::AbstractVector)
+    s, m, a = F.s, F.m, F.F
+    kl, ku = s.kl, s.ku
+    T = promote_type(eltype(a), eltype(b))
+    x = Vector{T}(undef, length(b))
+    y = Vector{T}(undef, m)
+    @inbounds for col in 0:(s.ncols - 1)
+        at(r, c) = col * F.ld * m + c * F.ld + kl + ku + r - c + 1
+        for l in 0:(m - 1)
+            y[l + 1] = b[column_dof(s, col, l) + 1]
+        end
+        # Uᵀ by ascending columns.
+        for j in 0:(m - 1)
+            y[j + 1] = y[j + 1] / a[at(j, j)]
+            for i in (j + 1):min(j + kl + ku, m - 1)
+                y[i + 1] = y[i + 1] - a[at(j, i)] * y[j + 1]
+            end
+        end
+        # Lᵀ by descending columns, each exchange undone after its column.
+        for j in (m - 1):-1:0
+            for i in (j + 1):min(j + kl, m - 1)
+                y[j + 1] = y[j + 1] - a[at(i, j)] * y[i + 1]
+            end
+            p = F.perm[col * m + j + 1]
+            p != j && ((y[j + 1], y[p + 1]) = (y[p + 1], y[j + 1]))
+        end
+        for l in 0:(m - 1)
+            x[column_dof(s, col, l) + 1] = y[l + 1]
+        end
+    end
+    return x
+end
+
+issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU}) = F.ok
 
 """
     factor_W(J, α, ls) -> factors
@@ -315,4 +470,4 @@ issuccess_lu(F::Union{DenseLU, BlockLU}) = F.ok
 Form `W = α I - J` from the Jacobian storage and factor it with the leaf's
 linear solver. Check `issuccess_lu` before solving.
 """
-factor_W(J::Union{DenseJacobian, BlockJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)

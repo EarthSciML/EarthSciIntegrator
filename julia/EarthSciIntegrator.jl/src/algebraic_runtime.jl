@@ -69,10 +69,13 @@ function frozen_values(F::FrozenDocs, x, p, t)
     end
 end
 
-"""The Jacobian over the unknowns with the frozen observeds held at their values at `x` (spec/methods.md §15.5), dense."""
-function frozen_jacobian(F::FrozenDocs, x, nz, p, t)
+"""
+The Jacobian over the unknowns with the frozen observeds held at their values
+at `x` (spec/methods.md §15.5), or at `vals` when given (D139), dense.
+"""
+function frozen_jacobian(F::FrozenDocs, x, nz, p, t; vals = nothing)
     uf = frozen_state_vector(F, x)
-    for (ds, v) in zip(F.fdofs, frozen_values(F, x, p, t))
+    for (ds, v) in zip(F.fdofs, vals === nothing ? frozen_values(F, x, p, t) : vals)
         uf[ds] = v
     end
     A = Dict{Tuple{Int, Int}, Float64}()
@@ -229,12 +232,30 @@ struct SolveMethod
     tol::Float64                     # converged.residual; Inf when only rel_change is given
     relchange::Int                   # the rel_change observed's m among the frozen observeds (spec/plan.md §6.5); 0 for none
     rctol::Float64
+    rcnorm::Any                      # converged.norm l1_by (D137): (stride, count); nothing for the 2-norm
     maxiter::Int
     recover::Vector{Any}
     pivot::Bool
     block::Bool                      # linsolve block_lu or sparse_block_lu: one LU per block of the plan's structure
     scale::Dict{String, Any}         # unknown => number or name (D125)
     inexact::Bool                    # newton.inexact: Newton–Krylov with Eisenstat–Walker forcing (D126)
+    gmres::Any                       # linsolve gmres (D136): (precond, restart, rtol, maxiter), 0 for the defaults; else nothing
+end
+
+"""A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
+function _gmres_options(ls)
+    (ls isa AbstractDict && haskey(ls, "gmres")) || return nothing
+    o = ls["gmres"]
+    for k in keys(o)
+        k in ("precond", "restart", "rtol", "maxiter") ||
+            throw(UnsupportedError("solve: gmres option '$k' is not implemented (spec/methods.md §15.3)"))
+    end
+    pc = String(get(o, "precond", "bjacobi_ilu0"))
+    pc in ("bjacobi_ilu0", "none") || throw(UnsupportedError("solve: gmres precond '$pc' is not implemented (bjacobi_ilu0, none)"))
+    return (
+        precond = pc == "none" ? :none : :ilu0, restart = Int(get(o, "restart", 0)),
+        rtol = Float64(get(o, "rtol", 1.0e-12)), maxiter = Int(get(o, "maxiter", 0)),
+    )
 end
 
 function SolveMethod(m::AbstractDict, id)
@@ -258,10 +279,24 @@ function SolveMethod(m::AbstractDict, id)
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
-        Float64(get(conv, "tol", 0.0)), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
+        Float64(get(conv, "tol", 0.0)), _rel_norm(get(conv, "norm", "l2")), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
-        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false))
+        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls)
     )
+end
+
+"""`converged.norm` as the plan resolves it (spec/plan.md §7.1, D137): `nothing` for `l2`, else `(stride, count)`."""
+# `stride` and `count` are written by the planner (spec/plan.md §7.1); they are
+# not defaulted.
+function _rel_norm(nm)
+    nm isa AbstractDict || return nothing
+    pos(k) = begin
+        v = get(nm, k, nothing)
+        v isa Integer && v >= 1 ||
+            throw(ConfigError("solve: converged.norm $nm: $k is missing or not a positive integer (the planner writes it)"))
+        Int(v)
+    end
+    return (pos("stride"), pos("count"))
 end
 
 """`ptc.growth`: a number, or `Inf` for "uncapped" (switched evolution relaxation, D125)."""
@@ -277,8 +312,8 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
     p = get(mm, "ptc", Dict{String, Any}())
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
-        Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, Int(get(mm, "maxiter", 100)),
-        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false))
+        Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
+        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres
     )
 end
 
@@ -489,6 +524,185 @@ function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, 
     return s
 end
 
+"""
+The compressed rows of `M = σI − A`, the rows `held` the identity's
+(spec/methods.md §15.3, D136): per row, its pattern (the columns of its
+entries and its diagonal, ascending) and values.
+"""
+function _csr(A::AbstractDict, σ, held, n)
+    cols = [Int[i] for i in 1:n]
+    for ((r, c), _) in A
+        held[r] || c == r || push!(cols[r], c)
+    end
+    foreach(sort!, cols)
+    vals = [zeros(length(c)) for c in cols]
+    for ((r, c), v) in A
+        held[r] && continue
+        k = searchsortedfirst(cols[r], c)
+        vals[r][k] = -v
+    end
+    for i in 1:n
+        k = searchsortedfirst(cols[i], i)
+        vals[i][k] = held[i] ? 1.0 : vals[i][k] + σ
+    end
+    return cols, vals
+end
+
+"""ILU(0) of compressed rows `(cols, vals)` in place (spec/methods.md §15.3); `false` on a zero or non-finite pivot."""
+function _ilu0!(cols, vals)
+    n = length(cols)
+    diag = [searchsortedfirst(cols[i], i) for i in 1:n]
+    for i in 1:n
+        ci, vi = cols[i], vals[i]
+        for (p, k) in enumerate(ci)
+            k < i || break
+            piv = vals[k][diag[k]]
+            (iszero(piv) || !isfinite(piv)) && return false
+            vi[p] = vi[p] * (1 / piv)
+            ck, vk = cols[k], vals[k]
+            for q in (p + 1):length(ci)
+                j = ci[q]
+                j > k || continue
+                r = searchsortedfirst(ck, j)
+                (r <= length(ck) && ck[r] == j) || continue
+                vi[q] = vi[q] - vi[p] * vk[r]
+            end
+        end
+        piv = vi[diag[i]]
+        (iszero(piv) || !isfinite(piv)) && return false
+    end
+    return true
+end
+
+"""`P⁻¹ v` with ILU(0) factors (spec/methods.md §15.3)."""
+function _ilu0_solve(cols, vals, v)
+    n = length(v)
+    y = copy(v)
+    for i in 1:n
+        acc = y[i]
+        for (p, k) in enumerate(cols[i])
+            k < i || break
+            acc = acc - vals[i][p] * y[k]
+        end
+        y[i] = acc
+    end
+    x = zeros(n)
+    for i in n:-1:1
+        acc = y[i]
+        d = 0.0
+        for (p, j) in enumerate(cols[i])
+            if j > i
+                acc = acc - vals[i][p] * x[j]
+            elseif j == i
+                d = vals[i][p]
+            end
+        end
+        x[i] = acc / d
+    end
+    return x
+end
+
+"""
+    _gmres(A, σ, held, b, o, η) -> s or nothing
+
+`M s = b`, `M = σI − A` with the rows `held` the identity's, by restarted
+right-preconditioned GMRES (spec/methods.md §15.3, D136): options `o`
+(precond, restart, maxiter), tolerance `η ‖b‖₂`. `nothing` when the ILU(0)
+preconditioner meets a zero pivot.
+"""
+function _gmres(A::AbstractDict, σ, held, b, o, η)
+    n = length(b)
+    cols, vals = _csr(A, σ, held, n)
+    # Every sum left to right, in a fixed order (both runtimes alike).
+    function Mv(v)
+        out = zeros(n)
+        for i in 1:n
+            acc = 0.0
+            for (p, j) in enumerate(cols[i])
+                acc += vals[i][p] * v[j]
+            end
+            out[i] = acc
+        end
+        return out
+    end
+    function dot_(a, c)
+        acc = 0.0
+        for i in eachindex(a)
+            acc += a[i] * c[i]
+        end
+        return acc
+    end
+    nrm(a) = sqrt(dot_(a, a))
+    prec = if o.precond === :ilu0
+        fc, fv = deepcopy(cols), deepcopy(vals)
+        _ilu0!(fc, fv) || return nothing
+        v -> _ilu0_solve(fc, fv, v)
+    else
+        identity
+    end
+    m = o.restart > 0 ? o.restart : n
+    maxit = o.maxiter > 0 ? o.maxiter : n
+    nb = nrm(b)
+    s = zeros(n)
+    nb == 0 && return s
+    its = 0
+    while its < maxit
+        r = its == 0 ? copy(b) : b .- Mv(s)
+        β = nrm(r)
+        β <= η * nb && break
+        V = Vector{Float64}[r ./ β]
+        Z = Vector{Float64}[]
+        H = zeros(m + 1, m)
+        cs, sn = zeros(m), zeros(m)
+        g = zeros(m + 1)
+        g[1] = β
+        k = 0
+        done = false
+        for j in 1:min(m, maxit - its)
+            z = prec(V[j])
+            push!(Z, z)
+            w = Mv(z)
+            for i in 1:j
+                H[i, j] = dot_(w, V[i])
+                w .-= H[i, j] .* V[i]
+            end
+            hnext = nrm(w)
+            H[j + 1, j] = hnext
+            for i in 1:(j - 1)
+                t = cs[i] * H[i, j] + sn[i] * H[i + 1, j]
+                H[i + 1, j] = -sn[i] * H[i, j] + cs[i] * H[i + 1, j]
+                H[i, j] = t
+            end
+            dj = sqrt(H[j, j] * H[j, j] + H[j + 1, j] * H[j + 1, j])   # not hypot: the same bits in both runtimes
+            cs[j], sn[j] = dj == 0 ? (1.0, 0.0) : (H[j, j] / dj, H[j + 1, j] / dj)
+            H[j, j] = dj
+            H[j + 1, j] = 0.0
+            g[j + 1] = -sn[j] * g[j]
+            g[j] = cs[j] * g[j]
+            k = j
+            its += 1
+            if abs(g[j + 1]) <= η * nb || hnext == 0
+                done = true
+                break
+            end
+            push!(V, w ./ hnext)
+        end
+        y = zeros(k)
+        for i in k:-1:1
+            acc = g[i]
+            for c in (i + 1):k
+                acc -= H[i, c] * y[c]
+            end
+            y[i] = H[i, i] == 0 ? 0.0 : acc / H[i, i]
+        end
+        for i in 1:k
+            s .+= y[i] .* Z[i]
+        end
+        done && break
+    end
+    return s
+end
+
 """Eisenstat–Walker choice 2 (spec/methods.md §15.3, D126): the forcing term from the last two residual 2-norms and the previous term."""
 function _forcing(nr, nr_prev, η_prev)
     nr_prev === nothing && return 0.5
@@ -521,8 +735,22 @@ function _frozen(info::AlgebraicInfo, m::SolveMethod)
     return F
 end
 
-"""`converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖₂ ≤ tol ‖O_k‖₂`."""
-_rel_met(o, oprev, tol) = sqrt(sum(abs2, o .- oprev)) <= tol * sqrt(sum(abs2, o))
+"""
+`converged.rel_change` (§15.2): `‖O_k − O_{k-1}‖ ≤ tol ‖O_k‖`, the 2-norm
+over O's elements, or under an `l1_by` norm `(stride, count)` (D137) the
+2-norm over the slices of each slice's 1-norm.
+"""
+_rel_met(o, oprev, tol, ::Nothing) = sqrt(sum(abs2, o .- oprev)) <= tol * sqrt(sum(abs2, o))
+function _rel_met(o, oprev, tol, (stride, count)::Tuple{Int, Int})
+    d = zeros(count)
+    a = zeros(count)
+    for i in eachindex(o)
+        b = mod(div(i - 1, stride), count) + 1
+        d[b] += abs(o[i] - oprev[i])
+        a[b] += abs(o[i])
+    end
+    return sqrt(sum(abs2, d)) <= tol * sqrt(sum(abs2, a))
+end
 
 """
 One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
@@ -530,7 +758,7 @@ One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 attempt converges when every criterion given is met; the change is measured
 from the previous iterate, so the starting iterate cannot meet it.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)))
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[])
     dofs = info.dofs
     F = _frozen(info, m)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
@@ -548,9 +776,38 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     B = SolveBlocks(info, m)
     δ = m.dt0
     nr_prev, η_prev = nothing, 0.5
+    obar = nothing
     for k in 1:m.maxiter
-        A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
-            residual_jacobian(ops, dofs, u, z, p, t)
+        # underrelax_frozen (D139): the picard step solves the frozen system
+        # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
+        # G + (J(Ō_k) − J(O)) z, exact when the residual is affine in the
+        # unknowns with the frozen observeds held.
+        gk, rk = g, r
+        if m.kind === :picard && !isempty(frelax)
+            x = _with_z(u, dofs, z)
+            ov = frozen_values(F, x, p, t)
+            ob = deepcopy(ov)
+            if obar !== nothing
+                for (i, w) in frelax
+                    ob[i] = w .* ov[i] .+ (1 - w) .* obar[i]
+                end
+            end
+            obar = ob
+            A = frozen_jacobian(F, x, length(z), p, t; vals = ob)
+            Ao = frozen_jacobian(F, x, length(z), p, t; vals = ov)
+            sh = zeros(length(z))
+            for ((rw, c), v) in A
+                sh[rw] += v * z[c]
+            end
+            for ((rw, c), v) in Ao
+                sh[rw] -= v * z[c]
+            end
+            gk = g .+ d .* sh
+            rk = _R(z, gk, l, h)
+        else
+            A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
+                residual_jacobian(ops, dofs, u, z, p, t)
+        end
         for (rc, v) in A
             A[rc] = v * d[rc[1]]
         end
@@ -559,7 +816,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
             b = copy(g)
             b[held] .= 0.0
-            s = _linsolve(A, inv(δ), held, b, B, m.pivot)
+            s = m.gmres === nothing ? _linsolve(A, inv(δ), held, b, B, m.pivot) : _gmres(A, inv(δ), held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -574,15 +831,15 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         else
             # The generalized Jacobian of R (§15.3): an identity row where
             # `mid` takes a bound, else -G_z's row.
-            held = BitVector([(z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) for i in eachindex(z)])
+            held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
             s = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
-                nr = _norm2(r)
+                nr = _norm2(rk)
                 η = _forcing(nr, nr_prev, η_prev)
                 nr_prev, η_prev = nr, η
-                _krylov_step(A, held, -r, B, m, η)
+                m.gmres === nothing ? _krylov_step(A, held, -rk, B, m, η) : _gmres(A, 0.0, held, -rk, m.gmres, η)
             else
-                _linsolve(A, 0.0, held, -r, B, m.pivot)
+                m.gmres === nothing ? _linsolve(A, 0.0, held, -rk, B, m.pivot) : _gmres(A, 0.0, held, -rk, m.gmres, m.gmres.rtol)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
@@ -610,7 +867,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             conv(z, g) <= m.tol && return z, true, k
         else
             onew = O(z)
-            met = conv(z, g) <= m.tol && _rel_met(onew, o, m.rctol)
+            met = conv(z, g) <= m.tol && _rel_met(onew, o, m.rctol, m.rcnorm)
             o = onew
             met && return z, true, k
         end
@@ -648,6 +905,18 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
         if a isa AbstractDict && haskey(a, "underrelax")
             push!(actions, "underrelax")
             z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d)
+        elseif a isa AbstractDict && haskey(a, "underrelax_frozen")
+            names = info.frozen === nothing ? String[] : info.frozen.names
+            fr = Tuple{Int, Float64}[]
+            for (o, w) in a["underrelax_frozen"]
+                i = findfirst(==(String(o)), names)
+                i === nothing && throw(ConfigError("solve: recover underrelax_frozen $o is not a frozen observed"))
+                w isa Real && 0 < w < 1 ||
+                    throw(ConfigError("solve: recover underrelax_frozen $o: factor $w is not a number strictly between 0 and 1"))
+                push!(fr, (i, Float64(w)))
+            end
+            push!(actions, "underrelax_frozen")
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr)
         elseif a isa AbstractDict && haskey(a, "scale_param")
             i = findfirst(==(String(a["scale_param"])), pnames)
             i === nothing && throw(ConfigError("solve: recover scale_param $(a["scale_param"]) is not a scalar parameter"))

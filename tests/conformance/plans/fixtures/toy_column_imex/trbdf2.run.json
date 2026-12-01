@@ -1,0 +1,54 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "vertical": {
+      "select": {
+        "locality": "column"
+      }
+    },
+    "horizontal": {
+      "select": {
+        "locality": "stencil"
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "description": "An implicit column leaf with an SDIRK method (TRBDF2) and a banded solve.",
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "horizontal",
+        "alg": "SSPRK33",
+        "dt": 0.05
+      },
+      {
+        "leaf": [
+          "vertical",
+          "chemistry"
+        ],
+        "alg": "TRBDF2",
+        "linsolve": {
+          "banded": {}
+        },
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-10
+        }
+      }
+    ]
+  }
+}

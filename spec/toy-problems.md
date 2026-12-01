@@ -103,6 +103,26 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 - Algebraic equation `0 ~ c - ν z`, written with its unknown on the left (`ν z - c ~ 0`), so $g = c - z - z^3$.
 - Picard freezes $\nu$: its Jacobian is $-\nu$, and the iteration is $z \leftarrow c/(1 + z^2)$, which contracts at rate $2c z/(1+z^2)^2$ at the root, 0.64 in the slowest cell.
 - Roots: $z = (0.2367329038645632,\ 0.4238537990697833,\ 0.5673642266809228,\ 0.6823278038280195)$.
+- Variant `picard_stiff.esm` (D139): $c_i = 2.5 i$, roots $(1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2)$, where plain Picard diverges (its rate $2z^2/(1+z^2)$ exceeds 1 at every root); case `underrelax_frozen` recovers with $\nu$ under-relaxed by 0.5.
+- Variant `picard_faces.esm` (D137): the same over `cell` × `face` (2 × 2), $c = ((0.25, 0.5), (0.75, 1.0))$ (rows by cell), so the same four roots; case `l1_by_face` converges on the relative change of $\nu$ under `norm: {"l1_by": "face"}` (`stride` 2, `count` 2).
+
+### 1.13 `solve_limit` (M4b)
+
+Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solve_limit`.
+
+- Scalar algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = 1$, so $z = 0.6823278038280195$; state $x$, $x(0) = 1$, $x' = -z x$; the observed step limit $\mathrm{lim} = 0.1/(z + 0.01)$; `step.limits` `["Box.lim", {"max": 1}]`, `resolution` 0.01, on $[0, 1]$.
+- Schedule `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`.
+- Case `after` (`step.after: "z_solve"`): every macro step sees the solved $z$, $\mathrm{lim} = 0.14444$, floored to 0.14: seven steps of 0.14 (reason `Box.lim`), then 0.02 (`tstop`); $x(1) = (1 - 0.14 z)^7 (1 - 0.02 z)$. Case `before` (the default): the first step sees the warm start $z = 0$, $\mathrm{lim} = 10$, so one step of 1 (`max`); $x(1) = 1 - z$.
+
+### 1.12 `column_imex` (M4b)
+
+Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
+
+- Index sets `x` (4, horizontal) and `lev` (6, vertical). States $A$ and $B$ over `x` × `lev`; $A$ starts at $1 + i/4 + k^2/8$ (an `ic`), $B$ at 0.25. Parameters $k_z = 40$, $v = 0.5$, $k_f = 3$, $k_b = 1.5$. Interval $[0, 1]$, macro step 0.25.
+- Three operators, by locality: `vertical` (column), $A_k' \mathrel{+}= k_z (A_{k+1} - 2A_k + A_{k-1})$ with zero flux at both ends; `horizontal` (stencil), periodic upwind advection of $A$ along `x` at speed $v$; `chemistry` (pointwise), $r = k_f A - k_b B$, $A' \mathrel{-}= r$, $B' \mathrel{+}= r$.
+- Invariant: $\sum (A + B)$ over every cell.
+- The column leaf over `vertical` and `chemistry` has two variables, so its level-major column (operator-interface.md §4) couples $A$ and $B$ at one level beside the diagonal: $k_l = k_u = 2$.
+- Cases: `rodas4` and `trbdf2` (a stencil leaf, SSPRK33, then the column leaf with `banded`), `imex` (one IMEX Euler leaf, `horizontal` explicit, the others implicit, `banded`). Checks: each case agrees with the same case run with `dense_lu` over the whole leaf to $10^{-12}$ relative (the two factor different matrices: the whole leaf in species-major order against each column in level-major order, so they agree to roundoff, not bitwise), takes the same steps, and conserves the invariant to roundoff.
 
 ### 1.12 `switch_slide`, `switch_cross`, `switch_leave` (issue #81)
 
@@ -195,7 +215,7 @@ The documents are in [`../tests/conformance/toys/`](../tests/conformance/toys/),
 | `advection_reaction` | `advection_reaction.esm` | model `Reaction` owns $A$ and $B$ and the exchange; model `Transport` authors `D(Reaction.A)` (periodic upwind, the seam cell reading cell 64), joined by `operator_compose`; `transport` = `{"components": "Transport"}`, `reaction` = `{"components": "Reaction"}` | `Reaction.A`, `Reaction.B`, species-major |
 | `source_decay_map` | `source_decay_map.esm` | model `Box`; the map is the observed `Box.u_decayed` reading `Box.dt` (eqice's form) | `Box.u` |
 
-`source_decay_map` is planned only from M4b, when `map` operators arrive (U6); at M2 its document is validated and its planning is a refusal fixture (`unsupported_map_operator`).
+`source_decay_map` is planned from M4b, when `map` operators arrive (D132; fixture `toy_source_decay_map`); at M2 its document was validated and its planning was a refusal fixture (`unsupported_map_operator`).
 
 ### 4.2 Cases
 

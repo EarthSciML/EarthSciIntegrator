@@ -74,6 +74,9 @@ pub struct Step {
     pub hit_multiples: Option<Value>,
     #[serde(default)]
     pub resolution: Option<Value>,
+    /// The root sequence child after which `limits` are evaluated (D138).
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 /// The `adjoint` key (§7.2).
@@ -208,10 +211,21 @@ pub enum Node {
         child: Box<Node>,
         n: Option<usize>,
         limits: Option<Value>,
+        /// Its own resolution under limits, a duration or "none" (D142).
+        resolution: Option<Value>,
+    },
+    /// `every` (spec/run-config.md §4.9), `hold` none.
+    Every {
+        id: Option<String>,
+        child: Box<Node>,
+        period: Value,
+        phase: Option<Value>,
     },
     Map {
         id: Option<String>,
         op: String,
+        /// Model parameter ← step kind (spec/run-config.md §4.4, D132).
+        bind_dt: Option<std::collections::BTreeMap<String, String>>,
     },
     /// A `solve` node (spec/run-config.md §4.10), as written.
     Solve {
@@ -241,6 +255,21 @@ struct SubNode {
     n: Option<usize>,
     #[serde(default)]
     limits: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EveryCfg {
+    #[serde(default)]
+    id: Option<String>,
+    every: Value,
+    period: Value,
+    #[serde(default)]
+    phase: Option<Value>,
+    #[serde(default)]
+    hold: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +278,9 @@ struct MapNode {
     #[serde(default)]
     id: Option<String>,
     map: String,
+    /// Written by the planner from the map operator's `bind_dt` (D132).
+    #[serde(default)]
+    bind_dt: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Node {
@@ -321,6 +353,7 @@ impl Node {
                     child: Box::new(Node::from_value(&s.subcycle)?),
                     n: s.n,
                     limits: s.limits,
+                    resolution: s.resolution,
                 })
             }
             "map" => {
@@ -328,10 +361,25 @@ impl Node {
                 Ok(Node::Map {
                     id: m.id,
                     op: m.map,
+                    bind_dt: m.bind_dt,
+                })
+            }
+            "every" => {
+                let e: EveryCfg = serde_json::from_value(v.clone()).map_err(de)?;
+                if e.hold.as_deref().unwrap_or("none") != "none" {
+                    return Err(Error::Unimplemented(
+                        "every: hold \"tendency\" is not implemented".into(),
+                    ));
+                }
+                Ok(Node::Every {
+                    id: e.id,
+                    child: Box::new(Node::from_value(&e.every)?),
+                    period: e.period,
+                    phase: e.phase,
                 })
             }
             other => Err(Error::Unimplemented(format!(
-                "schedule node {other:?} is not implemented at M1"
+                "schedule node {other:?} is not implemented"
             ))),
         }
     }

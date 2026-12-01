@@ -2,24 +2,59 @@
 //! the end and the solve records.
 //!
 //! ```text
-//! cargo run --release -p earthsci-integrator --example run_plan -- <plan dir> <variable>...
+//! cargo run --release -p earthsci-integrator --example run_plan -- [options] <plan dir> <variable>...
 //! ```
+//!
+//! A plan that reads data (its `forcing`, spec/operator-interface.md §8.4)
+//! needs its model: `--model <path>` (default: the plan's `inputs.model.path`
+//! relative to the plan directory, when that file exists), and optionally
+//! `--cache-dir <dir>` and `--url <source>=<template>` (EarthSciAST's URL
+//! overrides, repeatable).
 
-use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::tape::TapeRecord;
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... <plan dir> <variable>...";
+    let mut data = DataOptions::default();
+    let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(
-        args.next()
-            .expect("usage: run_plan <plan dir> <variable>..."),
-    );
-    let vars: Vec<String> = args.collect();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--model" => data.model = Some(PathBuf::from(args.next().expect(usage))),
+            "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
+            "--url" => {
+                let kv = args.next().expect(usage);
+                let (k, v) = kv.split_once('=').expect(usage);
+                data.url_overrides.insert(k.to_string(), v.to_string());
+            }
+            _ => rest.push(a),
+        }
+    }
+    let mut rest = rest.into_iter();
+    let dir = PathBuf::from(rest.next().expect(usage));
+    let vars: Vec<String> = rest.collect();
+    if data.model.is_none() {
+        // The plan's model, as the Julia runtime finds it by default.
+        let plan: serde_json::Value = std::fs::read_to_string(dir.join("plan.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if plan.get("forcing").is_some() {
+            if let Some(p) = plan["inputs"]["model"]["path"].as_str() {
+                let m = dir.join(p);
+                if m.exists() {
+                    data.model = Some(m);
+                }
+            }
+        }
+    }
     let t0 = Instant::now();
-    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));

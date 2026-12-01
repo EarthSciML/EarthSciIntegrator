@@ -55,6 +55,14 @@ const CASES: &[(&str, &str)] = &[
     ("toy_picard_roots", "picard"),
     ("toy_picard_roots", "rel_change"),
     ("toy_picard_roots", "newton_rel_change"),
+    ("toy_picard_roots", "l1_by_face"),
+    ("toy_picard_roots", "underrelax_frozen"),
+    ("toy_source_decay_map", "subcycle_own_resolution"),
+    ("toy_source_decay_map", "subcycle_no_resolution"),
+    ("toy_column_imex", "imex_default"),
+    ("toy_column_imex", "stored"),
+    ("toy_solve_limit", "after"),
+    ("toy_solve_limit", "before"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("adjoint_cubic", "newton"),
@@ -66,6 +74,14 @@ const CASES: &[(&str, &str)] = &[
     ("toy_robertson_dae", "trbdf2_adjoint"),
     ("toy_box_lcp", "newton_inexact"),
     ("toy_cubic_roots", "newton_inexact"),
+    ("toy_column_imex", "rodas4"),
+    ("toy_column_imex", "trbdf2"),
+    ("toy_column_imex", "imex"),
+    ("toy_source_decay_map", "map"),
+    ("toy_source_decay_map", "limits"),
+    ("toy_source_decay_map", "subcycle"),
+    ("picard_pairing", "picard"),
+    ("picard_pairing", "newton"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -413,6 +429,17 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
             );
             ours.push(name);
         }
+    }
+    // The map and limit documents (§6.8, D132).
+    for (path, _, _, bytes) in &p.observed_docs {
+        let name = path.trim_start_matches("derived/").to_string();
+        let want = std::fs::read(golden.join("derived").join(&name))
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: golden derived/{name}: {e}"));
+        assert!(
+            &want == bytes,
+            "{fixture}/{case}: derived/{name} differs from the golden"
+        );
+        ours.push(name);
     }
     ours.sort();
     assert_eq!(files, ours, "{fixture}/{case}: derived documents");
@@ -797,11 +824,14 @@ fn rhs_sum_catches_broken_splits() {
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
-    // argument bands (D105), so `argument_bands` is too.
-    for (fixture, case) in CASES
-        .iter()
-        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini" | "argument_bands"))
-    {
+    // argument bands (D105), so `argument_bands` is too, and none for
+    // `toy_column_imex`'s stencil seam (M4b, D131).
+    for (fixture, case) in CASES.iter().filter(|(f, _)| {
+        !matches!(
+            *f,
+            "forced_column" | "reseact_mini" | "argument_bands" | "toy_column_imex"
+        )
+    }) {
         let ours = planned(fixture, case);
         let hand = plan(&run_config(fixture, case), &Options::default(), &HandBands).unwrap();
         assert_eq!(

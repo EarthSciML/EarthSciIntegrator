@@ -81,6 +81,10 @@ pub struct Planned {
     pub term_localities: Vec<Locality>,
     /// The operators by name (passes 1–3).
     pub operators: BTreeMap<String, Operator>,
+    /// The map operators' plan entries (§5.1.5, D132).
+    pub maps: BTreeMap<String, Value>,
+    /// The map and limit documents (§6.8, D132): (path, kind, operator, bytes).
+    pub observed_docs: Vec<(String, &'static str, String, Vec<u8>)>,
     /// Pass 4: each operator's structure.
     pub structures: BTreeMap<String, Structure>,
     /// The schedule tree (ids assigned, checks passed).
@@ -345,6 +349,8 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         .collect();
 
     // Pass 1 selection, then pass 2 per operator; pass 3 is in `select`.
+    // §5.1.5 (D132): map operators, before selection's refusals.
+    let maps = operators::maps(&rc, &info)?;
     let mut ops = operators::select(&rc, &info, &terms, &term_localities)?;
     for op in ops.values_mut() {
         op.locality =
@@ -459,6 +465,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             ops: &ops,
             interval,
             blocks: &blocks,
+            maps: &maps,
         },
     )?;
     // §5.9: each solving node's pairing, in tree order, then each algebraic
@@ -777,6 +784,8 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         terms,
         term_localities,
         operators: ops,
+        maps,
+        observed_docs: Vec::new(),
         structures,
         schedule: root,
         step,
@@ -835,6 +844,49 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
                 extra: frozen_docs.remove(name).unwrap_or_default(),
             },
         );
+    }
+
+    // §6.8 (D132): each map operator's document, of its sources in target
+    // order, and each observed step limit's.
+    let mut observed: Vec<(&'static str, String, Vec<String>)> = planned
+        .maps
+        .iter()
+        .map(|(o, e)| {
+            let srcs = e["map"]
+                .as_object()
+                .map(|m| {
+                    m.values()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ("map", o.clone(), srcs)
+        })
+        .collect();
+    for l in schedule::observed_limits(&planned.schedule, &planned.run_config) {
+        observed.push(("limit", l.clone(), vec![l]));
+    }
+    for (kind, o, obs) in observed {
+        let extra: Vec<(String, Value, Value)> = obs
+            .iter()
+            .enumerate()
+            .map(|(k, x)| {
+                (
+                    crate::algebraic::frozen_state(k + 1),
+                    crate::algebraic::frozen_declaration(&info, x),
+                    crate::algebraic::frozen_rhs(&info, x),
+                )
+            })
+            .collect();
+        let refs: BTreeSet<String> = obs.iter().cloned().collect();
+        let doc = derived::frozen_residual_document(&info, &o, &extra, &refs);
+        planned.observed_docs.push((
+            Planned::derived_path(&o, kind),
+            kind,
+            o.clone(),
+            derived::to_bytes(&doc),
+        ));
     }
 
     // Pass 8: validation. `rhs_sum` is structural: it builds and evaluates
@@ -1138,6 +1190,21 @@ impl Planned {
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
+            lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
+            imex_implicit_columns: n.value.get("alg").and_then(Value::as_str) == Some("IMEXEuler")
+                && n.value
+                    .get("imex")
+                    .and_then(|imex| schedule::imex_partition(imex, &names, &self.operators))
+                    .is_some_and(|(_, implicit)| {
+                        let cls: Vec<Class> = implicit
+                            .iter()
+                            .map(|o| self.operators[o].locality.class)
+                            .collect();
+                        cls.contains(&Class::Column)
+                            && cls
+                                .iter()
+                                .all(|c| matches!(c, Class::Column | Class::Pointwise))
+                    }),
         }
     }
 
@@ -1179,6 +1246,7 @@ impl Planned {
             &self.schedule,
             &self.model,
             &self.operators,
+            &self.maps,
             &strategy,
             &algebraic,
         )
@@ -1230,7 +1298,8 @@ impl Planned {
                     }
                 }
             };
-            let resolved = crate::algebraic::resolve_method(&meth, ls);
+            let mut resolved = crate::algebraic::resolve_method(&meth, ls);
+            crate::algebraic::resolve_l1_by(&self.model, &mut resolved);
             if solve {
                 let mut unknowns: Vec<String> = n.value["unknowns"]
                     .as_array()
@@ -1391,6 +1460,12 @@ impl Planned {
     /// and the hash of the bytes written.
     pub fn derived_json(&self) -> Value {
         let mut out = Map::new();
+        for (path, kind, op, bytes) in &self.observed_docs {
+            out.insert(
+                path.clone(),
+                json!({"kind": kind, "operator": op, "sha256": settings::sha256_hex(bytes)}),
+            );
+        }
         for (op, d) in &self.documents {
             for (kind, bytes) in d.kinds() {
                 out.insert(
@@ -1414,11 +1489,12 @@ impl Planned {
         );
         out.insert("inputs".into(), self.inputs.clone());
         out.insert("time".into(), self.time_json());
-        let ops: Map<String, Value> = self
+        let mut ops: Map<String, Value> = self
             .operators
             .keys()
             .map(|n| (n.clone(), self.operator_json(n)))
             .collect();
+        ops.extend(self.maps.iter().map(|(n, e)| (n.clone(), e.clone())));
         out.insert("operators".into(), Value::Object(ops));
         if !self.model.used.is_empty() {
             let forcing: Map<String, Value> = self
@@ -1458,6 +1534,9 @@ impl Planned {
             for (kind, bytes) in d.kinds() {
                 std::fs::write(dir.join(Self::derived_path(op, kind)), bytes).map_err(io)?;
             }
+        }
+        for (path, _, _, bytes) in &self.observed_docs {
+            std::fs::write(dir.join(path), bytes).map_err(io)?;
         }
         let report = serde_json::to_vec_pretty(&self.report).map_err(internal)?;
         std::fs::write(dir.join("plan.report.json"), report).map_err(io)?;

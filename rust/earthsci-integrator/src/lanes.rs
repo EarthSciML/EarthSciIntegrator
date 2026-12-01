@@ -72,7 +72,20 @@ impl LaneDoc {
         let lanes = prog
             .program()
             .lanes(kind.clone(), capacity)
-            .map_err(|e| format!("its {what} document over lanes: {e}"))?;
+            .map_err(|e| {
+                let e = e.to_string();
+                if e.contains("range_box_invalid") {
+                    // EarthSciAST's cell lanes span every index set of every
+                    // state the document writes, and a derived document
+                    // writes every model state (spec/plan.md §6.1.2).
+                    format!(
+                        "its {what} document over lanes: {e}. A dt_scope cell or shard leaf needs every \
+                         state of the model over the leaf's cells; give the leaf dt_scope \"global\""
+                    )
+                } else {
+                    format!("its {what} document over lanes: {e}")
+                }
+            })?;
         let layout = lanes.layout().clone();
         let fill = |blocks: &[earthsci_ast::LaneBlock]| -> Result<Vec<(usize, Source)>, String> {
             let mut out = Vec::new();
@@ -234,6 +247,7 @@ impl LaneOps {
         // Every model state, by name, with its first canonical DOF.
         let names = op.rhs.prog.program().state_layout().to_vec();
         let mut starts: HashMap<String, usize> = HashMap::new();
+        let mut other_cells: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
             let mut by_start: Vec<(usize, Vec<usize>)> = op.states.clone();
             by_start.sort_by_key(|s| s.0);
@@ -242,11 +256,10 @@ impl LaneOps {
             let mut sorted: Vec<&str> = names.iter().map(|b| b.name.as_str()).collect();
             sorted.sort_unstable();
             for (nm, (start, ext)) in sorted.iter().zip(&by_start) {
+                // A state over other cells (a 3-D state beside 2-D leaf
+                // cells) is refused only when a lane program reads it, below.
                 if ext.iter().product::<usize>() != ncells {
-                    return Err(format!(
-                        "operator {}: state {nm} is not over the leaf's cells",
-                        op.name
-                    ));
+                    other_cells.insert((*nm).to_string());
                 }
                 starts.insert((*nm).to_string(), *start);
             }
@@ -272,7 +285,17 @@ impl LaneOps {
             ));
         }
         let kind = LaneKind::Cells { sets: sets.clone() };
+        let refused = std::cell::RefCell::new(None::<String>);
         let source = |name: &str| -> Option<Source> {
+            if other_cells.contains(name) {
+                refused.borrow_mut().get_or_insert_with(|| {
+                    format!(
+                        "operator {}: it reads state {name}, which is not over the leaf's cells",
+                        op.name
+                    )
+                });
+                return None;
+            }
             let start = *starts.get(name)?;
             Some(match species.iter().position(|&s| s == start) {
                 Some(i) => Source::Leaf(i),
@@ -281,6 +304,9 @@ impl LaneOps {
         };
         let rhs = LaneDoc::new(&op.rhs, &kind, capacity, &source, "right-hand-side")?;
         let jac = LaneDoc::new(&op.jacobian, &kind, capacity, &source, "Jacobian")?;
+        if let Some(e) = refused.borrow_mut().take() {
+            return Err(e);
+        }
 
         let mut rhs_out = Vec::new();
         for (name, &start) in &starts {
@@ -340,6 +366,9 @@ impl LaneOps {
             None => None,
             Some((doc, places)) => {
                 let lane = LaneDoc::new(doc, &kind, capacity, &source, "time-derivative")?;
+                if let Some(e) = refused.borrow_mut().take() {
+                    return Err(e);
+                }
                 let mut out = Vec::new();
                 for (k, &(_, start, _)) in places.iter().enumerate() {
                     let field = earthsci_integrator_planner::numeric::band_field(k + 1);

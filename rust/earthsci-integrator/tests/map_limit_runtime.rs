@@ -1,0 +1,269 @@
+//! A plan's maps and step limits (D132; spec/plan.md §6.8, spec/run-config.md
+//! §3.2, §4.8, §5) on toy_source_decay_map (spec/toy-problems.md §1.6), as
+//! julia/EarthSciIntegrator.jl/test/map_limit_runtime.jl tests them.
+
+use earthsci_integrator::leaf::stop_rule;
+use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use std::path::Path;
+
+fn run_case(case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    run_fixture("toy_source_decay_map", case)
+}
+
+fn run_fixture(fixture: &str, case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures")
+        .join(fixture);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("map_limit_runtime")
+        .join(fixture)
+        .join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(
+        &fx.join(format!("{case}.run.json")),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir))
+    .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+    let run = spec
+        .forward(&spec.u0(), &spec.problem.p)
+        .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+    (run, spec)
+}
+
+/// a = 1, r = 0.5: ForwardEuler u + aΔ, then the map u ← u e^{-rΔ}.
+fn sdm_step(u: f64, d: f64) -> f64 {
+    (u + 1.0 * d) * (-0.5 * d).exp()
+}
+
+fn macros(run: &ForwardRun<f64>) -> Vec<(f64, f64, String)> {
+    run.tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Macro { t, dt, reason, .. } => Some((*t, *dt, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn planned_map() {
+    let (run, _) = run_case("map");
+    let mut u = 0.0;
+    for _ in 0..8 {
+        u = sdm_step(u, 0.5);
+    }
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 4.0);
+    assert!((x[0] - u).abs() <= 1e-14 * u, "{} vs {u}", x[0]);
+}
+
+#[test]
+fn planned_limits() {
+    let (run, spec) = run_case("limits");
+    // spec/run-config.md §5 by hand: min(cfl/(1+u), 0.3), floored at 0.01.
+    let (mut u, mut t) = (0.0f64, 0.0f64);
+    let mut want = Vec::new();
+    while t != 4.0 {
+        let (mut l, mut src) = (0.5 / (1.0 + u), "Box.dtcap");
+        if 0.3 < l {
+            (l, src) = (0.3, "max");
+        }
+        l = 0.01f64.max(0.01 * (l / 0.01).floor());
+        let (h, reason) = if l <= 4.0 - t {
+            (l, src)
+        } else {
+            (4.0 - t, "tstop")
+        };
+        let (h, isstop) = stop_rule(t, h, 4.0);
+        let tb = if isstop { 4.0 } else { t + h };
+        u = sdm_step(u, tb - t);
+        want.push((t, tb - t, reason.to_string()));
+        t = tb;
+    }
+    assert_eq!(macros(&run), want);
+    assert!(want.iter().any(|w| w.2 == "max") && want.iter().any(|w| w.2 == "Box.dtcap"));
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    // The tape replays the run exactly.
+    let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
+#[test]
+fn planned_subcycle() {
+    let (run, _) = run_case("subcycle");
+    let mut u = 0.0f64;
+    let mut nsub = Vec::new();
+    for k in 0..4 {
+        let (mut a, mut n, end) = (k as f64, 0usize, k as f64 + 1.0);
+        while a != end {
+            let (h, isstop) = stop_rule(a, (0.5 / (1.0 + u)).min(end - a), end);
+            let b = if isstop { end } else { a + h };
+            u += 1.0 * (b - a);
+            a = b;
+            n += 1;
+        }
+        nsub.push(n);
+        u *= (-0.5f64).exp();
+    }
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    let got: Vec<usize> = run
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Subcycle { n, .. } => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, nsub);
+}
+
+/// spec/run-config.md §4.9: the map under `every`, period 1 s, on 0.5 s macro
+/// steps: it fires on [0, 0.5), [1, 1.5), [2, 2.5), [3, 3.5), each time over
+/// the time since its previous firing ended (D48).
+#[test]
+fn every_node() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/toy_source_decay_map");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("map_limit_runtime/every");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("map.run.json")).unwrap()).unwrap();
+    rc["model"] = serde_json::json!(fx.join(rc["model"].as_str().unwrap()));
+    rc["schedule"]["sequence"][1] = serde_json::json!({"every": {"map": "decay"}, "period": 1});
+    let rcp = dir.join("every.run.json");
+    std::fs::write(&rcp, serde_json::to_string(&rc).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&rcp, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let lp = load_plan::<f64>(&out).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let (mut u, mut last) = (0.0f64, 0.0f64);
+    for k in 0..8 {
+        let tb = 0.5 * (k + 1) as f64;
+        u += 0.5;
+        if k % 2 == 0 {
+            u *= (-0.5 * (tb - last)).exp();
+            last = tb;
+        }
+    }
+    let got = run.outputs.last().unwrap().1[0];
+    assert!((got - u).abs() <= 1e-14 * u, "{got} vs {u}");
+    let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
+/// step.after (D138) on toy_solve_limit (spec/toy-problems.md §1.13): the
+/// limit lim = 0.1/(z + 0.01) is evaluated after the solve of z + z³ = 1.
+#[test]
+fn limits_after_solve() {
+    let z = 0.6823278038280195;
+    let (run, _) = run_fixture("toy_solve_limit", "after");
+    let m = macros(&run);
+    // 0.1/(z + 0.01) = 0.1444, floored to 0.14: seven steps, then 0.02.
+    assert_eq!(m.len(), 8, "{m:?}");
+    for (k, (_, dt, reason)) in m.iter().enumerate() {
+        if k < 7 {
+            assert!(
+                (dt - 0.14).abs() < 1e-12 && reason == "Box.lim",
+                "{k}: {dt} {reason}"
+            );
+        } else {
+            assert!(
+                (dt - 0.02).abs() < 1e-12 && reason == "tstop",
+                "{k}: {dt} {reason}"
+            );
+        }
+    }
+    // The solve's record carries its macro step's Δ.
+    let solve_dts: Vec<f64> = run
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Solve { dt, .. } => Some(*dt),
+            _ => None,
+        })
+        .collect();
+    let macro_dts: Vec<f64> = m.iter().map(|x| x.1).collect();
+    assert_eq!(solve_dts, macro_dts);
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 1.0);
+    let mut want = 1.0;
+    for (_, dt, _) in &m {
+        want *= 1.0 - z * dt;
+    }
+    assert!((x[0] - want).abs() < 1e-12, "{x:?} {want}");
+    // Before the solve (the default), the first step sees z = 0: lim = 10,
+    // so the maximum 1 s is the whole run.
+    let (run, _) = run_fixture("toy_solve_limit", "before");
+    let m = macros(&run);
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!((m[0].1, m[0].2.as_str()), (1.0, "max"));
+    let x = &run.outputs.last().unwrap().1;
+    assert!((x[0] - (1.0 - z)).abs() < 1e-12, "{x:?}");
+}
+
+/// A subcycle's own resolution (D142): 0.05 s floors its substeps, not
+/// step.resolution's 0.1 s; "none" leaves them unfloored, as case
+/// subcycle does without a step.resolution.
+#[test]
+fn subcycle_resolution() {
+    let sub = |res: Option<f64>| -> (f64, Vec<usize>) {
+        let mut u = 0.0f64;
+        let mut nsub = Vec::new();
+        for k in 0..4 {
+            let (mut a, mut n, end) = (k as f64, 0usize, k as f64 + 1.0);
+            while a != end {
+                let mut l = 0.5 / (1.0 + u);
+                if let Some(r) = res {
+                    l = r.max(r * (l / r).floor());
+                }
+                let (h, isstop) = stop_rule(a, l.min(end - a), end);
+                let b = if isstop { end } else { a + h };
+                u += 1.0 * (b - a);
+                a = b;
+                n += 1;
+            }
+            nsub.push(n);
+            u *= (-0.5f64).exp();
+        }
+        (u, nsub)
+    };
+    let subs = |run: &ForwardRun<f64>| -> Vec<usize> {
+        run.tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect()
+    };
+    let (run, _) = run_case("subcycle_own_resolution");
+    let (u, n) = sub(Some(0.05));
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    assert_eq!(subs(&run), n);
+    // The substeps differ from step.resolution's (the state does not: a
+    // constant source is exact under ForwardEuler at any substep).
+    assert_eq!(n, [3, 5, 6, 6]);
+    assert_eq!(sub(Some(0.1)).1, [3, 5, 7, 8]);
+    let (run, _) = run_case("subcycle_no_resolution");
+    let (u, n) = sub(None);
+    assert_eq!(run.outputs.last().unwrap().1[0], u);
+    assert_eq!(subs(&run), n);
+    assert_eq!(n, [3, 4, 5, 6]);
+}

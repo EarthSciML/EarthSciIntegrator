@@ -17,7 +17,12 @@
     }
   },
   "step": {
-    "dt": 0.5
+    "limits": [
+      "Box.r",
+      {
+        "max": 0.3
+      }
+    ]
   },
   "schedule": {
     "sequence": [

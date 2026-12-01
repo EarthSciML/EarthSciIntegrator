@@ -288,7 +288,10 @@ const PLAN_FILES = String[]
             end
             @test text == jcs(e)
         end
-        ops = sort!(collect(keys(p["operators"])))
+        # Map operators (D132) have no structure; their documents are checked below.
+        maps = sort!([o for (o, e) in p["operators"] if e["kind"] == "map"])
+        limits = sort!([String(x["operator"]) for (_, x) in p["derived"] if x["kind"] == "limit"])
+        ops = sort!([o for o in keys(p["operators"]) if !(o in maps)])
         # A stencil operator's footprint reads the pattern its radius reads
         # (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly
         # the radius, -l to u.
@@ -320,7 +323,12 @@ const PLAN_FILES = String[]
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
-            sort!(["derived/$o.$k.esm" for o in ops for k in (first_kind(o), "jacobian", time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)])
+            sort!(
+            vcat(
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), "jacobian", time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
+            )
+        )
         for o in ops, k in product_kinds(o)
             @test haskey(p, "checkpoint_schedule") && p["operators"][o]["kind"] == "algebraic"
         end
@@ -331,7 +339,7 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual")
+            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and

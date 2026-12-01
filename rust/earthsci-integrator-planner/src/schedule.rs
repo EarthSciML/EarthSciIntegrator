@@ -295,6 +295,8 @@ pub struct CheckContext<'a> {
     /// The operators that have `structure.block` (§5.4), for rule 19's
     /// storage test.
     pub blocks: &'a BTreeSet<String>,
+    /// The map operators' plan entries (§5.1.5, D132).
+    pub maps: &'a BTreeMap<String, Value>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
@@ -319,9 +321,8 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
-/// A name in a `limits` list: resolved first (`name_unresolved`;
-/// `name_wrong_kind` when it is not an observed), then refused,
-/// `unsupported_step_limit`, at its pointer (§7.1).
+/// A name in a `limits` list (§7.1, D132): `name_unresolved`, or
+/// `name_wrong_kind` when it is not a scalar observed, at its pointer.
 fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
     let name = l.as_str().unwrap_or_default();
     if !info.is_name(name) {
@@ -338,11 +339,34 @@ fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
             format!("the step limit {name} is not an observed"),
         ));
     }
-    Err(refuse(
-        codes::UNSUPPORTED_STEP_LIMIT,
-        at,
-        format!("the observed step limit {name} needs a limit operator (U6, M4b)"),
-    ))
+    if !crate::algebraic::observed_shape(info, name).is_empty() {
+        return Err(refuse(
+            codes::NAME_WRONG_KIND,
+            at,
+            format!("the step limit {name} is an array observed; a limit is a scalar"),
+        ));
+    }
+    Ok(())
+}
+
+/// Every observed step limit, `step.limits` and every `subcycle`'s, each
+/// once, in code-point order (§6.8, D132).
+pub fn observed_limits(root: &Node, rc: &RunConfig) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |v: Option<&Value>| {
+        for l in v.and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = l.as_str() {
+                out.insert(s.to_string());
+            }
+        }
+    };
+    add(rc.at("/step/limits"));
+    for n in root.preorder() {
+        if matches!(n.kind, Kind::Subcycle(_)) {
+            add(n.value.get("limits"));
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The observeds in `step.limits`, entries in written order, after the
@@ -381,11 +405,11 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     }
                 }
             }
-            Kind::Map => {
+            Kind::Map if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
-                    codes::UNSUPPORTED_MAP_OPERATOR,
+                    codes::UNSUPPORTED_MAP_ADJOINT,
                     n.pointer.clone(),
-                    "map nodes need U6 (M4b)",
+                    "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)",
                 ))
             }
             Kind::SplitExplicit => {
@@ -640,6 +664,13 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
         named.extend(frozen_ops(n));
         named.extend(imex_ops(n));
         for (op, at) in named {
+            if cx.maps.contains_key(&op) {
+                return Err(refuse(
+                    codes::OPERATOR_KIND_MISMATCH,
+                    at,
+                    format!("operator {op} is a map operator; only a map node applies it (spec/plan.md §5.1.5)"),
+                ));
+            }
             if !cx.ops.contains_key(&op) {
                 return Err(refuse(
                     codes::OPERATOR_UNDEFINED,
@@ -658,6 +689,29 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
 /// not count toward "twice"). A default operator advanced nowhere is
 /// reported at `/schedule`.
 fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
+    // Rule 3 for map nodes (§5.1.5, D132): a map operator.
+    for n in root.preorder() {
+        if !matches!(n.kind, Kind::Map) {
+            continue;
+        }
+        let o = n.value["map"].as_str().unwrap_or_default();
+        if cx.maps.contains_key(o) {
+            continue;
+        }
+        return Err(if cx.ops.contains_key(o) {
+            refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                n.key_ptr("map"),
+                format!("a map node applies a map operator, and {o} is not one"),
+            )
+        } else {
+            refuse(
+                codes::OPERATOR_UNDEFINED,
+                n.key_ptr("map"),
+                format!("the map node names operator {o}, which the run config does not define"),
+            )
+        });
+    }
     let mut advanced: BTreeSet<String> = BTreeSet::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
     for n in root.preorder() {
@@ -686,7 +740,26 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
         }
         advanced.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
     }
-    for (name, op) in cx.ops {
+    let mapped: BTreeSet<&str> = root
+        .preorder()
+        .into_iter()
+        .filter(|n| matches!(n.kind, Kind::Map))
+        .filter_map(|n| n.value["map"].as_str())
+        .collect();
+    let mut all: Vec<&String> = cx.ops.keys().chain(cx.maps.keys()).collect();
+    all.sort();
+    for name in all {
+        if cx.maps.contains_key(name) {
+            if !mapped.contains(name.as_str()) {
+                return Err(refuse(
+                    codes::OPERATOR_NOT_ADVANCED,
+                    ptr("/operators", name),
+                    format!("map operator {name} is applied by no map node of the schedule"),
+                ));
+            }
+            continue;
+        }
+        let op = &cx.ops[name];
         if !advanced.contains(name) {
             let at = if op.is_default {
                 "/schedule".to_string()
@@ -943,6 +1016,32 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
+    // step.after names a child of the root sequence, a solve node with only
+    // solve nodes before it (D138).
+    if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
+        let kids = if matches!(root.kind, Kind::Sequence(_)) {
+            root.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!("step.after {a} is not a child of the schedule's root sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!(
+                    "node {}, at or before step.after {a} in the root sequence, is not a solve node: it would run before its step size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
     if has("dt") || has("limits") {
         return Ok(());
     }
@@ -1067,6 +1166,28 @@ fn block_storage(n: &Node, cx: &CheckContext) -> bool {
 /// `bind_dt` or an operator's. Such a leaf's omitted or `"auto"`
 /// `dt_scope` resolves to `global` (§5.5.3, D97), and a given `cell` or
 /// `shard` is refused (rule 19).
+/// The first array state of the model, in canonical order, that is not over
+/// the index sets of the leaf's state variables (D135): EarthSciAST's cell
+/// lanes need every state the derived documents hold over the lane sets, and
+/// those hold every model state (spec/plan.md §6.1.2). `None` when there is
+/// none.
+pub fn lanes_uncovered(
+    n: &Node,
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+) -> Option<String> {
+    let written = crate::settings::leaf_states(n, ops);
+    let sets = info.shapes.get(written.first()?)?;
+    info.states
+        .iter()
+        .find(|s| {
+            !info.shapes.get(*s).is_some_and(|sh| {
+                sh.is_empty() || (sh.len() == sets.len() && sh.iter().all(|x| sets.contains(x)))
+            })
+        })
+        .cloned()
+}
+
 pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
     let binds_leaf = |b: Option<&Value>| {
         b.and_then(Value::as_object)
@@ -1095,13 +1216,15 @@ fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(scope) = local_scope(n) {
             let class = leaf_class(n, cx.ops);
             let why = if *coupled {
-                Some("a coupled node is not sharded")
+                Some("a coupled node is not sharded".to_string())
             } else if matches!(class, Class::Stencil | Class::Global) {
-                Some("its cells read each other within a step")
+                Some("its cells read each other within a step".to_string())
             } else if class == Class::Pointwise && !storage {
-                Some("its Jacobian storage is not block_diagonal, so it has no cells")
+                Some("its Jacobian storage is not block_diagonal, so it has no cells".to_string())
             } else {
-                None
+                lanes_uncovered(n, cx.ops, cx.info).map(|s| {
+                    format!("the model's state {s} is not over the leaf's cells, which cell lanes need (D135)")
+                })
             };
             if let Some(why) = why {
                 return Err(refuse(
@@ -1177,6 +1300,7 @@ pub fn write(
     n: &Node,
     info: &ModelInfo,
     ops: &BTreeMap<String, Operator>,
+    maps: &BTreeMap<String, Value>,
     strategy: &dyn Fn(&Node) -> Result<LeafStrategy>,
     algebraic: &BTreeMap<String, Value>,
 ) -> Result<Value> {
@@ -1340,14 +1464,14 @@ pub fn write(
             };
             let list: Result<Vec<Value>> = children
                 .iter()
-                .map(|c| write(c, info, ops, strategy, algebraic))
+                .map(|c| write(c, info, ops, maps, strategy, algebraic))
                 .collect();
             out.insert(key.into(), Value::Array(list?));
         }
         Kind::Subcycle(child) => {
             out.insert(
                 "subcycle".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             if let Some(k) = n.value.get("n") {
                 out.insert("n".into(), k.clone());
@@ -1355,16 +1479,30 @@ pub fn write(
             if let Some(Value::Array(limits)) = n.value.get("limits") {
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
+                    if l.is_string() {
+                        // An observed limit as written (§7.1, D132).
+                        list.push(l.clone());
+                        continue;
+                    }
                     let at = ptr(&ptr(&n.key_ptr("limits"), i), "max");
                     list.push(json!({"max": dur(&l["max"], at)?}));
                 }
                 out.insert("limits".into(), Value::Array(list));
+                // Its own resolution (D142): seconds, or "none".
+                if let Some(r) = n.value.get("resolution") {
+                    let v = if r.as_str() == Some("none") {
+                        json!("none")
+                    } else {
+                        json!(dur(r, n.key_ptr("resolution"))?)
+                    };
+                    out.insert("resolution".into(), v);
+                }
             }
         }
         Kind::Every(child) => {
             out.insert(
                 "every".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             out.insert(
                 "period".into(),
@@ -1381,8 +1519,16 @@ pub fn write(
                 n.value.get("hold").cloned().unwrap_or(json!("none")),
             );
         }
+        // §7.1 (D132): the map operator's bind_dt on the node.
+        Kind::Map => {
+            let o = n.value["map"].as_str().unwrap_or_default();
+            out.insert("map".into(), json!(o));
+            if let Some(b) = maps.get(o).and_then(|e| e.get("bind_dt")) {
+                out.insert("bind_dt".into(), b.clone());
+            }
+        }
         // Refused by `check`.
-        Kind::SplitExplicit | Kind::Map | Kind::Solve => {}
+        Kind::SplitExplicit | Kind::Solve => {}
     }
     Ok(Value::Object(out))
 }

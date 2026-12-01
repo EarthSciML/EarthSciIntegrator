@@ -11,14 +11,14 @@ use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
-use crate::operator::{MapOperator, Structure};
+use crate::operator::{ColumnOver, MapOperator, Operator, Structure};
 use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::LinsolveKind;
+use earthsci_integrator_solvers::linalg::{column_local, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -49,11 +49,63 @@ pub enum SNode {
         child: Box<SNode>,
         n: usize,
     },
+    /// A `subcycle` under `limits` (spec/run-config.md §4.8, D132): the
+    /// limits are `Schedule::limits[limits]`.
+    AdaptiveSubcycle {
+        id: String,
+        child: Box<SNode>,
+        limits: usize,
+    },
+    /// `every` (spec/run-config.md §4.9): the child fires on the
+    /// invocation that contains some `phase + k·period`, over the time since
+    /// the end of its previous firing.
+    Every {
+        id: String,
+        child: Box<SNode>,
+        period: f64,
+        phase: f64,
+    },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
         id: String,
         idx: usize,
     },
+}
+
+/// Every `every` node's `(period, phase)`, in tree order.
+fn every_nodes(n: &SNode) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    match n {
+        SNode::Every {
+            child,
+            period,
+            phase,
+            ..
+        } => {
+            out.push((*period, *phase));
+            out.extend(every_nodes(child));
+        }
+        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+            for c in children {
+                out.extend(every_nodes(c));
+            }
+        }
+        SNode::Subcycle { child, .. } | SNode::AdaptiveSubcycle { child, .. } => {
+            out.extend(every_nodes(child))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
+/// product then sum) at or after `t`.
+pub fn next_firing(period: f64, phase: f64, t: f64) -> f64 {
+    let mut k = (((t - phase) / period).floor() as i64 - 1).max(0);
+    while phase + k as f64 * period < t {
+        k += 1;
+    }
+    phase + k as f64 * period
 }
 
 /// A built map node. Toy map operators take their `Δ` from the node's
@@ -62,6 +114,154 @@ pub struct MapSpec<T: Scalar> {
     pub id: String,
     pub op: Arc<dyn MapOperator<T>>,
     pub bind: BindKind,
+    /// The node's `bind_dt` (a plan's map, D132): parameter index and kind,
+    /// set in the parameters the map reads.
+    pub binds: Vec<(usize, BindKind)>,
+}
+
+/// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
+/// limit document, or a fixed maximum in seconds.
+#[derive(Clone)]
+pub enum LimitEntry {
+    Observed(String, Arc<dyn crate::algebraic::FrozenEval>),
+    Max(f64),
+}
+
+/// A `limits` list and `step.resolution`.
+#[derive(Clone)]
+pub struct LimitSpec {
+    pub entries: Vec<LimitEntry>,
+    pub resolution: Option<f64>,
+    /// For `step.limits`, the number of leading children of the root
+    /// sequence run before the limits are evaluated (`step.after`, D138);
+    /// 0 for none.
+    pub after: usize,
+    /// A subcycle's own `resolution` (D142): set when it gives one, so
+    /// `step.resolution` does not replace it.
+    pub own_resolution: bool,
+}
+
+impl LimitSpec {
+    /// The limits of a resolved `limits` list, the observed ones from the
+    /// problem's limit documents.
+    pub fn parse<T: Scalar>(
+        v: &serde_json::Value,
+        pb: &ToyProblem<T>,
+        what: &str,
+    ) -> Result<Self, Error> {
+        let mut entries = Vec::new();
+        for l in v.as_array().into_iter().flatten() {
+            match (l.as_str(), l.get("max")) {
+                (Some(name), _) => {
+                    let f = pb.limits.get(name).ok_or_else(|| {
+                        Error::Config(format!(
+                            "{what}: step limit {name} has no limit document; observed limits come from a plan (spec/plan.md §6.8)"
+                        ))
+                    })?;
+                    entries.push(LimitEntry::Observed(name.to_string(), f.clone()));
+                }
+                (None, Some(m)) => entries.push(LimitEntry::Max(parse_duration(m)?)),
+                _ => return Err(Error::Config(format!("{what}: limits entry {l}"))),
+            }
+        }
+        if entries.is_empty() {
+            return Err(Error::Config(format!("{what}: an empty limits list")));
+        }
+        Ok(LimitSpec {
+            entries,
+            resolution: None,
+            after: 0,
+            own_resolution: false,
+        })
+    }
+
+    /// spec/run-config.md §5, "The step under limits, exactly": the
+    /// smallest limit at `(u, p, t)` (entries in written order, `<`),
+    /// floored at the resolution, against `tau − t`; its reason (the
+    /// observed's name, or `max`), or `tail` when `tau` is closer; then the
+    /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
+    /// NaN limit is `DtNaN`; a non-positive one, or a step that is not a
+    /// stop and does not advance `t` (`t + h == t`), is `DtLessThanMin`.
+    pub fn step<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+    ) -> Result<(f64, String, bool), Error> {
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let (mut best, mut src) = (f64::INFINITY, tail.to_string());
+        for e in &self.entries {
+            let (v, s) = match e {
+                LimitEntry::Observed(name, f) => {
+                    let v = f
+                        .values(&uf, p, t)
+                        .map_err(|m| Error::Run(format!("step limit {name}: {m}")))?;
+                    let v = v.first().and_then(|x| x.first()).copied().ok_or_else(|| {
+                        Error::Run(format!("step limit {name}: its document gives no value"))
+                    })?;
+                    (v, name.clone())
+                }
+                LimitEntry::Max(d) => (*d, "max".to_string()),
+            };
+            if v.is_nan() {
+                return Err(Error::Run(format!(
+                    "DtNaN: step limit {s} is NaN at t = {t}"
+                )));
+            }
+            if v <= 0.0 {
+                return Err(Error::Run(format!(
+                    "DtLessThanMin: step limit {s} is {v} at t = {t}"
+                )));
+            }
+            if v < best {
+                best = v;
+                src = s;
+            }
+        }
+        if let Some(r) = self.resolution {
+            best = r.max(r * (best / r).floor());
+        }
+        let (h, reason) = if best <= tau - t {
+            (best, src)
+        } else {
+            (tau - t, tail.to_string())
+        };
+        let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
+        // A step too small to move the clock at `t` would never advance it.
+        if !isstop && t + h == t {
+            return Err(Error::Run(format!(
+                "DtLessThanMin: step limit {reason} gives h = {h}, which does not advance t = {t}"
+            )));
+        }
+        Ok((h, reason, isstop))
+    }
+}
+
+/// `step.after` (spec/run-config.md §5, D138): the position (1-based) of
+/// child `id` of the root `sequence`, which with every child before it must
+/// be a `solve` node.
+fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
+    let SNode::Sequence { children, .. } = root else {
+        return Err(Error::Config(
+            "step.after: the schedule root is not a sequence".into(),
+        ));
+    };
+    let j = children.iter().position(|c| c.id() == id).ok_or_else(|| {
+        Error::Config(format!(
+            "step.after: {id} is not a child of the root sequence"
+        ))
+    })?;
+    for c in &children[..=j] {
+        if !matches!(c, SNode::Solve { .. }) {
+            return Err(Error::Config(format!(
+                "step.after: child {} of the root sequence, at or before {id}, is not a solve node",
+                c.id()
+            )));
+        }
+    }
+    Ok(j + 1)
 }
 
 /// A built schedule: the node tree plus its leaves and maps.
@@ -70,6 +270,8 @@ pub struct Schedule<T: Scalar> {
     pub leaves: Vec<LeafSpec<T>>,
     pub maps: Vec<MapSpec<T>>,
     pub solves: Vec<SolveSpec<T>>,
+    /// The adaptive subcycles' limits (D132).
+    pub limits: Vec<LimitSpec>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -90,6 +292,7 @@ impl<T: Scalar> Schedule<T> {
             leaves: Vec::new(),
             maps: Vec::new(),
             solves: Vec::new(),
+            limits: Vec::new(),
         };
         let root = s.build_node(node, "root", pb, needs)?;
         s.root = root;
@@ -151,15 +354,38 @@ impl<T: Scalar> Schedule<T> {
                     idx: self.solves.len() - 1,
                 }
             }
-            Node::Map { id, op } => {
+            Node::Map { id, op, bind_dt } => {
                 let id = id_or(id);
                 let m = pb.map(op).ok_or_else(|| {
                     Error::Config(format!("map node {id}: no map operator named {op:?}"))
                 })?;
+                let mut binds = Vec::new();
+                for (name, kind) in bind_dt.iter().flatten() {
+                    let i = pb
+                        .param_names
+                        .iter()
+                        .position(|p| p == name)
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "map node {id}: bind_dt names unknown parameter {name:?}"
+                            ))
+                        })?;
+                    let k = match kind.as_str() {
+                        "leaf" | "node" => BindKind::Node,
+                        "macro" => BindKind::Macro,
+                        o => {
+                            return Err(Error::Config(format!(
+                                "map node {id}: bind_dt value {o:?}"
+                            )))
+                        }
+                    };
+                    binds.push((i, k));
+                }
                 self.maps.push(MapSpec {
                     id: id.clone(),
                     op: m,
                     bind: BindKind::Node,
+                    binds,
                 });
                 SNode::Map {
                     id,
@@ -182,16 +408,56 @@ impl<T: Scalar> Schedule<T> {
                     SNode::Strang { id, children: kids }
                 }
             }
+            Node::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                let id = id_or(id);
+                let period = parse_duration(period)?;
+                let phase = match phase {
+                    None => 0.0,
+                    Some(v) if v.as_f64() == Some(0.0) => 0.0,
+                    Some(v) => parse_duration(v)?,
+                };
+                let child =
+                    Box::new(self.build_node(child, &format!("{path}.every"), pb, needs)?);
+                SNode::Every {
+                    id,
+                    child,
+                    period,
+                    phase,
+                }
+            }
             Node::Subcycle {
                 id,
                 child,
                 n,
                 limits,
+                resolution,
             } => {
-                if limits.is_some() {
-                    return Err(Error::Unimplemented(
-                        "subcycle with limits needs limit operators (M2); use n".into(),
-                    ));
+                if let Some(l) = limits {
+                    // spec/run-config.md §4.8 (D132): adaptive substeps.
+                    let id = id_or(id);
+                    let mut spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                    // Its own resolution, or none (D142).
+                    if let Some(r) = resolution {
+                        spec.own_resolution = true;
+                        spec.resolution = if r.as_str() == Some("none") {
+                            None
+                        } else {
+                            Some(parse_duration(r)?)
+                        };
+                    }
+                    self.limits.push(spec);
+                    let child =
+                        Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
+                    return Ok(SNode::AdaptiveSubcycle {
+                        id,
+                        child,
+                        limits: self.limits.len() - 1,
+                    });
                 }
                 let n = n.ok_or_else(|| Error::Config("subcycle needs n".into()))?;
                 if n < 1 {
@@ -228,13 +494,31 @@ impl<T: Scalar> Schedule<T> {
     }
 }
 
+impl SNode {
+    /// The node's id.
+    pub fn id(&self) -> &str {
+        match self {
+            SNode::Leaf { id, .. }
+            | SNode::Map { id, .. }
+            | SNode::Solve { id, .. }
+            | SNode::Sequence { id, .. }
+            | SNode::Strang { id, .. }
+            | SNode::Subcycle { id, .. }
+            | SNode::AdaptiveSubcycle { id, .. }
+            | SNode::Every { id, .. } => id,
+        }
+    }
+}
+
 fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
     let (id, kids): (&String, Vec<&SNode>) = match n {
         SNode::Leaf { id, .. } | SNode::Map { id, .. } | SNode::Solve { id, .. } => (id, vec![]),
         SNode::Sequence { id, children } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
-        SNode::Subcycle { id, child, .. } => (id, vec![child.as_ref()]),
+        SNode::Subcycle { id, child, .. }
+        | SNode::AdaptiveSubcycle { id, child, .. }
+        | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
     };
     if !seen.insert(id.clone()) {
         return Err(Error::Config(format!("duplicate node id {id:?}")));
@@ -315,6 +599,11 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
+    // D131: a banded leaf's storage is `column` (operator-interface.md §4,
+    // §8.3), from its column operators' axis and its own states.
+    if wants_banded(l.linsolve.as_ref()) {
+        structure = column_structure(&ops, &dofs, id)?;
+    }
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -396,6 +685,22 @@ fn build_leaf<T: Scalar>(
                     _ => e,
                 }
             })?;
+            // D131: a banded W holds the couplings inside each column only,
+            // so every operator it differentiates is pointwise or column.
+            if matches!(ls, LinsolveKind::Banded) {
+                for (k, op) in ops.iter().enumerate() {
+                    let in_w = imex_implicit.get(k).copied().unwrap_or(true);
+                    let class = op.locality_class().unwrap_or("unknown");
+                    if in_w && !matches!(class, "pointwise" | "column") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: linsolve banded factors columns, and operator {} \
+                             (locality {class}) is differentiated by {alg} \
+                             (operator-interface.md §8.3)",
+                            op.name()
+                        )));
+                    }
+                }
+            }
             // dense_lu factors the same entries whatever the structure, so
             // the leaf stores them dense (operator-interface.md §8.3).
             if matches!(ls, LinsolveKind::DenseLu) {
@@ -913,6 +1218,77 @@ fn imex_partition(
     Ok(parts)
 }
 
+/// Whether a `linsolve` value asks for `banded` (D131).
+fn wants_banded(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::String(s)) => s == "banded",
+        Some(serde_json::Value::Object(m)) => m.len() == 1 && m.contains_key("banded"),
+        _ => false,
+    }
+}
+
+/// The `column` storage of a banded leaf (spec/operator-interface.md §4,
+/// §8.3, D131): some operator is a column operator over the leaf's own
+/// states (`column_over`), all of those agree, and the half-bandwidths are
+/// the largest distances below and above the diagonal, in level-major local
+/// indices, of the band entries of the leaf's `pointwise` and `column`
+/// operators that land in the leaf.
+fn column_structure<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    dofs: &[usize],
+    id: &str,
+) -> Result<Structure, Error> {
+    let refuse = |why: &str| {
+        Error::Config(format!(
+            "leaf {id}: linsolve banded needs column storage (operator-interface.md §4, §8.3): {why}"
+        ))
+    };
+    let mut col: Option<ColumnOver> = None;
+    for o in ops {
+        if let Some(c) = o.column_over(dofs) {
+            match &col {
+                None => col = Some(c),
+                Some(c0) if *c0 == c => {}
+                Some(_) => return Err(refuse("its column operators disagree on the columns")),
+            }
+        }
+    }
+    let Some(c) = col else {
+        return Err(refuse(
+            "no column operator whose axis every one of the leaf's state variables holds, in one shape",
+        ));
+    };
+    let (mut kl, mut ku) = (0usize, 0usize);
+    for o in ops {
+        if !matches!(o.locality_class(), Some("pointwise") | Some("column")) {
+            continue;
+        }
+        for (r, cc) in o.band_entries() {
+            let (Ok(lr), Ok(lc)) = (dofs.binary_search(&r), dofs.binary_search(&cc)) else {
+                continue;
+            };
+            let (ci, a) = column_local(c.ncols, c.n, c.nv, c.stride, lr);
+            let (cj, b) = column_local(c.ncols, c.n, c.nv, c.stride, lc);
+            if ci != cj {
+                return Err(refuse(&format!(
+                    "operator {}'s entry ({r}, {cc}) couples two columns",
+                    o.name()
+                )));
+            }
+            kl = kl.max(a.saturating_sub(b));
+            ku = ku.max(b.saturating_sub(a));
+        }
+    }
+    Ok(Structure::Column {
+        ncols: c.ncols,
+        n: c.n,
+        nv: c.nv,
+        stride: c.stride,
+        kl,
+        ku,
+    })
+}
+
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
@@ -931,9 +1307,10 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
                 )))
             }
         },
@@ -973,9 +1350,17 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "banded" => match opts {
+                    Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: banded takes no options, not {opts}"
+                        )))
+                    }
+                },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
                     )))
                 }
             }
@@ -991,6 +1376,11 @@ fn linsolve(
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
         ))),
+        (LinsolveKind::Banded, _) if !matches!(structure, Structure::Column { .. }) => {
+            Err(Error::Config(format!(
+                "leaf {id}: banded needs column storage (operator-interface.md §4, §8.3)"
+            )))
+        }
         _ => Ok(kind),
     }
 }
@@ -1099,6 +1489,10 @@ struct Exec<'a, T: Scalar> {
     occ: HashMap<String, usize>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
+    /// The end of each `every` node's last firing, by id (§4.9), and the
+    /// run's start, the end of none.
+    every_last: HashMap<String, f64>,
+    t_start: f64,
 }
 
 /// What one macro step produced.
@@ -1111,6 +1505,8 @@ pub struct MacroOut<T> {
     pub rhs_calls: u64,
     /// The increment of the integrated auxiliary state `q` (spec/adjoint.md §2.1).
     pub integral: f64,
+    /// Under `step.after` (D138), the macro step's end and its reason.
+    pub lead_step: Option<(f64, String)>,
 }
 
 impl<'a, T: Scalar> Exec<'a, T> {
@@ -1134,6 +1530,37 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 .copied()
                 .map(Some)
                 .ok_or_else(|| Error::Run(format!("replay: no tape record for {path}"))),
+        }
+    }
+
+    /// Under replay, the subcycle record at `path` must be this
+    /// invocation's, with the same number of substeps `n` (spec/tape.md §3).
+    fn check_subcycle(
+        &self,
+        path: &str,
+        t0: f64,
+        delta: f64,
+        n: usize,
+        whose: &str,
+    ) -> Result<(), Error> {
+        match self.recorded(path)? {
+            None => Ok(()),
+            Some(TapeRecord::Subcycle { t, dt, n: nrec, .. }) => {
+                if t.to_bits() != t0.to_bits() || dt.to_bits() != delta.to_bits() {
+                    return Err(Error::Run(format!(
+                        "replay: {path} was recorded at t = {t:?}, dt = {dt:?}, invoked at t = {t0:?}, dt = {delta:?}"
+                    )));
+                }
+                if *nrec != n {
+                    return Err(Error::Run(format!(
+                        "replay: subcycle {path}: tape has {nrec} substeps, {whose} {n}"
+                    )));
+                }
+                Ok(())
+            }
+            Some(_) => Err(Error::Run(format!(
+                "replay: {path} is not a subcycle record"
+            ))),
         }
     }
 
@@ -1306,15 +1733,30 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 };
                 let mut out = u.to_vec();
                 let mut mask = Vec::new();
+                // The node's bind_dt (D132).
+                let pb: Vec<f64>;
+                let p = if m.binds.is_empty() {
+                    self.p
+                } else {
+                    let mut q = self.p.to_vec();
+                    for &(i, k) in &m.binds {
+                        q[i] = match k {
+                            BindKind::Macro => self.macro_dt,
+                            _ => delta,
+                        };
+                    }
+                    pb = q;
+                    &pb
+                };
                 match self.recorded(&path)? {
                     Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, self.p, t0, dt, mk);
+                        m.op.apply_frozen(&mut out, u, p, t0, dt, mk);
                         mask = mk.clone();
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, self.p, t0, dt, &mut mask),
+                    None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
@@ -1450,6 +1892,37 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     self.exec(c, u, tm, t1, false)?;
                 }
             }
+            SNode::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                if next_firing(*period, *phase, t0) < t1 {
+                    let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
+                    self.exec(child, u, a, t1, false)?;
+                    self.every_last.insert(id.clone(), t1);
+                }
+            }
+            SNode::AdaptiveSubcycle { id, child, limits } => {
+                let path = self.path(id);
+                let spec = &self.sched.limits[*limits];
+                let (mut a, mut n) = (t0, 0usize);
+                while a != t1 {
+                    let (h, _, isstop) = spec.step(u, self.p, a, t1, "remaining")?;
+                    let b = if isstop { t1 } else { a + h };
+                    self.exec(child, u, a, b, false)?;
+                    a = b;
+                    n += 1;
+                }
+                self.check_subcycle(&path, t0, delta, n, "the replay")?;
+                self.tape_out.push(TapeRecord::Subcycle {
+                    path,
+                    t: t0,
+                    dt: delta,
+                    n,
+                });
+            }
             SNode::Subcycle { id, child, n } => {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
@@ -1463,6 +1936,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     };
                     self.exec(child, u, a, b, false)?;
                 }
+                self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -1522,6 +1996,11 @@ pub struct RunSpec<T: Scalar> {
     pub bounds: Vec<f64>,
     /// The reason for each macro step's size.
     pub reasons: Vec<&'static str>,
+    /// `step.limits` (spec/run-config.md §5, D132): the macro steps are
+    /// then found from the state as the run goes (`bounds` is `[t0]`), and
+    /// land on every one of `limit_stops` (the tstops, `t_f` last).
+    pub limits: Option<LimitSpec>,
+    pub limit_stops: Vec<f64>,
     pub functional: Option<FunctionalSpec>,
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
@@ -1603,17 +2082,26 @@ impl<T: Scalar> RunSpec<T> {
             }
         }
         let step = rc.step.clone().unwrap_or_default();
-        if step.limits.is_some() || step.hit_multiples.is_some() || step.resolution.is_some() {
-            return Err(Error::Unimplemented(
-                "step.limits, hit_multiples and resolution need the planner's limit operators (M2)"
-                    .into(),
-            ));
-        }
-        let macro_dt = match &step.dt {
-            Some(v) => parse_duration(v)?,
-            None => {
+        // spec/run-config.md §5 (D132): limits, the resolution (which also
+        // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
+        let resolution = step.resolution.as_ref().map(parse_duration).transpose()?;
+        let mut limits = match &step.limits {
+            Some(l) => {
+                if step.dt.is_some() {
+                    return Err(Error::Config("step has both dt and limits".into()));
+                }
+                let mut s = LimitSpec::parse(l, &problem, "step")?;
+                s.resolution = resolution;
+                Some(s)
+            }
+            None => None,
+        };
+        let macro_dt = match (&step.dt, &limits) {
+            (Some(v), _) => parse_duration(v)?,
+            (None, Some(_)) => f64::NAN,
+            (None, None) => {
                 return Err(Error::Unimplemented(
-                    "a step without dt (the root leaf's steps as macro steps, D49) is not implemented at M1".into(),
+                    "a step without dt or limits (the root leaf's steps as macro steps, D49) is not implemented".into(),
                 ))
             }
         };
@@ -1629,6 +2117,23 @@ impl<T: Scalar> RunSpec<T> {
         };
         let node = rc.schedule_node()?;
         let mut schedule = Schedule::build(&node, &problem, needs)?;
+        if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
+            return Err(Error::Unimplemented(
+                "the adjoint through an every node is not implemented in the Rust runtime".into(),
+            ));
+        }
+        for l in schedule.limits.iter_mut().filter(|l| !l.own_resolution) {
+            l.resolution = resolution;
+        }
+        match (&step.after, &mut limits) {
+            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a)?,
+            (Some(_), None) => {
+                return Err(Error::Config(
+                    "step.after needs step.limits (spec/run-config.md §5)".into(),
+                ))
+            }
+            _ => {}
+        }
 
         // Adjoint settings.
         let mut wrt_u0 = false;
@@ -1831,9 +2336,44 @@ impl<T: Scalar> RunSpec<T> {
             tstops.sort_by(f64::total_cmp);
             tstops.dedup();
         }
-        let (bounds, reasons) = macro_bounds(tspan.0, tspan.1, macro_dt, &tstops);
+        // `hit_multiples`: every multiple k·m from model time zero in
+        // (t0, t_f], each the binary64 product.
+        if let Some(m) = &step.hit_multiples {
+            let m = parse_duration(m)?;
+            let mut k = (tspan.0 / m).floor() as i64;
+            while k as f64 * m <= tspan.1 {
+                let x = k as f64 * m;
+                if x > tspan.0 {
+                    tstops.push(x);
+                }
+                k += 1;
+            }
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+        }
+        let mut limit_stops = Vec::new();
+        let (bounds, reasons) = if limits.is_some() {
+            limit_stops = tstops.clone();
+            limit_stops.push(tspan.1);
+            // Under limits the firing times of `every` nodes are tstops
+            // (spec/run-config.md §4.9, §5).
+            for (period, phase) in every_nodes(&schedule.root) {
+                let mut tau = next_firing(period, phase, tspan.0);
+                while tau <= tspan.1 {
+                    if tau > tspan.0 {
+                        limit_stops.push(tau);
+                    }
+                    tau = next_firing(period, phase, f64::from_bits(tau.to_bits() + 1));
+                }
+            }
+            limit_stops.sort_by(f64::total_cmp);
+            limit_stops.dedup();
+            (vec![tspan.0], vec![])
+        } else {
+            macro_bounds(tspan.0, tspan.1, macro_dt, &tstops)
+        };
         let is_bound = |x: f64| bounds.binary_search_by(|b| b.total_cmp(&x)).is_ok();
-        for &x in &stop_times {
+        for &x in stop_times.iter().filter(|_| limits.is_none()) {
             // Output times are tstops: macro-step boundaries under a fixed
             // step.dt (run-config §8 rule 9), or stops inside the interval of a
             // root leaf that substeps (spec/methods.md §10). A "step" or
@@ -1854,7 +2394,7 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         }
-        if let Some(f) = &functional {
+        if let Some(f) = functional.as_ref().filter(|_| limits.is_none()) {
             for &x in &f.times {
                 if !is_bound(x) {
                     return Err(Error::Config(format!(
@@ -1873,6 +2413,8 @@ impl<T: Scalar> RunSpec<T> {
             refresh_times: extra,
             bounds,
             reasons,
+            limits: limits.take(),
+            limit_stops,
             functional,
             wrt_u0,
             wrt_p,
@@ -1980,6 +2522,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
+                every: HashMap::new(),
             }],
             accepted: 0,
             rejected: 0,
@@ -1987,8 +2530,56 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
         };
         let index = tape.map(|tp| tp.index());
-        for k in 0..self.bounds.len() - 1 {
-            let (ta, tb) = (self.bounds[k], self.bounds[k + 1]);
+        let mut bounds = self.bounds.clone();
+        let mut reasons: Vec<String> = self.reasons.iter().map(|r| r.to_string()).collect();
+        if self.limits.is_some() {
+            if let Some(tp) = tape {
+                // A replay holds the recorded macro steps (spec/tape.md §3).
+                for r in &tp.records {
+                    if let TapeRecord::Macro { t, reason, .. } = r {
+                        if *t != t0 {
+                            bounds.push(*t);
+                        }
+                        reasons.push(reason.clone());
+                    }
+                }
+                bounds.push(self.tspan.1);
+            }
+        }
+        let mut every_last: HashMap<String, f64> = HashMap::new();
+        let mut k = 0;
+        loop {
+            // step.after (D138): the leading solve nodes run inside the
+            // macro step, before the limits give its end.
+            let mut lead: Option<(usize, f64)> = None;
+            if let (Some(lim), None) = (&self.limits, tape) {
+                if bounds.len() == k + 1 {
+                    let ta = bounds[k];
+                    if ta == self.tspan.1 {
+                        break;
+                    }
+                    let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
+                        .first()
+                        .copied()
+                        .unwrap_or(self.tspan.1);
+                    if lim.after > 0 {
+                        lead = Some((lim.after, tau));
+                    } else {
+                        let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                        bounds.push(if isstop { tau } else { ta + h });
+                        reasons.push(reason);
+                    }
+                }
+            }
+            if lead.is_none() && k + 1 >= bounds.len() {
+                break;
+            }
+            let ta = bounds[k];
+            let tb = if lead.is_some() {
+                f64::NAN
+            } else {
+                bounds[k + 1]
+            };
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
@@ -2013,7 +2604,17 @@ impl<T: Scalar> RunSpec<T> {
                 index.as_ref(),
                 None,
                 tight_newton,
+                Some(&mut every_last),
+                lead,
             )?;
+            let (tb, delta) = match &mo.lead_step {
+                Some((t1, reason)) => {
+                    bounds.push(*t1);
+                    reasons.push(reason.clone());
+                    (*t1, t1 - ta)
+                }
+                None => (tb, delta),
+            };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
             out.outputs.extend(mo.stop_states);
@@ -2022,13 +2623,14 @@ impl<T: Scalar> RunSpec<T> {
                 path: k.to_string(),
                 t: ta,
                 dt: delta,
-                reason: self.reasons[k].to_string(),
+                reason: reasons[k].clone(),
             });
             out.checkpoints.push(Checkpoint {
                 macro_index: k + 1,
                 t: tb,
                 u: u.clone(),
                 leaves: persist.clone(),
+                every: every_last.clone(),
             });
             if self
                 .output_times
@@ -2037,6 +2639,7 @@ impl<T: Scalar> RunSpec<T> {
             {
                 out.outputs.push((tb, u.clone()));
             }
+            k += 1;
         }
         let (a, r) = out.tape.step_counts();
         out.accepted = a;
@@ -2052,8 +2655,10 @@ impl<T: Scalar> RunSpec<T> {
         Ok(out)
     }
 
-    /// Runs macro step `k` over `[t0, t1]`, from `u` and `persist`.
-    /// Returns the tape records of its invocations, the states at interior
+    /// Runs macro step `k` over `[t0, t1]`, from `u`, `persist` and
+    /// `every` (the last firing of each `every` node, as in the checkpoint
+    /// that starts the macro step; updated to the next one's). Returns
+    /// the tape records of its invocations, the states at interior
     /// output times, the right-hand-side count and the integral term's
     /// increment; with `adj`, records what the reverse pass needs.
     #[allow(clippy::too_many_arguments)]
@@ -2068,8 +2673,20 @@ impl<T: Scalar> RunSpec<T> {
         delta: f64,
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
+        every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false)
+        self.macro_step_with(
+            k,
+            u,
+            persist,
+            p,
+            (t0, t1, delta),
+            replay,
+            adj,
+            false,
+            Some(every),
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2083,9 +2700,17 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
         tight_newton: bool,
+        every: Option<&mut HashMap<String, f64>>,
+        lead: Option<(usize, f64)>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
-        let stops = ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec();
+        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
+            if t1.is_nan() {
+                return vec![];
+            }
+            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+        };
+        let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
             p,
@@ -2102,8 +2727,42 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
             occ: HashMap::new(),
             tight_newton,
+            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
+            t_start: self.tspan.0,
         };
-        ex.exec(&self.schedule.root, u, t0, t1, true)?;
+        let mut lead_step = None;
+        match (lead, &self.schedule.root, &self.limits) {
+            (Some((j, tau)), SNode::Sequence { children, .. }, Some(lim)) => {
+                // step.after (D138): the leading solve nodes at t0, then the
+                // limits on their result give the macro step's end; their
+                // records carry its Δ.
+                for c in &children[..j] {
+                    ex.exec(c, u, t0, t0, false)?;
+                }
+                let (h, reason, isstop) = lim.step(u, p, t0, tau, "tstop")?;
+                let t1 = if isstop { tau } else { t0 + h };
+                for r in &mut ex.tape_out {
+                    if let TapeRecord::Solve { dt, .. } = r {
+                        *dt = t1 - t0;
+                    }
+                }
+                ex.macro_dt = t1 - t0;
+                ex.stops = stops_in(t0, t1);
+                for c in &children[j..] {
+                    ex.exec(c, u, t0, t1, false)?;
+                }
+                lead_step = Some((t1, reason));
+            }
+            (Some(_), _, _) => {
+                return Err(Error::Config(
+                    "step.after: the schedule root is not a sequence".into(),
+                ))
+            }
+            _ => ex.exec(&self.schedule.root, u, t0, t1, true)?,
+        }
+        if let Some(m) = every {
+            *m = ex.every_last.clone();
+        }
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }
@@ -2121,6 +2780,7 @@ impl<T: Scalar> RunSpec<T> {
                 .collect(),
             rhs_calls: ex.rhs_calls,
             integral: ex.integral,
+            lead_step,
         })
     }
 }

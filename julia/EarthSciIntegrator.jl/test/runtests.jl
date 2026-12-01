@@ -134,8 +134,9 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws ConfigError build_run(bad; tspan = (0, 2))      # no error estimate: dt required (D52)
         bad = deepcopy(base); bad["schedule"]["leaf"] = "nonexistent"
         @test_throws ConfigError build_run(bad; tspan = (0, 2))
-        bad = deepcopy(base); bad["schedule"] = Dict("every" => base["schedule"], "period" => 1)
-        @test_throws UnsupportedError build_run(bad; tspan = (0, 2))
+        # An every node builds (spec/run-config.md §4.9; map_limit_runtime.jl runs one).
+        ok = deepcopy(base); ok["schedule"] = Dict("every" => base["schedule"], "period" => 1)
+        @test build_run(ok; tspan = (0, 2)) isa EarthSciIntegrator.Run
         # Durations are positive and finite (spec/run-config.md §2.2): step.dt,
         # a leaf's dt, and control.dt0, dtmin, dtmax.
         refused(cfg; kw...) = try
@@ -410,8 +411,11 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("planner_fixtures.jl")
     include("observed.jl")
     include("algebraic_runtime.jl")
+    include("column_runtime.jl")
+    include("map_limit_runtime.jl")
     include("m2.jl")
     include("m2_data.jl")
     include("m3.jl")
     include("switching.jl")
+    include("mosaic_eqwefic.jl")    # opt-in: EQWEFIC_DIR
 end

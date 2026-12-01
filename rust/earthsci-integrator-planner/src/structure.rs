@@ -116,6 +116,7 @@ pub fn structure(
         sv,
         bands,
         state_dependent,
+        &op.writes,
     )
 }
 
@@ -152,6 +153,7 @@ pub fn algebraic_structure(
         sv,
         bands,
         state_dependent,
+        &op.writes,
     )
 }
 
@@ -188,6 +190,7 @@ fn structure_from(
     sv: &SysView,
     bands: Vec<JacEntry>,
     state_dependent: &BTreeSet<String>,
+    writes: &[String],
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
@@ -249,7 +252,13 @@ fn structure_from(
         (Class::Column, Some(v)) => {
             let nv = info.index_sets[v];
             let (mut kl, mut ku) = (0i64, 0i64);
-            for r in &reaches {
+            // Only bands into the operator's own states set the bandwidth:
+            // a state it only reads is held during its step (D143).
+            for (r, _) in reaches
+                .iter()
+                .zip(pattern)
+                .filter(|(_, b)| writes.contains(&b.col))
+            {
                 if r.covers.contains(v) {
                     kl = kl.max(nv - 1);
                     ku = ku.max(nv - 1);

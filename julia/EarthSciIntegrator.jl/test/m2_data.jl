@@ -125,6 +125,29 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test run.retcode == "Success"
     end
 
+    # §8.4.5 with an algebraic equation in the model (D140): the initial
+    # state with data comes from a derived document, which holds the model's
+    # `ic` equations and builds whatever the model's implicit equations are.
+    @testset "an initial condition that reads data, with an algebraic equation (D140)" begin
+        doc = toy_doc("data_decay_ic.esm")
+        doc["models"]["Alg"] = Dict(
+            "variables" => Dict("z" => Dict("type" => "unknown", "default" => 0.0), "c" => Dict("type" => "parameter", "default" => 1.0)),
+            "equations" => [Dict("lhs" => Dict("op" => "+", "args" => ["z", Dict("op" => "^", "args" => ["z", 3])]), "rhs" => "c")]
+        )
+        rc = decay_config(write_toy("data_decay_ic_alg.esm", doc))
+        rc["operators"]["alg"] = Dict("select" => Dict("components" => "Alg"))
+        rc["step"]["dt"] = 3600    # the hourly data's refresh times are on the macro steps
+        rc["schedule"] = Dict(
+            "sequence" => [
+                Dict("solve" => "alg", "unknowns" => ["Alg.z"], "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12))),
+                rc["schedule"],
+            ]
+        )
+        dir = plan_data_case("data.decay_ic_alg", rc, tspan)
+        run, pp = build_plan_run(dir; tspan)
+        @test run.u0 == [0.0, 1.0, 1.25, 1.5]     # Alg.z's default, then S_i
+    end
+
     @testset "an extent the data contradicts refuses the run before its first step (§8.4.2 step 4)" begin
         doc = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "data_points.esm"))
         doc["metaparameters"]["N_STN"]["default"] = 5

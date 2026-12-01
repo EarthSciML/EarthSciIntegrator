@@ -400,13 +400,21 @@ rules 2, 3, 5–9, 12, 13, 15 and 19 in rule order.
 function check_schedule(ctx, root::SNode)
     m, ops, config = ctx.model, ctx.ops, ctx.config
     nodes = allnodes(root)
+    # §7.1 (D132): an observed limit resolves to a scalar observed, and gets a
+    # limit document (§6.8).
     function observed_limit(l, at)
         need_kind(m, l, :observed, at, "step limit")
-        return refuse("unsupported_step_limit", at, "observed step limits need limit operators, U6 (M4b)")
+        isempty(get(m.shapes, String(l), String[])) ||
+            refuse("name_wrong_kind", at, "step limit $l is an array observed; a limit is a scalar")
+        String(l) in ctx.limits || push!(ctx.limits, String(l))
+        return nothing
     end
     # Unsupported constructs, tree order (§0.1).
     for n in nodes
-        n.kind == "map" && refuse("unsupported_map_operator", nptr(n), "map nodes need U6 (M4b)")
+        n.kind == "map" && haskey(config, "adjoint") && refuse(
+            "unsupported_map_adjoint", nptr(n),
+            "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)"
+        )
         n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit arrives at M7")
         # §0.1, D97: column lane pools are specified but not yet implemented
         # (spec/partitioning.md §2.5).
@@ -427,15 +435,27 @@ function check_schedule(ctx, root::SNode)
     for (i, l) in enumerate(get(step, "limits", Any[]))
         l isa AbstractString && observed_limit(l, jptr("/step/limits", i - 1))
     end
+    sort!(ctx.limits)
     # Rule 2: names.
     check_names(ctx, nodes)
     # Rule 3: operator names, per node its leaf list, frozen entries, then imex
     # entries (every leaf, whatever its alg; §7.1).
     for n in nodes, (o, p) in vcat(operator_refs(n), frozen_refs(n), imex_refs(n))
+        haskey(ctx.maps, o) && refuse(
+            "operator_kind_mismatch", p, "operator $o is a map operator; only a map node applies it (spec/plan.md §5.1.5)"
+        )
         haskey(ops, o) || refuse(
             "operator_undefined", p,
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
+    end
+    # Rule 3 for map nodes (§5.1.5, D132): a map operator.
+    for n in nodes
+        n.kind == "map" || continue
+        o = String(n.spec["map"])
+        haskey(ctx.maps, o) && continue
+        haskey(ops, o) && refuse("operator_kind_mismatch", nptr(n, "map"), "a map node applies a map operator, and $o is not one")
+        refuse("operator_undefined", nptr(n, "map"), "the map node names operator $o, which the run config does not define")
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
     # at most one leaf or coupled node (a frozen entry does not count).
@@ -443,7 +463,14 @@ function check_schedule(ctx, root::SNode)
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
     end
-    for o in sort!(collect(keys(ops)))
+    mapped = Set{String}(String(n.spec["map"]) for n in nodes if n.kind == "map")
+    for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
+        haskey(ctx.maps, o) && (
+            o in mapped || refuse(
+                "operator_not_advanced", jptr("/operators", o), "map operator $o is applied by no map node of the schedule"
+            )
+        )
+        haskey(ctx.maps, o) && continue
         o in advanced || refuse(
             "operator_not_advanced", isempty(ops[o].pointer) ? "/schedule" : ops[o].pointer,
             "operator $o is advanced by no node of the schedule"
@@ -507,6 +534,19 @@ function check_schedule(ctx, root::SNode)
             "step_control_missing", "/step",
             "step has neither dt nor limits, and the schedule root is not a single adaptive leaf or coupled node"
         )
+    end
+    # Rule 12: step.after names a child of the root sequence, a solve node
+    # with only solve nodes before it (D138).
+    if haskey(step, "after")
+        a = String(step["after"])
+        j = root.kind == "sequence" ? findfirst(c -> c.id == a, root.children) : nothing
+        j === nothing && refuse("step_after_invalid", "/step/after", "step.after $a is not a child of the schedule's root sequence")
+        for c in root.children[1:j]
+            c.kind == "solve" || refuse(
+                "step_after_invalid", "/step/after",
+                "node $(c.id), at or before step.after $a in the root sequence, is not a solve node: it would run before its step size is known"
+            )
+        end
     end
     # §7.3 (rule 17): an operator that reads a discrete data-fed parameter
     # needs forcing_refresh in step.hit, checked after rule 12.
@@ -584,7 +624,25 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) ? "cell" : "global"
+default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) ? "cell" : "global"
+
+"""
+Whether every array state of the model is over the index sets of the leaf's
+state variables (D135): EarthSciAST's cell lanes need every state the
+derived documents hold over the lane sets, and those hold every model state
+(§6.1.2). The first array state over other index sets, or `nothing`.
+"""
+function lanes_uncovered(ctx, n::SNode)
+    written = unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n) if haskey(ctx.ops, o)); init = String[]))
+    isempty(written) && return nothing
+    sets = get(ctx.model.shapes, first(written), String[])
+    for s in sort(collect(ctx.model.states))
+        sh = get(ctx.model.shapes, s, String[])
+        (isempty(sh) || Set(sh) == Set(sets)) || return s
+    end
+    return nothing
+end
+lanes_cover(ctx, n::SNode) = lanes_uncovered(ctx, n) === nothing
 
 """
     check_rule_19(ctx, nodes)
@@ -603,6 +661,7 @@ function check_rule_19(ctx, nodes)
             why = n.kind == "coupled" ? "a coupled node is not sharded" :
                 cls in (:stencil, :global) ? "its cells read each other within a step" :
                 cls === :pointwise && !block_storage(ctx, n) ? "its Jacobian storage is not block_diagonal, so it has no cells" :
+                !lanes_cover(ctx, n) ? "the model's state $(lanes_uncovered(ctx, n)) is not over the leaf's cells, which cell lanes need (D135)" :
                 nothing
             why === nothing || refuse("dt_scope_not_local", at, "node $(n.id): dt_scope \"$scope\": $why")
             binds_leaf_step(ctx, n) && refuse(
@@ -846,6 +905,15 @@ function resolve_leaf(ctx, n::SNode, stiff)
         end
     end
     formsJ = forms_jacobian(alg)
+    # D143: an IMEXEuler leaf whose implicit part is column operators (with
+    # any pointwise ones) defaults to the per-column banded solve.
+    if formsJ && ls === nothing && alg == "IMEXEuler" && haskey(spec, "imex")
+        impl = last(expand_imex(n, ctx.ops))
+        locs = [need_locality(ctx.ops[o]) for o in impl]
+        if any(==(:column), locs) && all(l -> l in (:column, :pointwise), locs)
+            ls = Dict{String, Any}("banded" => Dict{String, Any}())
+        end
+    end
     if formsJ
         jac === nothing && (jac = "symbolic")
         if ls === nothing
@@ -943,10 +1011,21 @@ function resolve_tree(ctx, n::SNode, stiff)
             out["n"] = n.spec["n"]
         else
             out["limits"] = Any[
-                Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
+                l isa AbstractString ? String(l) :
+                    Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
                     for (i, l) in enumerate(n.spec["limits"])
             ]
+            # Its own resolution (D142): seconds, or "none".
+            if haskey(n.spec, "resolution")
+                r = n.spec["resolution"]
+                out["resolution"] = r == "none" ? "none" : plan_duration(ctx.model, r, nptr(n, "resolution"))
+            end
         end
+    elseif n.kind == "map"
+        # §7.1 (D132): the operator's bind_dt on the node.
+        o = String(n.spec["map"])
+        out["map"] = o
+        haskey(ctx.maps[o], "bind_dt") && (out["bind_dt"] = ctx.maps[o]["bind_dt"])
     elseif n.kind == "every"
         out["every"] = resolve_tree(ctx, n.children[1], stiff)
         out["period"] = plan_duration(ctx.model, n.spec["period"], nptr(n, "period"))

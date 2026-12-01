@@ -26,6 +26,15 @@ fn planned(name: &str, model: &str) -> (Case, PathBuf, DataOptions) {
 
 /// [`planned`] for the model at `model`, any path.
 fn planned_at(name: &str, model: &Path) -> (Case, PathBuf, DataOptions) {
+    planned_with(name, model, |_| {})
+}
+
+/// [`planned_at`] with the run config edited by `edit`.
+fn planned_with(
+    name: &str,
+    model: &Path,
+    edit: impl FnOnce(&mut Value),
+) -> (Case, PathBuf, DataOptions) {
     let cases: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("tests/conformance/m2/cases.json")).unwrap(),
     )
@@ -45,6 +54,7 @@ fn planned_at(name: &str, model: &Path) -> (Case, PathBuf, DataOptions) {
     // the target's directory.
     let mut run_config = case["run_config"].clone();
     run_config["model"] = json!(model.to_string_lossy());
+    edit(&mut run_config);
     let rc_path = work.join(format!("{name}.run.json"));
     std::fs::write(&rc_path, run_config.to_string()).unwrap();
     let plan_dir = work.join(name);
@@ -140,4 +150,45 @@ fn initial_state_reads_data_without_default() {
     assert_eq!(jac["models"]["Decay"]["variables"]["u"]["default"], 1.0);
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
     assert_eq!(lp.problem.u0, [1.0, 1.25, 1.5]);
+}
+
+/// §8.4.5 with an algebraic equation in the model (D140): the initial state
+/// with data comes from a derived document, which carries the model's `ic`
+/// equations and builds whatever the model's implicit equations are, not
+/// from the model itself.
+#[test]
+fn initial_state_reads_data_with_algebraic_equation() {
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay_ic.esm")).unwrap()).unwrap();
+    for (_, src) in doc["data_sources"].as_object_mut().unwrap() {
+        let t = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = json!(toys.join(t).to_string_lossy());
+    }
+    doc["models"]["Alg"] = json!({
+        "variables": {"z": {"type": "unknown", "default": 0.0}, "c": {"type": "parameter", "default": 1.0}},
+        "equations": [{"lhs": {"op": "+", "args": ["z", {"op": "^", "args": ["z", 3]}]}, "rhs": "c"}]
+    });
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("data_decay_ic_alg.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (case, plan_dir, data) = planned_with("data_decay_ic_alg", &model, |rc| {
+        rc["operators"]["alg"] = json!({"select": {"components": "Alg"}});
+        let leaf = rc["schedule"].clone();
+        rc["schedule"] = json!({"sequence": [
+            {"solve": "alg", "unknowns": ["Alg.z"], "method": {"newton": {}, "converged": {"residual": 1e-12}}},
+            leaf
+        ]});
+    });
+    let md = ModelData::load(&model).unwrap();
+    let tspan = (case.tspan[0], case.tspan[1]);
+    let plan_json: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    if let Err(e) = md.problem(&plan_forcing(&plan_json).unwrap(), tspan, &data) {
+        eprintln!("the model itself does not build: {e}");
+    }
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    // Decay.u (S_i = 1 + i/4) and Alg.z's default, in canonical order.
+    assert_eq!(lp.problem.u0, [0.0, 1.0, 1.25, 1.5]);
 }

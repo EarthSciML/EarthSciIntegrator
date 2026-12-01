@@ -505,6 +505,10 @@ pub struct Checkpoint<T> {
     pub u: Vec<T>,
     /// Per leaf, in schedule order.
     pub leaves: Vec<LeafPersist>,
+    /// Per `every` node id, the end of its last firing before this
+    /// boundary (an `every` node that has not fired is absent: its window
+    /// starts at the run's start).
+    pub every: HashMap<String, f64>,
 }
 
 impl<T: Scalar> Checkpoint<T> {
@@ -524,6 +528,11 @@ impl<T: Scalar> Checkpoint<T> {
                 .iter()
                 .zip(&o.leaves)
                 .all(|(a, b)| a.bitwise_eq(b))
+            && self.every.len() == o.every.len()
+            && self
+                .every
+                .iter()
+                .all(|(id, t)| o.every.get(id).is_some_and(|s| s.to_bits() == t.to_bits()))
     }
 }
 

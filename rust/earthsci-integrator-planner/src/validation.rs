@@ -40,8 +40,9 @@ pub struct BandModelReport {
     pub accepted_at_smaller_step: usize,
     /// Of those, how many each difference accepted, in the order they are
     /// tried: central at the step over 10, one-sided at the step over 10,
-    /// central at the step over 100, one-sided at the step over 100.
-    pub accepted_by: [usize; 4],
+    /// central at the step over 100, one-sided at the step over 100, then
+    /// central at the row-scaled step (D141).
+    pub accepted_by: [usize; 5],
     /// The largest `|J^B − J^I| / τ` over the entries a smaller step
     /// accepted (0 when there are none).
     pub worst_accepted_at_smaller_step: f64,
@@ -49,7 +50,7 @@ pub struct BandModelReport {
 
 impl BandModelReport {
     pub fn to_json(&self) -> Value {
-        let [c10, o10, c100, o100] = self.accepted_by;
+        let [c10, o10, c100, o100, rs] = self.accepted_by;
         json!({
             "worst_entry_over_tolerance": self.worst_entry,
             "worst_off_pattern_over_floor": self.worst_off_pattern,
@@ -60,6 +61,7 @@ impl BandModelReport {
                 "one_sided_at_step_over_10": o10,
                 "central_at_step_over_100": c100,
                 "one_sided_at_step_over_100": o100,
+                "central_at_row_scaled_step": rs,
             },
             "worst_accepted_at_smaller_step_over_tolerance": self.worst_accepted_at_smaller_step,
         })
@@ -316,11 +318,63 @@ pub(crate) fn band_model_with(
                 }
             });
         }
+        // The rounding fallback (D141): an entry whose difference is lost in
+        // its row's rounding, its column many orders of magnitude below the
+        // others the row reads (a velocity near a sign change), so that its
+        // step is too. The central difference in column c alone at the
+        // row-scaled step h = ε^(1/3) max(|u_c|, |b_c|, U_rc), U_rc the
+        // largest |J^B_rc' u_c'| / |J^B_rc| over the row's pattern columns
+        // (M_r in place of a zero |J^B_rc|):
+        // the size u_c would need to weigh as much as the row's largest
+        // contribution, where rounding is ε^(2/3) relative to the entry. τ
+        // is taken at that step; a step that leaves the right-hand side's
+        // domain accepts nothing. Two evaluations per entry still open.
+        let mut scaled: Vec<f64> = vec![f64::NAN; entries.len()];
+        open.retain(|&i| {
+            let (r, c) = entries[i].0;
+            let vb = jb.get(&(r, c)).copied().unwrap_or(0.0);
+            // A zero band value (a coefficient that vanishes here) takes
+            // the row's largest band magnitude M_r in its place.
+            let scale_j = if vb != 0.0 { vb.abs() } else { m[&r] };
+            if scale_j == 0.0 {
+                return true;
+            }
+            let big_u = cols_of[&r]
+                .iter()
+                .map(|&c2| (jb.get(&(r, c2)).copied().unwrap_or(0.0) * u[c2]).abs() / scale_j)
+                .fold(0.0f64, f64::max);
+            let h = cbrt_eps * u[c].abs().max(base[c].abs()).max(big_u);
+            let h = (u[c] + h) - u[c];
+            if h <= step[c] {
+                return true;
+            }
+            let mut up = u.to_vec();
+            let mut um = u.to_vec();
+            up[c] = u[c] + h;
+            um[c] = u[c] - h;
+            let (Ok(fp), Ok(fm)) = (f(&up), f(&um)) else {
+                return true;
+            };
+            let v = (fp[r] - fm[r]) / (2.0 * h);
+            scaled[i] = v;
+            let t = 1e-6 * m[&r] + 1e3 * EPS * floor_scale(r, fp[r], fm[r]) / h;
+            if (vb - v).abs() <= t {
+                let ratio = (vb - v).abs() / t;
+                report.worst_entry = report.worst_entry.max(ratio);
+                report.worst_accepted_at_smaller_step =
+                    report.worst_accepted_at_smaller_step.max(ratio);
+                report.accepted_at_smaller_step += 1;
+                report.accepted_by[4] += 1;
+                false
+            } else {
+                true
+            }
+        });
         if let Some(&i) = open.first() {
             let ((r, c), tau) = entries[i];
             let t = &tried[i];
             return Err(format!(
-                "J[{}, {}]: bands give {:e}, central differences {:e}, beyond the tolerance {tau:e}; the central, forward and backward differences at the step over 10 ({:e}, {:e}, {:e}) and over 100 ({:e}, {:e}, {:e}) are beyond their tolerances too",
+                "J[{}, {}]: bands give {:e}, central differences {:e}, beyond the tolerance {tau:e}; the central, forward and backward differences at the step over 10 ({:e}, {:e}, {:e}) and over 100 ({:e}, {:e}, {:e}) are beyond their tolerances too, as is the central difference at the row-scaled step ({:e})",
                 names[r],
                 names[c],
                 jb.get(&(r, c)).copied().unwrap_or(0.0),
@@ -331,6 +385,7 @@ pub(crate) fn band_model_with(
                 t[1][0],
                 t[1][1],
                 t[1][2],
+                scaled[i],
             ));
         }
     }
@@ -413,20 +468,20 @@ mod tests {
         let jb = sparse(&[((0, 0), 1.0), ((1, 1), 3.0)]);
         let r = check(f, &[1.0, 2.0], &jb).expect("the backward difference matches");
         assert_eq!(r.accepted_at_smaller_step, 1);
-        assert_eq!(r.accepted_by, [0, 1, 0, 0]);
+        assert_eq!(r.accepted_by, [0, 1, 0, 0, 0]);
         assert!(r.worst_accepted_at_smaller_step <= 1.0);
         // The same kink below the sample: the forward difference.
         let kink = 1.0 - 0.003 * h1();
         let f = |v: &[f64]| vec![(v[0] - kink).abs(), 3.0 * v[1]];
         let r = check(f, &[1.0, 2.0], &jb).expect("the forward difference matches");
-        assert_eq!(r.accepted_by, [0, 1, 0, 0]);
+        assert_eq!(r.accepted_by, [0, 1, 0, 0, 0]);
         // A kink 0.003 of a step above and a clamp 0.05 of a step below:
         // at a tenth of the step every difference crosses one of them; at a
         // hundredth the backward difference crosses neither.
         let (lo, kink) = (1.0 - 0.05 * h1(), 1.0 + 0.003 * h1());
         let f = |v: &[f64]| vec![-(v[0].max(lo) - kink).abs(), 3.0 * v[1]];
         let r = check(f, &[1.0, 2.0], &jb).expect("the backward difference matches");
-        assert_eq!(r.accepted_by, [0, 0, 0, 1]);
+        assert_eq!(r.accepted_by, [0, 0, 0, 1, 0]);
         // The other side's slope, or a slope 0.1% off, still fails.
         let f = |v: &[f64]| vec![-(v[0] - kink).abs(), 3.0 * v[1]];
         for wrong in [-1.0, 1.001, 0.999, 0.0] {
@@ -461,6 +516,56 @@ mod tests {
         // A failing entry accepted at a tenth of the step: + f(u) + a pair.
         assert_eq!(count(0.5), 5);
         assert_eq!(count(0.003), 5);
+    }
+
+    #[test]
+    fn rounding_bound_entry_is_accepted_at_the_row_scaled_step() {
+        // D141: a row whose columns' contributions cancel (1e8·x2 − 1e8·x3,
+        // x2 ≈ x3 ≈ 1e-17, a centred stencil where the velocity changes
+        // sign), at a column x1 near 1e-23 whose step is near 6e-29: the
+        // rounding of the 1e-9 contributions swamps the difference at the
+        // step (error about 650 over τ about 52) and more so at smaller
+        // steps; at the row-scaled step, ε^(1/3)·2e-17 (the size x1 would
+        // need to weigh as much as 1e8·x2), it is within τ.
+        let f = |v: &[f64]| vec![(5e7 * v[0] + 1e8 * v[1]) - 1e8 * v[2], v[1], v[2]];
+        let u = [1e-23, 1e-17, 1e-17 * (1.0 + 3e-16)];
+        let jb = |a: f64| {
+            sparse(&[
+                ((0, 0), a),
+                ((0, 1), 1e8),
+                ((0, 2), -1e8),
+                ((1, 1), 1.0),
+                ((2, 2), 1.0),
+            ])
+        };
+        let r = check(f, &u, &jb(5e7)).expect("the row-scaled step matches");
+        assert_eq!(r.accepted_at_smaller_step, 1);
+        assert_eq!(r.accepted_by, [0, 0, 0, 0, 1]);
+        // A band value wrong by 1e-5 relative still fails.
+        let e = check(f, &u, &jb(5e7 * (1.0 + 1e-5))).unwrap_err();
+        assert!(e.contains("row-scaled step"), "{e}");
+    }
+
+    #[test]
+    fn rounding_bound_zero_entry_is_accepted_at_the_row_scaled_step() {
+        // D141: a zero band value in a row whose terms (about 5e-6) cancel
+        // (β·x2 against a constant, and x1 entering and leaving through
+        // 1e7·x1), at a column x1 near 5e-22 (step about 3e-27; a difference near 7e4): the change
+        // in f is only the row's rounding grain, so the difference is that
+        // grain over the step. At the row-scaled step (from M_r = 1.8e9)
+        // it is within τ; a true dependence of 1e4 (above 1e-6 M_r) fails.
+        let f = |v: &[f64]| vec![((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0], v[1]];
+        let u = [5e-22, 3e-15];
+        let jb = sparse(&[((0, 0), 0.0), ((0, 1), 1.8e9), ((1, 1), 1.0)]);
+        let r = check(f, &u, &jb).expect("zero entry within the rounding grain");
+        assert_eq!(r.accepted_by, [0, 0, 0, 0, 1]);
+        let g = |v: &[f64]| {
+            vec![
+                ((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0] + 1e4 * v[0],
+                v[1],
+            ]
+        };
+        assert!(check(g, &u, &jb).is_err());
     }
 
     #[test]

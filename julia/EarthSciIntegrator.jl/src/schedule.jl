@@ -131,6 +131,31 @@ struct SubcycleNode <: Node
     n::Int
 end
 
+"""
+`subcycle` under `limits` (spec/run-config.md §4.8, §5, D132): the child over
+substeps each the smallest of its limits at the substep's start, floored at
+`step.resolution` (set when the run is built), up to the end of the interval.
+"""
+mutable struct AdaptiveSubcycleNode <: Node
+    id::String
+    child::Node
+    limits::Any                      # a LimitSpec (interpreter.jl)
+    resolution::Any                  # its own resolution (D142): seconds, :none, or nothing for step.resolution
+end
+
+"""
+`every` (spec/run-config.md §4.9, D48, D50): the child fires on the
+invocation `[t, t+Δ]` that contains some `phase + k·period` (`k ≥ 0`), over
+the time since the end of its previous firing (or the run's start), ending at
+`t+Δ`; otherwise it is the identity. `hold: "tendency"` is not implemented.
+"""
+struct EveryNode <: Node
+    id::String
+    child::Node
+    period::Float64
+    phase::Float64
+end
+
 """`map`: applies a map operator (spec/run-config.md §4.10, operator-interface.md §7)."""
 struct MapNode{O <: AbstractMapOperator} <: Node
     id::String
@@ -141,6 +166,9 @@ end
 
 children(::LeafNode) = Node[]
 children(::MapNode) = Node[]
+children(n::AdaptiveSubcycleNode) = Node[n.child]
+children(n::EveryNode) = Node[n.child]
+nodekind(::EveryNode) = "every"
 children(n::Union{SequenceNode, StrangNode}) = n.children
 children(n::SubcycleNode) = Node[n.child]
 
@@ -158,6 +186,7 @@ nodekind(::MapNode) = "map"
 nodekind(::SequenceNode) = "sequence"
 nodekind(::StrangNode) = "strang"
 nodekind(::SubcycleNode) = "subcycle"
+nodekind(::AdaptiveSubcycleNode) = "subcycle"
 
 # ---------------------------------------------------------------------------
 # Durations (spec/run-config.md §2.2)
@@ -245,12 +274,26 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
         return kind == "sequence" ? SequenceNode(id, kids) : StrangNode(id, kids)
     elseif kind == "subcycle"
-        haskey(spec, "limits") && throw(UnsupportedError("subcycle with limits (node $id): step limits need observed limit operators, which arrive with the planner"))
+        if haskey(spec, "limits")
+            haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
+            r = get(spec, "resolution", nothing)
+            res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
+            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), limit_spec(spec["limits"], prob, "subcycle $id"), res)
+        end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))
         return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), Int(n))
+    elseif kind == "every"
+        for k in keys(spec)
+            k in ("id", "every", "period", "phase", "hold") || throw(ConfigError("unknown key '$k' on every node $id"))
+        end
+        get(spec, "hold", "none") == "none" ||
+            throw(UnsupportedError("every node $id: hold \"tendency\" is not implemented in this stage"))
+        P = parse_duration(spec["period"], prob, "every $id: period")
+        φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
+        return EveryNode(id, build_node(spec["every"], prob, "$path.every"), P, φ)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"
@@ -258,7 +301,8 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
     elseif kind == "map"
         name = String(spec["map"])
         haskey(prob.maps, name) || throw(ConfigError("map node $id names '$name', which is not a map operator of $(prob.name)"))
-        return MapNode(id, name, prob.maps[name], Bindings())
+        # A plan writes the map operator's bind_dt on the node (D132).
+        return MapNode(id, name, prob.maps[name], _bindings(spec, prob))
     else
         throw(UnsupportedError("schedule node '$kind' (node $id) is not implemented in this stage"))
     end
@@ -612,6 +656,15 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # forms (all of them, except IMEX Euler's explicit part and every operator of
         # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
         jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : ops
+        # D131: a banded W holds the couplings inside each column only.
+        if linsolve.kind === :banded
+            for op in jac_ops
+                c = op isa LeafOperator ? op.op.class : ""
+                c in ("pointwise", "column") || throw(
+                    ConfigError("leaf $id: linsolve banded factors columns, and operator '$(opname(op))' (locality $(isempty(c) ? "unknown" : c)) is differentiated by $alg (operator-interface.md §8.3)")
+                )
+            end
+        end
         for op in ops
             op in jac_ops && !provides(op, :jac) &&
                 throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide jac, which $alg needs"))

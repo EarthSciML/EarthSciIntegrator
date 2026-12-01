@@ -447,6 +447,31 @@ impl ModelData {
         .map_err(|e| format!("EarthSciAST esm_problem of the model: {e}"))
     }
 
+    /// EarthSciAST's problem of a derived document of the plan (`doc`, at
+    /// `path`) with the model's providers: the initial state with data
+    /// (§8.4.5). Every derived document holds the model's `ic` equations
+    /// (spec/plan.md §6.1.2) and builds, where the model may not (an
+    /// implicit equation a native compile refuses, D140).
+    pub fn derived_problem(
+        &self,
+        path: &Path,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<earthsci_ast::EsmProblem, String> {
+        earthsci_ast::esm_problem(
+            earthsci_ast::ProblemInput::Path(path),
+            tspan,
+            earthsci_ast::ProblemOptions {
+                base_path: self.path.parent().map(Path::to_path_buf),
+                providers: self.providers(names, tspan, opts)?,
+                compiler: Some(earthsci_ast::Compiler::Native),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
+    }
+
     /// Whether an `ic` equation of the model reads one of `names`, directly
     /// or through observed definitions (§8.4.5).
     pub fn ic_reads(&self, names: &BTreeMap<String, PlanForcing>) -> Result<bool, String> {

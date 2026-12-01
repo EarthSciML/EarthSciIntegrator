@@ -664,6 +664,51 @@ pub fn check_schedule(
                     frozen_name(o.as_str().unwrap_or_default(), at, "frozen observed")?;
                 }
             }
+            // underrelax_frozen names picard.freeze observeds of a picard
+            // node (D139).
+            for (i, a) in meth
+                .get("recover")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let Some(uf) = a.get("underrelax_frozen").and_then(Value::as_object) else {
+                    continue;
+                };
+                let at = ptr(
+                    &ptr(&ptr(&n.key_ptr(key), "recover"), i),
+                    "underrelax_frozen",
+                );
+                let Some(fr) = meth
+                    .get("picard")
+                    .and_then(|p| p.get("freeze"))
+                    .and_then(Value::as_array)
+                else {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_SOLVE_OPTION,
+                        at,
+                        format!(
+                            "underrelax_frozen under-relaxes picard's frozen observeds; node {} has no picard method (D139)",
+                            n.id()
+                        ),
+                    ));
+                };
+                let mut names: Vec<&String> = uf.keys().collect();
+                names.sort();
+                for o in names {
+                    if !fr.iter().any(|x| x.as_str() == Some(o.as_str())) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            ptr(&at, o),
+                            format!(
+                                "underrelax_frozen {o} is not one of picard.freeze of node {} (D139)",
+                                n.id()
+                            ),
+                        ));
+                    }
+                }
+            }
             // Scale keys are unknowns of the node; values parameters or
             // observeds (D125).
             if let Some(sc) = meth.get("scale").and_then(Value::as_object) {
@@ -710,6 +755,31 @@ pub fn check_schedule(
             {
                 let at = ptr(&ptr(&n.key_ptr(key), "converged"), "rel_change");
                 need_observed(info, o, at, "rel_change observed")?;
+                // An l1_by norm names an index set of the observed (D137).
+                if let Some(x) = meth["converged"]
+                    .get("norm")
+                    .and_then(|v| v.get("l1_by"))
+                    .and_then(Value::as_str)
+                {
+                    let at = ptr(&ptr(&ptr(&n.key_ptr(key), "converged"), "norm"), "l1_by");
+                    if !info.index_sets.contains_key(x) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("l1_by {x} is not an index set of the flattened model"),
+                        ));
+                    }
+                    let sh = info.array_shapes.get(o).cloned().unwrap_or_default();
+                    if !sh.iter().any(|y| y == x) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!(
+                                "l1_by {x} is not an index set of the rel_change observed {o}, of shape {sh:?}"
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1034,7 +1104,44 @@ fn diagonal_pairs(info: &ModelInfo, sn: &SolvingNode) -> Result<Vec<Vec<usize>>>
         ));
         refs.extend(r.refs.iter().cloned());
     }
-    let doc = crate::derived::residual_probe_document(info, &extra, &refs);
+    let mut doc = crate::derived::residual_probe_document(info, &extra, &refs);
+    // A picard node's probe holds its freeze observeds, as its frozen
+    // Jacobian document does (§6.5): the structure the iteration solves
+    // (D134).
+    let freeze: Vec<String> = if matches!(sn.node.kind, Kind::Solve) {
+        sn.node.value["method"]["picard"]["freeze"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !freeze.is_empty() {
+        let ren: BTreeMap<String, String> = freeze
+            .iter()
+            .enumerate()
+            .map(|(k, o)| (o.clone(), frozen_state(k + 1)))
+            .collect();
+        rename_refs(&mut doc["models"], &ren);
+        let models = doc["models"].as_object_mut().expect("models");
+        let jm = models
+            .entry(crate::derived::FROZEN_COMPONENT.to_string())
+            .or_insert_with(|| json!({"variables": {}, "equations": []}));
+        for (k, o) in freeze.iter().enumerate() {
+            let x = frozen_state(k + 1);
+            let local = x
+                .rsplit_once('.')
+                .map_or(x.as_str(), |(_, v)| v)
+                .to_string();
+            jm["variables"][local] = frozen_declaration(info, o);
+            jm["equations"].as_array_mut().expect("equations").push(
+                json!({"lhs": {"op": "D", "args": [x], "wrt": "t"}, "rhs": frozen_zero(info, o)}),
+            );
+        }
+    }
     let entries = crate::astdiff::document_structure(doc).map_err(|m| {
         refuse(
             codes::BAND_MODEL_FAILED,
@@ -1288,6 +1395,38 @@ pub fn default_initialize() -> Value {
     json!({"newton": {}, "linesearch": "backtracking", "converged": {"residual": 1.0e-10}, "maxiter": 100})
 }
 
+/// An `l1_by` norm resolved (spec/plan.md §7.1, D137): with `stride` the
+/// product of the extents of the observed's index sets before `x` and
+/// `count` the extent of `x`, element `i` (0-based, column-major) of the
+/// observed lies in slice `(i / stride) % count`.
+pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
+    let Some(c) = method.get_mut("converged").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let (Some(o), Some(x)) = (
+        c.get("rel_change")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        c.get("norm")
+            .and_then(|v| v.get("l1_by"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    ) else {
+        return;
+    };
+    let sh = info.array_shapes.get(&o).cloned().unwrap_or_default();
+    let stride: i64 = sh
+        .iter()
+        .take_while(|y| **y != x)
+        .map(|y| info.index_sets[y])
+        .product();
+    let count = info.index_sets[&x];
+    c.insert(
+        "norm".into(),
+        json!({"l1_by": x, "stride": stride, "count": count}),
+    );
+}
+
 /// A solve method (or a DAE's `initialize`) with every option defaulted;
 /// `linsolve` the resolved linear solver.
 pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
@@ -1481,7 +1620,7 @@ pub fn frozen_state(k: usize) -> String {
 }
 
 /// The shape of observed `o` (empty when it has none).
-fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
+pub fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
     info.flat
         .observed_variables
         .get(o)

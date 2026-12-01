@@ -15,13 +15,15 @@ function resolve_step(m::PlanModel, config::AbstractDict)
         lims = Any[]
         for (i, l) in enumerate(step["limits"])
             at = jptr("/step/limits", i - 1)
-            push!(lims, Dict{String, Any}("max" => plan_duration(m, l["max"], jptr(at, "max"))))
+            # An observed limit as written (§7.3, D132).
+            push!(lims, l isa AbstractString ? String(l) : Dict{String, Any}("max" => plan_duration(m, l["max"], jptr(at, "max"))))
         end
         out["limits"] = lims
     end
     out["hit"] = sort!(unique!(String.(get(step, "hit", String[]))))
     haskey(step, "hit_multiples") && (out["hit_multiples"] = plan_duration(m, step["hit_multiples"], "/step/hit_multiples"))
     haskey(step, "resolution") && (out["resolution"] = plan_duration(m, step["resolution"], "/step/resolution"))
+    haskey(step, "after") && (out["after"] = String(step["after"]))
     return out
 end
 

@@ -91,6 +91,7 @@ impl<T: Scalar> RunSpec<T> {
             };
             let mut u = cp.u.clone();
             let mut persist = cp.leaves.clone();
+            let mut every = cp.every.clone();
             let mut recs = Vec::new();
             self.macro_step(
                 k,
@@ -102,6 +103,7 @@ impl<T: Scalar> RunSpec<T> {
                 delta,
                 Some(&index),
                 Some(&mut recs),
+                &mut every,
             )?;
             for rec in recs.iter().rev() {
                 match rec {

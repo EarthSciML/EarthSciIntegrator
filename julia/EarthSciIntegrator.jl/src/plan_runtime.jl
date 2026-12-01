@@ -258,6 +258,11 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
     time_fs::EpochSetRef
+    class::String                # its locality class (spec/plan.md §5.2)
+    # A column operator's vertical axis (`structure.column.axis`) and, for each
+    # state of the layout whose shape holds it, its 1-based dimension there
+    # (read from the right-hand-side document; D131), else `nothing`.
+    column::Union{Nothing, Tuple{String, Dict{String, Int}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
 end
@@ -610,13 +615,52 @@ function bind_planned_leaf(ops, prob, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : DenseStructure()
+    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops, L, vars, loc)
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+The `column` storage (spec/operator-interface.md §4, §8.3, D131) of a leaf of
+planned operators `ops` over state variables `vars` (`loc` the leaf index of
+each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none:
+some operator has `structure.column`, all of those name one axis, and the
+variables all have one shape that holds it, at one dimension. The
+half-bandwidths are the largest distances below and above the diagonal, in
+level-major local indices, of the band points of the leaf's `pointwise` and
+`column` operators that land in the leaf; a point that couples two columns
+gives `DenseStructure()` (that leaf cannot be `banded`).
+"""
+function column_structure(ops, L::DofLayout, vars, loc)
+    cols = [o.column for o in ops if o.column !== nothing]
+    (isempty(cols) || isempty(vars)) && return DenseStructure()
+    axis = first(first(cols))
+    all(c -> first(c) == axis, cols) || return DenseStructure()
+    exts = [L.extents[x] for x in vars]
+    all(==(first(exts)), exts) || return DenseStructure()
+    dims = [get(last(first(cols)), x, 0) for x in vars]
+    (first(dims) > 0 && all(==(first(dims)), dims)) || return DenseStructure()
+    ext, a = first(exts), first(dims)
+    stride = prod(ext[1:(a - 1)]; init = 1)
+    nv = ext[a]
+    nc = prod(ext; init = 1)
+    s0 = ColumnStructure(nc ÷ nv, length(vars), nv, stride, 0, 0)
+    kl = ku = 0
+    for o in ops
+        o.class in ("pointwise", "column") || continue
+        for (_, r, c) in o.points
+            (loc[r] > 0 && loc[c] > 0) || continue
+            cr, lr = column_local(s0, loc[r] - 1)
+            cc, lc = column_local(s0, loc[c] - 1)
+            cr == cc || return DenseStructure()
+            kl, ku = max(kl, lr - lc), max(ku, lc - lr)
+        end
+    end
+    return ColumnStructure(s0.ncols, s0.n, nv, stride, kl, ku)
 end
 
 # ---------------------------------------------------------------------------
@@ -732,9 +776,16 @@ function plan_problem(
     # default, in code-point order of their names (§8.2).
     first_rhs = built[first(names)][1]
     L = canonical_layout(first_rhs)
+    # §6.8 (D132): the map and limit documents, by (name, kind).
+    observed = Dict{Tuple{String, String}, PlanDocument}()
+    for (path, e) in plan["derived"]
+        e["kind"] in ("map", "limit") || continue
+        observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
+    end
     defaults = Dict{String, Float64}()
     alldocs(n) = haskey(timed, n) ? (built[n]..., timed[n]) : built[n]
-    for n in names, d in alldocs(n), s in EarthSciAST.parameters(d.prog)
+    for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
+            s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
             throw(ConfigError("operator '$n': parameter $(s.name) of $(basename(d.path)) has no default (spec/operator-interface.md §8.2)"))
         # Defaults are compared as the Float64 the parameter vector holds, so
@@ -852,15 +903,23 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)))
+        # A column operator's index-set names, for the `column` storage of a
+        # banded leaf (spec/operator-interface.md §8.3, D131).
+        dj = haskey(plan["operators"][n]["structure"], "column") ?
+            JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
+        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj)
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
     # §8.4.5: when an `ic` equation of the plan's model reads a data-fed
-    # parameter, the run starts from EarthSciAST's initial state of the model
-    # with its providers, not from the derived documents' (bound to defaults).
+    # parameter, the run starts from EarthSciAST's initial state with the
+    # model's providers, not from the derived documents' (bound to defaults).
+    # It is built from the first operator's derived document, which holds
+    # the model's `ic` equations and builds where the model's own implicit
+    # equations may not (D140).
     if mflat !== nothing && ic_reads(mflat, Set(keys(plan["forcing"])))
-        u0 = data_initial_state(mfile, F, tspan, L)
+        n1 = first(names)
+        u0 = data_initial_state(EarthSciAST.load_path(joinpath(dir, "derived/$n1.$(first_kind(n1)).esm")), F, tspan, L)
     end
     algebraic = Dict{String, Any}()
     for n in names
@@ -878,13 +937,35 @@ function plan_problem(
         info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, docjson, info), docjson, ext, vj, fv)
         algebraic[n] = info
     end
+    # §6.8 (D132): the map operators and the limits.
+    maps = Dict{String, AbstractMapOperator}()
+    limits = Dict{String, Any}()
+    for ((n, kind), d) in observed
+        ev = observed_eval(n, kind, d, L, pnames)
+        if kind == "map"
+            entry = plan["operators"][n]
+            targets = String.(entry["writes"])
+            length(targets) == length(ev.fdofs) ||
+                throw(ConfigError("map operator '$n': derived/$n.map.esm evaluates $(length(ev.fdofs)) observeds for $(length(targets)) targets"))
+            tdofs = [state_dofs(L, [x]) for x in targets]
+            for (x, ds, fd) in zip(targets, tdofs, ev.fdofs)
+                length(ds) == length(fd) ||
+                    throw(ConfigError("map operator '$n': target $x has $(length(ds)) elements, its source $(length(fd))"))
+            end
+            maps[n] = PlannedMap(n, ev, tdofs)
+        else
+            length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
+                throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
+            limits[n] = ev
+        end
+    end
     variables = Pair{String, Vector{Int}}[
         x => collect((L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))) for x in sort!(collect(keys(L.offset)))
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
     prob = ToyProblem(
-        name, length(L.names), u0, p, pnames, tspan, ops, Dict{String, AbstractMapOperator}(), variables,
-        Function[], nothing, false, algebraic
+        name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
+        Function[], nothing, false, algebraic, limits
     )
     return PlanProblem(prob, plan, L, F)
 end
@@ -997,6 +1078,62 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
 end
 
 """
+    observed_eval(name, kind, d, L, pnames) -> FrozenDocs
+
+A map or limit document (spec/plan.md §6.8, D132), built as a frozen
+residual document is: its layout is the model's states and the states
+`FrozenEval.frozen_m`, which evaluating it at a model state fills with the
+observeds' values ([`frozen_values`](@ref)).
+"""
+function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames)
+    Lf = canonical_layout(d)
+    r = bind_document(d, Lf, pnames, name)
+    at = Dict(n => i for (i, n) in enumerate(Lf.names))
+    tolf = Int[
+        get(at, n) do
+            throw(ConfigError("derived/$name.$kind.esm does not declare state element $n"))
+        end for n in L.names
+    ]
+    fdofs = Vector{Int}[]
+    while haskey(Lf.offset, "FrozenEval.frozen_$(length(fdofs) + 1)")
+        x = "FrozenEval.frozen_$(length(fdofs) + 1)"
+        push!(fdofs, collect((Lf.offset[x] + 1):(Lf.offset[x] + prod(Lf.extents[x]; init = 1))))
+    end
+    length(Lf.names) == length(L.names) + sum(length, fdofs; init = 0) ||
+        throw(ConfigError("derived/$name.$kind.esm declares states other than the model's and its FrozenEval states"))
+    return FrozenDocs(String[], r, nothing, length(Lf.names), tolf, fdofs, NTuple{3, Int}[])
+end
+
+"""
+    PlannedMap
+
+A map operator a plan supplies (spec/plan.md §5.1.5, §6.8, D132): its map
+document's evaluator and each target's canonical DOFs, in target order (the
+document's `FrozenEval.frozen_m` order). It takes no discrete decisions. Its
+adjoint calls are refused, as the planner refuses a run config with
+`adjoint` and a map node (`unsupported_map_adjoint`).
+"""
+struct PlannedMap <: AbstractMapOperator
+    name::String
+    F::Any                           # FrozenDocs (algebraic_runtime.jl)
+    targets::Vector{Vector{Int}}
+end
+opname(op::PlannedMap) = op.name
+mask_length(::PlannedMap, N) = 0
+function apply!(op::PlannedMap, out, mask, u, p, t, Δ)
+    eltype(u) === Float64 && eltype(p) === Float64 ||
+        throw(UnsupportedError("map $(op.name): a planned map is evaluated in Float64 only"))
+    for (ds, v) in zip(op.targets, frozen_values(op.F, u, p, t))
+        out[ds] .= v
+    end
+    return out
+end
+map_vjp!(op::PlannedMap, out_u, out_p, u, p, t, Δ, mask, w) =
+    throw(UnsupportedError("map $(op.name): the adjoint of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)"))
+map_jvp!(op::PlannedMap, out, u, p, t, Δ, mask, v_u, v_p) =
+    throw(UnsupportedError("map $(op.name): the tangent of a planned map needs its map document's Jacobian, which plans do not yet hold (unsupported_map_adjoint)"))
+
+"""
 The [`ParamProduct`](@ref) of algebraic operator `name`'s product document
 `kind` (`vjp` or `frozen_vjp`, spec/plan.md §6.6), whose source document has
 the layout `Ls`, by the plan entry's input and output names.
@@ -1039,7 +1176,8 @@ end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
-    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(), op.sw
+    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
+    op.class, op.column, op.sw
 )
 
 """
@@ -1052,19 +1190,19 @@ plan's `forcing` only), the one whose own solve a planned run reproduces
 data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan) =
     EarthSciAST.esm_problem(file, tspan; compiler = :native, providers = F.providers)
 
-"""The initial state of [`data_problem`](@ref), in the canonical order of `L` (§8.4.5)."""
+"""The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5)."""
 function data_initial_state(file, F, tspan, L::DofLayout)
     prob = try
         data_problem(file, F, tspan)
     catch e
         e isa InterruptException && rethrow()
-        throw(ConfigError("building the plan's model with its data, for the initial state, failed: " * sprint(showerror, e)))
+        throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
     end
     vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
     return Float64[
         prob.u0[
             get(vm, n) do
-                throw(ConfigError("the plan's model built with its data has no state element $n"))
+                throw(ConfigError("the derived document built with the model's data has no state element $n"))
             end,
         ] for n in L.names
     ]
@@ -1073,8 +1211,18 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, sw = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, sw = nothing; docjson = nothing)
     st = entry["structure"]
+    column = nothing
+    if haskey(st, "column") && docjson !== nothing
+        axis = String(st["column"]["axis"])
+        dims = Dict{String, Int}()
+        for x in keys(L.offset)
+            k = findfirst(==(axis), declared_shape(docjson, x, name))
+            k === nothing || (dims[x] = k)
+        end
+        column = (axis, dims)
+    end
     bands = BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
     # The band fields: JacobianEval.J_k over the row's extents and the
@@ -1112,7 +1260,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef(), sw
+        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw
     )
 end
 

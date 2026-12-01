@@ -1,0 +1,146 @@
+# A plan's maps and step limits (D132; spec/plan.md §6.8, spec/run-config.md
+# §3.2, §4.8, §5) on toy_source_decay_map (spec/toy-problems.md §1.6).
+
+using EarthSciIntegrator
+using Test
+using JSON
+@isdefined(REPO) || include("paths.jl")
+
+const ML = EarthSciIntegrator
+
+function _sdm_run(case; edit = nothing)
+    out = mktempdir()
+    rc = joinpath(PFIX, "toy_source_decay_map", "$case.run.json")
+    if edit !== nothing
+        d = JSON.parsefile(rc)
+        d["model"] = joinpath(PFIX, "toy_source_decay_map", d["model"])
+        edit(d)
+        rc = joinpath(mktempdir(), "$case.run.json")
+        write(rc, JSON.json(d))
+    end
+    ML.write_plan(ML.plan(rc), out)
+    run, pp = ML.build_plan_run(out)
+    ML.forward!(run)
+    return run, pp
+end
+
+# a = 1, r = 0.5, cfl = 0.5; the map u ← u e^{-rΔ}, ForwardEuler u + aΔ.
+_sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
+
+@testset "planned map and limits" begin
+    @testset "map" begin
+        run, pp = _sdm_run("map")
+        @test run.retcode == "Success"
+        u = 0.0
+        for k in 0:7
+            u = _sdm_step(u, 0.5)
+        end
+        @test run.outputs[end][1] == 4.0
+        @test only(run.outputs[end][2]) ≈ u rtol = 1.0e-14
+        @test run.reasons == fill("step.dt", 8)
+    end
+    @testset "limits" begin
+        run, pp = _sdm_run("limits")
+        @test run.retcode == "Success"
+        # spec/run-config.md §5 by hand: min(cfl/(1+u), 0.3), floored at 0.01.
+        u, t, bounds, reasons = 0.0, 0.0, [0.0], String[]
+        while t != 4.0
+            L, src = 0.5 / (1 + u), "Box.dtcap"
+            0.3 < L && ((L, src) = (0.3, "max"))
+            L = max(0.01, 0.01 * floor(L / 0.01))
+            h, reason = L <= 4.0 - t ? (L, src) : (4.0 - t, "tstop")
+            h, isstop = ML.stop_rule(t, h, 4.0)
+            tb = isstop ? 4.0 : t + h
+            u = _sdm_step(u, tb - t)
+            push!(bounds, tb)
+            push!(reasons, reason)
+            t = tb
+        end
+        @test run.bounds == bounds
+        @test run.reasons == reasons
+        @test "max" in reasons && "Box.dtcap" in reasons
+        @test only(run.outputs[end][2]) == u
+        # The tape replays the run exactly.
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+    end
+    @testset "subcycle" begin
+        run, pp = _sdm_run("subcycle")
+        @test run.retcode == "Success"
+        u = 0.0
+        nsub = Int[]
+        for k in 0:3
+            a, n = Float64(k), 0
+            while a != k + 1.0
+                h, isstop = ML.stop_rule(a, min(0.5 / (1 + u), k + 1.0 - a), k + 1.0)
+                b = isstop ? k + 1.0 : a + h
+                u += 1.0 * (b - a)
+                a, n = b, n + 1
+            end
+            push!(nsub, n)
+            u *= exp(-1 * 0.5 * 1.0)
+        end
+        @test only(run.outputs[end][2]) == u
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == nsub
+    end
+    # D142: a subcycle's own resolution (0.05 s) instead of step.resolution
+    # (0.1 s), or none; the state is exact either way (a constant source),
+    # the substeps differ.
+    @testset "subcycle resolution $case" for (case, n) in (("subcycle_own_resolution", [3, 5, 6, 6]), ("subcycle_no_resolution", [3, 4, 5, 6]))
+        run, pp = _sdm_run(case)
+        @test run.retcode == "Success"
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == n
+    end
+    # spec/run-config.md §4.9: the map under `every`, period 1 s, on 0.5 s
+    # macro steps: it fires on [0, 0.5), [1, 1.5), [2, 2.5), [3, 3.5), each
+    # time over the time since its previous firing ended (D48).
+    @testset "every" begin
+        run, pp = _sdm_run("map"; edit = d -> (d["schedule"]["sequence"][2] = Dict("every" => Dict("map" => "decay"), "period" => 1)))
+        @test run.retcode == "Success"
+        u, last = 0.0, 0.0
+        for k in 0:7
+            ta, tb = 0.5k, 0.5(k + 1)
+            u += 0.5
+            if k % 2 == 0
+                u *= exp(-1 * 0.5 * (tb - last))
+                last = tb
+            end
+        end
+        @test only(run.outputs[end][2]) ≈ u rtol = 1.0e-14
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+    end
+    @testset "limits after a solve node (D138)" begin
+        # toy_solve_limit (spec/toy-problems.md §1.13): lim = 0.1/(z + 0.01)
+        # with z + z³ = 1, evaluated after the solve.
+        z = 0.6823278038280195
+        function _run(case)
+            out = mktempdir()
+            ML.write_plan(ML.plan(joinpath(PFIX, "toy_solve_limit", "$case.run.json")), out)
+            run, pp = ML.build_plan_run(out)
+            ML.forward!(run)
+            return run, pp
+        end
+        run, pp = _run("after")
+        @test run.retcode == "Success"
+        Δ = diff(run.bounds)
+        @test length(Δ) == 8 && all(abs.(Δ[1:7] .- 0.14) .< 1.0e-12) && abs(Δ[8] - 0.02) < 1.0e-12
+        @test run.reasons == vcat(fill("Box.lim", 7), ["tstop"])
+        sd = [r.dt for r in run.tape.records if r isa ML.SolveRecord]
+        @test sd == Δ
+        x = run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]
+        @test only(x) ≈ prod(1 .- z .* Δ) atol = 1.0e-12
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+        run, pp = _run("before")
+        @test run.reasons == ["max"] && run.bounds == [0.0, 1.0]
+        @test only(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]) ≈ 1 - z atol = 1.0e-12
+        e = try
+            ML.plan(joinpath(CONF, "plans", "refusals", "step-after-not-solve", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
+    end
+end

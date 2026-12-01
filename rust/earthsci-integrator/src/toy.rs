@@ -37,6 +37,9 @@ pub struct ToyProblem<T: Scalar> {
     /// The algebraic operators' unknowns and bounds, by operator name
     /// (a plan's, spec/plan.md §5.9.7); empty for the hand-written toys.
     pub algebraic: std::collections::BTreeMap<String, crate::algebraic::AlgebraicInfo>,
+    /// A plan's observed step limits (spec/plan.md §6.8, D132): each limit
+    /// document's evaluator, by the observed's name; empty for the toys.
+    pub limits: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
 }
 
 impl<T: Scalar> ToyProblem<T> {
@@ -69,6 +72,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             maps: vec![],
             invariants: vec![],
             algebraic: Default::default(),
+            limits: Default::default(),
         },
         "van_der_pol/nonstiff" | "van_der_pol/stiff" => {
             let stiff = name.ends_with("stiff") && !name.ends_with("nonstiff");
@@ -85,6 +89,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 maps: vec![],
                 invariants: vec![],
                 algebraic: Default::default(),
+                limits: Default::default(),
             }
         }
         "robertson" => ToyProblem {
@@ -100,6 +105,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             maps: vec![],
             invariants: vec![vec![(0, 1.0), (1, 1.0), (2, 1.0)]],
             algebraic: Default::default(),
+            limits: Default::default(),
         },
         "photostationary_cells" => {
             let nc = PHOTO_NCELLS;
@@ -134,6 +140,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 maps: vec![],
                 invariants,
                 algebraic: Default::default(),
+                limits: Default::default(),
             }
         }
         "advection_reaction" => {
@@ -164,6 +171,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 maps: vec![],
                 invariants: vec![(0..2 * nc).map(|j| (j, 1.0)).collect()],
                 algebraic: Default::default(),
+                limits: Default::default(),
             }
         }
         "source_decay_map" => ToyProblem {
@@ -179,6 +187,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             maps: vec![Arc::new(DecayMap)],
             invariants: vec![],
             algebraic: Default::default(),
+            limits: Default::default(),
         },
         _ => {
             return Err(Error::Config(format!(
