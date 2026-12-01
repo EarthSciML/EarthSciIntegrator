@@ -337,10 +337,12 @@ const PLAN_FILES = String[]
         # no `band_model` check and no band values (D151).
         fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
         jac_kinds(o) = o in fonly ? () : ("jacobian",)
+        # An operator with held observeds has a held-values document (§6.9, D165).
+        held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
             )
         )
@@ -354,7 +356,7 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit")
+            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
