@@ -61,6 +61,9 @@ pub struct ModelInfo {
     /// equation reads, directly or through observeds. They are among
     /// `states`.
     pub solved: BTreeSet<String>,
+    /// The run config's `inline` components (spec/run-config.md §3.5,
+    /// D144), in written order; empty when it has none.
+    pub inline: Vec<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -618,6 +621,16 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         used: BTreeSet::new(),
         residuals: Vec::new(),
         solved: BTreeSet::new(),
+        inline: rc
+            .at("/inline")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);

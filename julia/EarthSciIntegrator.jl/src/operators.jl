@@ -176,6 +176,11 @@ function ft_vjp_p! end
 Apply the map operator: `out = M(u, p, t, Δ)`, recording in `mask` (one byte per decision) the discrete decisions taken; the adjoint holds them fixed (operator-interface.md §7).
 """
 function apply! end
+"""`param_writes(op)`: the scalar parameter indices a map operator writes (D146); none by default."""
+param_writes(::AbstractMapOperator) = Int[]
+"""`apply_params!(op, pout, u, p, t, Δ)`: the new values of `param_writes(op)` into `pout`, evaluated at the pre-map state (D146)."""
+apply_params!(::AbstractMapOperator, pout, u, p, t, Δ) = pout
+
 """
     map_vjp!(op, out_u, out_p, u, p, t, Δ, mask, w)
 

@@ -290,12 +290,38 @@ impl<'a> Numbers<'a> {
     }
 }
 
+/// `ESI_PLAN_TRACE=1`: the planner prints each pass's elapsed time and
+/// resident memory to stderr (diagnostics only; no output changes).
+fn trace(what: &str) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    let start = START.get_or_init(|| std::env::var_os("ESI_PLAN_TRACE").map(|_| Instant::now()));
+    if let Some(t0) = start {
+        let rss_mb = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| {
+                s.split_whitespace()
+                    .nth(1)
+                    .and_then(|x| x.parse::<f64>().ok())
+            })
+            .map_or(f64::NAN, |pages| pages * 4096.0 / 1e6);
+        eprintln!(
+            "[plan {:8.1} s {:8.0} MB] {what}",
+            t0.elapsed().as_secs_f64(),
+            rss_mb
+        );
+    }
+}
+
 /// Plans the run config at `path`. `bands` gives each term's band list
 /// (§5.2.2); [`astdiff::AstDiffBands`] is EarthSciASTDiff's.
 pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Planned> {
     // §4 steps 1–7.
+    trace("start");
     let rc = runconfig::read(path)?;
     let mut info = model::read(&rc)?;
+    trace("model read and flattened");
     // §4 step 8: the axes, then the time.
     let axes = axes::resolve(&rc, &info)?;
     // §5.2.1: the report's `likely_face_set` warnings (D105).
@@ -304,6 +330,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
 
     // Pass 1: terms.
     let terms = terms::terms(&info)?;
+    trace(&format!("{} terms", terms.len()));
     // The used data-fed parameters (§4.1): every term belongs to some
     // operator, so those the terms read and those the `ic` equations read
     // are the ones pass 3 finds. The derived documents, probes included,
@@ -329,6 +356,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             }));
         }
     };
+    trace("term bands");
     // §5.2.2: each term's band list, then its argument bands (D105).
     match source.argument_bands(&info, &axes, &terms) {
         Ok(arg) => {
@@ -350,6 +378,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
 
     // Pass 1 selection, then pass 2 per operator; pass 3 is in `select`.
     // §5.1.5 (D132): map operators, before selection's refusals.
+    trace("argument bands, localities");
     let maps = operators::maps(&rc, &info)?;
     let mut ops = operators::select(&rc, &info, &terms, &term_localities)?;
     for op in ops.values_mut() {
@@ -375,6 +404,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             continue;
         }
         let ts: Vec<&Term> = op.terms.iter().map(|&i| &terms[i]).collect();
+        trace(&format!("operator {name}: {} terms", ts.len()));
         let doc = derived::rhs_document(&info, name, &ts);
         let band_model_failed = |m: String| {
             refuse(
@@ -434,7 +464,9 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             band_list,
             &state_dependent,
         )?;
+        trace(&format!("operator {name}: bands and structure"));
         jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+        trace(&format!("operator {name}: jacobian document"));
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
         rhs_flats.insert(name.clone(), view.flat);
@@ -636,6 +668,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         structures.insert(name.clone(), st);
     }
     // Rule 18's sign check (§5.9.7), at the sampled states.
+    trace("numbers");
     let mut numbers = Numbers::new(&info, interval, &rhs_docs);
     for n in root.preorder() {
         if !matches!(n.kind, Kind::Solve) {
@@ -686,6 +719,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             }
         }
     }
+    trace("settings");
     let step = settings::step(&rc, &info)?;
     let partition = settings::partition(&rc, &info, &axes, &ops, &root)?;
     // §7.5's classical-Rosenbrock check runs here for the methods the run
@@ -716,10 +750,24 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         if op.is_algebraic() {
             continue; // an algebraic operator has no stiffness (§5.5.2)
         }
+        // The leaf that advances the operator, or for an operator only a
+        // `frozen` entry names, the leaf it is frozen into (D145).
+        let frozen_in = |n: &&Node| {
+            n.value
+                .get("frozen")
+                .and_then(Value::as_array)
+                .is_some_and(|fz| {
+                    fz.iter().any(|e| {
+                        e.as_str() == Some(name.as_str())
+                            || e.get("every").and_then(Value::as_str) == Some(name.as_str())
+                    })
+                })
+        };
         let leaf = root
             .leaves()
             .into_iter()
-            .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)));
+            .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)))
+            .or_else(|| root.leaves().into_iter().find(|n| frozen_in(n)));
         let leaf_alg = leaf.and_then(|n| n.value.get("alg").and_then(Value::as_str));
         let rs_term = op.terms.iter().any(|&i| {
             matches!(terms[i].origins.as_slice(),
@@ -772,6 +820,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             .block_vars
             .insert(name.clone(), st.block.as_ref().map(|b| b.vars.clone()));
     }
+    trace("inputs");
     let inputs = settings::inputs(&rc, &info);
 
     let mut planned = Planned {
@@ -894,6 +943,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     let mut report = Map::new();
     let views: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
         rhs_flats.iter().map(|(o, f)| (o.as_str(), f)).collect();
+    trace("rhs_sum");
     let summands = sumcheck::rhs_sum(&info, &views)
         .map_err(|m| refuse(codes::VALIDATION_RHS_SUM_FAILED, "/model", m))?;
     report.insert("rhs_sum".into(), json!({"summands": summands}));
@@ -1191,6 +1241,9 @@ impl Planned {
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
             lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
+            has_cells: crate::settings::leaf_states(n, &self.operators)
+                .iter()
+                .any(|x| self.model.shapes.get(x).is_some_and(|sh| !sh.is_empty())),
             imex_implicit_columns: n.value.get("alg").and_then(Value::as_str) == Some("IMEXEuler")
                 && n.value
                     .get("imex")

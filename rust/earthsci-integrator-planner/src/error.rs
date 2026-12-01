@@ -13,6 +13,7 @@ pub mod codes {
     pub const UNSUPPORTED_FORCING: &str = "unsupported_forcing";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
     pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
+    pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";
     pub const UNSUPPORTED_MAP_ADJOINT: &str = "unsupported_map_adjoint";
     pub const MAP_SHAPE_MISMATCH: &str = "map_shape_mismatch";
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
@@ -29,6 +30,8 @@ pub mod codes {
     pub const SELECTOR_MATCHES_NOTHING: &str = "selector_matches_nothing";
     pub const AMBIGUOUS_TERM_OWNER: &str = "ambiguous_term_owner";
     pub const TERM_ORIGIN_UNKNOWN: &str = "term_origin_unknown";
+    pub const INLINE_COMPONENT_UNRESOLVED: &str = "inline_component_unresolved";
+    pub const INLINE_NOT_LINEAR: &str = "inline_not_linear";
     pub const OPERATOR_NOT_ADVANCED: &str = "operator_not_advanced";
     pub const OPERATOR_ADVANCED_TWICE: &str = "operator_advanced_twice";
     pub const IMEX_PARTITION_INVALID: &str = "imex_partition_invalid";
@@ -94,6 +97,7 @@ pub mod codes {
         UNSUPPORTED_FORCING,
         UNSUPPORTED_INDEX_SET,
         UNSUPPORTED_MAP_PARAMETER_TARGET,
+        MAP_PARAMETER_TARGET_INVALID,
         UNSUPPORTED_MAP_ADJOINT,
         MAP_SHAPE_MISMATCH,
         UNSUPPORTED_SPLIT_EXPLICIT,
@@ -110,6 +114,8 @@ pub mod codes {
         SELECTOR_MATCHES_NOTHING,
         AMBIGUOUS_TERM_OWNER,
         TERM_ORIGIN_UNKNOWN,
+        INLINE_COMPONENT_UNRESOLVED,
+        INLINE_NOT_LINEAR,
         OPERATOR_NOT_ADVANCED,
         OPERATOR_ADVANCED_TWICE,
         IMEX_PARTITION_INVALID,

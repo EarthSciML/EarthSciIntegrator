@@ -180,6 +180,9 @@ function leaf_forward(
             # (`let`: a closure over the loop's reassigned `u` and `t` would
             # box them for the whole function.)
             cs.h, n0 = let u = u, t = t
+                # With the step's bound parameters, as each step's (a "leaf"
+                # binding is refused here, spec/methods.md §9).
+                freeze!(leaf.ops, u, pstep(0.0), t, min(dtmax, stops[1] - t))
                 with_step_start(t) do
                     initial_step(fsw(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
                 end
@@ -246,7 +249,10 @@ function leaf_forward(
             continue
         end
         pp = pstep(h)
-        k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
+        # A frozen sum changes from step to step, so the previous step's last
+        # stage is not this step's first (D145).
+        k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h) && !has_frozen(leaf.ops)) ? fsal : nothing
+        freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
         res = let u = u, t = t, hist = hist
             with_step_start(() -> method_step(leaf, fsw(pp), pp, u, t, h, k1, adaptive, hist, sw), t)
@@ -327,6 +333,7 @@ function leaf_forward(
             end
         end
         # Accept.
+        commit_frozen!(leaf.ops)
         tnew = isstop ? ts : t + h
         push!(rec.steps, (t, h))
         rec.accepted += 1
@@ -406,11 +413,15 @@ function leaf_replay(
         tnew = isstop ? ts : t + h
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
-        tk1 = (tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
+        tk1 = (tk1_next !== nothing && (!leaf_bound || hprev == h) && !has_frozen(leaf.ops)) ? tk1_next : t
         states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
         if isstop && h < eps(abs(t))
             tk1_next = nothing
         else
+            # A skipped tiny stop step takes no step, so it freezes nothing,
+            # as in leaf_forward.
+            freeze!(leaf.ops, u, pp, t, h)
+            commit_frozen!(leaf.ops)
             if qacc !== nothing && leaf.ψ !== nothing
                 u, dq = leaf_step(leaf, u, pp, t, h, mask, tk1; withq = true, sw)
                 qinv = qinv + dq

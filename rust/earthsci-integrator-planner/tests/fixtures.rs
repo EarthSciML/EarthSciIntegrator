@@ -78,6 +78,10 @@ const CASES: &[(&str, &str)] = &[
     ("toy_column_imex", "trbdf2"),
     ("toy_column_imex", "imex"),
     ("toy_source_decay_map", "map"),
+    ("assembly_inline", "by-process"),
+    ("assembly_inline", "frozen"),
+    ("assembly_inline", "together"),
+    ("map_parameter", "lagged"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),
     ("picard_pairing", "picard"),
@@ -1076,7 +1080,7 @@ fn cross_component_term_by_owner() {
     // leaf is `root.0` (expected.md).
     same(
         &p.resolved_schedule,
-        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
+        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
         "schedule",
     );
     same(&p.partition["shards"], &json!({"root.0": 1}), "shards");

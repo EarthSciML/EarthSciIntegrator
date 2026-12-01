@@ -63,7 +63,7 @@ faq_output_idx(e) = (e isa OpExpr && e.op == "faq" && e.output_idx !== nothing) 
 to the flattened model `m`. Refuses `validation_rhs_sum_failed` at the first
 difference; returns the number of summands compared, for the report.
 """
-function rhs_sum_check(m::PlanModel, docs::AbstractVector)
+function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing)
     fail(msg) = refuse("validation_rhs_sum_failed", "/model", msg)
     flat = m.flat
     zeros_ = Dict{String, String}(x => canonical_expr(EarthSciAST.expression_from_json(wire_form(zero_rhs(m, x)))) for x in m.states)
@@ -78,6 +78,13 @@ function rhs_sum_check(m::PlanModel, docs::AbstractVector)
         want[x] = s
         lifted[x] = l
         output_idx[x] = l ? faq_output_idx(flat.equations[ei].rhs) : nothing
+    end
+    # D144: with inline components, a non-lifted state's summands are its
+    # expanded terms (§5.1.1), the model's own right-hand side expanded.
+    if expanded !== nothing
+        for (x, l) in lifted
+            l || (want[x] = String[canonical_expr(t.expr) for t in expanded if t.variable == x])
+        end
     end
     # §6.1.2: a solved unknown has the zero right-hand side in every
     # right-hand-side document (D121).

@@ -574,7 +574,75 @@ fn build_leaf<T: Scalar>(
     // The leaf's state vector: the union of its operators' writes, ascending
     // (operator-interface.md §1, §8.2). Every other state is a constant of
     // the leaf over its interval.
-    let mut dofs: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    // `frozen` (spec/run-config.md §4.6, D145): operators evaluated once
+    // per step at its start state, their sum added to every stage. The
+    // `every` entries are re-evaluated only on steps that contain a firing.
+    use serde_json::Value;
+    let mut frozen = Vec::new();
+    let mut frozen_every = Vec::new();
+    if let Some(fz) = &l.frozen {
+        let entries = fz.as_array().ok_or_else(|| {
+            Error::Config(format!("leaf {id}: frozen is a list of operator names"))
+        })?;
+        for e in entries {
+            // A name, or {"every": op, "period": P, "phase": φ, "hold": "tendency"}.
+            let (nm, every) = match e {
+                Value::String(nm) => (nm.as_str(), None),
+                Value::Object(m) => {
+                    for k in m.keys() {
+                        if !matches!(k.as_str(), "every" | "period" | "phase" | "hold") {
+                            return Err(Error::Config(format!(
+                                "leaf {id}: unknown key {k:?} on a frozen entry"
+                            )));
+                        }
+                    }
+                    if m.get("hold").and_then(Value::as_str) != Some("tendency") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: a frozen entry with every holds its tendency (hold \"tendency\")"
+                        )));
+                    }
+                    let nm = m.get("every").and_then(Value::as_str).ok_or_else(|| {
+                        Error::Config(format!(
+                            "leaf {id}: a frozen entry's every names an operator"
+                        ))
+                    })?;
+                    let period =
+                        crate::config::parse_duration(m.get("period").ok_or_else(|| {
+                            Error::Config(format!("leaf {id}: a frozen every entry needs a period"))
+                        })?)?;
+                    let phase = match m.get("phase") {
+                        Some(v) => crate::config::parse_duration(v)?,
+                        None => 0.0,
+                    };
+                    (nm, Some((period, phase)))
+                }
+                _ => {
+                    return Err(Error::Config(format!(
+                        "leaf {id}: a frozen entry is an operator name or an every object"
+                    )))
+                }
+            };
+            frozen_every.push(every);
+            frozen.push(pb.operator(nm).ok_or_else(|| {
+                Error::Config(format!(
+                    "leaf {id}: no frozen operator named {nm:?} in {}",
+                    pb.name
+                ))
+            })?);
+        }
+        if l.coupled.is_some() {
+            return Err(Error::Unimplemented(format!(
+                "leaf {id}: frozen on a coupled node is not implemented"
+            )));
+        }
+    }
+    // A frozen operator's writes are the leaf's too: a state only it
+    // writes takes the frozen sum as a constant tendency (D145).
+    let mut dofs: Vec<usize> = ops
+        .iter()
+        .chain(frozen.iter())
+        .flat_map(|o| o.writes())
+        .collect();
     dofs.sort_unstable();
     dofs.dedup();
     if dofs.is_empty() {
@@ -750,11 +818,6 @@ fn build_leaf<T: Scalar>(
         }
     }
 
-    if l.frozen.is_some() {
-        return Err(Error::Unimplemented(format!(
-            "leaf {id}: frozen tendencies are not implemented at M1"
-        )));
-    }
     // The structure before dense_lu stores it dense: a scoped leaf's cells.
     let cells_structure = Structure::common(
         ops.iter()
@@ -930,6 +993,11 @@ fn build_leaf<T: Scalar>(
             needs,
         },
     )?;
+    if scope.is_some() && !frozen.is_empty() {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
+        )));
+    }
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
@@ -955,6 +1023,8 @@ fn build_leaf<T: Scalar>(
         scope,
         unit: None,
         dae,
+        frozen,
+        frozen_every,
     })
 }
 
@@ -1469,7 +1539,9 @@ pub enum AdjRecord<T> {
 /// Executes the schedule over one macro step.
 struct Exec<'a, T: Scalar> {
     sched: &'a Schedule<T>,
-    p: &'a [f64],
+    /// The parameters, owned once a map with parameter targets has run in
+    /// this macro step (D146).
+    p: std::borrow::Cow<'a, [f64]>,
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
@@ -1507,6 +1579,9 @@ pub struct MacroOut<T> {
     pub integral: f64,
     /// Under `step.after` (D138), the macro step's end and its reason.
     pub lead_step: Option<(f64, String)>,
+    /// The parameters at its end, when a map with parameter targets changed
+    /// them (D146).
+    pub p: Option<Vec<f64>>,
 }
 
 impl<'a, T: Scalar> Exec<'a, T> {
@@ -1590,7 +1665,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         t: t0,
                     };
                     let o = run_solve(
-                        &r, &d.info, self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, &self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -1616,7 +1691,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                                 &r,
                                 &d.info,
                                 &z,
-                                self.p,
+                                &self.p,
                                 &vec![false; nz],
                                 &vec![false; nz],
                             )?;
@@ -1662,7 +1737,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     vec![]
                 };
                 let call = LeafCall {
-                    p: self.p,
+                    p: &self.p,
                     t0,
                     t1,
                     delta,
@@ -1735,8 +1810,8 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 let mut mask = Vec::new();
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
-                let p = if m.binds.is_empty() {
-                    self.p
+                let p: &[f64] = if m.binds.is_empty() {
+                    &self.p
                 } else {
                     let mut q = self.p.to_vec();
                     for &(i, k) in &m.binds {
@@ -1757,6 +1832,12 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
                     None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
+                }
+                // D146: parameter targets, from the same pre-map state.
+                if !m.op.param_writes().is_empty() {
+                    let mut pn = self.p.to_vec();
+                    m.op.apply_params(&mut pn, u, p, t0, dt);
+                    self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
@@ -1805,7 +1886,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
                             let (pp, _) = crate::algebraic::recorded_scaling(
-                                &s.method, recover, &s.pnames, self.p,
+                                &s.method, recover, &s.pnames, &self.p,
                             );
                             let r = Residual {
                                 ops: &s.ops,
@@ -1835,7 +1916,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             t: t0,
                         };
                         let o = run_solve(
-                            &r, &s.info, self.p, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, &self.p, &s.pnames, &s.method, &warm, &s.initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -1909,7 +1990,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
                 while a != t1 {
-                    let (h, _, isstop) = spec.step(u, self.p, a, t1, "remaining")?;
+                    let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
                     a = b;
@@ -2120,6 +2201,16 @@ impl<T: Scalar> RunSpec<T> {
         if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
             return Err(Error::Unimplemented(
                 "the adjoint through an every node is not implemented in the Rust runtime".into(),
+            ));
+        }
+        if needs.adjoint
+            && schedule
+                .maps
+                .iter()
+                .any(|m| !m.op.param_writes().is_empty())
+        {
+            return Err(Error::Unimplemented(
+                "the adjoint through a map with parameter targets is not implemented (D146)".into(),
             ));
         }
         for l in schedule.limits.iter_mut().filter(|l| !l.own_resolution) {
@@ -2522,6 +2613,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
+                p: p.to_vec(),
                 every: HashMap::new(),
             }],
             accepted: 0,
@@ -2547,8 +2639,11 @@ impl<T: Scalar> RunSpec<T> {
             }
         }
         let mut every_last: HashMap<String, f64> = HashMap::new();
+        // The parameters, as maps with parameter targets leave them (D146).
+        let mut pcur: Vec<f64> = p.to_vec();
         let mut k = 0;
         loop {
+            let p: &[f64] = &pcur;
             // step.after (D138): the leading solve nodes run inside the
             // macro step, before the limits give its end.
             let mut lead: Option<(usize, f64)> = None;
@@ -2607,6 +2702,9 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
             )?;
+            if let Some(pn) = &mo.p {
+                pcur = pn.clone();
+            }
             let (tb, delta) = match &mo.lead_step {
                 Some((t1, reason)) => {
                     bounds.push(*t1);
@@ -2630,6 +2728,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: tb,
                 u: u.clone(),
                 leaves: persist.clone(),
+                p: pcur.clone(),
                 every: every_last.clone(),
             });
             if self
@@ -2713,7 +2812,7 @@ impl<T: Scalar> RunSpec<T> {
         let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
-            p,
+            p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
             persist,
@@ -2781,6 +2880,10 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: ex.rhs_calls,
             integral: ex.integral,
             lead_step,
+            p: match ex.p {
+                std::borrow::Cow::Owned(v) => Some(v),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
         })
     }
 }

@@ -324,12 +324,12 @@ pub fn resume_and_concurrent_runs(
         let mut u = cp.u.clone();
         let mut persist = cp.leaves.clone();
         let mut every = cp.every.clone();
-        let recs = spec
+        let mo = spec
             .macro_step(
                 k,
                 &mut u,
                 &mut persist,
-                &p,
+                &cp.p,
                 t0,
                 t1,
                 delta,
@@ -337,8 +337,9 @@ pub fn resume_and_concurrent_runs(
                 None,
                 &mut every,
             )
-            .map_err(|e| format!("resumed macro step {k}: {e}"))?
-            .records;
+            .map_err(|e| format!("resumed macro step {k}: {e}"))?;
+        let pnext = mo.p.unwrap_or_else(|| cp.p.clone());
+        let recs = mo.records;
         let seg = fwd.tape.macro_segment(k);
         let seg = &seg[..seg.len() - 1];
         if recs.len() != seg.len() || !recs.iter().zip(seg).all(|(a, b)| a.bitwise_eq(b)) {
@@ -349,6 +350,7 @@ pub fn resume_and_concurrent_runs(
             t: t1,
             u,
             leaves: persist,
+            p: pnext,
             every,
         };
         if !next.bitwise_eq(&fwd.checkpoints[k + 1]) {

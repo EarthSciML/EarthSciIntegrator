@@ -405,6 +405,8 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("rosenbrock.jl")
     include("extra.jl")
     include("leaf_state.jl")
+    include("frozen_runtime.jl")
+    include("map_parameter_runtime.jl")
     include("implicit.jl")
     include("planner_pure.jl")
     include("planner.jl")

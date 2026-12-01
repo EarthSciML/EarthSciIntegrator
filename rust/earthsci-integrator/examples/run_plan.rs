@@ -19,13 +19,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] <plan dir> <variable>...";
+    let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => data.model = Some(PathBuf::from(args.next().expect(usage))),
+            "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -74,6 +76,21 @@ fn main() {
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
         println!("{v} = {x:?}");
+    }
+    if let Some(path) = &json_out {
+        // Every state at every output time: {"t": [...], "states": {name: [[...], ...]}}.
+        let mut states = serde_json::Map::new();
+        for (name, js) in &dofs {
+            let rows: Vec<Vec<f64>> = run
+                .outputs
+                .iter()
+                .map(|(_, u)| js.iter().map(|&j| u[j]).collect())
+                .collect();
+            states.insert(name.clone(), serde_json::json!(rows));
+        }
+        let t: Vec<f64> = run.outputs.iter().map(|(t, _)| *t).collect();
+        let doc = serde_json::json!({"t": t, "states": states});
+        std::fs::write(path, doc.to_string()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
     for r in &run.tape.records {
         if let TapeRecord::Solve { .. } = r {

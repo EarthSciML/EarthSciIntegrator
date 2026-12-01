@@ -132,6 +132,22 @@ pub fn rhs_sum(info: &ModelInfo, docs: &[(&str, &FlattenedSystem)]) -> Result<us
         lifted.insert(x, l);
         output_idx.insert(x, if l { faq_output_idx(&eq.rhs) } else { None });
     }
+    // D144: with inline components, a non-lifted state's summands are its
+    // expanded terms (§5.1.1), the model's own right-hand side expanded.
+    if !info.inline.is_empty() {
+        let ts = crate::terms::terms(info).map_err(|e| format!("the terms: {e}"))?;
+        for (x, l) in lifted.iter() {
+            if !*l {
+                want.insert(
+                    x,
+                    ts.iter()
+                        .filter(|t| t.variable == *x)
+                        .map(|t| canonical(&t.expr))
+                        .collect(),
+                );
+            }
+        }
+    }
     // §6.1.2: a solved unknown has the zero right-hand side in every
     // right-hand-side document (D121).
     for z in &info.solved {

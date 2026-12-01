@@ -865,7 +865,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
     # §8.1, in the order validation lists the checks; the first failure refuses.
     # `rhs_sum` is structural: it builds and evaluates nothing (D91).
     b.report["rhs_sum"] = Dict{String, Any}(
-        "summands" => rhs_sum_check(m, [(o, b.ops[o].rhs.flat) for o in names if !is_algebraic(ctx.ops[o])])
+        "summands" => rhs_sum_check(
+            m, [(o, b.ops[o].rhs.flat) for o in names if !is_algebraic(ctx.ops[o])];
+            expanded = isempty(get(ctx.config, "inline", Any[])) ? nothing : ctx.terms
+        )
     )
     validation = Any[Dict{String, Any}("check" => "rhs_sum", "passed" => true)]
     for o in names

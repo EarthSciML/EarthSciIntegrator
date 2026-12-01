@@ -65,31 +65,185 @@ Term(variable, contribution, summand, expr, origins, provenance, owner, lifted, 
 provenance_label(origins) = join((o.component !== nothing ? o.component : "coupling:$(o.coupling)" for o in origins), "+")
 
 """
-    term_owner(m, variable, origins, refs) -> Union{String, Nothing}
+    term_owner(m, variable, origins, refs; inline = String[], expanded = false) -> Union{String, Nothing}
 
 spec/plan.md §5.1.2 (D65): the single component origin, else the one
 component other than the dependent variable's whose names the term
 references; the dependent variable's component when it references none;
-`nothing` (no owner) when it references two or more.
+`nothing` (no owner) when it references two or more. With D144, a term that
+came from an expansion (`expanded`) skips the first rule, and the second
+leaves out the components `inline` covers.
 """
-function term_owner(m::PlanModel, variable::AbstractString, origins, refs)
-    length(origins) == 1 && origins[1].component !== nothing && return origins[1].component
+function term_owner(m::PlanModel, variable::AbstractString, origins, refs; inline = String[], expanded::Bool = false)
+    !expanded && length(origins) == 1 && origins[1].component !== nothing && return origins[1].component
     own = component_of(variable)
-    R = sort!(unique!([component_of(n) for n in refs if component_of(n) != own]))
+    R = sort!(unique!([component_of(n) for n in refs if component_of(n) != own && !_covered(inline, component_of(n))]))
     isempty(R) && return own
     length(R) == 1 && return R[1]
     return nothing
 end
 
+"""Whether some component of `inline` covers `P` (§5.1.2)."""
+_covered(inline, P::AbstractString) = any(C -> P == C || startswith(P, C * "."), inline)
+
+# ---------------------------------------------------------------------------
+# D144: expansion through the observeds of the run config's `inline`
+# components (spec/plan.md §5.1.1).
+
+"""An inline observed read where the term is not linear in it."""
+struct InlineNotLinear <: Exception
+    observed::String
+end
+
+mutable struct Inliner
+    m::PlanModel
+    inline::Vector{String}
+    counts::Dict{String, Int}
+    expanded::Bool
+end
+
+_is_inline_observed(x::Inliner, n::AbstractString) = haskey(x.m.observed_defs, n) && _covered(x.inline, component_of(n))
+
+"""The number of summands the inline observed `o` expands to."""
+function _inline_count(x::Inliner, o::String)
+    haskey(x.counts, o) && return x.counts[o]
+    x.counts[o] = 1   # a cycle among observeds is not a valid model; guard anyway
+    was = x.expanded
+    n = length(_inline_expand(x, x.m.observed_defs[o]))
+    x.expanded = was
+    x.counts[o] = n
+    return n
+end
+
 """
-    build_terms(m) -> Vector{Term}
+The names a term counts for §5.1.2 rule 2 (D144): an inline observed it keeps
+as a reference (one that does not expand) counts as the names its definition
+reads, transitively, so the term is owned by the process the observed reads.
+"""
+function _owner_refs(x::Inliner, refs)
+    out, seen, stack = Set{String}(), Set{String}(), String[String(n) for n in refs]
+    while !isempty(stack)
+        n = pop!(stack)
+        n in seen && continue
+        push!(seen, n)
+        if _is_inline_observed(x, n)
+            append!(stack, referenced_names(x.m, x.m.observed_defs[n]))
+        else
+            push!(out, n)
+        end
+    end
+    return sort!(collect(out))
+end
+
+"""The first, in code-point order, of the inline observeds `e` reads anywhere that expand to two or more summands."""
+function _inline_carries(x::Inliner, e::ASTExpr)
+    for n in sort!(collect(EarthSciAST.free_variables(e)))
+        _is_inline_observed(x, n) && _inline_count(x, n) >= 2 && return n
+    end
+    return nothing
+end
+
+_inline_expand(x::Inliner, e::ASTExpr) = reduce(vcat, (_inline_summand(x, s) for s in additive_terms(e)); init = ASTExpr[])
+
+"""A copy of the operator node `e` with argument `k` replaced by `t`."""
+function _with_arg(e::OpExpr, k::Int, t::ASTExpr)
+    c = deepcopy(e)
+    c.args[k] = t
+    return c
+end
+
+function _inline_summand(x::Inliner, s::ASTExpr)
+    if s isa VarExpr
+        if _is_inline_observed(x, s.name)
+            x.expanded = true
+            return _inline_expand(x, x.m.observed_defs[s.name])
+        end
+        return ASTExpr[s]
+    end
+    s isa OpExpr || return ASTExpr[s]
+    n = length(s.args)
+    if s.op == "-" && n == 1
+        return ASTExpr[_negate(t) for t in _inline_expand(x, s.args[1])]
+    elseif s.op == "*"
+        carrying = Tuple{Int, String}[]
+        for (k, a) in enumerate(s.args)
+            o = _inline_carries(x, a)
+            o === nothing || push!(carrying, (k, o))
+        end
+        isempty(carrying) && return ASTExpr[s]
+        length(carrying) >= 2 && throw(InlineNotLinear(carrying[2][2]))
+        k = carrying[1][1]
+        return ASTExpr[_with_arg(s, k, t) for t in _inline_expand(x, s.args[k])]
+    elseif s.op == "/" && n == 2
+        o = _inline_carries(x, s.args[2])
+        o === nothing || throw(InlineNotLinear(o))
+        _inline_carries(x, s.args[1]) === nothing && return ASTExpr[s]
+        return ASTExpr[_with_arg(s, 1, t) for t in _inline_expand(x, s.args[1])]
+    elseif s.op == "apply_operator"
+        return ASTExpr[s]   # an operator reference is one summand, never entered (§5.1.1)
+    end
+    o = _inline_carries(x, s)
+    o === nothing || throw(InlineNotLinear(o))
+    return ASTExpr[s]
+end
+
+
+# D144: an expanded term of an array state written cell by cell (as §6.4
+# writes a residual): `faq` over the state's index sets, output indices
+# `_r1`, `_r2`, …, of the term with every array name of the state's shape read
+# at the cell. Only a term built of names, numbers and elementwise operations
+# is rewritten; a bare name, or a term with any other array, an index name
+# `_r…`, or a structural node, is kept as it stands.
+const _ELEMENTWISE = Set(["+", "-", "*", "/", "^", "pow", "exp", "log", "log10", "sqrt", "abs", "sin", "cos", "tan", "tanh", "min", "max", "sign"])
+
+_name_shape(m::PlanModel, x::AbstractString) = get(m.shapes, x, String[])
+
+function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
+    e isa VarExpr && return e
+    names = cell_names(length(shape))
+    body = _at_cell(m, shape, names, e)
+    body === nothing && return e
+    ranges = Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names))
+    return OpExpr("faq", ASTExpr[]; output_idx = Any[names...], ranges = ranges, expr_body = body)
+end
+
+function _at_cell(m::PlanModel, shape, names, e::ASTExpr)
+    (e isa NumExpr || e isa IntExpr) && return e
+    if e isa VarExpr
+        e.name in names && return nothing
+        sh = _name_shape(m, e.name)
+        isempty(sh) && return e
+        sh == shape || return nothing
+        return OpExpr("index", ASTExpr[e, (VarExpr(n) for n in names)...])
+    end
+    e isa OpExpr || return nothing
+    (e.op in _ELEMENTWISE && all(k -> k in ("op", "args"), keys(_ser(e)))) || return nothing
+    args = ASTExpr[]
+    for a in e.args
+        c = _at_cell(m, shape, names, a)
+        c === nothing && return nothing
+        push!(args, c)
+    end
+    return OpExpr(e.op, args)
+end
+
+"""
+    build_terms(m; inline = String[]) -> Vector{Term}
 
 Every term of the flattened model in term order (§5.1.1): flattened-equation
 order, then contribution, then summand. Equations defining observeds and
 `ic` equations are not split.
 """
-function build_terms(m::PlanModel)
+function build_terms(m::PlanModel; inline::Vector{String} = String[])
     terms = Term[]
+    # D144: each inline entry must name a component of the flattened model.
+    for (i, c) in enumerate(inline)
+        p = c * "."
+        any(n -> startswith(n, p), m.states) || any(n -> startswith(n, p), keys(m.observed_defs)) ||
+            any(n -> startswith(n, p), m.params) ||
+            refuse("inline_component_unresolved", "/inline/$(i - 1)", "$c is no component of the flattened model")
+    end
+    x = Inliner(m, inline, Dict{String, Int}(), false)
     for (ei, var, lifted) in m.state_eqs
         for (c, contrib) in enumerate(m.contributions[ei])
             isempty(contrib.origins) && refuse(
@@ -98,12 +252,29 @@ function build_terms(m::PlanModel)
             )
             label = provenance_label(contrib.origins)
             s = 0
-            for t in additive_terms(contrib.expr)
+            x.expanded = false
+            summands = if isempty(inline)
+                additive_terms(contrib.expr)
+            else
+                try
+                    _inline_expand(x, contrib.expr)
+                catch err
+                    err isa InlineNotLinear || rethrow()
+                    refuse(
+                        "inline_not_linear", "/inline",
+                        "contribution $(c - 1) of the equation for $var reads the inline observed $(err.observed), which expands to two or more summands, where it is not linear in it"
+                    )
+                end
+            end
+            shape = (x.expanded && !lifted) ? _name_shape(m, var) : String[]
+            for t in summands
                 is_zero_literal(t) && continue
+                isempty(shape) || (t = _cell_form(m, shape, t))
                 refs = referenced_names(m, t)
                 push!(
                     terms, Term(
-                        var, c - 1, s, t, contrib.origins, label, term_owner(m, var, contrib.origins, refs),
+                        var, c - 1, s, t, contrib.origins, label,
+                        term_owner(m, var, contrib.origins, isempty(inline) ? refs : _owner_refs(x, refs); inline, expanded = x.expanded),
                         lifted, ei, refs, nothing, nothing
                     )
                 )
@@ -310,6 +481,12 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
     return ops
 end
 
+"""Whether some `bind_dt` of the run config (an operator's or a node's) binds the parameter `p`."""
+_bound_by_bind_dt(v::AbstractDict, p) =
+    (haskey(v, "bind_dt") && v["bind_dt"] isa AbstractDict && haskey(v["bind_dt"], p)) || any(x -> _bound_by_bind_dt(x, p), values(v))
+_bound_by_bind_dt(v::AbstractVector, p) = any(x -> _bound_by_bind_dt(x, p), v)
+_bound_by_bind_dt(v, p) = false
+
 """
     map_operators(m, config) -> Dict{String, Dict{String, Any}}
 
@@ -332,11 +509,19 @@ function map_operators(m::PlanModel, config::AbstractDict)
             src = String(mp[tg])
             k = name_kind(m, tg)
             k === nothing && refuse("name_unresolved", at, "map target $tg is not a name of the flattened model")
-            k === :parameter && refuse(
-                "unsupported_map_parameter_target", at,
-                "map target $tg is a parameter; a parameter that changes during a run is not yet specified (spec/plan.md §5.1.5)"
-            )
-            (k === :state && !is_solved(m, tg)) || refuse(
+            # D146: a scalar parameter, neither data-fed nor bound to a step
+            # size, may be a target; an array parameter is not yet.
+            if k === :parameter
+                isempty(get(m.shapes, tg, String[])) || refuse(
+                    "unsupported_map_parameter_target", at,
+                    "map target $tg is an array parameter; only a scalar parameter may be a map target (D146)"
+                )
+                (is_forcing(m, tg) || _bound_by_bind_dt(config, tg)) && refuse(
+                    "map_parameter_target_invalid", at,
+                    "map target $tg is a data-fed parameter or one a bind_dt binds; its value comes from elsewhere (D146)"
+                )
+            end
+            (k === :parameter || (k === :state && !is_solved(m, tg))) || refuse(
                 "name_wrong_kind", at, "map target $tg is $(is_solved(m, tg) ? "a solved algebraic unknown" : "a $k"), not a state"
             )
             ks = name_kind(m, src)

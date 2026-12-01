@@ -152,7 +152,7 @@ end
         @test ops["chemistry"].reads == ["Chem.NO", "Chem.O3", "Chem.k", "Chem.ratio"]
         @test all(==((:stiff, "run_config")), values(d.stiffness))
         # The run config writes a one-child sequence, which §7.1 keeps (expected.md).
-        @test jcs(d.schedule) == jcs(JSON.parse("""{"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}"""))
+        @test jcs(d.schedule) == jcs(JSON.parse("""{"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}"""))
         @test d.partition == Dict("ranks" => [1, 1], "tiles" => [1, 1], "shards" => Dict("root.0" => 1))
         @test d.step == Dict("dt" => 60.0, "hit" => String[])
         @test d.ctx.time == (0.0, 600.0)
@@ -833,7 +833,9 @@ end
             )
         )
         @test d.stiffness["default_pointwise"] == (:stiff, "solver_hint")
-        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "cell"
+        # D147: Robertson's states are scalars, so the leaf has no cells and
+        # its omitted dt_scope resolves to global.
+        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "global"
         @test d.step == Dict("hit" => String[])
         @test EarthSciIntegrator.reference_steps(d.ctx, EarthSciIntegrator.build_snode(Dict("leaf" => "default_pointwise"), "root", "/schedule", false)) ==
             Dict("root" => 40.0)
@@ -1051,4 +1053,49 @@ end
             ("root.1.every", "root.1.every", "/schedule/sequence/1/every"),
         ]
     end
+end
+
+# D144, §5.1.2 rule 2: an inline observed that a term keeps as a reference (one
+# summand, inside a product) counts as the names its definition reads, so
+# `Asm.rho · Asm.th_phys` with `Asm.th_phys = Rad.heat` is owned by `Rad`, not
+# by the inline assembly. The Rust counterpart is
+# rules.rs inline_reference_owned_through_its_definition.
+@testset "inline reference owned through its definition (D144)" begin
+    par(d) = Dict("type" => "parameter", "default" => d)
+    unk = Dict("type" => "unknown")
+    heat(c) = Dict(
+        "variables" => Dict("k" => par(1.0e-4), "T_in" => par(290.0), "heat" => unk),
+        "equations" => [Dict("lhs" => "heat", "rhs" => Dict("op" => "*", "args" => [-1, "k", Dict("op" => "-", "args" => ["T_in", c])]))]
+    )
+    vm(a, b) = Dict("type" => "variable_map", "from" => a, "to" => b, "transform" => "param_to_var")
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "inline_ref"),
+        "models" => Dict(
+            "Asm" => Dict(
+                "variables" => Dict(
+                    "T" => Dict("type" => "unknown", "default" => 290.0), "rho" => par(1.2),
+                    "rad_heat" => par(0.0), "pbl_heat" => par(0.0), "dT" => unk, "th_phys" => unk
+                ),
+                "equations" => [
+                    Dict("lhs" => Dict("op" => "D", "args" => ["T"], "wrt" => "t"), "rhs" => "dT"),
+                    Dict("lhs" => "th_phys", "rhs" => "rad_heat"),
+                    Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => [Dict("op" => "*", "args" => ["rho", "th_phys"]), "pbl_heat"])),
+                ]
+            ),
+            "Rad" => heat(250), "Pbl" => heat(280)
+        ),
+        "coupling" => [vm("Asm.T", "Rad.T_in"), vm("Asm.T", "Pbl.T_in"), vm("Rad.heat", "Asm.rad_heat"), vm("Pbl.heat", "Asm.pbl_heat")],
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+    )
+    rc = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "inline" => ["Asm"],
+        "operators" => Dict("radiation" => Dict("select" => Dict("components" => "Rad")), "pbl" => Dict("select" => Dict("components" => "Pbl"))),
+        "step" => Dict("dt" => 60),
+        "schedule" => Dict("leaf" => ["radiation", "pbl"], "alg" => "ForwardEuler", "dt" => "step")
+    )
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    write(joinpath(dir, "run.json"), JSON.json(rc))
+    d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+    @test [t.owner for t in d.ctx.terms] == ["Rad", "Pbl"]
 end

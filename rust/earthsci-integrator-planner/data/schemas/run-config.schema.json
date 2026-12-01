@@ -19,6 +19,12 @@
     },
     "time": {"$ref": "#/$defs/time"},
     "axes": {"$ref": "#/$defs/axes"},
+    "inline": {
+      "description": "Assembly components whose observeds the planner expands through sums and linear factors when it forms terms, so that each term is owned by the component it reads (spec/run-config.md §3.5, D144).",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
     "operators": {
       "type": "object",
       "propertyNames": {
@@ -119,12 +125,12 @@
     },
 
     "axes": {
-      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): one or two horizontal axes, in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one, horizontal; no face sets.",
+      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): zero, one or two horizontal axes (an empty list: none, D148), in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one and the face sets, horizontal; no face sets.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {
-        "horizontal": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "minItems": 1, "maxItems": 2, "uniqueItems": true},
+        "horizontal": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "maxItems": 2, "uniqueItems": true},
         "vertical": {"$ref": "#/$defs/identifier"},
         "faces": {
           "description": "Face index sets, each mapped to the horizontal or vertical axis it staggers off: cell i owns face i, its low face, and a face set has one element more than its axis (spec/plan.md §5.2.1, §5.2.3; D105).",

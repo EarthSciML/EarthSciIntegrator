@@ -624,7 +624,13 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) ? "cell" : "global"
+default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+
+"""Whether the leaf's state variables have index sets, so that it has cells to step alone (D147); a leaf of scalars has none."""
+function has_cells(ctx, n::SNode)
+    written = unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n) if haskey(ctx.ops, o)); init = String[]))
+    return any(x -> !isempty(get(ctx.model.shapes, x, String[])), written)
+end
 
 """
 Whether every array state of the model is over the index sets of the leaf's

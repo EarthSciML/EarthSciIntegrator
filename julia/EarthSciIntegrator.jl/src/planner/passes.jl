@@ -32,7 +32,9 @@ function resolve_axes(m::PlanModel, config::AbstractDict)
         for s in m.states
             haskey(m.shapes, s) && union!(used, m.shapes[s])
         end
-        [k for k in keys(m.sizes) if k in used && k != vertical]
+        # D148: the face sets `axes.faces` names are not horizontal axes.
+        fs = Set{String}(String.(collect(keys(get(ax, "faces", Dict{String, Any}())))))
+        [k for k in keys(m.sizes) if k in used && k != vertical && !(k in fs)]
     end
     length(horizontal) > 2 && refuse(
         "axes_unresolved", "/axes",

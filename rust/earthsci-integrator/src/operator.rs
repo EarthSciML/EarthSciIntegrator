@@ -360,6 +360,15 @@ pub trait MapOperator<T: Scalar>: Send + Sync {
     fn writes(&self) -> Vec<usize>;
     /// Writes `M(u, p, t, Δ)` into `out` (overwrites) and the decisions into `mask`.
     fn apply(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, dt: f64, mask: &mut Vec<u8>);
+    /// The scalar parameters (indices into `p`) the map writes (D146); none
+    /// by default.
+    fn param_writes(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Writes the new values of [`param_writes`](MapOperator::param_writes)
+    /// into `p_out` (a copy of the parameters), evaluated at the pre-map
+    /// state `u` and parameters `p` (D146).
+    fn apply_params(&self, _p_out: &mut [f64], _u: &[T], _p: &[f64], _t: f64, _dt: f64) {}
     /// Like `apply`, with the decisions held at `mask` (the frozen-tape map).
     fn apply_frozen(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, dt: f64, mask: &[u8]);
     /// `out_u += (∂M/∂u)ᵀ w`, `out_p += (∂M/∂p)ᵀ w` at the pre-map state `u`.

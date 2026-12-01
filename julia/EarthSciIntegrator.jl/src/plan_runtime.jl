@@ -947,12 +947,18 @@ function plan_problem(
             targets = String.(entry["writes"])
             length(targets) == length(ev.fdofs) ||
                 throw(ConfigError("map operator '$n': derived/$n.map.esm evaluates $(length(ev.fdofs)) observeds for $(length(targets)) targets"))
-            tdofs = [state_dofs(L, [x]) for x in targets]
+            # D146: a target that is a scalar parameter.
+            ptargets = Tuple{Int, Int}[(k, findfirst(==(x), pnames)) for (k, x) in enumerate(targets) if x in pnames]
+            tdofs = [x in pnames ? Int[] : state_dofs(L, [x]) for x in targets]
             for (x, ds, fd) in zip(targets, tdofs, ev.fdofs)
+                x in pnames && (
+                    length(fd) == 1 ||
+                        throw(ConfigError("map operator '$n': its parameter target $x is scalar, its source has $(length(fd)) elements")); true
+                ) && continue
                 length(ds) == length(fd) ||
                     throw(ConfigError("map operator '$n': target $x has $(length(ds)) elements, its source $(length(fd))"))
             end
-            maps[n] = PlannedMap(n, ev, tdofs)
+            maps[n] = PlannedMap(n, ev, tdofs, ptargets)
         else
             length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
                 throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
@@ -1116,7 +1122,18 @@ adjoint calls are refused, as the planner refuses a run config with
 struct PlannedMap <: AbstractMapOperator
     name::String
     F::Any                           # FrozenDocs (algebraic_runtime.jl)
-    targets::Vector{Vector{Int}}
+    targets::Vector{Vector{Int}}     # per target, its state DOFs (empty for a parameter target)
+    params::Vector{Tuple{Int, Int}}  # D146: (target position, parameter index) of each parameter target
+end
+PlannedMap(name, F, targets) = PlannedMap(name, F, targets, Tuple{Int, Int}[])
+param_writes(op::PlannedMap) = Int[i for (_, i) in op.params]
+function apply_params!(op::PlannedMap, pout, u, p, t, Δ)
+    isempty(op.params) && return pout
+    vals = frozen_values(op.F, u, p, t)
+    for (k, i) in op.params
+        pout[i] = only(vals[k])
+    end
+    return pout
 end
 opname(op::PlannedMap) = op.name
 mask_length(::PlannedMap, N) = 0
@@ -1124,7 +1141,7 @@ function apply!(op::PlannedMap, out, mask, u, p, t, Δ)
     eltype(u) === Float64 && eltype(p) === Float64 ||
         throw(UnsupportedError("map $(op.name): a planned map is evaluated in Float64 only"))
     for (ds, v) in zip(op.targets, frozen_values(op.F, u, p, t))
-        out[ds] .= v
+        isempty(ds) || (out[ds] .= v)     # a parameter target writes no state (D146)
     end
     return out
 end

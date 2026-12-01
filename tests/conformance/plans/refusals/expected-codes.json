@@ -116,8 +116,8 @@
     "at": "/schedule/sequence/1/map"
   },
   "map-parameter-target": {
-    "code": "unsupported_map_parameter_target",
-    "at": "/operators/decay/map/Box.a"
+    "code": "map_parameter_target_invalid",
+    "at": "/operators/decay/map/Box.dt"
   },
   "map-source-not-observed": {
     "code": "name_wrong_kind",

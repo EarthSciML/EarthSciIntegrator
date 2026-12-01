@@ -740,6 +740,21 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
     match node {
         Value::Object(o) => {
             for (k, v) in o {
+                // A leaf's frozen operators (D145): names, or every entries.
+                if k == "frozen" {
+                    for e in v.as_array().into_iter().flatten() {
+                        match e {
+                            Value::String(s) => add_operator(out, s, Role::Term),
+                            Value::Object(m) => {
+                                if let Some(s) = m.get("every").and_then(Value::as_str) {
+                                    add_operator(out, s, Role::Term);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 let role = match k.as_str() {
                     "leaf" | "coupled" | "split_explicit" => Some(Role::Term),
                     "map" => Some(Role::Map),
@@ -1355,7 +1370,31 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         )?;
         if kind == "map" {
             let mut tdofs = Vec::new();
-            for (t, fd) in targets.iter().zip(&f.fdofs) {
+            let mut ptargets = Vec::new();
+            for (k, (t, fd)) in targets.iter().zip(&f.fdofs).enumerate() {
+                // D146: a scalar parameter target.
+                if m.dofs.dofs_of(t).is_none() {
+                    let i = m.params.iter().position(|x| x == t).ok_or_else(|| {
+                        refuse(
+                            o,
+                            path,
+                            format!("its target {t} is neither a state nor a scalar parameter"),
+                        )
+                    })?;
+                    if fd.len() != 1 {
+                        return Err(refuse(
+                            o,
+                            path,
+                            format!(
+                                "its parameter target {t} is scalar, its source has {} elements",
+                                fd.len()
+                            ),
+                        ));
+                    }
+                    ptargets.push((k, i));
+                    tdofs.push(Vec::new());
+                    continue;
+                }
                 let r = m
                     .dofs
                     .dofs_of(t)
@@ -1377,6 +1416,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                 name: o.clone(),
                 frozen: f,
                 targets: tdofs,
+                params: ptargets,
             }));
         } else {
             if f.fdofs.len() != 1 || f.fdofs[0].len() != 1 {
@@ -1688,7 +1728,11 @@ impl PlannedFrozen {
 struct PlannedMap {
     name: String,
     frozen: PlannedFrozen,
+    /// Per target, in the plan's order, its state DOFs (empty for a
+    /// parameter target).
     targets: Vec<Vec<usize>>,
+    /// The parameter targets (D146): `(target position, parameter index)`.
+    params: Vec<(usize, usize)>,
 }
 
 impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
@@ -1699,6 +1743,28 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
         let mut w: Vec<usize> = self.targets.iter().flatten().copied().collect();
         w.sort_unstable();
         w
+    }
+    fn param_writes(&self) -> Vec<usize> {
+        self.params.iter().map(|&(_, i)| i).collect()
+    }
+    fn apply_params(&self, p_out: &mut [f64], u: &[T], p: &[f64], t: f64, _dt: f64) {
+        use crate::algebraic::FrozenEval;
+        if self.params.is_empty() {
+            return;
+        }
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        match self.frozen.values(&uf, p, t) {
+            Ok(vals) => {
+                for &(k, i) in &self.params {
+                    p_out[i] = vals[k][0];
+                }
+            }
+            Err(_) => {
+                for &(_, i) in &self.params {
+                    p_out[i] = f64::NAN;
+                }
+            }
+        }
     }
     fn apply(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, _dt: f64, _mask: &mut Vec<u8>) {
         use crate::algebraic::FrozenEval;
