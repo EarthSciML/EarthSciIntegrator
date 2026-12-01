@@ -1,0 +1,46 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D144: radiation and the boundary layer advanced together by ForwardEuler, the reference for case frozen.",
+  "model": "model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "radiation",
+          "pbl"
+        ],
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

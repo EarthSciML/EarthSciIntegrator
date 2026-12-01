@@ -133,3 +133,29 @@ fn frozen_every_entry_holds_between_firings() {
     let scale = u.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     assert!(err <= 1e-13 * scale, "held frozen leaf vs hand RK4: {err:e}");
 }
+
+/// A planned frozen leaf (fixture assembly_inline, D144 and D145): with
+/// ForwardEuler a frozen operator's step is the same as advancing it in the
+/// leaf, so case `frozen` reproduces case `together`.
+#[test]
+fn planned_frozen_forward_euler_equals_together() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    use std::path::Path;
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures/assembly_inline");
+    let mut finals = Vec::new();
+    for case in ["frozen", "together"] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frozen_planned").join(case);
+        let _ = std::fs::remove_dir_all(&dir);
+        plan(&fx.join(format!("{case}.run.json")), &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&dir))
+            .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+        let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+        let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap_or_else(|e| panic!("{case}: {e}"));
+        finals.push(run.outputs.last().unwrap().1.clone());
+    }
+    let d = finals[0].iter().zip(&finals[1]).map(|(a, b)| (a - b).abs() / b.abs().max(1e-300)).fold(0.0, f64::max);
+    assert!(d <= 1e-14, "frozen vs together: {d:e}");
+}

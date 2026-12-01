@@ -742,10 +742,21 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         if op.is_algebraic() {
             continue; // an algebraic operator has no stiffness (§5.5.2)
         }
+        // The leaf that advances the operator, or for an operator only a
+        // `frozen` entry names, the leaf it is frozen into (D145).
+        let frozen_in = |n: &&Node| {
+            n.value.get("frozen").and_then(Value::as_array).is_some_and(|fz| {
+                fz.iter().any(|e| {
+                    e.as_str() == Some(name.as_str())
+                        || e.get("every").and_then(Value::as_str) == Some(name.as_str())
+                })
+            })
+        };
         let leaf = root
             .leaves()
             .into_iter()
-            .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)));
+            .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)))
+            .or_else(|| root.leaves().into_iter().find(|n| frozen_in(n)));
         let leaf_alg = leaf.and_then(|n| n.value.get("alg").and_then(Value::as_str));
         let rs_term = op.terms.iter().any(|&i| {
             matches!(terms[i].origins.as_slice(),

@@ -576,6 +576,21 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
     match node {
         Value::Object(o) => {
             for (k, v) in o {
+                // A leaf's frozen operators (D145): names, or every entries.
+                if k == "frozen" {
+                    for e in v.as_array().into_iter().flatten() {
+                        match e {
+                            Value::String(s) => add_operator(out, s, Role::Term),
+                            Value::Object(m) => {
+                                if let Some(s) = m.get("every").and_then(Value::as_str) {
+                                    add_operator(out, s, Role::Term);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 let role = match k.as_str() {
                     "leaf" | "coupled" | "split_explicit" => Some(Role::Term),
                     "map" => Some(Role::Map),
