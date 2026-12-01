@@ -497,6 +497,14 @@ impl LeafPersist {
                 .all(|(x, y)| b(*x) == b(*y))
             && self.signal_step == o.signal_step
             && self.recorded == o.recorded
+            && self.held.len() == o.held.len()
+            && self.held.iter().zip(&o.held).all(|(x, y)| match (x, y) {
+                (Some(x), Some(y)) => {
+                    x.len() == y.len() && x.iter().zip(y).all(|(a, c)| b(*a) == b(*c))
+                }
+                (None, None) => true,
+                _ => false,
+            })
     }
 }
 
@@ -509,6 +517,9 @@ pub struct Checkpoint<T> {
     pub u: Vec<T>,
     /// Per leaf, in schedule order.
     pub leaves: Vec<LeafPersist>,
+    /// The parameters the macro step that starts here runs with: the
+    /// declared ones, as maps with parameter targets have left them (D146).
+    pub p: Vec<f64>,
     /// Per `every` node id, the end of its last firing before this
     /// boundary (an `every` node that has not fired is absent: its window
     /// starts at the run's start).
@@ -532,6 +543,12 @@ impl<T: Scalar> Checkpoint<T> {
                 .iter()
                 .zip(&o.leaves)
                 .all(|(a, b)| a.bitwise_eq(b))
+            && self.p.len() == o.p.len()
+            && self
+                .p
+                .iter()
+                .zip(&o.p)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
             && self.every.len() == o.every.len()
             && self
                 .every

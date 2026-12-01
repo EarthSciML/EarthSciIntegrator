@@ -15,6 +15,14 @@ All cases name `inline: ["Asm", "Conv"]`, so the terms (§5.1.1) are, in order:
 
 (the couplings' parameters flatten to the variables they map; the states are scalars, so no term is written cell by cell). Operators' `writes`: radiation `[Asm.T]`, pbl and microphysics `[Asm.T, Asm.q]`; every leaf's `dt_scope` resolves to `global` (scalar states, D147). Without `inline` both states would have one term each, owned by `Asm`, and the `components` selectors below would match nothing. `rhs_sum` compares the documents with these expanded terms.
 
-- `by-process`: operators `radiation` (Rad), `pbl` (Pbl), `microphysics` (Mp); `sequence[leaf [radiation, pbl] Rodas4, leaf microphysics Rodas4]`.
-- `frozen`: `sequence[leaf radiation ForwardEuler dt "step" frozen [pbl], leaf microphysics ForwardEuler dt "step"]` (D145).
-- `together`: `sequence[leaf [radiation, pbl] ForwardEuler dt "step", leaf microphysics ForwardEuler dt "step"]`; with ForwardEuler a frozen operator's step equals advancing it in the leaf, so `frozen` and `together` run to the same state (rust tests/frozen_runtime.rs).
+## by-process
+
+Operators `radiation` (Rad), `pbl` (Pbl), `microphysics` (Mp); `sequence[leaf [radiation, pbl] Rodas4, leaf microphysics Rodas4]`.
+
+## frozen
+
+`sequence[leaf radiation ForwardEuler dt "step" frozen [pbl], leaf microphysics ForwardEuler dt "step"]` (D145).
+
+## together
+
+`sequence[leaf [radiation, pbl] ForwardEuler dt "step", leaf microphysics ForwardEuler dt "step"]`; with ForwardEuler a frozen operator's step equals advancing it in the leaf, so `frozen` and `together` run to the same state (rust tests/frozen_runtime.rs).

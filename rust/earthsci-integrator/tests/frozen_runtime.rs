@@ -216,3 +216,47 @@ fn planned_frozen_forward_euler_equals_together() {
         .fold(0.0, f64::max);
     assert!(d <= 1e-14, "frozen vs together: {d:e}");
 }
+
+/// Replay of a run with a frozen `every` entry reproduces it bitwise: the
+/// held tendency carries from one invocation to the next in replay as in the
+/// forward run (D145).
+#[test]
+fn frozen_every_entry_replays_bitwise() {
+    let (t0, t1, dt, period) = (0.0, 0.2, 0.005, 0.02);
+    let r = rc(
+        json!({"leaf": "transport", "alg": "RK4", "dt": "step",
+               "frozen": [{"every": "reaction", "period": period, "hold": "tendency"}]}),
+        dt,
+    );
+    let s = RunSpec::<f64>::new(&r, (t0, t1), None).unwrap();
+    let u0 = s.u0();
+    let p = s.problem.p.clone();
+    let run = s.forward(&u0, &p).unwrap();
+    let rep = s.replay(&u0, &p, &run.tape).unwrap();
+    assert_eq!(rep.outputs, run.outputs);
+    for (a, b) in rep.checkpoints.iter().zip(&run.checkpoints) {
+        assert!(a.bitwise_eq(b), "checkpoint {} differs", a.macro_index);
+    }
+}
+
+/// An adaptive leaf with a frozen `every` entry whose controller rejects
+/// steps: a rejected attempt's firing is not held, so the run is the replay
+/// of its own accepted steps, bitwise (D145).
+#[test]
+fn frozen_every_entry_ignores_rejected_attempts() {
+    // A configuration where a rejected attempt spans a firing time that its
+    // retry does not reach.
+    let (t0, t1, period) = (0.0, 0.5, 0.05);
+    let r = rc(
+        json!({"leaf": "transport", "alg": "Tsit5", "control": {"dt0": 0.1, "reltol": 1e-4, "abstol": 1e-6},
+               "frozen": [{"every": "reaction", "period": period, "hold": "tendency"}]}),
+        0.5,
+    );
+    let s = RunSpec::<f64>::new(&r, (t0, t1), None).unwrap();
+    let u0 = s.u0();
+    let p = s.problem.p.clone();
+    let run = s.forward(&u0, &p).unwrap();
+    assert!(run.rejected > 0, "the test needs a rejected step");
+    let rep = s.replay(&u0, &p, &run.tape).unwrap();
+    assert_eq!(rep.outputs, run.outputs);
+}

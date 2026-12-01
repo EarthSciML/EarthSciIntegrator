@@ -168,7 +168,7 @@ A term's **provenance label** is built from its contribution's `origins`: `{"com
 A term's **owner** is the component a `components` selector attributes it to (D65):
 
 1. If its contribution has exactly one origin and it is a component `P`, and the contribution's expansion replaced no inline observed (D144): `P`.
-2. Otherwise, let $R$ be the set of components owning the names the term references (states, parameters, observeds; a name's component is the name without its last dot-separated segment), excluding the dependent variable's own component, `t` and index names and every component an `inline` entry covers (D144). If $R$ is empty, the owner is the dependent variable's component; if $R$ has one element, that one; if two or more, the term has **no owner**.
+2. Otherwise, let $R$ be the set of components owning the names the term references (states, parameters, observeds; a name's component is the name without its last dot-separated segment), excluding the dependent variable's own component, `t` and index names and every component an `inline` entry covers (D144). A name of an inline observed that the term keeps as a reference (§5.1.1) counts as the names its definition references, transitively, so `ρ · Thm.th_phys` with `Thm.th_phys = Rad.heat` and `Thm` inline is owned by `Rad`. If $R$ is empty, the owner is the dependent variable's component; if $R$ has one element, that one; if two or more, the term has **no owner**.
 
 A component $C$ in a selector **covers** a component $P$ when $P = C$ or $P$ begins with $C$ followed by a dot.
 

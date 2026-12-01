@@ -1074,7 +1074,11 @@ impl<T: Scalar> LeafSpec<T> {
         let LeafWork { m: w, fsal } = lw;
         let b = self.bound(background);
         // The held frozen tendencies, carried across invocations (D145).
-        let held = RefCell::new(std::mem::take(&mut persist.held));
+        // A step attempt's firings stay pending until the step is accepted.
+        let held = RefCell::new(HeldFrozen {
+            held: std::mem::take(&mut persist.held),
+            pending: Vec::new(),
+        });
         // Switching surfaces (spec/methods.md §16): an adaptive leaf over the
         // whole state's operators, not a DAE's, locates them and slides.
         let sw = if self.dt_mode == DtMode::Adaptive && self.dae.is_none() && self.unit.is_none() {
@@ -1333,6 +1337,7 @@ impl<T: Scalar> LeafSpec<T> {
                     stop: (is_stop && interior).then_some(tnew),
                 };
                 self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+                held.borrow_mut().commit();
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             }
             if let Some((k, _)) = clips.next() {
@@ -1343,6 +1348,9 @@ impl<T: Scalar> LeafSpec<T> {
                 )));
             }
             out.rhs_calls = w.nf() as u64;
+            // Replay carries the held tendencies to the next invocation, as
+            // the forward run does.
+            persist.held = held.into_inner().held;
             return Ok(out);
         }
 
@@ -1583,6 +1591,7 @@ impl<T: Scalar> LeafSpec<T> {
                 stop: (is_stop && interior).then_some(tnew),
             };
             self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+            held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             prev_accepted = true;
             t = tnew;
@@ -1590,7 +1599,7 @@ impl<T: Scalar> LeafSpec<T> {
         if adaptive {
             persist.proposal = Some(hctrl);
         }
-        persist.held = held.into_inner();
+        persist.held = held.into_inner().held;
         out.rhs_calls += w.nf() as u64;
         Ok(out)
     }
@@ -1671,6 +1680,27 @@ impl<T: Scalar> std::ops::Deref for Bound<'_, T> {
     }
 }
 
+/// The held tendencies of a leaf's frozen `every` entries over one
+/// invocation (spec/run-config.md §4.6, D145): `held` from the entry's last
+/// firing on an accepted step, and `pending` from a firing on the current
+/// step attempt, which becomes held only when that step is accepted, so a
+/// rejected attempt does not change what later steps hold.
+pub struct HeldFrozen {
+    pub held: Vec<Option<Vec<f64>>>,
+    pub pending: Vec<Option<Vec<f64>>>,
+}
+
+impl HeldFrozen {
+    /// The current attempt's step was accepted: its firings are now held.
+    pub fn commit(&mut self) {
+        for (h, p) in self.held.iter_mut().zip(self.pending.iter_mut()) {
+            if let Some(v) = p.take() {
+                *h = Some(v);
+            }
+        }
+    }
+}
+
 /// Whether some `phase + k·period`, `k ≥ 0`, lies in `[a, b)` (spec/run-config.md §4.9).
 pub fn fires_in(period: f64, phase: f64, a: f64, b: f64) -> bool {
     let k = ((a - phase) / period).ceil().max(0.0);
@@ -1701,25 +1731,23 @@ impl<T: Scalar> Bound<'_, T> {
     /// `u` (spec/run-config.md §4.6, D145); every right-hand side of the
     /// step then adds their sum. A no-op for a leaf without them. Call it
     /// after [`set_step`](Bound::set_step), before the step's first stage.
-    pub fn freeze(
-        &self,
-        u: &[T],
-        p: &[f64],
-        t: f64,
-        h: f64,
-        held: &RefCell<Vec<Option<Vec<f64>>>>,
-    ) {
+    pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<HeldFrozen>) {
         let leaf = self.leaf;
         if leaf.frozen.is_empty() {
             return;
         }
         let mut c = vec![T::zero(); u.len()];
-        let mut held = held.borrow_mut();
+        let mut hf = held.borrow_mut();
+        let HeldFrozen { held, pending } = &mut *hf;
         held.resize(leaf.frozen.len(), None);
+        // A new attempt: an earlier attempt's firings were not accepted.
+        pending.clear();
+        pending.resize(leaf.frozen.len(), None);
         for (k, op) in leaf.frozen.iter().enumerate() {
             let every = leaf.frozen_every.get(k).copied().flatten();
             // An every entry fires on a step [t, t + h) that contains a
-            // firing time, and on its first step (nothing is held yet).
+            // firing time, and on its first accepted step (nothing is held
+            // yet).
             let fires = match every {
                 None => true,
                 Some((period, phase)) => held[k].is_none() || fires_in(period, phase, t, t + h),
@@ -1728,7 +1756,7 @@ impl<T: Scalar> Bound<'_, T> {
                 let mut ck = vec![T::zero(); u.len()];
                 self.lift(&mut ck, u, true, &[], |o, uu, _| op.rhs(o, uu, p, t));
                 if every.is_some() {
-                    held[k] = Some(ck.iter().map(|x| x.to_f64()).collect());
+                    pending[k] = Some(ck.iter().map(|x| x.to_f64()).collect());
                 }
                 for (a, b) in c.iter_mut().zip(&ck) {
                     *a += *b;

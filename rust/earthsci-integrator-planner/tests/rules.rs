@@ -787,3 +787,63 @@ fn dae_initialize_two_operators() {
         json!({"dense_lu": {}})
     );
 }
+
+/// D144, §5.1.2 rule 2: an inline observed that a term keeps as a reference
+/// (one summand, inside a product) counts as the names its definition reads,
+/// so `Asm.rho · Asm.th_phys` with `Asm.th_phys = Rad.heat` is owned by
+/// `Rad`, not by the inline assembly.
+#[test]
+fn inline_reference_owned_through_its_definition() {
+    let p = |d: f64| json!({"type": "parameter", "default": d});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "inline_ref"},
+        "models": {
+            "Asm": {
+                "variables": {
+                    "T": {"type": "unknown", "default": 290.0},
+                    "rho": p(1.2), "rad_heat": p(0.0), "pbl_heat": p(0.0),
+                    "dT": {"type": "unknown"}, "th_phys": {"type": "unknown"}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["T"], "wrt": "t"}, "rhs": "dT"},
+                    {"lhs": "th_phys", "rhs": "rad_heat"},
+                    {"lhs": "dT", "rhs": {"op": "+", "args": [{"op": "*", "args": ["rho", "th_phys"]}, "pbl_heat"]}}
+                ]
+            },
+            "Rad": {
+                "variables": {"k": p(0.0002), "T_in": p(290.0), "heat": {"type": "unknown"}},
+                "equations": [{"lhs": "heat", "rhs": {"op": "*", "args": [-1, "k", {"op": "-", "args": ["T_in", 250]}]}}]
+            },
+            "Pbl": {
+                "variables": {"k": p(0.0001), "T_in": p(290.0), "heat": {"type": "unknown"}},
+                "equations": [{"lhs": "heat", "rhs": {"op": "*", "args": [-1, "k", {"op": "-", "args": ["T_in", 280]}]}}]
+            }
+        },
+        "coupling": [
+            {"type": "variable_map", "from": "Asm.T", "to": "Rad.T_in", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Asm.T", "to": "Pbl.T_in", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Rad.heat", "to": "Asm.rad_heat", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Pbl.heat", "to": "Asm.pbl_heat", "transform": "param_to_var"}
+        ],
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "inline": ["Asm"],
+        "operators": {
+            "radiation": {"select": {"components": "Rad"}},
+            "pbl": {"select": {"components": "Pbl"}}
+        },
+        "step": {"dt": 60},
+        "schedule": {"leaf": ["radiation", "pbl"], "alg": "ForwardEuler", "dt": "step"}
+    });
+    let planned = run("inline_reference_owner", Some(&model), rc).unwrap_or_else(|e| panic!("{e}"));
+    let owners: Vec<(String, Option<String>)> = planned
+        .terms
+        .iter()
+        .map(|t| (serde_json::to_string(&t.expr).unwrap(), t.owner.clone()))
+        .collect();
+    assert_eq!(owners.len(), 2, "{owners:?}");
+    assert_eq!(owners[0].1.as_deref(), Some("Rad"), "{owners:?}");
+    assert_eq!(owners[1].1.as_deref(), Some("Pbl"), "{owners:?}");
+}

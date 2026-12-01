@@ -174,6 +174,27 @@ impl<'a> Inliner<'a> {
         Ok(n)
     }
 
+    /// The names a term counts for §5.1.2 rule 2 (D144): an inline
+    /// observed it keeps as a reference (one that does not expand) counts
+    /// as the names its definition reads, transitively, so the term is
+    /// owned by the process the observed reads.
+    fn owner_names(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<String> = names.iter().cloned().collect();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if self.is_inline_observed(&n) {
+                stack.extend(self.info.names_in(&self.info.observed_defs[n.as_str()]));
+            } else {
+                out.insert(n);
+            }
+        }
+        out
+    }
+
     /// The first, in code-point order, of the inline observeds `e` reads
     /// anywhere that expand to two or more summands.
     fn carries(&mut self, e: &Expr) -> std::result::Result<Option<String>, NotLinear> {
@@ -439,6 +460,11 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                 });
             for (s, expr) in summands.enumerate() {
                 let names = info.names_in(&expr);
+                let owner_names = if info.inline.is_empty() {
+                    names.clone()
+                } else {
+                    inliner.owner_names(&names)
+                };
                 out.push(Term {
                     variable: variable.to_string(),
                     equation: i,
@@ -447,7 +473,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                     owner: owner_excluding(
                         variable,
                         &contribution.origins,
-                        &names,
+                        &owner_names,
                         &info.inline,
                         changed,
                     ),

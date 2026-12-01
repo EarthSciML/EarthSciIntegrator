@@ -115,6 +115,26 @@ function _inline_count(x::Inliner, o::String)
     return n
 end
 
+"""
+The names a term counts for §5.1.2 rule 2 (D144): an inline observed it keeps
+as a reference (one that does not expand) counts as the names its definition
+reads, transitively, so the term is owned by the process the observed reads.
+"""
+function _owner_refs(x::Inliner, refs)
+    out, seen, stack = Set{String}(), Set{String}(), String[String(n) for n in refs]
+    while !isempty(stack)
+        n = pop!(stack)
+        n in seen && continue
+        push!(seen, n)
+        if _is_inline_observed(x, n)
+            append!(stack, referenced_names(x.m, x.m.observed_defs[n]))
+        else
+            push!(out, n)
+        end
+    end
+    return sort!(collect(out))
+end
+
 """The first, in code-point order, of the inline observeds `e` reads anywhere that expand to two or more summands."""
 function _inline_carries(x::Inliner, e::ASTExpr)
     for n in sort!(collect(EarthSciAST.free_variables(e)))
@@ -254,7 +274,7 @@ function build_terms(m::PlanModel; inline::Vector{String} = String[])
                 push!(
                     terms, Term(
                         var, c - 1, s, t, contrib.origins, label,
-                        term_owner(m, var, contrib.origins, refs; inline, expanded = x.expanded),
+                        term_owner(m, var, contrib.origins, isempty(inline) ? refs : _owner_refs(x, refs); inline, expanded = x.expanded),
                         lifted, ei, refs, nothing, nothing
                     )
                 )

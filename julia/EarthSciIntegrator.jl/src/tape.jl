@@ -219,5 +219,13 @@ struct Checkpoint
     # A `dt_scope` `cell` or `shard` leaf's per-unit controller states and,
     # under `shard`, its composition (spec/partitioning.md §11), by leaf id.
     units::Dict{String, Any}
+    # The parameters the macro step that starts here runs with, when maps
+    # with parameter targets have changed them (D146); `nothing` otherwise.
+    p::Union{Nothing, Vector{Float64}}
+    # Each frozen `every` entry's held tendency (D145), by leaf id, in the
+    # order of the leaf's frozen operators.
+    frozen::Dict{String, Vector{Any}}
 end
+Checkpoint(index, t, u, controllers, units, p) = Checkpoint(index, t, u, controllers, units, p, Dict{String, Vector{Any}}())
+Checkpoint(index, t, u, controllers, units) = Checkpoint(index, t, u, controllers, units, nothing)
 Checkpoint(index, t, u, controllers) = Checkpoint(index, t, u, controllers, Dict{String, Any}())

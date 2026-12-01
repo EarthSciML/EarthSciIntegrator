@@ -22,6 +22,12 @@ using Test
         k = c * u
     end
     @test only(run.outputs[end][2]) ≈ u atol = 1.0e-14
+    # Each checkpoint holds the parameters its macro step runs with, so a
+    # macro step reruns from its checkpoint alone.
+    for k in 0:7
+        ur, = MP.rerun_macro(run, k)
+        @test ur == run.checkpoints[k + 2].u
+    end
     # The run's own parameters are unchanged, and a second run repeats the first.
     @test run.p == p0
     u1 = copy(run.outputs[end][2])

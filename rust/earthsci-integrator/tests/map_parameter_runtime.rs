@@ -28,13 +28,22 @@ fn lagged_parameter_follows_the_map() {
     let p0 = spec.problem.p.clone();
     let run = spec.forward(&spec.u0(), &p0).unwrap();
     let got = run.outputs.last().unwrap().1[dofs["Box.u"][0]];
+    let ik = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Box.k_prev")
+        .expect("Box.k_prev");
     // a = 0.5, c = 2, k_prev(0) = 1, Δ = 0.25 over [0, 2].
     let (a, c, h) = (0.5, 2.0, 0.25);
     let (mut u, mut k) = (1.0f64, 1.0f64);
-    for _ in 0..8 {
+    for i in 0..8 {
+        // Each checkpoint holds the parameters its macro step runs with.
+        assert_eq!(run.checkpoints[i].p[ik], k, "checkpoint {i}");
         u += h * (a - k * u);
         k = c * u;
     }
+    assert_eq!(run.checkpoints[8].p[ik], k);
     assert!((got - u).abs() <= 1e-14, "u {got} vs {u}");
     // The caller's parameters are unchanged, and a second run repeats the first.
     assert_eq!(spec.problem.p, p0);

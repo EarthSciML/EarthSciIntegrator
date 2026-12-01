@@ -566,8 +566,10 @@ mutable struct FrozenTendency{S} <: AbstractOperator
     c::Vector{Float64}                               # their sum at the current step's start
     structure::Structure
     every::Vector{Union{Nothing, Tuple{Float64, Float64}}}  # per operator: (period, phase) of a held entry
-    held::Vector{Any}                                # per operator: (t, tendency) at its last firing, shared across invocations
+    held::Vector{Any}                                # per operator: (t, tendency) at its last firing on an accepted step, shared across invocations
+    pending::Vector{Any}                             # per operator: (t, tendency) of a firing on the current attempt, held once it is accepted
 end
+FrozenTendency(inner, c, st, every, held) = FrozenTendency(inner, c, st, every, held, Any[nothing for _ in inner.ops])
 FrozenTendency(inner, c, st) = FrozenTendency(inner, c, st, Union{Nothing, Tuple{Float64, Float64}}[nothing for _ in inner.ops], Any[nothing for _ in inner.ops])
 opname(::FrozenTendency) = "frozen"
 structure(f::FrozenTendency) = f.structure
@@ -579,7 +581,7 @@ jvp_u!(f::FrozenTendency, out, u, p, t, v) = out
 jac!(f::FrozenTendency, out, u, p, t) = out
 ft!(f::FrozenTendency, out, u, p, t) = out
 with_background(f::FrozenTendency, u) =
-    FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure, f.every, f.held)
+    FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure, f.every, f.held, f.pending)
 
 """Whether some `phase + k·period`, `k ≥ 0`, lies in `[a, b)` (spec/run-config.md §4.9)."""
 function fires_in(period, phase, a, b)
@@ -591,15 +593,19 @@ end
 """
 `freeze!(ops, u, p, t, h)`: evaluate the frozen sums among `ops` at the step's
 start state (D145). An `every` entry is re-evaluated on a step `[t, t + h)` that
-contains a firing time, on the first step of a run, and held otherwise.
+contains a firing time, on the first accepted step of a run, and held otherwise.
+A firing's tendency is pending until the step is accepted
+([`commit_frozen!`](@ref)), so a rejected attempt does not change what later
+steps hold.
 """
 function freeze!(f::FrozenTendency, u, p, t, h)
     fill!(f.c, 0.0)
+    fill!(f.pending, nothing)
     for (k, op) in enumerate(f.inner.ops)
         ev, hk = f.every[k], f.held[k]
         if ev === nothing || hk === nothing || t < hk[1] || fires_in(ev[1], ev[2], t, t + h)
             ck = rhs!(op, zeros(length(f.c)), u, p, t)
-            ev === nothing || (f.held[k] = (t, ck))
+            ev === nothing || (f.pending[k] = (t, ck))
             f.c .+= ck
         else
             f.c .+= hk[2]
@@ -608,6 +614,18 @@ function freeze!(f::FrozenTendency, u, p, t, h)
     return nothing
 end
 freeze!(s::OperatorSum, u, p, t, h) = (foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops); nothing)
+
+"""
+`commit_frozen!(ops)`: the step whose attempt [`freeze!`](@ref) last prepared
+was accepted, so its firings become the held tendencies (D145).
+"""
+function commit_frozen!(f::FrozenTendency)
+    for k in eachindex(f.pending)
+        f.pending[k] === nothing || (f.held[k] = f.pending[k]; f.pending[k] = nothing)
+    end
+    return nothing
+end
+commit_frozen!(s::OperatorSum) = (foreach(op -> op isa FrozenTendency && commit_frozen!(op), s.ops); nothing)
 has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
 
 function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
@@ -638,8 +656,12 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
                 get(e, "hold", nothing) == "tendency" ||
                     throw(ConfigError("leaf $id: a frozen entry with every holds its tendency (hold \"tendency\")"))
                 haskey(e, "period") || throw(ConfigError("leaf $id: a frozen every entry needs a period"))
-                push!(fevery, (parse_duration(e["period"], prob, "leaf $id: frozen period"),
-                               haskey(e, "phase") ? parse_duration(e["phase"], prob, "leaf $id: frozen phase") : 0.0))
+                push!(
+                    fevery, (
+                        parse_duration(e["period"], prob, "leaf $id: frozen period"),
+                        haskey(e, "phase") ? parse_duration(e["phase"], prob, "leaf $id: frozen phase") : 0.0,
+                    )
+                )
                 e = e["every"]
             elseif e isa AbstractString
                 push!(fevery, nothing)
@@ -759,7 +781,9 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # operator-interface.md §3: `jac` from the operators whose Jacobian the method
         # forms (all of them, except IMEX Euler's explicit part and every operator of
         # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
-        jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : ops
+        # The frozen sum is a constant of the step, so its Jacobian is zero
+        # and no method differentiates it (D145).
+        jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : filter(op -> !(op isa FrozenTendency), ops)
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops

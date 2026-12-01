@@ -344,6 +344,10 @@ function build_run(
             n isa LeafNode && n.scope !== nothing && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
             )
+            # The frozen sum depends on each step's start state; its adjoint
+            # is not implemented (D145).
+            n isa LeafNode && has_frozen(n.ops) &&
+                throw(UnsupportedError("leaf $(n.id) has frozen operators, whose adjoint is not implemented (D145)"))
         end
         # The reverse of a leaf that advances part of the model state carries
         # the other states' cotangents through unchanged, which is exact when
@@ -534,6 +538,30 @@ end
 
 _params(run::Run, ::ForwardMode) = run.pcur === nothing ? run.p : run.pcur
 _params(run::Run, m::ReplayMode) = m.p
+"""The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
+_pcopy(run::Run) = run.pcur === nothing ? nothing : copy(run.pcur)
+
+"""Each leaf's held frozen tendencies (D145), by leaf id, for a checkpoint."""
+function frozen_checkpoint(run::Run)
+    out = Dict{String, Vector{Any}}()
+    for (id, l) in run.leaves
+        fs = [f for f in l.ops.ops if f isa FrozenTendency]
+        isempty(fs) || (out[id] = Any[copy(f.held) for f in fs])
+    end
+    return out
+end
+
+"""Puts back the held frozen tendencies of [`frozen_checkpoint`](@ref)."""
+function restore_frozen!(run::Run, saved)
+    for (id, hs) in saved
+        fs = [f for f in run.leaves[id].ops.ops if f isa FrozenTendency]
+        for (f, h) in zip(fs, hs)
+            copyto!(f.held, h)
+            fill!(f.pending, nothing)
+        end
+    end
+    return nothing
+end
 
 struct RunFailure <: Exception
     retcode::String
@@ -810,7 +838,7 @@ function forward!(run::Run)
                     # step.after (D138): the leading solve nodes run first,
                     # at ta, and the limits are evaluated on their result.
                     push!(run.every_at, copy(run.every_last))
-                    push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+                    push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
                     n0 = length(run.tape.records)
                     for c in run.root.children[1:lead]
@@ -818,7 +846,8 @@ function forward!(run::Run)
                     end
                 end
                 τ = next_stop(run.tstops, ta)
-                h, reason, isstop = limit_step(run.prob, run.limits, u, run.p, ta, τ, "tstop")
+                # The parameters as maps have left them (D146), as Rust's limits read.
+                h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
                 push!(run.bounds, isstop ? τ : ta + h)
                 push!(run.reasons, reason)
                 if lead > 0
@@ -834,7 +863,7 @@ function forward!(run::Run)
             ta, tb = run.bounds[k + 1], run.bounds[k + 2]
             if lead == 0
                 push!(run.every_at, copy(run.every_last))
-                push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+                push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                 ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
@@ -847,7 +876,7 @@ function forward!(run::Run)
             tb in run.output_times && push!(run.outputs, (tb, copy(u)))
         end
         K = length(run.bounds) - 1
-        push!(run.checkpoints, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+        push!(run.checkpoints, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
         run.retcode = "Success"
     catch e
         e isa RunFailure || rethrow()
@@ -908,9 +937,17 @@ function rerun_macro(run::Run, k::Integer)
     for (id, saved) in cp.units
         restore!(run.leaves[id].scope, saved)
     end
+    # The parameters as maps had left them at the checkpoint (D146), and the
+    # held frozen tendencies (D145).
+    pend = run.pcur
+    run.pcur = cp.p === nothing ? nothing : copy(cp.p)
+    fend = frozen_checkpoint(run)
+    restore_frozen!(run, cp.frozen)
     u = try
         advance!(run, ctx, run.root, copy(cp.u), ta, tb)
     finally
+        run.pcur = pend
+        restore_frozen!(run, fend)
         for (id, saved) in held
             restore!(run.leaves[id].scope, saved)
         end

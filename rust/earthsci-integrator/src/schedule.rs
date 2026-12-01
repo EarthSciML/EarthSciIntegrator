@@ -2613,6 +2613,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
+                p: p.to_vec(),
                 every: HashMap::new(),
             }],
             accepted: 0,
@@ -2727,6 +2728,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: tb,
                 u: u.clone(),
                 leaves: persist.clone(),
+                p: pcur.clone(),
                 every: every_last.clone(),
             });
             if self

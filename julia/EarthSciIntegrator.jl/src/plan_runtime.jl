@@ -951,8 +951,10 @@ function plan_problem(
             ptargets = Tuple{Int, Int}[(k, findfirst(==(x), pnames)) for (k, x) in enumerate(targets) if x in pnames]
             tdofs = [x in pnames ? Int[] : state_dofs(L, [x]) for x in targets]
             for (x, ds, fd) in zip(targets, tdofs, ev.fdofs)
-                x in pnames && (length(fd) == 1 ||
-                    throw(ConfigError("map operator '$n': its parameter target $x is scalar, its source has $(length(fd)) elements")); true) && continue
+                x in pnames && (
+                    length(fd) == 1 ||
+                        throw(ConfigError("map operator '$n': its parameter target $x is scalar, its source has $(length(fd)) elements")); true
+                ) && continue
                 length(ds) == length(fd) ||
                     throw(ConfigError("map operator '$n': target $x has $(length(ds)) elements, its source $(length(fd))"))
             end
