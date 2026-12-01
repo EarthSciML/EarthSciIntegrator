@@ -143,7 +143,8 @@ spec/run-config.md §5, "The step under limits, exactly": the smallest limit at
 `(u, p, t)` (entries in written order, `<`), floored at the resolution, against
 `τ − t`; the reason is the smallest entry's (its name, or `"max"`), or `tail`
 (`"tstop"`, or `"remaining"` for a subcycle) when `τ` is closer; then the stop
-rule of spec/methods.md §10. A NaN limit is `DtNaN`, a non-positive one
+rule of spec/methods.md §10. A NaN limit is `DtNaN`; a non-positive one, or a
+step that is not a stop and does not advance `t` (`t + h == t`), is
 `DtLessThanMin` (spec/methods.md §12).
 """
 function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float64, tail::String)
@@ -163,6 +164,9 @@ function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float6
     end
     h, reason = best <= τ - t ? (best, src) : (τ - t, tail)
     h, isstop = stop_rule(t, h, τ)
+    # A step too small to move the clock at `t` would never advance it.
+    !isstop && t + h == t &&
+        throw(RunFailure("DtLessThanMin", "step limit $reason gives h = $h, which does not advance t = $t"))
     return h, reason, isstop
 end
 

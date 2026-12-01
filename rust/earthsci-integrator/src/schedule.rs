@@ -180,7 +180,8 @@ impl LimitSpec {
     /// floored at the resolution, against `tau − t`; its reason (the
     /// observed's name, or `max`), or `tail` when `tau` is closer; then the
     /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
-    /// NaN limit is `DtNaN`, a non-positive one `DtLessThanMin`.
+    /// NaN limit is `DtNaN`; a non-positive one, or a step that is not a
+    /// stop and does not advance `t` (`t + h == t`), is `DtLessThanMin`.
     pub fn step<T: Scalar>(
         &self,
         u: &[T],
@@ -228,6 +229,12 @@ impl LimitSpec {
             (tau - t, tail.to_string())
         };
         let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
+        // A step too small to move the clock at `t` would never advance it.
+        if !isstop && t + h == t {
+            return Err(Error::Run(format!(
+                "DtLessThanMin: step limit {reason} gives h = {h}, which does not advance t = {t}"
+            )));
+        }
         Ok((h, reason, isstop))
     }
 }
@@ -1529,6 +1536,37 @@ impl<'a, T: Scalar> Exec<'a, T> {
         }
     }
 
+    /// Under replay, the subcycle record at `path` must be this
+    /// invocation's, with the same number of substeps `n` (spec/tape.md §3).
+    fn check_subcycle(
+        &self,
+        path: &str,
+        t0: f64,
+        delta: f64,
+        n: usize,
+        whose: &str,
+    ) -> Result<(), Error> {
+        match self.recorded(path)? {
+            None => Ok(()),
+            Some(TapeRecord::Subcycle { t, dt, n: nrec, .. }) => {
+                if t.to_bits() != t0.to_bits() || dt.to_bits() != delta.to_bits() {
+                    return Err(Error::Run(format!(
+                        "replay: {path} was recorded at t = {t:?}, dt = {dt:?}, invoked at t = {t0:?}, dt = {delta:?}"
+                    )));
+                }
+                if *nrec != n {
+                    return Err(Error::Run(format!(
+                        "replay: subcycle {path}: tape has {nrec} substeps, {whose} {n}"
+                    )));
+                }
+                Ok(())
+            }
+            Some(_) => Err(Error::Run(format!(
+                "replay: {path} is not a subcycle record"
+            ))),
+        }
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -1880,6 +1918,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     a = b;
                     n += 1;
                 }
+                self.check_subcycle(&path, t0, delta, n, "the replay")?;
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -1900,6 +1939,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     };
                     self.exec(child, u, a, b, false)?;
                 }
+                self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -2485,6 +2525,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
+                every: HashMap::new(),
             }],
             accepted: 0,
             rejected: 0,
@@ -2588,6 +2629,7 @@ impl<T: Scalar> RunSpec<T> {
                 t: tb,
                 u: u.clone(),
                 leaves: persist.clone(),
+                every: every_last.clone(),
             });
             if self
                 .output_times
@@ -2612,8 +2654,10 @@ impl<T: Scalar> RunSpec<T> {
         Ok(out)
     }
 
-    /// Runs macro step `k` over `[t0, t1]`, from `u` and `persist`.
-    /// Returns the tape records of its invocations, the states at interior
+    /// Runs macro step `k` over `[t0, t1]`, from `u`, `persist` and
+    /// `every` (the last firing of each `every` node, as in the checkpoint
+    /// that starts the macro step; updated to the next one's). Returns
+    /// the tape records of its invocations, the states at interior
     /// output times, the right-hand-side count and the integral term's
     /// increment; with `adj`, records what the reverse pass needs.
     #[allow(clippy::too_many_arguments)]
@@ -2628,8 +2672,20 @@ impl<T: Scalar> RunSpec<T> {
         delta: f64,
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
+        every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false, None, None)
+        self.macro_step_with(
+            k,
+            u,
+            persist,
+            p,
+            (t0, t1, delta),
+            replay,
+            adj,
+            false,
+            Some(every),
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

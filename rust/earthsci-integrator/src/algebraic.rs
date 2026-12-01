@@ -672,7 +672,12 @@ impl SolveMethod {
                             "solve: recover underrelax_frozen {name} is not a picard.freeze observed"
                         ))
                     })?;
-                    v.push((i, w.as_f64().unwrap_or(1.0)));
+                    let w = w.as_f64().filter(|w| *w > 0.0 && *w < 1.0).ok_or_else(|| {
+                        Error::Config(format!(
+                            "solve: recover underrelax_frozen {name}: factor {w} is not a number strictly between 0 and 1"
+                        ))
+                    })?;
+                    v.push((i, w));
                 }
                 recover.push(Recover::UnderrelaxFrozen(v));
             } else if let Some(p) = a.get("scale_param").and_then(Value::as_str) {
@@ -722,11 +727,18 @@ impl SolveMethod {
                 .and_then(|c| c.get("norm"))
                 .filter(|n| n.is_object())
                 .map(|n| {
-                    (
-                        n["stride"].as_u64().unwrap_or(1) as usize,
-                        n["count"].as_u64().unwrap_or(1) as usize,
-                    )
-                }),
+                    // stride and count are written by the planner
+                    // (spec/plan.md §7.1); they are not defaulted.
+                    let pos = |k: &str| {
+                        n[k].as_u64().filter(|&v| v >= 1).map(|v| v as usize).ok_or_else(|| {
+                            Error::Config(format!(
+                                "solve: converged.norm {n}: {k} is missing or not a positive integer (the planner writes it)"
+                            ))
+                        })
+                    };
+                    Ok::<_, Error>((pos("stride")?, pos("count")?))
+                })
+                .transpose()?,
             maxiter: m.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),

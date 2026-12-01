@@ -799,7 +799,19 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
         let t1 = fwd.checkpoints[k + 1].t;
         let mut u = cp.u.clone();
         let mut persist = cp.leaves.clone();
-        let recs = match spec.macro_step(k, &mut u, &mut persist, p, t0, t1, delta, None, None) {
+        let mut every = cp.every.clone();
+        let recs = match spec.macro_step(
+            k,
+            &mut u,
+            &mut persist,
+            p,
+            t0,
+            t1,
+            delta,
+            None,
+            None,
+            &mut every,
+        ) {
             Ok(mo) => mo.records,
             Err(e) => return Outcome::Fail(format!("controller-on replay of macro step {k}: {e}")),
         };
@@ -815,6 +827,7 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             t: t1,
             u,
             leaves: persist,
+            every,
         };
         if !next.bitwise_eq(&fwd.checkpoints[k + 1]) {
             return Outcome::Fail(format!(
