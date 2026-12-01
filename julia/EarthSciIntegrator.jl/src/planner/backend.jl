@@ -852,9 +852,9 @@ function gershgorin_bound(b::DiffBackend, ctx, op::PlanOperator)
     rows = state_dofs(layout!(b, ctx), op.writes)
     ρ = maximum(
         (
-                hold!(b, ctx, op, u, t, sample_forcing(b, ctx, s));
-                gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows)
-            ) for (s, (t, u)) in enumerate(samples!(b, ctx))
+            hold!(b, ctx, op, u, t, sample_forcing(b, ctx, s));
+            gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows)
+        ) for (s, (t, u)) in enumerate(samples!(b, ctx))
     )
     get!(b.report, "gershgorin", Dict{String, Any}())[op.name] = ρ
     return ρ
