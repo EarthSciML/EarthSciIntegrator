@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "D146: the decay leaf (ForwardEuler, one step per macro step), then the map k_prev <- k_now at the macro step's end. The scalar leaf names dt_scope global: a leaf whose states are all scalars defaults to cell, which the Rust lane compile refuses (a known gap, M4b notes).",
+  "description": "D146: the decay leaf (ForwardEuler, one step per macro step), then the map k_prev <- k_now at the macro step's end. Its dt_scope is left to the default, which for a leaf of scalars is global (D147).",
   "model": "model.esm",
   "operators": {
     "decay": {
@@ -22,10 +22,7 @@
       {
         "leaf": "decay",
         "alg": "ForwardEuler",
-        "dt": "step",
-        "control": {
-          "dt_scope": "global"
-        }
+        "dt": "step"
       },
       {
         "map": "lag"

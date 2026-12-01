@@ -1216,6 +1216,9 @@ impl Planned {
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
             lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
+            has_cells: crate::settings::leaf_states(n, &self.operators)
+                .iter()
+                .any(|x| self.model.shapes.get(x).is_some_and(|sh| !sh.is_empty())),
             imex_implicit_columns: n.value.get("alg").and_then(Value::as_str) == Some("IMEXEuler")
                 && n.value
                     .get("imex")
