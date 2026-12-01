@@ -127,8 +127,7 @@ _inline_expand(x::Inliner, e::ASTExpr) = reduce(vcat, (_inline_summand(x, s) for
 
 """A copy of the operator node `e` with argument `k` replaced by `t`."""
 function _with_arg(e::OpExpr, k::Int, t::ASTExpr)
-    c = OpExpr((getfield(e, f) for f in fieldnames(OpExpr))...)
-    c.args = copy(e.args)
+    c = deepcopy(e)
     c.args[k] = t
     return c
 end
