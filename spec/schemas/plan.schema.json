@@ -21,7 +21,12 @@
       "type": "object",
       "minProperties": 1,
       "propertyNames": {"$ref": "run-config.schema.json#/$defs/operatorName"},
-      "additionalProperties": {"oneOf": [{"$ref": "#/$defs/operatorPlan"}, {"$ref": "#/$defs/mapOperatorPlan"}]}
+      "additionalProperties": {
+        "description": "A map operator (kind map) or any other; chosen by kind, so a defect is reported against its own kind's schema only.",
+        "if": {"required": ["kind"], "properties": {"kind": {"const": "map"}}},
+        "then": {"$ref": "#/$defs/mapOperatorPlan"},
+        "else": {"$ref": "#/$defs/operatorPlan"}
+      }
     },
     "forcing": {
       "description": "The model's used data-fed parameters (read by an operator or an ic equation), by flattened name (spec/plan.md §3, §4.1, D87). Present only when the model has one; a data-fed parameter nothing reads is not listed. The runtime supplies their values; the plan records what feeds each one, not where the data is.",
