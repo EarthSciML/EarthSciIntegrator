@@ -1159,6 +1159,7 @@ pub fn band_field(k: usize) -> String {
 /// The band Jacobian at `(u, t)` with the forcing `forcing` from the
 /// Jacobian document's program: band `k`'s field `JacobianEval.J_k`
 /// scattered by [`band_scatter`] and summed.
+#[allow(clippy::too_many_arguments)]
 pub fn band_jacobian(
     jac: &Program,
     dofs: &Dofs,
@@ -1230,88 +1231,6 @@ pub fn time_derivative(
         }
         out
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The check values of spec/plan.md §5.5.1, the forcing stream's
-    /// included.
-    #[test]
-    fn splitmix_check_values() {
-        let r = |s: u64, n: u64| splitmix((s << 32) + n);
-        assert_eq!(r(1, 0), 0.766301757339086);
-        assert_eq!(r(1, 1), 0.12603102042098713);
-        assert_eq!(r(2, 0), 0.905065227878185);
-        assert_eq!(r(3, 2), 0.03750424614895098);
-        assert_eq!(r(4, 0), 0.5689035232967019);
-        assert_eq!(r(4, 1), 0.4280676132950757);
-        assert_eq!(r(5, 0), 0.7116989708490432);
-        assert_eq!(r(6, 2), 0.7714896152704298);
-    }
-
-    /// A column index holding an operator reference (a subscript
-    /// `T[model_layer_index(L)]`, esm-jacobian-spec §3.6) is evaluated as a
-    /// call of the definition in the band's registry, never expanded; with
-    /// no registry to resolve it the band has no points.
-    #[test]
-    fn column_index_reference_is_called() {
-        let band = serde_json::json!({
-            "row": "a", "col": "T", "rows": [[1, 5]], "row_idx": ["L"],
-            "col_idx": [{"op": "apply_operator", "args": [], "name": "model_layer_index",
-                         "bindings": {"L": "L"}}],
-            "coef": 0
-        });
-        let en = earthsci_astdiff::parse_band(&band).unwrap();
-        let defs = [(
-            "model_layer_index".to_string(),
-            serde_json::json!({"params": ["L"], "body": {"op": "min", "args": ["L", 3]}}),
-        )];
-        let ops = OperatorRegistry::from_json(defs.iter().map(|(k, v)| (k, v)));
-        let mut cols = Vec::new();
-        band_points(&en, &ops, &mut |cell, _, col| cols.push((cell[0], col[0]))).unwrap();
-        assert_eq!(cols, [(1, 1), (2, 2), (3, 3), (4, 3), (5, 3)]);
-        assert!(band_points(&en, &OperatorRegistry::default(), &mut |_, _, _| ()).is_err());
-    }
-
-    #[test]
-    fn sampled_states() {
-        let s = samples(&[2.0, 0.0], 10.0, 30.0);
-        assert_eq!(
-            s.iter().map(|x| x.t).collect::<Vec<_>>(),
-            [15.0, 20.0, 25.0]
-        );
-        // b_n = u_0[n], or 1 where u_0[n] is 0.
-        assert_eq!(s[0].u[0], 2.0 * (0.5 + 0.766301757339086));
-        assert_eq!(s[0].u[1], 0.5 + 0.12603102042098713);
-    }
-
-    #[test]
-    fn column_major_cells() {
-        assert_eq!(
-            cells(&[(1, 2), (3, 4)]),
-            [vec![1, 3], vec![2, 3], vec![1, 4], vec![2, 4]]
-        );
-        assert!(cells(&[(2, 1)]).is_empty());
-        let dofs = Dofs {
-            states: [
-                ("A".to_string(), (0, vec![])),
-                ("B".to_string(), (1, vec![2, 3])),
-            ]
-            .into(),
-            n: 7,
-        };
-        assert_eq!(dofs.dof("A", &[]), Some(0));
-        assert_eq!(dofs.dof("B", &[2, 1]), Some(2));
-        assert_eq!(dofs.dof("B", &[1, 2]), Some(3));
-        assert_eq!(dofs.dof("B", &[3, 1]), None);
-        assert_eq!(
-            dofs.element_names(),
-            ["A", "B[1,1]", "B[2,1]", "B[1,2]", "B[2,2]", "B[1,3]", "B[2,3]"]
-        );
-        assert_eq!(dofs.owners(), ["A", "B", "B", "B", "B", "B", "B"]);
-    }
 }
 
 /// A held operator's held-values document (spec/plan.md §5.4.1, §6.9),
@@ -1399,4 +1318,86 @@ pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, 
         .zip(values)
         .map(|(&o, v)| (o, v.as_slice()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check values of spec/plan.md §5.5.1, the forcing stream's
+    /// included.
+    #[test]
+    fn splitmix_check_values() {
+        let r = |s: u64, n: u64| splitmix((s << 32) + n);
+        assert_eq!(r(1, 0), 0.766301757339086);
+        assert_eq!(r(1, 1), 0.12603102042098713);
+        assert_eq!(r(2, 0), 0.905065227878185);
+        assert_eq!(r(3, 2), 0.03750424614895098);
+        assert_eq!(r(4, 0), 0.5689035232967019);
+        assert_eq!(r(4, 1), 0.4280676132950757);
+        assert_eq!(r(5, 0), 0.7116989708490432);
+        assert_eq!(r(6, 2), 0.7714896152704298);
+    }
+
+    /// A column index holding an operator reference (a subscript
+    /// `T[model_layer_index(L)]`, esm-jacobian-spec §3.6) is evaluated as a
+    /// call of the definition in the band's registry, never expanded; with
+    /// no registry to resolve it the band has no points.
+    #[test]
+    fn column_index_reference_is_called() {
+        let band = serde_json::json!({
+            "row": "a", "col": "T", "rows": [[1, 5]], "row_idx": ["L"],
+            "col_idx": [{"op": "apply_operator", "args": [], "name": "model_layer_index",
+                         "bindings": {"L": "L"}}],
+            "coef": 0
+        });
+        let en = earthsci_astdiff::parse_band(&band).unwrap();
+        let defs = [(
+            "model_layer_index".to_string(),
+            serde_json::json!({"params": ["L"], "body": {"op": "min", "args": ["L", 3]}}),
+        )];
+        let ops = OperatorRegistry::from_json(defs.iter().map(|(k, v)| (k, v)));
+        let mut cols = Vec::new();
+        band_points(&en, &ops, &mut |cell, _, col| cols.push((cell[0], col[0]))).unwrap();
+        assert_eq!(cols, [(1, 1), (2, 2), (3, 3), (4, 3), (5, 3)]);
+        assert!(band_points(&en, &OperatorRegistry::default(), &mut |_, _, _| ()).is_err());
+    }
+
+    #[test]
+    fn sampled_states() {
+        let s = samples(&[2.0, 0.0], 10.0, 30.0);
+        assert_eq!(
+            s.iter().map(|x| x.t).collect::<Vec<_>>(),
+            [15.0, 20.0, 25.0]
+        );
+        // b_n = u_0[n], or 1 where u_0[n] is 0.
+        assert_eq!(s[0].u[0], 2.0 * (0.5 + 0.766301757339086));
+        assert_eq!(s[0].u[1], 0.5 + 0.12603102042098713);
+    }
+
+    #[test]
+    fn column_major_cells() {
+        assert_eq!(
+            cells(&[(1, 2), (3, 4)]),
+            [vec![1, 3], vec![2, 3], vec![1, 4], vec![2, 4]]
+        );
+        assert!(cells(&[(2, 1)]).is_empty());
+        let dofs = Dofs {
+            states: [
+                ("A".to_string(), (0, vec![])),
+                ("B".to_string(), (1, vec![2, 3])),
+            ]
+            .into(),
+            n: 7,
+        };
+        assert_eq!(dofs.dof("A", &[]), Some(0));
+        assert_eq!(dofs.dof("B", &[2, 1]), Some(2));
+        assert_eq!(dofs.dof("B", &[1, 2]), Some(3));
+        assert_eq!(dofs.dof("B", &[3, 1]), None);
+        assert_eq!(
+            dofs.element_names(),
+            ["A", "B[1,1]", "B[2,1]", "B[1,2]", "B[2,2]", "B[1,3]", "B[2,3]"]
+        );
+        assert_eq!(dofs.owners(), ["A", "B", "B", "B", "B", "B", "B"]);
+    }
 }
