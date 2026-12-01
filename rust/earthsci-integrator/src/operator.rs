@@ -61,13 +61,32 @@ pub fn add_restricted<T: crate::Scalar>(
                 }
             }
         }
-        MatrixStorage::Banded { .. } => {
-            let n = d.len();
-            for b in 0..n {
-                for a in 0..n {
-                    let v = m.get(d[a], d[b]);
-                    if v != T::zero() {
-                        out.add(a, b, v);
+        MatrixStorage::Banded { layout, .. } => {
+            // Only each column's band: O(N·(kl + ku + 1)) reads, not N².
+            let Structure::Column {
+                ncols,
+                n,
+                nv,
+                stride,
+                kl,
+                ku,
+            } = *layout
+            else {
+                unreachable!("banded storage has a column layout")
+            };
+            let mloc = n * nv;
+            let dof = |col, l| {
+                earthsci_integrator_solvers::linalg::column_dof(ncols, n, nv, stride, col, l)
+            };
+            for col in 0..ncols {
+                for c in 0..mloc {
+                    let b = dof(col, c);
+                    for r in c.saturating_sub(ku)..(c + kl + 1).min(mloc) {
+                        let a = dof(col, r);
+                        let v = m.get(d[a], d[b]);
+                        if v != T::zero() {
+                            out.add(a, b, v);
+                        }
                     }
                 }
             }
@@ -221,6 +240,17 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+
+    /// The switching surfaces of `f_k` (spec/methods.md §16): the
+    /// plan-wide index `K` of each, ascending. Their shifts are read from
+    /// `p[n + K]`, `n` the plan's number of parameters, and are 0 when `p`
+    /// is shorter. Empty for an operator without any.
+    fn switches(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// `out[K] = g_K(u, p, t)` for each of its switching surfaces `K`
+    /// (spec/methods.md §16.2); `out` is long enough for every one.
+    fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}
 
     /// `out += f_k(u, p, t)`.
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);

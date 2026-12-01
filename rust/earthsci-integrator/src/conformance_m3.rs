@@ -323,8 +323,20 @@ pub fn resume_and_concurrent_runs(
         let t1 = fwd.checkpoints[k + 1].t;
         let mut u = cp.u.clone();
         let mut persist = cp.leaves.clone();
+        let mut every = cp.every.clone();
         let recs = spec
-            .macro_step(k, &mut u, &mut persist, &p, t0, t1, delta, None, None)
+            .macro_step(
+                k,
+                &mut u,
+                &mut persist,
+                &p,
+                t0,
+                t1,
+                delta,
+                None,
+                None,
+                &mut every,
+            )
             .map_err(|e| format!("resumed macro step {k}: {e}"))?
             .records;
         let seg = fwd.tape.macro_segment(k);
@@ -337,6 +349,7 @@ pub fn resume_and_concurrent_runs(
             t: t1,
             u,
             leaves: persist,
+            every,
         };
         if !next.bitwise_eq(&fwd.checkpoints[k + 1]) {
             return Err(format!(

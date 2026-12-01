@@ -177,9 +177,15 @@ fn limits_after_solve() {
     assert_eq!(m.len(), 8, "{m:?}");
     for (k, (_, dt, reason)) in m.iter().enumerate() {
         if k < 7 {
-            assert!((dt - 0.14).abs() < 1e-12 && reason == "Box.lim", "{k}: {dt} {reason}");
+            assert!(
+                (dt - 0.14).abs() < 1e-12 && reason == "Box.lim",
+                "{k}: {dt} {reason}"
+            );
         } else {
-            assert!((dt - 0.02).abs() < 1e-12 && reason == "tstop", "{k}: {dt} {reason}");
+            assert!(
+                (dt - 0.02).abs() < 1e-12 && reason == "tstop",
+                "{k}: {dt} {reason}"
+            );
         }
     }
     // The solve's record carries its macro step's Δ.

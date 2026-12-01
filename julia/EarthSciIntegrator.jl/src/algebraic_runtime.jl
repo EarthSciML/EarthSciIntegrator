@@ -286,7 +286,18 @@ function SolveMethod(m::AbstractDict, id)
 end
 
 """`converged.norm` as the plan resolves it (spec/plan.md §7.1, D137): `nothing` for `l2`, else `(stride, count)`."""
-_rel_norm(nm) = nm isa AbstractDict ? (Int(nm["stride"]), Int(nm["count"])) : nothing
+# `stride` and `count` are written by the planner (spec/plan.md §7.1); they are
+# not defaulted.
+function _rel_norm(nm)
+    nm isa AbstractDict || return nothing
+    pos(k) = begin
+        v = get(nm, k, nothing)
+        v isa Integer && v >= 1 ||
+            throw(ConfigError("solve: converged.norm $nm: $k is missing or not a positive integer (the planner writes it)"))
+        Int(v)
+    end
+    return (pos("stride"), pos("count"))
+end
 
 """`ptc.growth`: a number, or `Inf` for "uncapped" (switched evolution relaxation, D125)."""
 _growth(g) = g == "uncapped" ? Inf : Float64(g)
@@ -900,6 +911,8 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
             for (o, w) in a["underrelax_frozen"]
                 i = findfirst(==(String(o)), names)
                 i === nothing && throw(ConfigError("solve: recover underrelax_frozen $o is not a frozen observed"))
+                w isa Real && 0 < w < 1 ||
+                    throw(ConfigError("solve: recover underrelax_frozen $o: factor $w is not a number strictly between 0 and 1"))
                 push!(fr, (i, Float64(w)))
             end
             push!(actions, "underrelax_frozen")

@@ -400,6 +400,40 @@
       }
     },
     {
+      "name": "observed_document",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "observed_document",
+        "rust": "earthsci_integrator_planner::numeric::observed_document"
+      }
+    },
+    {
+      "name": "observed_program",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "julia": "ObservedDocument",
+        "rust": "earthsci_integrator_planner::numeric::Program"
+      }
+    },
+    {
+      "name": "observed_values",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "observed_values"
+      }
+    },
+    {
+      "name": "observed_names",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "observed_names"
+      }
+    },
+    {
       "name": "read_run_config",
       "kind": "function",
       "tier": "stable",

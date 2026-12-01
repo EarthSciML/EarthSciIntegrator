@@ -55,6 +55,7 @@ DOCUMENTS = [
     ("spec/planner-errors.json", "planner-errors.schema.json", True),
     ("tests/conformance/plans/fixtures/*/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/refusals/*/run.json", "run-config.schema.json", True),
+    ("tests/conformance/switching/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/fixtures/*/*.expected-plan.json", "plan.schema.json", False),
     ("tests/conformance/plans/fixtures/*/*.golden/plan.json", "plan.schema.json", False),
 ]

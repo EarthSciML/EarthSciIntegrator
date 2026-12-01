@@ -335,19 +335,20 @@ function sdirk_dq(m::SDIRKMethod, st, ψ, h)
 end
 
 """
-    sdirk_step(m, ctx, u, p, t, h, adaptive, hist; ψ) -> StepResult
+    sdirk_step(m, ctx, u, p, t, h, adaptive, hist; ψ, estimate = adaptive) -> StepResult
 
-One step attempt. `hist` is `nothing` or `(u_{n-1}, t_{n-1})`, the previous
+One step attempt, its Newton iteration in the mode `adaptive` gives and its
+error estimate formed when `estimate`. `hist` is `nothing` or `(u_{n-1}, t_{n-1})`, the previous
 accepted step of this invocation, for BackwardEuler's divided-difference
 estimate (spec/methods.md §5.5).
 """
-function sdirk_step(m::SDIRKMethod, ctx::ImplicitContext, u, p, t, h, adaptive::Bool, hist; ψ = nothing)
+function sdirk_step(m::SDIRKMethod, ctx::ImplicitContext, u, p, t, h, adaptive::Bool, hist; ψ = nothing, estimate::Bool = adaptive)
     st = sdirk_stages(m, ctx, u, p, t, h, adaptive)
     st.singular && return StepResult(u, 2.0, nothing, st.nf, true, false, nothing, false)
     st.newton_fail && return StepResult(u, NaN, nothing, st.nf, false, false, nothing, true)
     u1 = st.u1
     E = NaN
-    if adaptive
+    if estimate
         est = m.tab.error_estimate
         if est === :embedded_smoothed
             # e = W⁻¹ e_raw with the step's W (Hosea and Shampine; §5.5, D56).

@@ -361,7 +361,8 @@ pub(crate) fn band_model_with(
             if (vb - v).abs() <= t {
                 let ratio = (vb - v).abs() / t;
                 report.worst_entry = report.worst_entry.max(ratio);
-                report.worst_accepted_at_smaller_step = report.worst_accepted_at_smaller_step.max(ratio);
+                report.worst_accepted_at_smaller_step =
+                    report.worst_accepted_at_smaller_step.max(ratio);
                 report.accepted_at_smaller_step += 1;
                 report.accepted_by[4] += 1;
                 false
@@ -558,7 +559,12 @@ mod tests {
         let jb = sparse(&[((0, 0), 0.0), ((0, 1), 1.8e9), ((1, 1), 1.0)]);
         let r = check(f, &u, &jb).expect("zero entry within the rounding grain");
         assert_eq!(r.accepted_by, [0, 0, 0, 0, 1]);
-        let g = |v: &[f64]| vec![((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0] + 1e4 * v[0], v[1]];
+        let g = |v: &[f64]| {
+            vec![
+                ((1.8e9 * v[1] + 1e7 * v[0]) - 5.4e-6) - 1e7 * v[0] + 1e4 * v[0],
+                v[1],
+            ]
+        };
         assert!(check(g, &u, &jb).is_err());
     }
 

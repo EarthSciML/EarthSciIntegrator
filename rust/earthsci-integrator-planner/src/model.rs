@@ -217,6 +217,43 @@ impl ModelInfo {
         out
     }
 
+    /// The names `e` references outside the condition of every `ifelse`:
+    /// those whose values can move `e` continuously. A name read only in a
+    /// condition gives `e` a piecewise-constant dependence, a switching
+    /// surface (spec/methods.md §16), whose derivative is zero on each side.
+    pub fn names_outside_conditions(&self, e: &Expr) -> BTreeSet<String> {
+        // `operator_refs::for_each_read_string`, leaving out every
+        // `ifelse`'s first argument.
+        fn walk(v: &Value, f: &mut impl FnMut(&str)) {
+            match v {
+                Value::String(s) => f(s),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
+                Value::Object(m) => {
+                    let reference = crate::operator_refs::is_reference(m);
+                    let ifelse = m.get("op").and_then(Value::as_str) == Some("ifelse");
+                    for (k, x) in m {
+                        if reference && k == "name" {
+                            continue;
+                        }
+                        match (ifelse && k == "args", x) {
+                            (true, Value::Array(a)) => a.iter().skip(1).for_each(|y| walk(y, f)),
+                            _ => walk(x, f),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = BTreeSet::new();
+        let v = serde_json::to_value(e).unwrap_or(Value::Null);
+        walk(&v, &mut |s| {
+            if self.is_name(s) {
+                out.insert(s.to_string());
+            }
+        });
+        out
+    }
+
     /// The states, and every observed whose definition reads a state,
     /// directly or through other observeds. Each definition is read once,
     /// then the set grows until no observed joins it.

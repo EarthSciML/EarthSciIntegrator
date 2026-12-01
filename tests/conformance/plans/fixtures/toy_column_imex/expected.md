@@ -10,13 +10,22 @@ three `makearray` summands: vertical diffusion with zero flux (column), periodic
 footprint `[[-1], [0]]`, the seam read as offset −1), `chemistry` (`{"class": "pointwise"}`, writes
 `Col.A` and `Col.B`). All three are linear in u and do not depend on t.
 
-**Schedules.** `rodas4` and `trbdf2`: a sequence of the `horizontal` leaf (SSPRK33, `dt` 0.05) and the
-`vertical` + `chemistry` leaf (Rodas4 or TRBDF2, `linsolve` `{"banded": {}}` as given). `imex`: one IMEX Euler
-leaf over all three, `imex` implicit `vertical`, `chemistry` and explicit `horizontal`, `dt` 0.05, `linsolve`
-`{"banded": {}}`.
-
 The planner changes nothing for D131: the runtimes build the leaf's `column` storage (operator-interface.md §4,
 §8.3) from `structure.column.axis` and the right-hand-side documents' shapes.
+
+## rodas4
+
+A sequence of the `horizontal` leaf (SSPRK33, `dt` 0.05) and the `vertical` + `chemistry` leaf (Rodas4,
+`linsolve` `{"banded": {}}` as given).
+
+## trbdf2
+
+As `rodas4`, with the `vertical` + `chemistry` leaf TRBDF2.
+
+## imex
+
+One IMEX Euler leaf over all three, `imex` implicit `vertical`, `chemistry` and explicit `horizontal`, `dt` 0.05,
+`linsolve` `{"banded": {}}`.
 
 ## imex_default
 

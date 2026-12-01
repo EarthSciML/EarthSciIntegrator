@@ -97,6 +97,7 @@ include("linsolve.jl")
 include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
+include("switching.jl")
 include("tape.jl")
 include("leaf.jl")
 include("interpreter.jl")
@@ -151,5 +152,6 @@ export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
 export plan_problem, build_plan_run, PlannedOperator
 export plan, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
+export observed_document, ObservedDocument, observed_values, observed_names
 
 end
