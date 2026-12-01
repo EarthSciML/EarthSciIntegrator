@@ -127,10 +127,27 @@ impl Selector<'_> {
     }
 }
 
+/// Whether some `bind_dt` of the run config (an operator's or a node's)
+/// binds the parameter `p`.
+fn bound_by_bind_dt(rc: &RunConfig, p: &str) -> bool {
+    fn walk(v: &Value, p: &str) -> bool {
+        match v {
+            Value::Object(m) => {
+                m.get("bind_dt").and_then(Value::as_object).is_some_and(|b| b.contains_key(p))
+                    || m.values().any(|x| walk(x, p))
+            }
+            Value::Array(a) => a.iter().any(|x| walk(x, p)),
+            _ => false,
+        }
+    }
+    rc.at("").is_some_and(|v| walk(v, p))
+}
+
 /// §5.1.5 (D132): each map operator of the run config, operators and then
 /// targets in code-point order: the target a state that is not a solved
-/// unknown (`name_unresolved`, `name_wrong_kind`, or
-/// `unsupported_map_parameter_target` for a parameter), the source an
+/// unknown, or a scalar parameter neither data-fed nor bound by a
+/// `bind_dt` (D146; `unsupported_map_parameter_target` for an array
+/// parameter, `map_parameter_target_invalid` for the others), the source an
 /// observed (`name_unresolved`, `name_wrong_kind`) of the target's shape
 /// (`map_shape_mismatch`), all at `/operators/<op>/map/<target>`. Each is
 /// its plan entry: `kind`, `map`, `writes` and `bind_dt` when given.
@@ -156,14 +173,32 @@ pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>>
                     format!("map target {tg} is not a name of the flattened model"),
                 ));
             }
-            if info.is_parameter(tg) {
-                return Err(refuse(
-                    codes::UNSUPPORTED_MAP_PARAMETER_TARGET,
-                    at,
-                    format!("map target {tg} is a parameter; a parameter that changes during a run is not yet specified (spec/plan.md §5.1.5)"),
-                ));
+            // D146: a scalar parameter, neither data-fed nor bound to a
+            // step size, may be a target; an array parameter is not yet.
+            let param = info.is_parameter(tg);
+            if param {
+                let shaped = info
+                    .flat
+                    .parameters
+                    .get(tg.as_str())
+                    .and_then(|v| v.shape.as_ref())
+                    .is_some_and(|s| !s.is_empty());
+                if shaped {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_MAP_PARAMETER_TARGET,
+                        at,
+                        format!("map target {tg} is an array parameter; only a scalar parameter may be a map target (D146)"),
+                    ));
+                }
+                if info.data_fed.contains_key(tg.as_str()) || bound_by_bind_dt(rc, tg) {
+                    return Err(refuse(
+                        codes::MAP_PARAMETER_TARGET_INVALID,
+                        at,
+                        format!("map target {tg} is a data-fed parameter or one a bind_dt binds; its value comes from elsewhere (D146)"),
+                    ));
+                }
             }
-            if !info.is_state(tg) || info.solved.contains(tg.as_str()) {
+            if !param && (!info.is_state(tg) || info.solved.contains(tg.as_str())) {
                 return Err(refuse(
                     codes::NAME_WRONG_KIND,
                     at,
@@ -185,7 +220,11 @@ pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>>
                 ));
             }
             let ss = crate::algebraic::observed_shape(info, src);
-            let ts = info.shapes.get(tg.as_str()).cloned().unwrap_or_default();
+            let ts = if param {
+                Vec::new()
+            } else {
+                info.shapes.get(tg.as_str()).cloned().unwrap_or_default()
+            };
             if ss != ts {
                 return Err(refuse(
                     codes::MAP_SHAPE_MISMATCH,

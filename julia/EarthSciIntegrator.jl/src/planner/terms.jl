@@ -461,6 +461,12 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
     return ops
 end
 
+"""Whether some `bind_dt` of the run config (an operator's or a node's) binds the parameter `p`."""
+_bound_by_bind_dt(v::AbstractDict, p) =
+    (haskey(v, "bind_dt") && v["bind_dt"] isa AbstractDict && haskey(v["bind_dt"], p)) || any(x -> _bound_by_bind_dt(x, p), values(v))
+_bound_by_bind_dt(v::AbstractVector, p) = any(x -> _bound_by_bind_dt(x, p), v)
+_bound_by_bind_dt(v, p) = false
+
 """
     map_operators(m, config) -> Dict{String, Dict{String, Any}}
 
@@ -483,11 +489,19 @@ function map_operators(m::PlanModel, config::AbstractDict)
             src = String(mp[tg])
             k = name_kind(m, tg)
             k === nothing && refuse("name_unresolved", at, "map target $tg is not a name of the flattened model")
-            k === :parameter && refuse(
-                "unsupported_map_parameter_target", at,
-                "map target $tg is a parameter; a parameter that changes during a run is not yet specified (spec/plan.md §5.1.5)"
-            )
-            (k === :state && !is_solved(m, tg)) || refuse(
+            # D146: a scalar parameter, neither data-fed nor bound to a step
+            # size, may be a target; an array parameter is not yet.
+            if k === :parameter
+                isempty(get(m.shapes, tg, String[])) || refuse(
+                    "unsupported_map_parameter_target", at,
+                    "map target $tg is an array parameter; only a scalar parameter may be a map target (D146)"
+                )
+                (is_forcing(m, tg) || _bound_by_bind_dt(config, tg)) && refuse(
+                    "map_parameter_target_invalid", at,
+                    "map target $tg is a data-fed parameter or one a bind_dt binds; its value comes from elsewhere (D146)"
+                )
+            end
+            (k === :parameter || (k === :state && !is_solved(m, tg))) || refuse(
                 "name_wrong_kind", at, "map target $tg is $(is_solved(m, tg) ? "a solved algebraic unknown" : "a $k"), not a state"
             )
             ks = name_kind(m, src)

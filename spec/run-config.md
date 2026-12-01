@@ -86,6 +86,7 @@ An operator is a named group of additive right-hand-side terms, or a step map. T
 - Each target is a state variable or parameter, and each source is a qualified observed that computes its new value. A model writes a map as an observed that reads `dt` (eqice `stage2/geometry.esm`), and `bind_dt` binds that `dt`.
 - All sources are evaluated at the pre-map state, then all targets are assigned at once.
 - A map that targets parameters is how esm parameter `update` rules run (architecture §3.2 pass 1).
+- **Parameter targets** (D146). A target may be a scalar parameter that no `bind_dt` binds and no data source feeds (an array parameter is not yet supported). From the map's application on, every evaluation of the run reads the new value, in this and later macro steps; the caller's parameter vector is not changed, and each run starts from it. The map's sources are evaluated at the pre-map state and parameters, as for state targets, and all targets, states and parameters, are assigned at once. The motivating case is EqWeFiC's surface layer, which reads its previous step's friction velocity and fluxes (`ust_prev`, `hfx`, …) held over a WRF step and updated at its end. An adjoint through such a map is refused (the tape does not yet carry the parameter's history); replay reproduces it in Rust and is refused in Julia for now.
 
 ### 3.3 Default operators
 

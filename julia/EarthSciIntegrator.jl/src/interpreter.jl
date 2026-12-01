@@ -77,6 +77,9 @@ mutable struct Run
     # macro step reruns or replays from its checkpoint alone).
     every_last::Dict{String, Float64}
     every_at::Vector{Dict{String, Float64}}
+    # The parameters as maps with parameter targets leave them (D146); `nothing`
+    # until one runs in a forward run, which then reads these instead of `p`.
+    pcur::Union{Nothing, Vector{Float64}}
 end
 
 """
@@ -433,7 +436,7 @@ function build_run(
         prob, collect(Float64, p), collect(Float64, u0), root, leaves, (t0, tf), dt, bounds, reasons, outs, stops,
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
         Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0, limits,
-        Dict{String, Float64}(), Dict{String, Float64}[]
+        Dict{String, Float64}(), Dict{String, Float64}[], nothing
     )
 end
 
@@ -525,7 +528,7 @@ function next_path!(ctx::ExecCtx, id::String)
     return invocation_path(ctx.k, id, occ)
 end
 
-_params(run::Run, ::ForwardMode) = run.p
+_params(run::Run, ::ForwardMode) = run.pcur === nothing ? run.p : run.pcur
 _params(run::Run, m::ReplayMode) = m.p
 
 struct RunFailure <: Exception
@@ -679,11 +682,19 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
         out = copy(u)               # entries the map does not write stay as they were
         apply!(node.op, out, mask, u, p, ta, Δ)
+        # D146: parameter targets, from the same pre-map state.
+        if !isempty(param_writes(node.op))
+            pn = copy(_params(run, mode))
+            apply_params!(node.op, pn, u, p, ta, Δ)
+            run.pcur = pn
+        end
         push!(mode.tape, MapRecord(path, ta, Δ, mask))
         return out
     else
         rec = tape_record(mode.tape, path, MapRecord, ta, tb)
         mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, ta))
+        isempty(param_writes(node.op)) ||
+            throw(UnsupportedError("map $(opname(node.op)): replaying a map with parameter targets is not implemented in Julia (D146)"))
         return apply_frozen(node.op, u, p, ta, Δ, rec.mask)
     end
 end
@@ -763,6 +774,7 @@ and the outputs. A non-success return code from any leaf ends the run with
 that code (spec/methods.md §12), stored in `run.retcode` and `run.failure`.
 """
 function forward!(run::Run)
+    run.pcur = nothing
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
     run.tape = Tape()
     run.checkpoints = Checkpoint[]

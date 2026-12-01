@@ -1,0 +1,35 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D146: the decay leaf (ForwardEuler, one step per macro step), then the map k_prev <- k_now at the macro step's end. The scalar leaf names dt_scope global: a leaf whose states are all scalars defaults to cell, which the Rust lane compile refuses (a known gap, M4b notes).",
+  "model": "model.esm",
+  "operators": {
+    "decay": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "lag": {
+      "map": {
+        "Box.k_prev": "Box.k_now"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "decay",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      },
+      {
+        "map": "lag"
+      }
+    ]
+  }
+}

@@ -1530,7 +1530,9 @@ pub enum AdjRecord<T> {
 /// Executes the schedule over one macro step.
 struct Exec<'a, T: Scalar> {
     sched: &'a Schedule<T>,
-    p: &'a [f64],
+    /// The parameters, owned once a map with parameter targets has run in
+    /// this macro step (D146).
+    p: std::borrow::Cow<'a, [f64]>,
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
@@ -1568,6 +1570,9 @@ pub struct MacroOut<T> {
     pub integral: f64,
     /// Under `step.after` (D138), the macro step's end and its reason.
     pub lead_step: Option<(f64, String)>,
+    /// The parameters at its end, when a map with parameter targets changed
+    /// them (D146).
+    pub p: Option<Vec<f64>>,
 }
 
 impl<'a, T: Scalar> Exec<'a, T> {
@@ -1620,7 +1625,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         t: t0,
                     };
                     let o = run_solve(
-                        &r, &d.info, self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, &self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -1646,7 +1651,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                                 &r,
                                 &d.info,
                                 &z,
-                                self.p,
+                                &self.p,
                                 &vec![false; nz],
                                 &vec![false; nz],
                             )?;
@@ -1692,7 +1697,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     vec![]
                 };
                 let call = LeafCall {
-                    p: self.p,
+                    p: &self.p,
                     t0,
                     t1,
                     delta,
@@ -1765,8 +1770,8 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 let mut mask = Vec::new();
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
-                let p = if m.binds.is_empty() {
-                    self.p
+                let p: &[f64] = if m.binds.is_empty() {
+                    &self.p
                 } else {
                     let mut q = self.p.to_vec();
                     for &(i, k) in &m.binds {
@@ -1787,6 +1792,12 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
                     None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
+                }
+                // D146: parameter targets, from the same pre-map state.
+                if !m.op.param_writes().is_empty() {
+                    let mut pn = self.p.to_vec();
+                    m.op.apply_params(&mut pn, u, p, t0, dt);
+                    self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
@@ -1835,7 +1846,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
                             let (pp, _) = crate::algebraic::recorded_scaling(
-                                &s.method, recover, &s.pnames, self.p,
+                                &s.method, recover, &s.pnames, &self.p,
                             );
                             let r = Residual {
                                 ops: &s.ops,
@@ -1865,7 +1876,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             t: t0,
                         };
                         let o = run_solve(
-                            &r, &s.info, self.p, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, &self.p, &s.pnames, &s.method, &warm, &s.initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -1939,7 +1950,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
                 while a != t1 {
-                    let (h, _, isstop) = spec.step(u, self.p, a, t1, "remaining")?;
+                    let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
                     a = b;
@@ -2148,6 +2159,11 @@ impl<T: Scalar> RunSpec<T> {
         if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
             return Err(Error::Unimplemented(
                 "the adjoint through an every node is not implemented in the Rust runtime".into(),
+            ));
+        }
+        if needs.adjoint && schedule.maps.iter().any(|m| !m.op.param_writes().is_empty()) {
+            return Err(Error::Unimplemented(
+                "the adjoint through a map with parameter targets is not implemented (D146)".into(),
             ));
         }
         for l in schedule.limits.iter_mut().filter(|l| !l.own_resolution) {
@@ -2574,8 +2590,11 @@ impl<T: Scalar> RunSpec<T> {
             }
         }
         let mut every_last: HashMap<String, f64> = HashMap::new();
+        // The parameters, as maps with parameter targets leave them (D146).
+        let mut pcur: Vec<f64> = p.to_vec();
         let mut k = 0;
         loop {
+            let p: &[f64] = &pcur;
             // step.after (D138): the leading solve nodes run inside the
             // macro step, before the limits give its end.
             let mut lead: Option<(usize, f64)> = None;
@@ -2630,6 +2649,9 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
             )?;
+            if let Some(pn) = &mo.p {
+                pcur = pn.clone();
+            }
             let (tb, delta) = match &mo.lead_step {
                 Some((t1, reason)) => {
                     bounds.push(*t1);
@@ -2721,7 +2743,7 @@ impl<T: Scalar> RunSpec<T> {
         let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
-            p,
+            p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
             persist,
@@ -2789,6 +2811,10 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: ex.rhs_calls,
             integral: ex.integral,
             lead_step,
+            p: match ex.p {
+                std::borrow::Cow::Owned(v) => Some(v),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
         })
     }
 }
