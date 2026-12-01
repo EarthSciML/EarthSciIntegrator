@@ -200,14 +200,14 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
 end
 
 """
-    rosenbrock_step(m, ctx, u, p, t, h, k1, adaptive, tol; tk1) -> StepResult
+    rosenbrock_step(m, ctx, u, p, t, h, k1, adaptive, tol; tk1, estimate = adaptive) -> StepResult
 
-One forward step attempt. A singular W gives `E = 2` (spec/methods.md §4.2)
+One forward step attempt, its error estimate formed when `estimate`. A singular W gives `E = 2` (spec/methods.md §4.2)
 and the unchanged state; the caller distinguishes it by `singular`.
 """
 function rosenbrock_step(
         m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1, adaptive::Bool, tol; tk1 = t,
-        ψ = nothing
+        ψ = nothing, estimate::Bool = adaptive
     )
     st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1)
     if st.singular
@@ -224,7 +224,7 @@ function rosenbrock_step(
         rhs!(ctx.ops, f2, u1, p, t + h)
         nf += 1
         fsal = f2
-        if adaptive
+        if estimate
             kk1, kk2 = st.k
             f0, f1 = st.fv
             c32 = m.c32
@@ -243,7 +243,7 @@ function rosenbrock_step(
             end
             E = estimate_norm(e, u, u1, tol)
         end
-    elseif adaptive
+    elseif estimate
         m.tab.error_estimate === :embedded ||
             throw(ConfigError("method $(m.tab.name) has no error estimate; give the leaf a dt (D52)"))
         e = nothing

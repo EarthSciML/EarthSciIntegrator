@@ -1,0 +1,184 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "switch_cells",
+  "description": "spec/toy-problems.md \u00a71.13: four cells, x_i' = a_i below x_c,i and c_i t - b_i above, x(0) = 0. Cell 1 slides on x = 1 from t = 100; cell 2 crosses at t = 125; cell 3 slides from t = 80 and leaves upward at t = 150; cell 4 slides on x = 3.5 from t = 175. The switch is written per cell, in a faq."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 4
+  }
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "units": "1",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0,
+     "description": "state"
+    },
+    "a": {
+     "type": "parameter",
+     "units": "1/s",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.01,
+      0.008,
+      0.0125,
+      0.02
+     ],
+     "description": "rate below the threshold"
+    },
+    "b": {
+     "type": "parameter",
+     "units": "1/s",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.01,
+      -0.1,
+      0.015,
+      0.01
+     ],
+     "description": "rate above the threshold at t = 0, negated"
+    },
+    "c": {
+     "type": "parameter",
+     "units": "1/s^2",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.0,
+      0.0,
+      0.0001,
+      0.0
+     ],
+     "description": "growth of the rate above the threshold"
+    },
+    "x_c": {
+     "type": "parameter",
+     "units": "1",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      1.0,
+      1.0,
+      1.0,
+      3.5
+     ],
+     "description": "threshold"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "makearray",
+      "args": [],
+      "regions": [
+       [
+        [
+         1,
+         4
+        ]
+       ]
+      ],
+      "values": [
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          4
+         ]
+        },
+        "expr": {
+         "op": "ifelse",
+         "args": [
+          {
+           "op": "<",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "x",
+              "i"
+             ]
+            },
+            {
+             "op": "index",
+             "args": [
+              "x_c",
+              "i"
+             ]
+            }
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "a",
+            "i"
+           ]
+          },
+          {
+           "op": "-",
+           "args": [
+            {
+             "op": "*",
+             "args": [
+              {
+               "op": "index",
+               "args": [
+                "c",
+                "i"
+               ]
+              },
+              "t"
+             ]
+            },
+            {
+             "op": "index",
+             "args": [
+              "b",
+              "i"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 200
+  }
+ }
+}

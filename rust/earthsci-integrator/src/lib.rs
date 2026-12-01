@@ -26,6 +26,7 @@ pub mod operator;
 pub mod planned;
 pub mod schedule;
 pub mod scope;
+pub mod switching;
 pub mod tape;
 pub mod toy;
 
