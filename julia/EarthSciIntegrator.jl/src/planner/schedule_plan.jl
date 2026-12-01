@@ -810,7 +810,7 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
             # step, and no leaf's strategy reads its stiffness.
             (:nonstiff, "frozen")
         else
-            rf = jacobian_reads_forcing(ctx.backend, ctx, op)
+            rf = with_op_model(() -> jacobian_reads_forcing(ctx.backend, ctx, op), ctx, op.name)
             rf === nothing && throw(PlannerStageError("whether operator $o's Jacobian reads data needs its EarthSciASTDiff bands"))
             rf && refuse(
                 "auto_stiffness_reads_forcing", nptr(n),

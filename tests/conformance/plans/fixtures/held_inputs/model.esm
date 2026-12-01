@@ -1,0 +1,242 @@
+{
+  "esm": "1.3.0",
+  "metadata": {
+    "name": "held_inputs",
+    "description": "D165: the boundary layer reads radiation's heating, which a leaf that does not advance radiation holds at its step's start."
+  },
+  "models": {
+    "Asm": {
+      "variables": {
+        "T": {
+          "type": "unknown",
+          "default": 290.0
+        },
+        "q": {
+          "type": "unknown",
+          "default": 0.01
+        },
+        "rad_heat": {
+          "type": "parameter",
+          "default": 0.0
+        },
+        "pbl_heat": {
+          "type": "parameter",
+          "default": 0.0
+        },
+        "pbl_moist": {
+          "type": "parameter",
+          "default": 0.0
+        },
+        "dT": {
+          "type": "unknown"
+        },
+        "dq": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "T"
+            ],
+            "wrt": "t"
+          },
+          "rhs": "dT"
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "q"
+            ],
+            "wrt": "t"
+          },
+          "rhs": "dq"
+        },
+        {
+          "lhs": "dT",
+          "rhs": {
+            "op": "+",
+            "args": [
+              "rad_heat",
+              "pbl_heat"
+            ]
+          }
+        },
+        {
+          "lhs": "dq",
+          "rhs": "pbl_moist"
+        }
+      ]
+    },
+    "Rad": {
+      "variables": {
+        "k": {
+          "type": "parameter",
+          "default": 0.0002
+        },
+        "T_in": {
+          "type": "parameter",
+          "default": 290.0
+        },
+        "heat": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": "heat",
+          "rhs": {
+            "op": "*",
+            "args": [
+              -1,
+              "k",
+              {
+                "op": "-",
+                "args": [
+                  "T_in",
+                  250
+                ]
+              },
+              {
+                "op": "/",
+                "args": [
+                  "T_in",
+                  290
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Pbl": {
+      "variables": {
+        "c": {
+          "type": "parameter",
+          "default": 0.001
+        },
+        "f": {
+          "type": "parameter",
+          "default": 0.5
+        },
+        "T_in": {
+          "type": "parameter",
+          "default": 290.0
+        },
+        "q_in": {
+          "type": "parameter",
+          "default": 0.01
+        },
+        "rad_in": {
+          "type": "parameter",
+          "default": 0.0
+        },
+        "heat": {
+          "type": "unknown"
+        },
+        "moist": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": "heat",
+          "rhs": {
+            "op": "+",
+            "args": [
+              {
+                "op": "*",
+                "args": [
+                  "c",
+                  {
+                    "op": "-",
+                    "args": [
+                      295,
+                      "T_in"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "*",
+                "args": [
+                  "f",
+                  "rad_in"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "moist",
+          "rhs": {
+            "op": "*",
+            "args": [
+              "c",
+              {
+                "op": "-",
+                "args": [
+                  0.015,
+                  "q_in"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "coupling": [
+    {
+      "type": "variable_map",
+      "from": "Asm.T",
+      "to": "Rad.T_in",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Asm.T",
+      "to": "Pbl.T_in",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Asm.q",
+      "to": "Pbl.q_in",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Rad.heat",
+      "to": "Pbl.rad_in",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Rad.heat",
+      "to": "Asm.rad_heat",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Pbl.heat",
+      "to": "Asm.pbl_heat",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Pbl.moist",
+      "to": "Asm.pbl_moist",
+      "transform": "param_to_var"
+    }
+  ],
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 600
+    }
+  }
+}

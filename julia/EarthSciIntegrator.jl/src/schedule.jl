@@ -417,6 +417,14 @@ depends_on_t(o::PartOperator) = depends_on_t(o.op)
 linear_in_u(o::PartOperator) = linear_in_u(o.op)
 writes(o::PartOperator, N) = o.writes
 provides(o::PartOperator, call::Symbol) = provides(o.op, call)
+holds(o::PartOperator) = holds(o.op)
+unlocated_switching(o::PartOperator) = unlocated_switching(o.op)
+function hold!(o::PartOperator, u, p, t)
+    holds(o.op) || return nothing
+    full = copy(o.background)
+    full[o.dofs] = u
+    return hold!(o.op, full, p, t)
+end
 # reads, unlike writes, are DOFs of the model state, the wrapped operator's (§1).
 reads(o::PartOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::PartOperator) = ft_refused_on_rosenbrock(o.op)
@@ -613,7 +621,15 @@ function freeze!(f::FrozenTendency, u, p, t, h)
     end
     return nothing
 end
-freeze!(s::OperatorSum, u, p, t, h) = (foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops); nothing)
+holds(f::FrozenTendency) = any(holds, f.inner.ops)
+hold!(f::FrozenTendency, u, p, t) = (foreach(op -> hold!(op, u, p, t), f.inner.ops); nothing)
+function freeze!(s::OperatorSum, u, p, t, h)
+    # §5.4.1 (D165): the held inputs of the leaf's operators, and of its
+    # frozen ones, at the step's start state, before the frozen sums.
+    foreach(op -> hold!(op, u, p, t), s.ops)
+    foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops)
+    return nothing
+end
 
 """
 `commit_frozen!(ops)`: the step whose attempt [`freeze!`](@ref) last prepared
@@ -769,6 +785,14 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         ops = vcat(ops, ft)
         opsum = OperatorSum(ops)
         imex === nothing || (imex = (imex[1] === nothing ? OperatorSum(AbstractOperator[ft]) : OperatorSum(vcat(collect(imex[1].ops), ft)), imex[2]))
+    end
+    # §5.4.1 (D165): held inputs are not implemented on a scoped leaf, nor
+    # switching surfaces of an operator with held inputs on an adaptive one.
+    if any(holds, ops)
+        get(get(spec, "control", Dict{String, Any}()), "dt_scope", "auto") in ("cell", "shard") &&
+            throw(UnsupportedError("leaf $id: operators with held inputs on a cell or shard scoped leaf are not implemented (spec/plan.md §5.4.1)"))
+        !haskey(spec, "dt") && any(unlocated_switching, ops) &&
+            throw(UnsupportedError("leaf $id: an adaptive leaf of an operator with held inputs and switching surfaces is not implemented (spec/plan.md §5.4.1, spec/methods.md §16)"))
     end
     jacobian = String(get(spec, "jacobian", "auto"))
     jacobian in ("auto", "symbolic", "ad", "fd") || throw(ConfigError("leaf $id: jacobian '$jacobian'"))

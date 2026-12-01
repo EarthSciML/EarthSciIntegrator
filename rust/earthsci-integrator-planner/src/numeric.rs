@@ -816,6 +816,40 @@ impl Program {
         self.eval_with(|j| u[j], |i| self.p[i], t, forcing, g)
     }
 
+    /// [`Program::with_du`] with states the DOF order does not hold set
+    /// from `extra` ([`Program::eval_with_extra`]): a held operator's held
+    /// states (spec/plan.md §5.4.1).
+    pub(crate) fn with_du_extra<R>(
+        &self,
+        u: &[f64],
+        t: f64,
+        forcing: &Forcing,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let fs = self.forcing_set(forcing)?;
+        self.eval_with_extra(|j| u[j], |i| self.p[i], t, &fs, extra, g)
+    }
+
+    /// [`Program::eval`] with the states `extra` set
+    /// ([`Program::with_du_extra`]).
+    pub fn eval_extra(
+        &self,
+        dofs: &Dofs,
+        u: &[f64],
+        t: f64,
+        forcing: &Forcing,
+        extra: &[(usize, &[f64])],
+    ) -> Result<Vec<f64>, String> {
+        self.with_du_extra(u, t, forcing, extra, |du| {
+            let mut out = vec![0.0; dofs.n];
+            for &(start, off, len) in &self.map {
+                out[start..start + len].copy_from_slice(&du[off..off + len]);
+            }
+            out
+        })
+    }
+
     /// `f(u, p, t; F)` in canonical order.
     pub fn eval(
         &self,
@@ -1133,6 +1167,7 @@ pub fn band_jacobian(
     u: &[f64],
     t: f64,
     forcing: &Forcing,
+    extra: &[(usize, &[f64])],
 ) -> Result<Sparse, String> {
     let mut points = Vec::new();
     for (k, en) in entries.iter().enumerate() {
@@ -1146,7 +1181,7 @@ pub fn band_jacobian(
                 .map(|(off, r, c)| (base + off, r, c)),
         );
     }
-    jac.with_du(u, t, forcing, |du| {
+    jac.with_du_extra(u, t, forcing, extra, |du| {
         let mut out = Sparse::new();
         for (k, r, c) in points {
             *out.entry((r, c)).or_insert(0.0) += du[k];
@@ -1165,6 +1200,7 @@ pub fn time_derivative(
     u: &[f64],
     t: f64,
     forcing: &Forcing,
+    extra: &[(usize, &[f64])],
 ) -> Result<Vec<f64>, String> {
     let mut places = Vec::new();
     for (k, en) in entries.iter().enumerate() {
@@ -1185,7 +1221,7 @@ pub fn time_derivative(
         }
         places.push((base, rows.start, len));
     }
-    doc.with_du(u, t, forcing, |du| {
+    doc.with_du_extra(u, t, forcing, extra, |du| {
         let mut out = vec![0.0; dofs.n];
         for &(base, start, len) in &places {
             for f in 0..len {
@@ -1276,4 +1312,91 @@ mod tests {
         );
         assert_eq!(dofs.owners(), ["A", "B", "B", "B", "B", "B", "B"]);
     }
+}
+
+/// A held operator's held-values document (spec/plan.md §5.4.1, §6.9),
+/// compiled, with its held observeds in order: evaluated at `(u, p, t)`,
+/// the slots of `FrozenEval.frozen_k` hold the `k`-th observed.
+pub struct Held {
+    pub prog: Program,
+    pub names: Vec<String>,
+    /// Each held observed's block in `prog`: (offset, length).
+    slots: Vec<(usize, usize)>,
+}
+
+impl Held {
+    /// The held-values program of `doc` for the DOF order `dofs`, holding
+    /// `names` in order.
+    pub fn new(
+        doc: &serde_json::Value,
+        tspan: (f64, f64),
+        dofs: &Dofs,
+        names: Vec<String>,
+    ) -> Result<Held, String> {
+        let prog = Program::new(doc, tspan, dofs)?;
+        Held::of(prog, names)
+    }
+
+    /// [`Held::new`] of a program already built.
+    pub fn of(prog: Program, names: Vec<String>) -> Result<Held, String> {
+        let slots = (1..=names.len())
+            .map(|k| {
+                let x = crate::algebraic::frozen_state(k);
+                prog.block_range(&x)
+                    .ok_or_else(|| format!("the held-values document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Held { prog, names, slots })
+    }
+
+    /// The held observeds' values at `(u, p, t)` with `forcing`, `p(i)` the
+    /// program's parameter `i`; each column-major over the observed's shape.
+    pub fn values_with(
+        &self,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        forcing: &Forcing,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.prog.eval_with(u, p, t, forcing, |du| {
+            self.slots
+                .iter()
+                .map(|&(off, len)| du[off..off + len].to_vec())
+                .collect()
+        })
+    }
+
+    /// The held observeds' values at `(u, t)` with the parameters at their
+    /// defaults.
+    pub fn values(&self, u: &[f64], t: f64, forcing: &Forcing) -> Result<Vec<Vec<f64>>, String> {
+        self.values_with(|j| u[j], |i| self.prog.default_parameters()[i], t, forcing)
+    }
+
+    /// Where each held observed's state lies in `target` (a right-hand-side,
+    /// Jacobian or time-derivative document of the held operator), in
+    /// order: its program offset. A document that lacks one, or holds it
+    /// with another number of elements, is an error.
+    pub fn offsets_in(&self, target: &Program) -> Result<Vec<usize>, String> {
+        self.names
+            .iter()
+            .zip(&self.slots)
+            .map(|(o, &(_, len))| match target.block_range(o) {
+                Some((off, n)) if n == len => Ok(off),
+                Some((_, n)) => Err(format!(
+                    "its held state {o} has {n} elements, the held value {len}"
+                )),
+                None => Err(format!("it has no held state {o}")),
+            })
+            .collect()
+    }
+}
+
+/// The `extra` states of [`Program::eval_with_extra`]: each held value at
+/// its offset.
+pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, &'a [f64])> {
+    offsets
+        .iter()
+        .zip(values)
+        .map(|(&o, v)| (o, v.as_slice()))
+        .collect()
 }

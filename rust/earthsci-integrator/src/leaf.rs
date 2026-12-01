@@ -1733,6 +1733,13 @@ impl<T: Scalar> Bound<'_, T> {
     /// after [`set_step`](Bound::set_step), before the step's first stage.
     pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<HeldFrozen>) {
         let leaf = self.leaf;
+        // §5.4.1 (D165): the held inputs of the leaf's operators, and of
+        // its frozen ones, at the step's start state.
+        for op in leaf.ops.iter().chain(leaf.frozen.iter()) {
+            if op.holds() {
+                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+            }
+        }
         if leaf.frozen.is_empty() {
             return;
         }

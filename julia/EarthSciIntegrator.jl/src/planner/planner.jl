@@ -21,7 +21,14 @@ mutable struct PlanContext
     # limit (§6.8), in code-point order.
     maps::Dict{String, Dict{String, Any}}
     limits::Vector{String}
+    # §5.4.1 (D165): each operator's held observeds, for those that have
+    # some, and the model as each such operator sees it ([`with_held`](@ref)).
+    held::Dict{String, Vector{String}}
+    held_models::Dict{String, PlanModel}
 end
+
+"""The model as operator `name` sees it: with its held observeds as states (§5.4.1), or the model itself."""
+op_model(ctx, name::AbstractString) = get(ctx.held_models, name, ctx.model)
 
 """
     plan_context(inp, backend; tspan=nothing) -> PlanContext
@@ -36,7 +43,7 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     time = resolve_time(m, inp.config; tspan)
     return PlanContext(
         inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
-        Dict{String, Dict{String, Any}}(), String[]
+        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}()
     )
 end
 
@@ -92,17 +99,24 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     end
     check_forcing_scale(m)                             # §4.1, after pass 3
     check_sampling_scale(m, config)                    # §5.5.1, D152
-    for o in opnames                                   # pass 4
-        ctx.ops[o].structure = operator_structure(backend, ctx, ctx.ops[o])
-    end
-    # §7.1: the schedule.
+    # §7.1: the schedule's tree, as the operators' localities give it.
     sched = config["schedule"]
-    root = if sched == "auto"
-        splitting = m.file.solver === nothing ? nothing : m.file.solver.splitting
-        build_snode(auto_schedule(ctx.ops, splitting), "root", "/schedule", true)
-    else
+    splitting = m.file.solver === nothing ? nothing : m.file.solver.splitting
+    schedule_tree() = sched == "auto" ?
+        build_snode(auto_schedule(ctx.ops, splitting), "root", "/schedule", true) :
         build_snode(sched, "root", "/schedule", false)
+    # §5.4.1 (D165): each operator's held observeds, then, for an operator
+    # that has some, its terms' band lists, locality and DOF sets again on
+    # the model as it sees it.
+    ctx.held = held_inputs(ctx, schedule_tree())
+    for o in sort!(collect(keys(ctx.held)))
+        ctx.held_models[o] = with_held(m, ctx.held[o])
+        with_op_model(() -> held_terms!(ctx, ctx.ops[o], Set(ctx.held[o])), ctx, o)
     end
+    for o in opnames                                   # pass 4
+        ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o]), ctx, o)
+    end
+    root = schedule_tree()
     check_schedule(ctx, root)
     # §5.9: the pairing of each solving node, the algebraic operators' passes
     # 2–4 on their residual documents, rule 18's sign check.
@@ -124,6 +138,61 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     # operators Rosenbrock leaves advance), then §8 validation.
     derived = derived_and_validation(backend, ctx, schedule)
     return PlanDraft(ctx, stiff, schedule, step, partition, precision, derived)
+end
+
+"""
+    with_op_model(f, ctx, name)
+
+`f()` with `ctx.model` the model as operator `name` sees it
+([`op_model`](@ref)), restored afterwards.
+"""
+function with_op_model(f, ctx, name::AbstractString)
+    haskey(ctx.held_models, name) || return f()
+    saved = ctx.model
+    ctx.model = ctx.held_models[name]
+    try
+        return f()
+    finally
+        ctx.model = saved
+    end
+end
+
+"""
+    held_terms!(ctx, op, held)
+
+§5.4.1 for an operator with the held observeds `held`, with `ctx.model` the
+model as it sees it: each term's band list and argument bands again, bands
+into a held observed dropped (a constant of the step, not a coupling), kept
+on copies of the terms as the pattern pass 4 reads; the operator's class and
+radius from them, as §5.2.4 combines the terms'; and its `reads` (§5.3). The
+terms' own localities, which selection read, are unchanged.
+"""
+function held_terms!(ctx, op::PlanOperator, held::Set{String})
+    m, axes = ctx.model, ctx.axes
+    tb = all_term_bands(ctx.backend, ctx, op.terms)
+    ab = all_argument_bands(ctx.backend, ctx, op.terms)
+    terms = Term[]
+    locs = Tuple{Symbol, Any}[]
+    for (k, t) in enumerate(op.terms)
+        bands = BandEntry[x for x in vcat(tb[k], ab[k]) if !(x.col in held)]
+        push!(terms, Term(t.variable, t.contribution, t.summand, t.expr, t.origins, t.provenance, t.owner, t.lifted, t.equation, t.refs, t.locality, t.radius, bands))
+        push!(locs, classify_bands(bands, m.shapes, axes, m.sizes))
+    end
+    op.terms = terms
+    op.locality = reduce(coarser, (l for (l, _) in locs))
+    op.radius = nothing
+    if op.locality === :stencil
+        op.radius = Dict{String, Tuple{Int, Int}}(X => (0, 0) for X in axes.horizontal)
+        for (l, r) in locs
+            l === :stencil || continue
+            for (X, (lo, up)) in r
+                L, U = op.radius[X]
+                op.radius[X] = (max(L, lo), max(U, up))
+            end
+        end
+    end
+    dof_sets!(m, op)
+    return op
 end
 
 """
@@ -165,7 +234,7 @@ function check_reserved_names(file::EarthSciAST.EsmFile)
 end
 
 """The plan's object for an operator (§3, §5)."""
-function operator_json(m::PlanModel, op::PlanOperator, stiff)
+function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     op.structure === nothing && throw(PlannerStageError("operator $(op.name)'s structure (§5.4) needs EarthSciASTDiff"))
     if is_algebraic(op)
         d = Dict{String, Any}(
@@ -190,6 +259,8 @@ function operator_json(m::PlanModel, op::PlanOperator, stiff)
         "structure" => op.structure,
         "stiffness" => Dict{String, Any}("class" => String(stiff[1]), "source" => stiff[2])
     )
+    # §5.4.1 (D165): the held observeds, in order.
+    held === nothing || (d["held"] = Any[held...])
     f = forcing_among(m, op.reads)
     isempty(f) || (d["forcing"] = f)               # §5.3
     return d
@@ -222,7 +293,7 @@ function plan_dict(d::PlanDraft)
         "inputs" => inputs_json(ctx.inputs),
         "time" => Dict{String, Any}("start" => ctx.time[1], "end" => ctx.time[2]),
         "operators" => merge(
-            Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing)) for (n, op) in ctx.ops),
+            Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing), get(ctx.held, n, nothing)) for (n, op) in ctx.ops),
             Dict{String, Any}(n => e for (n, e) in ctx.maps)
         ),
         "schedule" => d.schedule,

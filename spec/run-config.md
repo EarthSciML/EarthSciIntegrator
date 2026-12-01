@@ -129,6 +129,8 @@ The schedule is a tree of nodes. Every node advances the model over an interval 
 - `domain`: `nonnegative` (`"all"` or a list of variables), `on_violation` (`reject`, the default, D19; or `clip`), and `check_stages` (also check Rosenbrock stage values). A state whose model variable has `lb` 0 and no `ub` (U18) is nonnegative whether listed or not; a state with any other bound is refused until bounds on states are specified (rule 16, `unsupported_state_bounds`). Bounds on parameters and observeds that are not a `solve` node's unknowns are ignored (D95).
 - `imex` (§4.5), `implicit_solve` (§4.5), `frozen` (§4.6), `partition` (§6; a `leaf` only, since a `coupled` node is not sharded at M2), `bind_dt` (§4.4) and `theta` (the θ-method's off-centring, in $[0, 1]$). `theta` is required when `alg` is `Theta`, and a leaf without it is refused; it has no default.
 
+- **Held inputs** (D165, spec/plan.md §5.4.1). An observed the leaf's operators read that belongs to an operator the leaf does not advance (whose `components` selector covers the observed's component; one another node advances, or one the leaf only freezes) is held at its value at the start of each of the leaf's steps, and the leaf's Jacobian has no derivative through it: WRF's boundary layer reads the radiative heating and the surface fluxes as fixed inputs. An observed of a component no operator's `components` selector covers is never held. The same holds for a `coupled` node.
+
 ### 4.3 `coupled`
 
 `{"coupled": <operators>, ...}` takes the same options as `leaf`. Without algebraic operators it is the same as a `leaf`. With algebraic operators it is a semi-explicit index-1 DAE integrated monolithically (D3b, D122; architecture §6.4):

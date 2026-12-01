@@ -175,8 +175,13 @@ struct BuiltDocument
     prob::Any
     # The slots of each state `probes` named to `build_document`, in that
     # order (column-major over its extents): the observeds' probe states of
-    # an [`ObservedDocument`](@ref); empty otherwise.
+    # an [`ObservedDocument`](@ref), or the held states of a held operator's
+    # documents (spec/plan.md §5.4.1); empty otherwise.
     probes::Vector{Vector{Int}}
+    # A held operator's document: the held values `_slots` writes into the
+    # `probes` slots, set before each evaluation ([`hold!`](@ref)); `nothing`
+    # otherwise.
+    held::Base.RefValue{Any}
 end
 
 """
@@ -307,7 +312,8 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[], probes
     end
     return BuiltDocument(
         prog, EarthSciAST.rhs_workspace(prog), EarthSciAST.default_forcing_set(prog), pvec,
-        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob, pslots
+        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob, pslots,
+        Ref{Any}(nothing)
     )
 end
 
@@ -315,6 +321,12 @@ end
 function _slots(B::BuiltDocument, u::AbstractVector{T}) where {T}
     U = zeros(T, B.nslots)
     U[B.perm] = u
+    h = B.held[]
+    if h !== nothing
+        for (k, sl) in enumerate(B.probes)
+            U[sl] .= h[k]
+        end
+    end
     return U
 end
 

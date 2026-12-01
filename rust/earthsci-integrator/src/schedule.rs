@@ -993,6 +993,16 @@ fn build_leaf<T: Scalar>(
             needs,
         },
     )?;
+    if scope.is_some() && ops.iter().chain(frozen.iter()).any(|o| o.holds()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: operators with held inputs on a cell or shard scoped leaf are not implemented (spec/plan.md §5.4.1)"
+        )));
+    }
+    if dt_mode == DtMode::Adaptive && ops.iter().any(|o| o.unlocated_switching()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: an adaptive leaf of an operator with held inputs and switching surfaces is not implemented (spec/plan.md §5.4.1, spec/methods.md §16)"
+        )));
+    }
     if scope.is_some() && !frozen.is_empty() {
         return Err(Error::Unimplemented(format!(
             "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"

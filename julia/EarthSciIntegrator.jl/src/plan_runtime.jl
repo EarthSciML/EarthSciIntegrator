@@ -56,11 +56,41 @@ struct PlanDocument{P, W}
     u0::Vector{Float64}
     pool::Vector{DocWorkspace{W}}
     lock::ReentrantLock
+    # A held operator's document (spec/plan.md §5.4.1, D165): per held
+    # observed, the slots of its state, and the held inputs whose values
+    # [`evaluate`](@ref) writes there; `nothing` otherwise.
+    held::Any
 end
 
-"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock)
+"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx` or `held`."""
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, held = d.held) =
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, held)
+
+"""
+    HeldInputs
+
+A planned operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its held
+observeds, the evaluator of its held-values document, the run's data when
+that document reads any, and the values it last gave, at the start of the
+current step of the node that advances the operator ([`hold!`](@ref)).
+"""
+mutable struct HeldInputs
+    names::Vector{String}
+    values::Any                      # the held-values document's `FrozenDocs`
+    forcing::Any                     # the run's `ForcingRuntime`, or `nothing`
+    fs::Any                          # its `EpochSetRef`
+    current::Union{Nothing, Vector{Vector{Float64}}}
+end
+
+"""`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
+function with_held(d::PlanDocument, h::HeldInputs, opname)
+    blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
+    slots = map(h.names) do o
+        haskey(blocks, o) || throw(ConfigError("operator '$opname': $(basename(d.path)) has no held state $o"))
+        Int[d.slots[element_name(o, c)] for c in cells(blocks[o])]
+    end
+    return _with(d; held = (slots, h))
+end
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -131,7 +161,7 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock()
+        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), nothing
     )
 end
 
@@ -190,6 +220,15 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
+        end
+        if d.held !== nothing
+            # §5.4.1: the held states from the values held at the step's start.
+            slots, h = d.held
+            h.current === nothing &&
+                error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
+            for (sl, v) in zip(slots, h.current)
+                U[sl] .= v
+            end
         end
         EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), fs === nothing ? w.fs : fs)
         return f(w.du)
@@ -267,6 +306,26 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     column::Union{Nothing, Tuple{String, Dict{String, Tuple{Int, Vector{String}}}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
+    # Its held inputs (spec/plan.md §5.4.1, D165), or `nothing`; and whether
+    # its right-hand side has switching surfaces that are not located
+    # because it has them.
+    held::Union{Nothing, HeldInputs}
+    unlocated::Bool
+end
+
+holds(op::PlannedOperator) = op.held !== nothing
+unlocated_switching(op::PlannedOperator) = op.unlocated
+function hold!(op::PlannedOperator, u, p, t)
+    h = op.held
+    h === nothing && return nothing
+    F = h.values
+    fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
+    h.current = evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
+        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
+    end
+    # The band values cached at a point were taken with the values held then.
+    lock(() -> (op.cache.valid = false), op.cache.lock)
+    return nothing
 end
 
 """
@@ -536,6 +595,10 @@ end
 switches(o::LeafOperator) = switches(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
 
+holds(o::LeafOperator) = holds(o.op)
+unlocated_switching(o::LeafOperator) = unlocated_switching(o.op)
+hold!(o::LeafOperator, x, p, t) = holds(o.op) ? with_full_state(u -> hold!(o.op, u, p, t), o, x) : nothing
+
 function rhs!(o::LeafOperator, out, x, p, t)
     d = o.op.rhs
     return with_full_state(o, x) do u
@@ -707,9 +770,9 @@ The canonical layout (spec/plan.md §4) of a built right-hand-side document:
 its states sorted by code point, each array's cells column-major, with the
 extents its program's state layout gives.
 """
-function canonical_layout(d::PlanDocument)
+function canonical_layout(d::PlanDocument; skip = String[])
     blocks = EarthSciAST.state_layout(d.prog)
-    ext = Dict{String, Vector{Int}}(b.name => collect(Int, b.shape) for b in blocks)
+    ext = Dict{String, Vector{Int}}(b.name => collect(Int, b.shape) for b in blocks if !(String(b.name) in skip))
     offset = Dict{String, Int}()
     names = String[]
     for x in sort!(collect(keys(ext)))
@@ -797,7 +860,10 @@ function plan_problem(
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
     first_rhs = built[first(names)][1]
-    L = canonical_layout(first_rhs)
+    # A held operator's documents hold its held observeds as states beside
+    # the model's (spec/plan.md §5.4.1).
+    held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
+    L = canonical_layout(first_rhs; skip = held_of(first(names)))
     # §6.8 (D132): the map and limit documents, by (name, kind).
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -853,11 +919,18 @@ function plan_problem(
     siteindex = SiteIndex()
     nslots = 0
     swfound = Dict{String, Any}()
+    unlocated = Set{String}()
     for n in names
         first_kind(n) == "rhs" || continue
         docjson = JSON.parsefile(joinpath(dir, "derived/$n.rhs.esm"))
         found = discover(docjson)
         isempty(found) && continue
+        # An operator with held inputs has no switching documents: an
+        # adaptive leaf that advances it is refused when it is built.
+        if !isempty(held_of(n))
+            push!(unlocated, n)
+            continue
+        end
         mine = Pair{Int, Site}[]
         for s in found
             hit = find_site(siteindex, s)
@@ -917,7 +990,7 @@ function plan_problem(
     u0 = nothing
     for n in names
         r, j = (d === nothing ? nothing : bind_document(d, L, pnames, n) for d in built[n])
-        rs = canonical_layout(r)
+        rs = canonical_layout(r; skip = held_of(n))
         rs.names == L.names ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm declares other states than derived/$(first(names)).rhs.esm"))
         x0 = r.u0[r.perm]
@@ -925,11 +998,24 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
+        # §5.4.1, §6.9 (D165): the held inputs, held first at the initial
+        # state.
+        held = nothing
+        if !isempty(held_of(n))
+            hd = doc(n, "held")
+            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing)
+            r = with_held(r, held, n)
+            j === nothing || (j = with_held(j, held, n))
+            tdoc === nothing || (tdoc = with_held(tdoc, held, n))
+        end
         # A column operator's index-set names, for the `column` storage of a
         # banded leaf (spec/operator-interface.md §8.3, D131).
         dj = haskey(plan["operators"][n]["structure"], "column") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj)
+        op = planned_operator(
+            n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated
+        )
+        held === nothing || hold!(op, u0, p, tspan[1])
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
@@ -1217,7 +1303,7 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw
+    op.class, op.column, op.sw, op.held, op.unlocated
 )
 
 """
@@ -1251,7 +1337,10 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing; docjson = nothing)
+function planned_operator(
+        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing;
+        docjson = nothing, held = nothing, unlocated = false
+    )
     st = entry["structure"]
     column = nothing
     if haskey(st, "column") && docjson !== nothing
@@ -1306,7 +1395,8 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::Union{N
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw
+        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
+        held, unlocated
     )
 end
 

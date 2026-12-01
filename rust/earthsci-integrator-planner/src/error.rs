@@ -19,6 +19,7 @@ pub mod codes {
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
     pub const UNSUPPORTED_CROSSING_UPDATE: &str = "unsupported_crossing_update";
     pub const UNSUPPORTED_DT_SCOPE: &str = "unsupported_dt_scope";
+    pub const UNSUPPORTED_HELD_INPUTS: &str = "unsupported_held_inputs";
     pub const DT_SCOPE_NOT_LOCAL: &str = "dt_scope_not_local";
     pub const DT_SCOPE_BIND_DT: &str = "dt_scope_bind_dt";
     pub const RESHARD_WITHOUT_SHARD_SCOPE: &str = "reshard_without_shard_scope";
@@ -103,6 +104,7 @@ pub mod codes {
         UNSUPPORTED_SPLIT_EXPLICIT,
         UNSUPPORTED_CROSSING_UPDATE,
         UNSUPPORTED_DT_SCOPE,
+        UNSUPPORTED_HELD_INPUTS,
         DT_SCOPE_NOT_LOCAL,
         DT_SCOPE_BIND_DT,
         RESHARD_WITHOUT_SHARD_SCOPE,

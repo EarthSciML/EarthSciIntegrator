@@ -63,7 +63,7 @@ faq_output_idx(e) = (e isa OpExpr && e.op == "faq" && e.output_idx !== nothing) 
 to the flattened model `m`. Refuses `validation_rhs_sum_failed` at the first
 difference; returns the number of summands compared, for the report.
 """
-function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing)
+function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing, held = Dict{String, Vector{String}}())
     fail(msg) = refuse("validation_rhs_sum_failed", "/model", msg)
     flat = m.flat
     zeros_ = Dict{String, String}(x => canonical_expr(EarthSciAST.expression_from_json(wire_form(zero_rhs(m, x)))) for x in m.states)
@@ -98,8 +98,18 @@ function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing)
     got = Dict{String, Vector{String}}(x => String[] for x in m.states)
     for (o, d) in docs
         seen = Set{String}()
+        # §5.4.1 (D165): the operator's held observeds, each a state with the
+        # zero right-hand side in place of its definition.
+        held_o = Set{String}(get(held, o, String[]))
         for eq in d.equations
             x = differentiated_variable(eq.lhs)
+            if x !== nothing && x in held_o
+                z = canonical_expr(EarthSciAST.expression_from_json(wire_form(zero_rhs(m, x))))
+                (canonical_expr(eq.rhs) == z && !(x in seen)) ||
+                    fail("operator $o's right-hand-side document gives its held observed $x an equation other than the one zero right-hand side")
+                push!(seen, x)
+                continue
+            end
             if x !== nothing
                 haskey(want, x) || fail("operator $o's right-hand-side document has an equation for $x, which is not a state of the model")
                 x in seen && fail("operator $o's right-hand-side document has two equations for $x")
@@ -127,7 +137,7 @@ function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing)
                 fail("operator $o's right-hand-side document defines the observed $y otherwise than the model")
         end
         for n in sort!(unique!(String[collect(keys(d.state_variables)); collect(keys(d.observed_variables))]))
-            (n in obs && !haskey(defined, n)) &&
+            (n in obs && !haskey(defined, n) && !(n in held_o)) &&
                 fail("operator $o's right-hand-side document declares the observed $n without defining it")
         end
         # Declarations: every state and parameter, with the model's shape and default.

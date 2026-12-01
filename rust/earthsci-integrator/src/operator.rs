@@ -251,6 +251,21 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}
 
     /// `out += f_k(u, p, t)`.
+    /// Whether it has held inputs (spec/plan.md §5.4.1, D165): observeds
+    /// held at the start of each step of the node that advances it.
+    fn holds(&self) -> bool {
+        false
+    }
+    /// Evaluates its held inputs at the model state `u` and holds them for
+    /// the calls that follow; a no-op without held inputs. A leaf calls it
+    /// at the start of each of its steps, before its frozen operators.
+    fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether its right-hand side has switching surfaces that are not
+    /// located (an operator with held inputs, spec/plan.md §5.4.1): an
+    /// adaptive leaf that advances it is refused.
+    fn unlocated_switching(&self) -> bool {
+        false
+    }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);
     /// `out += J_k(u) v`.
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]);

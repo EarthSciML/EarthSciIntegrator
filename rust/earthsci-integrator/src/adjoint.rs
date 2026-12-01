@@ -277,6 +277,12 @@ fn leaf_adjoint<T: Scalar>(
 ) -> Result<(), Error> {
     // The frozen sum depends on each step's start state; its adjoint is
     // not implemented yet (D145).
+    if leaf.ops.iter().any(|o| o.holds()) {
+        return Err(Error::Unimplemented(format!(
+            "adjoint: leaf {} has operators with held inputs, whose adjoint is not implemented (spec/plan.md §5.4.1)",
+            leaf.id
+        )));
+    }
     if !leaf.frozen.is_empty() {
         return Err(Error::Unimplemented(format!(
             "adjoint: leaf {} has frozen operators, whose adjoint is not implemented (D145)",

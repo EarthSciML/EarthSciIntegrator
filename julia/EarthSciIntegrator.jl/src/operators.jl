@@ -285,6 +285,26 @@ The Jacobian-vector product `(∂M/∂u) v_u + (∂M/∂p) v_p` of a map operato
 function map_jvp! end
 
 """
+    holds(op) -> Bool
+
+Whether `op` has held inputs (spec/plan.md §5.4.1, D165): observeds held at
+the start of each step of the node that advances it ([`hold!`](@ref)).
+"""
+holds(::AbstractOperator) = false
+
+"""
+    hold!(op, u, p, t)
+
+Evaluate `op`'s held inputs at the state `u` and hold them for the calls that
+follow; a no-op without held inputs. A leaf calls it at the start of each of
+its steps, before its frozen operators.
+"""
+hold!(::AbstractOperator, u, p, t) = nothing
+
+"""Whether `op`'s right-hand side has switching surfaces that are not located (an operator with held inputs, spec/plan.md §5.4.1): an adaptive leaf that advances it is refused."""
+unlocated_switching(::AbstractOperator) = false
+
+"""
     provides(op, call::Symbol) -> Bool
 
 Whether `op` implements `call` (one of `:rhs, :jvp_u, :vjp_u, :vjp_p, :jac,

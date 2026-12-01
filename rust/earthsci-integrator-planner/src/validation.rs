@@ -123,6 +123,7 @@ pub fn band_model(
     jb: &Sparse,
     pattern: &Sparse,
     rows: &[bool],
+    extra: &[(usize, &[f64])],
 ) -> Result<BandModelReport, String> {
     let At {
         dofs,
@@ -131,7 +132,7 @@ pub fn band_model(
         names,
         scale,
     } = *at;
-    let eval = |v: &[f64]| f.eval(dofs, v, s.t, &s.forcing);
+    let eval = |v: &[f64]| f.eval_extra(dofs, v, s.t, &s.forcing, extra);
     band_model_with(&eval, &s.u, base, names, jb, pattern, rows, scale)
 }
 

@@ -105,7 +105,11 @@ fn ic_forms(flat: &FlattenedSystem) -> Vec<(String, String)> {
 /// (operator, flattened document, in code-point order of the operator)
 /// sum to the flattened model. Returns the number of summands compared, or
 /// the first difference found.
-pub fn rhs_sum(info: &ModelInfo, docs: &[(&str, &FlattenedSystem)]) -> Result<usize, String> {
+pub fn rhs_sum(
+    info: &ModelInfo,
+    docs: &[(&str, &FlattenedSystem)],
+    held: &BTreeMap<String, Vec<String>>,
+) -> Result<usize, String> {
     let flat = &info.flat;
     let obs: BTreeSet<&str> = flat.observed_variables.keys().map(String::as_str).collect();
     let mut zeros = BTreeMap::new();
@@ -167,7 +171,25 @@ pub fn rhs_sum(info: &ModelInfo, docs: &[(&str, &FlattenedSystem)]) -> Result<us
     let mut got: BTreeMap<&str, Vec<String>> = states.iter().map(|x| (*x, Vec::new())).collect();
     for (o, d) in docs {
         let mut seen = BTreeSet::new();
+        // §5.4.1 (D165): the operator's held observeds, each a state with
+        // the zero right-hand side in place of its definition.
+        let held_o: BTreeSet<&str> = held
+            .get(*o)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
         for eq in &d.equations {
+            if let Some(x) = differentiated(&eq.lhs).filter(|x| held_o.contains(x)) {
+                let zero: Expr = serde_json::from_value(crate::algebraic::frozen_zero(info, x))
+                    .map_err(|e| format!("the zero right-hand side of {x}: {e}"))?;
+                if canonical(&eq.rhs) != canonical(&zero) || !seen.insert(x) {
+                    return Err(format!(
+                        "operator {o}'s right-hand-side document gives its held observed {x} an equation other than the one zero right-hand side"
+                    ));
+                }
+                continue;
+            }
             if let Some(x) = differentiated(&eq.lhs) {
                 let Some(&l) = lifted.get(x) else {
                     return Err(format!(
@@ -219,7 +241,11 @@ pub fn rhs_sum(info: &ModelInfo, docs: &[(&str, &FlattenedSystem)]) -> Result<us
             .state_variables
             .keys()
             .chain(d.observed_variables.keys())
-            .find(|n| obs.contains(n.as_str()) && !defined.contains_key(n.as_str()))
+            .find(|n| {
+                obs.contains(n.as_str())
+                    && !defined.contains_key(n.as_str())
+                    && !held_o.contains(n.as_str())
+            })
         {
             return Err(format!(
                 "operator {o}'s right-hand-side document declares the observed {y} without defining it"

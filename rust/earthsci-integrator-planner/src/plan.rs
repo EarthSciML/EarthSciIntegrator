@@ -70,6 +70,9 @@ impl Documents {
 /// Everything the planner computes for a run config.
 #[derive(Debug, Clone)]
 pub struct Planned {
+    /// Each operator's held observeds (§5.4.1, D165), for those that have
+    /// some, in code-point order.
+    pub held: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -146,6 +149,9 @@ struct Numbers<'a> {
     rhs: BTreeMap<String, Program>,
     /// Per operator: its band pattern, rows and band Jacobians.
     ops: BTreeMap<String, OperatorNumbers>,
+    /// Each held operator's held-values document and held observeds
+    /// (§5.4.1, §6.9).
+    held_docs: BTreeMap<String, (Value, Vec<String>)>,
 }
 
 struct OperatorNumbers {
@@ -154,6 +160,10 @@ struct OperatorNumbers {
     rows: Vec<bool>,
     /// The band Jacobian at each sampled state.
     jb: Vec<Sparse>,
+    /// A held operator (§5.4.1): its held values at each sampled state,
+    /// and its held states' offsets in its right-hand-side program.
+    held: Vec<Vec<Vec<f64>>>,
+    rhs_held: Vec<usize>,
 }
 
 fn internal(m: impl std::fmt::Display) -> PlanError {
@@ -209,6 +219,7 @@ impl<'a> Numbers<'a> {
             states: None,
             rhs: BTreeMap::new(),
             ops: BTreeMap::new(),
+            held_docs: BTreeMap::new(),
         }
     }
 
@@ -295,9 +306,32 @@ impl<'a> Numbers<'a> {
                 .iter()
                 .map(|s| op.writes.iter().any(|w| w == s))
                 .collect();
+            // §5.4.1: a held operator's held values at each sampled state,
+            // from its held-values document, set in its documents' held
+            // states.
+            let (held, jac_held, rhs_held) = match self.held_docs.get(name) {
+                None => (vec![Vec::new(); samples.len()], Vec::new(), Vec::new()),
+                Some((doc, names)) => {
+                    let h = numeric::Held::new(doc, tspan, &self.dofs, names.clone())
+                        .map_err(internal)?;
+                    let vals = samples
+                        .iter()
+                        .map(|s| h.values(&s.u, s.t, &s.forcing))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(internal)?;
+                    let jo = h.offsets_in(&jac_prog).map_err(|e| {
+                        internal(format!("operator {name}'s Jacobian document: {e}"))
+                    })?;
+                    let ro = h.offsets_in(&self.rhs[name]).map_err(|e| {
+                        internal(format!("operator {name}'s right-hand-side document: {e}"))
+                    })?;
+                    (vals, jo, ro)
+                }
+            };
             let jb = samples
                 .iter()
-                .map(|s| {
+                .zip(&held)
+                .map(|(s, hv)| {
                     numeric::band_jacobian(
                         &jac_prog,
                         &self.dofs,
@@ -306,12 +340,21 @@ impl<'a> Numbers<'a> {
                         &s.u,
                         s.t,
                         &s.forcing,
+                        &numeric::held_extra(&jac_held, hv),
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(internal)?;
-            self.ops
-                .insert(name.to_string(), OperatorNumbers { pattern, rows, jb });
+            self.ops.insert(
+                name.to_string(),
+                OperatorNumbers {
+                    pattern,
+                    rows,
+                    jb,
+                    held,
+                    rhs_held,
+                },
+            );
         }
         Ok(&self.ops[name])
     }
@@ -474,7 +517,59 @@ fn plan_read(
     // D151: an operator the schedule runs only frozen gets no Jacobian
     // document and no band numbers; nothing reads them. (An `"auto"`
     // schedule has no `frozen` entry.)
-    let frozen_only = schedule::frozen_only(&schedule::tree(&rc, &info, &ops));
+    let tree0 = schedule::tree(&rc, &info, &ops);
+    let frozen_only = schedule::frozen_only(&tree0);
+    // §5.4.1 (D165): each operator's held observeds, then, for an operator
+    // that has some, its terms' band lists, locality and DOF sets again on
+    // the model as it sees it (`ModelInfo::with_held`).
+    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &tree0)?;
+    drop(tree0);
+    let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
+    let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
+    for (name, h) in &held {
+        let set: BTreeSet<String> = h.iter().cloned().collect();
+        let hinfo = info.with_held(&set);
+        let op_terms: Vec<Term> = ops[name].terms.iter().map(|&i| terms[i].clone()).collect();
+        let failed = |e: BandSourceError| {
+            let all: Vec<&Term> = op_terms.iter().collect();
+            band_source_error(e, &all, |m| refuse(codes::BAND_MODEL_FAILED, "/model", m))
+        };
+        let mut tb = match source.term_bands(&hinfo, &op_terms).map_err(failed)? {
+            Some(b) => b,
+            None => {
+                return Err(PlanError::NotYetImplemented(
+                    "this band source gives no term bands (spec/plan.md §5.2.2)".into(),
+                ))
+            }
+        };
+        for (b, a) in tb.iter_mut().zip(
+            source
+                .argument_bands(&hinfo, &axes, &op_terms)
+                .map_err(failed)?,
+        ) {
+            b.extend(a);
+        }
+        // A band into a held observed is not a coupling: it is a constant
+        // of the step.
+        for b in tb.iter_mut() {
+            b.retain(|e| !set.contains(&e.col));
+        }
+        let locs: Vec<Locality> = tb
+            .iter()
+            .map(|b| locality::classify(b, &info.array_shapes, &info.index_sets, &axes))
+            .collect();
+        let op = ops.get_mut(name).expect("held operators are operators");
+        op.locality = locality::operator_locality(locs.iter(), &axes);
+        let (_, reads) = operators::dof_sets(&hinfo, op.terms.iter().map(|&i| &terms[i]));
+        op.forcing = hinfo.forcing_among(&reads);
+        op.reads = reads;
+        let mut all = vec![Vec::new(); terms.len()];
+        for (&i, b) in op.terms.iter().zip(tb) {
+            all[i] = b;
+        }
+        held_term_bands.insert(name.clone(), all);
+        held_infos.insert(name.clone(), hinfo);
+    }
 
     // Pass 4: each operator's band list, from its right-hand-side document,
     // and its structure.
@@ -483,6 +578,7 @@ fn plan_read(
     // document (§6.2), which is built here: the Gershgorin bound evaluates
     // it, and it is written with the other derived documents.
     let mut rhs_docs = BTreeMap::new();
+    let mut held_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_flats = BTreeMap::new();
     let mut jac_docs = BTreeMap::new();
     let mut structures = BTreeMap::new();
@@ -493,7 +589,11 @@ fn plan_read(
         }
         let ts: Vec<&Term> = op.terms.iter().map(|&i| &terms[i]).collect();
         trace(&format!("operator {name}: {} terms", ts.len()));
-        let doc = derived::rhs_document(&info, name, &ts);
+        // §5.4.1: an operator with held observeds sees the model with them
+        // as states.
+        let oinfo = held_infos.get(name).unwrap_or(&info);
+        let held_set: BTreeSet<String> = held.get(name).into_iter().flatten().cloned().collect();
+        let doc = derived::rhs_document(oinfo, name, &ts);
         let band_model_failed = |m: String| {
             refuse(
                 codes::BAND_MODEL_FAILED,
@@ -508,7 +608,10 @@ fn plan_read(
             .sysview()
             .map_err(|e| band_model_failed(astdiff::astdiff_message(e)))?;
         let band_list = match astdiff::bands(&sv) {
-            Ok(b) => b,
+            Ok(mut b) => {
+                b.retain(|e| !held_set.contains(&e.v));
+                b
+            }
             Err(e) => {
                 // Pass 2 read the terms' structure only, which takes no
                 // derivative; a term whose derivative fails is reported
@@ -520,7 +623,7 @@ fn plan_read(
                 // When no term's own document fails, or the search meets
                 // a failure that is not EarthSciASTDiff's, the operator is
                 // refused with its own message.
-                return Err(match astdiff::first_failing_term(&info, &owned) {
+                return Err(match astdiff::first_failing_term(oinfo, &owned) {
                     None => band_model_failed(astdiff::astdiff_message(e)),
                     Some(f) => {
                         band_source_error(BandSourceError::Failed(f), &ts, band_model_failed)
@@ -542,21 +645,30 @@ fn plan_read(
                 op.locality
             )));
         }
+        let held_dependent;
         let st = structure::structure(
-            &info,
+            oinfo,
             &axes,
             op,
             &terms,
-            &bands,
+            held_term_bands.get(name).unwrap_or(&bands),
             &sv,
             band_list,
             view.flat.operators(),
-            &state_dependent,
+            if held_set.is_empty() {
+                &state_dependent
+            } else {
+                held_dependent = oinfo.state_dependent();
+                &held_dependent
+            },
         )?;
         trace(&format!("operator {name}: bands and structure"));
         if !frozen_only.contains(name) {
             jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
             trace(&format!("operator {name}: jacobian document"));
+        }
+        if let Some(h) = held.get(name) {
+            held_docs.insert(name.clone(), held_values_document(&info, name, h));
         }
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
@@ -762,6 +874,10 @@ fn plan_read(
     // Rule 18's sign check (§5.9.7), at the sampled states.
     trace("numbers");
     let mut numbers = Numbers::new(&info, interval, &rhs_docs, scales);
+    numbers.held_docs = held_docs
+        .iter()
+        .map(|(n, d)| (n.clone(), (d.clone(), held[n].clone())))
+        .collect();
     for n in root.preorder() {
         if !matches!(n.kind, Kind::Solve) {
             continue;
@@ -883,7 +999,10 @@ fn plan_read(
                 // Rule 4: max_s ρ(u_s, p, t_s) · Δ ≥ 10, except for an
                 // operator whose Jacobian document reads a data-fed
                 // parameter (§5.5.2, D87).
-                if let Some(f) = jacobian_forcing(&info, &structures[name]).first() {
+                if let Some(f) =
+                    jacobian_forcing(held_infos.get(name).unwrap_or(&info), &structures[name])
+                        .first()
+                {
                     return Err(refuse(
                         codes::AUTO_STIFFNESS_READS_FORCING,
                         leaf.map_or("/schedule", |n| n.pointer.as_str()),
@@ -923,6 +1042,7 @@ fn plan_read(
     let inputs = settings::inputs(&rc, &info);
 
     let mut planned = Planned {
+        held: held.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -989,7 +1109,14 @@ fn plan_read(
                 } else {
                     "rhs"
                 },
-                extra: frozen_docs.remove(name).unwrap_or_default(),
+                extra: {
+                    let mut e = frozen_docs.remove(name).unwrap_or_default();
+                    // §6.9 (D165): the held-values document.
+                    if let Some(d) = held_docs.get(name) {
+                        e.push(("held", derived::to_bytes(d)));
+                    }
+                    e
+                },
             },
         );
     }
@@ -1043,7 +1170,7 @@ fn plan_read(
     let views: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
         rhs_flats.iter().map(|(o, f)| (o.as_str(), f)).collect();
     trace("rhs_sum");
-    let summands = sumcheck::rhs_sum(&info, &views)
+    let summands = sumcheck::rhs_sum(&info, &views, &held)
         .map_err(|m| refuse(codes::VALIDATION_RHS_SUM_FAILED, "/model", m))?;
     report.insert("rhs_sum".into(), json!({"summands": summands}));
     planned
@@ -1106,7 +1233,7 @@ fn plan_read(
             .map_err(internal)?;
         drop(terms_prog);
         let mut measured = Vec::new();
-        for ((s, jb), sc) in samples.iter().zip(&on.jb).zip(&scales) {
+        for (((s, jb), sc), hv) in samples.iter().zip(&on.jb).zip(&scales).zip(&on.held) {
             let at = validation::At {
                 dofs: &numbers.dofs,
                 sample: s,
@@ -1114,13 +1241,17 @@ fn plan_read(
                 names: &numbers.names,
                 scale: Some(sc),
             };
-            let r = validation::band_model(rhs, &at, jb, &on.pattern, &on.rows).map_err(|m| {
-                refuse(
-                    codes::VALIDATION_BAND_MODEL_FAILED,
-                    "/model",
-                    format!("operator {name} at t = {}: {m}", s.t),
-                )
-            })?;
+            // §5.4.1: the held values stay those of the sampled state.
+            let extra = numeric::held_extra(&on.rhs_held, hv);
+            let r = validation::band_model(rhs, &at, jb, &on.pattern, &on.rows, &extra).map_err(
+                |m| {
+                    refuse(
+                        codes::VALIDATION_BAND_MODEL_FAILED,
+                        "/model",
+                        format!("operator {name} at t = {}: {m}", s.t),
+                    )
+                },
+            )?;
             measured.push(r.to_json());
         }
         planned
@@ -1323,6 +1454,10 @@ impl Planned {
         out.insert("reads".into(), json!(op.reads));
         if !op.forcing.is_empty() {
             out.insert("forcing".into(), json!(op.forcing));
+        }
+        // §5.4.1 (D165): the held observeds, in order.
+        if let Some(h) = self.held.get(name) {
+            out.insert("held".into(), json!(h));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
@@ -1576,6 +1711,39 @@ impl Planned {
     /// Every band point is a key, whatever its value: the keys are the band
     /// pattern. For the conformance harness's comparison with the Julia
     /// planner's band values (§8.2).
+    /// A held operator's held values at `(u, t)` (§5.4.1), from its
+    /// held-values document, with its held states' offsets in `prog`, one of
+    /// its documents' programs; empty for an operator without held inputs.
+    fn held_at(
+        &self,
+        op: &str,
+        prog: &Program,
+        u: &[f64],
+        t: f64,
+        forcing: &numeric::Forcing,
+    ) -> Result<(Vec<usize>, Vec<Vec<f64>>)> {
+        let Some(names) = self.held.get(op) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let bytes = self.documents[op]
+            .extra
+            .iter()
+            .find(|(k, _)| *k == "held")
+            .map(|(_, b)| b)
+            .ok_or_else(|| internal(format!("operator {op} has no held-values document")))?;
+        let doc: Value = serde_json::from_slice(bytes).map_err(internal)?;
+        let h = numeric::Held::new(
+            &doc,
+            (self.interval.start, self.interval.end),
+            &self.dofs(),
+            names.clone(),
+        )
+        .map_err(internal)?;
+        let vals = h.values(u, t, forcing).map_err(internal)?;
+        let offs = h.offsets_in(prog).map_err(internal)?;
+        Ok((offs, vals))
+    }
+
     pub fn band_jacobian_at(
         &self,
         op: &str,
@@ -1604,8 +1772,18 @@ impl Planned {
             .keys()
             .map(|(r, c)| ((names[*r].clone(), names[*c].clone()), 0.0))
             .collect();
-        let jb =
-            numeric::band_jacobian(&prog, &dofs, bands, ops, u, t, forcing).map_err(internal)?;
+        let (offs, vals) = self.held_at(op, &prog, u, t, forcing)?;
+        let jb = numeric::band_jacobian(
+            &prog,
+            &dofs,
+            bands,
+            ops,
+            u,
+            t,
+            forcing,
+            &numeric::held_extra(&offs, &vals),
+        )
+        .map_err(internal)?;
         for ((r, c), v) in jb {
             out.insert((names[r].clone(), names[c].clone()), v);
         }
@@ -1636,7 +1814,17 @@ impl Planned {
         let dofs = self.dofs();
         let prog = Program::new(&doc, (self.interval.start, self.interval.end), &dofs)
             .map_err(internal)?;
-        let ft = numeric::time_derivative(&prog, &dofs, tb, u, t, forcing).map_err(internal)?;
+        let (offs, vals) = self.held_at(op, &prog, u, t, forcing)?;
+        let ft = numeric::time_derivative(
+            &prog,
+            &dofs,
+            tb,
+            u,
+            t,
+            forcing,
+            &numeric::held_extra(&offs, &vals),
+        )
+        .map_err(internal)?;
         let names = dofs.element_names();
         let mut out = BTreeMap::new();
         for en in tb {
@@ -1756,4 +1944,23 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// §6.9 (D165): the held-values document of operator `name` holding the
+/// observeds `held`: §6.5's frozen residual document of them, `FrozenEval.
+/// frozen_k` the `k`-th held observed.
+fn held_values_document(info: &ModelInfo, name: &str, held: &[String]) -> Value {
+    let extra: Vec<(String, Value, Value)> = held
+        .iter()
+        .enumerate()
+        .map(|(k, o)| {
+            (
+                crate::algebraic::frozen_state(k + 1),
+                crate::algebraic::frozen_declaration(info, o),
+                crate::algebraic::frozen_rhs(info, o),
+            )
+        })
+        .collect();
+    let refs: BTreeSet<String> = held.iter().cloned().collect();
+    derived::frozen_residual_document(info, name, &extra, &refs)
 }

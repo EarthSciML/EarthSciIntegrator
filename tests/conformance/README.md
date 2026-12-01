@@ -66,6 +66,7 @@ The script rewrites `plan.json`, `derived/` and `validation/` of each `<case>.go
 | `inverse_decay` | a state with no `default`, started only by its `ic` equation, that the band coefficient divides by: the Jacobian document gives it the `default` `1.0` (spec/plan.md §6.2 item 4, D89) |
 | `argument_bands` | a term's locality read from what operator references read in their array arguments (argument bands, D105): a term pointwise by its state bands but column through a face difference of a parameter on the face set `lev_nodes`, a term reading no state but stencil through an upwind difference of an observed; `axes.faces` pairing `lev_nodes` with `lev`, and without it the `likely_face_set` warning; an argument's dimension on an index set that is no axis reaching nothing (spec/plan.md §5.2.1–§5.2.3) |
 | `cross_component_term` | a `couple` term that reads two other components' variables, which provenance alone cannot place (D65), selected by provenance label and by owner |
+| `held_inputs` | held inputs (D165): a boundary layer that reads radiation's heating holds it at the start of its leaf's step when the leaf does not advance radiation (cases `split`, `frozen`), and not when it does (`together`); the plan entry's `held`, the held-values document, the documents with the held observed as a zero-right-hand-side state |
 | `toy_robertson`, `toy_photostationary_cells`, `toy_advection_reaction` | the toy problems' `.esm` versions under their M2 cases' run configs |
 
 ## Refusal fixtures: `plans/refusals/`

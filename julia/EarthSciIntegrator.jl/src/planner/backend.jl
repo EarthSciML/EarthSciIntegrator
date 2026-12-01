@@ -126,6 +126,10 @@ mutable struct OperatorArtifacts
     time_entries::Union{Nothing, Vector{EarthSciASTDiff.JacEntry}}
     time::Union{Nothing, DerivedDocument}
     time_built::Union{Nothing, BuiltDocument}
+    # An operator with held observeds (§5.4.1, §6.9): its held-values
+    # document and its build.
+    held::Union{Nothing, DerivedDocument}
+    held_built::Union{Nothing, BuiltDocument}
 end
 
 """
@@ -474,9 +478,13 @@ end
 function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     bind!(b, ctx)
     haskey(b.ops, op.name) && return b.ops[op.name]
-    d = DerivedDocument(is_algebraic(op) ? residual_document(ctx.model, op.name, op) : rhs_document(ctx.model, op.name, op.terms))
+    # §5.4.1: an operator with held observeds sees the model with them as
+    # states.
+    om = is_algebraic(op) ? ctx.model : op_model(ctx, op.name)
+    d = DerivedDocument(is_algebraic(op) ? residual_document(ctx.model, op.name, op) : rhs_document(om, op.name, op.terms))
     entries = try
-        document_bands(d.flat, "operator $(op.name)")
+        # A band into a held observed is a constant of the step (§5.4.1).
+        filter!(en -> !(String(en.v) in om.held), document_bands(d.flat, "operator $(op.name)"))
     catch e
         (e isa PlannerRefusal && e.code == "band_model_failed") || rethrow()
         # Pass 2 read the terms' structure only; a term whose full mode
@@ -489,7 +497,7 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
         d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(d.flat),
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a
 end
@@ -533,9 +541,56 @@ function time_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.time_built === nothing
         L = layout!(b, ctx)
-        a.time_built = build_document(time_document!(b, ctx, op).flat, L, ctx.time; fields = time_fields(L, a.time_entries))
+        a.time_built = build_document(
+            time_document!(b, ctx, op).flat, L, ctx.time; fields = time_fields(L, a.time_entries), probes = held_probes(ctx, op)
+        )
     end
     return a.time_built
+end
+
+"""The held states of operator `op`'s documents (§5.4.1), each with its extents, in order: the `probes` its builds keep the slots of."""
+held_probes(ctx, op::PlanOperator) = Pair{String, Vector{Int}}[
+    o => Int[ctx.model.sizes[X] for X in get(ctx.model.shapes, o, String[])] for o in get(ctx.held, op.name, String[])
+]
+
+"""
+    held_document!(b, ctx, op) -> Union{Nothing, DerivedDocument}
+
+§6.9 (D165): the held-values document of an operator with held observeds,
+built on first use: §6.5's frozen residual document of them, `FrozenEval.frozen_k`
+the `k`-th; `nothing` for an operator without held observeds.
+"""
+function held_document!(b::DiffBackend, ctx, op::PlanOperator)
+    haskey(ctx.held, op.name) || return nothing
+    a = artifacts!(b, ctx, op)
+    a.held === nothing && (a.held = observed_document(ctx.model, op.name, ctx.held[op.name]))
+    return a.held
+end
+
+"""
+    hold!(b, ctx, op, u, t, F)
+
+Sets the held states of operator `op`'s built documents (§5.4.1) to the
+held observeds' values at `(u, t)` with forcing `F`, from its held-values
+document; a no-op for an operator without held observeds.
+"""
+function hold!(b::DiffBackend, ctx, op::PlanOperator, u, t, F)
+    d = held_document!(b, ctx, op)
+    d === nothing && return
+    a = b.ops[op.name]
+    if a.held_built === nothing
+        probes = Pair{String, Vector{Int}}[
+            frozen_state(k) => last(p) for (k, p) in enumerate(held_probes(ctx, op))
+        ]
+        a.held_built = build_document(d.flat, layout!(b, ctx), ctx.time; probes)
+    end
+    H = a.held_built
+    du = eval_slots(H, u, t, F)
+    vals = Vector{Float64}[du[s] for s in H.probes]
+    for B in (a.rhs_built, a.jac_built, a.time_built)
+        B === nothing || (B.held[] = vals)
+    end
+    return
 end
 
 layout!(b::DiffBackend, ctx) = (bind!(b, ctx); b.layout === nothing ? (b.layout = DofLayout(ctx.model)) : b.layout)
@@ -591,7 +646,7 @@ is first does not matter.
 function rhs_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.rhs_built === nothing
-        a.rhs_built = build_document(a.rhs.flat, layout!(b, ctx), ctx.time)
+        a.rhs_built = build_document(a.rhs.flat, layout!(b, ctx), ctx.time; probes = held_probes(ctx, op))
         u0 = a.rhs_built.u0[a.rhs_built.perm]
         if b.u0 === nothing
             b.u0 = u0
@@ -620,7 +675,9 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
-        a.jac_built = build_document(jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands))
+        a.jac_built = build_document(
+            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands), probes = held_probes(ctx, op)
+        )
         a.points = band_points(L, a.bands; operators = a.rhs.flat.template_registry)
     end
     return a.jac_built
@@ -794,7 +851,10 @@ function gershgorin_bound(b::DiffBackend, ctx, op::PlanOperator)
     a = b.ops[op.name]
     rows = state_dofs(layout!(b, ctx), op.writes)
     ρ = maximum(
-        gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows) for (s, (t, u)) in enumerate(samples!(b, ctx))
+        (
+                hold!(b, ctx, op, u, t, sample_forcing(b, ctx, s));
+                gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows)
+            ) for (s, (t, u)) in enumerate(samples!(b, ctx))
     )
     get!(b.report, "gershgorin", Dict{String, Any}())[op.name] = ρ
     return ρ
@@ -850,6 +910,9 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
             op.structure["time_bands"] = Any[band_json(en) for en in b.ops[o].time_entries]
         end
+        # §6.9 (D165): the held-values document.
+        hd = held_document!(b, ctx, op)
+        hd === nothing || push!(docs, ("held", hd))
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
         for (kind, d) in docs
@@ -877,7 +940,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
     b.report["rhs_sum"] = Dict{String, Any}(
         "summands" => rhs_sum_check(
             m, [(o, b.ops[o].rhs.flat) for o in names if !is_algebraic(ctx.ops[o])];
-            expanded = isempty(get(ctx.config, "inline", Any[])) ? nothing : ctx.terms
+            expanded = isempty(get(ctx.config, "inline", Any[])) ? nothing : ctx.terms, held = ctx.held
         )
     )
     validation = Any[Dict{String, Any}("check" => "rhs_sum", "passed" => true)]
@@ -928,6 +991,7 @@ function time_band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
     values = Vector{Vector{Float64}}()
     for (s, (t, u)) in enumerate(samples!(b, ctx))
         F = sample_forcing(b, ctx, s)
+        hold!(b, ctx, op, u, t, F)
         du = eval_slots(T, u, t, F)
         fB = zeros(length(u))
         for (k, rs) in places
@@ -988,6 +1052,8 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
     samples = BandValueSample[]
     for (s, (t, u)) in enumerate(samples!(b, ctx))
         F = sample_forcing(b, ctx, s)
+        # §5.4.1: the held values stay those of the sampled state.
+        hold!(b, ctx, op, u, t, F)
         JB = band_values(B, P, a.points, u, t, F)
         # A non-finite band value fails the check whatever the independent
         # Jacobian says: every comparison with NaN is false.
@@ -1113,6 +1179,7 @@ function derived_files(b::DiffBackend)
         out["derived/$o.$(is_algebraic(b.ctx.ops[o]) ? "residual" : "rhs").esm"] = a.rhs.bytes
         a.jac === nothing || (out["derived/$o.jacobian.esm"] = a.jac.bytes)
         a.time === nothing || (out["derived/$o.time_derivative.esm"] = a.time.bytes)
+        a.held === nothing || (out["derived/$o.held.esm"] = a.held.bytes)
     end
     for (o, docs) in b.frozen, (kind, d) in docs
         out["derived/$o.$kind.esm"] = d.bytes

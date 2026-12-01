@@ -70,6 +70,11 @@ struct PlanModel
     # in code-point order. The solved unknowns are among `states`.
     residuals::Vector{Any}
     solved::Vector{String}
+    # The held observeds of the operator this view is built for
+    # (spec/plan.md §5.4.1, D165): each is a state with the zero right-hand
+    # side in that operator's documents, and its definition is not followed.
+    # Empty for the model itself ([`with_held`](@ref)).
+    held::Set{String}
 end
 
 is_solved(m, n) = n in m.solved
@@ -221,7 +226,7 @@ function plan_model(inp::PlanInputs)
         collect(keys(flat.observed_variables)), shapes, sizes, Set(keys(flat.lifted_shapes)), state_eqs,
         observed_defs, observed_definitions(flat), reaction_system_paths(inp.file),
         forcing_info(inp.file, flat), Set{String}(), OperatorRefs(flat.template_registry),
-        Any[], sort!(collect(solved))
+        Any[], sort!(collect(solved)), Set{String}()
     )
     append!(m.residuals, build_residuals(m))
     return m
@@ -290,4 +295,25 @@ end
 function component_of(name::AbstractString)
     i = findlast('.', name)
     return i === nothing ? "" : name[1:prevind(name, i)]
+end
+
+"""
+    with_held(m, held) -> PlanModel
+
+The model as an operator with the held observeds `held` sees it
+(spec/plan.md §5.4.1, D165): their definitions are dropped, so no closure
+over observeds follows them, and the derived documents built from it declare
+each as a state with the zero right-hand side in place of its definition.
+Its states, shapes and DOFs are the model's: a held observed is not a state
+of the plan.
+"""
+function with_held(m::PlanModel, held)
+    h = Set{String}(held)
+    defs = Dict{String, ASTExpr}(k => v for (k, v) in m.observed_defs if !(k in h))
+    rhs = Dict{String, Vector{ASTExpr}}(k => v for (k, v) in m.observed_rhs if !(k in h))
+    return PlanModel(
+        m.file, m.flat, m.contributions, m.states, m.state_set, m.canonical, m.params, m.observeds, m.shapes,
+        m.sizes, m.lifted, m.state_eqs, defs, rhs, m.reaction_systems, m.forcing, m.used_forcing, m.operators,
+        m.residuals, m.solved, h
+    )
 end

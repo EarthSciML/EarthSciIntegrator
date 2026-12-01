@@ -64,6 +64,11 @@ pub struct ModelInfo {
     /// The run config's `inline` components (spec/run-config.md §3.5,
     /// D144), in written order; empty when it has none.
     pub inline: Vec<String>,
+    /// The held observeds of the operator this view is built for
+    /// (spec/plan.md §5.4.1, D165): each is a state with the zero
+    /// right-hand side in that operator's documents, and its definition is
+    /// not followed. Empty for the model itself ([`ModelInfo::with_held`]).
+    pub held: BTreeSet<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -171,6 +176,21 @@ impl ModelInfo {
                 Some(out)
             }
         }
+    }
+
+    /// The model as an operator with the held observeds `held` sees it
+    /// (spec/plan.md §5.4.1, D165): their definitions are dropped, so no
+    /// closure over observeds follows them, and the derived documents
+    /// built from it declare each as a state with the zero right-hand side
+    /// in place of its definition. Its states, shapes and DOFs are the
+    /// model's: a held observed is not a state of the plan.
+    pub fn with_held(&self, held: &BTreeSet<String>) -> ModelInfo {
+        let mut out = self.clone();
+        for o in held {
+            out.observed_defs.remove(o);
+        }
+        out.held = held.clone();
+        out
     }
 
     /// Whether `name` is a state of the flattened model.
@@ -711,6 +731,7 @@ fn read_loaded(
                     .collect()
             })
             .unwrap_or_default(),
+        held: BTreeSet::new(),
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);

@@ -1,0 +1,45 @@
+# Held inputs (spec/plan.md §5.4.1, D165) in the Julia runtime: the fixture
+# `held_inputs`, whose boundary layer reads radiation's heating, planned and
+# run, against the same steps written out by hand. The boundary layer's
+# BackwardEuler leaf holds `Rad.heat` at its step's start, so its step is
+# linear in `T` and its Newton iteration converges at once. The Rust
+# counterpart is `rust/earthsci-integrator/tests/held_runtime.rs`.
+@testset "held inputs (D165)" begin
+    k, c, f, dt = 0.0002, 0.001, 0.5, 60.0
+    heat(T) = -k * (T - 250.0) * (T / 290.0)
+    function final(case)
+        out = mktempdir()
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "held_inputs", "$case.run.json"))
+        EarthSciIntegrator.write_plan(d, out)
+        p = JSON.parsefile(joinpath(out, "plan.json"))
+        run, _ = EarthSciIntegrator.build_plan_run(out)
+        forward!(run)
+        tspan = (Float64(p["time"]["start"]), Float64(p["time"]["end"]))
+        n = round(Int, (tspan[2] - tspan[1]) / dt)
+        return p, run.outputs[end][2], n
+    end
+    close(got, want) = all(abs(g - w) <= 1.0e-12 * abs(w) for (g, w) in zip(got, want))
+    p, u, n = final("split")
+    @test p["operators"]["pbl"]["held"] == ["Rad.heat"]
+    @test !haskey(p["operators"]["radiation"], "held")
+    @test haskey(p["derived"], "derived/pbl.held.esm")
+    T, q = 290.0, 0.01
+    for _ in 1:n
+        h = heat(T)
+        T = (T + dt * (c * 295.0 + f * h)) / (1.0 + dt * c)
+        q = (q + dt * c * 0.015) / (1.0 + dt * c)
+        T += dt * heat(T)
+    end
+    @test close(u, [T, q])
+    p, u, n = final("frozen")
+    @test p["operators"]["pbl"]["held"] == ["Rad.heat"]
+    T, q = 290.0, 0.01
+    for _ in 1:n
+        h = heat(T)
+        T = (T + dt * (c * 295.0 + f * h + h)) / (1.0 + dt * c)
+        q = (q + dt * c * 0.015) / (1.0 + dt * c)
+    end
+    @test close(u, [T, q])
+    p, _, _ = final("together")
+    @test !haskey(p["operators"]["pbl"], "held")
+end
