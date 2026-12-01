@@ -18,7 +18,7 @@ use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::{column_local, LinsolveKind};
+use earthsci_integrator_solvers::linalg::{ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -738,12 +738,12 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
-            let ls = linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
+            let ls = linsolve(l.linsolve.as_ref(), &structure, id).map_err(|e| {
                 // block_lu asked of a leaf an operator kept dense: say why.
                 let asks_block = matches!(
                     linsolve(
                         l.linsolve.as_ref(),
-                        Structure::BlockDiagonal { ncells: 1, n: 1 },
+                        &Structure::BlockDiagonal { ncells: 1, n: 1 },
                         id
                     ),
                     Ok(LinsolveKind::BlockLu { .. })
@@ -1298,11 +1298,14 @@ fn wants_banded(v: Option<&serde_json::Value>) -> bool {
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D131): some operator is a column operator over the leaf's own
-/// states (`column_over`), all of those agree, and the half-bandwidths are
-/// the largest distances below and above the diagonal, in level-major local
-/// indices, of the band entries of the leaf's `pointwise` and `column`
-/// operators that land in the leaf.
+/// §8.3, D131, D153) over its state vector `dofs`. Its columns hold the
+/// states the leaf's own operators `ops` write: some operator is a column
+/// operator over those (`column_over`), and all of those agree. The other
+/// DOFs of the leaf, which only its frozen operators write (D145), are
+/// decoupled. The half-bandwidths are the largest distances below and above
+/// the diagonal, in level-major local indices, of the band entries of the
+/// leaf's `pointwise` and `column` operators inside the columns; their
+/// entries from a column row into a decoupled DOF are the couplings.
 fn column_structure<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],
     dofs: &[usize],
@@ -1313,9 +1316,12 @@ fn column_structure<T: Scalar>(
             "leaf {id}: linsolve banded needs column storage (operator-interface.md §4, §8.3): {why}"
         ))
     };
+    let mut own: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    own.sort_unstable();
+    own.dedup();
     let mut col: Option<ColumnOver> = None;
     for o in ops {
-        if let Some(c) = o.column_over(dofs) {
+        if let Some(c) = o.column_over(&own) {
             match &col {
                 None => col = Some(c),
                 Some(c0) if *c0 == c => {}
@@ -1325,38 +1331,33 @@ fn column_structure<T: Scalar>(
     }
     let Some(c) = col else {
         return Err(refuse(
-            "no column operator whose axis every one of the leaf's state variables holds, in one shape",
+            "no column operator whose axis (or a face set of it) every state the leaf's own \
+             operators write holds, over the same horizontal positions",
         ));
     };
-    let (mut kl, mut ku) = (0usize, 0usize);
+    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    let vars: Vec<ColumnVar> = c
+        .vars
+        .iter()
+        .map(|&(start, nv, stride)| ColumnVar {
+            start: leaf(start).expect("a column variable of the leaf"),
+            nv,
+            stride,
+        })
+        .collect();
+    let mut entries = Vec::new();
     for o in ops {
         if !matches!(o.locality_class(), Some("pointwise") | Some("column")) {
             continue;
         }
         for (r, cc) in o.band_entries() {
-            let (Ok(lr), Ok(lc)) = (dofs.binary_search(&r), dofs.binary_search(&cc)) else {
-                continue;
-            };
-            let (ci, a) = column_local(c.ncols, c.n, c.nv, c.stride, lr);
-            let (cj, b) = column_local(c.ncols, c.n, c.nv, c.stride, lc);
-            if ci != cj {
-                return Err(refuse(&format!(
-                    "operator {}'s entry ({r}, {cc}) couples two columns",
-                    o.name()
-                )));
+            if let (Some(lr), Some(lc)) = (leaf(r), leaf(cc)) {
+                entries.push((lr, lc));
             }
-            kl = kl.max(a.saturating_sub(b));
-            ku = ku.max(b.saturating_sub(a));
         }
     }
-    Ok(Structure::Column {
-        ncols: c.ncols,
-        n: c.n,
-        nv: c.nv,
-        stride: c.stride,
-        kl,
-        ku,
-    })
+    let layout = ColumnLayout::new(dofs.len(), c.ncols, &vars, entries).map_err(|e| refuse(&e))?;
+    Ok(Structure::Column(Arc::new(layout)))
 }
 
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
@@ -1366,7 +1367,7 @@ fn column_structure<T: Scalar>(
 /// (M2) the Rust implementation offers only these two direct solvers.
 fn linsolve(
     v: Option<&serde_json::Value>,
-    structure: Structure,
+    structure: &Structure,
     id: &str,
 ) -> Result<LinsolveKind, Error> {
     use serde_json::Value;

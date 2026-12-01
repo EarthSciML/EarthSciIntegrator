@@ -88,6 +88,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "subcycle"),
     ("picard_pairing", "picard"),
     ("picard_pairing", "newton"),
+    ("toy_column_staggered", "trbdf2"),
+    ("toy_column_staggered", "rodas4"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -844,11 +846,16 @@ fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
-    // `toy_column_imex`'s stencil seam (M4b, D131).
+    // `toy_column_imex`'s stencil seam (M4b, D131), and none for
+    // `toy_column_staggered`'s face set (D153).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
-            "forced_column" | "reseact_mini" | "argument_bands" | "toy_column_imex"
+            "forced_column"
+                | "reseact_mini"
+                | "argument_bands"
+                | "toy_column_imex"
+                | "toy_column_staggered"
         )
     }) {
         let ours = planned(fixture, case);
@@ -1397,6 +1404,29 @@ fn periodic_stencil() {
         let eqs = rhs["models"]["Transport"]["equations"].as_array().unwrap();
         assert_eq!(eqs.len(), 2);
         assert_eq!(eqs[1]["lhs"], json!({"op": "ic", "args": ["Transport.q"]}));
+    }
+}
+
+/// A column operator lists the vertical axis's face sets (D153), which a
+/// banded leaf's columns hold beside the axis; a frozen operator's
+/// structure is written as any other's.
+#[test]
+fn toy_column_staggered() {
+    for case in ["trbdf2", "rodas4"] {
+        let p = planned("toy_column_staggered", case);
+        let o = p.operator_json("dyn");
+        same(&o["locality"], &json!({"class": "column"}), "locality");
+        same(
+            &o["structure"]["column"],
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1}),
+            "column",
+        );
+        same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
+        same(
+            &p.operator_json("phys")["writes"],
+            &json!(["Col.Ts", "Col.Tsk", "Col.q"]),
+            "phys writes",
+        );
     }
 }
 

@@ -401,8 +401,10 @@ pub struct PlannedOperator {
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
     /// for each state of `states`, the 0-based dimension of its shape that
-    /// is that axis, if any (D131).
-    column: Option<(String, Vec<Option<usize>>)>,
+    /// is that axis or one of its face sets (`structure.column.faces`), with
+    /// the shape's other index sets, if it has exactly one such dimension
+    /// (D131, D153).
+    column: Option<(String, Vec<Option<(usize, Vec<String>)>>)>,
     /// The switching surfaces (spec/methods.md §16.2), `None` for an
     /// operator without any.
     pub(crate) switching: Option<Switching>,
@@ -487,7 +489,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         &self.name
     }
     fn structure(&self) -> Structure {
-        self.structure
+        self.structure.clone()
     }
     fn depends_on_t(&self) -> bool {
         self.depends_on_t
@@ -554,11 +556,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
-        // §8.3, D131: the leaf's own state variables, whole, of one shape
-        // that holds the axis at one dimension.
+        // §8.3, D131, D153: the state variables at `dofs`, whole, each
+        // holding the axis or a face set of it at one dimension, the others
+        // the same index sets of the same extents.
         let (axis, dims) = self.column.as_ref()?;
-        let mut shape: Option<(&Vec<usize>, usize)> = None;
-        let (mut whole, mut n) = (0, 0);
+        let mut horizontal: Option<(&Vec<String>, Vec<usize>)> = None;
+        let mut vars = Vec::new();
+        let mut whole = 0;
         for ((start, ext), dim) in self.states.iter().zip(dims) {
             let len: usize = ext.iter().product();
             let lo = dofs.partition_point(|&j| j < *start);
@@ -566,30 +570,32 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             if hi == lo {
                 continue;
             }
-            let d = (*dim)?;
+            let (d, rest) = dim.as_ref()?;
             if hi - lo != len {
                 return None;
             }
-            match shape {
-                None => shape = Some((ext, d)),
-                Some((e, d0)) if e == ext && d0 == d => {}
+            let hext: Vec<usize> = ext
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != *d)
+                .map(|(_, &e)| e)
+                .collect();
+            match &horizontal {
+                None => horizontal = Some((rest, hext)),
+                Some((r0, h0)) if *r0 == rest && *h0 == hext => {}
                 _ => return None,
             }
+            vars.push((*start, ext[*d], ext[..*d].iter().product()));
             whole += len;
-            n += 1;
         }
-        let (ext, d) = shape?;
+        let (_, hext) = horizontal?;
         if whole != dofs.len() {
             return None;
         }
-        let nv = ext[d];
-        let ncells: usize = ext.iter().product();
         Some(ColumnOver {
             axis: axis.clone(),
-            ncols: ncells / nv,
-            n,
-            nv,
-            stride: ext[..d].iter().product(),
+            ncols: hext.iter().product(),
+            vars,
         })
     }
     fn band_entries(&self) -> Vec<(usize, usize)> {
@@ -2460,16 +2466,32 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // A column operator's axis, at its dimension of each state (D131).
+    // A column operator's axis, at its dimension of each state: the axis
+    // or one of its face sets, which the plan lists (D131, D153).
     let column = st["column"]["axis"].as_str().map(|axis| {
+        let faces: Vec<&str> = st["column"]["faces"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let vertical = |a: &str| a == axis || faces.contains(&a);
         (
             axis.to_string(),
             dofs.states
                 .keys()
                 .map(|x| {
-                    shapes
-                        .get(x)
-                        .and_then(|sh| sh.iter().position(|a| a == axis))
+                    let sh = shapes.get(x)?;
+                    let mut at = (0..sh.len()).filter(|&i| vertical(&sh[i]));
+                    let d = at.next()?;
+                    if at.next().is_some() {
+                        return None;
+                    }
+                    let rest = sh
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != d)
+                        .map(|(_, a)| a.clone())
+                        .collect();
+                    Some((d, rest))
                 })
                 .collect(),
         )

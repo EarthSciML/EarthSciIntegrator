@@ -57,8 +57,9 @@ pub struct Structure {
     pub bands: Vec<JacEntry>,
     /// Pointwise operators whose class is `block_diagonal`.
     pub block: Option<Block>,
-    /// Column operators: the vertical axis, `kl` and `ku`.
-    pub column: Option<(String, i64, i64)>,
+    /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
+    /// of the vertical axis (`axes.faces`, in code-point order; D153).
+    pub column: Option<(String, i64, i64, Vec<String>)>,
     /// Stencil operators: the footprint, sorted.
     pub footprint: Option<Vec<Vec<i64>>>,
     /// The time band list (spec/plan.md §6.7), for an operator with a
@@ -278,7 +279,13 @@ fn structure_from(
                     ku = ku.max(*o);
                 }
             }
-            Some((v.clone(), kl, ku))
+            let faces = axes
+                .faces
+                .iter()
+                .filter(|(_, c)| *c == v)
+                .map(|(f, _)| f.clone())
+                .collect();
+            Some((v.clone(), kl, ku, faces))
         }
         _ => None,
     };
@@ -337,8 +344,12 @@ impl Structure {
         if let Some(b) = &self.block {
             out.insert("block".into(), b.json.clone());
         }
-        if let Some((axis, kl, ku)) = &self.column {
-            out.insert("column".into(), json!({"axis": axis, "kl": kl, "ku": ku}));
+        if let Some((axis, kl, ku, faces)) = &self.column {
+            let mut c = json!({"axis": axis, "kl": kl, "ku": ku});
+            if !faces.is_empty() {
+                c["faces"] = json!(faces);
+            }
+            out.insert("column".into(), c);
         }
         if let Some(f) = &self.footprint {
             out.insert("stencil".into(), json!({"footprint": f}));
@@ -380,7 +391,7 @@ mod tests {
             depends_on_t: false,
             bands: vec![],
             block: None,
-            column: Some(("lev".into(), 1, 2)),
+            column: Some(("lev".into(), 1, 2, vec![])),
             footprint: Some(vec![vec![-1, 0], vec![0, 0]]),
             time_bands: None,
             operators: OperatorRegistry::default(),

@@ -763,6 +763,10 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
         w = Set(op.writes)
         kl, ku = column_bandwidth(BandEntry[x for x in pattern() if x.col in w], m, axes)
         s["column"] = Dict{String, Any}("axis" => axes.vertical, "kl" => kl, "ku" => ku)
+        # The face sets of the vertical axis, which a banded leaf's columns
+        # hold beside it (D153).
+        fs = sort!([f for (f, c) in axes.faces if c == axes.vertical])
+        isempty(fs) || (s["column"]["faces"] = Any[fs...])
     elseif loc === :stencil
         s["stencil"] = Dict{String, Any}("footprint" => stencil_footprint(pattern(), m, axes))
     end
