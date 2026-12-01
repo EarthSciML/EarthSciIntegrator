@@ -576,7 +576,9 @@ end
 function samples!(b::DiffBackend, ctx)
     bind!(b, ctx)
     b.samples === nothing || return b.samples
-    return b.samples = sampled_states(initial_state!(b, ctx), ctx.time)
+    u0 = initial_state!(b, ctx)
+    scales = get(ctx.config, "sampling_scale", Dict{String, Any}())     # D152
+    return b.samples = sampled_states(u0, ctx.time; base = sampling_base(u0, layout!(b, ctx), scales))
 end
 
 """

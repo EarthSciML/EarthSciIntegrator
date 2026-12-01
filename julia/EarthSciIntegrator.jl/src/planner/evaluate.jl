@@ -80,16 +80,35 @@ end
 
 §5.5.1: `(t_s, u_s)` for s = 1, 2, 3: `t_s = t0 + (tf − t0) q_s`, `q_s` = 0.25,
 0.5, 0.75, and `u_s[n] = b_n (0.5 + r_{s,n})`, `b_n` the initial state's
-`u0[n]`, or 1 where that is zero.
+`u0[n]`, or 1 where that is zero; `base`, when given, replaces that rule
+([`sampling_base`](@ref)).
 """
-function sampled_states(u0::AbstractVector{Float64}, time::Tuple{Float64, Float64})
+function sampled_states(u0::AbstractVector{Float64}, time::Tuple{Float64, Float64}; base = nothing)
     t0, tf = time
+    b = base === nothing ? [(x != 0 ? x : 1.0) for x in u0] : base
     return [
         (
             t0 + (tf - t0) * q,
-            [(u0[n] != 0 ? u0[n] : 1.0) * (0.5 + splitmix_unit(s, n - 1)) for n in eachindex(u0)],
+            [b[n] * (0.5 + splitmix_unit(s, n - 1)) for n in eachindex(u0)],
         ) for (s, q) in enumerate((0.25, 0.5, 0.75))
     ]
+end
+
+"""
+    sampling_base(u0, L, scales) -> Vector{Float64}
+
+§5.5.1's sampling base with the run config's `sampling_scale` (D152): every
+DOF of a state `scales` names takes that state's scale; every other DOF
+`u0[n]`, or 1 where that is zero.
+"""
+function sampling_base(u0::AbstractVector{Float64}, L::DofLayout, scales::AbstractDict)
+    b = [(x != 0 ? x : 1.0) for x in u0]
+    for (name, s) in scales
+        haskey(L.offset, name) || continue
+        o = L.offset[name]
+        b[(o + 1):(o + prod(L.extents[name]; init = 1))] .= Float64(s)
+    end
+    return b
 end
 
 """

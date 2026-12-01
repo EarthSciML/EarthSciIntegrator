@@ -583,6 +583,22 @@ const PLAN_FILES = String[]
             Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
     end
 
+    # D152: a state the run config's `sampling_scale` names is sampled around
+    # its scale; every other state keeps the default rule.
+    @testset "sampling_scale" begin
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together_scaled.run.json"))
+        b, ctx = d.ctx.backend, d.ctx
+        L = EarthSciIntegrator.layout!(b, ctx)
+        q, T = L.offset["Asm.q"] + 1, L.offset["Asm.T"] + 1
+        for (_, u) in EarthSciIntegrator.samples!(b, ctx)
+            @test 0.001 <= u[q] < 0.003
+            @test 150 <= u[T] < 450
+        end
+        d0 = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together.run.json"))
+        without_rc(x) = (p = Dict{String, Any}(JSON.parse(EarthSciIntegrator.plan_json(x))); p["inputs"] = filter(kv -> kv[1] != "run_config", p["inputs"]); p)
+        @test without_rc(d) == without_rc(d0)
+    end
+
     @testset "validation refuses" begin
         d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
         b, ctx = d.ctx.backend, d.ctx

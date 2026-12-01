@@ -310,9 +310,28 @@ pub fn sampling_base(u0: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// The sampling base of §5.5.1 with the run config's `sampling_scale`
+/// (D152): every DOF of a state `scales` names takes that state's scale,
+/// every other DOF [`sampling_base`]'s value.
+pub fn scaled_sampling_base(u0: &[f64], dofs: &Dofs, scales: &BTreeMap<String, f64>) -> Vec<f64> {
+    let mut base = sampling_base(u0);
+    for (name, s) in scales {
+        if let Some((start, ext)) = dofs.states.get(name) {
+            let len: usize = ext.iter().product();
+            base[*start..*start + len].fill(*s);
+        }
+    }
+    base
+}
+
 /// The three sampled states of §5.5.1 over the interval `[t0, tf]`.
 pub fn samples(u0: &[f64], t0: f64, tf: f64) -> Vec<Sample> {
-    let base = sampling_base(u0);
+    samples_around(&sampling_base(u0), t0, tf)
+}
+
+/// The three sampled states of §5.5.1 around the sampling base `base`
+/// over the interval `[t0, tf]`.
+pub fn samples_around(base: &[f64], t0: f64, tf: f64) -> Vec<Sample> {
     SAMPLE_QUANTILES
         .iter()
         .enumerate()
@@ -339,7 +358,17 @@ pub fn sampled_states(
     t0: f64,
     tf: f64,
 ) -> Result<Vec<Sample>, String> {
-    let mut out = samples(u0, t0, tf);
+    sampled_states_around(info, &sampling_base(u0), t0, tf)
+}
+
+/// [`sampled_states`] around the sampling base `base` ([`scaled_sampling_base`]).
+pub fn sampled_states_around(
+    info: &ModelInfo,
+    base: &[f64],
+    t0: f64,
+    tf: f64,
+) -> Result<Vec<Sample>, String> {
+    let mut out = samples_around(base, t0, tf);
     for (s, f) in out.iter_mut().zip(sampled_forcing(info)?) {
         s.forcing = f;
     }

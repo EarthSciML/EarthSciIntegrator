@@ -167,6 +167,14 @@
     "code": "reshard_without_shard_scope",
     "at": "/schedule/partition/reshard"
   },
+  "sampling-scale-not-state": {
+    "code": "name_wrong_kind",
+    "at": "/sampling_scale/Rad.k"
+  },
+  "sampling-scale-unresolved": {
+    "code": "name_unresolved",
+    "at": "/sampling_scale/Asm.nope"
+  },
   "schedule-update": {
     "code": "unsupported_parameter_update",
     "at": "/model"

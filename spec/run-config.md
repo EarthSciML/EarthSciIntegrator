@@ -104,6 +104,10 @@ When forming terms (spec/plan.md §5.1.1), the planner replaces each observed of
 
 The expansion is exact algebra (distribution and re-association of sums), so the sum of the operators' right-hand sides is the model's right-hand side; floating-point sums may differ in the last bits, within the tolerance of spec/plan.md §8.1's sum check.
 
+### 3.6 Sampling scales: `sampling_scale`
+
+`"sampling_scale": {"<state>": <scale>, …}` gives the planner's checks a magnitude to sample a state around (spec/plan.md §5.5.1, D152). The planner's Jacobian validation and Gershgorin bound evaluate each operator at three states drawn around the initial state, element by element, and an element that starts at zero is drawn around 1. For a state whose physical magnitude is far from 1 and that starts at zero, such as a cloud species in kg/kg in a clear column, that draw is outside the model's domain: 1 kg/kg of rain melting drives the temperature below 0 K. A state named here is drawn around its scale at every element instead, whatever its initial value; every other state keeps the default rule. Keys are states of the flattened model, as `plan.json` names them (`name_unresolved`, `name_wrong_kind` at `/sampling_scale/<key>` otherwise); values are positive numbers. The scale only moves the sampled states: beyond the run config's hash, it changes a plan only through a check's outcome or stiffness rule 4's classification.
+
 ## 4. The schedule
 
 The schedule is a tree of nodes. Every node advances the model over an interval `[t, t+Δ]` that its parent gives it; the root receives the macro step (§5). Exactly one combinator key identifies a node's kind.
@@ -266,7 +270,7 @@ The run config names no data: where the data is, which records a parameter recei
 The schema checks structure. The planner additionally refuses, naming the offending key:
 
 1. a `model` that does not load, or a `solver.external` that does not name this file back (§1);
-2. a qualified name that does not resolve in the flattened model, or resolves to the wrong kind (a map target that is not a state variable or parameter, a map source that is not an observed or has another shape than its target (`map_shape_mismatch`), a limit that is not a scalar observed, a `bind_dt` key that is not a parameter, a per-variable `abstol` key or `domain.nonnegative` entry that is not a state), or a `precision` key that is not `default`, an operator name or a node id;
+2. a qualified name that does not resolve in the flattened model, or resolves to the wrong kind (a map target that is not a state variable or parameter, a map source that is not an observed or has another shape than its target (`map_shape_mismatch`), a limit that is not a scalar observed, a `bind_dt` key that is not a parameter, a per-variable `abstol` key, `domain.nonnegative` entry or `sampling_scale` key that is not a state), or a `precision` key that is not `default`, an operator name or a node id;
 3. an operator name used in the schedule (a `leaf` or `coupled` list, a `frozen` entry, an `imex` entry, or a `map` node) that is neither defined nor an existing default operator;
 4. a term selected by two operators, an operator whose selector matches nothing, or a term with no owner that no selector matches while some selector uses `components` (§3.1);
 5. an operator that the schedule never advances, or advances twice in one invocation outside `strang`: an operator named by two `leaf`, `coupled` or `solve` nodes (a `strang` running a child twice is one place). A `frozen` entry counts as advancing for "never advances" but not for "twice" (spec/plan.md §7.1, D84);

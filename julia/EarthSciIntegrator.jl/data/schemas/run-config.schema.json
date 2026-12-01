@@ -38,6 +38,12 @@
       "oneOf": [{"$ref": "#/$defs/node"}, {"$ref": "#/$defs/auto"}]
     },
     "step": {"$ref": "#/$defs/step"},
+    "sampling_scale": {
+      "description": "Per-state sampling scales for the planner's checks (spec/plan.md §5.5.1, D152): a state named here is sampled around this magnitude at every element instead of around its initial value (or 1 where that is zero). Keys are states of the flattened model.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+      "additionalProperties": {"type": "number", "exclusiveMinimum": 0}
+    },
     "partition": {"$ref": "#/$defs/partition"},
     "precision": {"$ref": "#/$defs/precision"},
     "adjoint": {"$ref": "#/$defs/adjoint"},

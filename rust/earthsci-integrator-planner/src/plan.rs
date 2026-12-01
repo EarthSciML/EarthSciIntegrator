@@ -135,6 +135,8 @@ struct Numbers<'a> {
     names: Vec<String>,
     /// Each operator's right-hand-side document, by operator name.
     rhs_docs: &'a BTreeMap<String, Value>,
+    /// The run config's `sampling_scale` (§5.5.1, D152), by state.
+    scales: BTreeMap<String, f64>,
     /// `u_0` (§4), from the first right-hand-side document built: every one
     /// builds the same, which [`Numbers::rhs`] checks.
     u0: Option<Vec<f64>>,
@@ -188,7 +190,12 @@ fn band_source_error(
 }
 
 impl<'a> Numbers<'a> {
-    fn new(info: &'a ModelInfo, interval: Interval, rhs_docs: &'a BTreeMap<String, Value>) -> Self {
+    fn new(
+        info: &'a ModelInfo,
+        interval: Interval,
+        rhs_docs: &'a BTreeMap<String, Value>,
+        scales: BTreeMap<String, f64>,
+    ) -> Self {
         let dofs = Dofs::new(info);
         let names = dofs.element_names();
         Numbers {
@@ -197,6 +204,7 @@ impl<'a> Numbers<'a> {
             dofs,
             names,
             rhs_docs,
+            scales,
             u0: None,
             states: None,
             rhs: BTreeMap::new(),
@@ -251,10 +259,16 @@ impl<'a> Numbers<'a> {
                 self.rhs(&first)?;
             }
             let u0 = self.u0.as_ref().expect("set above");
-            let samples =
-                numeric::sampled_states(self.info, u0, self.interval.start, self.interval.end)
-                    .map_err(internal)?;
-            self.states = Some((numeric::sampling_base(u0), samples));
+            // D152: the run config's per-state sampling scales.
+            let base = numeric::scaled_sampling_base(u0, &self.dofs, &self.scales);
+            let samples = numeric::sampled_states_around(
+                self.info,
+                &base,
+                self.interval.start,
+                self.interval.end,
+            )
+            .map_err(internal)?;
+            self.states = Some((base, samples));
         }
         Ok(self.states.as_ref().expect("set above"))
     }
@@ -455,6 +469,7 @@ fn plan_read(
     }
     // The scale of the used data-fed parameters, after pass 3 (§4.1).
     check_forcing_scale(&info)?;
+    let scales = check_sampling_scale(&rc, &info)?;
 
     // D151: an operator the schedule runs only frozen gets no Jacobian
     // document and no band numbers; nothing reads them. (An `"auto"`
@@ -746,7 +761,7 @@ fn plan_read(
     }
     // Rule 18's sign check (§5.9.7), at the sampled states.
     trace("numbers");
-    let mut numbers = Numbers::new(&info, interval, &rhs_docs);
+    let mut numbers = Numbers::new(&info, interval, &rhs_docs, scales);
     for n in root.preorder() {
         if !matches!(n.kind, Kind::Solve) {
             continue;
@@ -1137,6 +1152,41 @@ fn plan_read(
         "warnings": warnings,
     });
     Ok(planned)
+}
+
+/// The run config's `sampling_scale` (§5.5.1, D152): each key must be a
+/// state of the flattened model, in code-point order (`name_unresolved`,
+/// `name_wrong_kind` at `/sampling_scale/<key>`). The schema makes each
+/// value a positive number.
+fn check_sampling_scale(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, f64>> {
+    let mut out = BTreeMap::new();
+    let Some(m) = rc.at("/sampling_scale").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    let mut keys: Vec<&String> = m.keys().collect();
+    keys.sort();
+    for k in keys {
+        let at = crate::error::ptr("/sampling_scale", k);
+        if !info.is_name(k) {
+            return Err(refuse(
+                codes::NAME_UNRESOLVED,
+                at,
+                format!("sampling_scale key {k} is not a name of the flattened model"),
+            ));
+        }
+        if !info.is_state(k) {
+            return Err(refuse(
+                codes::NAME_WRONG_KIND,
+                at,
+                format!("sampling_scale key {k} is not a state of the flattened model"),
+            ));
+        }
+        let s = m[k]
+            .as_f64()
+            .ok_or_else(|| internal(format!("sampling_scale {k} is not a number")))?;
+        out.insert(k.clone(), s);
+    }
+    Ok(out)
 }
 
 /// `forcing_without_scale` (§4.1): every used data-fed parameter needs a

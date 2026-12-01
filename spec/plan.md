@@ -116,7 +116,7 @@ The planner runs these steps in order and stops at the first refusal. A refusal 
 1. pass 1's terms and owners (§5.1.1–§5.1.2; `term_origin_unknown`);
 2. each term's locality (§5.2.2–§5.2.4 applied to the term; `band_model_failed`), since selection reads it;
 3. selection (§5.1.3), with its refusals in the order §5.1.3 gives;
-4. each operator's class and radius (§5.2.4), pass 3 (§5.3), the scale of the used data-fed parameters (§4.1; `forcing_without_scale`) and pass 4 (§5.4; `band_model_failed`), each pass taking the operators in code-point order of their names;
+4. each operator's class and radius (§5.2.4), pass 3 (§5.3), the scale of the used data-fed parameters (§4.1; `forcing_without_scale`), the run config's `sampling_scale` (§5.5.1; `name_unresolved` or `name_wrong_kind` at `/sampling_scale/<key>`, keys in code-point order) and pass 4 (§5.4; `band_model_failed`), each pass taking the operators in code-point order of their names;
 5. the schedule (§7.1); then the algebraic structure (§5.9): for each `solve` and `coupled` node with algebraic operators, in tree order, its singularity test, pairing and uniqueness, then each algebraic operator's class, pass 3 and pass 4 on its residual document, operators in code-point order of their names, then rule 18's sign check (§5.9.7); then the step (§7.3), the partition (§7.4), which reads the algebraic operators' radii, the precision (§7.5) and the adjoint (§7.6);
 6. the strategies (§5.5), then the precision check of §7.5 that waits for a resolved method (`precision_low_with_classical_rosenbrock` on a leaf whose `alg` is `"auto"`);
 7. the derived documents (§6) and validation (§8).
@@ -298,7 +298,7 @@ Passes 5 and 8 evaluate at three **sampled states** $s = 1, 2, 3$:
 - time $t_s = t_0 + (t_f - t_0)\,q_s$, with $q_s$ = 0.25, 0.5, 0.75 and the interval of §7.2;
 - parameters at their defaults;
 - data-fed parameters (§4.1) at **sampled forcing values** (D87): $F_s[m] = b^F_m \cdot (0.5 + r_{s+3,m})$ for every element $m$ (0-based) of the **canonical forcing order**, the used data-fed parameters' (§4.1) names sorted by code point, each array's elements column-major (a scalar is one element). $b^F_m$ is the parameter's `default` at that element, nonzero by §4.1. Unused data-fed parameters have no sampled values: no derived document declares them (§6.3). $r_{s+3,m}$ is the function below at sample index $s + 3$, so the forcing stream (4, 5, 6) never meets the state stream (1, 2, 3). Every element of a record axis is sampled on its own, so the two records of a bracket differ and a model's time blend between them is exercised;
-- state $u_s[n] = b_n \cdot (0.5 + r_{s,n})$ for every DOF $n$ in canonical order, where $u_0$ is the initial state of §4, read from an operator's right-hand-side document, and $b_n = u_0[n]$ if it is nonzero and $1$ otherwise, and $r_{s,n} \in [0, 1)$ is SplitMix64 of the 64-bit unsigned integer $z = 2^{32} s + n$:
+- state $u_s[n] = b_n \cdot (0.5 + r_{s,n})$ for every DOF $n$ in canonical order, where $u_0$ is the initial state of §4, read from an operator's right-hand-side document, and $b_n = u_0[n]$ if it is nonzero and $1$ otherwise, except that every DOF of a state the run config's `sampling_scale` names takes that state's scale as $b_n$ (D152; spec/run-config.md §3.6), and $r_{s,n} \in [0, 1)$ is SplitMix64 of the 64-bit unsigned integer $z = 2^{32} s + n$:
 
 ```
 z = z + 0x9E3779B97F4A7C15

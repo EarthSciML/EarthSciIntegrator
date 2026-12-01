@@ -88,6 +88,26 @@ function check_forcing_scale(m::PlanModel)
     return nothing
 end
 
+"""
+    check_sampling_scale(m, config)
+
+§5.5.1 (D152): each key of the run config's `sampling_scale` must be a state
+of the flattened model, keys in code-point order (`name_unresolved`,
+`name_wrong_kind` at `/sampling_scale/<key>`). The schema makes each value a
+positive number.
+"""
+function check_sampling_scale(m::PlanModel, config)
+    sc = get(config, "sampling_scale", nothing)
+    sc === nothing && return nothing
+    for k in sort!(String.(collect(keys(sc))))
+        at = jptr("/sampling_scale", k)
+        kind = name_kind(m, k)
+        kind === nothing && refuse("name_unresolved", at, "sampling_scale key $k is not a name of the flattened model")
+        kind === :state || refuse("name_wrong_kind", at, "sampling_scale key $k is a $kind, not a state of the flattened model")
+    end
+    return nothing
+end
+
 _default_elements(d::Real) = (d,)
 _default_elements(d::AbstractArray) = Iterators.flatten(_default_elements(x) for x in d)
 _default_elements(d) = (d,)

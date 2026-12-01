@@ -81,6 +81,7 @@ const CASES: &[(&str, &str)] = &[
     ("assembly_inline", "by-process"),
     ("assembly_inline", "frozen"),
     ("assembly_inline", "frozen_auto"),
+    ("assembly_inline", "together_scaled"),
     ("assembly_inline", "together"),
     ("map_parameter", "lagged"),
     ("toy_source_decay_map", "limits"),
@@ -1827,5 +1828,31 @@ fn frozen_only_operator_has_no_jacobian() {
             json!({"class": "nonstiff", "source": "frozen"})
         };
         assert_eq!(stiffness, &want, "{case}: pbl's stiffness");
+    }
+}
+
+/// D152: a state the run config's `sampling_scale` names is sampled around
+/// its scale; the plan is otherwise the one without the key.
+#[test]
+fn sampling_scale_moves_only_the_samples() {
+    let a = planned("assembly_inline", "together");
+    let b = planned("assembly_inline", "together_scaled");
+    let strip = |p: &Planned| {
+        let mut v: Value = serde_json::from_slice(&p.plan_bytes().unwrap()).unwrap();
+        v["inputs"]["run_config"] = Value::Null;
+        v
+    };
+    assert_eq!(strip(&a), strip(&b));
+    let dofs = Dofs::new(&b.model);
+    let u0 = initial_state(&b, &dofs);
+    let scales: std::collections::BTreeMap<String, f64> =
+        [("Asm.T".to_string(), 300.0), ("Asm.q".to_string(), 0.002)].into();
+    let base = numeric::scaled_sampling_base(&u0, &dofs, &scales);
+    let (qs, _) = &dofs.states["Asm.q"];
+    let (ts, _) = &dofs.states["Asm.T"];
+    assert_eq!((base[*qs], base[*ts]), (0.002, 300.0));
+    for s in numeric::samples_around(&base, 0.0, 600.0) {
+        assert!((0.001..0.003).contains(&s.u[*qs]), "{}", s.u[*qs]);
+        assert!((150.0..450.0).contains(&s.u[*ts]), "{}", s.u[*ts]);
     }
 }

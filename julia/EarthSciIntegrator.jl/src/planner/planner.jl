@@ -91,6 +91,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
         dof_sets!(m, ctx.ops[o])
     end
     check_forcing_scale(m)                             # §4.1, after pass 3
+    check_sampling_scale(m, config)                    # §5.5.1, D152
     for o in opnames                                   # pass 4
         ctx.ops[o].structure = operator_structure(backend, ctx, ctx.ops[o])
     end
