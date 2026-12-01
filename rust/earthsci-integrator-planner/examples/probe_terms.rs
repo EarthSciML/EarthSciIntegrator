@@ -39,6 +39,36 @@ fn main() {
         }
         return;
     }
+    // `--observed-probe <name>...`: each named observed probed alone as the
+    // row of a copy of the first term whose dependent variable has its shape.
+    if rest.first().map(String::as_str) == Some("--observed-probe") {
+        let shape_of = |x: &str| {
+            info.shapes
+                .get(x)
+                .cloned()
+                .or_else(|| info.flat.observed_variables.get(x).and_then(|v| v.shape.clone()))
+                .unwrap_or_default()
+        };
+        for o in &rest[1..] {
+            let sh = shape_of(o);
+            let Some(base) = ts.iter().find(|t| shape_of(&t.variable) == sh) else {
+                eprintln!("observed {o}: no term of shape {sh:?}");
+                continue;
+            };
+            let mut t = base.clone();
+            t.expr = earthsci_ast::Expr::Variable(o.clone());
+            t.names = info.names_in(&t.expr);
+            let t0 = Instant::now();
+            let r = testing::probe(&info, std::slice::from_ref(&t));
+            let n = match &r {
+                Ok(Ok(b)) => format!("{} bands", b[0].len()),
+                Ok(Err(m)) => format!("failed: {m}"),
+                Err(e) => format!("error: {e:?}"),
+            };
+            eprintln!("observed {o}: {n}, {:.1} s, {:.0} MB", t0.elapsed().as_secs_f64(), rss_mb());
+        }
+        return;
+    }
     let only: Vec<usize> = rest.iter().map(|a| a.parse().unwrap()).collect();
     for (k, t) in ts.iter().enumerate() {
         eprintln!(

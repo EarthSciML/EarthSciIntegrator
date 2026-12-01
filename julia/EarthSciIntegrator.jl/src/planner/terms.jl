@@ -168,6 +168,46 @@ function _inline_summand(x::Inliner, s::ASTExpr)
     return ASTExpr[s]
 end
 
+
+# D144: an expanded term of an array state written cell by cell (as §6.4
+# writes a residual): `faq` over the state's index sets, output indices
+# `_r1`, `_r2`, …, of the term with every array name of the state's shape read
+# at the cell. Only a term built of names, numbers and elementwise operations
+# is rewritten; a bare name, or a term with any other array, an index name
+# `_r…`, or a structural node, is kept as it stands.
+const _ELEMENTWISE = Set(["+", "-", "*", "/", "^", "pow", "exp", "log", "log10", "sqrt", "abs", "sin", "cos", "tan", "tanh", "min", "max", "sign"])
+
+_name_shape(m::PlanModel, x::AbstractString) = get(m.shapes, x, String[])
+
+function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
+    e isa VarExpr && return e
+    names = cell_names(length(shape))
+    body = _at_cell(m, shape, names, e)
+    body === nothing && return e
+    ranges = Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names))
+    return OpExpr("faq", ASTExpr[]; output_idx = Any[names...], ranges = ranges, expr_body = body)
+end
+
+function _at_cell(m::PlanModel, shape, names, e::ASTExpr)
+    (e isa NumExpr || e isa IntExpr) && return e
+    if e isa VarExpr
+        e.name in names && return nothing
+        sh = _name_shape(m, e.name)
+        isempty(sh) && return e
+        sh == shape || return nothing
+        return OpExpr("index", ASTExpr[e, (VarExpr(n) for n in names)...])
+    end
+    e isa OpExpr || return nothing
+    (e.op in _ELEMENTWISE && all(k -> k in ("op", "args"), keys(_ser(e)))) || return nothing
+    args = ASTExpr[]
+    for a in e.args
+        c = _at_cell(m, shape, names, a)
+        c === nothing && return nothing
+        push!(args, c)
+    end
+    return OpExpr(e.op, args)
+end
+
 """
     build_terms(m; inline = String[]) -> Vector{Term}
 
@@ -207,8 +247,10 @@ function build_terms(m::PlanModel; inline::Vector{String} = String[])
                     )
                 end
             end
+            shape = (x.expanded && !lifted) ? _name_shape(m, var) : String[]
             for t in summands
                 is_zero_literal(t) && continue
+                isempty(shape) || (t = _cell_form(m, shape, t))
                 refs = referenced_names(m, t)
                 push!(
                     terms, Term(

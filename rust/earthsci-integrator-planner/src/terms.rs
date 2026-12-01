@@ -3,6 +3,7 @@
 use crate::error::{codes, refuse, Result};
 use crate::model::{differentiated, node, ModelInfo};
 use earthsci_ast::{Expr, ExpressionNode, TermOrigin};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One additive summand of one contribution of a state equation.
@@ -261,6 +262,83 @@ impl<'a> Inliner<'a> {
     }
 }
 
+
+/// A name's declared shape (index-set names), empty for a scalar.
+fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
+    info.shapes
+        .get(x)
+        .cloned()
+        .or_else(|| info.flat.parameters.get(x).and_then(|v| v.shape.clone()))
+        .or_else(|| info.flat.observed_variables.get(x).and_then(|v| v.shape.clone()))
+        .unwrap_or_default()
+}
+
+/// D144: an expanded term of an array state written cell by cell (as
+/// §6.4 writes a residual): `faq` over the state's index sets, output
+/// indices `_r1`, `_r2`, …, of the term with every array name of the
+/// state's shape read at the cell. Only a term built of names, numbers and
+/// elementwise operations is rewritten; a bare name, or a term with any
+/// other array, any index name `_r…`, or a structural node (`faq`, `index`,
+/// `makearray`, `apply_operator`, …), is kept as it stands.
+fn cell_form(info: &ModelInfo, shape: &[String], e: &Expr) -> Expr {
+    if matches!(e, Expr::Variable(_)) {
+        return e.clone();
+    }
+    let names: Vec<String> = (1..=shape.len()).map(|k| format!("_r{k}")).collect();
+    let v = serde_json::to_value(e).unwrap_or(Value::Null);
+    let Some(body) = at_cell(info, shape, &names, &v) else {
+        return e.clone();
+    };
+    let ranges: Map<String, Value> = names
+        .iter()
+        .zip(shape)
+        .map(|(n, s)| (n.clone(), json!({ "from": s })))
+        .collect();
+    let faq = json!({"op": "faq", "args": [], "output_idx": names, "ranges": ranges, "expr": body});
+    serde_json::from_value(faq).unwrap_or_else(|_| e.clone())
+}
+
+/// The elementwise ops `cell_form` reads through.
+const ELEMENTWISE: &[&str] = &[
+    "+", "-", "*", "/", "^", "pow", "exp", "log", "log10", "sqrt", "abs", "sin", "cos", "tan",
+    "tanh", "min", "max", "sign",
+];
+
+fn at_cell(info: &ModelInfo, shape: &[String], names: &[String], v: &Value) -> Option<Value> {
+    match v {
+        Value::Number(_) => Some(v.clone()),
+        Value::String(n) => {
+            if names.contains(n) {
+                return None;
+            }
+            let sh = name_shape(info, n);
+            if sh.is_empty() {
+                Some(v.clone())
+            } else if sh == shape {
+                let mut args = vec![json!(n)];
+                args.extend(names.iter().map(|x| json!(x)));
+                Some(json!({"op": "index", "args": args}))
+            } else {
+                None
+            }
+        }
+        Value::Object(m) => {
+            let op = m.get("op")?.as_str()?;
+            if !ELEMENTWISE.contains(&op) || m.keys().any(|k| k != "op" && k != "args") {
+                return None;
+            }
+            let args = m
+                .get("args")?
+                .as_array()?
+                .iter()
+                .map(|a| at_cell(info, shape, names, a))
+                .collect::<Option<Vec<_>>>()?;
+            Some(json!({"op": op, "args": args}))
+        }
+        _ => None,
+    }
+}
+
 /// The terms of the flattened model, in flattened-equation order, then
 /// contribution order, then summand order (§5.1.1, §2.1). An empty
 /// `origins` list is `term_origin_unknown`.
@@ -341,7 +419,15 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
             // A contribution whose summands the expansion changed: its terms
             // skip §5.1.2 rule 1 (D144).
             let changed = inliner.expanded;
-            let summands = expanded.into_iter().filter(|s| !is_literal_zero(s));
+            let shape = if changed && !lifted {
+                name_shape(info, variable)
+            } else {
+                Vec::new()
+            };
+            let summands = expanded
+                .into_iter()
+                .filter(|s| !is_literal_zero(s))
+                .map(|s| if shape.is_empty() { s } else { cell_form(info, &shape, &s) });
             for (s, expr) in summands.enumerate() {
                 let names = info.names_in(&expr);
                 out.push(Term {
