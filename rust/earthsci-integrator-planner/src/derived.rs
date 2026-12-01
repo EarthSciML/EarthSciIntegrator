@@ -142,15 +142,17 @@ pub fn zero(info: &ModelInfo, state: &str) -> Value {
     json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]})
 }
 
-/// The left fold `((t_1 + t_2) + t_3) + …` of `terms` as nested binary `+`
-/// (§6.1.2); `None` for no term.
+/// The sum `t_1 + t_2 + …` of `terms` as one n-ary `+` in term order, or
+/// the one term itself (§6.1.2, D164); `None` for no term. One node keeps
+/// the document's nesting independent of the number of terms, within what
+/// EarthSciAST reads back from text.
 fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
-    terms.into_iter().fold(None, |acc, t| {
-        Some(match acc {
-            None => expr_json(t),
-            Some(a) => json!({"op": "+", "args": [a, expr_json(t)]}),
-        })
-    })
+    let mut args: Vec<Value> = terms.into_iter().map(expr_json).collect();
+    match args.len() {
+        0 => None,
+        1 => args.pop(),
+        _ => Some(json!({"op": "+", "args": args})),
+    }
 }
 
 /// A state equation's left-hand side, `D(x)` on the whole state.

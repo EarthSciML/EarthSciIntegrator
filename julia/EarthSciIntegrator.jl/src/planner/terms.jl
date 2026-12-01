@@ -210,7 +210,9 @@ end
 # `_r…`, or a structural node, is kept as it stands.
 const _ELEMENTWISE = Set(["+", "-", "*", "/", "^", "pow", "exp", "log", "log10", "sqrt", "abs", "sin", "cos", "tan", "tanh", "min", "max", "sign"])
 
-_name_shape(m::PlanModel, x::AbstractString) = get(m.shapes, x, String[])
+# A name's declared shape, or for an observed declared without one its
+# inferred index sets (`undeclared_axes`, D163); empty for a scalar.
+_name_shape(m::PlanModel, x::AbstractString) = get(m.shapes, x, get(m.undeclared_axes, x, String[]))
 
 function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
     e isa VarExpr && return e

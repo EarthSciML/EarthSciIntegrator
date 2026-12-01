@@ -14,8 +14,8 @@ function zero_rhs(m::PlanModel, x::AbstractString)
     )
 end
 
-"""The left fold `((t₁ + t₂) + t₃) + …` of serialized terms as nested binary `+` (§6.1.2)."""
-fold_sum(xs::AbstractVector) = foldl((a, b) -> Dict{String, Any}("op" => "+", "args" => Any[a, b]), xs)
+"""The sum `t₁ + t₂ + …` of serialized terms as one n-ary `+` in term order, or the one term itself (§6.1.2, D164)."""
+fold_sum(xs::AbstractVector) = length(xs) == 1 ? xs[1] : Dict{String, Any}("op" => "+", "args" => Any[xs...])
 
 """
 The variable a non-differential equation's left-hand side defines, or
@@ -267,7 +267,7 @@ function forcing_stubs(m::PlanModel, fed)
     )
 end
 
-"""The equation `D(var) = …` of state `var`, flattened equation `ei`, holding the terms `ts` (§6.1.2): their left fold, inside the lift's `faq` when `lifted`, or the zero right-hand side when there are none."""
+"""The equation `D(var) = …` of state `var`, flattened equation `ei`, holding the terms `ts` (§6.1.2): their n-ary sum, inside the lift's `faq` when `lifted`, or the zero right-hand side when there are none."""
 function state_equation(m::PlanModel, ei::Int, var::AbstractString, lifted::Bool, ts::AbstractVector)
     exprs = ASTExpr[t.expr for t in ts]
     rhs = if isempty(ts)

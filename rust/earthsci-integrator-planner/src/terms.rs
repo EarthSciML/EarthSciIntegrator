@@ -295,7 +295,9 @@ impl<'a> Inliner<'a> {
     }
 }
 
-/// A name's declared shape (index-set names), empty for a scalar.
+/// A name's declared shape (index-set names), or for an observed declared
+/// without one its inferred index sets ([`ModelInfo::undeclared_axes`]);
+/// empty for a scalar.
 fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
     info.shapes
         .get(x)
@@ -307,6 +309,7 @@ fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
                 .get(x)
                 .and_then(|v| v.shape.clone())
         })
+        .or_else(|| info.undeclared_axes.get(x).cloned())
         .unwrap_or_default()
 }
 

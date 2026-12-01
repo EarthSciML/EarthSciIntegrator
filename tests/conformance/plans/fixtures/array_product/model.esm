@@ -2,7 +2,7 @@
   "esm": "2.1.0",
   "metadata": {
     "name": "array_product",
-    "description": "D163: a state equation over an index set written as whole-array arithmetic (esm-spec 4.3.4 name-aligned broadcast), not as a faq, as EqWeFiC's CBM-Z column writes its tendencies: the decay term reads two arrays of the state's shape, the deposition term reads two of them and a scalar of another array at a literal subscript."
+    "description": "D163: a state equation over an index set written as whole-array arithmetic (esm-spec 4.3.4 name-aligned broadcast), not as a faq, as EqWeFiC's CBM-Z column writes its tendencies: the decay term reads x and kr, an observed declared without a shape that spans cell by the union rule (as a 0-D component's coefficient lifted over a column does); the deposition term reads two arrays of the state's shape and a scalar of another array at a literal subscript."
   },
   "index_sets": {
     "cell": {
@@ -68,9 +68,17 @@
             0.25
           ],
           "description": "inverse layer depth"
+        },
+        "kr": {
+          "type": "unknown",
+          "description": "the decay rate as a 0-D component's coefficient reaches a column: an observed declared without a shape, k read through it (EqWeFiC's CBMZRateConstants.k_R001 = CBMZColumn.j_no2)"
         }
       },
       "equations": [
+        {
+          "lhs": "kr",
+          "rhs": "k"
+        },
         {
           "lhs": {
             "op": "D",
@@ -89,7 +97,7 @@
                   {
                     "op": "*",
                     "args": [
-                      "k",
+                      "kr",
                       "x"
                     ]
                   }

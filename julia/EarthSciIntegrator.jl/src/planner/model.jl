@@ -70,9 +70,32 @@ struct PlanModel
     # in code-point order. The solved unknowns are among `states`.
     residuals::Vector{Any}
     solved::Vector{String}
+    # The index sets of each observed declared without a shape whose
+    # definition spans named index sets (esm-spec §4.3.4, "An undeclared
+    # result takes the union"), as EarthSciASTDiff's band context infers
+    # them: a 0-D component's coefficients lifted over a column by its
+    # couplings. §5.1.1's cell form reads them (D163).
+    undeclared_axes::Dict{String, Vector{String}}
 end
 
 is_solved(m, n) = n in m.solved
+
+"""
+    undeclared_axes(flat) -> Dict{String, Vector{String}}
+
+[`PlanModel`](@ref)'s `undeclared_axes`: EarthSciASTDiff's band context over
+the flattened model, restricted to observeds declared without a shape.
+"""
+function undeclared_axes(flat)
+    out = Dict{String, Vector{String}}()
+    all(v -> v.shape !== nothing, values(flat.observed_variables)) && return out
+    ctx = EarthSciASTDiff._ctx(EarthSciASTDiff.sysview(flat))
+    for (n, a) in ctx.axes
+        v = get(flat.observed_variables, n, nothing)
+        (v !== nothing && v.shape === nothing) && (out[n] = String.(a))
+    end
+    return out
+end
 
 """The data source `name` of the loaded document, or `nothing`."""
 data_source(file, name) = (file === nothing || file.data_sources === nothing) ? nothing : get(file.data_sources, name, nothing)
@@ -247,7 +270,7 @@ function plan_model(inp::PlanInputs)
         collect(keys(flat.observed_variables)), shapes, sizes, Set(keys(flat.lifted_shapes)), state_eqs,
         observed_defs, observed_definitions(flat), reaction_system_paths(inp.file),
         forcing_info(inp.file, flat), Set{String}(), OperatorRefs(flat.template_registry),
-        Any[], sort!(collect(solved))
+        Any[], sort!(collect(solved)), undeclared_axes(flat)
     )
     append!(m.residuals, build_residuals(m))
     return m
