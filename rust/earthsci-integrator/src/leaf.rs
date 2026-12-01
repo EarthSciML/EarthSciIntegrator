@@ -229,6 +229,10 @@ pub struct LeafSpec<T: Scalar> {
     /// step evaluates their sum once at its start state and adds it, as a
     /// constant, to every stage's right-hand side (WRF `rk_addtend_dry`).
     pub frozen: Vec<Arc<dyn Operator<T>>>,
+    /// Per frozen operator, `Some((period, phase))` for an entry with
+    /// `every` (`hold: "tendency"`): re-evaluated only on steps that contain
+    /// a firing time `phase + k·period`, and held in between (D145).
+    pub frozen_every: Vec<Option<(f64, f64)>>,
 }
 
 /// A unit leaf's link to its operators and its re-sharding signal
@@ -1011,6 +1015,8 @@ impl<T: Scalar> LeafSpec<T> {
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal } = lw;
         let b = self.bound(background);
+        // The held frozen tendencies, carried across invocations (D145).
+        let held = RefCell::new(std::mem::take(&mut persist.held));
         let mut out = LeafOutcome {
             steps: Vec::new(),
             accepted: 0,
@@ -1076,7 +1082,7 @@ impl<T: Scalar> LeafSpec<T> {
             // The forcing of each call is the one this step takes
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
-            b.freeze(u, pb, t);
+            b.freeze(u, pb, t, h, &held);
             // A frozen sum changes from step to step, so the last stage of
             // the previous step is not this step's first (D145).
             let reuse = cache.filter(|&(_, hb)| (!leaf_bound || hb == h) && self.frozen.is_empty());
@@ -1255,7 +1261,7 @@ impl<T: Scalar> LeafSpec<T> {
                     // from t0, which ends at the first stop at the latest
                     // (operator-interface.md §8.4.1).
                     b.set_step(t0, inp.dtmax);
-                    b.freeze(u, pb, t0);
+                    b.freeze(u, pb, t0, inp.dtmax, &held);
                     let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| b.rhs(o, uu, pb, tt));
                     out.rhs_calls += nf as u64;
                     h0
@@ -1421,6 +1427,7 @@ impl<T: Scalar> LeafSpec<T> {
         if adaptive {
             persist.proposal = Some(hctrl);
         }
+        persist.held = held.into_inner();
         out.rhs_calls += w.nf() as u64;
         Ok(out)
     }
@@ -1501,6 +1508,13 @@ impl<T: Scalar> std::ops::Deref for Bound<'_, T> {
     }
 }
 
+/// Whether some `phase + k·period`, `k ≥ 0`, lies in `[a, b)` (spec/run-config.md §4.9).
+pub fn fires_in(period: f64, phase: f64, a: f64, b: f64) -> bool {
+    let k = ((a - phase) / period).ceil().max(0.0);
+    let tf = phase + k * period;
+    tf >= a && tf < b
+}
+
 /// `v[dofs[i]] ← x[i]`.
 fn put<T: Copy>(v: &mut [T], dofs: &[usize], x: &[T]) {
     for (&j, &a) in dofs.iter().zip(x) {
@@ -1524,16 +1538,37 @@ impl<T: Scalar> Bound<'_, T> {
     /// `u` (spec/run-config.md §4.6, D145); every right-hand side of the
     /// step then adds their sum. A no-op for a leaf without them. Call it
     /// after [`set_step`](Bound::set_step), before the step's first stage.
-    pub fn freeze(&self, u: &[T], p: &[f64], t: f64) {
-        if self.leaf.frozen.is_empty() {
+    pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<Vec<Option<Vec<f64>>>>) {
+        let leaf = self.leaf;
+        if leaf.frozen.is_empty() {
             return;
         }
         let mut c = vec![T::zero(); u.len()];
-        self.lift(&mut c, u, true, &[], |o, uu, _| {
-            for op in &self.leaf.frozen {
-                op.rhs(o, uu, p, t);
+        let mut held = held.borrow_mut();
+        held.resize(leaf.frozen.len(), None);
+        for (k, op) in leaf.frozen.iter().enumerate() {
+            let every = leaf.frozen_every.get(k).copied().flatten();
+            // An every entry fires on a step [t, t + h) that contains a
+            // firing time, and on its first step (nothing is held yet).
+            let fires = match every {
+                None => true,
+                Some((period, phase)) => held[k].is_none() || fires_in(period, phase, t, t + h),
+            };
+            if fires {
+                let mut ck = vec![T::zero(); u.len()];
+                self.lift(&mut ck, u, true, &[], |o, uu, _| op.rhs(o, uu, p, t));
+                if every.is_some() {
+                    held[k] = Some(ck.iter().map(|x| x.to_f64()).collect());
+                }
+                for (a, b) in c.iter_mut().zip(&ck) {
+                    *a += *b;
+                }
+            } else if let Some(hk) = &held[k] {
+                for (a, &b) in c.iter_mut().zip(hk) {
+                    *a += T::from_f64(b);
+                }
             }
-        });
+        }
         *self.frozen.borrow_mut() = c;
     }
 

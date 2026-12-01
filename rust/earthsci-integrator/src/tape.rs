@@ -453,6 +453,9 @@ pub struct LeafPersist {
     /// by shard: a record lists a shard's cells only on its first record or
     /// when they changed since (spec/partitioning.md §11).
     pub recorded: Vec<Vec<usize>>,
+    /// Each held frozen entry's tendency over the leaf's DOFs (spec/run-config.md
+    /// §4.6, D145), by entry; `None` before its first firing.
+    pub held: Vec<Option<Vec<f64>>>,
 }
 
 impl LeafPersist {
@@ -466,6 +469,7 @@ impl LeafPersist {
             signal: Vec::new(),
             signal_step: None,
             recorded: Vec::new(),
+            held: Vec::new(),
         }
     }
 

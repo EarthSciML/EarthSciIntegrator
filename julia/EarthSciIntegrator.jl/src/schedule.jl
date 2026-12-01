@@ -548,10 +548,13 @@ products: the frozen sum depends on each step's start state, whose adjoint is
 not implemented, so an adjoint through it is refused.
 """
 mutable struct FrozenTendency{S} <: AbstractOperator
-    inner::S
-    c::Vector{Float64}
+    inner::S                                         # OperatorSum of the frozen operators
+    c::Vector{Float64}                               # their sum at the current step's start
     structure::Structure
+    every::Vector{Union{Nothing, Tuple{Float64, Float64}}}  # per operator: (period, phase) of a held entry
+    held::Vector{Any}                                # per operator: (t, tendency) at its last firing, shared across invocations
 end
+FrozenTendency(inner, c, st) = FrozenTendency(inner, c, st, Union{Nothing, Tuple{Float64, Float64}}[nothing for _ in inner.ops], Any[nothing for _ in inner.ops])
 opname(::FrozenTendency) = "frozen"
 structure(f::FrozenTendency) = f.structure
 depends_on_t(::FrozenTendency) = false
@@ -561,11 +564,36 @@ rhs!(f::FrozenTendency, out, u, p, t) = (out .+= f.c; out)
 jvp_u!(f::FrozenTendency, out, u, p, t, v) = out
 jac!(f::FrozenTendency, out, u, p, t) = out
 ft!(f::FrozenTendency, out, u, p, t) = out
-with_background(f::FrozenTendency, u) = FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure)
+with_background(f::FrozenTendency, u) =
+    FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure, f.every, f.held)
 
-"""`freeze!(ops, u, p, t)`: evaluate the frozen sums among `ops` at the step's start state (D145)."""
-freeze!(f::FrozenTendency, u, p, t) = (fill!(f.c, 0.0); rhs!(f.inner, f.c, u, p, t); nothing)
-freeze!(s::OperatorSum, u, p, t) = (foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t), s.ops); nothing)
+"""Whether some `phase + k·period`, `k ≥ 0`, lies in `[a, b)` (spec/run-config.md §4.9)."""
+function fires_in(period, phase, a, b)
+    k = max(ceil((a - phase) / period), 0.0)
+    tf = phase + k * period
+    return tf >= a && tf < b
+end
+
+"""
+`freeze!(ops, u, p, t, h)`: evaluate the frozen sums among `ops` at the step's
+start state (D145). An `every` entry is re-evaluated on a step `[t, t + h)` that
+contains a firing time, on the first step of a run, and held otherwise.
+"""
+function freeze!(f::FrozenTendency, u, p, t, h)
+    fill!(f.c, 0.0)
+    for (k, op) in enumerate(f.inner.ops)
+        ev, hk = f.every[k], f.held[k]
+        if ev === nothing || hk === nothing || t < hk[1] || fires_in(ev[1], ev[2], t, t + h)
+            ck = rhs!(op, zeros(length(f.c)), u, p, t)
+            ev === nothing || (f.held[k] = (t, ck))
+            f.c .+= ck
+        else
+            f.c .+= hk[2]
+        end
+    end
+    return nothing
+end
+freeze!(s::OperatorSum, u, p, t, h) = (foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops); nothing)
 has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
 
 function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
@@ -580,15 +608,30 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         push!(ops, prob.operators[n])
     end
     # `frozen` (spec/run-config.md §4.6, D145): operators evaluated once per
-    # step at its start state, their sum added to every stage. The `every …
-    # hold` entries are not implemented yet.
+    # step at its start state, their sum added to every stage; `every` entries
+    # only on steps that contain a firing time.
     fnames = String[]
+    fevery = Union{Nothing, Tuple{Float64, Float64}}[]
     if haskey(spec, "frozen")
         fz = spec["frozen"]
         fz isa AbstractVector || throw(ConfigError("leaf $id: frozen is a list of operator names"))
         for e in fz
-            e isa AbstractString ||
-                throw(UnsupportedError("leaf $id: a frozen entry with every (a held tendency, spec/run-config.md §4.6) is not implemented"))
+            # A name, or {"every": op, "period": P, "phase": φ, "hold": "tendency"}.
+            if e isa AbstractDict
+                for k in keys(e)
+                    k in ("every", "period", "phase", "hold") || throw(ConfigError("leaf $id: unknown key '$k' on a frozen entry"))
+                end
+                get(e, "hold", nothing) == "tendency" ||
+                    throw(ConfigError("leaf $id: a frozen entry with every holds its tendency (hold \"tendency\")"))
+                haskey(e, "period") || throw(ConfigError("leaf $id: a frozen every entry needs a period"))
+                push!(fevery, (parse_duration(e["period"], prob, "leaf $id: frozen period"),
+                               haskey(e, "phase") ? parse_duration(e["phase"], prob, "leaf $id: frozen phase") : 0.0))
+                e = e["every"]
+            elseif e isa AbstractString
+                push!(fevery, nothing)
+            else
+                throw(ConfigError("leaf $id: a frozen entry is an operator name or an every object"))
+            end
             haskey(prob.operators, e) || throw(ConfigError("leaf $id: frozen names operator '$e', which $(prob.name) does not define"))
             push!(fnames, String(e))
         end
@@ -686,7 +729,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
     if !isempty(frozen_ops)
         get(get(spec, "control", Dict{String, Any}()), "dt_scope", "auto") in ("cell", "shard") &&
             throw(UnsupportedError("leaf $id: frozen operators on a cell or shard scoped leaf are not implemented (D145)"))
-        ft = FrozenTendency(OperatorSum(frozen_ops), zeros(N), structure(opsum))
+        ft = FrozenTendency(OperatorSum(frozen_ops), zeros(N), structure(opsum), fevery, Any[nothing for _ in frozen_ops])
         ops = vcat(ops, ft)
         opsum = OperatorSum(ops)
         imex === nothing || (imex = (imex[1] === nothing ? OperatorSum(AbstractOperator[ft]) : OperatorSum(vcat(collect(imex[1].ops), ft)), imex[2]))

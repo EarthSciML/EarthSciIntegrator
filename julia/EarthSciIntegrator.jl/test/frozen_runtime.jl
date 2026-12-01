@@ -43,4 +43,24 @@ fz_cfg(sch, dt; adjoint = nothing) = (
         forward!(r)
         gradient(r)
     end
+    # A frozen every entry (WRF radt): re-evaluated on steps that contain a
+    # firing time and held in between.
+    period = 0.02
+    run = build_run(fz_cfg(Dict("leaf" => "transport", "alg" => "RK4", "dt" => "step",
+        "frozen" => [Dict("every" => "reaction", "period" => period, "hold" => "tendency")]), dt); tspan = (t0, t1))
+    forward!(run)
+    got = run.outputs[end][2]
+    u = copy(prob.u0)
+    c = nothing
+    for k in 0:(round(Int, (t1 - t0) / dt) - 1)
+        t, tn = t0 + k * dt, t0 + (k + 1) * dt
+        (c === nothing || EarthSciIntegrator.fires_in(period, 0.0, t, tn)) && (c = f(re, u, t))
+        g(x, τ) = f(tr, x, τ) .+ c
+        k1 = g(u, t)
+        k2 = g(u .+ (dt / 2) .* k1, t + dt / 2)
+        k3 = g(u .+ (dt / 2) .* k2, t + dt / 2)
+        k4 = g(u .+ dt .* k3, t + dt)
+        u = u .+ (dt / 6) .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+    end
+    @test maximum(abs.(got .- u)) <= 1.0e-13 * maximum(abs.(u))
 end

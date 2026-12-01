@@ -420,6 +420,7 @@ impl<T: Scalar> ScopePlan<T> {
             // A DAE is a coupled node, which is always global.
             dae: None,
             frozen: Vec::new(),
+            frozen_every: Vec::new(),
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),

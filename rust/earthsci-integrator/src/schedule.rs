@@ -572,18 +572,48 @@ fn build_leaf<T: Scalar>(
     // the leaf over its interval.
     // `frozen` (spec/run-config.md §4.6, D145): operators evaluated once
     // per step at its start state, their sum added to every stage. The
-    // `every … hold` entries are not implemented yet.
+    // `every` entries are re-evaluated only on steps that contain a firing.
+    use serde_json::Value;
     let mut frozen = Vec::new();
+    let mut frozen_every = Vec::new();
     if let Some(fz) = &l.frozen {
         let entries = fz.as_array().ok_or_else(|| {
             Error::Config(format!("leaf {id}: frozen is a list of operator names"))
         })?;
         for e in entries {
-            let Some(nm) = e.as_str() else {
-                return Err(Error::Unimplemented(format!(
-                    "leaf {id}: a frozen entry with every (a held tendency, spec/run-config.md §4.6) is not implemented"
-                )));
+            // A name, or {"every": op, "period": P, "phase": φ, "hold": "tendency"}.
+            let (nm, every) = match e {
+                Value::String(nm) => (nm.as_str(), None),
+                Value::Object(m) => {
+                    for k in m.keys() {
+                        if !matches!(k.as_str(), "every" | "period" | "phase" | "hold") {
+                            return Err(Error::Config(format!("leaf {id}: unknown key {k:?} on a frozen entry")));
+                        }
+                    }
+                    if m.get("hold").and_then(Value::as_str) != Some("tendency") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: a frozen entry with every holds its tendency (hold \"tendency\")"
+                        )));
+                    }
+                    let nm = m.get("every").and_then(Value::as_str).ok_or_else(|| {
+                        Error::Config(format!("leaf {id}: a frozen entry's every names an operator"))
+                    })?;
+                    let period = crate::config::parse_duration(m.get("period").ok_or_else(|| {
+                        Error::Config(format!("leaf {id}: a frozen every entry needs a period"))
+                    })?)?;
+                    let phase = match m.get("phase") {
+                        Some(v) => crate::config::parse_duration(v)?,
+                        None => 0.0,
+                    };
+                    (nm, Some((period, phase)))
+                }
+                _ => {
+                    return Err(Error::Config(format!(
+                        "leaf {id}: a frozen entry is an operator name or an every object"
+                    )))
+                }
             };
+            frozen_every.push(every);
             frozen.push(pb.operator(nm).ok_or_else(|| {
                 Error::Config(format!(
                     "leaf {id}: no frozen operator named {nm:?} in {}",
@@ -985,6 +1015,7 @@ fn build_leaf<T: Scalar>(
         unit: None,
         dae,
         frozen,
+        frozen_every,
     })
 }
 
