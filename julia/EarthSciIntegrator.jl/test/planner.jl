@@ -158,6 +158,22 @@ end
         @test d.ctx.time == (0.0, 600.0)
     end
 
+    @testset "cross_component_term by-readers (D162)" begin
+        dir = joinpath(PFIX, "cross_component_term")
+        blk(vars) = Dict{String, Any}("class" => "block_diagonal", "block" => Dict{String, Any}("vars" => vars))
+        backend = HandBackend(
+            structures = Dict{String, Any}(
+                "chemistry" => blk(["Chem.NO", "Chem.O3"]),
+                "deposition" => blk(["Chem.NO"]), "scavenging" => blk(["Chem.O3"])
+            )
+        )
+        d = EarthSciIntegrator.plan(joinpath(dir, "by-readers.run.json"); backend)
+        ops = d.ctx.ops
+        @test [t.owner for t in d.ctx.terms] == ["Chem", nothing, "Chem", "Chem", "Dep"]
+        @test ops["deposition"].writes == ["Chem.NO"]
+        @test ops["scavenging"].writes == ["Chem.O3"] && ops["scavenging"].reads == ["Chem.O3", "Dep.vd", "Met.h"]
+    end
+
     @testset "toy_robertson rodas4" begin
         backend = HandBackend(structures = Dict{String, Any}("kinetics" => Dict{String, Any}("class" => "block_diagonal")))
         d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"); backend)

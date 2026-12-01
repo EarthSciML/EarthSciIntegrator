@@ -1,0 +1,123 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "array_product",
+    "description": "D163: a state equation over an index set written as whole-array arithmetic (esm-spec 4.3.4 name-aligned broadcast), not as a faq, as EqWeFiC's CBM-Z column writes its tendencies: the decay term reads two arrays of the state's shape, the deposition term reads two of them and a scalar of another array at a literal subscript."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 3
+    },
+    "slot": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "x": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            1.0,
+            2.0,
+            3.0
+          ],
+          "description": "the decaying quantity"
+        },
+        "k": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.1,
+            0.2,
+            0.3
+          ],
+          "description": "per-cell decay rate"
+        },
+        "vd": {
+          "type": "parameter",
+          "shape": [
+            "slot"
+          ],
+          "default": [
+            0.01,
+            0.02
+          ],
+          "description": "a velocity table; slot 2 is this quantity's"
+        },
+        "e": {
+          "type": "parameter",
+          "default": 0.5,
+          "description": "a uniform source"
+        },
+        "h": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            1.0,
+            0.5,
+            0.25
+          ],
+          "description": "inverse layer depth"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "x"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "+",
+            "args": [
+              "e",
+              {
+                "op": "-",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      "k",
+                      "x"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "-",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "index",
+                        "args": [
+                          "vd",
+                          2
+                        ]
+                      },
+                      "h",
+                      "x"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

@@ -60,3 +60,7 @@ All are `pointwise` (scalar states). The observed `Chem.ratio` defines no term.
 
   (The block size is 2, the union of the operators' block variables.)
 - `partition.shards` `{"root.0": 1}`; `precision` keyed `root.0`.
+
+## by-readers (D162)
+
+As `by-owner`, except `scavenging` = `{"components": ["Dep", "Met"], "variables": ["Chem.O3"]}`. The `O3` sink has no owner and reads `Dep` and `Met` (rule 2's set $R$); a `components` selector that covers every component of $R$ matches it (spec/plan.md §5.1.3, D162). `variables` keeps the `NO` sink, owned by `Dep`, out of `scavenging`, which would otherwise match it as well as `deposition` (`term_selected_twice`). Operators, bands, structures, stiffness, schedule and partition are `by-owner`'s; only the run config (and so its `sha256` in `plan.json`) differs.

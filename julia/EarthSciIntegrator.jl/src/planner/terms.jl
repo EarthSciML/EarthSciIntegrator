@@ -77,10 +77,23 @@ leaves out the components `inline` covers.
 function term_owner(m::PlanModel, variable::AbstractString, origins, refs; inline = String[], expanded::Bool = false)
     !expanded && length(origins) == 1 && origins[1].component !== nothing && return origins[1].component
     own = component_of(variable)
-    R = sort!(unique!([component_of(n) for n in refs if component_of(n) != own && !_covered(inline, component_of(n))]))
+    R = read_components(variable, refs; inline)
     isempty(R) && return own
     length(R) == 1 && return R[1]
     return nothing
+end
+
+"""
+    read_components(variable, refs; inline = String[]) -> Vector{String}
+
+§5.1.2 rule 2's set R, sorted: the components owning the names a term
+references, other than its dependent variable's own and those `inline`
+covers. A term with no owner is selected by a `components` selector that
+covers every one of them (§5.1.3, D162).
+"""
+function read_components(variable::AbstractString, refs; inline = String[])
+    own = component_of(variable)
+    return sort!(unique!([component_of(n) for n in refs if component_of(n) != own && !_covered(inline, component_of(n))]))
 end
 
 """Whether some component of `inline` covers `P` (§5.1.2)."""
@@ -189,7 +202,8 @@ end
 
 
 # D144: an expanded term of an array state written cell by cell (as §6.4
-# writes a residual): `faq` over the state's index sets, output indices
+# writes a residual), and with D163 any term of a non-lifted array equation
+# that reads two or more arrays of the state's shape: `faq` over the state's index sets, output indices
 # `_r1`, `_r2`, …, of the term with every array name of the state's shape read
 # at the cell. Only a term built of names, numbers and elementwise operations
 # is rewritten; a bare name, or a term with any other array, an index name
@@ -203,12 +217,31 @@ function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
     names = cell_names(length(shape))
     body = _at_cell(m, shape, names, e)
     body === nothing && return e
-    ranges = Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names))
-    return OpExpr("faq", ASTExpr[]; output_idx = Any[names...], ranges = ranges, expr_body = body)
+    # Built as the wire form and parsed, as residual_rhs writes a residual's cell form (§6.4).
+    faq = Dict{String, Any}(
+        "op" => "faq", "args" => Any[], "output_idx" => Any[names...],
+        "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
+        "expr" => _ser(body)
+    )
+    return EarthSciAST.expression_from_json(wire_form(faq))
+end
+
+"""How many name occurrences in `e` (through `args`) have the declared shape `shape` (D163)."""
+function _array_reads(m::PlanModel, shape, e::ASTExpr)
+    e isa VarExpr && return Int(_name_shape(m, e.name) == shape)
+    e isa OpExpr || return 0
+    return sum((_array_reads(m, shape, a) for a in e.args); init = 0)
 end
 
 function _at_cell(m::PlanModel, shape, names, e::ASTExpr)
     (e isa NumExpr || e isa IntExpr) && return e
+    # D163: a scalar read of another array at literal subscripts stays as it stands.
+    if e isa OpExpr && e.op == "index" && all(k -> k in ("op", "args"), keys(_ser(e)))
+        a = e.args
+        ok = !isempty(a) && a[1] isa VarExpr && !(a[1].name in names) &&
+            length(a) == 1 + length(_name_shape(m, a[1].name)) && all(x -> x isa IntExpr, a[2:end])
+        return ok ? e : nothing
+    end
     if e isa VarExpr
         e.name in names && return nothing
         sh = _name_shape(m, e.name)
@@ -266,10 +299,11 @@ function build_terms(m::PlanModel; inline::Vector{String} = String[])
                     )
                 end
             end
-            shape = (x.expanded && !lifted) ? _name_shape(m, var) : String[]
+            shape = lifted ? String[] : _name_shape(m, var)
             for t in summands
                 is_zero_literal(t) && continue
-                isempty(shape) || (t = _cell_form(m, shape, t))
+                # D144: an expanded term; D163: a term that reads two or more arrays of the state's shape.
+                isempty(shape) || !(x.expanded || _array_reads(m, shape, t) >= 2) || (t = _cell_form(m, shape, t))
                 refs = referenced_names(m, t)
                 push!(
                     terms, Term(
@@ -300,10 +334,16 @@ Every key present matches (§5.1.3). A `locality` key needs the term's
 locality, which pass 2 gives; with a test backend it may be pending, and
 then this raises [`PlannerStageError`](@ref).
 """
-function selector_matches(sel::AbstractDict, t::Term)
+function selector_matches(sel::AbstractDict, t::Term; inline = String[])
     if haskey(sel, "components")
-        t.owner === nothing && return false
-        any(C -> covers(C, t.owner), _as_list(sel["components"])) || return false
+        cs = _as_list(sel["components"])
+        if t.owner === nothing
+            # D162: a term with no owner matches when every component it reads is covered.
+            R = read_components(t.variable, t.refs; inline)
+            (!isempty(R) && all(P -> any(C -> covers(C, P), cs), R)) || return false
+        else
+            any(C -> covers(C, t.owner), cs) || return false
+        end
     end
     if haskey(sel, "variables")
         t.variable in _as_list(sel["variables"]) || return false
@@ -414,9 +454,10 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
         end
     end
     uses_components = any(n -> haskey(opdefs[n]["select"], "components"), names)
+    inline = String[String(c) for c in get(config, "inline", String[])]
     assigned = Dict{String, Vector{Term}}()
     for t in terms
-        matched = [n for n in names if selector_matches(opdefs[n]["select"], t)]
+        matched = [n for n in names if selector_matches(opdefs[n]["select"], t; inline)]
         if length(matched) >= 2
             refuse(
                 "term_selected_twice", jptr("/operators", matched[1]),
@@ -430,7 +471,7 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
                 "ambiguous_term_owner", "/operators",
                 "term ($(t.variable), $(t.contribution), $(t.summand)), provenance $(t.provenance), reads components " *
                     "$(join(others, ", ")) and so has no owner; no selector matches it while some selector uses components. " *
-                    "Select it with a terms or variables selector (D65)"
+                    "Select it with a terms or variables selector (D65), or with components covering every one it reads (D162)"
             )
         else
             push!(get!(assigned, "default_" * String(need_locality(t)), Term[]), t)

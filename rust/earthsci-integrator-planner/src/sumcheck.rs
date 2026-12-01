@@ -132,12 +132,15 @@ pub fn rhs_sum(info: &ModelInfo, docs: &[(&str, &FlattenedSystem)]) -> Result<us
         lifted.insert(x, l);
         output_idx.insert(x, if l { faq_output_idx(&eq.rhs) } else { None });
     }
-    // D144: with inline components, a non-lifted state's summands are its
-    // expanded terms (§5.1.1), the model's own right-hand side expanded.
-    if !info.inline.is_empty() {
+    // D144, D163: a non-lifted state's summands are its terms (§5.1.1): the
+    // model's own right-hand side, expanded through inline components and
+    // with whole-array terms written cell by cell.
+    {
         let ts = crate::terms::terms(info).map_err(|e| format!("the terms: {e}"))?;
         for (x, l) in lifted.iter() {
-            if !*l {
+            // Without inline, a state with the zero right-hand side keeps
+            // its empty summands.
+            if !*l && (!info.inline.is_empty() || !want[x].is_empty()) {
                 want.insert(
                     x,
                     ts.iter()

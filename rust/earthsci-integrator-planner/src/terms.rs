@@ -127,16 +127,29 @@ fn owner_excluding(
         return Some(component.clone());
     }
     let own = component_of(variable);
-    let others: BTreeSet<&str> = names
-        .iter()
-        .map(|n| component_of(n))
-        .filter(|c| *c != own && !covered(inline, c))
-        .collect();
+    let others = read_components(variable, names, inline);
     match others.len() {
         0 => Some(own.to_string()),
         1 => others.into_iter().next().map(str::to_string),
         _ => None,
     }
+}
+
+/// §5.1.2 rule 2's set R: the components owning the names a term references,
+/// other than its dependent variable's own and those `inline` covers. A
+/// term with no owner is selected by a `components` selector that covers
+/// every one of them (§5.1.3, D162).
+pub(crate) fn read_components<'n>(
+    variable: &str,
+    names: &'n BTreeSet<String>,
+    inline: &[String],
+) -> BTreeSet<&'n str> {
+    let own = component_of(variable);
+    names
+        .iter()
+        .map(|n| component_of(n))
+        .filter(|c| *c != own && !covered(inline, c))
+        .collect()
 }
 
 /// D144's expansion of the summands of one contribution through the
@@ -328,6 +341,21 @@ const ELEMENTWISE: &[&str] = &[
     "tanh", "min", "max", "sign",
 ];
 
+/// How many name occurrences in `e` have the declared shape `shape`.
+fn array_reads(info: &ModelInfo, shape: &[String], e: &Expr) -> usize {
+    fn walk(info: &ModelInfo, shape: &[String], v: &Value) -> usize {
+        match v {
+            Value::String(n) => usize::from(name_shape(info, n) == shape),
+            Value::Object(m) => m
+                .get("args")
+                .and_then(Value::as_array)
+                .map_or(0, |a| a.iter().map(|x| walk(info, shape, x)).sum()),
+            _ => 0,
+        }
+    }
+    walk(info, shape, &serde_json::to_value(e).unwrap_or(Value::Null))
+}
+
 fn at_cell(info: &ModelInfo, shape: &[String], names: &[String], v: &Value) -> Option<Value> {
     match v {
         Value::Number(_) => Some(v.clone()),
@@ -348,6 +376,18 @@ fn at_cell(info: &ModelInfo, shape: &[String], names: &[String], v: &Value) -> O
         }
         Value::Object(m) => {
             let op = m.get("op")?.as_str()?;
+            // A scalar read of another array at literal subscripts stays as it stands.
+            if op == "index" && m.keys().all(|k| k == "op" || k == "args") {
+                let a = m.get("args")?.as_array()?;
+                let n = a.first()?.as_str()?;
+                if !names.iter().any(|x| x == n)
+                    && a.len() == 1 + name_shape(info, n).len()
+                    && a[1..].iter().all(|x| x.as_i64().is_some())
+                {
+                    return Some(v.clone());
+                }
+                return None;
+            }
             if !ELEMENTWISE.contains(&op) || m.keys().any(|k| k != "op" && k != "args") {
                 return None;
             }
@@ -443,7 +483,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
             // A contribution whose summands the expansion changed: its terms
             // skip §5.1.2 rule 1 (D144).
             let changed = inliner.expanded;
-            let shape = if changed && !lifted {
+            let shape = if !lifted {
                 name_shape(info, variable)
             } else {
                 Vec::new()
@@ -452,7 +492,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                 .into_iter()
                 .filter(|s| !is_literal_zero(s))
                 .map(|s| {
-                    if shape.is_empty() {
+                    if shape.is_empty() || !(changed || array_reads(info, &shape, &s) >= 2) {
                         s
                     } else {
                         cell_form(info, &shape, &s)
