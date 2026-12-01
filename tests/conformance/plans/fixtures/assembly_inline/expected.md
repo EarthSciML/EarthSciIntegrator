@@ -23,6 +23,10 @@ Operators `radiation` (Rad), `pbl` (Pbl), `microphysics` (Mp); `sequence[leaf [r
 
 `sequence[leaf radiation ForwardEuler dt "step" frozen [pbl], leaf microphysics ForwardEuler dt "step"]` (D145).
 
+## frozen_auto
+
+`sequence[leaf radiation "auto" frozen [pbl], leaf microphysics ForwardEuler dt "step"]` (D151): pbl runs only frozen, so the plan has no `derived/pbl.jacobian.esm`, `validation` lists `non_empty` for pbl and no `band_model`, the golden has no `validation/pbl.bandvalues.json`, and pbl's stiffness, which no rule 1–3 classifies, is `{"class": "nonstiff", "source": "frozen"}`. The `frozen` case's pbl has none of the Jacobian's artifacts either; its stiffness stays `run_config` (rule 1, its leaf names ForwardEuler).
+
 ## together
 
 `sequence[leaf [radiation, pbl] ForwardEuler dt "step", leaf microphysics ForwardEuler dt "step"]`; with ForwardEuler a frozen operator's step equals advancing it in the leaf, so `frozen` and `together` run to the same state (rust tests/frozen_runtime.rs).

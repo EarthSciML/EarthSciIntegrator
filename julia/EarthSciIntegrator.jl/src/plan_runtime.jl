@@ -236,7 +236,7 @@ DOF of its row variable's cell that it adds into. `bandpts` are the band
 points as `(k, f, row, col)` (band, field cell, canonical row and column), in
 the order of `points`.
 """
-struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
+struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: AbstractOperator
     name::String
     writes::Vector{Int}
     structure::Structure
@@ -388,7 +388,9 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 # §8.3 (D102): `ft` is provided by an operator that does not depend on t (zero)
 # and by one the plan gives a time-derivative document.
 provides(op::PlannedOperator, call::Symbol) =
-    call === :ft ? (!op.depends_on_t || op.time !== nothing) : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+    call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
+    op.jac === nothing ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -501,7 +503,8 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+    call === :ft ? provides(o.op, :ft) : o.op.jac === nothing ? call === :rhs :
+    invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -765,7 +768,10 @@ function plan_problem(
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
-    built = Dict{String, Tuple{PlanDocument, PlanDocument}}(n => (doc(n, first_kind(n)), doc(n, "jacobian")) for n in names)
+    # An operator the schedule runs only frozen has no Jacobian document
+    # (spec/plan.md §6.2, D151).
+    jacdoc(n) = haskey(plan["derived"], "derived/$n.jacobian.esm") ? doc(n, "jacobian") : nothing
+    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (doc(n, first_kind(n)), jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
@@ -783,7 +789,7 @@ function plan_problem(
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
     defaults = Dict{String, Float64}()
-    alldocs(n) = haskey(timed, n) ? (built[n]..., timed[n]) : built[n]
+    alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
     for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
@@ -885,7 +891,7 @@ function plan_problem(
         gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
         r, j, tdoc = plan_docs
         srhs = shifted(docjson, "rhs", r)
-        sjac = shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
+        sjac = j === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
         return SwitchingDocs(
             gsites, length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
@@ -894,7 +900,7 @@ function plan_problem(
     ops = Dict{String, AbstractOperator}()
     u0 = nothing
     for n in names
-        r, j = (bind_document(d, L, pnames, n) for d in built[n])
+        r, j = (d === nothing ? nothing : bind_document(d, L, pnames, n) for d in built[n])
         rs = canonical_layout(r)
         rs.names == L.names ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm declares other states than derived/$(first(names)).rhs.esm"))
@@ -1229,7 +1235,7 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, sw = nothing; docjson = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing; docjson = nothing)
     st = entry["structure"]
     column = nothing
     if haskey(st, "column") && docjson !== nothing
@@ -1241,7 +1247,9 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
         end
         column = (axis, dims)
     end
-    bands = BandEntry[BandEntry(b) for b in st["bands"]]
+    # An operator run only frozen has no Jacobian document (D151): it gives
+    # `rhs` only, and its bands are never scattered.
+    bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
     # The band fields: JacobianEval.J_k over the row's extents and the
     # contracted dimensions (spec/plan.md §6.2), column-major.
@@ -1255,7 +1263,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     end
     # An operator reference in a column index resolves against the
     # registry of the bands' source, the operator's first document.
-    bandpts = band_points(L, bands; operators = band_operators(st["bands"], r.path))
+    bandpts = j === nothing ? NTuple{4, Int}[] : band_points(L, bands; operators = band_operators(st["bands"], r.path))
     points = NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
     # §6.7: field J_k of the time-derivative document is over its row
     # variable's extents; cell f adds into that variable's cell f.

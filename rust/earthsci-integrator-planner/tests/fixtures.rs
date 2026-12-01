@@ -80,6 +80,7 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "map"),
     ("assembly_inline", "by-process"),
     ("assembly_inline", "frozen"),
+    ("assembly_inline", "frozen_auto"),
     ("assembly_inline", "together"),
     ("map_parameter", "lagged"),
     ("toy_source_decay_map", "limits"),
@@ -297,10 +298,14 @@ fn every_case() {
         // Each derived document loads and flattens, and the Jacobian
         // document has one band field per band and no `ic` equation.
         for (op, d) in &p.documents {
-            let jac_json: Value = serde_json::from_slice(&d.jacobian).unwrap();
+            // An operator run only frozen has no Jacobian document (D151).
+            let Some(jacobian) = d.jacobian.as_ref() else {
+                continue;
+            };
+            let jac_json: Value = serde_json::from_slice(jacobian).unwrap();
             // §2.2: every `const` value of both documents in the canonical
             // number form.
-            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", &d.jacobian)] {
+            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", jacobian)] {
                 let mut bad = Vec::new();
                 integral_float_consts(&serde_json::from_slice(bytes).unwrap(), &mut bad);
                 assert!(
@@ -322,13 +327,13 @@ fn every_case() {
             );
             let rhs = FlatView::new(std::str::from_utf8(&d.rhs).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.rhs: {e}"));
-            let jac = FlatView::new(std::str::from_utf8(&d.jacobian).unwrap())
+            let jac = FlatView::new(std::str::from_utf8(jacobian).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.jacobian: {e}"));
             // The planner loads a document from its wire form in memory, not
             // from its bytes (`FlatView::of_document`): the same document
             // with its keys in another order loads and flattens as the
             // bytes do.
-            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", &d.jacobian, &jac)] {
+            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", jacobian, &jac)] {
                 let doc = reversed_keys(&serde_json::from_slice(bytes).unwrap());
                 let mem = FlatView::of_document(doc)
                     .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.{kind}: {e}"));
@@ -447,11 +452,19 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
     }
     ours.sort();
     assert_eq!(files, ours, "{fixture}/{case}: derived documents");
-    // The band values: a missing file is a harness error (§8.2).
+    // The band values: a missing file is a harness error (§8.2). An
+    // operator run only frozen has no Jacobian, so no file (D151).
     for op in p.operators.keys() {
         let path = golden
             .join("validation")
             .join(format!("{op}.bandvalues.json"));
+        if p.documents.get(op).is_some_and(|d| d.jacobian.is_none()) {
+            assert!(
+                !path.exists(),
+                "{fixture}/{case}: {op} runs only frozen, and the golden has its band values"
+            );
+            continue;
+        }
         let text = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
                 "harness error: {fixture}/{case}: the golden has no {}: {e}",
@@ -529,7 +542,7 @@ fn band_model_catches_errors() {
         let (op, docs) = p.documents.iter().next().unwrap();
         let tspan = (p.interval.start, p.interval.end);
         let rhs: Value = serde_json::from_slice(&docs.rhs).unwrap();
-        let jac: Value = serde_json::from_slice(&docs.jacobian).unwrap();
+        let jac: Value = serde_json::from_slice(docs.jacobian.as_ref().unwrap()).unwrap();
         let dofs = Dofs::new(&p.model);
         let f = numeric::Program::new(&rhs, tspan, &dofs).unwrap();
         let jp = numeric::Program::new(&jac, tspan, &dofs).unwrap();
@@ -1136,7 +1149,7 @@ fn unnamed_lift() {
     let sets = json!({set: {"kind": "interval", "size": 4}});
     let d = &p.documents[op];
     let rhs: Value = serde_json::from_slice(&d.rhs).unwrap();
-    let jac: Value = serde_json::from_slice(&d.jacobian).unwrap();
+    let jac: Value = serde_json::from_slice(d.jacobian.as_ref().unwrap()).unwrap();
     for (name, doc) in [("rhs", &rhs), ("jacobian", &jac)] {
         assert_eq!(doc["index_sets"], sets, "{name} index_sets");
         assert!(doc.get("domain").is_none(), "{name} has a domain");
@@ -1265,7 +1278,8 @@ fn pointwise_chemistry() {
             );
             same(&eq["rhs"]["output_idx"], &json!(["i"]), "output_idx");
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         let fields = jac["models"]["JacobianEval"]["variables"]
             .as_object()
             .unwrap();
@@ -1369,7 +1383,8 @@ fn periodic_stencil() {
                 assert!((r.as_f64().unwrap() - 1.375).abs() < 1e-12);
             }
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         assert_eq!(
             jac["models"]["JacobianEval"]["variables"]
                 .as_object()
@@ -1430,7 +1445,8 @@ fn column_contraction() {
     let rho = &p.report["validation"]["gershgorin"]["default_column"]["rho"];
     assert!((rho[0].as_f64().unwrap() - 0.32).abs() < 1e-12);
     // The contracted band field has the row's index sets and one of extent 5.
-    let jac: Value = serde_json::from_slice(&p.documents["default_column"].jacobian).unwrap();
+    let jac: Value =
+        serde_json::from_slice(p.documents["default_column"].jacobian.as_ref().unwrap()).unwrap();
     let shape = jac["models"]["JacobianEval"]["variables"]["J_2"]["shape"].clone();
     assert_eq!(
         &shape.as_array().unwrap()[..3],
@@ -1760,4 +1776,56 @@ fn toy_photostationary_cells() {
         &json!({"halo": {"cell": 0}, "ranks": [1, 1], "shards": {"root": 1}, "tiles": [1, 1]}),
         "partition",
     );
+}
+
+/// D151: an operator the schedule runs only frozen gets no Jacobian
+/// document, no `band_model` check and no band values; its stiffness, where
+/// rules 1–3 do not classify it, is `nonstiff` from source `frozen`. The
+/// operators the schedule advances keep theirs.
+#[test]
+fn frozen_only_operator_has_no_jacobian() {
+    for case in ["frozen", "frozen_auto"] {
+        let p = planned("assembly_inline", case);
+        assert!(
+            p.documents["pbl"].jacobian.is_none(),
+            "{case}: pbl's Jacobian document"
+        );
+        for op in ["radiation", "microphysics"] {
+            assert!(
+                p.documents[op].jacobian.is_some(),
+                "{case}: {op}'s Jacobian document"
+            );
+        }
+        let checks: Vec<(String, String)> = p
+            .validation
+            .iter()
+            .filter(|v| v["operator"] == "pbl")
+            .map(|v| {
+                (
+                    v["check"].as_str().unwrap().to_string(),
+                    v["operator"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [("non_empty".to_string(), "\"pbl\"".to_string())],
+            "{case}"
+        );
+        assert!(p
+            .validation
+            .iter()
+            .any(|v| v["check"] == "band_model" && v["operator"] == "radiation"));
+        let u0 = vec![1.0; p.dofs().n];
+        assert!(p
+            .band_jacobian_at("pbl", &u0, 0.0, &numeric::Forcing::empty())
+            .is_err());
+        let stiffness = &p.operator_json("pbl")["stiffness"];
+        let want = if case == "frozen" {
+            json!({"class": "nonstiff", "source": "run_config"})
+        } else {
+            json!({"class": "nonstiff", "source": "frozen"})
+        };
+        assert_eq!(stiffness, &want, "{case}: pbl's stiffness");
+    }
 }

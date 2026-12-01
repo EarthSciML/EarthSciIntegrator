@@ -596,6 +596,26 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
+/// The operators the schedule runs only frozen (D145, D151): each is named
+/// by some node's `frozen` list and by no `leaf`, `coupled` or `solve` node.
+/// Such an operator's tendency is a constant of each step it is added to, so
+/// nothing reads its Jacobian.
+pub fn frozen_only(root: &Node) -> BTreeSet<String> {
+    let mut frozen = BTreeSet::new();
+    let mut advanced = BTreeSet::new();
+    for n in root.preorder() {
+        frozen.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
+        match &n.kind {
+            Kind::Leaf { ops, .. } => advanced.extend(ops.iter().cloned()),
+            Kind::Solve => {
+                advanced.insert(crate::algebraic::solve_op(n));
+            }
+            _ => {}
+        }
+    }
+    frozen.difference(&advanced).cloned().collect()
+}
+
 /// The operator names a node's `frozen` list holds, with their pointers.
 fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();

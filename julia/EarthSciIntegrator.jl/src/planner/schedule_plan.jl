@@ -102,6 +102,23 @@ function frozen_refs(n::SNode)
 end
 
 """
+    frozen_only(root) -> Set{String}
+
+The operators the schedule runs only frozen (D145, D151): each is named by
+some node's `frozen` list and by no `leaf`, `coupled` or `solve` node. Such an
+operator's tendency is a constant of each step it is added to, so nothing
+reads its Jacobian.
+"""
+function frozen_only(root::SNode)
+    frozen, advanced = Set{String}(), Set{String}()
+    for n in allnodes(root)
+        foreach(r -> push!(frozen, r[1]), frozen_refs(n))
+        foreach(r -> push!(advanced, r[1]), operator_refs(n))
+    end
+    return setdiff(frozen, advanced)
+end
+
+"""
 The operator names in a node's `imex`, with their pointers (§7.1 rule 3):
 `explicit` before `implicit`, each in written order; a locality name is not
 an operator name. A part written as a single string points at `P/imex/<part>`.
@@ -770,6 +787,7 @@ bound from the backend).
 """
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
+    fonly = frozen_only(root)
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
@@ -786,6 +804,11 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
             (:stiff, "reaction_systems")
         elseif need_locality(op) === :pointwise && hint == "high"
             (:stiff, "solver_hint")
+        elseif o in fonly
+            # D151: an operator run only frozen has no Jacobian, so no
+            # Gershgorin bound; its tendency is an explicit constant of each
+            # step, and no leaf's strategy reads its stiffness.
+            (:nonstiff, "frozen")
         else
             rf = jacobian_reads_forcing(ctx.backend, ctx, op)
             rf === nothing && throw(PlannerStageError("whether operator $o's Jacobian reads data needs its EarthSciASTDiff bands"))

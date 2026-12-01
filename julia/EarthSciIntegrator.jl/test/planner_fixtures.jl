@@ -556,6 +556,26 @@ const PLAN_FILES = String[]
         @test EarthSciAST.serialize_esm_file(dd.file) == EarthSciAST.serialize_esm_file(EarthSciAST.load_string(dd.bytes))
     end
 
+    # D151: an operator the schedule runs only frozen gets no Jacobian
+    # document, no `band_model` check and no band values; its stiffness, where
+    # rules 1–3 do not classify it, is `nonstiff` from source `frozen`.
+    @testset "an operator run only frozen has no Jacobian ($case)" for case in ("frozen", "frozen_auto")
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"))
+        dir = mktempdir()
+        write_plan(d, dir; bandvalues = true)
+        p = JSON.parsefile(joinpath(dir, "plan.json"))
+        @test !haskey(p["derived"], "derived/pbl.jacobian.esm")
+        @test !isfile(joinpath(dir, "derived", "pbl.jacobian.esm"))
+        @test !isfile(joinpath(dir, "validation", "pbl.bandvalues.json"))
+        for o in ("radiation", "microphysics")
+            @test haskey(p["derived"], "derived/$o.jacobian.esm")
+            @test isfile(joinpath(dir, "validation", "$o.bandvalues.json"))
+        end
+        @test [v["check"] for v in p["validation"] if get(v, "operator", nothing) == "pbl"] == ["non_empty"]
+        @test p["operators"]["pbl"]["stiffness"] ==
+            Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
+    end
+
     @testset "validation refuses" begin
         d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
         b, ctx = d.ctx.backend, d.ctx

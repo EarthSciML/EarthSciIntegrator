@@ -831,10 +831,14 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
+    # D151: an operator the schedule runs only frozen gets no Jacobian
+    # document and no band numbers; nothing reads them.
+    fonly = schedule === nothing ? Set{String}() : frozen_only(build_snode(schedule, "root", "/schedule", false))
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
-        docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs), ("jacobian", jacobian_document!(b, ctx, op))]
+        docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
+        o in fonly || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
@@ -877,8 +881,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # no band is `validation_empty_operator` rather than a `band_model`
         # failure; `validation` still lists `band_model` first.
         non_empty_check(b, ctx, op)
-        band_model_check!(b, ctx, op)
-        push!(validation, Dict{String, Any}("check" => "band_model", "operator" => o, "passed" => true))
+        if !(o in fonly)
+            band_model_check!(b, ctx, op)
+            push!(validation, Dict{String, Any}("check" => "band_model", "operator" => o, "passed" => true))
+        end
         push!(validation, Dict{String, Any}("check" => "non_empty", "operator" => o, "passed" => true))
         # `time_band_model` (§8.1, D107): made here because Julia
         # differentiates exactly in t; a planner that cannot skips it, so the
