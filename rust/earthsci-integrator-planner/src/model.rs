@@ -587,7 +587,12 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         inline: rc
             .at("/inline")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default(),
     };
     // §4: the solved unknowns are states of the plan (D121).

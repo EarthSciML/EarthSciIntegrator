@@ -300,9 +300,17 @@ fn trace(what: &str) {
     if let Some(t0) = start {
         let rss_mb = std::fs::read_to_string("/proc/self/statm")
             .ok()
-            .and_then(|s| s.split_whitespace().nth(1).and_then(|x| x.parse::<f64>().ok()))
+            .and_then(|s| {
+                s.split_whitespace()
+                    .nth(1)
+                    .and_then(|x| x.parse::<f64>().ok())
+            })
             .map_or(f64::NAN, |pages| pages * 4096.0 / 1e6);
-        eprintln!("[plan {:8.1} s {:8.0} MB] {what}", t0.elapsed().as_secs_f64(), rss_mb);
+        eprintln!(
+            "[plan {:8.1} s {:8.0} MB] {what}",
+            t0.elapsed().as_secs_f64(),
+            rss_mb
+        );
     }
 }
 
@@ -745,12 +753,15 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
         // The leaf that advances the operator, or for an operator only a
         // `frozen` entry names, the leaf it is frozen into (D145).
         let frozen_in = |n: &&Node| {
-            n.value.get("frozen").and_then(Value::as_array).is_some_and(|fz| {
-                fz.iter().any(|e| {
-                    e.as_str() == Some(name.as_str())
-                        || e.get("every").and_then(Value::as_str) == Some(name.as_str())
+            n.value
+                .get("frozen")
+                .and_then(Value::as_array)
+                .is_some_and(|fz| {
+                    fz.iter().any(|e| {
+                        e.as_str() == Some(name.as_str())
+                            || e.get("every").and_then(Value::as_str) == Some(name.as_str())
+                    })
                 })
-            })
         };
         let leaf = root
             .leaves()
@@ -1240,7 +1251,9 @@ impl Planned {
                             .map(|o| self.operators[o].locality.class)
                             .collect();
                         cls.contains(&Class::Column)
-                            && cls.iter().all(|c| matches!(c, Class::Column | Class::Pointwise))
+                            && cls
+                                .iter()
+                                .all(|c| matches!(c, Class::Column | Class::Pointwise))
                     }),
         }
     }

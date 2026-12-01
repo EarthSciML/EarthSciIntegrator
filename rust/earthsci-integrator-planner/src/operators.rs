@@ -133,7 +133,9 @@ fn bound_by_bind_dt(rc: &RunConfig, p: &str) -> bool {
     fn walk(v: &Value, p: &str) -> bool {
         match v {
             Value::Object(m) => {
-                m.get("bind_dt").and_then(Value::as_object).is_some_and(|b| b.contains_key(p))
+                m.get("bind_dt")
+                    .and_then(Value::as_object)
+                    .is_some_and(|b| b.contains_key(p))
                     || m.values().any(|x| walk(x, p))
             }
             Value::Array(a) => a.iter().any(|x| walk(x, p)),

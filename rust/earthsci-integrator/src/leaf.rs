@@ -1538,7 +1538,14 @@ impl<T: Scalar> Bound<'_, T> {
     /// `u` (spec/run-config.md §4.6, D145); every right-hand side of the
     /// step then adds their sum. A no-op for a leaf without them. Call it
     /// after [`set_step`](Bound::set_step), before the step's first stage.
-    pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<Vec<Option<Vec<f64>>>>) {
+    pub fn freeze(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        h: f64,
+        held: &RefCell<Vec<Option<Vec<f64>>>>,
+    ) {
         let leaf = self.leaf;
         if leaf.frozen.is_empty() {
             return;

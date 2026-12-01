@@ -1081,10 +1081,21 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                 // D146: a scalar parameter target.
                 if m.dofs.dofs_of(t).is_none() {
                     let i = m.params.iter().position(|x| x == t).ok_or_else(|| {
-                        refuse(o, path, format!("its target {t} is neither a state nor a scalar parameter"))
+                        refuse(
+                            o,
+                            path,
+                            format!("its target {t} is neither a state nor a scalar parameter"),
+                        )
                     })?;
                     if fd.len() != 1 {
-                        return Err(refuse(o, path, format!("its parameter target {t} is scalar, its source has {} elements", fd.len())));
+                        return Err(refuse(
+                            o,
+                            path,
+                            format!(
+                                "its parameter target {t} is scalar, its source has {} elements",
+                                fd.len()
+                            ),
+                        ));
                     }
                     ptargets.push((k, i));
                     tdofs.push(Vec::new());

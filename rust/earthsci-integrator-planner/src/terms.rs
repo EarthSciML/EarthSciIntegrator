@@ -139,7 +139,6 @@ fn owner_excluding(
     }
 }
 
-
 /// D144's expansion of the summands of one contribution through the
 /// observeds of the `inline` components (spec/plan.md §5.1.1).
 struct Inliner<'a> {
@@ -262,14 +261,18 @@ impl<'a> Inliner<'a> {
     }
 }
 
-
 /// A name's declared shape (index-set names), empty for a scalar.
 fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
     info.shapes
         .get(x)
         .cloned()
         .or_else(|| info.flat.parameters.get(x).and_then(|v| v.shape.clone()))
-        .or_else(|| info.flat.observed_variables.get(x).and_then(|v| v.shape.clone()))
+        .or_else(|| {
+            info.flat
+                .observed_variables
+                .get(x)
+                .and_then(|v| v.shape.clone())
+        })
         .unwrap_or_default()
 }
 
@@ -427,7 +430,13 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
             let summands = expanded
                 .into_iter()
                 .filter(|s| !is_literal_zero(s))
-                .map(|s| if shape.is_empty() { s } else { cell_form(info, &shape, &s) });
+                .map(|s| {
+                    if shape.is_empty() {
+                        s
+                    } else {
+                        cell_form(info, &shape, &s)
+                    }
+                });
             for (s, expr) in summands.enumerate() {
                 let names = info.names_in(&expr);
                 out.push(Term {

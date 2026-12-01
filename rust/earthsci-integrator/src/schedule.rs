@@ -241,14 +241,11 @@ fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
             "step.after: the schedule root is not a sequence".into(),
         ));
     };
-    let j = children
-        .iter()
-        .position(|c| c.id() == id)
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "step.after: {id} is not a child of the root sequence"
-            ))
-        })?;
+    let j = children.iter().position(|c| c.id() == id).ok_or_else(|| {
+        Error::Config(format!(
+            "step.after: {id} is not a child of the root sequence"
+        ))
+    })?;
     for c in &children[..=j] {
         if !matches!(c, SNode::Solve { .. }) {
             return Err(Error::Config(format!(
@@ -587,7 +584,9 @@ fn build_leaf<T: Scalar>(
                 Value::Object(m) => {
                     for k in m.keys() {
                         if !matches!(k.as_str(), "every" | "period" | "phase" | "hold") {
-                            return Err(Error::Config(format!("leaf {id}: unknown key {k:?} on a frozen entry")));
+                            return Err(Error::Config(format!(
+                                "leaf {id}: unknown key {k:?} on a frozen entry"
+                            )));
                         }
                     }
                     if m.get("hold").and_then(Value::as_str) != Some("tendency") {
@@ -596,11 +595,14 @@ fn build_leaf<T: Scalar>(
                         )));
                     }
                     let nm = m.get("every").and_then(Value::as_str).ok_or_else(|| {
-                        Error::Config(format!("leaf {id}: a frozen entry's every names an operator"))
+                        Error::Config(format!(
+                            "leaf {id}: a frozen entry's every names an operator"
+                        ))
                     })?;
-                    let period = crate::config::parse_duration(m.get("period").ok_or_else(|| {
-                        Error::Config(format!("leaf {id}: a frozen every entry needs a period"))
-                    })?)?;
+                    let period =
+                        crate::config::parse_duration(m.get("period").ok_or_else(|| {
+                            Error::Config(format!("leaf {id}: a frozen every entry needs a period"))
+                        })?)?;
                     let phase = match m.get("phase") {
                         Some(v) => crate::config::parse_duration(v)?,
                         None => 0.0,
@@ -989,7 +991,7 @@ fn build_leaf<T: Scalar>(
             "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
         )));
     }
-        Ok(LeafSpec {
+    Ok(LeafSpec {
         id: id.to_string(),
         ops,
         dofs,
@@ -2161,7 +2163,12 @@ impl<T: Scalar> RunSpec<T> {
                 "the adjoint through an every node is not implemented in the Rust runtime".into(),
             ));
         }
-        if needs.adjoint && schedule.maps.iter().any(|m| !m.op.param_writes().is_empty()) {
+        if needs.adjoint
+            && schedule
+                .maps
+                .iter()
+                .any(|m| !m.op.param_writes().is_empty())
+        {
             return Err(Error::Unimplemented(
                 "the adjoint through a map with parameter targets is not implemented (D146)".into(),
             ));
@@ -2621,7 +2628,11 @@ impl<T: Scalar> RunSpec<T> {
                 break;
             }
             let ta = bounds[k];
-            let tb = if lead.is_some() { f64::NAN } else { bounds[k + 1] };
+            let tb = if lead.is_some() {
+                f64::NAN
+            } else {
+                bounds[k + 1]
+            };
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
@@ -2716,7 +2727,18 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false, None, None)
+        self.macro_step_with(
+            k,
+            u,
+            persist,
+            p,
+            (t0, t1, delta),
+            replay,
+            adj,
+            false,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

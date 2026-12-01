@@ -14,7 +14,11 @@ use std::time::Instant;
 fn rss_mb() -> f64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|x| x.parse::<f64>().ok()))
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|x| x.parse::<f64>().ok())
+        })
         .map_or(f64::NAN, |p| p * 4096.0 / 1e6)
 }
 
@@ -46,7 +50,12 @@ fn main() {
             info.shapes
                 .get(x)
                 .cloned()
-                .or_else(|| info.flat.observed_variables.get(x).and_then(|v| v.shape.clone()))
+                .or_else(|| {
+                    info.flat
+                        .observed_variables
+                        .get(x)
+                        .and_then(|v| v.shape.clone())
+                })
                 .unwrap_or_default()
         };
         for o in &rest[1..] {
@@ -65,7 +74,11 @@ fn main() {
                 Ok(Err(m)) => format!("failed: {m}"),
                 Err(e) => format!("error: {e:?}"),
             };
-            eprintln!("observed {o}: {n}, {:.1} s, {:.0} MB", t0.elapsed().as_secs_f64(), rss_mb());
+            eprintln!(
+                "observed {o}: {n}, {:.1} s, {:.0} MB",
+                t0.elapsed().as_secs_f64(),
+                rss_mb()
+            );
         }
         return;
     }

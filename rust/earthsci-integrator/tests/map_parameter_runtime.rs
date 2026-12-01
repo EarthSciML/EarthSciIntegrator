@@ -11,12 +11,17 @@ use std::path::Path;
 
 #[test]
 fn lagged_parameter_follows_the_map() {
-    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures/map_parameter");
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/map_parameter");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("map_parameter_runtime");
     let _ = std::fs::remove_dir_all(&dir);
-    plan(&fx.join("lagged.run.json"), &Options::default(), &AstDiffBands)
-        .and_then(|p| p.write(&dir))
-        .unwrap_or_else(|e| panic!("plan: {e}"));
+    plan(
+        &fx.join("lagged.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir))
+    .unwrap_or_else(|e| panic!("plan: {e}"));
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
@@ -34,7 +39,10 @@ fn lagged_parameter_follows_the_map() {
     // The caller's parameters are unchanged, and a second run repeats the first.
     assert_eq!(spec.problem.p, p0);
     let again = spec.forward(&spec.u0(), &p0).unwrap();
-    assert_eq!(again.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+    assert_eq!(
+        again.outputs.last().unwrap().1,
+        run.outputs.last().unwrap().1
+    );
     // Replay from the tape reproduces it bitwise.
     let rep = spec.replay(&spec.u0(), &p0, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
