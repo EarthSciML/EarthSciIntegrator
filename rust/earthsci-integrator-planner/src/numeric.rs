@@ -5,6 +5,7 @@
 //! band Jacobian assembled from a Jacobian document's fields.
 
 use crate::model::ModelInfo;
+use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
     esm_problem, rhs_program, Compiler, Expr, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
@@ -940,19 +941,59 @@ pub fn observed_document(
 /// (esm-jacobian-spec §4 additivity). Its keys are the band pattern.
 pub type Sparse = BTreeMap<(usize, usize), f64>;
 
-/// An integer column index evaluated at the index bindings `bind`.
-fn eval_index(c: &Expr, bind: &HashMap<String, f64>) -> Result<i64, String> {
-    earthsci_ast::evaluate(c, bind)
+/// An integer column index evaluated at the index bindings `bind`. An
+/// operator reference in it (esm-jacobian-spec §3.6: a column index keeps
+/// the source's references, as a subscript `x[model_layer_index(L)]` does)
+/// is evaluated as a call of its definition in `ops`, the registry of the
+/// document the band came from; nothing is expanded.
+fn eval_index(
+    c: &Expr,
+    bind: &HashMap<String, f64>,
+    ops: &OperatorRegistry,
+) -> Result<i64, String> {
+    earthsci_ast::evaluate_with_operators(c, bind, ops)
         .map(|v| v.round() as i64)
         .map_err(|e| format!("column index: {e:?}"))
+}
+
+/// The operator registry the column indices of `bands` (bands as a plan
+/// writes them) resolve against: the flattened registry of the document
+/// `load` returns, the one the bands were derived from. When no column
+/// index holds an operator reference the registry is empty and `load` is
+/// not called.
+pub fn band_operators(
+    bands: &[serde_json::Value],
+    load: impl FnOnce() -> Result<earthsci_ast::EsmFile, String>,
+) -> Result<OperatorRegistry, String> {
+    use serde_json::Value;
+    fn has_reference(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => {
+                m.get("op").and_then(Value::as_str) == Some(earthsci_ast::operator_refs::APPLY_OP)
+                    || m.values().any(has_reference)
+            }
+            Value::Array(a) => a.iter().any(has_reference),
+            _ => false,
+        }
+    }
+    if !bands.iter().any(|b| has_reference(&b["col_idx"])) {
+        return Ok(OperatorRegistry::default());
+    }
+    let flat = earthsci_ast::flatten(&load()?).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
+    Ok(flat.operators())
 }
 
 /// A visitor of band points: `(row cell, contracted cell, column cell)`.
 pub type PointVisitor<'a> = dyn FnMut(&[i64], &[i64], &[i64]) + 'a;
 
 /// Every point of band `b`: `f(row cell, contracted cell, column cell)`,
-/// row cells first index fastest, then contracted cells.
-pub fn band_points(en: &JacEntry, f: &mut PointVisitor) -> Result<(), String> {
+/// row cells first index fastest, then contracted cells. `ops` is the
+/// operator registry the band's column indices resolve against.
+pub fn band_points(
+    en: &JacEntry,
+    ops: &OperatorRegistry,
+    f: &mut PointVisitor,
+) -> Result<(), String> {
     let b = &en.band;
     let cranges: Vec<(i64, i64)> = b.contracted.iter().map(|(_, lo, hi)| (*lo, *hi)).collect();
     let rows = if b.rows.is_empty() {
@@ -979,7 +1020,7 @@ pub fn band_points(en: &JacEntry, f: &mut PointVisitor) -> Result<(), String> {
             let col: Vec<i64> = b
                 .cidx
                 .iter()
-                .map(|c| eval_index(c, &bind))
+                .map(|c| eval_index(c, &bind, ops))
                 .collect::<Result<_, _>>()?;
             f(cell, cc, &col);
         }
@@ -988,10 +1029,14 @@ pub fn band_points(en: &JacEntry, f: &mut PointVisitor) -> Result<(), String> {
 }
 
 /// The band pattern: every `(row DOF, column DOF)` a band reaches.
-pub fn pattern(dofs: &Dofs, entries: &[JacEntry]) -> Result<Sparse, String> {
+pub fn pattern(
+    dofs: &Dofs,
+    entries: &[JacEntry],
+    ops: &OperatorRegistry,
+) -> Result<Sparse, String> {
     let mut out = Sparse::new();
     for en in entries {
-        band_points(en, &mut |cell, _, col| {
+        band_points(en, ops, &mut |cell, _, col| {
             if let (Some(r), Some(c)) = (dofs.dof(&en.u, cell), dofs.dof(&en.v, col)) {
                 out.insert((r, c), 0.0);
             }
@@ -1008,6 +1053,7 @@ pub fn pattern(dofs: &Dofs, entries: &[JacEntry]) -> Result<Sparse, String> {
 pub fn band_scatter(
     dofs: &Dofs,
     en: &JacEntry,
+    ops: &OperatorRegistry,
     len: usize,
     field: &str,
 ) -> Result<Vec<(usize, usize, usize)>, String> {
@@ -1019,7 +1065,7 @@ pub fn band_scatter(
     ext.extend(en.band.contracted.iter().map(|(_, _, hi)| *hi as usize));
     let mut out = Vec::new();
     let mut err = None;
-    band_points(en, &mut |cell, cc, col| {
+    band_points(en, ops, &mut |cell, cc, col| {
         let (Some(r), Some(c)) = (dofs.dof(&en.u, cell), dofs.dof(&en.v, col)) else {
             return;
         };
@@ -1054,6 +1100,7 @@ pub fn band_jacobian(
     jac: &Program,
     dofs: &Dofs,
     entries: &[JacEntry],
+    ops: &OperatorRegistry,
     u: &[f64],
     t: f64,
     forcing: &Forcing,
@@ -1065,7 +1112,7 @@ pub fn band_jacobian(
             .block_range(&name)
             .ok_or_else(|| format!("the Jacobian document's program has no {name}"))?;
         points.extend(
-            band_scatter(dofs, en, len, &name)?
+            band_scatter(dofs, en, ops, len, &name)?
                 .into_iter()
                 .map(|(off, r, c)| (base + off, r, c)),
         );
@@ -1137,6 +1184,30 @@ mod tests {
         assert_eq!(r(4, 1), 0.4280676132950757);
         assert_eq!(r(5, 0), 0.7116989708490432);
         assert_eq!(r(6, 2), 0.7714896152704298);
+    }
+
+    /// A column index holding an operator reference (a subscript
+    /// `T[model_layer_index(L)]`, esm-jacobian-spec §3.6) is evaluated as a
+    /// call of the definition in the band's registry, never expanded; with
+    /// no registry to resolve it the band has no points.
+    #[test]
+    fn column_index_reference_is_called() {
+        let band = serde_json::json!({
+            "row": "a", "col": "T", "rows": [[1, 5]], "row_idx": ["L"],
+            "col_idx": [{"op": "apply_operator", "args": [], "name": "model_layer_index",
+                         "bindings": {"L": "L"}}],
+            "coef": 0
+        });
+        let en = earthsci_astdiff::parse_band(&band).unwrap();
+        let defs = [(
+            "model_layer_index".to_string(),
+            serde_json::json!({"params": ["L"], "body": {"op": "min", "args": ["L", 3]}}),
+        )];
+        let ops = OperatorRegistry::from_json(defs.iter().map(|(k, v)| (k, v)));
+        let mut cols = Vec::new();
+        band_points(&en, &ops, &mut |cell, _, col| cols.push((cell[0], col[0]))).unwrap();
+        assert_eq!(cols, [(1, 1), (2, 2), (3, 3), (4, 3), (5, 3)]);
+        assert!(band_points(&en, &OperatorRegistry::default(), &mut |_, _, _| ()).is_err());
     }
 
     #[test]

@@ -1067,7 +1067,8 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
         j = bind_document(doc(name, "frozen_jacobian"), Lf, pnames, name)
         bands = BandEntry[BandEntry(b) for b in entry["frozen_bands"]]
         zpos = Dict(tolf[d] => i for (i, d) in enumerate(zdofs))
-        for (k, f, row, col) in band_points(Lf, bands)
+        # The frozen bands come from the frozen residual document.
+        for (k, f, row, col) in band_points(Lf, bands; operators = band_operators(entry["frozen_bands"], r.path))
             (haskey(zpos, row) && haskey(zpos, col)) || continue
             b = bands[k]
             ext = vcat(Lf.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
@@ -1252,7 +1253,9 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
             end for c in cells(ext)
         ]
     end
-    bandpts = band_points(L, bands)
+    # An operator reference in a column index resolves against the
+    # registry of the bands' source, the operator's first document.
+    bandpts = band_points(L, bands; operators = band_operators(st["bands"], r.path))
     points = NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
     # §6.7: field J_k of the time-derivative document is over its row
     # variable's extents; cell f adds into that variable's cell f.

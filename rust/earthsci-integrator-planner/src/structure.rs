@@ -7,6 +7,7 @@ use crate::locality::{band_reach, BandEntry, Class};
 use crate::model::ModelInfo;
 use crate::operators::Operator;
 use crate::terms::Term;
+use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_astdiff::{JacEntry, SysView};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -63,6 +64,10 @@ pub struct Structure {
     /// The time band list (spec/plan.md §6.7), for an operator with a
     /// time-derivative document; band `k` is that document's `J_k`.
     pub time_bands: Option<Vec<JacEntry>>,
+    /// The operator registry of the document the bands came from (the
+    /// right-hand-side or residual document, flattened): an operator
+    /// reference in a band's column index resolves against it. Not written.
+    pub operators: OperatorRegistry,
 }
 
 /// One band as `serialize_band` writes it, without `coef` (§5.4).
@@ -96,6 +101,7 @@ pub fn structure(
     term_bands: &[Vec<BandEntry>],
     sv: &SysView,
     bands: Vec<JacEntry>,
+    operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
 ) -> Result<Structure> {
     let mut names = BTreeSet::new();
@@ -115,6 +121,7 @@ pub fn structure(
         &pattern,
         sv,
         bands,
+        operators,
         state_dependent,
         &op.writes,
     )
@@ -130,6 +137,7 @@ pub fn algebraic_structure(
     op: &Operator,
     sv: &SysView,
     bands: Vec<JacEntry>,
+    operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
 ) -> Result<Structure> {
     let mut names = BTreeSet::new();
@@ -152,6 +160,7 @@ pub fn algebraic_structure(
         &pattern,
         sv,
         bands,
+        operators,
         state_dependent,
         &op.writes,
     )
@@ -189,6 +198,7 @@ fn structure_from(
     pattern: &[&BandEntry],
     sv: &SysView,
     bands: Vec<JacEntry>,
+    operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
     writes: &[String],
 ) -> Result<Structure> {
@@ -309,6 +319,7 @@ fn structure_from(
         column,
         footprint,
         time_bands: None,
+        operators,
     })
 }
 
@@ -372,6 +383,7 @@ mod tests {
             column: Some(("lev".into(), 1, 2)),
             footprint: Some(vec![vec![-1, 0], vec![0, 0]]),
             time_bands: None,
+            operators: OperatorRegistry::default(),
         };
         assert_eq!(
             s.to_json(),

@@ -613,39 +613,81 @@ index_expr(c) = c isa AbstractString || c isa Real ? c : EarthSciAST.expression_
 replaced by its value at `bind`, as EarthSciASTDiff's `_fold_const_gathers`
 does before evaluating a column index or a guard (esm-jacobian-spec §4).
 """
-function fold_const_gathers(e, bind::Dict{String, Float64})
+function fold_const_gathers(e, bind::Dict{String, Float64}, ops = nothing)
     e isa EarthSciAST.OpExpr || return e
     if e.op == "index" && e.args[1] isa EarthSciAST.OpExpr && e.args[1].op == "const"
         v = e.args[1].value
         for x in e.args[2:end]
-            v = v[eval_index(x, bind)]
+            v = v[eval_index(x, bind, ops)]
         end
         return v isa Integer ? EarthSciAST.IntExpr(Int64(v)) : EarthSciAST.NumExpr(Float64(v))
     end
-    return EarthSciAST.map_children(x -> fold_const_gathers(x, bind), e)
+    # An operator reference (esm-jacobian-spec §3.6: a column index keeps the
+    # source's references, as a subscript `x[model_layer_index(L)]` does) is
+    # evaluated as a call of its definition in `ops`: the body, with each
+    # parameter bound to its binding's value at `bind`. Nothing is expanded.
+    if e.op == APPLY_OPERATOR
+        ops === nothing && error("column index holds a reference to $(e.name), and the band has no operator registry")
+        haskey(ops, e.name) || error("column index references $(e.name), which the band's operator registry does not hold")
+        def = ops[e.name]
+        b = e.bindings === nothing ? Dict{String, Any}() : e.bindings
+        frame = Dict{String, Float64}()
+        for p in get(def, "params", String[])
+            haskey(b, p) || error("the reference to $(e.name) in a column index does not bind its parameter $p")
+            frame[String(p)] = eval_value(b[p], bind, ops)
+        end
+        v = eval_value(index_expr(def["body"]), frame, ops)
+        return EarthSciAST.NumExpr(v)
+    end
+    return EarthSciAST.map_children(x -> fold_const_gathers(x, bind, ops), e)
 end
-
-"""The value of a column-index or guard expression ([`index_expr`](@ref)) with index names bound by `bind`."""
-function eval_value(e, bind::Dict{String, Float64})
-    e isa AbstractString && return haskey(bind, e) ? bind[e] : error("column index names $e, which the band does not bind")
-    e isa Real && return Float64(e)
-    return EarthSciAST.evaluate_expr(fold_const_gathers(e, bind), bind)
-end
-
-"""The integer value of a column-index expression ([`index_expr`](@ref)) with index names bound by `bind`."""
-eval_index(e, bind::Dict{String, Float64}) = Int(round(eval_value(e, bind)))
 
 """
-    band_points(L, bands) -> Vector{NTuple{4, Int}}
+    eval_value(e, bind, ops = nothing)
+
+The value of a column-index or guard expression ([`index_expr`](@ref)) with
+index names bound by `bind`. `ops` is the operator registry (definition name
+=> its JSON object, as `FlattenedSystem.template_registry` holds it) an
+operator reference in `e` resolves against: the registry of the document
+the band came from.
+"""
+function eval_value(e, bind::Dict{String, Float64}, ops = nothing)
+    e isa AbstractString && return haskey(bind, e) ? bind[e] : error("column index names $e, which the band does not bind")
+    e isa Real && return Float64(e)
+    return EarthSciAST.evaluate_expr(fold_const_gathers(e, bind, ops), bind)
+end
+
+"""The integer value of a column-index expression ([`index_expr`](@ref)) with index names bound by `bind` (and operator references resolved against `ops`)."""
+eval_index(e, bind::Dict{String, Float64}, ops = nothing) = Int(round(eval_value(e, bind, ops)))
+
+"""
+    band_operators(bands, path) -> Union{Nothing, AbstractDict}
+
+The operator registry the column indices and guards of `bands` (as a plan
+writes them) resolve against: the flattened registry of the document at
+`path`, the one the bands were derived from. `nothing`, without reading
+`path`, when no band holds an operator reference there.
+"""
+function band_operators(bands, path::AbstractString)
+    has_ref(x) = x isa AbstractDict ? (get(x, "op", nothing) == APPLY_OPERATOR || any(has_ref, values(x))) :
+        x isa AbstractVector ? any(has_ref, x) : false
+    any(b -> has_ref(b["col_idx"]) || has_ref(get(b, "where", nothing)), bands) || return nothing
+    return EarthSciAST.flatten(EarthSciAST.load_path(path)).template_registry
+end
+
+"""
+    band_points(L, bands; operators = nothing) -> Vector{NTuple{4, Int}}
 
 Every point of every band (esm-jacobian-spec §4), as EarthSciASTDiff's
 `_all_points` enumerates them: `(k, f, r, c)` for band `k`, its field cell
 `f` (column-major over the row cell and the contracted cell), row DOF `r`
 and column DOF `c`. A cell the band's `where` guard excludes is not a
 point; a column index outside the column variable's extents is a ghost
-read and has no point either.
+read and has no point either. `operators` is the operator registry an
+operator reference in a column index or guard resolves against (see
+[`eval_value`](@ref)).
 """
-function band_points(L::DofLayout, bands::AbstractVector{BandEntry})
+function band_points(L::DofLayout, bands::AbstractVector{BandEntry}; operators = nothing)
     pts = NTuple{4, Int}[]
     for (k, b) in enumerate(bands)
         rowcells = box_cells(b.rows)
@@ -658,9 +700,9 @@ function band_points(L::DofLayout, bands::AbstractVector{BandEntry})
             for (j, (n, _, _)) in enumerate(b.contracted)
                 bind[n] = cc[j]
             end
-            guard === nothing || eval_value(guard, bind) != 0 || continue
+            guard === nothing || eval_value(guard, bind, operators) != 0 || continue
             r = dof(L, b.row, cell)
-            c = dof(L, b.col, Int[eval_index(x, bind) for x in cidx])
+            c = dof(L, b.col, Int[eval_index(x, bind, operators) for x in cidx])
             (r === nothing || c === nothing) && continue
             push!(pts, (k, linear_index(fext, vcat(cell, cc)), r, c))
         end

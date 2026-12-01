@@ -270,7 +270,8 @@ impl<'a> Numbers<'a> {
             let samples = &self.states.as_ref().expect("set above").1;
             let tspan = self.tspan();
             let jac_prog = Program::new(jacobian, tspan, &self.dofs).map_err(internal)?;
-            let pattern = numeric::pattern(&self.dofs, &st.bands).map_err(internal)?;
+            let pattern =
+                numeric::pattern(&self.dofs, &st.bands, &st.operators).map_err(internal)?;
             let owners = self.dofs.owners();
             let rows = owners
                 .iter()
@@ -279,7 +280,15 @@ impl<'a> Numbers<'a> {
             let jb = samples
                 .iter()
                 .map(|s| {
-                    numeric::band_jacobian(&jac_prog, &self.dofs, &st.bands, &s.u, s.t, &s.forcing)
+                    numeric::band_jacobian(
+                        &jac_prog,
+                        &self.dofs,
+                        &st.bands,
+                        &st.operators,
+                        &s.u,
+                        s.t,
+                        &s.forcing,
+                    )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(internal)?;
@@ -517,6 +526,7 @@ fn plan_read(
             &bands,
             &sv,
             band_list,
+            view.flat.operators(),
             &state_dependent,
         )?;
         trace(&format!("operator {name}: bands and structure"));
@@ -635,6 +645,7 @@ fn plan_read(
             &ops[name],
             &sv,
             band_list,
+            view.flat.operators(),
             &state_dependent,
         )?;
         jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
@@ -1506,13 +1517,15 @@ impl Planned {
         let prog = Program::new(&doc, (self.interval.start, self.interval.end), &dofs)
             .map_err(internal)?;
         let names = dofs.element_names();
-        let bands = &self.structures[op].bands;
-        let mut out: BTreeMap<(String, String), f64> = numeric::pattern(&dofs, bands)
+        let st = &self.structures[op];
+        let (bands, ops) = (&st.bands, &st.operators);
+        let mut out: BTreeMap<(String, String), f64> = numeric::pattern(&dofs, bands, ops)
             .map_err(internal)?
             .keys()
             .map(|(r, c)| ((names[*r].clone(), names[*c].clone()), 0.0))
             .collect();
-        let jb = numeric::band_jacobian(&prog, &dofs, bands, u, t, forcing).map_err(internal)?;
+        let jb =
+            numeric::band_jacobian(&prog, &dofs, bands, ops, u, t, forcing).map_err(internal)?;
         for ((r, c), v) in jb {
             out.insert((names[r].clone(), names[c].clone()), v);
         }
@@ -1548,8 +1561,10 @@ impl Planned {
         let mut out = BTreeMap::new();
         for en in tb {
             let mut rows = Vec::new();
-            numeric::band_points(en, &mut |cell, _, _| rows.push(cell.to_vec()))
-                .map_err(internal)?;
+            numeric::band_points(en, &self.structures[op].operators, &mut |cell, _, _| {
+                rows.push(cell.to_vec())
+            })
+            .map_err(internal)?;
             for cell in rows {
                 if let Some(r) = dofs.dof(&en.u, &cell) {
                     out.insert(names[r].clone(), ft[r]);

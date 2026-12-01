@@ -537,9 +537,9 @@ fn band_model_catches_errors() {
         let u0 = initial_state(&p, &dofs);
         let base = numeric::sampling_base(&u0);
         let s = &numeric::samples(&u0, tspan.0, tspan.1)[1];
-        let bands = &p.structures[op].bands;
-        let jb = numeric::band_jacobian(&jp, &dofs, bands, &s.u, s.t, &s.forcing).unwrap();
-        let pattern = numeric::pattern(&dofs, bands).unwrap();
+        let (bands, ops) = (&p.structures[op].bands, &p.structures[op].operators);
+        let jb = numeric::band_jacobian(&jp, &dofs, bands, ops, &s.u, s.t, &s.forcing).unwrap();
+        let pattern = numeric::pattern(&dofs, bands, ops).unwrap();
         let rows = vec![true; dofs.n];
         let check = |jb: &numeric::Sparse, pattern: &numeric::Sparse| {
             let at = validation::At {
@@ -583,7 +583,8 @@ fn colourings_match_julia() {
     for (fixture, case, op, colours, sig) in want {
         let p = planned(fixture, case);
         let dofs = Dofs::new(&p.model);
-        let pattern = numeric::pattern(&dofs, &p.structures[*op].bands).unwrap();
+        let st = &p.structures[*op];
+        let pattern = numeric::pattern(&dofs, &st.bands, &st.operators).unwrap();
         let colour = validation::colour_columns(dofs.n, &pattern);
         assert_eq!(colour, validation::colour_columns(dofs.n, &pattern));
         let got = (

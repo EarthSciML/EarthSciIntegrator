@@ -20,8 +20,11 @@ use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, Plan
 use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
+use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{esm_problem, rhs_program, Compiler, ProblemInput, ProblemOptions, RhsProgram};
-use earthsci_integrator_planner::numeric::{band_field, band_scatter, Dofs, Forcing, Program};
+use earthsci_integrator_planner::numeric::{
+    band_field, band_operators, band_scatter, Dofs, Forcing, Program,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -1417,8 +1420,18 @@ fn load_plan_from<T: Scalar>(
             }
             _ => None,
         };
+        // An operator reference in a band's column index resolves against
+        // the right-hand-side document's registry, the bands' source.
+        let band_ops = band_operators(
+            entry["structure"]["bands"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice),
+            || src.load(rhs_path),
+        )
+        .map_err(|e| refuse(name, rhs_path, e))?;
         operators.push(Arc::new(build_operator(
             name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc, switching,
+            &band_ops,
         )?));
     }
 
@@ -1764,12 +1777,13 @@ impl PlannedFrozen {
                     .enumerate()
                     .map(|(i, &d)| (tolf[d], i))
                     .collect();
-                for (k, b) in entry["frozen_bands"]
+                let frozen_bands = entry["frozen_bands"]
                     .as_array()
-                    .ok_or_else(|| refuse(name, jp, "the plan entry has no frozen_bands"))?
-                    .iter()
-                    .enumerate()
-                {
+                    .ok_or_else(|| refuse(name, jp, "the plan entry has no frozen_bands"))?;
+                // The frozen bands come from the frozen residual document.
+                let band_ops = band_operators(frozen_bands, || src.load(rpath))
+                    .map_err(|e| refuse(name, rpath, e))?;
+                for (k, b) in frozen_bands.iter().enumerate() {
                     let field = band_field(k + 1);
                     let (base, len) = jac
                         .prog
@@ -1779,7 +1793,7 @@ impl PlannedFrozen {
                     with_coef["coef"] = json!(0);
                     let en = earthsci_astdiff::parse_band(&with_coef)
                         .map_err(|e| refuse(name, jp, format!("band {}: {e}", k + 1)))?;
-                    let scatter = band_scatter(&lf, &en, len, &field)
+                    let scatter = band_scatter(&lf, &en, &band_ops, len, &field)
                         .map_err(|e| refuse(name, jp, format!("band {}: {e}", k + 1)))?;
                     for (off, r, c) in scatter {
                         if let (Some(&ri), Some(&ci)) = (zpos.get(&r), zpos.get(&c)) {
@@ -2292,6 +2306,7 @@ fn build_operator(
     jacobian: Document,
     time_doc: Option<Document>,
     switching: Option<Switching>,
+    band_ops: &OperatorRegistry,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -2337,7 +2352,7 @@ fn build_operator(
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        let scatter = band_scatter(dofs, &en, len, &field)
+        let scatter = band_scatter(dofs, &en, band_ops, len, &field)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
         points.extend(scatter.into_iter().map(|(off, r, c)| (base + off, r, c)));
     }

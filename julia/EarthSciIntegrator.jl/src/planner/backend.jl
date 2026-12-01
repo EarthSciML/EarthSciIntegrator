@@ -619,7 +619,7 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     if a.jac_built === nothing
         L = layout!(b, ctx)
         a.jac_built = build_document(jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands))
-        a.points = band_points(L, a.bands)
+        a.points = band_points(L, a.bands; operators = a.rhs.flat.template_registry)
     end
     return a.jac_built
 end

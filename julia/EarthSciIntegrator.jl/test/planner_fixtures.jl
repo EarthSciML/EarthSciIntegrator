@@ -257,6 +257,17 @@ const PLAN_FILES = String[]
         nbr = Dict{String, Any}("op" => "index", "args" => Any[Dict{String, Any}("op" => "const", "args" => Any[], "value" => Any[3, 1, 2]), "i"])
         @test EarthSciIntegrator.band_points(L, [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[nbr])]) ==
             [(1, 1, 1, 3), (1, 2, 2, 1), (1, 3, 3, 2)]
+        # A column index holding an operator reference (`a[clamp3(i + 1)]`,
+        # esm-jacobian-spec §3.6) is evaluated as a call of the definition in
+        # the band's registry, never expanded.
+        ref = Dict{String, Any}(
+            "op" => "apply_operator", "args" => Any[], "name" => "clamp3",
+            "bindings" => Dict{String, Any}("j" => Dict{String, Any}("op" => "+", "args" => Any["i", 1]))
+        )
+        ops = Dict{String, Any}("clamp3" => Dict{String, Any}("params" => ["j"], "body" => Dict{String, Any}("op" => "min", "args" => Any["j", 3])))
+        rb = [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[ref])]
+        @test EarthSciIntegrator.band_points(L, rb; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 3), (1, 3, 3, 3)]
+        @test_throws ErrorException EarthSciIntegrator.band_points(L, rb)
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
