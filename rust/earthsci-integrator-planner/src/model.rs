@@ -432,7 +432,48 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
     let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
     let bytes = std::fs::read(&path)
         .map_err(|e| load_failed(format!("cannot read {}: {e}", path.display())))?;
-    let file = earthsci_ast::load_path(&path).map_err(|e| {
+    read_loaded(rc, path, bytes, None)
+}
+
+/// [`read`] of the model's `bytes` already in hand: they are loaded from
+/// memory, relative references against the run config's directory.
+pub fn read_bytes(rc: &RunConfig, bytes: Vec<u8>) -> Result<ModelInfo> {
+    if rc.model().starts_with("toy:") {
+        return read(rc);
+    }
+    let path = rc.dir().join(rc.model());
+    let text = String::from_utf8(bytes.clone()).map_err(|e| {
+        refuse(
+            codes::MODEL_LOAD_FAILED,
+            "/model",
+            format!("the model is not UTF-8: {e}"),
+        )
+    })?;
+    read_loaded(rc, path, bytes, Some(text))
+}
+
+/// Steps 3–6 once the model's bytes are read: loaded from `path` (`text`
+/// `None`), or from `text`, as EarthSciAST loads the file at `path`.
+fn read_loaded(
+    rc: &RunConfig,
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    text: Option<String>,
+) -> Result<ModelInfo> {
+    let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
+    let loaded = match &text {
+        None => earthsci_ast::load_path(&path),
+        Some(text) => earthsci_ast::document_json_text(text, &path).and_then(|json| {
+            earthsci_ast::load_string_with_options(
+                &json,
+                &earthsci_ast::LoadOptions {
+                    base_path: Some(rc.dir()),
+                    ..Default::default()
+                },
+            )
+        }),
+    };
+    let file = loaded.map_err(|e| {
         // A `solver.time_span` EarthSciAST rejects at load takes its rule-14
         // code (spec/plan.md §7.2).
         serde_json::from_slice::<serde_json::Value>(&bytes)

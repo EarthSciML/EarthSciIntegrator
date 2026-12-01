@@ -576,15 +576,22 @@ pub fn invoke<T: Scalar>(
     let next = AtomicUsize::new(0);
     // Set when a lane panics: the others take no more units.
     let abort = std::sync::atomic::AtomicBool::new(false);
-    let threads = plan
-        .threads
-        .load(Ordering::Relaxed)
-        .clamp(1, units.len().max(1));
+    // wasm32 has no threads: one executor and no lane pool (below), whose
+    // lanes wait for each other. Results do not depend on either (§3), so
+    // they are the same.
+    let threads = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        plan.threads
+            .load(Ordering::Relaxed)
+            .clamp(1, units.len().max(1))
+    };
     // Under `cell` with lane programs, each executor runs a lane pool of
     // `capacity` lanes (§3.2): one thread per lane, each integrating the
     // cells it takes, their evaluations served together (U19).
     let whole = plan.whole_state.load(Ordering::Relaxed);
-    let pooled = plan.kind == ScopeKind::Cell
+    let pooled = !cfg!(target_arch = "wasm32")
+        && plan.kind == ScopeKind::Cell
         && plan.capacity > 1
         && !whole
         && plan

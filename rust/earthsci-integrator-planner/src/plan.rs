@@ -320,7 +320,35 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     // §4 steps 1–7.
     trace("start");
     let rc = runconfig::read(path)?;
-    let mut info = model::read(&rc)?;
+    let info = model::read(&rc)?;
+    plan_read(rc, info, options, bands)
+}
+
+/// [`plan`] of a run config and its model held in memory: needs no
+/// filesystem, so it serves wasm32. The run config is read as if it were
+/// `/run.json`, so its `model` is placed beside it and the plan's `inputs`
+/// are those of a `run.json` naming that model; a model that refers to other
+/// files cannot be planned this way. Write the result with
+/// [`Planned::files`].
+pub fn plan_in_memory(
+    run_config: &[u8],
+    model: &[u8],
+    options: &Options,
+    bands: &dyn BandSource,
+) -> Result<Planned> {
+    trace("start");
+    let rc = runconfig::from_bytes(Path::new("/run.json"), run_config.to_vec())?;
+    let info = model::read_bytes(&rc, model.to_vec())?;
+    plan_read(rc, info, options, bands)
+}
+
+/// §4 from step 8, once the run config and the model are read.
+fn plan_read(
+    rc: RunConfig,
+    mut info: ModelInfo,
+    options: &Options,
+    bands: &dyn BandSource,
+) -> Result<Planned> {
     trace("model read and flattened");
     // §4 step 8: the axes, then the time.
     let axes = axes::resolve(&rc, &info)?;
@@ -1582,17 +1610,28 @@ impl Planned {
     pub fn write(&self, dir: &Path) -> Result<()> {
         let io = |e: std::io::Error| PlanError::Io(format!("{}: {e}", dir.display()));
         std::fs::create_dir_all(dir.join("derived")).map_err(io)?;
-        std::fs::write(dir.join("plan.json"), self.plan_bytes()?).map_err(io)?;
+        for (path, bytes) in self.files()? {
+            std::fs::write(dir.join(path), bytes).map_err(io)?;
+        }
+        Ok(())
+    }
+
+    /// The plan directory's files (§1), by their paths relative to it:
+    /// `plan.json`, `derived/*.esm` and `plan.report.json`, the bytes
+    /// [`write`](Self::write) writes.
+    pub fn files(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        out.insert("plan.json".to_string(), self.plan_bytes()?);
         for (op, d) in &self.documents {
             for (kind, bytes) in d.kinds() {
-                std::fs::write(dir.join(Self::derived_path(op, kind)), bytes).map_err(io)?;
+                out.insert(Self::derived_path(op, kind), bytes.to_vec());
             }
         }
         for (path, _, _, bytes) in &self.observed_docs {
-            std::fs::write(dir.join(path), bytes).map_err(io)?;
+            out.insert(path.clone(), bytes.clone());
         }
         let report = serde_json::to_vec_pretty(&self.report).map_err(internal)?;
-        std::fs::write(dir.join("plan.report.json"), report).map_err(io)?;
-        Ok(())
+        out.insert("plan.report.json".to_string(), report);
+        Ok(out)
     }
 }
