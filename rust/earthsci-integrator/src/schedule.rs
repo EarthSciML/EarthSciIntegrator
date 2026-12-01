@@ -2983,7 +2983,7 @@ mod tests {
     #[test]
     fn linsolve_options() {
         let block = Structure::BlockDiagonal { ncells: 2, n: 3 };
-        let ls = |v: serde_json::Value| linsolve(Some(&v), block, "l");
+        let ls = |v: serde_json::Value| linsolve(Some(&v), &block, "l");
         assert!(matches!(
             ls(serde_json::json!({"block_lu": {"pivot": false}})),
             Ok(LinsolveKind::BlockLu { pivot: false })

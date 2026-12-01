@@ -364,6 +364,10 @@ pub(crate) struct Switching {
     time: Option<Document>,
 }
 
+/// A state's dimension that is a column operator's axis or one of its face
+/// sets (0-based), and the shape's other index sets (D153).
+type ColumnDim = (usize, Vec<String>);
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -404,7 +408,7 @@ pub struct PlannedOperator {
     /// is that axis or one of its face sets (`structure.column.faces`), with
     /// the shape's other index sets, if it has exactly one such dimension
     /// (D131, D153).
-    column: Option<(String, Vec<Option<(usize, Vec<String>)>>)>,
+    column: Option<(String, Vec<Option<ColumnDim>>)>,
     /// The switching surfaces (spec/methods.md §16.2), `None` for an
     /// operator without any.
     pub(crate) switching: Option<Switching>,
