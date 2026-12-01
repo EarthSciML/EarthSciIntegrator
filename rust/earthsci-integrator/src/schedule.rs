@@ -570,7 +570,40 @@ fn build_leaf<T: Scalar>(
     // The leaf's state vector: the union of its operators' writes, ascending
     // (operator-interface.md §1, §8.2). Every other state is a constant of
     // the leaf over its interval.
-    let mut dofs: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    // `frozen` (spec/run-config.md §4.6, D145): operators evaluated once
+    // per step at its start state, their sum added to every stage. The
+    // `every … hold` entries are not implemented yet.
+    let mut frozen = Vec::new();
+    if let Some(fz) = &l.frozen {
+        let entries = fz.as_array().ok_or_else(|| {
+            Error::Config(format!("leaf {id}: frozen is a list of operator names"))
+        })?;
+        for e in entries {
+            let Some(nm) = e.as_str() else {
+                return Err(Error::Unimplemented(format!(
+                    "leaf {id}: a frozen entry with every (a held tendency, spec/run-config.md §4.6) is not implemented"
+                )));
+            };
+            frozen.push(pb.operator(nm).ok_or_else(|| {
+                Error::Config(format!(
+                    "leaf {id}: no frozen operator named {nm:?} in {}",
+                    pb.name
+                ))
+            })?);
+        }
+        if l.coupled.is_some() {
+            return Err(Error::Unimplemented(format!(
+                "leaf {id}: frozen on a coupled node is not implemented"
+            )));
+        }
+    }
+    // A frozen operator's writes are the leaf's too: a state only it
+    // writes takes the frozen sum as a constant tendency (D145).
+    let mut dofs: Vec<usize> = ops
+        .iter()
+        .chain(frozen.iter())
+        .flat_map(|o| o.writes())
+        .collect();
     dofs.sort_unstable();
     dofs.dedup();
     if dofs.is_empty() {
@@ -746,11 +779,6 @@ fn build_leaf<T: Scalar>(
         }
     }
 
-    if l.frozen.is_some() {
-        return Err(Error::Unimplemented(format!(
-            "leaf {id}: frozen tendencies are not implemented at M1"
-        )));
-    }
     // The structure before dense_lu stores it dense: a scoped leaf's cells.
     let cells_structure = Structure::common(
         ops.iter()
@@ -926,7 +954,12 @@ fn build_leaf<T: Scalar>(
             needs,
         },
     )?;
-    Ok(LeafSpec {
+    if scope.is_some() && !frozen.is_empty() {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
+        )));
+    }
+        Ok(LeafSpec {
         id: id.to_string(),
         ops,
         dofs,
@@ -951,6 +984,7 @@ fn build_leaf<T: Scalar>(
         scope,
         unit: None,
         dae,
+        frozen,
     })
 }
 

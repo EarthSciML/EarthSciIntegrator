@@ -537,11 +537,41 @@ function bind_part_leaf(ops, prob, id)
     return bound, S
 end
 
+"""
+    FrozenTendency
+
+A leaf's `frozen` operators (spec/run-config.md §4.6, D145) as one operator of
+the leaf's sum: [`freeze!`](@ref) evaluates their sum once at each step's start
+state, and every right-hand side of the step adds it as a constant (WRF
+`rk_addtend_dry`). Its Jacobian is zero. It provides no vector-Jacobian
+products: the frozen sum depends on each step's start state, whose adjoint is
+not implemented, so an adjoint through it is refused.
+"""
+mutable struct FrozenTendency{S} <: AbstractOperator
+    inner::S
+    c::Vector{Float64}
+    structure::Structure
+end
+opname(::FrozenTendency) = "frozen"
+structure(f::FrozenTendency) = f.structure
+depends_on_t(::FrozenTendency) = false
+linear_in_u(::FrozenTendency) = true
+writes(f::FrozenTendency, N) = writes(f.inner, N)
+rhs!(f::FrozenTendency, out, u, p, t) = (out .+= f.c; out)
+jvp_u!(f::FrozenTendency, out, u, p, t, v) = out
+jac!(f::FrozenTendency, out, u, p, t) = out
+ft!(f::FrozenTendency, out, u, p, t) = out
+with_background(f::FrozenTendency, u) = FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure)
+
+"""`freeze!(ops, u, p, t)`: evaluate the frozen sums among `ops` at the step's start state (D145)."""
+freeze!(f::FrozenTendency, u, p, t) = (fill!(f.c, 0.0); rhs!(f.inner, f.c, u, p, t); nothing)
+freeze!(s::OperatorSum, u, p, t) = (foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t), s.ops); nothing)
+has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
+
 function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
     for k in keys(spec)
         k in _LEAF_KEYS || throw(ConfigError("unknown key '$k' on leaf $id"))
     end
-    haskey(spec, "frozen") && throw(UnsupportedError("leaf option 'frozen' (leaf $id) is not implemented in this stage"))
     lk = haskey(spec, "coupled") ? "coupled" : "leaf"
     names = spec[lk] isa AbstractString ? [String(spec[lk])] : String.(spec[lk])
     ops = AbstractOperator[]
@@ -549,12 +579,32 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         haskey(prob.operators, n) || throw(ConfigError("leaf $id names operator '$n', which $(prob.name) does not define"))
         push!(ops, prob.operators[n])
     end
+    # `frozen` (spec/run-config.md §4.6, D145): operators evaluated once per
+    # step at its start state, their sum added to every stage. The `every …
+    # hold` entries are not implemented yet.
+    fnames = String[]
+    if haskey(spec, "frozen")
+        fz = spec["frozen"]
+        fz isa AbstractVector || throw(ConfigError("leaf $id: frozen is a list of operator names"))
+        for e in fz
+            e isa AbstractString ||
+                throw(UnsupportedError("leaf $id: a frozen entry with every (a held tendency, spec/run-config.md §4.6) is not implemented"))
+            haskey(prob.operators, e) || throw(ConfigError("leaf $id: frozen names operator '$e', which $(prob.name) does not define"))
+            push!(fnames, String(e))
+        end
+        lk == "coupled" && throw(UnsupportedError("leaf $id: frozen on a coupled node is not implemented"))
+    end
+    nleaf = length(ops)
+    append!(ops, AbstractOperator[prob.operators[n] for n in fnames])
     # A leaf's operators are bound to the leaf's own state, the union of their
-    # writes (spec/operator-interface.md §1, §8.2), unless that is the whole
-    # state (`bind_leaf` returns nothing).
+    # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
+    # included (D145), unless that is the whole state (`bind_leaf` returns
+    # nothing).
     bound = bind_leaf(ops, prob, id)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
+    frozen_ops = ops[(nleaf + 1):end]
+    ops = ops[1:nleaf]
     opof = Dict{String, AbstractOperator}(zip(names, ops))
     N = leafstate === nothing ? prob.N : length(leafstate.dofs)
     # Model DOFs (of variables a run config names) as the leaf's own. A DOF
@@ -629,6 +679,17 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
     opsum = OperatorSum(ops)
     for op in ops, call in (:rhs, :jvp_u, :vjp_u)
         provides(op, call) || throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide $call"))
+    end
+    # D145: the frozen sum joins the leaf's sum (and an IMEX leaf's explicit
+    # part) as one constant operator, after the checks above: it provides no
+    # vjp, so an adjoint through it is refused where the adjoint needs one.
+    if !isempty(frozen_ops)
+        get(get(spec, "control", Dict{String, Any}()), "dt_scope", "auto") in ("cell", "shard") &&
+            throw(UnsupportedError("leaf $id: frozen operators on a cell or shard scoped leaf are not implemented (D145)"))
+        ft = FrozenTendency(OperatorSum(frozen_ops), zeros(N), structure(opsum))
+        ops = vcat(ops, ft)
+        opsum = OperatorSum(ops)
+        imex === nothing || (imex = (imex[1] === nothing ? OperatorSum(AbstractOperator[ft]) : OperatorSum(vcat(collect(imex[1].ops), ft)), imex[2]))
     end
     jacobian = String(get(spec, "jacobian", "auto"))
     jacobian in ("auto", "symbolic", "ad", "fd") || throw(ConfigError("leaf $id: jacobian '$jacobian'"))

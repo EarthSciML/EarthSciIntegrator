@@ -1,0 +1,86 @@
+//! `frozen` operators on a leaf (spec/run-config.md §4.6, D145): each step
+//! evaluates their sum once at its start state and adds it to every stage.
+//! Checked against a hand-written RK4 loop on toy:advection_reaction, with
+//! reaction frozen into the transport leaf (reaction also writes B, which
+//! transport does not, so the leaf advances B by the frozen tendency alone).
+
+use earthsci_integrator::config::RunConfig;
+use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::toy::toy_problem;
+use serde_json::json;
+
+fn rc(schedule: serde_json::Value, dt: f64) -> RunConfig {
+    RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "toy:advection_reaction",
+        "schedule": schedule, "step": {"dt": dt}
+    }))
+    .unwrap()
+}
+
+/// `Σ ops' rhs` into a fresh vector.
+fn f(ops: &[&dyn earthsci_integrator::operator::Operator<f64>], u: &[f64], p: &[f64], t: f64) -> Vec<f64> {
+    let mut o = vec![0.0; u.len()];
+    for op in ops {
+        op.rhs(&mut o, u, p, t);
+    }
+    o
+}
+
+#[test]
+fn frozen_reaction_in_transport_leaf_matches_hand_rk4() {
+    let (t0, t1, dt) = (0.0, 0.5, 0.005);
+    let r = rc(json!({"leaf": "transport", "alg": "RK4", "dt": "step", "frozen": ["reaction"]}), dt);
+    let s = RunSpec::<f64>::new(&r, (t0, t1), None).unwrap();
+    let u0 = s.u0();
+    let p = s.problem.p.clone();
+    let run = s.forward(&u0, &p).unwrap();
+    let got = &run.outputs.last().unwrap().1;
+
+    let pb = toy_problem::<f64>("toy:advection_reaction").unwrap();
+    let tr = pb.operator("transport").unwrap();
+    let re = pb.operator("reaction").unwrap();
+    let mut u = u0.clone();
+    let n = ((t1 - t0) / dt).round() as usize;
+    for k in 0..n {
+        let t = t0 + k as f64 * dt;
+        let c = f(&[re.as_ref()], &u, &p, t);
+        let g = |x: &[f64], tt: f64| -> Vec<f64> {
+            f(&[tr.as_ref()], x, &p, tt).iter().zip(&c).map(|(a, b)| a + b).collect()
+        };
+        let ax = |a: &[f64], s: f64, b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x + s * y).collect() };
+        let k1 = g(&u, t);
+        let k2 = g(&ax(&u, dt / 2.0, &k1), t + dt / 2.0);
+        let k3 = g(&ax(&u, dt / 2.0, &k2), t + dt / 2.0);
+        let k4 = g(&ax(&u, dt, &k3), t + dt);
+        for i in 0..u.len() {
+            u[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    }
+    let err = got.iter().zip(&u).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let scale = u.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(err <= 1e-13 * scale, "frozen leaf vs hand RK4: {err:e}");
+
+    // Frozen is not the same as advancing reaction in the leaf: the coupled
+    // RK4 differs at O(dt) per step for this stiff reaction.
+    let r2 = rc(json!({"leaf": ["transport", "reaction"], "alg": "RK4", "dt": 0.0005}), dt);
+    let s2 = RunSpec::<f64>::new(&r2, (t0, t1), None).unwrap();
+    let full = s2.forward(&s2.u0(), &p).unwrap();
+    let d = got.iter().zip(&full.outputs.last().unwrap().1).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(d > 1e-6, "frozen and coupled agree suspiciously well: {d:e}");
+}
+
+#[test]
+fn frozen_adjoint_is_refused() {
+    let r = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "toy:advection_reaction",
+        "schedule": {"leaf": "transport", "alg": "RK4", "dt": "step", "frozen": ["reaction"]},
+        "step": {"dt": 0.05},
+        "adjoint": {"functional": {"sum": "A", "over": "final"}, "wrt": ["u0"]}
+    }))
+    .unwrap();
+    let s = RunSpec::<f64>::new(&r, (0.0, 0.1), None).unwrap();
+    let p = s.problem.p.clone();
+    let fwd = s.forward(&s.u0(), &p).unwrap();
+    let e = s.gradient(&fwd, &p).err().expect("the adjoint through a frozen leaf is refused");
+    assert!(format!("{e}").contains("D145"), "{e}");
+}

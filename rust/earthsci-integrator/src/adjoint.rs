@@ -273,6 +273,14 @@ fn leaf_adjoint<T: Scalar>(
     pbar: &mut [f64],
     bound: &[bool],
 ) -> Result<(), Error> {
+    // The frozen sum depends on each step's start state; its adjoint is
+    // not implemented yet (D145).
+    if !leaf.frozen.is_empty() {
+        return Err(Error::Unimplemented(format!(
+            "adjoint: leaf {} has frozen operators, whose adjoint is not implemented (D145)",
+            leaf.id
+        )));
+    }
     let partial = leaf.is_partial();
     let mut l: Vec<T> = if partial {
         leaf.dofs.iter().map(|&j| T::from_f64(lam[j])).collect()

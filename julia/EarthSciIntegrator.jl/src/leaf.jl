@@ -131,6 +131,7 @@ function leaf_forward(
             # (`let`: a closure over the loop's reassigned `u` and `t` would
             # box them for the whole function.)
             cs.h, n0 = let u = u, t = t
+                freeze!(leaf.ops, u, p, t)
                 with_step_start(t) do
                     initial_step(fp(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
                 end
@@ -188,7 +189,10 @@ function leaf_forward(
             continue
         end
         pp = pstep(h)
-        k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
+        # A frozen sum changes from step to step, so the previous step's last
+        # stage is not this step's first (D145).
+        k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h) && !has_frozen(leaf.ops)) ? fsal : nothing
+        freeze!(leaf.ops, u, pp, t)
         begin_attempt!(leaf.tol)
         res = let u = u, t = t, hist = hist
             with_step_start(() -> method_step(leaf, fp(pp), pp, u, t, h, k1, adaptive, hist), t)
@@ -312,7 +316,8 @@ function leaf_replay(
         tnew = isstop ? ts : t + h
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
-        tk1 = (tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
+        tk1 = (tk1_next !== nothing && (!leaf_bound || hprev == h) && !has_frozen(leaf.ops)) ? tk1_next : t
+        freeze!(leaf.ops, u, pp, t)
         states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
         if isstop && h < eps(abs(t))
             tk1_next = nothing

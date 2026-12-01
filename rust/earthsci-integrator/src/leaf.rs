@@ -225,6 +225,10 @@ pub struct LeafSpec<T: Scalar> {
     /// An index-1 DAE's algebraic rows and consistent initialization
     /// (spec/methods.md §14), else `None`.
     pub dae: Option<crate::algebraic::DaeSpec<T>>,
+    /// The leaf's `frozen` operators (spec/run-config.md §4.6, D145): each
+    /// step evaluates their sum once at its start state and adds it, as a
+    /// constant, to every stage's right-hand side (WRF `rk_addtend_dry`).
+    pub frozen: Vec<Arc<dyn Operator<T>>>,
 }
 
 /// A unit leaf's link to its operators and its re-sharding signal
@@ -528,6 +532,7 @@ impl<T: Scalar> LeafSpec<T> {
             leaf: self,
             w: RefCell::new(Some(w)),
             step: Cell::new(None),
+            frozen: RefCell::new(Vec::new()),
         }
     }
 
@@ -1071,7 +1076,10 @@ impl<T: Scalar> LeafSpec<T> {
             // The forcing of each call is the one this step takes
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
-            let reuse = cache.filter(|&(_, hb)| !leaf_bound || hb == h);
+            b.freeze(u, pb, t);
+            // A frozen sum changes from step to step, so the last stage of
+            // the previous step is not this step's first (D145).
+            let reuse = cache.filter(|&(_, hb)| (!leaf_bound || hb == h) && self.frozen.is_empty());
             let mut f = |o: &mut [T], uu: &[T], tt: f64| b.rhs(o, uu, pb, tt);
             let tol = &self.tol;
             let mut norm = |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
@@ -1247,6 +1255,7 @@ impl<T: Scalar> LeafSpec<T> {
                     // from t0, which ends at the first stop at the latest
                     // (operator-interface.md §8.4.1).
                     b.set_step(t0, inp.dtmax);
+                    b.freeze(u, pb, t0);
                     let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| b.rhs(o, uu, pb, tt));
                     out.rhs_calls += nf as u64;
                     h0
@@ -1446,6 +1455,9 @@ pub struct Bound<'a, T: Scalar> {
     /// The step the calls belong to ([`set_step`](Bound::set_step)), which
     /// chooses the forcing they take (operator-interface.md §8.4.1).
     step: Cell<Option<StepSpan>>,
+    /// The frozen operators' sum at the current step's start, over the
+    /// leaf's DOFs ([`freeze`](Bound::freeze)); empty when the leaf has none.
+    frozen: RefCell<Vec<T>>,
 }
 
 /// The model-state buffers of a [`Bound`], kept by its leaf across
@@ -1506,6 +1518,23 @@ impl<T: Scalar> Bound<'_, T> {
     /// the same buffers.
     pub fn set_step(&self, t: f64, h: f64) {
         self.step.set(Some(StepSpan { start: t, h }));
+    }
+
+    /// Evaluates the leaf's frozen operators once at the step's start state
+    /// `u` (spec/run-config.md §4.6, D145); every right-hand side of the
+    /// step then adds their sum. A no-op for a leaf without them. Call it
+    /// after [`set_step`](Bound::set_step), before the step's first stage.
+    pub fn freeze(&self, u: &[T], p: &[f64], t: f64) {
+        if self.leaf.frozen.is_empty() {
+            return;
+        }
+        let mut c = vec![T::zero(); u.len()];
+        self.lift(&mut c, u, true, &[], |o, uu, _| {
+            for op in &self.leaf.frozen {
+                op.rhs(o, uu, p, t);
+            }
+        });
+        *self.frozen.borrow_mut() = c;
     }
 
     /// The step of the calls on the calling thread, for the duration of one
@@ -1647,7 +1676,15 @@ impl<T: Scalar> Bound<'_, T> {
             for op in self.leaf.part_ops(part) {
                 op.rhs(o, uu, p, t);
             }
-        })
+        });
+        // The frozen sum is a constant of the step: explicit (D145).
+        // Outside IMEX the implicit part is every term (and the frozen sum).
+        if part != Part::Implicit || self.leaf.imex_implicit.is_empty() {
+            let c = self.frozen.borrow();
+            for (o, &x) in out.iter_mut().zip(c.iter()) {
+                *o += x;
+            }
+        }
     }
 
     /// `out = Σ_{k ∈ part} J_k(u)` in the leaf's matrix storage.
