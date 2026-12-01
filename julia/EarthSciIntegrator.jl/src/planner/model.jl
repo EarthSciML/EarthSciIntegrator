@@ -183,6 +183,31 @@ function reaction_system_paths(file::EarthSciAST.EsmFile)
 end
 
 """
+    with_guess_starts(flat, solved) -> FlattenedSystem
+
+`flat` with a starting value for each solved unknown (§4) that no `field_ics`
+entry starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+appended to `field_ics` as the `ic` equation every derived document writes,
+the solved unknowns in code-point order. A model with no time derivative
+spells such a guess as an initialization equation (esm-spec §11.4.4: MOSAIC
+Kelvin's `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the
+derived documents carry only `field_ics`, so without it the unknown would
+have no starting value. `flat` itself when there is none to add.
+"""
+function with_guess_starts(flat::EarthSciAST.FlattenedSystem, solved)
+    started = Set{String}(String(x) for (x, _) in flat.field_ics)
+    add = Pair{String, ASTExpr}[]
+    for z in sort!(collect(String, solved))
+        (z in started || !haskey(flat.guesses, z)) && continue
+        g = flat.guesses[z]
+        # An integer is written as a number, as Rust's planner writes it.
+        push!(add, z => (g isa IntExpr ? NumExpr(Float64(g.value)) : g isa ASTExpr ? g : NumExpr(Float64(g))))
+    end
+    isempty(add) && return flat
+    return EarthSciAST.FlattenedSystem(flat; field_ics = vcat(flat.field_ics, add))
+end
+
+"""
     plan_model(inputs) -> PlanModel
 
 The flattened model's names, shapes and equations (§4). A lifted state's
@@ -208,6 +233,7 @@ function plan_model(inp::PlanInputs)
     end
     differentiated = Set(x[2] for x in state_eqs)
     solved = solved_unknowns(flat, inp.contributions, observed_defs)
+    flat = with_guess_starts(flat, solved)
     states = [k for k in keys(flat.state_variables) if k in differentiated || k in solved]
     shapes = Dict{String, Vector{String}}()
     for dict in (flat.state_variables, flat.parameters, flat.observed_variables), (k, v) in dict
