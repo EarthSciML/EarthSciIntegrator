@@ -907,6 +907,52 @@ end
         @test w[1]["message"] == "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
     end
 
+    @testset "an inlined term of an array state, cell by cell (D144)" begin
+        # Inlining Col expands D(T) = dT into its summands; `k * T` reads the
+        # array T elementwise, so its term is a `faq` over `_r1` ranging over
+        # T's index set, written `{"from": "lev"}`, and its term document
+        # loads. Rust's cell_form writes the same range.
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "main"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict(
+                        "T" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 290.0),
+                        "src" => Dict("type" => "parameter", "shape" => ["lev"], "default" => 0.1),
+                        "k" => Dict("type" => "parameter", "default" => -1.0e-3),
+                        "dT" => Dict("type" => "unknown", "shape" => ["lev"]),
+                    ),
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "lev")),
+                                "expr" => Dict("op" => "D", "args" => [Dict("op" => "index", "args" => ["T", "i"])], "wrt" => "t")
+                            ),
+                            "rhs" => "dT",
+                        ),
+                        Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => ["src", Dict("op" => "*", "args" => ["k", "T"])])),
+                    ],
+                )
+            ),
+        )
+        tmp = mktempdir()
+        write(joinpath(tmp, "main.esm"), JSON.json(model))
+        write(
+            joinpath(tmp, "run.json"), JSON.json(
+                Dict("esm_integrator" => "0.1.0", "model" => "main.esm", "time" => Dict("start" => 0, "duration" => 1), "schedule" => "auto")
+            )
+        )
+        ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(joinpath(tmp, "run.json")), EarthSciIntegrator.DiffBackend())
+        terms = EarthSciIntegrator.build_terms(ctx.model; inline = ["Col"])
+        S(e) = EarthSciAST.serialize_expression(e)
+        cell = only(filter(t -> t.expr isa EarthSciAST.OpExpr && t.expr.op == "faq", terms))
+        @test S(cell.expr)["ranges"] == Dict("_r1" => Dict("from" => "lev"))
+        for t in terms
+            @test EarthSciIntegrator.load_wire(EarthSciIntegrator.rhs_document(ctx.model, "term", [t])) isa EarthSciAST.EsmFile
+        end
+    end
+
     @testset "time (§7.2, D74)" begin
         m = EarthSciIntegrator.plan_model(EarthSciIntegrator.read_inputs(joinpath(PFIX, "toy_robertson", "rodas4.run.json")))
         @test EarthSciIntegrator.time_seconds(m, "1970-01-02T00:00:00Z", "/x") == 86400.0

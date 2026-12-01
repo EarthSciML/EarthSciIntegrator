@@ -203,7 +203,7 @@ function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
     names = cell_names(length(shape))
     body = _at_cell(m, shape, names, e)
     body === nothing && return e
-    ranges = Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names))
+    ranges = Dict{String, Any}(names[d] => EarthSciAST.IndexSetRef(shape[d]) for d in eachindex(names))
     return OpExpr("faq", ASTExpr[]; output_idx = Any[names...], ranges = ranges, expr_body = body)
 end
 
