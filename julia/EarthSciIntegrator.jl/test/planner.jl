@@ -833,7 +833,9 @@ end
             )
         )
         @test d.stiffness["default_pointwise"] == (:stiff, "solver_hint")
-        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "cell"
+        # D147: Robertson's states are scalars, so the leaf has no cells and
+        # its omitted dt_scope resolves to global.
+        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "global"
         @test d.step == Dict("hit" => String[])
         @test EarthSciIntegrator.reference_steps(d.ctx, EarthSciIntegrator.build_snode(Dict("leaf" => "default_pointwise"), "root", "/schedule", false)) ==
             Dict("root" => 40.0)

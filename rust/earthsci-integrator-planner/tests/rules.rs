@@ -560,15 +560,15 @@ fn lift_onto_declared_unnamed_grid() {
 }
 
 /// §5.5.3, D97: `cell` and `shard` plan on a pointwise leaf with
-/// block_diagonal storage, and an omitted or `"auto"` `dt_scope` resolves to
-/// `cell` there; rule 19 refuses `cell` with a `bind_dt: "leaf"` parameter
+/// block_diagonal storage; an omitted or `"auto"` `dt_scope` resolves to
+/// `global` on this leaf of scalars, which has no cells (D147); rule 19 refuses `cell` with a `bind_dt: "leaf"` parameter
 /// and a `reshard` without `shard` scope, at the leaf's pointers.
 #[test]
 fn dt_scope_at_m3() {
     for (case, control, want) in [
         ("dt-scope-global", json!({"dt_scope": "global"}), "global"),
-        ("dt-scope-auto", json!({"dt_scope": "auto"}), "cell"),
-        ("dt-scope-omitted", json!({}), "cell"),
+        ("dt-scope-auto", json!({"dt_scope": "auto"}), "global"),
+        ("dt-scope-omitted", json!({}), "global"),
         ("dt-scope-cell", json!({"dt_scope": "cell"}), "cell"),
         ("dt-scope-shard", json!({"dt_scope": "shard"}), "shard"),
     ] {

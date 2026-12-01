@@ -5,7 +5,7 @@
 # not, so the leaf advances B by the frozen tendency alone). The Rust
 # counterpart is rust/earthsci-integrator/tests/frozen_runtime.rs.
 
-using EarthSciIntegrator: build_run, forward!, toy_problem, rhs!, gradient
+using EarthSciIntegrator: build_run, forward!, toy_problem, rhs!, gradient, fires_in
 
 fz_cfg(sch, dt; adjoint = nothing) = (
     c = Dict{String, Any}("esm_integrator" => "0.1.0", "model" => "toy:advection_reaction", "schedule" => sch, "step" => Dict("dt" => dt));
@@ -54,7 +54,7 @@ fz_cfg(sch, dt; adjoint = nothing) = (
     c = nothing
     for k in 0:(round(Int, (t1 - t0) / dt) - 1)
         t, tn = t0 + k * dt, t0 + (k + 1) * dt
-        (c === nothing || EarthSciIntegrator.fires_in(period, 0.0, t, tn)) && (c = f(re, u, t))
+        (c === nothing || fires_in(period, 0.0, t, tn)) && (c = f(re, u, t))
         g(x, τ) = f(tr, x, τ) .+ c
         k1 = g(u, t)
         k2 = g(u .+ (dt / 2) .* k1, t + dt / 2)

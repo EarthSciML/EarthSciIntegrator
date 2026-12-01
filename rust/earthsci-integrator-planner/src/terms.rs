@@ -354,7 +354,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
         if !known {
             return Err(refuse(
                 codes::INLINE_COMPONENT_UNRESOLVED,
-                &format!("/inline/{i}"),
+                format!("/inline/{i}"),
                 format!("{c} is no component of the flattened model"),
             ));
         }

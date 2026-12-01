@@ -9,7 +9,7 @@
     },
     "decay": {
       "map": {
-        "Box.a": "Box.u_decayed"
+        "Box.dt": "Box.u_decayed"
       },
       "bind_dt": {
         "Box.dt": "node"

@@ -257,7 +257,7 @@ fn structure_from(
             for (r, _) in reaches
                 .iter()
                 .zip(pattern)
-                .filter(|(_, b)| writes.iter().any(|w| *w == b.col))
+                .filter(|(_, b)| writes.contains(&b.col))
             {
                 if r.covers.contains(v) {
                     kl = kl.max(nv - 1);
