@@ -1,0 +1,39 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D166 with D165: as split, the boundary layer's BackwardEuler step solved as one linearly implicit step (implicit_solve linearized), Rad.heat held.",
+  "model": "model.esm",
+  "inline": [
+    "Asm"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "pbl",
+        "alg": "BackwardEuler",
+        "dt": "step",
+        "linsolve": "dense_lu",
+        "implicit_solve": "linearized"
+      },
+      {
+        "leaf": "radiation",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

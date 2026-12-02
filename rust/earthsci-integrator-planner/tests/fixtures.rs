@@ -93,6 +93,9 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "split"),
     ("held_inputs", "frozen"),
     ("held_inputs", "together"),
+    ("held_inputs", "split_linearized"),
+    ("held_inputs", "together_linearized"),
+    ("toy_column_staggered", "linearized"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.

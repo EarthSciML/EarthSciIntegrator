@@ -421,7 +421,7 @@ function build_run(
             need = isempty(wrt_p) ? Symbol[] : [:vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
-            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && op in leaf.imex[2].ops
+            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
                 # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
                 linear_in_u(op) || push!(need, :hess_u)
                 isempty(wrt_p) || push!(need, :hess_p)

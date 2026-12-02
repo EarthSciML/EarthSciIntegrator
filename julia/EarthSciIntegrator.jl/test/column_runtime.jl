@@ -167,7 +167,7 @@ end
 # level-major order, and q, Ts and Tsk, which only the frozen operator phys
 # writes, are decoupled, q coupled into th's rows. The Rust counterpart is
 # rust/earthsci-integrator/tests/column_runtime.rs.
-@testset "column_staggered $case" for case in ("trbdf2", "rodas4")
+@testset "column_staggered $case" for case in ("trbdf2", "rodas4", "linearized")
     run, pp = _column_run(case; fixture = "toy_column_staggered")
     @test run.retcode == "Success"
     leaf = only(l for l in _leaves(run.root) if l.linsolve.kind === :banded)

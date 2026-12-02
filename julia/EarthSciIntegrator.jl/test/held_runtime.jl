@@ -42,4 +42,27 @@
     @test close(u, [T, q])
     p, _, _ = final("together")
     @test !haskey(p["operators"]["pbl"], "held")
+    # D166 with D165: the boundary layer's step as one linearly implicit
+    # step, Rad.heat held; linear in T given the held value.
+    p, u, n = final("split_linearized")
+    @test p["schedule"]["sequence"][1]["implicit_solve"] == "linearized"
+    T, q = 290.0, 0.01
+    for _ in 1:n
+        h = heat(T)
+        T += dt * (c * (295.0 - T) + f * h) / (1.0 + dt * c)
+        q += dt * c * (0.015 - q) / (1.0 + dt * c)
+        T += dt * heat(T)
+    end
+    @test close(u, [T, q])
+    # D166: one linearly implicit step through Rad.heat, which converged
+    # BackwardEuler would iterate on.
+    p, u, n = final("together_linearized")
+    T, q = 290.0, 0.01
+    for _ in 1:n
+        F = c * (295.0 - T) + (f + 1.0) * heat(T)
+        J = -c - (f + 1.0) * k * (2.0 * T - 250.0) / 290.0
+        T += dt * F / (1.0 - dt * J)
+        q += dt * c * (0.015 - q) / (1.0 + dt * c)
+    end
+    @test close(u, [T, q])
 end

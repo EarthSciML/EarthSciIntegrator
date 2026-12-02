@@ -724,8 +724,11 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         throw(ConfigError("leaf $id: implicit_solve $(repr(isolve)) (\"converged\" or \"linearized\")"))
     haskey(spec, "implicit_solve") && !(tab.family in (:imex, :theta, :sdirk)) &&
         throw(ConfigError("leaf $id: implicit_solve is an option of implicit methods, not $alg"))
-    isolve == "linearized" && tab.family !== :imex &&
-        throw(UnsupportedError("leaf $id: implicit_solve \"linearized\" is implemented for IMEXEuler only (D43)"))
+    # D43: IMEX Euler's; D166: BackwardEuler as one linearly implicit step.
+    isolve == "linearized" && tab.family !== :imex && tab.name != "BackwardEuler" &&
+        throw(UnsupportedError("leaf $id: implicit_solve \"linearized\" is implemented for IMEXEuler and BackwardEuler only (D43, D166)"))
+    isolve == "linearized" && tab.name == "BackwardEuler" && !haskey(spec, "dt") &&
+        throw(ConfigError("leaf $id: a linearized BackwardEuler step has no error estimate, so the leaf needs dt (D166)"))
     theta = NaN
     if tab.family === :theta
         haskey(spec, "theta") || throw(ConfigError("leaf $id: the Theta method needs the leaf option theta (spec/methods.md §6)"))
@@ -770,6 +773,9 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         imex = (opsE, opsI)
     end
     method = method_for(tab; theta, linearized = isolve == "linearized")
+    # D166: BackwardEuler solved as one linearly implicit step is the
+    # linearized IMEX Euler step with every term implicit.
+    isolve == "linearized" && tab.name == "BackwardEuler" && (method = IMEXEulerMethod(tab, true))
     implicit = method isa ImplicitMethod
     opsum = OperatorSum(ops)
     for op in ops, call in (:rhs, :jvp_u, :vjp_u)

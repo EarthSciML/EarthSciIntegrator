@@ -573,7 +573,9 @@ function check_schedule(ctx, root::SNode)
         is_leaflike(n) || continue
         alg = get(n.spec, "alg", "auto")
         (alg == "auto" || haskey(n.spec, "dt")) && continue
-        has_error_estimate(TABLEAUS[alg]) || refuse(
+        # D166: BackwardEuler solved as one linearly implicit step has none.
+        linearized = alg == "BackwardEuler" && get(n.spec, "implicit_solve", "converged") == "linearized"
+        has_error_estimate(TABLEAUS[alg]) && !linearized || refuse(
             "adaptive_without_error_estimate", nptr(n, "alg"),
             "$alg has no embedded error estimate, so the leaf must give dt (D52)"
         )
@@ -991,6 +993,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
+    # D166: a BackwardEuler leaf solved as one linearly implicit step says so.
+    alg == "BackwardEuler" && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[

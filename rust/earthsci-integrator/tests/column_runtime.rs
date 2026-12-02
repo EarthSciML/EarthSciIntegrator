@@ -97,7 +97,7 @@ fn column_imex() {
 /// julia/EarthSciIntegrator.jl/test/column_runtime.jl tests it.
 #[test]
 fn column_staggered() {
-    for case in ["trbdf2", "rodas4"] {
+    for case in ["trbdf2", "rodas4", "linearized"] {
         let run = run_fixture("toy_column_staggered", case, None);
         let reference = run_fixture("toy_column_staggered", case, Some(json!({"dense_lu": {}})));
         let (u, ur) = (

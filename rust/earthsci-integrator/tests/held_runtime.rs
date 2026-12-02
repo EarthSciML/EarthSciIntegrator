@@ -88,3 +88,36 @@ fn frozen_holds_radiation_heating() {
     }
     close(&u, [t, q], "frozen");
 }
+
+/// `split_linearized` (D166 with D165): the boundary layer's BackwardEuler
+/// step as one linearly implicit step, `Rad.heat` held; the step is linear
+/// in `T` given the held value, so it is `split`'s step.
+#[test]
+fn split_linearized_holds_radiation_heating() {
+    let (u, tspan) = run("split_linearized");
+    let (mut t, mut q) = (290.0, 0.01);
+    for _ in 0..steps(tspan) {
+        let h = heat(t);
+        t += DT * (C * (295.0 - t) + F * h) / (1.0 + DT * C);
+        q += DT * C * (0.015 - q) / (1.0 + DT * C);
+        t += DT * heat(t);
+    }
+    close(&u, [t, q], "split_linearized");
+}
+
+/// `together_linearized` (D166): radiation and the boundary layer in one
+/// BackwardEuler leaf solved as one linearly implicit step, `(1 - Δ J(T)) δ =
+/// Δ f(T)` with `J` through `Rad.heat`, which converged BackwardEuler would
+/// iterate on.
+#[test]
+fn together_linearized_is_one_linearly_implicit_step() {
+    let (u, tspan) = run("together_linearized");
+    let (mut t, mut q) = (290.0, 0.01);
+    for _ in 0..steps(tspan) {
+        let f = C * (295.0 - t) + (F + 1.0) * heat(t);
+        let j = -C - (F + 1.0) * K * (2.0 * t - 250.0) / 290.0;
+        t += DT * f / (1.0 - DT * j);
+        q += DT * C * (0.015 - q) / (1.0 + DT * C);
+    }
+    close(&u, [t, q], "together_linearized");
+}

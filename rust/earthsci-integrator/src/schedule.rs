@@ -690,9 +690,15 @@ fn build_leaf<T: Scalar>(
             "leaf {id}: theta applies to Theta only"
         )));
     }
-    if (l.imex.is_some() || l.implicit_solve.is_some()) && tab.family != Family::Imex {
+    if l.imex.is_some() && tab.family != Family::Imex {
         return Err(Error::Config(format!(
-            "leaf {id}: imex and implicit_solve apply to IMEXEuler only"
+            "leaf {id}: imex applies to IMEXEuler only"
+        )));
+    }
+    // implicit_solve: IMEXEuler's (D43), and BackwardEuler's (D166).
+    if l.implicit_solve.is_some() && tab.family != Family::Imex && tab.name != "BackwardEuler" {
+        return Err(Error::Config(format!(
+            "leaf {id}: implicit_solve applies to IMEXEuler and BackwardEuler only"
         )));
     }
     let imex_implicit = if tab.family == Family::Imex {
@@ -788,8 +794,13 @@ fn build_leaf<T: Scalar>(
                     }
                 };
                 let has_explicit = imex_implicit.iter().any(|&i| !i);
-                let m = Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
-                    .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
+                // D166: BackwardEuler as one linearly implicit step.
+                let m = if linearized && tab.family != Family::Imex {
+                    Implicit::linearized_backward_euler(tab)
+                } else {
+                    Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                }
+                .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
                 LeafMethod::Imp(m, ls)
             }
         }

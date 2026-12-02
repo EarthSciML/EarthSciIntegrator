@@ -221,6 +221,31 @@ impl Implicit {
         })
     }
 
+    /// Backward Euler solved as one linearly implicit step (`implicit_solve:
+    /// "linearized"` on a `BackwardEuler` leaf, D166): one Newton iteration
+    /// from the step's start state with the Jacobian there and no
+    /// convergence test, `(I − hJ(u_n, t_n)) Δ = h f(u_n, t_n)`. It is the
+    /// linearized IMEX Euler step with every term implicit, so it is built
+    /// as that form; the method keeps its own name.
+    pub fn linearized_backward_euler(t: &Tableau) -> Result<Self, String> {
+        if t.name != "BackwardEuler" {
+            return Err(format!(
+                "{}: a linearized step is IMEXEuler's or BackwardEuler's",
+                t.name
+            ));
+        }
+        Ok(Implicit {
+            name: t.name.clone(),
+            form: ImplicitForm::ImexEuler {
+                linearized: true,
+                has_explicit: false,
+            },
+            stages: 1,
+            order: 1,
+            embedded_order: None,
+        })
+    }
+
     /// Whether the method has an error estimate.
     pub fn adaptive(&self) -> bool {
         matches!(self.form, ImplicitForm::Sdirk { .. })
