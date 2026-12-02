@@ -127,11 +127,7 @@ fn owner_excluding(
         return Some(component.clone());
     }
     let own = component_of(variable);
-    let others: BTreeSet<&str> = names
-        .iter()
-        .map(|n| component_of(n))
-        .filter(|c| *c != own && !covered(inline, c))
-        .collect();
+    let others = read_components(variable, names, inline);
     match others.len() {
         0 => Some(own.to_string()),
         1 => others.into_iter().next().map(str::to_string),
@@ -139,11 +135,53 @@ fn owner_excluding(
     }
 }
 
+/// §5.1.2 rule 2's set R: the components owning the names a term references,
+/// other than its dependent variable's own and those `inline` covers. A
+/// term with no owner is selected by a `components` selector that covers
+/// every one of them (§5.1.3, D162).
+pub(crate) fn read_components<'n>(
+    variable: &str,
+    names: &'n BTreeSet<String>,
+    inline: &[String],
+) -> BTreeSet<&'n str> {
+    let own = component_of(variable);
+    names
+        .iter()
+        .map(|n| component_of(n))
+        .filter(|c| *c != own && !covered(inline, c))
+        .collect()
+}
+
+fn is_inline_observed(info: &ModelInfo, name: &str) -> bool {
+    info.observed_defs.contains_key(name) && covered(&info.inline, component_of(name))
+}
+
+/// The names a term counts for §5.1.2 rule 2 (D144): a retained inline
+/// observed counts as the names its definition reads, transitively.
+pub(crate) fn owner_names(info: &ModelInfo, names: &BTreeSet<String>) -> BTreeSet<String> {
+    if info.inline.is_empty() {
+        return names.clone();
+    }
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<String> = names.iter().cloned().collect();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if is_inline_observed(info, &n) {
+            stack.extend(info.names_in(&info.observed_defs[n.as_str()]));
+        } else {
+            out.insert(n);
+        }
+    }
+    out
+}
+
 /// D144's expansion of the summands of one contribution through the
 /// observeds of the `inline` components (spec/plan.md §5.1.1).
 struct Inliner<'a> {
     info: &'a ModelInfo,
-    inline: &'a [String],
     /// Each inline observed's number of expanded summands.
     counts: BTreeMap<String, usize>,
     /// Whether the expansion of the current contribution replaced an
@@ -155,10 +193,6 @@ struct Inliner<'a> {
 struct NotLinear(String);
 
 impl<'a> Inliner<'a> {
-    fn is_inline_observed(&self, name: &str) -> bool {
-        self.info.observed_defs.contains_key(name) && covered(self.inline, component_of(name))
-    }
-
     /// The number of summands the inline observed `o` expands to.
     fn count(&mut self, o: &str) -> std::result::Result<usize, NotLinear> {
         if let Some(&n) = self.counts.get(o) {
@@ -174,33 +208,12 @@ impl<'a> Inliner<'a> {
         Ok(n)
     }
 
-    /// The names a term counts for §5.1.2 rule 2 (D144): an inline
-    /// observed it keeps as a reference (one that does not expand) counts
-    /// as the names its definition reads, transitively, so the term is
-    /// owned by the process the observed reads.
-    fn owner_names(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<String> = names.iter().cloned().collect();
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n.clone()) {
-                continue;
-            }
-            if self.is_inline_observed(&n) {
-                stack.extend(self.info.names_in(&self.info.observed_defs[n.as_str()]));
-            } else {
-                out.insert(n);
-            }
-        }
-        out
-    }
-
     /// The first, in code-point order, of the inline observeds `e` reads
     /// anywhere that expand to two or more summands.
     fn carries(&mut self, e: &Expr) -> std::result::Result<Option<String>, NotLinear> {
         let names: BTreeSet<String> = earthsci_ast::free_variables(e).into_iter().collect();
         for n in names {
-            if self.is_inline_observed(&n) && self.count(&n)? >= 2 {
+            if is_inline_observed(self.info, &n) && self.count(&n)? >= 2 {
                 return Ok(Some(n));
             }
         }
@@ -219,7 +232,7 @@ impl<'a> Inliner<'a> {
 
     fn expand_summand(&mut self, s: &Expr) -> std::result::Result<Vec<Expr>, NotLinear> {
         if let Expr::Variable(name) = s {
-            if self.is_inline_observed(name) {
+            if is_inline_observed(self.info, name) {
                 self.expanded = true;
                 let def = self.info.observed_defs[name.as_str()].clone();
                 return self.expand(&def);
@@ -282,7 +295,9 @@ impl<'a> Inliner<'a> {
     }
 }
 
-/// A name's declared shape (index-set names), empty for a scalar.
+/// A name's declared shape (index-set names), or for an observed declared
+/// without one its inferred index sets ([`ModelInfo::undeclared_axes`]);
+/// empty for a scalar.
 fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
     info.shapes
         .get(x)
@@ -294,6 +309,7 @@ fn name_shape(info: &ModelInfo, x: &str) -> Vec<String> {
                 .get(x)
                 .and_then(|v| v.shape.clone())
         })
+        .or_else(|| info.undeclared_axes.get(x).cloned())
         .unwrap_or_default()
 }
 
@@ -328,6 +344,21 @@ const ELEMENTWISE: &[&str] = &[
     "tanh", "min", "max", "sign",
 ];
 
+/// How many name occurrences in `e` have the declared shape `shape`.
+fn array_reads(info: &ModelInfo, shape: &[String], e: &Expr) -> usize {
+    fn walk(info: &ModelInfo, shape: &[String], v: &Value) -> usize {
+        match v {
+            Value::String(n) => usize::from(name_shape(info, n) == shape),
+            Value::Object(m) => m
+                .get("args")
+                .and_then(Value::as_array)
+                .map_or(0, |a| a.iter().map(|x| walk(info, shape, x)).sum()),
+            _ => 0,
+        }
+    }
+    walk(info, shape, &serde_json::to_value(e).unwrap_or(Value::Null))
+}
+
 fn at_cell(info: &ModelInfo, shape: &[String], names: &[String], v: &Value) -> Option<Value> {
     match v {
         Value::Number(_) => Some(v.clone()),
@@ -348,6 +379,18 @@ fn at_cell(info: &ModelInfo, shape: &[String], names: &[String], v: &Value) -> O
         }
         Value::Object(m) => {
             let op = m.get("op")?.as_str()?;
+            // A scalar read of another array at literal subscripts stays as it stands.
+            if op == "index" && m.keys().all(|k| k == "op" || k == "args") {
+                let a = m.get("args")?.as_array()?;
+                let n = a.first()?.as_str()?;
+                if !names.iter().any(|x| x == n)
+                    && a.len() == 1 + name_shape(info, n).len()
+                    && a[1..].iter().all(|x| x.as_i64().is_some())
+                {
+                    return Some(v.clone());
+                }
+                return None;
+            }
             if !ELEMENTWISE.contains(&op) || m.keys().any(|k| k != "op" && k != "args") {
                 return None;
             }
@@ -385,7 +428,6 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
     }
     let mut inliner = Inliner {
         info,
-        inline: &info.inline,
         counts: BTreeMap::new(),
         expanded: false,
     };
@@ -443,7 +485,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
             // A contribution whose summands the expansion changed: its terms
             // skip §5.1.2 rule 1 (D144).
             let changed = inliner.expanded;
-            let shape = if changed && !lifted {
+            let shape = if !lifted {
                 name_shape(info, variable)
             } else {
                 Vec::new()
@@ -452,7 +494,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                 .into_iter()
                 .filter(|s| !is_literal_zero(s))
                 .map(|s| {
-                    if shape.is_empty() {
+                    if shape.is_empty() || !(changed || array_reads(info, &shape, &s) >= 2) {
                         s
                     } else {
                         cell_form(info, &shape, &s)
@@ -460,11 +502,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                 });
             for (s, expr) in summands.enumerate() {
                 let names = info.names_in(&expr);
-                let owner_names = if info.inline.is_empty() {
-                    names.clone()
-                } else {
-                    inliner.owner_names(&names)
-                };
+                let owner_names = owner_names(info, &names);
                 out.push(Term {
                     variable: variable.to_string(),
                     equation: i,

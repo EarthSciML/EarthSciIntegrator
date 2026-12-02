@@ -75,9 +75,32 @@ struct PlanModel
     # side in that operator's documents, and its definition is not followed.
     # Empty for the model itself ([`with_held`](@ref)).
     held::Set{String}
+    # The index sets of each observed declared without a shape whose
+    # definition spans named index sets (esm-spec §4.3.4, "An undeclared
+    # result takes the union"), as EarthSciASTDiff's band context infers
+    # them: a 0-D component's coefficients lifted over a column by its
+    # couplings. §5.1.1's cell form reads them (D163).
+    undeclared_axes::Dict{String, Vector{String}}
 end
 
 is_solved(m, n) = n in m.solved
+
+"""
+    undeclared_axes(flat) -> Dict{String, Vector{String}}
+
+[`PlanModel`](@ref)'s `undeclared_axes`: EarthSciASTDiff's band context over
+the flattened model, restricted to observeds declared without a shape.
+"""
+function undeclared_axes(flat)
+    out = Dict{String, Vector{String}}()
+    all(v -> v.shape !== nothing, values(flat.observed_variables)) && return out
+    ctx = EarthSciASTDiff._ctx(EarthSciASTDiff.sysview(flat))
+    for (n, a) in ctx.axes
+        v = get(flat.observed_variables, n, nothing)
+        (v !== nothing && v.shape === nothing) && (out[n] = String.(a))
+    end
+    return out
+end
 
 """The data source `name` of the loaded document, or `nothing`."""
 data_source(file, name) = (file === nothing || file.data_sources === nothing) ? nothing : get(file.data_sources, name, nothing)
@@ -188,6 +211,31 @@ function reaction_system_paths(file::EarthSciAST.EsmFile)
 end
 
 """
+    with_guess_starts(flat, solved) -> FlattenedSystem
+
+`flat` with a starting value for each solved unknown (§4) that no `field_ics`
+entry starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+appended to `field_ics` as the `ic` equation every derived document writes,
+the solved unknowns in code-point order. A model with no time derivative
+spells such a guess as an initialization equation (esm-spec §11.4.4: MOSAIC
+Kelvin's `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the
+derived documents carry only `field_ics`, so without it the unknown would
+have no starting value. `flat` itself when there is none to add.
+"""
+function with_guess_starts(flat::EarthSciAST.FlattenedSystem, solved)
+    started = Set{String}(String(x) for (x, _) in flat.field_ics)
+    add = Pair{String, ASTExpr}[]
+    for z in sort!(collect(String, solved))
+        (z in started || !haskey(flat.guesses, z)) && continue
+        g = flat.guesses[z]
+        # An integer is written as a number, as Rust's planner writes it.
+        push!(add, z => (g isa IntExpr ? NumExpr(Float64(g.value)) : g isa ASTExpr ? g : NumExpr(Float64(g))))
+    end
+    isempty(add) && return flat
+    return EarthSciAST.FlattenedSystem(flat; field_ics = vcat(flat.field_ics, add))
+end
+
+"""
     plan_model(inputs) -> PlanModel
 
 The flattened model's names, shapes and equations (§4). A lifted state's
@@ -213,6 +261,7 @@ function plan_model(inp::PlanInputs)
     end
     differentiated = Set(x[2] for x in state_eqs)
     solved = solved_unknowns(flat, inp.contributions, observed_defs)
+    flat = with_guess_starts(flat, solved)
     states = [k for k in keys(flat.state_variables) if k in differentiated || k in solved]
     shapes = Dict{String, Vector{String}}()
     for dict in (flat.state_variables, flat.parameters, flat.observed_variables), (k, v) in dict
@@ -226,7 +275,7 @@ function plan_model(inp::PlanInputs)
         collect(keys(flat.observed_variables)), shapes, sizes, Set(keys(flat.lifted_shapes)), state_eqs,
         observed_defs, observed_definitions(flat), reaction_system_paths(inp.file),
         forcing_info(inp.file, flat), Set{String}(), OperatorRefs(flat.template_registry),
-        Any[], sort!(collect(solved)), Set{String}()
+        Any[], sort!(collect(solved)), Set{String}(), undeclared_axes(flat)
     )
     append!(m.residuals, build_residuals(m))
     return m
@@ -314,6 +363,6 @@ function with_held(m::PlanModel, held)
     return PlanModel(
         m.file, m.flat, m.contributions, m.states, m.state_set, m.canonical, m.params, m.observeds, m.shapes,
         m.sizes, m.lifted, m.state_eqs, defs, rhs, m.reaction_systems, m.forcing, m.used_forcing, m.operators,
-        m.residuals, m.solved, h
+        m.residuals, m.solved, h, m.undeclared_axes
     )
 end

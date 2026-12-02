@@ -71,7 +71,7 @@ An operator is a named group of additive right-hand-side terms, or a step map. T
 
 - The planner splits every `D(x, t)` right-hand side into additive terms: the summands of each U2 contribution (spec/plan.md §5.1.1, D64). Each term carries its provenance, the component (or coupling entry) that authored it, written as a **provenance label**: the component path, `coupling:<k>` for the coupling entry at 0-based position $k$, or several joined by `+`.
 - A selector matches a term when **every** key present matches (conjunction):
-  - `components`: the term's **owner** is one of these components or lies under one of them. The owner is the authoring component; for a term a coupling entry wrote, it is the one other component whose variables the term reads, and a term reading variables of two or more other components has none (spec/plan.md §5.1.2, D65);
+  - `components`: the term's **owner** is one of these components or lies under one of them. The owner is the authoring component; for a term a coupling entry wrote, it is the one other component whose variables the term reads, and a term reading variables of two or more other components has none (spec/plan.md §5.1.2, D65). A term with no owner matches when every component it reads lies under one of the listed ones (D162): listing them all in one operator is the author's attribution, so none is chosen by rule;
   - `variables`: the term contributes to one of these state variables;
   - `locality`: the term's locality (architecture §3.2 pass 2) is one of these;
   - `terms`: the term's provenance label is listed exactly.

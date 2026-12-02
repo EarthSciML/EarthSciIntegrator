@@ -71,12 +71,16 @@ fn covers(c: &str, p: &str) -> bool {
 }
 
 impl Selector<'_> {
-    fn matches(&self, t: &Term, loc: Class) -> bool {
+    /// `reads` is §5.1.2 rule 2's set R of a term with no owner (empty for a
+    /// term with one): such a term matches `components` when every component
+    /// of R is covered by a listed one (D162).
+    fn matches(&self, t: &Term, loc: Class, reads: &BTreeSet<&str>) -> bool {
         if let Some(cs) = &self.components {
-            let Some(owner) = &t.owner else {
-                return false;
+            let covered = match &t.owner {
+                Some(owner) => cs.iter().any(|c| covers(c, owner)),
+                None => !reads.is_empty() && reads.iter().all(|r| cs.iter().any(|c| covers(c, r))),
             };
-            if !cs.iter().any(|c| covers(c, owner)) {
+            if !covered {
                 return false;
             }
         }
@@ -318,9 +322,16 @@ pub fn select(
     let mut defaults = BTreeSet::new();
     for (i, t) in terms.iter().enumerate() {
         let loc = localities[i].class;
+        let owner_names;
+        let reads = if t.owner.is_none() {
+            owner_names = crate::terms::owner_names(info, &t.names);
+            crate::terms::read_components(&t.variable, &owner_names, &info.inline)
+        } else {
+            BTreeSet::new()
+        };
         let matched: Vec<&str> = selectors
             .iter()
-            .filter(|s| s.matches(t, loc))
+            .filter(|s| s.matches(t, loc, &reads))
             .map(|s| s.name)
             .collect();
         match matched.as_slice() {
@@ -336,16 +347,11 @@ pub fn select(
                 ))
             }
             [] if t.owner.is_none() && any_components => {
-                let reads: BTreeSet<&str> = t
-                    .names
-                    .iter()
-                    .map(|n| crate::terms::component_of(n))
-                    .collect();
                 return Err(refuse(
                     codes::AMBIGUOUS_TERM_OWNER,
                     "/operators",
                     format!(
-                        "term ({}, {}, {}) reads components {} and has no owner; no selector takes it while a selector uses components (select it by terms or variables)",
+                        "term ({}, {}, {}) reads components {} and has no owner; no selector takes it while a selector uses components (select it by terms or variables, or by components covering every one it reads, D162)",
                         t.variable,
                         t.contribution,
                         t.summand,

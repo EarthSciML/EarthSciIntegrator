@@ -20,9 +20,11 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const CASES: &[(&str, &str)] = &[
+    ("array_product", "named"),
     ("column_contraction", "auto"),
     ("cross_component_term", "by-label"),
     ("cross_component_term", "by-owner"),
+    ("cross_component_term", "by-readers"),
     ("emission_compose", "named"),
     ("forced_column", "named"),
     ("interp_slope", "named"),
@@ -67,6 +69,7 @@ const CASES: &[(&str, &str)] = &[
     ("box_scaled", "recover_method"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
+    ("guess_start", "newton"),
     ("argument_bands", "faces"),
     ("argument_bands", "nofaces"),
     ("toy_phase_joint", "adjoint"),
@@ -1077,6 +1080,44 @@ fn cross_component_term_by_label() {
         d["sha256"] = json!("0".repeat(64));
     }
     same(&got, &want, "plan.json");
+}
+
+#[test]
+fn cross_component_term_by_readers() {
+    // D162: the owner-less O3 sink reads Dep and Met, and `scavenging` lists both.
+    let p = planned("cross_component_term", "by-readers");
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+    assert_eq!(
+        p.operators["scavenging"].reads,
+        ["Chem.O3", "Dep.vd", "Met.h"]
+    );
+}
+
+#[test]
+fn cross_component_term_by_inline_readers() {
+    let path = run_config("cross_component_term", "by-readers");
+    let mut run: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    // The denominator is retained as an observed, so Met is an indirect reader.
+    run["inline"] = json!(["Join"]);
+    model["models"]["Join"] = json!({
+        "variables": {"hcopy": {"type": "unknown"}},
+        "equations": [{"lhs": "hcopy", "rhs": "Met.h"}]
+    });
+    model["coupling"][0]["connector"]["equations"][0]["expression"]["args"][1] =
+        json!("Join.hcopy");
+    let p = earthsci_integrator_planner::plan_in_memory(
+        "by-readers.run.json",
+        &serde_json::to_vec(&run).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
 }
 
 #[test]

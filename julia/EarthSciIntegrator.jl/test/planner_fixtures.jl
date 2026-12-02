@@ -150,7 +150,15 @@ const EXPECTED_OPERATORS = Dict(
     "interp_slope/named" => Dict(
         "chemistry" => ("pointwise", ("nonstiff", "run_config"), "block_diagonal", block(["Chem.z"], [[1, 1]])),
     ),
+    "array_product/named" => Dict(
+        "decay" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Box.x"], [[1, 1]])),
+    ),
     "cross_component_term/by-owner" => Dict(
+        "chemistry" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO", "Chem.O3"], [[1, 1], [1, 2], [2, 1], [2, 2]])),
+        "deposition" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO"], [[1, 1]])),
+        "scavenging" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.O3"], [[1, 1]])),
+    ),
+    "cross_component_term/by-readers" => Dict(
         "chemistry" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO", "Chem.O3"], [[1, 1], [1, 2], [2, 1], [2, 2]])),
         "deposition" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO"], [[1, 1]])),
         "scavenging" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.O3"], [[1, 1]])),

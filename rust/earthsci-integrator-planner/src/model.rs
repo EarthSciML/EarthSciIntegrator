@@ -37,6 +37,12 @@ pub struct ModelInfo {
     /// non-empty one. Pass 2's locality reads it, an argument band's column
     /// being a parameter or observed (spec/plan.md §5.2.2, D105).
     pub array_shapes: BTreeMap<String, Vec<String>>,
+    /// The index sets of each observed declared without a shape whose
+    /// definition spans named index sets (esm-spec §4.3.4, "An undeclared
+    /// result takes the union"), as EarthSciASTDiff's band context infers
+    /// them: a 0-D component's coefficients lifted over a column by its
+    /// couplings. §5.1.1's cell form reads them (D163).
+    pub undeclared_axes: BTreeMap<String, Vec<String>>,
     /// Observed definitions: observed name → its right-hand side.
     pub observed_defs: BTreeMap<String, Expr>,
     /// The merged operator registry the flattened model's references
@@ -714,6 +720,7 @@ fn read_loaded(
         states: states.into_iter().collect(),
         shapes: BTreeMap::new(),
         array_shapes: BTreeMap::new(),
+        undeclared_axes: BTreeMap::new(),
         observed_defs,
         operators,
         domain: None,
@@ -735,6 +742,8 @@ fn read_loaded(
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
+    let starts = guess_starts(&info.flat, &info.solved);
+    info.flat.field_ics.extend(starts);
     for z in info.solved.clone() {
         if !info.states.contains(&z) {
             info.states.push(z);
@@ -785,9 +794,31 @@ fn read_loaded(
     }
     arrays.extend(info.shapes.iter().map(|(k, v)| (k.clone(), v.clone())));
     info.array_shapes = arrays;
+    info.undeclared_axes = undeclared_axes(&info.flat)?;
     check_shapes(&info)?;
     info.residuals = crate::algebraic::residuals(&info)?;
     Ok(info)
+}
+
+/// [`ModelInfo::undeclared_axes`]: EarthSciASTDiff's band context over the
+/// flattened model, restricted to observeds declared without a shape.
+fn undeclared_axes(flat: &FlattenedSystem) -> Result<BTreeMap<String, Vec<String>>> {
+    if flat.observed_variables.values().all(|v| v.shape.is_some()) {
+        return Ok(BTreeMap::new());
+    }
+    let sv = earthsci_astdiff::sysview_flat(flat)
+        .map_err(|e| PlanError::Internal(format!("sysview_flat: {}", e.0)))?;
+    let ctx = earthsci_astdiff::ctx_of(&sv)
+        .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
+    Ok(ctx
+        .axes
+        .into_iter()
+        .filter(|(n, _)| {
+            flat.observed_variables
+                .get(n)
+                .is_some_and(|v| v.shape.is_none())
+        })
+        .collect())
 }
 
 /// The shapes the derived documents read hold together (§6.1.2, §6.1.3):
@@ -835,6 +866,31 @@ fn check_shapes(info: &ModelInfo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The starting value of each solved unknown (§4) that no `field_ics` entry
+/// starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+/// as the `ic` equation every derived document writes, the solved unknowns
+/// in code-point order. A model with no time derivative spells such a guess
+/// as an initialization equation (esm-spec §11.4.4: MOSAIC Kelvin's
+/// `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the derived
+/// documents carry only `field_ics`, so without it the unknown would have no
+/// starting value. An integer guess is written as a number, as Julia's
+/// `guesses` hold it.
+pub fn guess_starts(flat: &FlattenedSystem, solved: &BTreeSet<String>) -> Vec<(String, Expr)> {
+    let started: BTreeSet<&str> = flat.field_ics.iter().map(|(x, _)| x.as_str()).collect();
+    solved
+        .iter()
+        .filter(|z| !started.contains(z.as_str()))
+        .filter_map(|z| {
+            let g = flat.guesses.get(z)?;
+            let g = match g {
+                Expr::Integer(i) => Expr::Number(*i as f64),
+                other => other.clone(),
+            };
+            Some((z.clone(), g))
+        })
+        .collect()
 }
 
 /// Step 4 of spec/plan.md §4: the model's `solver.external`, resolved with

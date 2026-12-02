@@ -7,7 +7,7 @@ The case architecture §3.2 item 1 (decisions §3.2) says provenance alone canno
 
 A `couple` entry (coupling 0, systems `Chem`, `Dep`) adds two sinks: `-vd · O3 / Met.h` to `O3` (it reads `Dep.vd` and `Met.h`) and `-kNO · NO` to `NO` (it reads `Dep.kNO`). `solver.time_span` is 0–600 s. There are no index sets.
 
-## Common to both cases
+## Common to all cases
 
 **Terms (§5.1)**, in order:
 
@@ -30,7 +30,7 @@ All are `pointwise` (scalar states). The observed `Chem.ratio` defines no term.
 `chemistry` = `{"components": "Chem"}`, `deposition` = `{"terms": ["coupling:0"]}`; schedule `sequence[leaf chemistry Rodas4, leaf deposition ForwardEuler dt "step"]`.
 
 - `chemistry`: the three `Chem` terms. `writes` `["Chem.NO", "Chem.O3"]`; `reads` `["Chem.NO", "Chem.O3", "Chem.k", "Chem.ratio"]` (the observed is read, and its definition reads only names already listed). Bands, in order: row `Chem.O3` columns `Chem.NO`, `Chem.O3`; row `Chem.NO` columns `Chem.NO`, `Chem.O3` (the derived document lists `O3`'s equation first, as the flattened model does; `ratio` is inlined into the coefficients). `block` `{"vars": ["Chem.NO", "Chem.O3"], "ordering": [1, 2], "pattern": [[1,1],[1,2],[2,1],[2,2]], "lu_pattern": same}`. `linear_in_u` false. `stiffness` `{"stiff", "run_config"}` (Rodas4).
-- `deposition`: both coupling terms: the owned `NO` sink and the owner-less `O3` sink, which only a `terms` (or `variables`) selector can take. `writes` `["Chem.NO", "Chem.O3"]`; `reads` `["Chem.NO", "Chem.O3", "Dep.kNO", "Dep.vd", "Met.h"]`. Bands: row `Chem.O3` column `Chem.O3`; row `Chem.NO` column `Chem.NO`. `block` `{"vars": ["Chem.NO", "Chem.O3"], "ordering": [1, 2], "pattern": [[1,1],[2,2]], "lu_pattern": [[1,1],[2,2]]}`. `linear_in_u` true. `stiffness` `{"nonstiff", "run_config"}`.
+- `deposition`: both coupling terms, the owned `NO` sink and the owner-less `O3` sink. Both have the provenance label `coupling:0`. `writes` `["Chem.NO", "Chem.O3"]`; `reads` `["Chem.NO", "Chem.O3", "Dep.kNO", "Dep.vd", "Met.h"]`. Bands: row `Chem.O3` column `Chem.O3`; row `Chem.NO` column `Chem.NO`. `block` `{"vars": ["Chem.NO", "Chem.O3"], "ordering": [1, 2], "pattern": [[1,1],[2,2]], "lu_pattern": [[1,1],[2,2]]}`. `linear_in_u` true. `stiffness` `{"nonstiff", "run_config"}`.
 - Schedule:
 
 ```json
@@ -60,3 +60,7 @@ All are `pointwise` (scalar states). The observed `Chem.ratio` defines no term.
 
   (The block size is 2, the union of the operators' block variables.)
 - `partition.shards` `{"root.0": 1}`; `precision` keyed `root.0`.
+
+## by-readers
+
+As `by-owner`, except `scavenging` = `{"components": ["Dep", "Met"], "variables": ["Chem.O3"]}`. The `O3` sink has no owner and reads `Dep` and `Met` (rule 2's set $R$); a `components` selector that covers every component of $R$ matches it (spec/plan.md §5.1.3, D162). `variables` keeps the `NO` sink, owned by `Dep`, out of `scavenging`, which would otherwise match it as well as `deposition` (`term_selected_twice`). Operators, bands, structures, stiffness, schedule and partition are `by-owner`'s; only the run config (and so its `sha256` in `plan.json`) differs.
