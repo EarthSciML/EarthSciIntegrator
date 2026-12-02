@@ -924,13 +924,7 @@ end
                         "dT" => Dict("type" => "unknown", "shape" => ["lev"]),
                     ),
                     "equations" => [
-                        Dict(
-                            "lhs" => Dict(
-                                "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "lev")),
-                                "expr" => Dict("op" => "D", "args" => [Dict("op" => "index", "args" => ["T", "i"])], "wrt" => "t")
-                            ),
-                            "rhs" => "dT",
-                        ),
+                        Dict("lhs" => Dict("op" => "D", "args" => ["T"], "wrt" => "t"), "rhs" => "dT"),
                         Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => ["src", Dict("op" => "*", "args" => ["k", "T"])])),
                     ],
                 )
