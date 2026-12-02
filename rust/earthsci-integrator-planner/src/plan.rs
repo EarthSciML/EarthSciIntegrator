@@ -534,6 +534,12 @@ fn plan_read(
     // schedule has no `frozen` entry.)
     let root = schedule::tree(&rc, &info, &ops);
     let frozen_only = schedule::frozen_only(&root);
+    // The operators split_explicit nodes advance (D173).
+    let split_advanced: std::collections::BTreeSet<String> = root
+        .preorder()
+        .into_iter()
+        .flat_map(|n| schedule::split_ops(n).into_iter().map(|(o, _)| o))
+        .collect();
     // §5.4.1 (D165): each operator's held observeds, then, for an operator
     // that has some, its terms' band lists, locality and DOF sets again on
     // the model as it sees it (`ModelInfo::with_held`).
@@ -1006,6 +1012,13 @@ fn plan_read(
             // D151: an operator run only frozen has no Jacobian, so no
             // Gershgorin bound; its tendency is an explicit constant of each
             // step, and no leaf's strategy reads its stiffness.
+            // D173: a split_explicit node's method is fixed (WRF_RK3 with
+            // its forward–backward substeps), so no strategy reads the
+            // stiffness of an operator only such a node advances.
+            None if leaf.is_none() && split_advanced.contains(name.as_str()) => Stiffness {
+                stiff: false,
+                source: StiffnessSource::SplitExplicit,
+            },
             None if frozen_only.contains(name) => Stiffness {
                 stiff: false,
                 source: StiffnessSource::Frozen,

@@ -1000,7 +1000,9 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     continue;
                 }
                 let role = match k.as_str() {
-                    "leaf" | "coupled" | "split_explicit" => Some(Role::Term),
+                    // A split_explicit node's body holds its slow and fast
+                    // operators (D173).
+                    "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     _ => None,

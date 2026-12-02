@@ -236,6 +236,12 @@ pub struct LeafSpec<T: Scalar> {
     /// `every` (`hold: "tendency"`): re-evaluated only on steps that contain
     /// a firing time `phase + k·period`, and held in between (D145).
     pub frozen_every: Vec<Option<(f64, f64)>>,
+    /// A constant tendency over the model state that an enclosing
+    /// `split_explicit` node sets for each RK stage (spec/run-config.md
+    /// §4.11, D173): the slow tendency at the stage's predictor, added to
+    /// every right-hand side of the leaf's steps, like the frozen sum.
+    /// `None` outside a `split_explicit` node.
+    pub constant: Mutex<Option<Vec<T>>>,
 }
 
 /// A unit leaf's link to its operators and its re-sharding signal
@@ -496,6 +502,12 @@ impl<T: Scalar> LeafSpec<T> {
             };
         }
         buf
+    }
+
+    /// Whether an enclosing `split_explicit` node has set a constant
+    /// tendency (D173).
+    pub fn has_constant(&self) -> bool {
+        self.constant.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// Whether the leaf advances only part of the model state: its
@@ -1183,7 +1195,10 @@ impl<T: Scalar> LeafSpec<T> {
             b.freeze(u, pb, t, h, &held);
             // A frozen sum or held input can change at the step boundary.
             let reuse = cache.filter(|&(_, hb)| {
-                (!leaf_bound || hb == h) && self.frozen.is_empty() && b.holds.is_none()
+                (!leaf_bound || hb == h)
+                    && self.frozen.is_empty()
+                    && b.holds.is_none()
+                    && !self.has_constant()
             });
             let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
@@ -1764,10 +1779,18 @@ impl<T: Scalar> Bound<'_, T> {
                 self.model(u, &[], |uu, _| op.hold(uu, p, t));
             }
         }
+        // An enclosing split_explicit node's slow tendency (D173).
+        let ext: Option<Vec<T>> = leaf.constant.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|v| leaf.dofs.iter().map(|&j| v[j]).collect())
+        });
         if leaf.frozen.is_empty() {
+            if let Some(e) = ext {
+                *self.frozen.borrow_mut() = e;
+            }
             return;
         }
-        let mut c = vec![T::zero(); u.len()];
+        let mut c = ext.unwrap_or_else(|| vec![T::zero(); u.len()]);
         let mut hf = held.borrow_mut();
         let HeldFrozen { held, pending } = &mut *hf;
         held.resize(leaf.frozen.len(), None);
@@ -1799,6 +1822,13 @@ impl<T: Scalar> Bound<'_, T> {
             }
         }
         *self.frozen.borrow_mut() = c;
+    }
+
+    /// The constant sum [`freeze`](Bound::freeze) set, over the leaf's
+    /// state vector: its frozen operators' tendency and an enclosing
+    /// `split_explicit` node's constant; empty when it has neither.
+    pub fn frozen_sum(&self) -> Vec<T> {
+        self.frozen.borrow().clone()
     }
 
     /// The step of the calls on the calling thread, for the duration of one

@@ -278,7 +278,7 @@
           "additionalProperties": false,
           "properties": {
             "class": {"enum": ["stiff", "nonstiff"]},
-            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config", "frozen"]}
+            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config", "frozen", "split_explicit"]}
           }
         }
       },

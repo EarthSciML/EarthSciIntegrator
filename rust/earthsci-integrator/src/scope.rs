@@ -422,6 +422,7 @@ impl<T: Scalar> ScopePlan<T> {
             dae: None,
             frozen: Vec::new(),
             frozen_every: Vec::new(),
+            constant: Default::default(),
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),

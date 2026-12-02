@@ -541,3 +541,30 @@ Every evaluation of the switching functions and the monitors takes the parameter
 - The mode is decided afresh at each invocation's start (§16.3). A trajectory sliding when an invocation ends lies within rounding of its surface, on either side, and the first step of the next invocation may cross back and be located.
 - A sliding trajectory drifts from its surface by the integration error; it is not projected back.
 - $\dot g$ is a central difference of $g$ (§16.4), not the derivative of a derived document. Each sliding surface costs two evaluations of $f$ and four of the switching documents per evaluation of $f$; many cells sliding at once are correct but slow.
+
+
+## 17. `split_explicit` (D173)
+
+WRF's time-split RK3 as `solve_em` takes it (Wicker and Skamarock 2002; Klemp, Skamarock and Dudhia 2007), on the operators of a `split_explicit` node (spec/run-config.md §4.11). $S$ is the sum of the slow operators' right-hand sides, $F_1, \ldots, F_m$ the fast operators in their listed order, each over its own states $x_j$ (the states it writes), and $c$ the node's frozen sum.
+
+A step of size Δ from $y^n$ at $t_n$:
+
+1. $c \leftarrow$ the frozen sum at $y^n$ (§4.6 of spec/run-config.md, D145; an `every` entry's held tendency between firings). $y^* \leftarrow y^n$.
+2. For the stages $k = 1, 2, 3$, with $n_s$ the node's `substeps`:
+
+   | $k$ | $Δ_k$ | $m_k$ | $τ_k$ | $t_k$ |
+   |-----|-------|-------|-------|-------|
+   | 1 | Δ/3 | 1 | Δ/3 | $t_n$ |
+   | 2 | 0.5·Δ | $n_s/2$ | Δ/$n_s$ | $t_n$ + Δ/3 |
+   | 3 | Δ | $n_s$ | Δ/$n_s$ | $t_n$ + 0.5·Δ |
+
+   (each value as written, in binary64: `solve_em`'s `dt_rk`, `number_of_small_timesteps` and `dts_rk`):
+   1. $R \leftarrow S(y^*, t_k) + c$, the slow tendency, a constant of the stage.
+   2. $y \leftarrow y^n$. Then $m_k$ substeps, substep $s$ over $[t_n + (s-1)τ_k,\ t_n + sτ_k]$ (the last ending at $t_n + Δ_k$): for $j = 1, \ldots, m$ in order, $x_j$ takes one step of size $τ_k$ of $\dot x_j = F_j(y) + R|_{x_j}$ with every other state held at its current value: a θ-step (§6, $θ = (1 + \texttt{epssm})/2$, its Newton iteration that of a fixed-step leaf) when `vertical` is `implicit` and $F_j$ reads a state of $x_j$, else a forward Euler step.
+   3. Each state that the slow or frozen operators write and no fast operator writes: $y_i \leftarrow y^n_i + Δ_k R_i$, the $m_k$ substeps' sum taken at once (WRF's `rk_update_scalar`).
+   4. $y^* \leftarrow y$.
+3. $y^{n+1} = y^*$.
+
+Without fast terms ($F_j \equiv 0$) a step is $y^n + Δ\,S(y^n + \tfrac{Δ}{2} S(y^n + \tfrac{Δ}{3}S(y^n)))$, Wicker–Skamarock RK3, third order for a linear $S$ and second order otherwise. The fast part is a forward–backward splitting (on two operators, symplectic Euler), first order in τ, so on a problem with both the scheme is first order as Δ shrinks at fixed $n_s$; it is chosen for its stability, not its order. A forward–backward substep of the horizontal acoustic waves is stable for $c_s τ\, \hat k \le 2$ ($c_s τ/Δx \le 1$ for the 2Δx wave on a C grid), and the θ-step of a vertical acoustic mode of frequency ω multiplies its energy by $(1 + (1-θ)^2 ω^2 τ^2)/(1 + θ^2 ω^2 τ^2) \le 1$ for $θ \ge 1/2$, whatever τ. The Rust tests check all three (`rust/earthsci-integrator/tests/split_explicit_runtime.rs`).
+
+**What the node leaves to the model.** WRF's acoustic step also linearizes its coefficients about the stage's predictor state (`small_step_prep`, `calc_coef_w`), damps the divergence with the pressure's change over the last substep (`smdiv`), and filters the external mode with the column mass's (`emdiv`). The node evaluates the fast operators at the substep's state; a model that needs the predictor's coefficients or the previous substep's values carries them itself. A held input (D165) of a fast operator is held at the start of each of its substeps.

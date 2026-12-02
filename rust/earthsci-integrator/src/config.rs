@@ -232,7 +232,68 @@ pub enum Node {
         id: Option<String>,
         spec: Value,
     },
+    /// A `split_explicit` node (spec/run-config.md §4.11, D173).
+    SplitExplicit(Box<SplitExplicitNode>),
 }
+
+/// A `split_explicit` node (spec/run-config.md §4.11, D173): WRF's RK3 on
+/// `slow`, with `fast` advanced by forward–backward substeps inside each
+/// stage.
+#[derive(Debug, Clone)]
+pub struct SplitExplicitNode {
+    pub id: Option<String>,
+    pub slow: Vec<String>,
+    /// The fast operators, in the order each substep advances them.
+    pub fast: Vec<String>,
+    /// The substeps of the full step, `ns`: the stages take 1, `ns/2`, `ns`.
+    pub substeps: usize,
+    /// Whether a fast operator coupled to its own states takes a
+    /// θ-step (`implicit`) or a forward step (`explicit`).
+    pub vertical_implicit: bool,
+    /// The off-centring: θ = (1 + epssm)/2.
+    pub epssm: f64,
+    pub frozen: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitCfg {
+    #[serde(default)]
+    id: Option<String>,
+    split_explicit: SplitBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitBody {
+    slow: OperatorRefs,
+    fast: OperatorRefs,
+    alg: String,
+    substeps: usize,
+    #[serde(default)]
+    fast_alg: Option<FastAlg>,
+    #[serde(default)]
+    frozen: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastAlg {
+    forward_backward: ForwardBackward,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ForwardBackward {
+    #[serde(default)]
+    vertical: Option<String>,
+    #[serde(default)]
+    epssm: Option<f64>,
+}
+
+/// WRF's default off-centring of the vertically implicit acoustic step
+/// (`epssm`, Registry.EM_COMMON).
+pub const DEFAULT_EPSSM: f64 = 0.1;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -377,6 +438,41 @@ impl Node {
                     period: e.period,
                     phase: e.phase,
                 })
+            }
+            "split_explicit" => {
+                let c: SplitCfg = serde_json::from_value(v.clone()).map_err(de)?;
+                let b = c.split_explicit;
+                if b.alg != "WRF_RK3" {
+                    return Err(Error::Config(format!(
+                        "split_explicit: alg {:?} (WRF_RK3 only)",
+                        b.alg
+                    )));
+                }
+                let fb = b.fast_alg.map(|f| f.forward_backward).unwrap_or_default();
+                let vertical_implicit = match fb.vertical.as_deref() {
+                    None | Some("implicit") => true,
+                    Some("explicit") => false,
+                    Some(o) => {
+                        return Err(Error::Config(format!(
+                            "split_explicit: vertical {o:?} (implicit or explicit)"
+                        )))
+                    }
+                };
+                let epssm = fb.epssm.unwrap_or(DEFAULT_EPSSM);
+                if !(0.0..=1.0).contains(&epssm) {
+                    return Err(Error::Config(format!(
+                        "split_explicit: epssm = {epssm} is outside [0, 1]"
+                    )));
+                }
+                Ok(Node::SplitExplicit(Box::new(SplitExplicitNode {
+                    id: c.id,
+                    slow: b.slow.names(),
+                    fast: b.fast.names(),
+                    substeps: b.substeps,
+                    vertical_implicit,
+                    epssm,
+                    frozen: b.frozen,
+                })))
             }
             other => Err(Error::Unimplemented(format!(
                 "schedule node {other:?} is not implemented"
