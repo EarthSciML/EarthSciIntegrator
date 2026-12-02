@@ -27,28 +27,37 @@ pub fn gershgorin(jb: &Sparse, rows: &[bool]) -> f64 {
 /// What `band_model` measured at one sampled state.
 #[derive(Debug, Clone, Default)]
 pub struct BandModelReport {
-    /// The largest `|J^B − J^I| / τ` over the pattern entries, where an
-    /// entry the central difference fails but a difference at a smaller
-    /// step accepts (§8.2, "Kinks") contributes that difference's ratio.
+    /// The largest acceptance ratio over the pattern entries. A fallback
+    /// contributes the ratio for the check that accepted the entry (§8.2).
     pub worst_entry: f64,
     /// The largest off-pattern difference over its floor.
     pub worst_off_pattern: f64,
     /// The number of colours (right-hand-side pairs).
     pub colours: usize,
-    /// The number of entries the central difference failed and a
-    /// difference at a smaller step accepted.
+    /// The number of entries the central difference failed and a fallback
+    /// accepted.
     pub accepted_at_smaller_step: usize,
-    /// Of those, how many each difference accepted, in the order they are
+    /// How many each point estimate accepted, in the order they are
     /// tried: central at the step over 10, one-sided at the step over 10,
     /// central at the step over 100, one-sided at the step over 100, then
     /// central at the row-scaled step (D141).
     pub accepted_by: [usize; 5],
-    /// The largest `|J^B − J^I| / τ` over the entries a smaller step
-    /// accepted (0 when there are none).
+    /// How many entries the bounded one-sided spread accepted.
+    pub accepted_by_spread: usize,
+    /// How many entries agreed at two intermediate steps.
+    pub accepted_by_intermediate_steps: usize,
+    /// The largest acceptance ratio over the entries a fallback accepted
+    /// (0 when there are none).
     pub worst_accepted_at_smaller_step: f64,
 }
 
 impl BandModelReport {
+    fn record_fallback(&mut self, ratio: f64) {
+        self.worst_entry = self.worst_entry.max(ratio);
+        self.worst_accepted_at_smaller_step = self.worst_accepted_at_smaller_step.max(ratio);
+        self.accepted_at_smaller_step += 1;
+    }
+
     pub fn to_json(&self) -> Value {
         let [c10, o10, c100, o100, rs] = self.accepted_by;
         json!({
@@ -62,6 +71,8 @@ impl BandModelReport {
                 "central_at_step_over_100": c100,
                 "one_sided_at_step_over_100": o100,
                 "central_at_row_scaled_step": rs,
+                "one_sided_spread": self.accepted_by_spread,
+                "central_at_intermediate_steps": self.accepted_by_intermediate_steps,
             },
             "worst_accepted_at_smaller_step_over_tolerance": self.worst_accepted_at_smaller_step,
         })
@@ -109,7 +120,8 @@ pub struct At<'a> {
     pub names: &'a [String],
     /// `S_r`, each row's summand magnitude at the sampled state, the sum of
     /// the absolute values of its terms (§8.2, D106): the scale of the
-    /// rounding floor. `None` takes `max(|f_r^+|, |f_r^-|)` instead (tests).
+    /// rounding floor. For algebraic residuals, `None` takes the larger
+    /// magnitude of the two values differenced.
     pub scale: Option<&'a [f64]>,
 }
 
@@ -146,6 +158,15 @@ fn usable_step(u: f64, h: f64) -> bool {
     let minus = u - h;
     h > 0.0 && plus.is_finite() && minus.is_finite() && plus != u && minus != u
 }
+
+/// The one-sided spread can support a near miss at the full step. Bound
+/// its effect so a wide spread near a kink or from rounding cannot hide a
+/// large disagreement with the full-step central difference.
+const SPREAD_TOLERANCE_FACTOR: f64 = 10.0;
+
+/// Multiples of the full step to try below the row-scaled step. Limit the
+/// search to perturbations within about 0.62% of the column's sampling scale.
+const INTERMEDIATE_STEP_FACTORS: [f64; 5] = [4.0, 16.0, 64.0, 256.0, 1024.0];
 
 /// A right-hand side as a function of the state alone, in canonical order.
 type Rhs<'a> = dyn Fn(&[f64]) -> Result<Vec<f64>, String> + 'a;
@@ -335,10 +356,7 @@ pub(crate) fn band_model_with(
                     Some(a) => {
                         let (v, t) = diffs[a];
                         let ratio = (vb - v).abs() / t;
-                        report.worst_entry = report.worst_entry.max(ratio);
-                        report.worst_accepted_at_smaller_step =
-                            report.worst_accepted_at_smaller_step.max(ratio);
-                        report.accepted_at_smaller_step += 1;
+                        report.record_fallback(ratio);
                         report.accepted_by[2 * j + usize::from(a > 0)] += 1;
                         false
                     }
@@ -357,69 +375,103 @@ pub(crate) fn band_model_with(
         // contribution, where rounding is ε^(2/3) relative to the entry. τ
         // is taken at that step; a step that leaves the right-hand side's
         // domain accepts nothing. Two evaluations per entry still open.
-        let mut scaled: Vec<f64> = vec![f64::NAN; entries.len()];
-        open.retain(|&i| {
-            let (r, c) = entries[i].0;
+        'entry: for i in open {
+            let ((r, c), tau) = entries[i];
             let vb = jb.get(&(r, c)).copied().unwrap_or(0.0);
             // A zero band value (a coefficient that vanishes here) takes
             // the row's largest band magnitude M_r in its place.
             let scale_j = if vb != 0.0 { vb.abs() } else { m[&r] };
-            if scale_j == 0.0 {
-                return true;
-            }
-            let big_u = cols_of[&r]
-                .iter()
-                .map(|&c2| (jb.get(&(r, c2)).copied().unwrap_or(0.0) * u[c2]).abs() / scale_j)
-                .fold(0.0f64, f64::max);
-            let h = cbrt_eps * u[c].abs().max(base[c].abs()).max(big_u);
-            let h = (u[c] + h) - u[c];
-            if h <= step[c] || !usable_step(u[c], h) {
-                return true;
-            }
+            let h = if scale_j == 0.0 {
+                step[c]
+            } else {
+                let big_u = cols_of[&r]
+                    .iter()
+                    .map(|&c2| (jb.get(&(r, c2)).copied().unwrap_or(0.0) * u[c2]).abs() / scale_j)
+                    .fold(0.0f64, f64::max);
+                let h = cbrt_eps * u[c].abs().max(base[c].abs()).max(big_u);
+                (u[c] + h) - u[c]
+            };
             let mut up = u.to_vec();
             let mut um = u.to_vec();
-            up[c] = u[c] + h;
-            um[c] = u[c] - h;
-            let (Ok(fp), Ok(fm)) = (f(&up), f(&um)) else {
-                return true;
+            let mut central_at = |h: f64| {
+                if !usable_step(u[c], h) {
+                    return None;
+                }
+                up[c] = u[c] + h;
+                um[c] = u[c] - h;
+                let (Ok(fp), Ok(fm)) = (f(&up), f(&um)) else {
+                    return None;
+                };
+                let v = (fp[r] - fm[r]) / (2.0 * h);
+                let floor = 1e3 * EPS * floor_scale(r, fp[r], fm[r]) / h;
+                Some((v, floor))
             };
-            let v = (fp[r] - fm[r]) / (2.0 * h);
-            scaled[i] = v;
-            let t = 1e-6 * m[&r] + 1e3 * EPS * floor_scale(r, fp[r], fm[r]) / h;
-            let d = (vb - v).abs();
-            if d.is_finite() && t.is_finite() && d <= t {
-                let ratio = d / t;
-                report.worst_entry = report.worst_entry.max(ratio);
-                report.worst_accepted_at_smaller_step =
-                    report.worst_accepted_at_smaller_step.max(ratio);
-                report.accepted_at_smaller_step += 1;
-                report.accepted_by[4] += 1;
-                false
-            } else {
-                true
+            let scaled = if h > step[c] { central_at(h) } else { None };
+            if let Some((v, floor)) = scaled {
+                let t = 1e-6 * m[&r] + floor;
+                let d = (vb - v).abs();
+                if d.is_finite() && t.is_finite() && d <= t {
+                    report.record_fallback(d / t);
+                    report.accepted_by[4] += 1;
+                    continue;
+                }
             }
-        });
-        if let Some(&i) = open.first() {
-            let ((r, c), tau) = entries[i];
+
             let t = &tried[i];
             let v = ji(r, c);
+            let ratio = ((vb - v).abs() / tau) / SPREAD_TOLERANCE_FACTOR;
+            // Each interval comes from a single perturbation size. Pooling
+            // endpoints from different steps can hide differing local slopes.
+            if tau.is_finite()
+                && ratio <= 1.0
+                && t.iter().any(|&[_, forward, backward]| {
+                    forward.is_finite()
+                        && backward.is_finite()
+                        && (forward.min(backward)..=forward.max(backward)).contains(&vb)
+                })
+            {
+                report.record_fallback(ratio);
+                report.accepted_by_spread += 1;
+                continue;
+            }
+
+            // Intermediate steps can resolve cancellation while staying
+            // closer to the sample. Require two consecutive estimates to
+            // match the band and each other at the original tolerance.
+            let mut previous: Option<f64> = None;
+            for factor in INTERMEDIATE_STEP_FACTORS {
+                let mid = (u[c] + factor * step[c]) - u[c];
+                if mid >= h {
+                    break;
+                }
+                let current = central_at(mid)
+                    .map(|(v, _)| v)
+                    .filter(|v| v.is_finite() && tau.is_finite() && (vb - v).abs() <= tau);
+                if let (Some(v), Some(p)) = (current, previous) {
+                    if (v - p).abs() <= tau {
+                        report.record_fallback((vb - v).abs().max((vb - p).abs()) / tau);
+                        report.accepted_by_intermediate_steps += 1;
+                        continue 'entry;
+                    }
+                }
+                previous = current;
+            }
             let comparison = if v.is_finite() && tau.is_finite() {
                 "beyond"
             } else {
                 "cannot be checked against"
             };
             return Err(format!(
-                "J[{}, {}]: bands give {:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e})",
+                "J[{}, {}]: bands give {vb:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e}); the intermediate steps and bounded one-sided spread also reject the band value",
                 names[r],
                 names[c],
-                jb.get(&(r, c)).copied().unwrap_or(0.0),
                 t[0][0],
                 t[0][1],
                 t[0][2],
                 t[1][0],
                 t[1][1],
                 t[1][2],
-                scaled[i],
+                scaled.map_or(f64::NAN, |(v, _)| v),
             ));
         }
     }
@@ -546,6 +598,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bounded_spread_accepts_a_bracketed_near_miss() {
+        // The three stencils model a rough row: the band is close to the
+        // full-step difference and bracketed at h/100, but disagrees with
+        // every individual difference at the two smaller steps.
+        let f = |v: &[f64]| {
+            let x = v[0] - 1.0;
+            let slope = if x.abs() > h1() / 2.0 {
+                1.000004
+            } else if x.abs() > h1() / 20.0 {
+                1.002 + 0.001 * x.signum()
+            } else {
+                1.0001 + 0.001 * x.signum()
+            };
+            vec![slope * x]
+        };
+        let r = check(f, &[1.0], &sparse(&[((0, 0), 1.0)])).expect("bounded spread");
+        assert_eq!(r.accepted_by, [0; 5]);
+        assert_eq!(r.accepted_by_spread, 1);
+        assert_eq!(r.accepted_at_smaller_step, 1);
+        assert!((r.worst_entry - 0.4).abs() < 1e-4, "{r:?}");
+        // A coefficient far from the full-step estimate fails even if
+        // the smallest step's one-sided differences bracket it.
+        assert!(check(f, &[1.0], &sparse(&[((0, 0), 1.0005)])).is_err());
+    }
+
+    #[test]
+    fn spread_uses_both_sides_at_the_same_step() {
+        let f = |v: &[f64]| {
+            let x = v[0] - 1.0;
+            let slope = if x.abs() > h1() / 2.0 {
+                1.000004
+            } else if x.abs() > h1() / 20.0 {
+                1.002 + 0.01 * x.signum()
+            } else {
+                1.002
+            };
+            vec![slope * x]
+        };
+        let jb = sparse(&[((0, 0), 1.0)]);
+        let r = check(f, &[1.0], &jb).expect("bounded spread at a tenth of the step");
+        assert_eq!(r.accepted_by_spread, 1);
+
+        let f = |v: &[f64]| {
+            let x = v[0] - 1.0;
+            let slope = if x.abs() > h1() / 2.0 {
+                1.000004
+            } else if x.abs() > h1() / 20.0 {
+                1.002
+            } else {
+                0.998
+            };
+            vec![slope * x]
+        };
+        assert!(check(f, &[1.0], &jb).is_err());
+    }
+
     /// The fallback evaluates nothing beyond what it did with central
     /// differences alone, but for f(u) once: two evaluations per colour,
     /// then for a colour with a failing entry two per smaller step tried.
@@ -620,6 +729,32 @@ mod tests {
             ]
         };
         assert!(check(g, &u, &jb).is_err());
+    }
+
+    #[test]
+    fn two_intermediate_steps_resolve_a_rounding_bound_entry() {
+        // The cancellation swamps the full step. The cubic changes the
+        // slope at the row-scaled step, but has negligible effect at the
+        // intermediate steps.
+        let u = [1e-23, 4e-17, 4e-17 * (1.0 + 3e-16)];
+        let f = |v: &[f64]| {
+            let dx = v[0] - u[0];
+            let linear = (5e7 * v[0] + 1e8 * v[1]) - 1e8 * v[2];
+            vec![linear + 5e7 * dx * (dx / 1e-22).powi(2), v[1], v[2]]
+        };
+        let jb = |a| {
+            sparse(&[
+                ((0, 0), a),
+                ((0, 1), 1e8),
+                ((0, 2), -1e8),
+                ((1, 1), 1.0),
+                ((2, 2), 1.0),
+            ])
+        };
+        let r = check(f, &u, &jb(5e7)).expect("two intermediate steps agree");
+        assert_eq!(r.accepted_by_intermediate_steps, 1, "{r:?}");
+        assert_eq!(r.accepted_by, [0; 5]);
+        assert!(check(f, &u, &jb(5e7 + 500.0)).is_err());
     }
 
     #[test]

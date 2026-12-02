@@ -1231,30 +1231,35 @@ fn plan_read(
         let (base, samples) = numbers.states.as_ref().expect("set above");
         let on = &numbers.ops[name];
         let rhs = &numbers.rhs[name];
-        // S_r, the floor's scale (§8.2, D106): the operator's terms one by
-        // one, from the probe document of its terms.
-        let op_terms: Vec<Term> = op.terms.iter().map(|&i| planned.terms[i].clone()).collect();
-        let vars: Vec<&str> = op_terms.iter().map(|t| t.variable.as_str()).collect();
-        let terms_prog = Program::new(
-            &derived::probe_document(&info, &op_terms),
-            (interval.start, interval.end),
-            &numbers.dofs,
-        )
-        .map_err(internal)?;
-        let scales: Vec<Vec<f64>> = samples
-            .iter()
-            .map(|s| terms_prog.summand_magnitudes(&numbers.dofs, &vars, &s.u, s.t, &s.forcing))
-            .collect::<std::result::Result<_, _>>()
+        // S_r, the floor's scale (§8.2, D106): probe the terms of an ODE.
+        // Algebraic operators have residual equations and no ODE terms.
+        // Their rounding floor uses the residual values being differenced.
+        let scales = if op.is_algebraic() {
+            None
+        } else {
+            let op_terms: Vec<Term> = op.terms.iter().map(|&i| planned.terms[i].clone()).collect();
+            let vars: Vec<&str> = op_terms.iter().map(|t| t.variable.as_str()).collect();
+            let terms_prog = Program::new(
+                &derived::probe_document(&info, &op_terms),
+                (interval.start, interval.end),
+                &numbers.dofs,
+            )
             .map_err(internal)?;
-        drop(terms_prog);
+            let scales = samples
+                .iter()
+                .map(|s| terms_prog.summand_magnitudes(&numbers.dofs, &vars, &s.u, s.t, &s.forcing))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            Some(scales)
+        };
         let mut measured = Vec::new();
-        for (((s, jb), sc), hv) in samples.iter().zip(&on.jb).zip(&scales).zip(&on.held) {
+        for (i, ((s, jb), hv)) in samples.iter().zip(&on.jb).zip(&on.held).enumerate() {
             let at = validation::At {
                 dofs: &numbers.dofs,
                 sample: s,
                 base,
                 names: &numbers.names,
-                scale: Some(sc),
+                scale: scales.as_ref().map(|scales| scales[i].as_slice()),
             };
             // §5.4.1: the held values stay those of the sampled state.
             let extra = numeric::held_extra(&on.rhs_held, hv);
