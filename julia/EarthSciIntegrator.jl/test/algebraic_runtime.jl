@@ -193,6 +193,16 @@ end
         @test run2.retcode == "SolveFailure"
         @test occursin("not positive", run2.failure)
     end
+    @testset "box_state_bound: an upper bound that reads a state (D171)" begin
+        # The forward-Euler leaf moves x from 1 to 0; zmax (1 + x) caps z at
+        # (0.25, 10) at the state the solve sees, so z[1] ends at its upper
+        # bound (at the run's start the cap would be 0.5).
+        run, pp = _run_case("box_state_bound", "state_bound")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.25, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        @test _solve_record(run).active["Box.z"][2] == [0]
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

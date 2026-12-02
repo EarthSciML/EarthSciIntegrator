@@ -746,16 +746,24 @@ function check_algebraic_schedule(ctx, nodes)
             end
         end
     end
-    # §5.9.7: a bound is a number, a parameter or a state-free observed (D125).
+    # §5.9.7 (D125, D171): a bound is a number, a parameter or an observed;
+    # an observed that reads states (none of the node's unknowns, rule 18
+    # above) is evaluated at the frozen state, and refused under `adjoint`,
+    # whose reverse pass sends a bound's cotangent to the parameters only.
     for n in nodes
         n.kind == "solve" || continue
         for (i, z) in enumerate(n.spec["unknowns"])
             v = m.flat.state_variables[String(z)]
             for bnd in (v.lb, v.ub)
                 bnd isa AbstractString || continue
-                state_free(m, String(bnd)) || refuse(
+                state_free(m, String(bnd)) && continue
+                name_kind(m, String(bnd)) === :observed || refuse(
                     "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
-                    "the bound $bnd of $z is a $(something(name_kind(m, String(bnd)), "name")) that depends on a state; a bound that moves with the state is a later addition (spec/plan.md §5.9.7)"
+                    "the bound $bnd of $z is a state; a bound names a number, a parameter or an observed (spec/plan.md §5.9.7)"
+                )
+                haskey(ctx.config, "adjoint") && refuse(
+                    "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
+                    "the bound $bnd of $z depends on a state, and the run has an adjoint; the derivative of a bound with respect to the state is a later addition (spec/plan.md §5.9.7, D171)"
                 )
             end
         end

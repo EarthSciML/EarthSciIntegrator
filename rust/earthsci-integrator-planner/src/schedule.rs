@@ -308,7 +308,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_3(root, cx)?;
     rule_5(root, cx)?;
     // Rule 19, then rule 18's checks that need no derivative (spec/plan.md §7.1).
-    crate::algebraic::check_schedule(root, cx.ops, cx.info)?;
+    crate::algebraic::check_schedule(root, cx.ops, cx.info, cx.rc.at("/adjoint").is_some())?;
     rule_6(root, cx)?;
     rule_7(root)?;
     rule_8(root)?;

@@ -183,7 +183,7 @@ function algebraic_info(name, entry, L::DofLayout, pnames::Vector{String}, docjs
             else
                 pn = String(v)
                 i = findfirst(==(pn), pnames)
-                # A state-free observed bound reads the frozen residual
+                # An observed bound reads the frozen residual
                 # document once per invocation (D125).
                 i !== nothing ? fill((:param, i), n) :
                     pn in frozen ? [(:obs, pn, e) for e in 1:n] :

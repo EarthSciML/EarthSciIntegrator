@@ -267,6 +267,10 @@
     "code": "unsupported_bound_reference",
     "at": "/schedule/sequence/0/unknowns/0"
   },
+  "unsupported-bound-state": {
+    "code": "unsupported_bound_reference",
+    "at": "/schedule/sequence/0/unknowns/0"
+  },
   "unsupported-dae-bounds": {
     "code": "unsupported_dae_bounds",
     "at": "/schedule"

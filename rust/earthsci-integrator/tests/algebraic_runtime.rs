@@ -218,6 +218,23 @@ fn box_state_scale() {
     assert!(err.to_string().contains("not positive"), "{err}");
 }
 
+/// An upper bound that reads a state the solve node does not solve is
+/// evaluated at the node's frozen state (D171): after the forward-Euler leaf
+/// moves x from 1 to 0, zmax (1 + x) caps z at (0.25, 10), so z[1] ends at its
+/// upper bound 0.25 (at the run's start the cap would be 0.5, the unbounded
+/// solution's z[1]).
+#[test]
+fn box_state_bound() {
+    let (run, lp) = run_case("box_state_bound", "state_bound");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert!(close(&at_end(&run, &lp, "Box.z"), &[0.25, 0.0], 1e-12));
+    let TapeRecord::Solve { active, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(active["Box.z"].upper, vec![0]);
+    assert_eq!(active["Box.z"].lower, vec![1]);
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).

@@ -497,6 +497,7 @@ pub fn check_schedule(
     root: &Node,
     ops: &BTreeMap<String, Operator>,
     info: &ModelInfo,
+    has_adjoint: bool,
 ) -> Result<()> {
     let nodes = root.preorder();
     for n in &nodes {
@@ -817,7 +818,10 @@ pub fn check_schedule(
             }
         }
     }
-    // §5.9.7: a bound is a number, a parameter or a state-free observed (D125).
+    // §5.9.7 (D125, D171): a bound is a number, a parameter or an observed;
+    // an observed that reads states (none of the node's unknowns, rule 18
+    // above) is evaluated at the frozen state, and refused under `adjoint`,
+    // whose reverse pass sends a bound's cotangent to the parameters only.
     for n in &nodes {
         if !matches!(n.kind, Kind::Solve) {
             continue;
@@ -825,11 +829,21 @@ pub fn check_schedule(
         for (i, z) in written_unknowns(n).iter().enumerate() {
             let v = &info.flat.state_variables[z];
             for b in [bound_name(&v.lb), bound_name(&v.ub)].into_iter().flatten() {
-                if !state_free(info, &b) {
+                if state_free(info, &b) {
+                    continue;
+                }
+                if !info.is_observed(&b) {
                     return Err(refuse(
                         codes::UNSUPPORTED_BOUND_REFERENCE,
                         ptr(&n.key_ptr("unknowns"), i),
-                        format!("the bound {b} of {z} depends on a state; a bound that moves with the state is a later addition (spec/plan.md §5.9.7)"),
+                        format!("the bound {b} of {z} is a state; a bound names a number, a parameter or an observed (spec/plan.md §5.9.7)"),
+                    ));
+                }
+                if has_adjoint {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_BOUND_REFERENCE,
+                        ptr(&n.key_ptr("unknowns"), i),
+                        format!("the bound {b} of {z} depends on a state, and the run has an adjoint; the derivative of a bound with respect to the state is a later addition (spec/plan.md §5.9.7, D171)"),
                     ));
                 }
             }
