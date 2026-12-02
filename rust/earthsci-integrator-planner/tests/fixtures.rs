@@ -1081,6 +1081,32 @@ fn cross_component_term_by_readers() {
 }
 
 #[test]
+fn cross_component_term_by_inline_readers() {
+    let path = run_config("cross_component_term", "by-readers");
+    let mut run: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    // The denominator is retained as an observed, so Met is an indirect reader.
+    run["inline"] = json!(["Join"]);
+    model["models"]["Join"] = json!({
+        "variables": {"hcopy": {"type": "unknown"}},
+        "equations": [{"lhs": "hcopy", "rhs": "Met.h"}]
+    });
+    model["coupling"][0]["connector"]["equations"][0]["expression"]["args"][1] =
+        json!("Join.hcopy");
+    let p = earthsci_integrator_planner::plan_in_memory(
+        "by-readers.run.json",
+        &serde_json::to_vec(&run).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+}
+
+#[test]
 fn cross_component_term_by_owner() {
     let p = planned("cross_component_term", "by-owner");
     let w = |n: &str| p.operators[n].writes.clone();

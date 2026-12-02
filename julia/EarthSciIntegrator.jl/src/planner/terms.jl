@@ -115,7 +115,7 @@ mutable struct Inliner
     expanded::Bool
 end
 
-_is_inline_observed(x::Inliner, n::AbstractString) = haskey(x.m.observed_defs, n) && _covered(x.inline, component_of(n))
+_is_inline_observed(m::PlanModel, inline, n::AbstractString) = haskey(m.observed_defs, n) && _covered(inline, component_of(n))
 
 """The number of summands the inline observed `o` expands to."""
 function _inline_count(x::Inliner, o::String)
@@ -133,14 +133,15 @@ The names a term counts for §5.1.2 rule 2 (D144): an inline observed it keeps
 as a reference (one that does not expand) counts as the names its definition
 reads, transitively, so the term is owned by the process the observed reads.
 """
-function _owner_refs(x::Inliner, refs)
+function _owner_refs(m::PlanModel, inline, refs)
+    isempty(inline) && return refs
     out, seen, stack = Set{String}(), Set{String}(), String[String(n) for n in refs]
     while !isempty(stack)
         n = pop!(stack)
         n in seen && continue
         push!(seen, n)
-        if _is_inline_observed(x, n)
-            append!(stack, referenced_names(x.m, x.m.observed_defs[n]))
+        if _is_inline_observed(m, inline, n)
+            append!(stack, referenced_names(m, m.observed_defs[n]))
         else
             push!(out, n)
         end
@@ -151,7 +152,7 @@ end
 """The first, in code-point order, of the inline observeds `e` reads anywhere that expand to two or more summands."""
 function _inline_carries(x::Inliner, e::ASTExpr)
     for n in sort!(collect(EarthSciAST.free_variables(e)))
-        _is_inline_observed(x, n) && _inline_count(x, n) >= 2 && return n
+        _is_inline_observed(x.m, x.inline, n) && _inline_count(x, n) >= 2 && return n
     end
     return nothing
 end
@@ -167,7 +168,7 @@ end
 
 function _inline_summand(x::Inliner, s::ASTExpr)
     if s isa VarExpr
-        if _is_inline_observed(x, s.name)
+        if _is_inline_observed(x.m, x.inline, s.name)
             x.expanded = true
             return _inline_expand(x, x.m.observed_defs[s.name])
         end
@@ -310,7 +311,7 @@ function build_terms(m::PlanModel; inline::Vector{String} = String[])
                 push!(
                     terms, Term(
                         var, c - 1, s, t, contrib.origins, label,
-                        term_owner(m, var, contrib.origins, isempty(inline) ? refs : _owner_refs(x, refs); inline, expanded = x.expanded),
+                        term_owner(m, var, contrib.origins, _owner_refs(m, inline, refs); inline, expanded = x.expanded),
                         lifted, ei, refs, nothing, nothing
                     )
                 )
@@ -330,19 +331,18 @@ _as_list(x) = x isa AbstractString ? [String(x)] : String[String(y) for y in x]
 covers(C::AbstractString, P::AbstractString) = P == C || startswith(P, C * ".")
 
 """
-    selector_matches(sel, term) -> Bool
+    selector_matches(sel, term, reads) -> Bool
 
 Every key present matches (§5.1.3). A `locality` key needs the term's
 locality, which pass 2 gives; with a test backend it may be pending, and
 then this raises [`PlannerStageError`](@ref).
 """
-function selector_matches(sel::AbstractDict, t::Term; inline = String[])
+function selector_matches(sel::AbstractDict, t::Term, reads)
     if haskey(sel, "components")
         cs = _as_list(sel["components"])
         if t.owner === nothing
             # D162: a term with no owner matches when every component it reads is covered.
-            R = read_components(t.variable, t.refs; inline)
-            (!isempty(R) && all(P -> any(C -> covers(C, P), cs), R)) || return false
+            (!isempty(reads) && all(P -> any(C -> covers(C, P), cs), reads)) || return false
         else
             any(C -> covers(C, t.owner), cs) || return false
         end
@@ -459,7 +459,8 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
     inline = String[String(c) for c in get(config, "inline", String[])]
     assigned = Dict{String, Vector{Term}}()
     for t in terms
-        matched = [n for n in names if selector_matches(opdefs[n]["select"], t; inline)]
+        reads = t.owner === nothing ? read_components(t.variable, _owner_refs(m, inline, t.refs); inline) : String[]
+        matched = [n for n in names if selector_matches(opdefs[n]["select"], t, reads)]
         if length(matched) >= 2
             refuse(
                 "term_selected_twice", jptr("/operators", matched[1]),
@@ -468,11 +469,10 @@ function select_operators(m::PlanModel, terms::Vector{Term}, config::AbstractDic
         elseif length(matched) == 1
             push!(get!(assigned, matched[1], Term[]), t)
         elseif t.owner === nothing && uses_components
-            others = sort!(unique!([component_of(r) for r in t.refs if component_of(r) != component_of(t.variable)]))
             refuse(
                 "ambiguous_term_owner", "/operators",
                 "term ($(t.variable), $(t.contribution), $(t.summand)), provenance $(t.provenance), reads components " *
-                    "$(join(others, ", ")) and so has no owner; no selector matches it while some selector uses components. " *
+                    "$(join(reads, ", ")) and so has no owner; no selector matches it while some selector uses components. " *
                     "Select it with a terms or variables selector (D65), or with components covering every one it reads (D162)"
             )
         else

@@ -87,6 +87,27 @@ end
         @test_throws PlannerStageError EarthSciIntegrator.need_locality(o4)
     end
 
+    @testset "component selectors follow retained inline observeds" begin
+        fixture = joinpath(CONF, "plans", "fixtures", "cross_component_term")
+        run = JSON.parsefile(joinpath(fixture, "by-readers.run.json"))
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        # The denominator is retained as an observed, so Met is an indirect reader.
+        run["inline"] = ["Join"]
+        model["models"]["Join"] = Dict(
+            "variables" => Dict("hcopy" => Dict("type" => "unknown")),
+            "equations" => [Dict("lhs" => "hcopy", "rhs" => "Met.h")]
+        )
+        model["coupling"][1]["connector"]["equations"][1]["expression"]["args"][2] = "Join.hcopy"
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            run_path = joinpath(dir, "by-readers.run.json")
+            write(run_path, JSON.json(run))
+            draft = EarthSciIntegrator.plan(run_path)
+            @test draft.ctx.ops["deposition"].writes == ["Chem.NO"]
+            @test draft.ctx.ops["scavenging"].writes == ["Chem.O3"]
+        end
+    end
+
     @testset "refusal fixtures" begin
         dir = joinpath(CONF, "plans", "refusals")
         expected = JSON.parsefile(joinpath(dir, "expected-codes.json"))
