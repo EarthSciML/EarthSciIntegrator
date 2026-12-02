@@ -16,7 +16,9 @@
 //! parameters in code-point order of their names, at their defaults.
 
 use crate::config::RunConfig;
-use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing};
+use crate::forcing::{
+    plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing, StepScope,
+};
 use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
@@ -213,19 +215,24 @@ pub(crate) struct Document {
 }
 
 /// A held operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its
-/// held-values document and the values it last gave, at the start of the
-/// current step of the node that advances the operator
-/// ([`HeldState::hold`]).
+/// held-values document and its initial values. Step values are carried by
+/// the bound leaf invocation, so concurrent runs can share this document.
 pub(crate) struct HeldState {
     names: Vec<String>,
     values: Document,
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
-    current: std::sync::RwLock<Option<Vec<Vec<f64>>>>,
+    initial: Vec<Vec<f64>>,
 }
 
 impl HeldState {
-    fn new(names: Vec<String>, values: Document) -> Result<HeldState, String> {
+    fn new<T: Scalar>(
+        names: Vec<String>,
+        values: Document,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+    ) -> Result<HeldState, String> {
         let slots = (1..=names.len())
             .map(|k| {
                 let x = earthsci_integrator_planner::algebraic::frozen_state(k);
@@ -235,24 +242,26 @@ impl HeldState {
                     .ok_or_else(|| format!("its held-values document has no {x}"))
             })
             .collect::<Result<_, _>>()?;
-        Ok(HeldState {
+        let mut state = HeldState {
             names,
             values,
             slots,
-            current: std::sync::RwLock::new(None),
-        })
+            initial: Vec::new(),
+        };
+        state.initial = state
+            .sample(u, p, t)
+            .map_err(|e| format!("at the initial state: {e}"))?;
+        Ok(state)
     }
 
-    /// Evaluates the held observeds at `(u, p, t)` and holds them.
-    fn hold<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
-        let v = self.values.eval(u, p, t, |du| {
+    /// Evaluates the held observeds at `(u, p, t)`.
+    fn sample<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        self.values.eval(u, p, t, |du| {
             self.slots
                 .iter()
                 .map(|&(off, len)| du[off..off + len].to_vec())
-                .collect::<Vec<_>>()
-        })?;
-        *self.current.write().expect("held values") = Some(v);
-        Ok(())
+                .collect()
+        })
     }
 
     /// Where each held observed's state is in the program `prog`.
@@ -344,13 +353,13 @@ impl Document {
         if let Some((state, offs)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
-            let cur = state.current.read().expect("held values");
-            let Some(vals) = cur.as_ref() else {
-                return Err(
-                    "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)"
-                        .into(),
-                );
+            let current = match StepScope::holds() {
+                Some(holds) => Some(holds.get(Arc::as_ptr(state) as usize).ok_or_else(|| {
+                    "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)".to_string()
+                })?),
+                None => None,
             };
+            let vals = current.as_deref().unwrap_or(&state.initial);
             let extra: Vec<(usize, &[f64])> = offs
                 .iter()
                 .zip(vals)
@@ -767,13 +776,15 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.unlocated
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
-        if let Some(h) = &self.held {
-            if let Err(e) = h.hold(u, p, t) {
-                // The documents then fail to evaluate, which the leaf's
-                // step rejects.
-                self.record("held-values", e);
-                *h.current.write().expect("held values") = None;
-            }
+        if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
+            let current = match h.sample(u, p, t) {
+                Ok(values) => Some(values.into()),
+                Err(e) => {
+                    self.record("held-values", e);
+                    None
+                }
+            };
+            holds.set(Arc::as_ptr(h) as usize, current);
         }
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
@@ -1589,11 +1600,10 @@ fn load_plan_from<T: Scalar>(
                 .map_err(|e| refuse(name, hp, e))?;
             let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
-            let state =
-                Arc::new(HeldState::new(held_names, values).map_err(|e| refuse(name, hp, e))?);
-            state
-                .hold(&m.u0, &m.p, tspan.0)
-                .map_err(|e| refuse(name, hp, format!("at the initial state: {e}")))?;
+            let state = Arc::new(
+                HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
+                    .map_err(|e| refuse(name, hp, e))?,
+            );
             let offs = state
                 .offsets_in(&rhs.prog)
                 .map_err(|e| refuse(name, rhs_path, e))?;

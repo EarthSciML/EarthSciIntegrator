@@ -617,7 +617,7 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
 }
 
 /// The operator names a node's `frozen` list holds, with their pointers.
-fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(Value::Array(list)) = n.value.get("frozen") {
         for (i, f) in list.iter().enumerate() {

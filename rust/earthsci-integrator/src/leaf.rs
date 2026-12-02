@@ -5,7 +5,7 @@
 //! implicit method (SDIRK/ESDIRK, the θ-method, IMEX Euler). All share the
 //! step loop below (landing on stops, control, domain, return codes).
 
-use crate::forcing::{StepScope, StepSpan};
+use crate::forcing::{StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -537,6 +537,12 @@ impl<T: Scalar> LeafSpec<T> {
             w: RefCell::new(Some(w)),
             step: Cell::new(None),
             frozen: RefCell::new(Vec::new()),
+            holds: self
+                .ops
+                .iter()
+                .chain(&self.frozen)
+                .any(|o| o.holds())
+                .then(StepHolds::default),
         }
     }
 
@@ -1160,9 +1166,10 @@ impl<T: Scalar> LeafSpec<T> {
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
             b.freeze(u, pb, t, h, &held);
-            // A frozen sum changes from step to step, so the last stage of
-            // the previous step is not this step's first (D145).
-            let reuse = cache.filter(|&(_, hb)| (!leaf_bound || hb == h) && self.frozen.is_empty());
+            // A frozen sum or held input can change at the step boundary.
+            let reuse = cache.filter(|&(_, hb)| {
+                (!leaf_bound || hb == h) && self.frozen.is_empty() && b.holds.is_none()
+            });
             let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
                 None => b.rhs(o, uu, pb, tt),
@@ -1637,6 +1644,8 @@ pub struct Bound<'a, T: Scalar> {
     /// The frozen operators' sum at the current step's start, over the
     /// leaf's DOFs ([`freeze`](Bound::freeze)); empty when the leaf has none.
     frozen: RefCell<Vec<T>>,
+    /// Held inputs belong to this invocation, including its rejected steps.
+    holds: Option<StepHolds>,
 }
 
 /// The model-state buffers of a [`Bound`], kept by its leaf across
@@ -1786,7 +1795,7 @@ impl<T: Scalar> Bound<'_, T> {
             "leaf {}: an operator call outside a step (no Bound::set_step)",
             self.leaf.id
         );
-        StepScope::enter(span)
+        StepScope::enter(span, self.holds.as_ref())
     }
 
     /// Runs `g(u, xs, out)` in the model state: the leaf's state `u` with

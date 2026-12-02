@@ -96,9 +96,10 @@ summed flat over ascending $j$, the $\alpha$ term before the $\beta$ term for ea
 
 For the methods whose table has `first_same_as_last: true` (Tsit5, BS3, Heun, RK4, ForwardEuler, Rosenbrock23), the step's last evaluation is $f(u_{n+1}, t_n + h)$, and the next step's first stage is that value. It is evaluated at $t_n + h$ even when the step's end time was set to a stop exactly (§10), as OrdinaryDiffEq does; replay and the adjoint use the time it was actually evaluated at. A leaf MAY reuse it only while $u$, $t$, the parameters and the resident forcing are unchanged since it was computed; setting $t_{n+1}$ to the stop exactly does not count as a change of $t$. A parameter bound by `bind_dt: "leaf"` changes with the step size, so on a leaf with one the value is reused only by a step whose size equals, bit for bit, the size of the step that computed it. It MUST evaluate afresh:
 - at entry to every invocation of the leaf, because maps and other leaves may have changed the state ([`adjoint.md`](adjoint.md) §4.1);
-- after a domain clip (§11), after a skipped tiny stop step (§10), and after a forcing epoch change.
+- after a domain clip (§11), after a skipped tiny stop step (§10), and after a forcing epoch change;
+- on a leaf with frozen operators (spec/run-config.md §4.6) or held inputs (spec/plan.md §5.4.1), which are refreshed at a step's start.
 
-After a rejected step the start point is unchanged, so the stored first stage stays valid. ForwardEuler needs the end-of-step evaluation only for this reuse: a leaf MAY skip it and evaluate $f(u_n)$ at the start of each step instead.
+After a rejected step the start point is unchanged, so the stored first stage stays valid when the conditions above still allow reuse. ForwardEuler needs the end-of-step evaluation only for this reuse: a leaf MAY skip it and evaluate $f(u_n)$ at the start of each step instead.
 
 ## 4. Rosenbrock
 

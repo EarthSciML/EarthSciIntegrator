@@ -42,4 +42,32 @@
     @test close(u, [T, q])
     p, _, _ = final("together")
     @test !haskey(p["operators"]["pbl"], "held")
+
+    @testset "refresh held inputs before the first Euler stage" begin
+        mktempdir() do dir
+            source = joinpath(PFIX, "held_inputs")
+            cp(joinpath(source, "model.esm"), joinpath(dir, "model.esm"))
+            config = JSON.parsefile(joinpath(source, "split.run.json"))
+            config["step"]["dt"] = 120
+            pbl = config["schedule"]["sequence"][1]
+            pbl["alg"] = "ForwardEuler"
+            pbl["dt"] = 60
+            delete!(pbl, "linsolve")
+            input = joinpath(dir, "substeps.run.json")
+            write(input, JSON.json(config))
+            out = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), out)
+            run, _ = EarthSciIntegrator.build_plan_run(out)
+            forward!(run)
+            T = 290.0
+            for _ in 1:round(Int, run.tspan[2] / (2dt))
+                for _ in 1:2
+                    T += dt * (c * (295.0 - T) + f * heat(T))
+                end
+                T += 2dt * heat(T)
+            end
+            @test isapprox(run.outputs[end][2][1], T; rtol = 0, atol = 1.0e-10)
+            @test EarthSciIntegrator.replay(run)[1] == run.outputs[end][2]
+        end
+    end
 end
