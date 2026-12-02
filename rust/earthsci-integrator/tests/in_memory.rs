@@ -74,8 +74,11 @@ fn run(lp: earthsci_integrator::planned::LoadedPlan<f64>) -> Result<Vec<(u64, Ve
 
 /// The goldens without data that the runtime does not run from their
 /// directories either, by their paths under the fixtures: each has a step
-/// without `dt` or limits, which the runtime does not run yet (D49).
+/// without `dt` or limits, which the runtime does not run yet (D49), except
+/// `box_state_scale/late_scale`, whose solve fails by design (its scale is
+/// negative at the solve's state, D169).
 const NOT_RUN_FROM_DISK: &[&str] = &[
+    "box_state_scale/late_scale.golden",
     "emission_compose/named.golden",
     "interp_slope/named.golden",
     "inverse_decay/auto.golden",

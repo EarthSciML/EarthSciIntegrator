@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "As newton, with the guess an observed z0 = c/2 the residual does not read (D167, spec/plan.md \u00a76.1.1): the residual document declares z0 and its definition because the guess's ic equation reads it.",
+  "description": "As newton, with the guess an observed z0[i] = i/2 the residual does not read (D167, spec/plan.md \u00a76.1.1): the residual document declares z0 and its definition because the guess's ic equation reads it.",
   "model": "observed.esm",
   "operators": {
     "cubic": {

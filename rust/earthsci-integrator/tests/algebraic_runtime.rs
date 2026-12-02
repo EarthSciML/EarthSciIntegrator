@@ -202,7 +202,9 @@ fn box_state_scale() {
         .join("box_state_scale__late_scale");
     let _ = std::fs::remove_dir_all(&dir);
     plan(
-        &fixtures().join("box_state_scale").join("late_scale.run.json"),
+        &fixtures()
+            .join("box_state_scale")
+            .join("late_scale.run.json"),
         &Options::default(),
         &AstDiffBands,
     )

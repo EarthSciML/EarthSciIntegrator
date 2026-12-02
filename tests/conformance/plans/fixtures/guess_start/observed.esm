@@ -2,7 +2,7 @@
  "esm": "2.1.0",
  "metadata": {
   "name": "guess_start_observed",
-  "description": "guess_start's cubic with the guess an observed, z0 = c/2, that the residual does not read: every derived document writes the guess as an ic equation (D167), so z0 must be declared there although no residual reaches it (spec/plan.md \u00a76.1.1)."
+  "description": "guess_start's cubic with the guess an observed, z0[i] = i/2, that the residual does not read: every derived document writes the guess as an ic equation (D167), so z0 must be declared there although no residual reaches it (spec/plan.md \u00a76.1.1)."
  },
  "index_sets": {
   "cell": {
@@ -37,7 +37,7 @@
      "shape": [
       "cell"
      ],
-     "description": "the starting point of the solve, an observed c/2"
+     "description": "the starting point of the solve, an observed i/2 over the cells"
     }
    },
    "equations": [
@@ -96,11 +96,23 @@
     {
      "lhs": "z0",
      "rhs": {
-      "op": "*",
-      "args": [
-       0.5,
-       "c"
-      ]
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        0.5,
+        "i"
+       ]
+      }
      }
     }
    ],
