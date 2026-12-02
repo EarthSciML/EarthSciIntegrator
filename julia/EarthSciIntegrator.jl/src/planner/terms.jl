@@ -220,13 +220,8 @@ function _cell_form(m::PlanModel, shape::Vector{String}, e::ASTExpr)
     names = cell_names(length(shape))
     body = _at_cell(m, shape, names, e)
     body === nothing && return e
-    # Built as the wire form and parsed, as residual_rhs writes a residual's cell form (§6.4).
-    faq = Dict{String, Any}(
-        "op" => "faq", "args" => Any[], "output_idx" => Any[names...],
-        "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
-        "expr" => _ser(body)
-    )
-    return EarthSciAST.expression_from_json(wire_form(faq))
+    ranges = Dict{String, Any}(names[d] => EarthSciAST.IndexSetRef(shape[d]) for d in eachindex(names))
+    return OpExpr("faq", ASTExpr[]; output_idx = Any[names...], ranges = ranges, expr_body = body)
 end
 
 """How many name occurrences in `e` (through `args`) have the declared shape `shape` (D163)."""
