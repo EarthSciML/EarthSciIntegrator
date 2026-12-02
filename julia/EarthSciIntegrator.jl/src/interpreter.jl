@@ -337,6 +337,7 @@ function build_run(
     end
     sort!(unique!(bound))
     if haskey(config, "adjoint")
+        has_increments(nodes) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
         adj = config["adjoint"]
         any(n -> n isa EveryNode, nodes) &&
             throw(UnsupportedError("the adjoint through an every node is not implemented in this stage"))
@@ -507,7 +508,9 @@ mutable struct ExecCtx{M}
     Δmacro::Float64
     occ::Dict{String, Int}
     mode::M
+    increment_params::Union{Nothing, AbstractVector}
 end
+ExecCtx(k, Δ, occ, mode) = ExecCtx(k, Δ, occ, mode, nothing)
 
 """Forward mode: controllers on, records written to `tape`."""
 struct ForwardMode
@@ -538,6 +541,7 @@ end
 
 _params(run::Run, ::ForwardMode) = run.pcur === nothing ? run.p : run.pcur
 _params(run::Run, m::ReplayMode) = m.p
+_params(run::Run, ctx::ExecCtx) = ctx.increment_params === nothing ? _params(run, ctx.mode) : ctx.increment_params
 """The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
 _pcopy(run::Run) = run.pcur === nothing ? nothing : copy(run.pcur)
 
@@ -621,7 +625,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
         mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
     end
-    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode)
+    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode, ctx.increment_params)
     n0 = length(run.outputs)
     # The integrand's part over states the leaf does not advance, constant
     # over [ta, tb] (spec/adjoint.md §2.1), added to the invocation's q.
@@ -642,7 +646,7 @@ function _advance!(
     )
     path = next_path!(ctx, node.id)
     nb = filter(b -> b.second !== :leaf, node.bindings)
-    pinv = apply_bindings(_params(run, ctx.mode), nb, 0.0, tb - ta, ctx.Δmacro)
+    pinv = apply_bindings(_params(run, ctx), nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
     if node.scope !== nothing
@@ -708,7 +712,7 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     Δ = tb - ta
-    p = apply_bindings(_params(run, ctx.mode), node.bindings, Δ, Δ, ctx.Δmacro)
+    p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
@@ -731,11 +735,32 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
     end
 end
 
-function advance!(run::Run, ctx::ExecCtx, node::SequenceNode, u, ta::Float64, tb::Float64)
-    for c in node.children
-        u = advance!(run, ctx, c, u, ta, tb)
+function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
+    inc = node.increments
+    for i in range
+        child = node.children[i]
+        if inc === nothing
+            u = advance!(run, ctx, child, u, ta, tb)
+            continue
+        end
+        before = u[inc.capture[i]]
+        call = ctx
+        if !isempty(inc.read[i])
+            base = _params(run, ctx.mode)
+            p = Vector{promote_type(eltype(base), eltype(u))}(base)
+            for (j, source, slot) in inc.read[i]
+                p[j] = history[source][slot]
+            end
+            call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p)
+        end
+        u = advance!(run, call, child, u, ta, tb)
+        push!(history, u[inc.capture[i]] .- before)
     end
     return u
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::SequenceNode, u, ta::Float64, tb::Float64)
+    return advance_sequence!(run, ctx, node, eachindex(node.children), Vector{eltype(u)}[], u, ta, tb)
 end
 
 function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::Float64)
@@ -841,9 +866,8 @@ function forward!(run::Run)
                     push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
                     n0 = length(run.tape.records)
-                    for c in run.root.children[1:lead]
-                        u = advance!(run, ctx, c, u, ta, ta)
-                    end
+                    history = Vector{eltype(u)}[]
+                    u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
                 end
                 τ = next_stop(run.tstops, ta)
                 # The parameters as maps have left them (D146), as Rust's limits read.
@@ -868,9 +892,7 @@ function forward!(run::Run)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
                 ctx.Δmacro = tb - ta
-                for c in run.root.children[(lead + 1):end]
-                    u = advance!(run, ctx, c, u, ta, tb)
-                end
+                u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
             end
             push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
             tb in run.output_times && push!(run.outputs, (tb, copy(u)))

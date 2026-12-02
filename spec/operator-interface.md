@@ -13,7 +13,7 @@ f(u, p, t) = \sum_k f_k(u, p, t).
 ```
 
 - $u$ is the leaf's **state vector**: every degree of freedom (DOF) the leaf's operators write (architecture §3.2 pass 3), of length $N$ and element type $T$ (`f32` or `f64`, spec/run-config.md §7.1).
-- $p$ is the **parameter vector**: the active scalar parameters, of length $P$, always `f64`. Data-fed parameters are not in $p$: they are the forcing set $F$ below (M2). Array-valued (gridded) parameters as gradient targets join at M4 (U7); §6 reserves their place.
+- $p$ is the **parameter vector**: the active scalar parameters, of length $P$, always `f64`. Data-fed parameters are in the forcing set $F$ below (M2). For the runtime layout of increment-bound array parameters, see §8.2. Array-valued (gridded) parameters as gradient targets join at M4 (U7); §6 reserves their place.
 - $t$ is time in seconds, always `f64` (D13).
 - $F$ is the **forcing set**: the values of the data-fed parameters the operator reads (spec/plan.md §4.1), one `f64` buffer per parameter, chosen by the call's $t$ and constant within each forcing epoch (§8.4.1). It joins the calls at M2 (§8.4); an operator that reads no data-fed parameter takes an empty set, and every call below then means exactly what it means without $F$.
 - State an operator reads but no operator of the leaf writes is a constant of the leaf over its interval. The schedule interpreter supplies it; at M1 no toy problem has any.
@@ -109,7 +109,7 @@ A runtime that executes a plan (spec/plan.md) builds each operator the schedule 
 - **`writes`.** The operator's `writes` (§3) are the canonical indices of every cell of every variable in the plan's `writes` list. The right-hand side document is zero outside them by construction.
 - **`reads`.** The operator's `reads` (§3) are the columns of its band points (§8.3) that land on a DOF, in canonical order. A ghost read (a column outside the column variable's extent) reads nothing.
 - **Initial state.** The initial state is the one EarthSciAST builds for a right-hand-side document (its defaults and `ic` equations; every right-hand-side document of a plan builds the same, spec/plan.md §6.1.2), in canonical order, except when an `ic` equation reads a data-fed parameter: the run's initial state then uses the data at $t_0$ (§8.4.5).
-- **Parameters.** $p$ is the flattened model's scalar parameters other than data-fed ones, in code-point order of their names, at their defaults (the order of `rhs_program`'s `parameters`, which leaves externally fed parameters out); array parameters are fixed at their defaults, since array-parameter gradients wait for U7 (§6).
+- **Parameters.** $p$ is the flattened model's scalar parameters other than data-fed ones, in code-point order of their names, at their defaults (the order of `rhs_program`'s `parameters`, which leaves externally fed parameters out); array parameters are fixed at their defaults except for the array parameters named in the schedule’s `uses_increment` bindings (spec/run-config.md §4.12). For these, a plan run appends their elements, in parameter name order and then column-major, to its parameter vector at their defaults. The runtime replaces those elements temporarily for the consumer invocation and passes them into the program’s runtime array parameter slots.
 - **Declarations.** `depends_on_t` and `linear_in_u` are the plan's `structure.depends_on_t` and `structure.linear_in_u`.
 
 ### 8.3 Calls

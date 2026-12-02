@@ -1,0 +1,97 @@
+using EarthSciIntegrator
+using JSON
+using Test
+@isdefined(REPO) || include("paths.jl")
+
+@testset "Map reads net cell growth over a subcycle" begin
+    ESI = EarthSciIntegrator
+    fixture = joinpath(PFIX, "step_increment")
+    mktempdir() do dir
+        ESI.write_plan(ESI.plan(joinpath(fixture, "remap.run.json")), dir)
+        run, pp = ESI.build_plan_run(dir; saveat = [0.25, 0.5, 0.625])
+        p0 = copy(run.p)
+        ESI.forward!(run)
+        @test run.retcode == "Success"
+        mdofs = ESI.layout_dofs(pp, ["Box.mass"])
+        cdofs = ESI.layout_dofs(pp, ["Box.count"])
+        mass, count = fill(1.0, 4), fill(3.0, 4)
+        @test length(run.outputs) == 4
+        for (i, h) in enumerate((0.25, 0.25, 0.125))
+            before = copy(mass)
+            for _ in 1:2
+                mass .+= (h / 2) .* (0.125 .* (1:4) .* mass)
+                count .+= (h / 2) .* (-0.125 .* count)
+            end
+            count .*= 1 .+ (mass .- before)
+            u = run.outputs[i + 1][2]
+            @test u[mdofs] == mass
+            @test u[cdofs] == count
+            rerun, = ESI.rerun_macro(run, i - 1)
+            @test rerun == u
+        end
+        @test run.p == p0
+        _, outputs, _ = ESI.replay(run)
+        @test outputs == run.outputs[2:end]
+    end
+end
+
+@testset "Invalid increment bindings are refused" begin
+    ESI = EarthSciIntegrator
+    fixture = joinpath(PFIX, "step_increment")
+    mktempdir() do dir
+        cp(joinpath(fixture, "model.esm"), joinpath(dir, "model.esm"))
+        path = joinpath(dir, "case.json")
+        base = JSON.parsefile(joinpath(fixture, "remap.run.json"))
+        for (change, code, pointer) in (
+                (
+                    c -> c["schedule"]["sequence"][2]["uses_increment"][1]["from"] = "root.1",
+                    "increment_source_invalid", "/schedule/sequence/1/uses_increment/0/from",
+                ),
+                (
+                    c -> c["schedule"]["sequence"][2]["uses_increment"][1]["states"]["Box.growth"] = "Box.remapped",
+                    "name_wrong_kind", "/schedule/sequence/1/uses_increment/0/states/Box.growth",
+                ),
+                (
+                    c -> push!(c["schedule"]["sequence"][2]["uses_increment"], Dict("from" => "growth", "states" => Dict("Box.growth" => "Box.count"))),
+                    "increment_binding_invalid", "/schedule/sequence/1/uses_increment/1/states/Box.growth",
+                ),
+                (
+                    c -> c["adjoint"] = Dict("functional" => Dict("sum" => "Box.count", "over" => "final"), "wrt" => ["u0"]),
+                    "unsupported_increment_adjoint", "/schedule/sequence/1/uses_increment",
+                ),
+            )
+            c = deepcopy(base)
+            change(c)
+            write(path, JSON.json(c))
+            try
+                ESI.plan(path)
+                @test false
+            catch error
+                error isa ESI.PlannerRefusal || rethrow()
+                @test (error.code, error.at) == (code, pointer)
+            end
+        end
+    end
+end
+
+@testset "Cell-scoped leaf reads the increment in its RHS" begin
+    ESI = EarthSciIntegrator
+    mktempdir() do dir
+        ESI.write_plan(ESI.plan(joinpath(PFIX, "step_increment", "leaf.run.json")), dir)
+        run, pp = ESI.build_plan_run(dir; saveat = [0.25, 0.5, 0.625])
+        ESI.forward!(run)
+        @test run.retcode == "Success"
+        mdofs = ESI.layout_dofs(pp, ["Box.mass"])
+        cdofs = ESI.layout_dofs(pp, ["Box.count"])
+        mass, count = fill(1.0, 4), fill(3.0, 4)
+        @test length(run.outputs) == 4
+        for (i, h) in enumerate((0.25, 0.25, 0.125))
+            before = copy(mass)
+            mass .+= h .* (0.125 .* (1:4) .* mass)
+            count .+= h .* ((-0.25 .+ (mass .- before)) .* count)
+            u = run.outputs[i + 1][2]
+            @test u[mdofs] == mass
+            @test u[cdofs] == count
+        end
+    end
+end

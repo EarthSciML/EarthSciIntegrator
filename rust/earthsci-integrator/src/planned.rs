@@ -15,15 +15,19 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
-use crate::config::RunConfig;
+use crate::config::{increment_element, Node, RunConfig};
 use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing};
 use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
-use earthsci_ast::{esm_problem, rhs_program, Compiler, ProblemInput, ProblemOptions, RhsProgram};
+use earthsci_ast::{
+    esm_problem, rhs_program, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
+    SlotKind,
+};
 use earthsci_integrator_planner::numeric::{band_field, band_scatter, Dofs, Forcing, Program};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -31,46 +35,25 @@ use std::sync::{Arc, Mutex};
 /// (spec/plan.md §6.2).
 const JACOBIAN_MODEL: &str = earthsci_integrator_planner::derived::JACOBIAN_MODEL;
 
-/// `esm_problem(path, tspan)` with the native compiler, then `rhs_program`.
-/// A native refusal is a build failure: there is no fallback to the
-/// interpreter (§8.1).
-fn build_program(
-    path: &Path,
-    tspan: (f64, f64),
-) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
-    build_input(ProblemInput::Path(path), tspan)
-}
-
-/// [`build_program`] of any input EarthSciAST takes.
+/// Build an EarthSciAST native program (§8.1). Shaped step inputs use the
+/// program's runtime array parameter slots.
 fn build_input(
     input: ProblemInput<'_>,
     tspan: (f64, f64),
+    runtime_array_parameters: bool,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
     let prob = esm_problem(
         input,
         tspan,
         ProblemOptions {
             compiler: Some(Compiler::Native),
+            runtime_array_parameters,
             ..Default::default()
         },
     )
     .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
     let prog = rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))?;
     Ok((prob, prog))
-}
-
-/// [`build_program`] of a document the runtime made (spec/methods.md §16.2).
-fn build_json_program(doc: &Value, tspan: (f64, f64)) -> Result<RhsProgram, String> {
-    let prob = esm_problem(
-        ProblemInput::Json(doc),
-        tspan,
-        ProblemOptions {
-            compiler: Some(Compiler::Native),
-            ..Default::default()
-        },
-    )
-    .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
-    rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))
 }
 
 /// Where a plan's files are read from: its directory, or the files
@@ -81,17 +64,30 @@ fn build_json_program(doc: &Value, tspan: (f64, f64)) -> Result<RhsProgram, Stri
 /// [`Planned::files`]: earthsci_integrator_planner::Planned::files
 #[derive(Clone, Copy)]
 enum PlanFiles<'a> {
-    Dir(&'a Path),
-    Memory(&'a BTreeMap<String, Vec<u8>>),
+    Dir(&'a Path, bool),
+    Memory(&'a BTreeMap<String, Vec<u8>>, bool),
 }
 
 impl PlanFiles<'_> {
+    fn with_array_inputs(self) -> Self {
+        match self {
+            Self::Dir(dir, _) => Self::Dir(dir, true),
+            Self::Memory(files, _) => Self::Memory(files, true),
+        }
+    }
+
+    fn array_inputs(self) -> bool {
+        match self {
+            Self::Dir(_, arrays) | Self::Memory(_, arrays) => arrays,
+        }
+    }
+
     /// The text of the plan file at `rel`.
     fn read(&self, rel: &str) -> Result<String, String> {
         match self {
-            PlanFiles::Dir(d) => std::fs::read_to_string(d.join(rel))
+            PlanFiles::Dir(d, _) => std::fs::read_to_string(d.join(rel))
                 .map_err(|e| format!("{}: {e}", d.join(rel).display())),
-            PlanFiles::Memory(m) => {
+            PlanFiles::Memory(m, _) => {
                 let b = m
                     .get(rel)
                     .ok_or_else(|| format!("the plan has no file {rel}"))?;
@@ -127,10 +123,12 @@ impl PlanFiles<'_> {
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
         match self {
-            PlanFiles::Dir(d) => build_program(&d.join(rel), tspan),
-            PlanFiles::Memory(_) => {
+            PlanFiles::Dir(d, _) => {
+                build_input(ProblemInput::Path(&d.join(rel)), tspan, self.array_inputs())
+            }
+            PlanFiles::Memory(_, _) => {
                 let doc = self.memory_doc(rel)?;
-                build_input(ProblemInput::Json(&doc), tspan)
+                build_input(ProblemInput::Json(&doc), tspan, self.array_inputs())
             }
         }
     }
@@ -138,8 +136,8 @@ impl PlanFiles<'_> {
     /// The derived document at `rel`, loaded.
     fn load(&self, rel: &str) -> Result<earthsci_ast::EsmFile, String> {
         match self {
-            PlanFiles::Dir(d) => earthsci_ast::load_path(d.join(rel)),
-            PlanFiles::Memory(_) => {
+            PlanFiles::Dir(d, _) => earthsci_ast::load_path(d.join(rel)),
+            PlanFiles::Memory(_, _) => {
                 let doc = self.memory_doc(rel)?;
                 earthsci_ast::load_document(&doc)
             }
@@ -188,11 +186,75 @@ pub(crate) enum ParamSource {
 /// length)` and the plan document's output length (spec/methods.md §16.2).
 type Remap = (Vec<(usize, usize, usize)>, usize);
 
+/// A document's scheduled array parameters, with a reusable forcing set.
+pub(crate) struct ArrayInputs {
+    slots: Vec<(usize, Range<usize>)>,
+    cache: Mutex<Option<(u64, ForcingSet)>>,
+}
+
+impl ArrayInputs {
+    fn new(prog: &RhsProgram, params: &[String]) -> Self {
+        let slots = prog
+            .forcing_slots()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                if slot.kind != SlotKind::ArrayParameter {
+                    return None;
+                }
+                let start = params
+                    .iter()
+                    .position(|name| name == &increment_element(&slot.name, 0))?;
+                Some((i, start..start + slot.len()))
+            })
+            .collect();
+        Self {
+            slots,
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn forcing_set(
+        &self,
+        prog: &Program,
+        forcing: &Forcing,
+        p: &[f64],
+    ) -> Result<ForcingSet, String> {
+        let base = prog.forcing_set(forcing)?;
+        if self.slots.is_empty() {
+            return Ok(base);
+        }
+        let mut cache = self.cache.lock().expect("array inputs");
+        if let Some((epoch, fs)) = &*cache {
+            if *epoch == base.epoch()
+                && self.slots.iter().all(|(slot, r)| {
+                    fs.buffer(*slot)
+                        .iter()
+                        .zip(&p[r.clone()])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                })
+            {
+                return Ok(fs.clone());
+            }
+        }
+        let epoch = base.epoch();
+        let mut fs = base;
+        for (slot, r) in &self.slots {
+            fs = fs
+                .replace(*slot, Arc::from(&p[r.clone()]))
+                .map_err(|e| e.to_string())?;
+        }
+        *cache = Some((epoch, fs.clone()));
+        Ok(fs)
+    }
+}
+
 /// A derived document's right-hand side (§8.1) and, for each of its
 /// parameters, where its value comes from.
 pub(crate) struct Document {
     pub(crate) prog: Arc<Program>,
     pub(crate) p_index: Vec<ParamSource>,
+    pub(crate) array_inputs: Arc<ArrayInputs>,
     /// The forcing epochs of the run (§8.4).
     pub(crate) timeline: Arc<ForcingTimeline>,
     /// A shifted document (spec/methods.md §16.2): per site, the program
@@ -230,18 +292,22 @@ impl Document {
             .collect::<Result<Vec<_>, _>>()?;
         // §8.4.1: every forcing slot is a data-fed parameter of the plan.
         let prog = Program::from_program(prog, dofs)?;
-        if let Some(n) = prog
-            .forcing_slot_names()
-            .into_iter()
-            .find(|n| !forcing.contains_key(*n))
+        if let Some(slot) = prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .find(|s| s.kind != SlotKind::ArrayParameter && !forcing.contains_key(&s.name))
         {
             return Err(format!(
-                "its forcing slot {n} is not a data-fed parameter of the plan's forcing"
+                "its forcing slot {} is not a data-fed parameter of the plan's forcing",
+                slot.name
             ));
         }
+        let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params));
         Ok(Document {
             prog: Arc::new(prog),
             p_index,
+            array_inputs,
             timeline,
             shifts: Vec::new(),
             remap: None,
@@ -274,8 +340,9 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
+        let fs = self.array_inputs.forcing_set(&self.prog, forcing, p)?;
         if self.remap.is_none() {
-            return self.prog.eval_with(|j| u[j].to_f64(), pv, t, forcing, g);
+            return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &fs, g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout.
@@ -294,7 +361,6 @@ impl Document {
             .zip(&vals)
             .map(|(&(off, _, _), v)| (off, &v[..]))
             .collect();
-        let fs = self.prog.forcing_set(forcing)?;
         let (blocks, n) = self.remap.as_ref().expect("checked");
         self.prog.eval_with_extra(
             |j| u[j].to_f64(),
@@ -870,7 +936,7 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// [`load_plan`], fetching the data of a plan with `forcing` as `data`
 /// says (operator-interface.md §8.4).
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir), data)
+    load_plan_from(PlanFiles::Dir(dir, false), data)
 }
 
 /// [`load_plan`] of a plan held in memory: its files by their paths
@@ -881,7 +947,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
 pub fn load_plan_files<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files), &DataOptions::default())
+    load_plan_from(PlanFiles::Memory(files, false), &DataOptions::default())
 }
 
 fn load_plan_from<T: Scalar>(
@@ -901,6 +967,19 @@ fn load_plan_from<T: Scalar>(
     let tspan = match (plan["time"]["start"].as_f64(), plan["time"]["end"].as_f64()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
+    };
+    let schedule = Node::from_value(&plan["schedule"])?;
+    let mut increment_params = BTreeSet::new();
+    schedule.increment_parameters(&mut increment_params);
+    if !increment_params.is_empty() && plan.get("checkpoint_schedule").is_some() {
+        return Err(Error::Unimplemented(
+            "the adjoint through uses_increment is not implemented".into(),
+        ));
+    }
+    let src = if increment_params.is_empty() {
+        src
+    } else {
+        src.with_array_inputs()
     };
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
@@ -1010,6 +1089,9 @@ fn load_plan_from<T: Scalar>(
         }
         for (prog, path) in progs {
             for slot in prog.forcing_slots() {
+                if slot.kind == SlotKind::ArrayParameter {
+                    continue;
+                }
                 let Some(f) = forcing.get(&slot.name) else {
                     return Err(refuse(
                         name,
@@ -1041,13 +1123,22 @@ fn load_plan_from<T: Scalar>(
                     .parameter_vector(&HashMap::new())
                     .map_err(|e| refuse(name, &rhs_path, format!("parameters: {e}")))?;
                 // p is the scalar parameters other than data-fed ones (§8.2).
-                let (params, p): (Vec<String>, Vec<f64>) = rhs_prog
+                let (mut params, mut p): (Vec<String>, Vec<f64>) = rhs_prog
                     .parameters()
                     .iter()
                     .map(|ps| ps.name.clone())
                     .zip(p)
                     .filter(|(n, _)| !forcing.contains_key(n))
                     .unzip();
+                let defaults = rhs_prog.default_forcing();
+                for (i, slot) in rhs_prog.forcing_slots().iter().enumerate() {
+                    if slot.kind == SlotKind::ArrayParameter
+                        && increment_params.contains(&slot.name)
+                    {
+                        params.extend((0..slot.len()).map(|j| increment_element(&slot.name, j)));
+                        p.extend_from_slice(defaults.buffer(i));
+                    }
+                }
                 let u0 = initial_state(&rhs_prob, &this).map_err(|e| refuse(name, &rhs_path, e))?;
                 let shapes =
                     state_shapes(src, &rhs_path, &this).map_err(|e| refuse(name, &rhs_path, e))?;
@@ -1091,7 +1182,7 @@ fn load_plan_from<T: Scalar>(
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0))
     } else {
-        let PlanFiles::Dir(dir) = src else {
+        let PlanFiles::Dir(dir, _) = src else {
             return Err(cfg(
                 "the plan has forcing, and a plan held in memory cannot read data: load it from its directory".into(),
             ));
@@ -1302,7 +1393,8 @@ fn load_plan_from<T: Scalar>(
         mine.sort_by_key(|(k, _)| *k);
         mine.dedup_by_key(|(k, _)| *k);
         let build = |d: &Value, path: &str| {
-            build_json_program(d, tspan)
+            build_input(ProblemInput::Json(d), tspan, src.array_inputs())
+                .map(|(_, program)| program)
                 .map_err(|e| refuse(&b.name, path, format!("with its switching surfaces: {e}")))
         };
         let shifted = |d: &Value, path: &str| -> Result<Option<RhsProgram>, Error> {

@@ -89,6 +89,7 @@ struct LaneDoc{P, W}
     lp::P
     L::Int
     pidx::Vector{Int}
+    array_inputs::ArrayInputs
     fill::Vector{NTuple{3, Int}}
     nu::Int
     na::Int
@@ -127,11 +128,11 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
             push!(fill, (b.offset, 0, layout.offset[b.name] + 1))
         end
     end
-    empty = isempty(EarthSciAST.forcing_slots(lp)) ? EarthSciAST.forcing_set(lp, Any[]) : nothing
+    empty = all(s -> s.kind === :array_parameter, EarthSciAST.forcing_slots(lp)) ? EarthSciAST.default_forcing_set(lp) : nothing
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -173,10 +174,7 @@ function lane_forcing(d::LaneDoc, F::Union{Nothing, ForcingRuntime}, t)::EarthSc
     return lock(d.lock) do
         fs = get(d.sets, key, nothing)
         fs === nothing || return fs
-        ks, kt = key
-        bt = epoch_buffers(F, kt)
-        bs = ks == kt ? bt : epoch_buffers(F, ks)
-        fs = EarthSciAST.forcing_set(d.lp, [F.records[s.name] == 2 ? bt[s.name] : bs[s.name] for s in EarthSciAST.forcing_slots(d.lp)])
+        fs = epoch_forcing_set(F, d.lp, key)
         d.sets[key] = fs
         # Drop the sets of epochs the runtime no longer keeps (§7): a call
         # that needs one again rebuilds it from the epoch's new buffers.
@@ -213,7 +211,7 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
         @inbounds for j in eachindex(d.pidx)
             w.P[j] = p[d.pidx[j]]
         end
-        fs = lane_forcing(d, F, t)
+        fs = with_array_inputs(d.array_inputs, lane_forcing(d, F, t), p)
         EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), fs, w.cells, nb)
         return g(w.du, L)
     finally
@@ -601,7 +599,7 @@ function lane_submit!(lo::LaneOps, d::LaneDoc, b::Batcher, lane::Int, cell, x, b
     b.coords[lane] = lo.coords
     b.cell[lane] = cell
     b.t[lane] = Float64(t)
-    b.fs[lane] = lane_forcing(d, lo.forcing, t)
+    b.fs[lane] = with_array_inputs(d.array_inputs, lane_forcing(d, lo.forcing, t), p)
     return submit!(b, lane)
 end
 

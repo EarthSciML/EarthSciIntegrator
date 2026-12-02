@@ -667,7 +667,11 @@ impl Program {
             .prog
             .forcing_slots()
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(i, slot)| {
+                if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
+                    return Ok(Arc::from(self.forcing.buffer(i)));
+                }
                 f.bufs().get(&slot.name).cloned().ok_or_else(|| {
                     format!(
                         "the program's forcing slot {} has no buffer in the forcing set",

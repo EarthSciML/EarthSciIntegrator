@@ -31,6 +31,42 @@ DocWorkspace(prog, nslots::Integer, npar::Integer) = DocWorkspace(
     zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog)
 )
 
+"""A document's scheduled array parameters, with a reusable forcing set."""
+struct ArrayInputs
+    slots::Vector{Tuple{Int, UnitRange{Int}}}
+    cache::Base.RefValue{Union{Nothing, Tuple{UInt64, EarthSciAST.ForcingSet}}}
+    lock::ReentrantLock
+end
+ArrayInputs() = ArrayInputs(Tuple{Int, UnitRange{Int}}[], Ref{Union{Nothing, Tuple{UInt64, EarthSciAST.ForcingSet}}}(nothing), ReentrantLock())
+
+function ArrayInputs(prog, pnames)
+    inputs = ArrayInputs()
+    for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
+        slot.kind === :array_parameter || continue
+        start = findfirst(==(increment_element(slot.name, 1)), pnames)
+        start === nothing && continue
+        push!(inputs.slots, (i, start:(start + prod(slot.shape) - 1)))
+    end
+    return inputs
+end
+
+function with_array_inputs(inputs::ArrayInputs, fs, p)
+    isempty(inputs.slots) && return fs
+    return lock(inputs.lock) do
+        cached = inputs.cache[]
+        if cached !== nothing && cached[1] == fs.epoch &&
+                all(((i, r),) -> isequal(cached[2].bufs[i], view(p, r)), inputs.slots)
+            return cached[2]
+        end
+        filled = fs
+        for (i, r) in inputs.slots
+            filled = EarthSciAST.replace_forcing(filled, i, p[r])
+        end
+        inputs.cache[] = (fs.epoch, filled)
+        return filled
+    end
+end
+
 """
     PlanDocument
 
@@ -52,6 +88,7 @@ struct PlanDocument{P, W}
     nslots::Int
     perm::Vector{Int}
     pidx::Vector{Int}
+    array_inputs::ArrayInputs
     slots::Dict{String, Int}
     u0::Vector{Float64}
     pool::Vector{DocWorkspace{W}}
@@ -59,8 +96,8 @@ struct PlanDocument{P, W}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock)
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs) =
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.pool, d.lock)
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -83,7 +120,7 @@ and flattened once, and the problem is built as its program (EarthSciAST's
 than loading and lowering the document again. A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
-function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing)
+function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing, arrays = false)
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
@@ -96,12 +133,12 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
-            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true)
+            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true, runtime_array_parameters = arrays)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             pp, EarthSciAST.rhs_program(pp), full.u0
         else
-            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true)
+            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, runtime_array_parameters = arrays)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
     catch e
@@ -131,7 +168,7 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock()
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), [w], ReentrantLock()
     )
 end
 
@@ -148,7 +185,7 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path)) has parameter $(s.name), which the model does not declare"))
             for s in EarthSciAST.parameters(d.prog)
     ]
-    return _with(d; perm, pidx)
+    return _with(d; perm, pidx, array_inputs = ArrayInputs(d.prog, pnames))
 end
 
 function _acquire(d::PlanDocument{P, W}) where {P, W}
@@ -191,7 +228,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end
-        EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), fs === nothing ? w.fs : fs)
+        EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
         return f(w.du)
     finally
         _release(d, w)
@@ -331,7 +368,7 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
                 for (slot, at, n) in sd.shifts, c in 0:(n - 1)
                     U[slot + c] = at + c <= length(p) ? p[at + c] : 0.0
                 end
-                EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), fs === nothing ? w.fs : fs)
+                EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
                 return f(w.du[sd.remap])
             finally
                 _release(d, w)
@@ -715,6 +752,19 @@ struct PlanProblem
     forcing::Union{Nothing, ForcingRuntime}
 end
 
+function increment_parameters(node, out = Set{String}())
+    for binding in get(node, "uses_increment", Any[])
+        union!(out, keys(binding["states"]))
+    end
+    for kind in ("sequence", "strang"), child in get(node, kind, Any[])
+        increment_parameters(child, out)
+    end
+    for kind in ("subcycle", "every")
+        haskey(node, kind) && increment_parameters(node[kind], out)
+    end
+    return out
+end
+
 """
     plan_problem(dir; cache = nothing) -> PlanProblem
 
@@ -744,6 +794,10 @@ function plan_problem(
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
+    inputs = increment_parameters(plan["schedule"])
+    arrays = !isempty(inputs)
+    arrays && haskey(plan, "checkpoint_schedule") &&
+        throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(plan["schedule"])
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
     function doc(op, kind)
@@ -754,12 +808,12 @@ function plan_problem(
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
         h = bytes2hex(sha256(read(path)))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
-        cache === nothing && return build_plan_document(path, op, tspan)
+        cache === nothing && return build_plan_document(path, op, tspan; arrays)
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
         # interval determine its build; a document another plan built is
         # reused, under this plan's path.
-        d = get!(() -> build_plan_document(path, op, tspan), cache, (h, tspan))
+        d = get!(() -> build_plan_document(path, op, tspan; arrays), cache, (arrays ? h * ":runtime_arrays" : h, tspan))
         return _with(d; path)
     end
     # An algebraic operator's first document is its residual document
@@ -797,6 +851,12 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
+    array_defaults = EarthSciAST.default_forcing_set(first_rhs.prog)
+    for (i, slot) in enumerate(EarthSciAST.forcing_slots(first_rhs.prog))
+        slot.kind === :array_parameter && slot.name in inputs || continue
+        append!(pnames, (increment_element(slot.name, j) for j in eachindex(array_defaults.bufs[i])))
+        append!(p, array_defaults.bufs[i])
+    end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
     F, mfile, mflat = nothing, nothing, nothing
@@ -813,6 +873,7 @@ function plan_problem(
         # before any data is read.
         shapes = forcing_shapes(mflat, plan["forcing"])
         for n in names, d in alldocs(n), s in EarthSciAST.forcing_slots(d.prog)
+            s.kind === :array_parameter && continue
             (s.name in readers && haskey(shapes, s.name)) || throw(
                 ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which no operator's forcing in the plan lists")
             )
@@ -858,7 +919,7 @@ function plan_problem(
         function bj(d, kind)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; json = d), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; json = d, arrays), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))

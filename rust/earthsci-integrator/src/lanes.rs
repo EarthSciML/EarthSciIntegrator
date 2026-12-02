@@ -40,6 +40,7 @@ struct LaneDoc {
     prog: Arc<Program>,
     /// Each parameter of the program, from the problem's `p` (§8.2).
     p_of: Vec<crate::planned::ParamSource>,
+    array_inputs: Arc<crate::planned::ArrayInputs>,
     /// `(u-block lane offset, source)` for every block of `u`, and of `aux`.
     u_fill: Vec<(usize, Source)>,
     aux_fill: Vec<(usize, Source)>,
@@ -113,6 +114,7 @@ impl LaneDoc {
             lanes,
             prog,
             p_of: doc.p_index.clone(),
+            array_inputs: doc.array_inputs.clone(),
             u_fill,
             aux_fill,
             pool: Mutex::new(Vec::new()),
@@ -178,21 +180,24 @@ impl LaneDoc {
         }
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let res = self.prog.forcing_set(timeline.at(t)).and_then(|fs| {
-            self.lanes
-                .eval_into(
-                    &s.u,
-                    &s.aux,
-                    &s.p,
-                    t,
-                    &fs,
-                    &s.cells[..d * nb],
-                    nb,
-                    &mut s.du,
-                    &mut s.ws,
-                )
-                .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
-        });
+        let res = self
+            .array_inputs
+            .forcing_set(&self.prog, timeline.at(t), p)
+            .and_then(|fs| {
+                self.lanes
+                    .eval_into(
+                        &s.u,
+                        &s.aux,
+                        &s.p,
+                        t,
+                        &fs,
+                        &s.cells[..d * nb],
+                        nb,
+                        &mut s.du,
+                        &mut s.ws,
+                    )
+                    .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+            });
         if res.is_ok() {
             g(&s.du, cap);
         }
@@ -611,7 +616,9 @@ impl LaneOps {
                 crate::planned::ParamSource::Fixed(v) => v,
             })
             .collect();
-        let fs = d.prog.forcing_set(self.timeline.at(t))?;
+        let fs = d
+            .array_inputs
+            .forcing_set(&d.prog, self.timeline.at(t), p)?;
         Ok(Request {
             ops: Arc::clone(self),
             doc,

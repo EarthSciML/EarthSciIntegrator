@@ -1039,7 +1039,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     info = node.info
     out = copy(u)
     if mode isa ForwardMode
-        p = _params(run, mode)
+        p = _params(run, ctx)
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
         o = run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id)
@@ -1052,12 +1052,12 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     z = rec.z
     if mode.trace !== nothing
         # The replay for the reverse pass: the tape's z, bit for bit (spec/adjoint.md §4.6).
-        push!(mode.trace, (:solve, node, rec, Float64.(u), Float64.(_params(run, mode)), ta))
+        push!(mode.trace, (:solve, node, rec, Float64.(u), Float64.(_params(run, ctx)), ta))
     elseif NEWTON_TIGHT[]
         # At perturbed inputs: the tape's active set held, the free rows
         # converged to roundoff (spec/adjoint.md §4.6, §7.2; D127).
         held, up = held_set(info, rec.active)
-        pp, _ = recorded_scaling(node.method, rec.recover, run.prob.pnames, Float64.(_params(run, mode)))
+        pp, _ = recorded_scaling(node.method, rec.recover, run.prob.pnames, Float64.(_params(run, ctx)))
         z = replay_held(node.ops, info, u, rec.z, pp, ta, held, up)
     end
     out[info.dofs] = z
@@ -1120,7 +1120,7 @@ the run with `InitialFailure`.
 """
 function dae_initialize(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64)
     d = node.dae
-    p = _params(run, ctx.mode)
+    p = _params(run, ctx)
     uf = Float64.(u)
     z0 = uf[d.info.dofs]
     o = run_solve(d.ops, d.info, uf, p, ta, d.init, z0, run.u0[d.info.dofs], run.prob.pnames; id = node.id)
