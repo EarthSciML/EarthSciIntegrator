@@ -39,32 +39,49 @@ struct ArrayInputs
 end
 ArrayInputs() = ArrayInputs(Tuple{Int, UnitRange{Int}}[], Ref{Union{Nothing, Tuple{UInt64, EarthSciAST.ForcingSet}}}(nothing), ReentrantLock())
 
+"""A scoped leaf's array parameters are fixed across all its units and stages."""
+struct ScopedArrayInputs
+    sets::Dict{UInt64, EarthSciAST.ForcingSet}
+    lock::ReentrantLock
+end
+ScopedArrayInputs() = ScopedArrayInputs(Dict{UInt64, EarthSciAST.ForcingSet}(), ReentrantLock())
+
 function ArrayInputs(prog, pnames)
     inputs = ArrayInputs()
     for (i, slot) in enumerate(EarthSciAST.forcing_slots(prog))
         slot.kind === :array_parameter || continue
-        start = findfirst(==(increment_element(slot.name, 1)), pnames)
-        start === nothing && continue
-        push!(inputs.slots, (i, start:(start + prod(slot.shape) - 1)))
+        r = increment_range(pnames, slot.name, prod(slot.shape))
+        r === nothing && continue
+        push!(inputs.slots, (i, r))
     end
     return inputs
 end
 
 function with_array_inputs(inputs::ArrayInputs, fs, p)
     isempty(inputs.slots) && return fs
+    scope = get(task_local_storage(), :esi_scoped_array_inputs, nothing)
+    if scope !== nothing
+        return lock(scope.lock) do
+            get!(() -> fill_array_inputs(inputs, fs, p), scope.sets, fs.epoch)
+        end
+    end
     return lock(inputs.lock) do
         cached = inputs.cache[]
         if cached !== nothing && cached[1] == fs.epoch &&
                 all(((i, r),) -> isequal(cached[2].bufs[i], view(p, r)), inputs.slots)
             return cached[2]
         end
-        filled = fs
-        for (i, r) in inputs.slots
-            filled = EarthSciAST.replace_forcing(filled, i, p[r])
-        end
+        filled = fill_array_inputs(inputs, fs, p)
         inputs.cache[] = (fs.epoch, filled)
         return filled
     end
+end
+
+function fill_array_inputs(inputs, fs, p)
+    for (i, r) in inputs.slots
+        fs = EarthSciAST.replace_forcing(fs, i, p[r])
+    end
+    return fs
 end
 
 """

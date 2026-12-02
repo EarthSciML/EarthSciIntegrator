@@ -15,7 +15,7 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
-use crate::config::{increment_element, Node, RunConfig};
+use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing, StepScope,
 };
@@ -34,6 +34,7 @@ use earthsci_integrator_planner::numeric::{
 };
 use earthsci_integrator_solvers::linalg::ColumnVar;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
@@ -200,6 +201,28 @@ pub(crate) struct ArrayInputs {
     cache: Mutex<Option<(u64, ForcingSet)>>,
 }
 
+/// A scoped leaf's array parameters are fixed across all its units and stages.
+#[derive(Clone, Default)]
+pub(crate) struct ScopedArrayInputs(Arc<Mutex<HashMap<u64, ForcingSet>>>);
+
+thread_local! {
+    static SCOPED_ARRAY_INPUTS: RefCell<Option<ScopedArrayInputs>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ArrayInputGuard(Option<ScopedArrayInputs>);
+
+impl ScopedArrayInputs {
+    pub(crate) fn enter(&self) -> ArrayInputGuard {
+        ArrayInputGuard(SCOPED_ARRAY_INPUTS.with(|scope| scope.replace(Some(self.clone()))))
+    }
+}
+
+impl Drop for ArrayInputGuard {
+    fn drop(&mut self) {
+        SCOPED_ARRAY_INPUTS.with(|scope| scope.replace(self.0.take()));
+    }
+}
+
 impl ArrayInputs {
     fn new(prog: &RhsProgram, params: &[String]) -> Self {
         let slots = prog
@@ -210,10 +233,7 @@ impl ArrayInputs {
                 if slot.kind != SlotKind::ArrayParameter {
                     return None;
                 }
-                let start = params
-                    .iter()
-                    .position(|name| name == &increment_element(&slot.name, 0))?;
-                Some((i, start..start + slot.len()))
+                Some((i, increment_range(params, &slot.name, slot.len())?))
             })
             .collect();
         Self {
@@ -232,6 +252,16 @@ impl ArrayInputs {
         if self.slots.is_empty() {
             return Ok(base);
         }
+        if let Some(scope) = SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().clone()) {
+            let mut sets = scope.0.lock().expect("scoped array inputs");
+            let epoch = base.epoch();
+            if let Some(fs) = sets.get(&epoch) {
+                return Ok(fs.clone());
+            }
+            let fs = self.fill(base, p)?;
+            sets.insert(epoch, fs.clone());
+            return Ok(fs);
+        }
         let mut cache = self.cache.lock().expect("array inputs");
         if let Some((epoch, fs)) = &*cache {
             if *epoch == base.epoch()
@@ -246,13 +276,17 @@ impl ArrayInputs {
             }
         }
         let epoch = base.epoch();
-        let mut fs = base;
+        let fs = self.fill(base, p)?;
+        *cache = Some((epoch, fs.clone()));
+        Ok(fs)
+    }
+
+    fn fill(&self, mut fs: ForcingSet, p: &[f64]) -> Result<ForcingSet, String> {
         for (slot, r) in &self.slots {
             fs = fs
                 .replace(*slot, Arc::from(&p[r.clone()]))
                 .map_err(|e| e.to_string())?;
         }
-        *cache = Some((epoch, fs.clone()));
         Ok(fs)
     }
 }
@@ -1483,11 +1517,19 @@ fn load_plan_from<T: Scalar>(
                         None if frozen_names.contains(&pn) => (0..n)
                             .map(|e| Some(crate::algebraic::Bound::Obs(pn.to_string(), e)))
                             .collect(),
-                        None => crate::algebraic::array_default(&doc, pn, &ext)
-                            .map_err(|e| refuse(&b.name, &b.rhs_path, e))?
-                            .into_iter()
-                            .map(|x| Some(crate::algebraic::Bound::Const(x)))
-                            .collect(),
+                        None => {
+                            if let Some(range) = increment_range(&m.params, pn, n) {
+                                range
+                                    .map(|i| Some(crate::algebraic::Bound::Param(i)))
+                                    .collect()
+                            } else {
+                                crate::algebraic::array_default(&doc, pn, &ext)
+                                    .map_err(|e| refuse(&b.name, &b.rhs_path, e))?
+                                    .into_iter()
+                                    .map(|x| Some(crate::algebraic::Bound::Const(x)))
+                                    .collect()
+                            }
+                        }
                     }
                 };
                 dest.extend(src);

@@ -115,7 +115,7 @@ end
 """
 The scale of each unknown DOF of `info` under method `m` (spec/methods.md
 §15.1, D125): 1 where `scale` names no unknown, else a number, a parameter,
-an array parameter's default, or a frozen observed (scalar or one per
+an array parameter, or a frozen observed (scalar or one per
 element). A scale that is not positive and finite fails the invocation.
 """
 function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
@@ -139,7 +139,8 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
                 o = obs[name]
                 length(o) == 1 ? fill(o[1], n) : o
             else
-                array_default(info.doc, name, info.extents[z], id)
+                r = increment_range(pnames, name, n)
+                r === nothing ? array_default(info.doc, name, info.extents[z], id) : view(p, r)
             end
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
@@ -185,9 +186,15 @@ function algebraic_info(name, entry, L::DofLayout, pnames::Vector{String}, docjs
                 i = findfirst(==(pn), pnames)
                 # A state-free observed bound reads the frozen residual
                 # document once per invocation (D125).
-                i !== nothing ? fill((:param, i), n) :
-                    pn in frozen ? [(:obs, pn, e) for e in 1:n] :
-                    [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)]
+                if i !== nothing
+                    fill((:param, i), n)
+                elseif pn in frozen
+                    [(:obs, pn, e) for e in 1:n]
+                else
+                    r = increment_range(pnames, pn, n)
+                    r === nothing ? [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)] :
+                        [(:param, j) for j in r]
+                end
             end
             dest[(k + 1):(k + n)] = src
         end

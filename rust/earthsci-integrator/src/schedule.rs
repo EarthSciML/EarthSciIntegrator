@@ -6,7 +6,7 @@
 //! (controller off), which the adjoint and the frozen-tape finite
 //! differences use.
 
-use crate::algebraic::{run_solve, DaeSpec, Residual, SolveMethod, SolveSpec};
+use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
@@ -117,6 +117,14 @@ impl SequenceIncrements {
                 SNode::Map { idx, .. } => &schedule.maps[*idx].binds[..],
                 _ => &[],
             };
+            let recover: &[Recover] = match &children[i] {
+                SNode::Solve { idx, .. } => &schedule.solves[*idx].method.recover,
+                SNode::Leaf { idx, .. } => schedule.leaves[*idx]
+                    .dae
+                    .as_ref()
+                    .map_or(&[], |d| d.init.recover.as_slice()),
+                _ => &[],
+            };
             let mut used = BTreeSet::new();
             for binding in bindings {
                 let source = children[..i]
@@ -132,6 +140,13 @@ impl SequenceIncrements {
                     return Err(invalid("needs at least one state".into()));
                 }
                 for (parameter, state) in &binding.states {
+                    if recover.iter().any(|action| {
+                        matches!(action, Recover::ScaleParam { param, .. } if param == parameter)
+                    }) {
+                        return Err(invalid(format!(
+                            "cannot bind {parameter}, which recover scales"
+                        )));
+                    }
                     let dofs: Vec<_> = problem
                         .variables
                         .iter()

@@ -258,6 +258,19 @@ end
 
 increment_element(name, i) = "$name[$i]"
 
+recovery_scales(actions, name) = any(a -> a isa AbstractDict && get(a, "scale_param", nothing) == name, actions)
+
+"""The contiguous runtime slots of an increment-bound array."""
+function increment_range(names, name, n)
+    n > 0 || return nothing
+    start = findfirst(==(increment_element(name, 1)), names)
+    start === nothing && return nothing
+    stop = start + n - 1
+    get(names, stop, nothing) == increment_element(name, n) || return nothing
+    get(names, stop + 1, nothing) == increment_element(name, n + 1) && return nothing
+    return start:stop
+end
+
 function sequence_increments(specs, children, prob)
     any(s -> haskey(s, "uses_increment"), specs) || return nothing
     capture = [Int[] for _ in children]
@@ -270,6 +283,11 @@ function sequence_increments(specs, children, prob)
         invalid(detail) = ConfigError("node $(child.id): uses_increment $detail")
         (bindings isa AbstractVector && !isempty(bindings)) || throw(invalid("needs at least one binding"))
         bound = child isa Union{LeafNode, MapNode} ? first.(child.bindings) : Int[]
+        method = if child isa SolveNode
+            child.method
+        elseif child isa LeafNode && child.dae !== nothing
+            child.dae.init
+        end
         used = Set{String}()
         for b in bindings
             source = findfirst(c -> c.id == b["from"], view(children, 1:(i - 1)))
@@ -277,6 +295,8 @@ function sequence_increments(specs, children, prob)
             states = b["states"]
             (states isa AbstractDict && !isempty(states)) || throw(invalid("needs at least one state"))
             for (param, state) in states
+                method !== nothing && recovery_scales(method.recover, param) &&
+                    throw(invalid("cannot bind $param, which recover scales"))
                 dofs = variable_dofs(prob, state)
                 scalar = get(pindex, param, nothing)
                 params = scalar === nothing ?

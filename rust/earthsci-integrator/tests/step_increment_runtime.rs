@@ -1,3 +1,4 @@
+use earthsci_integrator::algebraic::SolveMethod;
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -139,4 +140,63 @@ fn cell_scoped_leaf_uses_the_increment_in_its_rhs() {
             assert_eq!(output[dofs["Box.count"][i]], count[i]);
         }
     }
+}
+
+#[test]
+fn solve_uses_increment_bounds_and_scales_and_refuses_rescaling() {
+    let input: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/conformance/plans/fixtures/step_increment/solve-input.json"
+    )))
+    .unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("step_increment_solve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("case.json");
+    let write = |path: &Path, value: &Value| {
+        std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    write(&dir.join("model.esm"), &input["model"]);
+    let mut config = input["config"].clone();
+    write(&path, &config);
+    let planned = plan(&path, &Options::default(), &AstDiffBands).unwrap();
+    planned.write(&dir).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let dofs = lp.state_dofs["Box.z"].clone();
+    let method =
+        SolveMethod::from_json(&config["schedule"]["sequence"][2]["method"], "box").unwrap();
+    let mut p = lp.problem.p.clone();
+    for (i, name) in lp.problem.param_names.iter().enumerate() {
+        match name.as_str() {
+            "Box.cap[1]" => p[i] = 0.25,
+            "Box.cap[2]" => p[i] = 0.5,
+            _ => {}
+        }
+    }
+    let scale = lp.problem.algebraic["box"]
+        .scale(
+            &method,
+            &p,
+            &lp.problem.param_names,
+            &Default::default(),
+            "box",
+        )
+        .unwrap();
+    assert_eq!(scale, [0.25, 0.5]);
+
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let u = &run.outputs.last().unwrap().1;
+    assert_eq!([u[dofs[0]], u[dofs[1]]], [0.25, 0.5]);
+
+    config["schedule"]["sequence"][2]["method"]["recover"] =
+        json!([{"scale_param": "Box.factor", "by": 2}]);
+    write(&path, &config);
+    let Err(PlanError::Refused(r)) = plan(&path, &Options::default(), &AstDiffBands) else {
+        panic!("the planner accepted recovery that scales an increment")
+    };
+    assert_eq!(r.code, "increment_binding_invalid");
+    assert_eq!(
+        r.pointer,
+        "/schedule/sequence/2/uses_increment/1/states/Box.factor"
+    );
 }

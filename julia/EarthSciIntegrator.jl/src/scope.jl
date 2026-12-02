@@ -1058,12 +1058,15 @@ function scoped_forward(
     templates = Dict{Int, Any}()
     tlock = ReentrantLock()
     template(m) = lock(() -> get!(() -> first(unit_leaf(leaf, s, m, lanes)), templates, m), tlock)
+    array_inputs = ScopedArrayInputs()
     function work(k)
         held = Dict{Int, Any}()
         b = batchers[div(k - 1, per) + 1]
         batch = b === nothing ? nothing : (b, (k - 1) % per + 1)
         try
-            _work(held, batch)
+            task_local_storage(:esi_scoped_array_inputs, array_inputs) do
+                _work(held, batch)
+            end
         finally
             b === nothing || leave!(b)
         end

@@ -448,6 +448,20 @@ pub(crate) fn increment_element(name: &str, i: usize) -> String {
     format!("{name}[{}]", i + 1)
 }
 
+/// The contiguous runtime slots of an increment-bound array.
+pub(crate) fn increment_range(
+    names: &[String],
+    name: &str,
+    len: usize,
+) -> Option<std::ops::Range<usize>> {
+    let first = increment_element(name, 0);
+    let start = names.iter().position(|n| n == &first)?;
+    let end = start + len;
+    let last = increment_element(name, len.checked_sub(1)?);
+    let next = increment_element(name, len);
+    (names.get(end - 1) == Some(&last) && names.get(end) != Some(&next)).then_some(start..end)
+}
+
 /// Parses a duration (§2.2): positive seconds, or `"<number> <unit>"`.
 /// Parameter names are refused (the toy problems have none in seconds).
 pub fn parse_duration(v: &Value) -> Result<f64, Error> {

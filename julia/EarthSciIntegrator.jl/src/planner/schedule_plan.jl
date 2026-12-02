@@ -411,6 +411,8 @@ end
 function check_increments(ctx, n::SNode, earlier = SNode[])
     seen = Set{String}()
     m = ctx.model
+    method = get(n.spec, n.kind == "solve" ? "method" : "initialize", Dict())
+    recover = get(method, "recover", Any[])
     for (i, binding) in enumerate(get(n.spec, "uses_increment", Any[]))
         at = nptr(n, "uses_increment", i - 1)
         from = binding["from"]
@@ -436,6 +438,9 @@ function check_increments(ctx, n::SNode, earlier = SNode[])
             ) && refuse(
                 "increment_binding_invalid", loc,
                 "increment $state needs a parameter $param with the same shape and no other binding in this node"
+            )
+            recovery_scales(recover, param) && refuse(
+                "increment_binding_invalid", loc, "recover cannot scale the increment-bound parameter $param"
             )
             push!(seen, param)
         end

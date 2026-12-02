@@ -95,3 +95,37 @@ end
         end
     end
 end
+
+@testset "A solve reads increment bounds and scales and refuses rescaling" begin
+    ESI = EarthSciIntegrator
+    input = JSON.parsefile(joinpath(PFIX, "step_increment", "solve-input.json"))
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(input["model"]))
+        config = input["config"]
+        path = joinpath(dir, "case.json")
+        write(path, JSON.json(config))
+        ESI.write_plan(ESI.plan(path), dir)
+        run, pp = ESI.build_plan_run(dir; saveat = [1.0])
+        method = ESI.SolveMethod(config["schedule"]["sequence"][3]["method"], "box")
+        p = copy(run.p)
+        for (j, v) in enumerate((0.25, 0.5))
+            p[findfirst(==("Box.cap[$j]"), run.prob.pnames)] = v
+        end
+        scale = ESI.scale_values(run.prob.algebraic["box"], method, p, run.prob.pnames, Dict(), "box")
+        @test scale == [0.25, 0.5]
+
+        ESI.forward!(run)
+        @test run.retcode == "Success"
+        @test run.outputs[end][2][ESI.layout_dofs(pp, ["Box.z"])] == [0.25, 0.5]
+
+        config["schedule"]["sequence"][3]["method"]["recover"] = [Dict("scale_param" => "Box.factor", "by" => 2)]
+        write(path, JSON.json(config))
+        try
+            ESI.plan(path)
+            @test false
+        catch error
+            error isa ESI.PlannerRefusal || rethrow()
+            @test (error.code, error.at) == ("increment_binding_invalid", "/schedule/sequence/2/uses_increment/1/states/Box.factor")
+        end
+    end
+end
