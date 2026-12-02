@@ -38,10 +38,11 @@
 // Index loops mirror the elimination and stage formulas.
 #![allow(clippy::needless_range_loop)]
 
-use crate::linalg::{LinearSolver, LinsolveKind, MatrixStorage, Structure};
+use crate::linalg::{BandedLu, ColumnLayout, LinearSolver, LinsolveKind, MatrixStorage, Structure};
 use crate::scalar::Scalar;
 use crate::tableau::{DCoefficients, ErrorEstimate, Family, Form, Tableau};
 use crate::{NormFn, RhsFn};
+use std::sync::Arc;
 
 /// The step form and its coefficients.
 #[derive(Debug, Clone)]
@@ -205,8 +206,27 @@ impl Rosenbrock {
         structure: Structure,
         linsolve: LinsolveKind,
     ) -> Result<RosWork<T>, String> {
+        let lu = LinearSolver::new(linsolve, structure, n)?;
+        Ok(self.workspace_with_matrices(n, MatrixStorage::zeros(structure, n), lu))
+    }
+
+    /// A workspace for a banded solve with a possibly mixed column layout.
+    pub fn banded_workspace<T: Scalar>(&self, layout: Arc<ColumnLayout>) -> RosWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::banded(layout.clone()),
+            LinearSolver::Banded(BandedLu::with_layout(layout)),
+        )
+    }
+
+    fn workspace_with_matrices<T: Scalar>(
+        &self,
+        n: usize,
+        jac: MatrixStorage<T>,
+        lu: LinearSolver<T>,
+    ) -> RosWork<T> {
         let s = self.stages;
-        Ok(RosWork {
+        RosWork {
             y: vec![vec![T::zero(); n]; s],
             k: vec![vec![T::zero(); n]; s],
             fs: vec![T::zero(); n],
@@ -214,16 +234,16 @@ impl Rosenbrock {
             f1: vec![T::zero(); n],
             r: vec![T::zero(); n],
             ft: vec![T::zero(); n],
-            jac: MatrixStorage::zeros(structure.clone(), n),
-            w: MatrixStorage::zeros(structure.clone(), n),
-            lu: LinearSolver::new(linsolve, structure, n)?,
+            w: jac.clone(),
+            jac,
+            lu,
             unew: vec![T::zero(); n],
             fend: vec![T::zero(); n],
             has_fend: false,
             e: vec![0.0; n],
             nf: 0,
             mass: None,
-        })
+        }
     }
 
     /// Forms `J(u_n, t_n)` with `jac` and factors `σI − J` with

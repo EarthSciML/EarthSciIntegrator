@@ -309,7 +309,7 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
 end
 
 """
-    bind_leaf(ops, prob, id; nown) -> nothing or (ops′, LeafState)
+    bind_leaf(ops, prob, id; nown, jac_indices) -> nothing or (ops′, LeafState)
 
 A leaf's operators bound to the leaf's own state, the union of their
 `writes` (spec/operator-interface.md §1, §8.2): planned operators by
@@ -318,8 +318,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id; nown = length(ops))
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -689,27 +689,6 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         end
         lk == "coupled" && throw(UnsupportedError("leaf $id: frozen on a coupled node is not implemented"))
     end
-    nleaf = length(ops)
-    append!(ops, AbstractOperator[prob.operators[n] for n in fnames])
-    # A leaf's operators are bound to the leaf's own state, the union of their
-    # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
-    # included (D145), unless that is the whole state (`bind_leaf` returns
-    # nothing).
-    bound = bind_leaf(ops, prob, id; nown = nleaf)
-    leafstate = bound === nothing ? nothing : bound[2]
-    bound === nothing || (ops = bound[1])
-    frozen_ops = ops[(nleaf + 1):end]
-    ops = ops[1:nleaf]
-    opof = Dict{String, AbstractOperator}(zip(names, ops))
-    N = leafstate === nothing ? prob.N : length(leafstate.dofs)
-    # Model DOFs (of variables a run config names) as the leaf's own. A DOF
-    # the leaf does not advance is a constant of the leaf (§1): a tolerance
-    # or bound on it means nothing here, and is dropped, as one shared by
-    # every leaf of a schedule names states other leaves advance.
-    function leafdofs(d)
-        leafstate === nothing && return d
-        return Int[leafstate.loc[j] for j in d if leafstate.loc[j] > 0]
-    end
     alg = String(get(spec, "alg", "auto"))
     alg == "auto" && throw(UnsupportedError("alg \"auto\" (leaf $id) needs the planner's strategy rules (M2)"))
     haskey(TABLEAUS, alg) || throw(ConfigError("unknown alg '$alg' on leaf $id"))
@@ -734,7 +713,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         theta = Float64(th)
         0 <= theta <= 1 || throw(ConfigError("leaf $id: theta = $theta is outside [0, 1]"))
     end
-    imex = nothing
+    impl = expl = nothing
     if tab.family === :imex
         haskey(spec, "imex") || throw(ConfigError("leaf $id: IMEXEuler needs the leaf option imex (spec/run-config.md §4.5)"))
         spec["imex"] isa AbstractDict || throw(ConfigError("leaf $id: imex must be an object with implicit and explicit parts"))
@@ -764,6 +743,37 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
             count(==(n), vcat(impl, expl)) == 1 ||
                 throw(ConfigError("leaf $id: imex puts operator '$n' in $(count(==(n), vcat(impl, expl))) parts; every term must be in exactly one"))
         end
+    end
+    jac_indices = if impl !== nothing
+        findall(in(impl), names)
+    elseif tab.family === :theta && iszero(theta)
+        Int[]
+    else
+        eachindex(names)
+    end
+    nleaf = length(ops)
+    append!(ops, AbstractOperator[prob.operators[n] for n in fnames])
+    # A leaf's operators are bound to the leaf's own state, the union of their
+    # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
+    # included (D145), unless that is the whole state (`bind_leaf` returns
+    # nothing).
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices)
+    leafstate = bound === nothing ? nothing : bound[2]
+    bound === nothing || (ops = bound[1])
+    frozen_ops = ops[(nleaf + 1):end]
+    ops = ops[1:nleaf]
+    opof = Dict{String, AbstractOperator}(zip(names, ops))
+    N = leafstate === nothing ? prob.N : length(leafstate.dofs)
+    # Model DOFs (of variables a run config names) as the leaf's own. A DOF
+    # the leaf does not advance is a constant of the leaf (§1): a tolerance
+    # or bound on it means nothing here, and is dropped, as one shared by
+    # every leaf of a schedule names states other leaves advance.
+    function leafdofs(d)
+        leafstate === nothing && return d
+        return Int[leafstate.loc[j] for j in d if leafstate.loc[j] > 0]
+    end
+    imex = nothing
+    if impl !== nothing
         # Each part sums its operators in the leaf's declared order.
         opsI = OperatorSum([opof[n] for n in names if n in impl])
         opsE = isempty(expl) ? nothing : OperatorSum([opof[n] for n in names if n in expl])
@@ -802,17 +812,12 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         jacobian in ("auto", "symbolic") ||
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
         linsolve = parse_linsolve(get(spec, "linsolve", nothing), structure(opsum), id)
-        # operator-interface.md §3: `jac` from the operators whose Jacobian the method
-        # forms (all of them, except IMEX Euler's explicit part and every operator of
-        # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
-        # The frozen sum is a constant of the step, so its Jacobian is zero
-        # and no method differentiates it (D145).
-        jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : filter(op -> !(op isa FrozenTendency), ops)
+        # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
+        # sum (operator-interface.md §3, D145).
+        jac_ops = ops[jac_indices]
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops
-                # The frozen sum's Jacobian is zero: it adds nothing to W (D145).
-                op isa FrozenTendency && continue
                 c = op isa LeafOperator ? op.op.class : ""
                 c in ("pointwise", "column") || throw(
                     ConfigError("leaf $id: linsolve banded factors columns, and operator '$(opname(op))' (locality $(isempty(c) ? "unknown" : c)) is differentiated by $alg (operator-interface.md §8.3)")
