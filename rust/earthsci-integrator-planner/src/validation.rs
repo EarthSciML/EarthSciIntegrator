@@ -408,7 +408,7 @@ pub(crate) fn band_model_with(
                 "cannot be checked against"
             };
             return Err(format!(
-                "J[{}, {}]: bands give {:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e})",
+                "J[{}, {}]: bands give {:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e})",
                 names[r],
                 names[c],
                 jb.get(&(r, c)).copied().unwrap_or(0.0),
