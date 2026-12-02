@@ -578,7 +578,16 @@ function samples!(b::DiffBackend, ctx)
     b.samples === nothing || return b.samples
     u0 = initial_state!(b, ctx)
     scales = get(ctx.config, "sampling_scale", Dict{String, Any}())     # D152
-    return b.samples = sampled_states(u0, ctx.time; base = sampling_base(u0, layout!(b, ctx), scales))
+    L = layout!(b, ctx)
+    samples = sampled_states(u0, ctx.time; base = sampling_base(u0, L, scales))
+    for (t, u) in samples
+        i = findfirst(x -> !isfinite(x), u)
+        i === nothing || refuse(
+            "validation_band_model_failed", "/model",
+            "sampled state $(L.names[i]) at t = $t is non-finite ($(u[i]))"
+        )
+    end
+    return b.samples = samples
 end
 
 """
@@ -1006,6 +1015,10 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
             rng = entry_range(P, r)
             Mr = 0.0
             for i in rng
+                isfinite(JI[i]) || refuse(
+                    "validation_band_model_failed", "/model",
+                    "operator $(op.name) at t = $t: ForwardDiff's Jacobian entry ($(L.names[r]), $(L.names[P.cols[i]])) is non-finite ($(JI[i]))"
+                )
                 Mr = max(Mr, abs(JB[i]), abs(JI[i]))
             end
             for i in rng

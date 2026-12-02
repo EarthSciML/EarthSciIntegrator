@@ -268,6 +268,18 @@ impl<'a> Numbers<'a> {
                 self.interval.end,
             )
             .map_err(internal)?;
+            for sample in &samples {
+                if let Some(i) = sample.u.iter().position(|x| !x.is_finite()) {
+                    return Err(refuse(
+                        codes::VALIDATION_BAND_MODEL_FAILED,
+                        "/model",
+                        format!(
+                            "sampled state {} at t = {} is non-finite ({})",
+                            self.names[i], sample.t, sample.u[i]
+                        ),
+                    ));
+                }
+            }
             self.states = Some((base, samples));
         }
         Ok(self.states.as_ref().expect("set above"))

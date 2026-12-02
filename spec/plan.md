@@ -310,6 +310,8 @@ r = (z >> 11) * 2^-53
 
 with wrapping 64-bit arithmetic and `>>` a logical shift. Check values: $r_{1,0}$ = 0.766301757339086, $r_{1,1}$ = 0.12603102042098713, $r_{2,0}$ = 0.905065227878185, $r_{3,2}$ = 0.03750424614895098. Every operation is exact or correctly rounded binary64, so both languages produce the same bits given the same $u_0$. Forcing check values: $r_{4,0}$ = 0.5689035232967019, $r_{4,1}$ = 0.4280676132950757, $r_{5,0}$ = 0.7116989708490432, $r_{6,2}$ = 0.7714896152704298.
 
+A non-finite sampled state component is refused with `validation_band_model_failed` at `/model` before the planner uses the sample.
+
 The sampled forcing values check an identity (`band_model`) that holds at any finite input; they are not physical values and say nothing about a run's regime. That is why stiffness rule 4 does not use them (§5.5.2). The planner reads no data file, so a plan, its goldens and its checks are the same whatever data exists, and both planners compute the same values.
 
 #### 5.5.2 Stiffness
@@ -625,7 +627,7 @@ The checks run in a different order, which decides the refusal when several woul
 
 ### 8.2 The independent Jacobian
 
-Each planner validates on its own, in production and in conformance runs alike, on the full grid (D8, D76; §8.3 records how this could change at scale). $M_r$ below is the largest magnitude in row $r$ of either Jacobian.
+Each planner validates on its own, in production and in conformance runs alike, on the full grid (D8, D76; §8.3 records how this could change at scale). $M_r$ below is the largest finite magnitude in row $r$ of either Jacobian. An unusable numerical comparison cannot pass: differences and tolerances must be finite. Julia refuses a non-finite ForwardDiff entry. Rust refuses if the full step does not produce two finite perturbations that differ from the sample, and skips unusable fallback steps.
 
 The **band pattern** is the set of distinct (row, column) DOF pairs of the operator's band points (the structural key set of the band-value files below). Both languages group its columns by one **colouring**: the columns $c = 0, 1, \ldots, N - 1$ in canonical order, each taking the lowest colour $k \ge 0$ that no earlier column sharing a pattern row with it has taken (greedy, Curtis, Powell and Reid); a column in no pattern entry takes colour 0. So no row has two pattern columns of one colour, and both planners give every column the same colour. A block-diagonal operator needs one colour per species, a stencil one per species per footprint offset: reseact's chemistry operator needs 11 colours and its transport operator 380, for 85,176 columns each.
 
