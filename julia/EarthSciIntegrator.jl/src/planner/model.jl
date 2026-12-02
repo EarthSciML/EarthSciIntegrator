@@ -211,7 +211,7 @@ function reaction_system_paths(file::EarthSciAST.EsmFile)
 end
 
 """
-    with_guess_starts(flat, solved) -> FlattenedSystem
+    with_guess_starts(flat, solved, file) -> FlattenedSystem
 
 `flat` with a starting value for each solved unknown (§4) that no `field_ics`
 entry starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
@@ -222,7 +222,7 @@ Kelvin's `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the
 derived documents carry only `field_ics`, so without it the unknown would
 have no starting value. `flat` itself when there is none to add.
 """
-function with_guess_starts(flat::EarthSciAST.FlattenedSystem, solved)
+function with_guess_starts(flat::EarthSciAST.FlattenedSystem, solved, file::EarthSciAST.EsmFile)
     started = Set{String}(String(x) for (x, _) in flat.field_ics)
     add = Pair{String, ASTExpr}[]
     for z in sort!(collect(String, solved))
@@ -232,6 +232,18 @@ function with_guess_starts(flat::EarthSciAST.FlattenedSystem, solved)
         push!(add, z => (g isa IntExpr ? NumExpr(Float64(g.value)) : g isa ASTExpr ? g : NumExpr(Float64(g))))
     end
     isempty(add) && return flat
+    if Base.pkgversion(EarthSciAST) == v"0.17.0" && !isempty(file.coupling)
+        # EarthSciAST 0.17.0 skips guesses when applying coupling substitutions
+        # (EarthSciAST#846). Use the same transforms and order as flatten.
+        renames = flat.metadata.merged_variable_renames
+        map!(p -> first(p) => EarthSciAST._rename_variables(last(p), renames), add, add)
+        for entry in EarthSciAST.expand_coupling_imports(file)
+            entry isa EarthSciAST.CouplingVariableMap || continue
+            entry.transform isa ASTExpr && continue
+            rewrite = EarthSciAST._variable_map_rewrite(EarthSciAST._retarget_pending_entry(entry, renames))
+            map!(p -> first(p) => rewrite(last(p)), add, add)
+        end
+    end
     return EarthSciAST.FlattenedSystem(flat; field_ics = vcat(flat.field_ics, add))
 end
 
@@ -261,7 +273,7 @@ function plan_model(inp::PlanInputs)
     end
     differentiated = Set(x[2] for x in state_eqs)
     solved = solved_unknowns(flat, inp.contributions, observed_defs)
-    flat = with_guess_starts(flat, solved)
+    flat = with_guess_starts(flat, solved, inp.file)
     states = [k for k in keys(flat.state_variables) if k in differentiated || k in solved]
     shapes = Dict{String, Vector{String}}()
     for dict in (flat.state_variables, flat.parameters, flat.observed_variables), (k, v) in dict

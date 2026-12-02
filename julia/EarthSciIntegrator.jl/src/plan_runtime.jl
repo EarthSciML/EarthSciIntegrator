@@ -1040,15 +1040,14 @@ function plan_problem(
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
-    # §8.4.5: when an `ic` equation of the plan's model reads a data-fed
-    # parameter, the run starts from EarthSciAST's initial state with the
-    # model's providers, not from the derived documents' (bound to defaults).
-    # It is built from the first operator's derived document, which holds
-    # the model's `ic` equations and builds where the model's own implicit
-    # equations may not (D140).
-    if mflat !== nothing && ic_reads(mflat, Set(keys(plan["forcing"])))
-        n1 = first(names)
-        u0 = data_initial_state(EarthSciAST.load_path(joinpath(dir, "derived/$n1.$(first_kind(n1)).esm")), F, tspan, L)
+    # §8.4.5: use the first operator's derived document to detect and
+    # evaluate initial conditions that read data. It also holds the
+    # solved-unknown guesses promoted by the planner (D167).
+    if F !== nothing
+        initial_file = EarthSciAST.load_path(first_rhs.path)
+        if ic_reads(EarthSciAST.flatten(initial_file), Set(keys(plan["forcing"])))
+            u0 = data_initial_state(initial_file, F, tspan, L)
+        end
     end
     algebraic = Dict{String, Any}()
     for n in names

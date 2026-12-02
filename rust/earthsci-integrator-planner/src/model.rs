@@ -7,7 +7,9 @@ use crate::derived::JACOBIAN_MODEL;
 use crate::error::{codes, refuse, PlanError, Result};
 use crate::operator_refs::OperatorRefs;
 use crate::runconfig::RunConfig;
-use earthsci_ast::{EsmFile, Expr, FlattenedSystem};
+use earthsci_ast::{
+    CouplingEntry, EsmFile, Expr, ExpressionNode, FlattenedSystem, VariableMapTransform,
+};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -742,7 +744,8 @@ fn read_loaded(
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
-    let starts = guess_starts(&info.flat, &info.solved);
+    let mut starts = guess_starts(&info.flat, &info.solved);
+    rewrite_mapped_guesses(&info.file, &info.flat, &mut starts)?;
     info.flat.field_ics.extend(starts);
     for z in info.solved.clone() {
         if !info.states.contains(&z) {
@@ -891,6 +894,79 @@ pub fn guess_starts(flat: &FlattenedSystem, solved: &BTreeSet<String>) -> Vec<(S
             Some((z.clone(), g))
         })
         .collect()
+}
+
+/// EarthSciAST 0.17.0 applies named variable maps to equations but skips
+/// guesses (EarthSciAST#846). Replay those substitutions in coupling order
+/// before a guess becomes an initial condition. Expression transforms
+/// retain the target's name as an observed and need no substitution.
+fn rewrite_mapped_guesses(
+    file: &EsmFile,
+    flat: &FlattenedSystem,
+    starts: &mut [(String, Expr)],
+) -> Result<()> {
+    if earthsci_ast::LIBRARY_VERSION != "0.17.0"
+        || starts.is_empty()
+        || flat.metadata.bound_inputs.is_empty()
+    {
+        return Ok(());
+    }
+    let coupling = earthsci_ast::expand_coupling_imports(file, &Default::default())
+        .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
+    let merged = &flat.metadata.merged_variable_renames;
+    for entry in coupling.iter().flatten() {
+        let CouplingEntry::VariableMap {
+            from,
+            to,
+            transform: VariableMapTransform::Named(_),
+            factor,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let from = merged.get(from).unwrap_or(from);
+        let to = merged.get(to).unwrap_or(to);
+        let source = Expr::Variable(from.clone());
+        let replacement = match factor {
+            Some(factor) if *factor != 1.0 => Expr::operator(ExpressionNode {
+                op: "*".into(),
+                args: vec![Expr::Number(*factor), source],
+                ..Default::default()
+            }),
+            _ => source,
+        };
+        let substitutions = std::iter::once((to.clone(), replacement)).collect();
+        for (_, guess) in starts.iter_mut() {
+            *guess =
+                rename_guess_join_refs(&earthsci_ast::substitute(guess, &substitutions), to, from);
+        }
+    }
+    Ok(())
+}
+
+// Join clauses store references as strings outside the expression children.
+fn rename_guess_join_refs(expr: &Expr, to: &str, from: &str) -> Expr {
+    let Expr::Operator(node) = expr else {
+        return expr.clone();
+    };
+    let mut out = node.map_children(&mut |child| rename_guess_join_refs(child, to, from));
+    let rename = |name: &mut String| {
+        if name == to {
+            *name = from.into();
+        }
+    };
+    for join in out.join.iter_mut().flatten() {
+        join.on.iter_mut().flatten().for_each(rename);
+        if let Some(overlap) = &mut join.overlap {
+            overlap
+                .src_env
+                .iter_mut()
+                .chain(&mut overlap.tgt_env)
+                .for_each(rename);
+        }
+    }
+    Expr::operator(out)
 }
 
 /// Step 4 of spec/plan.md §4: the model's `solver.external`, resolved with
