@@ -309,7 +309,7 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
 end
 
 """
-    bind_leaf(ops, prob, id) -> nothing or (ops′, LeafState)
+    bind_leaf(ops, prob, id; nown) -> nothing or (ops′, LeafState)
 
 A leaf's operators bound to the leaf's own state, the union of their
 `writes` (spec/operator-interface.md §1, §8.2): planned operators by
@@ -318,8 +318,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id)
+function bind_leaf(ops, prob, id; nown = length(ops))
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -679,7 +679,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
     # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
     # included (D145), unless that is the whole state (`bind_leaf` returns
     # nothing).
-    bound = bind_leaf(ops, prob, id)
+    bound = bind_leaf(ops, prob, id; nown = nleaf)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
     frozen_ops = ops[(nleaf + 1):end]
@@ -787,6 +787,8 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops
+                # The frozen sum's Jacobian is zero: it adds nothing to W (D145).
+                op isa FrozenTendency && continue
                 c = op isa LeafOperator ? op.op.class : ""
                 c in ("pointwise", "column") || throw(
                     ConfigError("leaf $id: linsolve banded factors columns, and operator '$(opname(op))' (locality $(isempty(c) ? "unknown" : c)) is differentiated by $alg (operator-interface.md §8.3)")

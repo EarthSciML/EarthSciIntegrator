@@ -1036,14 +1036,14 @@ impl<T: Scalar> LeafSpec<T> {
                     LeafMethod::Erk(m) => MethodWork::Erk(m.workspace(n)),
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
                         let mut w = m
-                            .workspace(n, self.structure, *ls)
+                            .workspace(n, self.structure.clone(), *ls)
                             .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?;
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
                         let mut w = m
-                            .workspace(n, self.structure, *ls)
+                            .workspace(n, self.structure.clone(), *ls)
                             .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?;
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w

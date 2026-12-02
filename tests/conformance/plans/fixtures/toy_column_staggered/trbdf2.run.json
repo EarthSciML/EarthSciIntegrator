@@ -1,0 +1,51 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "The column leaf (dyn) with phys frozen into it, TRBDF2 at the macro step, banded.",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "dyn": {
+      "select": {
+        "variables": [
+          "Col.th",
+          "Col.w"
+        ]
+      }
+    },
+    "phys": {
+      "select": {
+        "variables": [
+          "Col.q",
+          "Col.Ts",
+          "Col.Tsk"
+        ]
+      }
+    }
+  },
+  "schedule": {
+    "leaf": "dyn",
+    "frozen": [
+      "phys"
+    ],
+    "alg": "TRBDF2",
+    "dt": "step",
+    "linsolve": {
+      "banded": {}
+    },
+    "control": {
+      "reltol": 1e-10,
+      "abstol": 1e-12
+    }
+  },
+  "step": {
+    "dt": 0.25
+  }
+}

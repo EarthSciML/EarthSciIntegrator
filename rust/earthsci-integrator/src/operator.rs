@@ -62,33 +62,29 @@ pub fn add_restricted<T: crate::Scalar>(
             }
         }
         MatrixStorage::Banded { layout, .. } => {
-            // Only each column's band: O(N·(kl + ku + 1)) reads, not N².
-            let Structure::Column {
-                ncols,
-                n,
-                nv,
-                stride,
-                kl,
-                ku,
-            } = *layout
-            else {
-                unreachable!("banded storage has a column layout")
+            // Only each column's band, the couplings and the decoupled
+            // diagonal: O(N·(kl + ku + 1)) reads, not N².
+            let layout = layout.clone();
+            let (mloc, kl, ku) = (layout.m(), layout.kl(), layout.ku());
+            let mut put = |a: usize, b: usize| {
+                let v = m.get(d[a], d[b]);
+                if v != T::zero() {
+                    out.add(a, b, v);
+                }
             };
-            let mloc = n * nv;
-            let dof = |col, l| {
-                earthsci_integrator_solvers::linalg::column_dof(ncols, n, nv, stride, col, l)
-            };
-            for col in 0..ncols {
+            for col in 0..layout.ncols() {
                 for c in 0..mloc {
-                    let b = dof(col, c);
+                    let b = layout.dof(col, c);
                     for r in c.saturating_sub(ku)..(c + kl + 1).min(mloc) {
-                        let a = dof(col, r);
-                        let v = m.get(d[a], d[b]);
-                        if v != T::zero() {
-                            out.add(a, b, v);
-                        }
+                        put(layout.dof(col, r), b);
                     }
                 }
+            }
+            for &(a, b) in layout.couplings() {
+                put(a, b);
+            }
+            for &a in layout.decoupled() {
+                put(a, a);
             }
         }
         MatrixStorage::BlockDiagonal { ncells, n, .. } => {
@@ -107,17 +103,17 @@ pub fn add_restricted<T: crate::Scalar>(
     }
 }
 
-/// A column operator's columns over a leaf's state vector (§8.3, D131):
-/// the leaf's own state variables, `n` of them, all of one shape that holds
-/// the vertical axis `axis` (extent `nv`) at one dimension, before which the
-/// shape's extents multiply to `stride`; `ncols` columns.
+/// A column operator's columns over part of a leaf's state (§8.3, D131,
+/// D153): state variables, each whole, each with one dimension that is the
+/// vertical axis `axis` or a face set of it, and the same horizontal
+/// positions, `ncols` of them. Per variable, in canonical order: its first
+/// model DOF, its extent along that dimension, and the product of its
+/// extents before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnOver {
     pub axis: String,
     pub ncols: usize,
-    pub n: usize,
-    pub nv: usize,
-    pub stride: usize,
+    pub vars: Vec<(usize, usize, usize)>,
 }
 
 /// A call of §3, for refusals that name the missing call.
@@ -187,10 +183,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn locality_class(&self) -> Option<&str> {
         None
     }
-    /// A column operator's columns over a leaf's state vector, the model
-    /// state at `dofs` (ascending): `None` when the operator is not a
-    /// column operator a plan supplies, or the leaf's own states are not all
-    /// whole and of one shape that holds its axis (§8.3, D131).
+    /// A column operator's columns over the model state at `dofs`
+    /// (ascending), the part of a leaf's state its non-frozen operators
+    /// write: `None` when the operator is not a column operator a plan
+    /// supplies, or the states there are not all whole, each holding its
+    /// axis or a face set of it at one dimension, over the same horizontal
+    /// positions (§8.3, D131, D153).
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
         None
     }

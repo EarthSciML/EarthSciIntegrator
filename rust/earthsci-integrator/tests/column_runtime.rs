@@ -8,13 +8,21 @@ use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-fn fixture() -> PathBuf {
+fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/plans/fixtures/toy_column_imex")
+        .join("../../tests/conformance/plans/fixtures")
+        .join(name)
 }
 
-/// Plans `case` (its column leaf's `linsolve` replaced when given), runs it.
+/// Plans `case` of toy_column_imex (its column leaf's `linsolve` replaced
+/// when given), runs it.
 fn run_case(case: &str, linsolve: Option<Value>) -> ForwardRun<f64> {
+    run_fixture("toy_column_imex", case, linsolve)
+}
+
+/// Plans `case` of `fx` (its column leaf's `linsolve` replaced when given),
+/// runs it.
+fn run_fixture(fx: &str, case: &str, linsolve: Option<Value>) -> ForwardRun<f64> {
     let tag = if linsolve.is_some() {
         "dense"
     } else {
@@ -22,12 +30,12 @@ fn run_case(case: &str, linsolve: Option<Value>) -> ForwardRun<f64> {
     };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("column_runtime")
-        .join(format!("{case}__{tag}"));
+        .join(format!("{fx}__{case}__{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(fixture().join("model.esm"), dir.join("model.esm")).unwrap();
+    std::fs::copy(fixture(fx).join("model.esm"), dir.join("model.esm")).unwrap();
     let mut rc: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture().join(format!("{case}.run.json"))).unwrap(),
+        &std::fs::read_to_string(fixture(fx).join(format!("{case}.run.json"))).unwrap(),
     )
     .unwrap();
     if let Some(ls) = linsolve {
@@ -78,5 +86,36 @@ fn column_imex() {
             (s - s0).abs() <= 1e-12 * s0,
             "{case}: invariant {s} vs {s0}"
         );
+    }
+}
+
+/// A column leaf whose states are not one shape (D153;
+/// toy_column_staggered): `th` on `x × lev` and `w` on its faces
+/// `x × lev_nodes` share each column's level-major order, and `q`, `Ts` and
+/// `Tsk`, which only the frozen operator `phys` writes, are decoupled, `q`
+/// coupled into `th`'s rows. Banded against dense_lu, as
+/// julia/EarthSciIntegrator.jl/test/column_runtime.jl tests it.
+#[test]
+fn column_staggered() {
+    for case in ["trbdf2", "rodas4"] {
+        let run = run_fixture("toy_column_staggered", case, None);
+        let reference = run_fixture("toy_column_staggered", case, Some(json!({"dense_lu": {}})));
+        let (u, ur) = (
+            &run.outputs.last().unwrap().1,
+            &reference.outputs.last().unwrap().1,
+        );
+        assert_eq!(
+            run.tape.records.len(),
+            reference.tape.records.len(),
+            "{case}"
+        );
+        for (a, b) in u.iter().zip(ur) {
+            assert!(
+                (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                "{case}: {a} vs {b}"
+            );
+        }
+        // The frozen-only states moved: their rows are solved, not dropped.
+        assert_ne!(u, &run.outputs[0].1, "{case}");
     }
 }

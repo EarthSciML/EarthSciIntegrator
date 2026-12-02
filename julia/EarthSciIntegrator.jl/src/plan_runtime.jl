@@ -260,9 +260,11 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     time_fs::EpochSetRef
     class::String                # its locality class (spec/plan.md §5.2)
     # A column operator's vertical axis (`structure.column.axis`) and, for each
-    # state of the layout whose shape holds it, its 1-based dimension there
-    # (read from the right-hand-side document; D131), else `nothing`.
-    column::Union{Nothing, Tuple{String, Dict{String, Int}}}
+    # state of the layout whose shape holds it or one of its face sets
+    # (`structure.column.faces`) at exactly one dimension, that 1-based
+    # dimension and the shape's other index sets (read from the right-hand-side
+    # document; D131, D153), else `nothing`.
+    column::Union{Nothing, Tuple{String, Dict{String, Tuple{Int, Vector{String}}}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
 end
@@ -602,23 +604,26 @@ forcing_epochs(o::LeafOperator) = forcing_epochs(o.op)
 binds_to_leaf(::PlannedOperator) = true
 
 """
-    bind_planned_leaf(ops, prob, id) -> (ops′, LeafState)
+    bind_planned_leaf(ops, prob, id; nown = length(ops)) -> (ops′, LeafState)
 
 The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
-The leaf's storage is `block_diagonal` when every operator is pointwise with
-`structure.block` and the leaf's state variables are all arrays of one shape
-or all scalars: `ncells` that shape's cells (1 for scalars), `n` the number
-of the leaf's state variables; otherwise `dense` (§8.3).
+The first `nown` are the leaf's own; the rest are its frozen operators
+(D145). The leaf's storage is `block_diagonal` when every operator is
+pointwise with `structure.block` and the leaf's state variables are all
+arrays of one shape or all scalars: `ncells` that shape's cells (1 for
+scalars), `n` the number of the leaf's state variables; otherwise `column`
+when its own operators give it columns ([`column_structure`](@ref)), else
+`dense` (§8.3).
 """
-function bind_planned_leaf(ops, prob, id)
+function bind_planned_leaf(ops, prob, id; nown = length(ops))
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops, L, vars, loc)
+    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops[1:nown], L, loc, length(leaf.dofs))
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
@@ -628,42 +633,53 @@ function bind_planned_leaf(ops, prob, id)
 end
 
 """
-The `column` storage (spec/operator-interface.md §4, §8.3, D131) of a leaf of
-planned operators `ops` over state variables `vars` (`loc` the leaf index of
-each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none:
-some operator has `structure.column`, all of those name one axis, and the
-variables all have one shape that holds it, at one dimension. The
-half-bandwidths are the largest distances below and above the diagonal, in
-level-major local indices, of the band points of the leaf's `pointwise` and
-`column` operators that land in the leaf; a point that couples two columns
-gives `DenseStructure()` (that leaf cannot be `banded`).
+The `column` storage (spec/operator-interface.md §4, §8.3, D131, D153) of a
+leaf of `n` DOFs whose own (not frozen) planned operators are `ops` (`loc`
+the leaf index of each model DOF, 0 outside the leaf), or `DenseStructure()`
+when it has none. Its columns hold the states `ops` write: some operator has
+`structure.column`, all of those name one axis, and each of those states is
+whole and holds the axis or a face set of it at one dimension, over the same
+horizontal index sets and extents. The leaf's other DOFs, which only its
+frozen operators write (D145), are decoupled. The half-bandwidths are the
+largest distances below and above the diagonal, in level-major local
+indices, of the band points of `ops`' `pointwise` and `column` operators
+inside the columns; their points from a column row into a decoupled DOF are
+the couplings. A point that couples two columns gives `DenseStructure()`
+(that leaf cannot be `banded`).
 """
-function column_structure(ops, L::DofLayout, vars, loc)
+function column_structure(ops, L::DofLayout, loc, n)
     cols = [o.column for o in ops if o.column !== nothing]
-    (isempty(cols) || isempty(vars)) && return DenseStructure()
-    axis = first(first(cols))
+    isempty(cols) && return DenseStructure()
+    axis, dims = first(cols)
     all(c -> first(c) == axis, cols) || return DenseStructure()
-    exts = [L.extents[x] for x in vars]
-    all(==(first(exts)), exts) || return DenseStructure()
-    dims = [get(last(first(cols)), x, 0) for x in vars]
-    (first(dims) > 0 && all(==(first(dims)), dims)) || return DenseStructure()
-    ext, a = first(exts), first(dims)
-    stride = prod(ext[1:(a - 1)]; init = 1)
-    nv = ext[a]
-    nc = prod(ext; init = 1)
-    s0 = ColumnStructure(nc ÷ nv, length(vars), nv, stride, 0, 0)
-    kl = ku = 0
+    own = falses(length(loc))
+    for o in ops
+        own[o.writes] .= true
+    end
+    vars = ColumnVar[]
+    horizontal = nothing
+    for x in keys(L.offset)
+        o0, ext = L.offset[x], L.extents[x]
+        r = (o0 + 1):(o0 + prod(ext; init = 1))
+        any(own[r]) || continue
+        (all(own[r]) && haskey(dims, x)) || return DenseStructure()
+        d, rest = dims[x]
+        h = (rest, ext[setdiff(eachindex(ext), d)])
+        horizontal === nothing && (horizontal = h)
+        horizontal == h || return DenseStructure()
+        push!(vars, ColumnVar(loc[o0 + 1] - 1, ext[d], prod(ext[1:(d - 1)]; init = 1)))
+    end
+    horizontal === nothing && return DenseStructure()
+    sort!(vars; by = v -> v.start)
+    entries = Tuple{Int, Int}[]
     for o in ops
         o.class in ("pointwise", "column") || continue
         for (_, r, c) in o.points
-            (loc[r] > 0 && loc[c] > 0) || continue
-            cr, lr = column_local(s0, loc[r] - 1)
-            cc, lc = column_local(s0, loc[c] - 1)
-            cr == cc || return DenseStructure()
-            kl, ku = max(kl, lr - lc), max(ku, lc - lr)
+            (loc[r] > 0 && loc[c] > 0) && push!(entries, (loc[r] - 1, loc[c] - 1))
         end
     end
-    return ColumnStructure(s0.ncols, s0.n, nv, stride, kl, ku)
+    s = column_layout(n, prod(last(horizontal); init = 1), vars, entries)
+    return s isa ColumnStructure ? s : DenseStructure()
 end
 
 # ---------------------------------------------------------------------------
@@ -1240,10 +1256,12 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::Union{N
     column = nothing
     if haskey(st, "column") && docjson !== nothing
         axis = String(st["column"]["axis"])
-        dims = Dict{String, Int}()
+        vertical = Set{String}([axis; String.(get(st["column"], "faces", Any[]))])
+        dims = Dict{String, Tuple{Int, Vector{String}}}()
         for x in keys(L.offset)
-            k = findfirst(==(axis), declared_shape(docjson, x, name))
-            k === nothing || (dims[x] = k)
+            sh = String.(declared_shape(docjson, x, name))
+            at = findall(in(vertical), sh)
+            length(at) == 1 && (dims[x] = (only(at), sh[setdiff(eachindex(sh), at)]))
         end
         column = (axis, dims)
     end
