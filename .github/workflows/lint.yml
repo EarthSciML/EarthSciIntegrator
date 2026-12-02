@@ -22,6 +22,8 @@ jobs:
     uses: EarthSciML/.github/.github/workflows/lint.yml@main
     with:
       rust-dirs: '["rust"]'
-      rust-clippy: '[{"dir": "rust"}]'
+      # The runtime is also linted without EarthSciIO (`esio`, D149), the
+      # build EarthSciAST's browser module links.
+      rust-clippy: '[{"dir": "rust"}, {"dir": "rust", "args": "-p earthsci-integrator --no-default-features"}]'
       python-dir: "."
       julia-paths: "."

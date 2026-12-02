@@ -19,6 +19,7 @@
 //! step that ends on a boundary does not lend its last stage to the next
 //! (the leaf's `no_reuse`).
 
+#[cfg(feature = "esio")]
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSlot};
@@ -336,6 +337,28 @@ impl ModelData {
         if names.is_empty() {
             return Ok(HashMap::new());
         }
+        #[cfg(not(feature = "esio"))]
+        {
+            let _ = (tspan, opts);
+            let (name, f) = names.iter().next().expect("not empty");
+            Err(format!(
+                "the data-fed parameter {name} reads the data source {}, and this build of \
+                 earthsci-integrator cannot read data: build it with the `esio` feature",
+                f.source
+            ))
+        }
+        #[cfg(feature = "esio")]
+        self.providers_esio(names, tspan, opts)
+    }
+
+    /// [`providers`](Self::providers), through EarthSciIO.
+    #[cfg(feature = "esio")]
+    fn providers_esio(
+        &self,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<HashMap<String, Box<dyn DataProvider>>, String> {
         let sources: BTreeSet<String> = names.values().map(|f| f.source.clone()).collect();
         let cache = opts.cache_dir.clone().unwrap_or_else(earthsciio::data_dir);
         let built = providers_from_document_with(
@@ -425,6 +448,34 @@ impl ModelData {
         Ok(ForcingTimeline::with_boundaries(boundaries, epochs, &two))
     }
 
+    /// The options EarthSciAST builds the model's and the derived documents'
+    /// Problems with: the native compiler and the providers of `names`. On
+    /// wasm32 EarthSciAST takes no providers, so there any provider is
+    /// refused.
+    fn problem_options(
+        &self,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<earthsci_ast::ProblemOptions, String> {
+        let providers = self.providers(names, tspan, opts)?;
+        // EarthSciAST takes no providers on wasm32: a model built without
+        // the data it reads would run wrong, so it is refused.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = providers.keys().min() {
+            return Err(format!(
+                "the data-fed parameter {name} needs a data provider, which EarthSciAST does not have on wasm32 (D149)"
+            ));
+        }
+        Ok(earthsci_ast::ProblemOptions {
+            base_path: self.path.parent().map(Path::to_path_buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            providers,
+            compiler: Some(earthsci_ast::Compiler::Native),
+            ..Default::default()
+        })
+    }
+
     /// EarthSciAST's Problem of the model over `tspan` with the providers of
     /// `names` (§8.4.2 item 3, §8.4.5), as EarthSciAST's own solve of the
     /// model builds it.
@@ -437,12 +488,7 @@ impl ModelData {
         earthsci_ast::esm_problem(
             earthsci_ast::ProblemInput::File(&self.file),
             tspan,
-            earthsci_ast::ProblemOptions {
-                base_path: self.path.parent().map(Path::to_path_buf),
-                providers: self.providers(names, tspan, opts)?,
-                compiler: Some(earthsci_ast::Compiler::Native),
-                ..Default::default()
-            },
+            self.problem_options(names, tspan, opts)?,
         )
         .map_err(|e| format!("EarthSciAST esm_problem of the model: {e}"))
     }
@@ -462,12 +508,7 @@ impl ModelData {
         earthsci_ast::esm_problem(
             earthsci_ast::ProblemInput::Path(path),
             tspan,
-            earthsci_ast::ProblemOptions {
-                base_path: self.path.parent().map(Path::to_path_buf),
-                providers: self.providers(names, tspan, opts)?,
-                compiler: Some(earthsci_ast::Compiler::Native),
-                ..Default::default()
-            },
+            self.problem_options(names, tspan, opts)?,
         )
         .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
     }

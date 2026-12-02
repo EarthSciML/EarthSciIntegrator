@@ -4,6 +4,9 @@
 //! compares a case with the one that differs only in `dt_scope`.
 //! `cross_language` runs in CI on both implementations' result files.
 
+// These models read data, which needs EarthSciIO (the `esio` feature).
+#![cfg(feature = "esio")]
+
 use earthsci_integrator::conformance::Outcome;
 use earthsci_integrator::conformance_m2::{write_result, Case, Check, RunResult};
 use earthsci_integrator::conformance_m3::{

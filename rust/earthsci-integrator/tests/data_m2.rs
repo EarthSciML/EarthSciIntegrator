@@ -5,6 +5,9 @@
 //! variant whose initial condition reads data starts from the data, `S_i`,
 //! not the default 1.0, and ends at its reference (§8.4.5).
 
+// These models read data, which needs EarthSciIO (the `esio` feature).
+#![cfg(feature = "esio")]
+
 use earthsci_integrator::conformance::Outcome;
 use earthsci_integrator::conformance_m2::{check_reference, run_plan_with, Case};
 use earthsci_integrator::forcing::{plan_forcing, DataOptions, ModelData};

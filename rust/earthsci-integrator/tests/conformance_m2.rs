@@ -74,6 +74,11 @@ fn m2_conformance_cases() {
         .cases
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o.contains(&c.id)))
+        // Without EarthSciIO (the `esio` feature) a plan that reads data is
+        // refused when it is loaded, so its cases are left out. A run config
+        // whose model reads data hits `forcing_refresh` (rule
+        // `forcing_refresh_not_hit`).
+        .filter(|c| cfg!(feature = "esio") || !reads_data(c))
         .collect();
 
     // One case: plan, build, run, check. Returns its report line and
@@ -238,4 +243,12 @@ fn m2_conformance_cases() {
         "known failures now pass; remove them from KNOWN_FAILURES: {fixed:?}"
     );
     assert!(!selected.is_empty());
+}
+
+/// Whether a case's run config reads data: its step hits `forcing_refresh`.
+fn reads_data(case: &earthsci_integrator::conformance_m2::Case) -> bool {
+    case.run_config
+        .pointer("/step/hit")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|h| h.iter().any(|x| x == "forcing_refresh"))
 }

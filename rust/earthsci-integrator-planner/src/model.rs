@@ -432,7 +432,87 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
     let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
     let bytes = std::fs::read(&path)
         .map_err(|e| load_failed(format!("cannot read {}: {e}", path.display())))?;
-    let file = earthsci_ast::load_path(&path).map_err(|e| {
+    read_loaded(rc, path, bytes, None)
+}
+
+/// [`read`] of the model's `bytes` already in hand, loaded from memory. A
+/// model that refers to other files is refused: there are none to read
+/// (D149). References to EarthSciAST's bundled standard library (`esm:`)
+/// need no file, so they are kept.
+pub fn read_bytes(rc: &RunConfig, bytes: Vec<u8>) -> Result<ModelInfo> {
+    if rc.model().starts_with("toy:") {
+        return read(rc);
+    }
+    let path = rc.dir().join(rc.model());
+    let text = String::from_utf8(bytes.clone()).map_err(|e| {
+        refuse(
+            codes::MODEL_LOAD_FAILED,
+            "/model",
+            format!("the model is not UTF-8: {e}"),
+        )
+    })?;
+    read_loaded(rc, path, bytes, Some(text))
+}
+
+/// The first reference to another file in the document `doc`, if any: a
+/// `ref` (a subsystem, a template import or a coupling import) that does
+/// not name EarthSciAST's bundled standard library (`esm:`). A document
+/// held in memory has no directory to read such a file from (D149).
+pub fn file_reference(doc: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match doc {
+        Value::Object(m) => {
+            if let Some(Value::String(r)) = m.get("ref") {
+                if !r.starts_with("esm:") {
+                    return Some(r.clone());
+                }
+            }
+            m.values().find_map(file_reference)
+        }
+        Value::Array(a) => a.iter().find_map(file_reference),
+        _ => None,
+    }
+}
+
+/// Steps 3–6 once the model's bytes are read: loaded from `path` (`text`
+/// `None`), or from `text`, as EarthSciAST loads the file at `path`.
+fn read_loaded(
+    rc: &RunConfig,
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    text: Option<String>,
+) -> Result<ModelInfo> {
+    let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
+    let loaded = match &text {
+        None => earthsci_ast::load_path(&path),
+        Some(text) => match earthsci_ast::document_json_text(text, &path) {
+            Err(e) => Err(e),
+            Ok(json) => {
+                // Refused before EarthSciAST loads it, which would read the file
+                // (from the host's filesystem on a native build).
+                if let Some(r) = serde_json::from_str(&json)
+                    .ok()
+                    .as_ref()
+                    .and_then(file_reference)
+                {
+                    return Err(load_failed(format!(
+                    "the model refers to the file {r}, and a model planned from memory cannot refer to other files (D149)"
+                )));
+                }
+                // The base EarthSciAST's `load_path` takes: the model's own
+                // directory. Only bundled references remain, which do not read it.
+                let base = path.parent().map(Path::to_path_buf);
+                earthsci_ast::load_string_with_options(
+                    &json,
+                    &earthsci_ast::LoadOptions {
+                        base_path: base,
+                        ..Default::default()
+                    },
+                )
+            }
+        },
+    };
+    let file = loaded.map_err(|e| {
         // A `solver.time_span` EarthSciAST rejects at load takes its rule-14
         // code (spec/plan.md §7.2).
         serde_json::from_slice::<serde_json::Value>(&bytes)

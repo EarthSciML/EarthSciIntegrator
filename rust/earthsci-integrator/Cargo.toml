@@ -18,7 +18,7 @@ repository.workspace = true
 # reads a calendar-template scalar (EarthSciAST#739), which reseact's NEI
 # emissions need; esm 2.3.0 (the pointwise lift on every route, deprecated
 # `neg`/`pow`, canonical unit spelling).
-earthsci-ast = { version = "0.17.0", default-features = false, features = ["solve", "esio"] }
+earthsci-ast = { version = "0.17.0", default-features = false, features = ["solve"] }
 # Reading the plan's band positions (esm-jacobian-spec §4).
 earthsci-astdiff = "0.8.0"
 # The planner's canonical order, derived-document evaluation and band
@@ -27,9 +27,19 @@ earthsci-astdiff = "0.8.0"
 earthsci-integrator-planner.workspace = true
 earthsci-integrator-solvers.workspace = true
 # The data layer (spec/operator-interface.md §8.4.2): EarthSciIO's data
-# directory, and the run window's instants.
-earthsciio = "0.4"
+# directory. Optional (the `esio` feature): without it a plan that reads
+# data is refused when it is loaded, and the crate builds for wasm32.
+earthsciio = { version = "0.4", optional = true }
 ndarray = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The run window's instants.
 time = "0.3"
+
+[features]
+default = ["esio"]
+# Read the data a plan's `forcing` names (spec/operator-interface.md
+# §8.4.2) through EarthSciIO: EarthSciAST's `esio` providers and EarthSciIO's
+# data directory. Off, a plan with `forcing` is refused when it is loaded,
+# and the crate has no dependency that cannot build for wasm32.
+esio = ["dep:earthsciio", "earthsci-ast/esio"]

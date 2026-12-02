@@ -49,4 +49,4 @@ pub mod time;
 pub mod validation;
 
 pub use error::{PlanError, Refusal};
-pub use plan::{plan, Options, Planned};
+pub use plan::{plan, plan_in_memory, Options, Planned};

@@ -469,16 +469,23 @@ impl Program {
         providers: HashMap<String, Box<dyn DataProvider>>,
         initial: bool,
     ) -> Result<(Program, Option<Vec<f64>>), String> {
-        let prob = esm_problem(
-            input,
-            tspan,
-            ProblemOptions {
-                compiler: Some(Compiler::Native),
-                providers,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
+        // EarthSciAST has no data providers on wasm32, so there a document
+        // with data-fed parameters cannot be built.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = providers.keys().min() {
+            return Err(format!(
+                "the data-fed parameter {name} needs a data provider, which \
+                 EarthSciAST does not have on wasm32"
+            ));
+        }
+        let opts = ProblemOptions {
+            compiler: Some(Compiler::Native),
+            #[cfg(not(target_arch = "wasm32"))]
+            providers,
+            ..Default::default()
+        };
+        let prob =
+            esm_problem(input, tspan, opts).map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
         let u0 = if initial {
             Some(problem_initial_state(&prob, dofs)?)
         } else {

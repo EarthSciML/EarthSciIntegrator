@@ -38,8 +38,16 @@ fn build_program(
     path: &Path,
     tspan: (f64, f64),
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
+    build_input(ProblemInput::Path(path), tspan)
+}
+
+/// [`build_program`] of any input EarthSciAST takes.
+fn build_input(
+    input: ProblemInput<'_>,
+    tspan: (f64, f64),
+) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
     let prob = esm_problem(
-        ProblemInput::Path(path),
+        input,
         tspan,
         ProblemOptions {
             compiler: Some(Compiler::Native),
@@ -63,6 +71,81 @@ fn build_json_program(doc: &Value, tspan: (f64, f64)) -> Result<RhsProgram, Stri
     )
     .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
     rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))
+}
+
+/// Where a plan's files are read from: its directory, or the files
+/// themselves in memory, keyed by their paths relative to the plan directory
+/// (`plan.json`, `derived/<op>.rhs.esm`, ...), as [`Planned::files`] gives
+/// them.
+///
+/// [`Planned::files`]: earthsci_integrator_planner::Planned::files
+#[derive(Clone, Copy)]
+enum PlanFiles<'a> {
+    Dir(&'a Path),
+    Memory(&'a BTreeMap<String, Vec<u8>>),
+}
+
+impl PlanFiles<'_> {
+    /// The text of the plan file at `rel`.
+    fn read(&self, rel: &str) -> Result<String, String> {
+        match self {
+            PlanFiles::Dir(d) => std::fs::read_to_string(d.join(rel))
+                .map_err(|e| format!("{}: {e}", d.join(rel).display())),
+            PlanFiles::Memory(m) => {
+                let b = m
+                    .get(rel)
+                    .ok_or_else(|| format!("the plan has no file {rel}"))?;
+                String::from_utf8(b.clone()).map_err(|e| format!("{rel}: {e}"))
+            }
+        }
+    }
+
+    /// The plan file at `rel`, parsed.
+    fn json(&self, rel: &str) -> Result<Value, String> {
+        serde_json::from_str(&self.read(rel)?).map_err(|e| format!("{rel}: {e}"))
+    }
+
+    /// The derived document at `rel` held in memory, parsed. One that
+    /// refers to another file is refused: from memory there is no
+    /// directory to read it from (D149).
+    fn memory_doc(&self, rel: &str) -> Result<Value, String> {
+        let doc = self.json(rel)?;
+        if let Some(r) = earthsci_integrator_planner::model::file_reference(&doc) {
+            return Err(format!(
+                "{rel} refers to the file {r}, and a plan loaded from memory cannot refer to other files (D149)"
+            ));
+        }
+        Ok(doc)
+    }
+
+    /// [`build_program`] of the derived document at `rel`. From memory it
+    /// is built from its parse, which EarthSciAST reads exactly as it reads
+    /// the file (numbers round-trip).
+    fn build_program(
+        &self,
+        rel: &str,
+        tspan: (f64, f64),
+    ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
+        match self {
+            PlanFiles::Dir(d) => build_program(&d.join(rel), tspan),
+            PlanFiles::Memory(_) => {
+                let doc = self.memory_doc(rel)?;
+                build_input(ProblemInput::Json(&doc), tspan)
+            }
+        }
+    }
+
+    /// The derived document at `rel`, loaded.
+    fn load(&self, rel: &str) -> Result<earthsci_ast::EsmFile, String> {
+        match self {
+            PlanFiles::Dir(d) => earthsci_ast::load_path(d.join(rel)),
+            PlanFiles::Memory(_) => {
+                let doc = self.memory_doc(rel)?;
+                earthsci_ast::load_document(&doc)
+            }
+        }
+        .map_err(|e| format!("EarthSciAST load: {e}"))
+    }
 }
 
 /// The switching documents of an operator (spec/methods.md §16.2), built.
@@ -787,9 +870,26 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// [`load_plan`], fetching the data of a plan with `forcing` as `data`
 /// says (operator-interface.md §8.4).
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
+    load_plan_from(PlanFiles::Dir(dir), data)
+}
+
+/// [`load_plan`] of a plan held in memory: its files by their paths
+/// relative to the plan directory, as
+/// [`Planned::files`](earthsci_integrator_planner::Planned::files) gives
+/// them. Needs no filesystem, so it serves wasm32. A plan with `forcing` is
+/// refused: its data is read from files.
+pub fn load_plan_files<T: Scalar>(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<LoadedPlan<T>, Error> {
+    load_plan_from(PlanFiles::Memory(files), &DataOptions::default())
+}
+
+fn load_plan_from<T: Scalar>(
+    src: PlanFiles<'_>,
+    data: &DataOptions,
+) -> Result<LoadedPlan<T>, Error> {
     let cfg = |m: String| Error::Config(m);
-    let text = std::fs::read_to_string(dir.join("plan.json"))
-        .map_err(|e| cfg(format!("{}: {e}", dir.join("plan.json").display())))?;
+    let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
     if plan["esm_integrator"].as_str() != Some(crate::SPEC_VERSION) {
         return Err(cfg(format!(
@@ -879,16 +979,18 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             .cloned();
         let time_prog = match &time_path {
             Some(tp) => Some(
-                build_program(&dir.join(tp), tspan)
+                src.build_program(tp, tspan)
                     .map_err(|e| refuse(name, tp, e))?
                     .1,
             ),
             None => None,
         };
-        let (rhs_prob, rhs_prog) =
-            build_program(&dir.join(&rhs_path), tspan).map_err(|e| refuse(name, &rhs_path, e))?;
-        let (_, jac_prog) =
-            build_program(&dir.join(&jac_path), tspan).map_err(|e| refuse(name, &jac_path, e))?;
+        let (rhs_prob, rhs_prog) = src
+            .build_program(&rhs_path, tspan)
+            .map_err(|e| refuse(name, &rhs_path, e))?;
+        let (_, jac_prog) = src
+            .build_program(&jac_path, tspan)
+            .map_err(|e| refuse(name, &jac_path, e))?;
 
         let this = program_dofs(&rhs_prog, |_| false);
         let jac_states = program_dofs(&jac_prog, |n| n.starts_with(&format!("{JACOBIAN_MODEL}.")));
@@ -901,8 +1003,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         }
         // §8.4.1: a slot names a data-fed parameter of the plan, with its
         // shape.
-        let sizes =
-            index_set_sizes(&dir.join(&rhs_path)).map_err(|e| refuse(name, &rhs_path, e))?;
+        let sizes = index_set_sizes(src, &rhs_path).map_err(|e| refuse(name, &rhs_path, e))?;
         let mut progs = vec![(&rhs_prog, &rhs_path), (&jac_prog, &jac_path)];
         if let (Some(tp), Some(path)) = (&time_prog, &time_path) {
             progs.push((tp, path));
@@ -948,8 +1049,8 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                     .filter(|(n, _)| !forcing.contains_key(n))
                     .unzip();
                 let u0 = initial_state(&rhs_prob, &this).map_err(|e| refuse(name, &rhs_path, e))?;
-                let shapes = state_shapes(&dir.join(&rhs_path), &this)
-                    .map_err(|e| refuse(name, &rhs_path, e))?;
+                let shapes =
+                    state_shapes(src, &rhs_path, &this).map_err(|e| refuse(name, &rhs_path, e))?;
                 let exts: BTreeSet<&Vec<usize>> = this.states.values().map(|(_, e)| e).collect();
                 let ncells = match exts.len() {
                     1 => exts.first().map(|e| e.iter().product::<usize>()),
@@ -990,6 +1091,11 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0))
     } else {
+        let PlanFiles::Dir(dir) = src else {
+            return Err(cfg(
+                "the plan has forcing, and a plan held in memory cannot read data: load it from its directory".into(),
+            ));
+        };
         let model_path = data.model.as_ref().ok_or_else(|| {
             cfg("the plan has forcing, so building it needs its model (DataOptions::model, the plan's inputs.model)".into())
         })?;
@@ -1039,7 +1145,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             continue;
         }
         let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(&b.rhs_path))
+            &src.read(&b.rhs_path)
                 .map_err(|e| refuse(&b.name, &b.rhs_path, e))?,
         )
         .map_err(|e| refuse(&b.name, &b.rhs_path, e))?;
@@ -1106,7 +1212,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         if let Some(rp) = docs.get(&(b.name.clone(), "frozen_residual".to_string())) {
             let jp = docs.get(&(b.name.clone(), "frozen_jacobian".to_string()));
             let f = PlannedFrozen::load(
-                dir, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
+                src, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
                 rp, jp,
             )?;
             info.frozen = Some(crate::algebraic::Frozen(Arc::new(f)));
@@ -1127,14 +1233,15 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                             "a frozen_vjp without a frozen_residual document",
                         )
                     })?;
-                let (_, rprog) =
-                    build_program(&dir.join(rp), tspan).map_err(|e| refuse(&b.name, rp, e))?;
+                let (_, rprog) = src
+                    .build_program(rp, tspan)
+                    .map_err(|e| refuse(&b.name, rp, e))?;
                 Some(program_dofs(&rprog, |_| false))
             } else {
                 None
             };
             let pr = PlannedProduct::load(
-                dir,
+                src,
                 tspan,
                 &b.name,
                 &entry[kind],
@@ -1170,8 +1277,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             continue;
         }
         let read = |path: &str| -> Result<Value, Error> {
-            let text =
-                std::fs::read_to_string(dir.join(path)).map_err(|e| refuse(&b.name, path, e))?;
+            let text = src.read(path).map_err(|e| refuse(&b.name, path, e))?;
             serde_json::from_str(&text).map_err(|e| refuse(&b.name, path, e))
         };
         let doc = read(&b.rhs_path)?;
@@ -1356,7 +1462,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             (vec![], vec![o.clone()])
         };
         let f = PlannedFrozen::load(
-            dir,
+            src,
             tspan,
             o,
             &json!({ "frozen": names }),
@@ -1526,9 +1632,8 @@ fn initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
-fn index_set_sizes(path: &Path) -> Result<BTreeMap<String, usize>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let doc: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+fn index_set_sizes(src: PlanFiles<'_>, rel: &str) -> Result<BTreeMap<String, usize>, String> {
+    let doc = src.json(rel)?;
     Ok(doc["index_sets"]
         .as_object()
         .into_iter()
@@ -1539,8 +1644,12 @@ fn index_set_sizes(path: &Path) -> Result<BTreeMap<String, usize>, String> {
 
 /// Each state's index sets, as the flattened document declares them
 /// (spec/plan.md §6.1: a derived document writes every state's shape).
-fn state_shapes(path: &Path, dofs: &Dofs) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let file = earthsci_ast::load_path(path).map_err(|e| format!("EarthSciAST load: {e}"))?;
+fn state_shapes(
+    src: PlanFiles<'_>,
+    rel: &str,
+    dofs: &Dofs,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let file = src.load(rel)?;
     let flat = earthsci_ast::flatten(&file).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
     dofs.states
         .iter()
@@ -1585,7 +1694,7 @@ struct PlannedFrozen {
 impl PlannedFrozen {
     #[allow(clippy::too_many_arguments)]
     fn load(
-        dir: &Path,
+        src: PlanFiles<'_>,
         tspan: (f64, f64),
         name: &str,
         entry: &Value,
@@ -1597,8 +1706,9 @@ impl PlannedFrozen {
         rpath: &str,
         jpath: Option<&String>,
     ) -> Result<PlannedFrozen, Error> {
-        let (_, rprog) =
-            build_program(&dir.join(rpath), tspan).map_err(|e| refuse(name, rpath, e))?;
+        let (_, rprog) = src
+            .build_program(rpath, tspan)
+            .map_err(|e| refuse(name, rpath, e))?;
         let lf = program_dofs(&rprog, |_| false);
         let mut tolf = vec![0usize; dofs.n];
         for (st, (start, ext)) in &dofs.states {
@@ -1644,8 +1754,9 @@ impl PlannedFrozen {
         let jac = match jpath {
             None => None,
             Some(jp) => {
-                let (_, jprog) =
-                    build_program(&dir.join(jp), tspan).map_err(|e| refuse(name, jp, e))?;
+                let (_, jprog) = src
+                    .build_program(jp, tspan)
+                    .map_err(|e| refuse(name, jp, e))?;
                 let jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
                     .map_err(|e| refuse(name, jp, e))?;
                 let zpos: HashMap<usize, usize> = zdofs
@@ -1893,7 +2004,7 @@ struct PlannedProduct {
 impl PlannedProduct {
     #[allow(clippy::too_many_arguments)]
     fn load(
-        dir: &Path,
+        src: PlanFiles<'_>,
         tspan: (f64, f64),
         name: &str,
         io: &Value,
@@ -1904,7 +2015,9 @@ impl PlannedProduct {
         timeline: &Arc<ForcingTimeline>,
         path: &str,
     ) -> Result<PlannedProduct, Error> {
-        let (_, prog) = build_program(&dir.join(path), tspan).map_err(|e| refuse(name, path, e))?;
+        let (_, prog) = src
+            .build_program(path, tspan)
+            .map_err(|e| refuse(name, path, e))?;
         let lv = program_dofs(&prog, |_| false);
         let doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;

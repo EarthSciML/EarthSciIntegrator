@@ -8,6 +8,9 @@
 //! (spec/toy-problems.md §4.5), `E_{m,i} = 1e-6 (m + i)` per day for month
 //! `m` and file cell `i`.
 
+// These models read data, which needs EarthSciIO (the `esio` feature).
+#![cfg(feature = "esio")]
+
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
 use earthsci_integrator::forcing::DataOptions;
