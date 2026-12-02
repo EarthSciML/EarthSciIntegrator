@@ -140,6 +140,13 @@ pub fn band_model(
 /// forward and backward differences, in the order they are tried.
 const SMALLER_STEPS: [f64; 2] = [10.0, 100.0];
 
+/// Both perturbations need to be finite and distinct from the sample.
+fn usable_step(u: f64, h: f64) -> bool {
+    let plus = u + h;
+    let minus = u - h;
+    h > 0.0 && plus.is_finite() && minus.is_finite() && plus != u && minus != u
+}
+
 /// A right-hand side as a function of the state alone, in canonical order.
 type Rhs<'a> = dyn Fn(&[f64]) -> Result<Vec<f64>, String> + 'a;
 
@@ -189,6 +196,12 @@ pub(crate) fn band_model_with(
             .collect()
     };
     let step = steps(1.0);
+    if let Some(c) = (0..n).find(|&c| !usable_step(u[c], step[c])) {
+        return Err(format!(
+            "cannot take a finite, nonzero difference step for {} at {:e} (step {:e})",
+            names[c], u[c], step[c]
+        ));
+    }
     let colour = colour_columns(n, pattern);
     let colours = colour.iter().copied().max().map_or(0, |m| m + 1);
     // The pattern columns of each row.
@@ -230,6 +243,12 @@ pub(crate) fn band_model_with(
                     let big_f = floor_scale(r, fp[r], fm[r]);
                     let d = ((fp[r] - fm[r]) / 2.0).abs();
                     let floor = 1e3 * EPS * big_f;
+                    if !d.is_finite() || !floor.is_finite() {
+                        return Err(format!(
+                            "row {} has a non-finite difference ({d:e}) or rounding floor ({floor:e}) for colour {k}",
+                            names[r]
+                        ));
+                    }
                     if d > floor {
                         return Err(format!(
                             "row {} depends on a column of colour {k} the bands omit: a central difference of {d:e} over a floor of {floor:e}",
@@ -248,12 +267,14 @@ pub(crate) fn band_model_with(
         let (p, m) = fpm[&(r, c)];
         (p - m) / (2.0 * step[c])
     };
-    // M_r: the largest magnitude in row r of either Jacobian.
+    // M_r: the largest finite magnitude in row r of either Jacobian.
     let mut m: BTreeMap<usize, f64> = BTreeMap::new();
     let central = fpm.keys().map(|&(r, c)| (r, ji(r, c)));
     for (r, v) in jb.iter().map(|((r, _), v)| (*r, *v)).chain(central) {
         let e = m.entry(r).or_insert(0.0);
-        *e = e.max(v.abs());
+        if v.is_finite() {
+            *e = e.max(v.abs());
+        }
     }
     // The entries the central difference fails, with their τ, by colour.
     let mut failing: BTreeMap<usize, Vec<Entry>> = BTreeMap::new();
@@ -263,7 +284,7 @@ pub(crate) fn band_model_with(
         let vb = jb.get(&(r, c)).copied().unwrap_or(0.0);
         let tau = 1e-6 * m[&r] + 1e3 * EPS * big_f / step[c];
         let d = (vb - vi).abs();
-        if d > tau {
+        if !d.is_finite() || !tau.is_finite() || d > tau {
             failing.entry(colour[c]).or_default().push(((r, c), tau));
         } else if d > 0.0 {
             report.worst_entry = report.worst_entry.max(d / tau);
@@ -284,11 +305,14 @@ pub(crate) fn band_model_with(
     for (k, entries) in failing {
         // What each entry's smaller steps gave (central, forward, backward
         // per step), for the refusal message.
-        let mut tried: Vec<Vec<[f64; 3]>> = vec![Vec::new(); entries.len()];
+        let mut tried = vec![[[f64::NAN; 3]; SMALLER_STEPS.len()]; entries.len()];
         let mut open: Vec<usize> = (0..entries.len()).collect();
         for (j, st) in smaller.iter().enumerate() {
             if open.is_empty() {
                 break;
+            }
+            if members_of[k].iter().any(|&c| !usable_step(u[c], st[c])) {
+                continue;
             }
             let (fp, fm) = pair(k, st)?;
             open.retain(|&i| {
@@ -303,8 +327,11 @@ pub(crate) fn band_model_with(
                     ((fp[r] - f0[r]) / h, tau(fp[r], f0[r])),
                     ((f0[r] - fm[r]) / h, tau(f0[r], fm[r])),
                 ];
-                tried[i].push(diffs.map(|(v, _)| v));
-                match diffs.iter().position(|(v, t)| (vb - v).abs() <= *t) {
+                tried[i][j] = diffs.map(|(v, _)| v);
+                match diffs.iter().position(|(v, t)| {
+                    let d = (vb - v).abs();
+                    d.is_finite() && t.is_finite() && d <= *t
+                }) {
                     Some(a) => {
                         let (v, t) = diffs[a];
                         let ratio = (vb - v).abs() / t;
@@ -346,7 +373,7 @@ pub(crate) fn band_model_with(
                 .fold(0.0f64, f64::max);
             let h = cbrt_eps * u[c].abs().max(base[c].abs()).max(big_u);
             let h = (u[c] + h) - u[c];
-            if h <= step[c] {
+            if h <= step[c] || !usable_step(u[c], h) {
                 return true;
             }
             let mut up = u.to_vec();
@@ -359,8 +386,9 @@ pub(crate) fn band_model_with(
             let v = (fp[r] - fm[r]) / (2.0 * h);
             scaled[i] = v;
             let t = 1e-6 * m[&r] + 1e3 * EPS * floor_scale(r, fp[r], fm[r]) / h;
-            if (vb - v).abs() <= t {
-                let ratio = (vb - v).abs() / t;
+            let d = (vb - v).abs();
+            if d.is_finite() && t.is_finite() && d <= t {
+                let ratio = d / t;
                 report.worst_entry = report.worst_entry.max(ratio);
                 report.worst_accepted_at_smaller_step =
                     report.worst_accepted_at_smaller_step.max(ratio);
@@ -374,12 +402,17 @@ pub(crate) fn band_model_with(
         if let Some(&i) = open.first() {
             let ((r, c), tau) = entries[i];
             let t = &tried[i];
+            let v = ji(r, c);
+            let comparison = if v.is_finite() && tau.is_finite() {
+                "beyond"
+            } else {
+                "cannot be checked against"
+            };
             return Err(format!(
-                "J[{}, {}]: bands give {:e}, central differences {:e}, beyond the tolerance {tau:e}; the central, forward and backward differences at the step over 10 ({:e}, {:e}, {:e}) and over 100 ({:e}, {:e}, {:e}) are beyond their tolerances too, as is the central difference at the row-scaled step ({:e})",
+                "J[{}, {}]: bands give {:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e})",
                 names[r],
                 names[c],
                 jb.get(&(r, c)).copied().unwrap_or(0.0),
-                ji(r, c),
                 t[0][0],
                 t[0][1],
                 t[0][2],
@@ -419,6 +452,26 @@ mod tests {
         let names: Vec<String> = (0..u.len()).map(|i| format!("x[{}]", i + 1)).collect();
         let f = |v: &[f64]| Ok(f(v));
         band_model_with(&f, u, u, &names, jb, jb, &vec![true; u.len()], None)
+    }
+
+    #[test]
+    fn rejects_unusable_differences() {
+        let wrong_band = sparse(&[((0, 0), 123.0)]);
+        let linear = |u: &[f64]| vec![-u[0]];
+        for u in [f64::from_bits(1), f64::MAX] {
+            let e = check(linear, &[u], &wrong_band).unwrap_err();
+            assert!(
+                e.contains("finite, nonzero difference step for x[1]"),
+                "{e}"
+            );
+        }
+
+        let divergent = |_: &[f64]| vec![f64::NAN];
+        let e = check(divergent, &[1.0], &wrong_band).unwrap_err();
+        assert!(e.contains("cannot be checked"), "{e}");
+        let large_constant = |_: &[f64]| vec![1e100];
+        let e = check(large_constant, &[1e-300], &wrong_band).unwrap_err();
+        assert!(e.contains("cannot be checked"), "{e}");
     }
 
     /// The step `band_model` takes at a component of magnitude 1.

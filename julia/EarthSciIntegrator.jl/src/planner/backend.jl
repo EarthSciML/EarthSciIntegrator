@@ -633,7 +633,16 @@ function samples!(b::DiffBackend, ctx)
     b.samples === nothing || return b.samples
     u0 = initial_state!(b, ctx)
     scales = get(ctx.config, "sampling_scale", Dict{String, Any}())     # D152
-    return b.samples = sampled_states(u0, ctx.time; base = sampling_base(u0, layout!(b, ctx), scales))
+    L = layout!(b, ctx)
+    samples = sampled_states(u0, ctx.time; base = sampling_base(u0, L, scales))
+    for (t, u) in samples
+        i = findfirst(x -> !isfinite(x), u)
+        i === nothing || refuse(
+            "validation_band_model_failed", "/model",
+            "sampled state $(L.names[i]) at t = $t is non-finite ($(u[i]))"
+        )
+    end
+    return b.samples = samples
 end
 
 """
@@ -781,12 +790,53 @@ function check_full_locality(op::PlanOperator, bands, m::PlanModel, axes::Axes)
     return nothing
 end
 
+# Keep EarthSciASTDiff's cell layout and the ordinary bands' pattern.
+# A false guard defers each reference-based band to the registry-aware walk.
+function cell_blocks_with_operators(a::OperatorArtifacts, axes, sizes)
+    referenced = findall(band_has_references, a.band_dicts)
+    plain = copy(a.entries)
+    for i in referenced
+        en = plain[i]
+        band = EarthSciASTDiff._rebuild(
+            en.band; rows = empty(en.band.rows), ridx = empty(en.band.ridx),
+            contracted = empty(en.band.contracted), guard = EarthSciAST.IntExpr(0)
+        )
+        plain[i] = EarthSciASTDiff.JacEntry(en.u, en.v, band)
+    end
+    blocks = EarthSciASTDiff.cell_blocks(plain, a.sv, axes)
+    blocks === nothing && return nothing
+    elements = Dict((v, cell) => i for (i, (v, cell)) in enumerate(blocks.elements))
+    for i in referenced
+        band = a.bands[i]
+        row = a.sv.variables[band.row].shape
+        col = a.sv.variables[band.col].shape
+        cell_dims = [(findfirst(==(axis), row), findfirst(==(axis), col)) for axis in axes]
+        col_extents = Int[sizes[d] for d in col]
+        row_other = findall(d -> d ∉ axes, row)
+        col_other = findall(d -> d ∉ axes, col)
+        same_cell = walk_band_points(band, a.rhs.flat.template_registry) do r, _, c
+            length(c) == length(col) || return false
+            all(d -> 1 <= c[d] <= col_extents[d], eachindex(c)) || return true
+            all(((ri, ci),) -> r[ri] == c[ci], cell_dims) || return false
+            ri = elements[(band.row, r[row_other])]
+            ci = elements[(band.col, c[col_other])]
+            blocks.pattern[ri, ci] = true
+            return true
+        end
+        same_cell || return nothing
+    end
+    return blocks
+end
+
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     m, axes = ctx.model, ctx.axes
     # The cells are the run config's horizontal and vertical axes (§5.4, D123).
     cax = cell_axes(axes)
-    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv; cell_axes = cax)
+    references = any(band_has_references, a.band_dicts)
+    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv; cell_axes = references ? nothing : cax)
+    blocks = references && !(cls in (:empty, :block_diagonal)) ? cell_blocks_with_operators(a, cax, m.sizes) : nothing
+    blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),
         "linear_in_u" => linear_in_u(m, a.entries),
@@ -805,7 +855,10 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
     if loc === :pointwise && cls in (:block_diagonal, :cell_block)
-        p = EarthSciASTDiff.serialize_plan(EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls, cell_axes = cax))
+        factorization = blocks === nothing ?
+            EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls, cell_axes = cax) :
+            EarthSciASTDiff._cell_block_plan(blocks)
+        p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
             "vars" => Any[p["block_vars"]...], "ordering" => Any[p["ordering"]...],
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
@@ -1076,6 +1129,10 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
             rng = entry_range(P, r)
             Mr = 0.0
             for i in rng
+                isfinite(JI[i]) || refuse(
+                    "validation_band_model_failed", "/model",
+                    "operator $(op.name) at t = $t: ForwardDiff's Jacobian entry ($(L.names[r]), $(L.names[P.cols[i]])) is non-finite ($(JI[i]))"
+                )
                 Mr = max(Mr, abs(JB[i]), abs(JI[i]))
             end
             for i in rng

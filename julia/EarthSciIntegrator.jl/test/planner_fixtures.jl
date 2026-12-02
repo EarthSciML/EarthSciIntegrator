@@ -268,6 +268,19 @@ const PLAN_FILES = String[]
         rb = [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[ref])]
         @test EarthSciIntegrator.band_points(L, rb; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 3), (1, 3, 3, 3)]
         @test_throws ErrorException EarthSciIntegrator.band_points(L, rb)
+        # Pass a literal table through two operators. The guard excludes
+        # the third row, where the lookup would otherwise be out of bounds.
+        op(name, args...) = Dict{String, Any}("op" => name, "args" => Any[args...])
+        call(name, bindings) = merge(op("apply_operator"), Dict("name" => name, "bindings" => bindings))
+        table = merge(op("const"), Dict("value" => [2, 1]))
+        ops["gather"] = Dict("params" => ["table", "k"], "body" => op("index", "table", "k"))
+        ops["lookup"] = Dict("params" => ["k"], "body" => call("gather", Dict("table" => table, "k" => "k")))
+        ops["in_table"] = Dict("params" => ["k"], "body" => op("<=", "k", 2))
+        guarded = BandEntry(
+            "a", "a", [(1, 3)], Union{String, Int}["i"], Any[call("lookup", Dict("k" => "i"))],
+            Tuple{String, Int, Int}[], call("in_table", Dict("k" => "i"))
+        )
+        @test EarthSciIntegrator.band_points(L, [guarded]; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 1)]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
