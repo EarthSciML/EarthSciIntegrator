@@ -142,15 +142,17 @@ pub fn zero(info: &ModelInfo, state: &str) -> Value {
     json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]})
 }
 
-/// The left fold `((t_1 + t_2) + t_3) + …` of `terms` as nested binary `+`
-/// (§6.1.2); `None` for no term.
+/// The sum `t_1 + t_2 + …` of `terms` as one n-ary `+` in term order, or
+/// the one term itself (§6.1.2, D164); `None` for no term. One node keeps
+/// the document's nesting independent of the number of terms, within what
+/// EarthSciAST reads back from text.
 fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
-    terms.into_iter().fold(None, |acc, t| {
-        Some(match acc {
-            None => expr_json(t),
-            Some(a) => json!({"op": "+", "args": [a, expr_json(t)]}),
-        })
-    })
+    let mut args: Vec<Value> = terms.into_iter().map(expr_json).collect();
+    match args.len() {
+        0 => None,
+        1 => args.pop(),
+        _ => Some(json!({"op": "+", "args": args})),
+    }
 }
 
 /// A state equation's left-hand side, `D(x)` on the whole state.
@@ -194,7 +196,7 @@ fn state_rhs_of<'a>(
 pub fn live_observeds(info: &ModelInfo, names: &BTreeSet<String>) -> BTreeSet<String> {
     info.close_over_observeds(names)
         .into_iter()
-        .filter(|n| info.is_observed(n))
+        .filter(|n| info.is_observed(n) && !info.held.contains(n))
         .collect()
 }
 
@@ -210,6 +212,7 @@ fn tree(
 ) -> Tree {
     let flat = &info.flat;
     let mut tree = Tree::default();
+    let mut held_done: BTreeSet<String> = BTreeSet::new();
     for s in &info.states {
         tree.declare(s, variable_json(&flat.state_variables[s], &info.shapes[s]));
     }
@@ -247,6 +250,17 @@ fn tree(
                 o,
                 json!({"lhs": expr_json(&eq.lhs), "rhs": expr_json(&eq.rhs)}),
             );
+        } else if let Some(o) = defined_observed(&eq.lhs).filter(|o| info.held.contains(*o)) {
+            // §5.4.1 (D165): a held observed is a state with the zero
+            // right-hand side, in place of its definition.
+            if !held_done.contains(o) {
+                held_done.insert(o.to_string());
+                tree.declare(o, crate::algebraic::frozen_declaration(info, o));
+                tree.push(
+                    o,
+                    json!({"lhs": d_of(o), "rhs": crate::algebraic::frozen_zero(info, o)}),
+                );
+            }
         }
     }
     // §6.1.2: each solved unknown's state equation, after the flattened
@@ -476,6 +490,7 @@ pub fn argument_variables(
         .into_iter()
         .filter(|s| {
             (info.is_observed(s) || info.is_parameter(s))
+                && !info.held.contains(s)
                 && info.array_shapes.get(s).is_some_and(|sh| {
                     sh.iter()
                         .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)

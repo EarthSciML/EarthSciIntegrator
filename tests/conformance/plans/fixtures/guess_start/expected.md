@@ -1,0 +1,11 @@
+# guess_start: expected plan contents
+
+spec/toy-problems.md §1.7's per-cell cubic, `z + z³ = c`, whose unknown `Cubic.z` declares no `default` and has no `ic` equation: only the guess `z0` (a parameter over `cell`, `[0.5, 1, 1.5, 2]`) starts it (D167, spec/plan.md §6.1.2). Without D167 neither planner could build a derived document of it (`E_TREEWALK_MISSING_INITIAL_VALUE`).
+
+## newton
+
+As `toy_cubic_roots/newton` with `warm_start` `initial`, and:
+
+**Initial condition.** Every derived document that writes initial conditions (the residual document) writes `{"lhs": {"op": "ic", "args": ["Cubic.z"]}, "rhs": "Cubic.z0"}` in model `Cubic`, after its equations; so the planner's `u0` (spec/plan.md §4) is `z0`, `[0.5, 1, 1.5, 2]`, and the solve starts there (`warm_start` `initial`). The Jacobian document drops it (§6.2 item 4) and gives `Cubic.z` the construction value `1.0`.
+
+**Derived.** cubic.jacobian.esm, cubic.residual.esm

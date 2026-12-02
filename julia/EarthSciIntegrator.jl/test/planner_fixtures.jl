@@ -150,7 +150,15 @@ const EXPECTED_OPERATORS = Dict(
     "interp_slope/named" => Dict(
         "chemistry" => ("pointwise", ("nonstiff", "run_config"), "block_diagonal", block(["Chem.z"], [[1, 1]])),
     ),
+    "array_product/named" => Dict(
+        "decay" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Box.x"], [[1, 1]])),
+    ),
     "cross_component_term/by-owner" => Dict(
+        "chemistry" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO", "Chem.O3"], [[1, 1], [1, 2], [2, 1], [2, 2]])),
+        "deposition" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO"], [[1, 1]])),
+        "scavenging" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.O3"], [[1, 1]])),
+    ),
+    "cross_component_term/by-readers" => Dict(
         "chemistry" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO", "Chem.O3"], [[1, 1], [1, 2], [2, 1], [2, 2]])),
         "deposition" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.NO"], [[1, 1]])),
         "scavenging" => ("pointwise", ("stiff", "run_config"), "block_diagonal", block(["Chem.O3"], [[1, 1]])),
@@ -257,6 +265,30 @@ const PLAN_FILES = String[]
         nbr = Dict{String, Any}("op" => "index", "args" => Any[Dict{String, Any}("op" => "const", "args" => Any[], "value" => Any[3, 1, 2]), "i"])
         @test EarthSciIntegrator.band_points(L, [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[nbr])]) ==
             [(1, 1, 1, 3), (1, 2, 2, 1), (1, 3, 3, 2)]
+        # A column index holding an operator reference (`a[clamp3(i + 1)]`,
+        # esm-jacobian-spec §3.6) is evaluated as a call of the definition in
+        # the band's registry, never expanded.
+        ref = Dict{String, Any}(
+            "op" => "apply_operator", "args" => Any[], "name" => "clamp3",
+            "bindings" => Dict{String, Any}("j" => Dict{String, Any}("op" => "+", "args" => Any["i", 1]))
+        )
+        ops = Dict{String, Any}("clamp3" => Dict{String, Any}("params" => ["j"], "body" => Dict{String, Any}("op" => "min", "args" => Any["j", 3])))
+        rb = [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[ref])]
+        @test EarthSciIntegrator.band_points(L, rb; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 3), (1, 3, 3, 3)]
+        @test_throws ErrorException EarthSciIntegrator.band_points(L, rb)
+        # Pass a literal table through two operators. The guard excludes
+        # the third row, where the lookup would otherwise be out of bounds.
+        op(name, args...) = Dict{String, Any}("op" => name, "args" => Any[args...])
+        call(name, bindings) = merge(op("apply_operator"), Dict("name" => name, "bindings" => bindings))
+        table = merge(op("const"), Dict("value" => [2, 1]))
+        ops["gather"] = Dict("params" => ["table", "k"], "body" => op("index", "table", "k"))
+        ops["lookup"] = Dict("params" => ["k"], "body" => call("gather", Dict("table" => table, "k" => "k")))
+        ops["in_table"] = Dict("params" => ["k"], "body" => op("<=", "k", 2))
+        guarded = BandEntry(
+            "a", "a", [(1, 3)], Union{String, Int}["i"], Any[call("lookup", Dict("k" => "i"))],
+            Tuple{String, Int, Int}[], call("in_table", Dict("k" => "i"))
+        )
+        @test EarthSciIntegrator.band_points(L, [guarded]; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 1)]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
@@ -322,10 +354,16 @@ const PLAN_FILES = String[]
         product_kinds(o) = Tuple(k for k in ("vjp", "frozen_vjp") if haskey(p["operators"][o], k))
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
+        # An operator the schedule runs only frozen has no Jacobian document,
+        # no `band_model` check and no band values (D151).
+        fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
+        jac_kinds(o) = o in fonly ? () : ("jacobian",)
+        # An operator with held observeds has a held-values document (§6.9, D165).
+        held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), "jacobian", time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
             )
         )
@@ -339,7 +377,7 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit")
+            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
@@ -373,11 +411,17 @@ const PLAN_FILES = String[]
                 a = b.ops[o]
                 jfields = EarthSciIntegrator.band_fields(L, a.bands)
                 rb = EarthSciIntegrator.rhs_built!(b, ctx, ctx.ops[o])
-                jb = EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o])
-                for (dd, built, fields) in ((a.rhs, rb, Vector{Int}[]), (a.jac, jb, jfields))
+                docs = Any[(a.rhs, rb, Vector{Int}[])]
+                o in fonly || push!(docs, (a.jac, EarthSciIntegrator.jac_built!(b, ctx, ctx.ops[o]), jfields))
+                for (dd, built, fields) in docs
                     parsed = EarthSciAST.load_string(dd.bytes)
                     @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
-                    B = EarthSciIntegrator.build_document(parsed, L, ctx.time; fields)
+                    # A held operator's builds keep its held states' slots and
+                    # take the values held at the last sampled state (§5.4.1).
+                    B = EarthSciIntegrator.build_document(
+                        parsed, L, ctx.time; fields, probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
+                    )
+                    B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
@@ -392,10 +436,11 @@ const PLAN_FILES = String[]
             Any[Dict("check" => "rhs_sum", "passed" => true)],
             Any[
                 Dict("check" => c, "operator" => o, "passed" => true) for o in ops
-                    for c in ("band_model", "non_empty")
+                    for c in (o in fonly ? ("non_empty",) : ("band_model", "non_empty"))
             ]
         )
         for o in ops
+            o in fonly && (@test !isfile(joinpath(dir, "validation", "$o.bandvalues.json")); continue)
             bv = JSON.parsefile(joinpath(dir, "validation", "$o.bandvalues.json"))
             @test length(bv["samples"]) == 3
             s = bv["samples"][1]
@@ -414,6 +459,7 @@ const PLAN_FILES = String[]
             end
             for o in ops
                 path = joinpath(golden, "validation", "$o.bandvalues.json")
+                o in fonly && (@test !isfile(path); continue)
                 @test isfile(path)
                 isfile(path) || continue
                 @test golden_bandvalues_mismatch(d, o, JSON.parsefile(path)) === nothing
@@ -543,6 +589,42 @@ const PLAN_FILES = String[]
         dd = EarthSciIntegrator.DerivedDocument(doc)
         @test occursin("1267650600228229401496703205376", dd.bytes)
         @test EarthSciAST.serialize_esm_file(dd.file) == EarthSciAST.serialize_esm_file(EarthSciAST.load_string(dd.bytes))
+    end
+
+    # D151: an operator the schedule runs only frozen gets no Jacobian
+    # document, no `band_model` check and no band values; its stiffness, where
+    # rules 1–3 do not classify it, is `nonstiff` from source `frozen`.
+    @testset "an operator run only frozen has no Jacobian ($case)" for case in ("frozen", "frozen_auto")
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"))
+        dir = mktempdir()
+        write_plan(d, dir; bandvalues = true)
+        p = JSON.parsefile(joinpath(dir, "plan.json"))
+        @test !haskey(p["derived"], "derived/pbl.jacobian.esm")
+        @test !isfile(joinpath(dir, "derived", "pbl.jacobian.esm"))
+        @test !isfile(joinpath(dir, "validation", "pbl.bandvalues.json"))
+        for o in ("radiation", "microphysics")
+            @test haskey(p["derived"], "derived/$o.jacobian.esm")
+            @test isfile(joinpath(dir, "validation", "$o.bandvalues.json"))
+        end
+        @test [v["check"] for v in p["validation"] if get(v, "operator", nothing) == "pbl"] == ["non_empty"]
+        @test p["operators"]["pbl"]["stiffness"] ==
+            Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
+    end
+
+    # D152: a state the run config's `sampling_scale` names is sampled around
+    # its scale; every other state keeps the default rule.
+    @testset "sampling_scale" begin
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together_scaled.run.json"))
+        b, ctx = d.ctx.backend, d.ctx
+        L = EarthSciIntegrator.layout!(b, ctx)
+        q, T = L.offset["Asm.q"] + 1, L.offset["Asm.T"] + 1
+        for (_, u) in EarthSciIntegrator.samples!(b, ctx)
+            @test 0.001 <= u[q] < 0.003
+            @test 150 <= u[T] < 450
+        end
+        d0 = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together.run.json"))
+        without_rc(x) = (p = Dict{String, Any}(JSON.parse(EarthSciIntegrator.plan_json(x))); p["inputs"] = filter(kv -> kv[1] != "run_config", p["inputs"]); p)
+        @test without_rc(d) == without_rc(d0)
     end
 
     @testset "validation refuses" begin

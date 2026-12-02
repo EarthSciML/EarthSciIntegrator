@@ -20,9 +20,11 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const CASES: &[(&str, &str)] = &[
+    ("array_product", "named"),
     ("column_contraction", "auto"),
     ("cross_component_term", "by-label"),
     ("cross_component_term", "by-owner"),
+    ("cross_component_term", "by-readers"),
     ("emission_compose", "named"),
     ("forced_column", "named"),
     ("interp_slope", "named"),
@@ -67,6 +69,7 @@ const CASES: &[(&str, &str)] = &[
     ("box_scaled", "recover_method"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
+    ("guess_start", "newton"),
     ("argument_bands", "faces"),
     ("argument_bands", "nofaces"),
     ("toy_phase_joint", "adjoint"),
@@ -80,6 +83,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "map"),
     ("assembly_inline", "by-process"),
     ("assembly_inline", "frozen"),
+    ("assembly_inline", "frozen_auto"),
+    ("assembly_inline", "together_scaled"),
     ("assembly_inline", "together"),
     ("step_increment", "leaf"),
     ("step_increment", "remap"),
@@ -88,6 +93,14 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "subcycle"),
     ("picard_pairing", "picard"),
     ("picard_pairing", "newton"),
+    ("toy_column_staggered", "trbdf2"),
+    ("toy_column_staggered", "rodas4"),
+    ("held_inputs", "split"),
+    ("held_inputs", "frozen"),
+    ("held_inputs", "together"),
+    ("held_inputs", "split_linearized"),
+    ("held_inputs", "together_linearized"),
+    ("toy_column_staggered", "linearized"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -299,10 +312,14 @@ fn every_case() {
         // Each derived document loads and flattens, and the Jacobian
         // document has one band field per band and no `ic` equation.
         for (op, d) in &p.documents {
-            let jac_json: Value = serde_json::from_slice(&d.jacobian).unwrap();
+            // An operator run only frozen has no Jacobian document (D151).
+            let Some(jacobian) = d.jacobian.as_ref() else {
+                continue;
+            };
+            let jac_json: Value = serde_json::from_slice(jacobian).unwrap();
             // §2.2: every `const` value of both documents in the canonical
             // number form.
-            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", &d.jacobian)] {
+            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", jacobian)] {
                 let mut bad = Vec::new();
                 integral_float_consts(&serde_json::from_slice(bytes).unwrap(), &mut bad);
                 assert!(
@@ -324,13 +341,13 @@ fn every_case() {
             );
             let rhs = FlatView::new(std::str::from_utf8(&d.rhs).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.rhs: {e}"));
-            let jac = FlatView::new(std::str::from_utf8(&d.jacobian).unwrap())
+            let jac = FlatView::new(std::str::from_utf8(jacobian).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.jacobian: {e}"));
             // The planner loads a document from its wire form in memory, not
             // from its bytes (`FlatView::of_document`): the same document
             // with its keys in another order loads and flattens as the
             // bytes do.
-            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", &d.jacobian, &jac)] {
+            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", jacobian, &jac)] {
                 let doc = reversed_keys(&serde_json::from_slice(bytes).unwrap());
                 let mem = FlatView::of_document(doc)
                     .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.{kind}: {e}"));
@@ -449,11 +466,19 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
     }
     ours.sort();
     assert_eq!(files, ours, "{fixture}/{case}: derived documents");
-    // The band values: a missing file is a harness error (§8.2).
+    // The band values: a missing file is a harness error (§8.2). An
+    // operator run only frozen has no Jacobian, so no file (D151).
     for op in p.operators.keys() {
         let path = golden
             .join("validation")
             .join(format!("{op}.bandvalues.json"));
+        if p.documents.get(op).is_some_and(|d| d.jacobian.is_none()) {
+            assert!(
+                !path.exists(),
+                "{fixture}/{case}: {op} runs only frozen, and the golden has its band values"
+            );
+            continue;
+        }
         let text = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
                 "harness error: {fixture}/{case}: the golden has no {}: {e}",
@@ -531,7 +556,7 @@ fn band_model_catches_errors() {
         let (op, docs) = p.documents.iter().next().unwrap();
         let tspan = (p.interval.start, p.interval.end);
         let rhs: Value = serde_json::from_slice(&docs.rhs).unwrap();
-        let jac: Value = serde_json::from_slice(&docs.jacobian).unwrap();
+        let jac: Value = serde_json::from_slice(docs.jacobian.as_ref().unwrap()).unwrap();
         let dofs = Dofs::new(&p.model);
         let f = numeric::Program::new(&rhs, tspan, &dofs).unwrap();
         let jp = numeric::Program::new(&jac, tspan, &dofs).unwrap();
@@ -539,9 +564,10 @@ fn band_model_catches_errors() {
         let u0 = initial_state(&p, &dofs);
         let base = numeric::sampling_base(&u0);
         let s = &numeric::samples(&u0, tspan.0, tspan.1)[1];
-        let bands = &p.structures[op].bands;
-        let jb = numeric::band_jacobian(&jp, &dofs, bands, &s.u, s.t, &s.forcing).unwrap();
-        let pattern = numeric::pattern(&dofs, bands).unwrap();
+        let (bands, ops) = (&p.structures[op].bands, &p.structures[op].operators);
+        let jb =
+            numeric::band_jacobian(&jp, &dofs, bands, ops, &s.u, s.t, &s.forcing, &[]).unwrap();
+        let pattern = numeric::pattern(&dofs, bands, ops).unwrap();
         let rows = vec![true; dofs.n];
         let check = |jb: &numeric::Sparse, pattern: &numeric::Sparse| {
             let at = validation::At {
@@ -551,7 +577,7 @@ fn band_model_catches_errors() {
                 names: &names,
                 scale: None,
             };
-            validation::band_model(&f, &at, jb, pattern, &rows)
+            validation::band_model(&f, &at, jb, pattern, &rows, &[])
         };
         check(&jb, &pattern).unwrap();
         // A wrong value.
@@ -585,7 +611,8 @@ fn colourings_match_julia() {
     for (fixture, case, op, colours, sig) in want {
         let p = planned(fixture, case);
         let dofs = Dofs::new(&p.model);
-        let pattern = numeric::pattern(&dofs, &p.structures[*op].bands).unwrap();
+        let st = &p.structures[*op];
+        let pattern = numeric::pattern(&dofs, &st.bands, &st.operators).unwrap();
         let colour = validation::colour_columns(dofs.n, &pattern);
         assert_eq!(colour, validation::colour_columns(dofs.n, &pattern));
         let got = (
@@ -663,7 +690,7 @@ fn rhs_sum_catches_broken_splits() {
                 .zip(&views)
                 .map(|((o, _), v)| (o.as_str(), &v.flat))
                 .collect();
-            return Some(sumcheck::rhs_sum(&p.model, &refs));
+            return Some(sumcheck::rhs_sum(&p.model, &refs, &p.held));
         }
         None
     }
@@ -694,7 +721,7 @@ fn rhs_sum_catches_broken_splits() {
         let refs: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
             views.iter().map(|(o, v)| (o.as_str(), &v.flat)).collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).unwrap() > 0,
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap() > 0,
             "{fixture}/{case}"
         );
         // A term dropped: a fold's last summand removed.
@@ -762,7 +789,7 @@ fn rhs_sum_catches_broken_splits() {
             .map(|((o, _), v)| (o.as_str(), &v.flat))
             .collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).is_err(),
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).is_err(),
             "{fixture}/{case}: a default"
         );
     }
@@ -820,7 +847,7 @@ fn rhs_sum_catches_broken_splits() {
         .zip(&views)
         .map(|((o, _), v)| (o.as_str(), &v.flat))
         .collect();
-    let e = sumcheck::rhs_sum(&p.model, &refs).unwrap_err();
+    let e = sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap_err();
     assert!(e.contains("without defining it"), "{e}");
 }
 
@@ -831,11 +858,16 @@ fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
-    // `toy_column_imex`'s stencil seam (M4b, D131).
+    // `toy_column_imex`'s stencil seam (M4b, D131), and none for
+    // `toy_column_staggered`'s face set (D153).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
-            "forced_column" | "reseact_mini" | "argument_bands" | "toy_column_imex"
+            "forced_column"
+                | "reseact_mini"
+                | "argument_bands"
+                | "toy_column_imex"
+                | "toy_column_staggered"
         )
     }) {
         let ours = planned(fixture, case);
@@ -1053,6 +1085,44 @@ fn cross_component_term_by_label() {
 }
 
 #[test]
+fn cross_component_term_by_readers() {
+    // D162: the owner-less O3 sink reads Dep and Met, and `scavenging` lists both.
+    let p = planned("cross_component_term", "by-readers");
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+    assert_eq!(
+        p.operators["scavenging"].reads,
+        ["Chem.O3", "Dep.vd", "Met.h"]
+    );
+}
+
+#[test]
+fn cross_component_term_by_inline_readers() {
+    let path = run_config("cross_component_term", "by-readers");
+    let mut run: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    // The denominator is retained as an observed, so Met is an indirect reader.
+    run["inline"] = json!(["Join"]);
+    model["models"]["Join"] = json!({
+        "variables": {"hcopy": {"type": "unknown"}},
+        "equations": [{"lhs": "hcopy", "rhs": "Met.h"}]
+    });
+    model["coupling"][0]["connector"]["equations"][0]["expression"]["args"][1] =
+        json!("Join.hcopy");
+    let p = earthsci_integrator_planner::plan_in_memory(
+        "by-readers.run.json",
+        &serde_json::to_vec(&run).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+}
+
+#[test]
 fn cross_component_term_by_owner() {
     let p = planned("cross_component_term", "by-owner");
     let w = |n: &str| p.operators[n].writes.clone();
@@ -1137,7 +1207,7 @@ fn unnamed_lift() {
     let sets = json!({set: {"kind": "interval", "size": 4}});
     let d = &p.documents[op];
     let rhs: Value = serde_json::from_slice(&d.rhs).unwrap();
-    let jac: Value = serde_json::from_slice(&d.jacobian).unwrap();
+    let jac: Value = serde_json::from_slice(d.jacobian.as_ref().unwrap()).unwrap();
     for (name, doc) in [("rhs", &rhs), ("jacobian", &jac)] {
         assert_eq!(doc["index_sets"], sets, "{name} index_sets");
         assert!(doc.get("domain").is_none(), "{name} has a domain");
@@ -1266,7 +1336,8 @@ fn pointwise_chemistry() {
             );
             same(&eq["rhs"]["output_idx"], &json!(["i"]), "output_idx");
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         let fields = jac["models"]["JacobianEval"]["variables"]
             .as_object()
             .unwrap();
@@ -1370,7 +1441,8 @@ fn periodic_stencil() {
                 assert!((r.as_f64().unwrap() - 1.375).abs() < 1e-12);
             }
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         assert_eq!(
             jac["models"]["JacobianEval"]["variables"]
                 .as_object()
@@ -1382,6 +1454,29 @@ fn periodic_stencil() {
         let eqs = rhs["models"]["Transport"]["equations"].as_array().unwrap();
         assert_eq!(eqs.len(), 2);
         assert_eq!(eqs[1]["lhs"], json!({"op": "ic", "args": ["Transport.q"]}));
+    }
+}
+
+/// A column operator lists the vertical axis's face sets (D153), which a
+/// banded leaf's columns hold beside the axis; a frozen operator's
+/// structure is written as any other's.
+#[test]
+fn toy_column_staggered() {
+    for case in ["trbdf2", "rodas4"] {
+        let p = planned("toy_column_staggered", case);
+        let o = p.operator_json("dyn");
+        same(&o["locality"], &json!({"class": "column"}), "locality");
+        same(
+            &o["structure"]["column"],
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1}),
+            "column",
+        );
+        same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
+        same(
+            &p.operator_json("phys")["writes"],
+            &json!(["Col.Ts", "Col.Tsk", "Col.q"]),
+            "phys writes",
+        );
     }
 }
 
@@ -1431,7 +1526,8 @@ fn column_contraction() {
     let rho = &p.report["validation"]["gershgorin"]["default_column"]["rho"];
     assert!((rho[0].as_f64().unwrap() - 0.32).abs() < 1e-12);
     // The contracted band field has the row's index sets and one of extent 5.
-    let jac: Value = serde_json::from_slice(&p.documents["default_column"].jacobian).unwrap();
+    let jac: Value =
+        serde_json::from_slice(p.documents["default_column"].jacobian.as_ref().unwrap()).unwrap();
     let shape = jac["models"]["JacobianEval"]["variables"]["J_2"]["shape"].clone();
     assert_eq!(
         &shape.as_array().unwrap()[..3],
@@ -1761,4 +1857,82 @@ fn toy_photostationary_cells() {
         &json!({"halo": {"cell": 0}, "ranks": [1, 1], "shards": {"root": 1}, "tiles": [1, 1]}),
         "partition",
     );
+}
+
+/// D151: an operator the schedule runs only frozen gets no Jacobian
+/// document, no `band_model` check and no band values; its stiffness, where
+/// rules 1–3 do not classify it, is `nonstiff` from source `frozen`. The
+/// operators the schedule advances keep theirs.
+#[test]
+fn frozen_only_operator_has_no_jacobian() {
+    for case in ["frozen", "frozen_auto"] {
+        let p = planned("assembly_inline", case);
+        assert!(
+            p.documents["pbl"].jacobian.is_none(),
+            "{case}: pbl's Jacobian document"
+        );
+        for op in ["radiation", "microphysics"] {
+            assert!(
+                p.documents[op].jacobian.is_some(),
+                "{case}: {op}'s Jacobian document"
+            );
+        }
+        let checks: Vec<(String, String)> = p
+            .validation
+            .iter()
+            .filter(|v| v["operator"] == "pbl")
+            .map(|v| {
+                (
+                    v["check"].as_str().unwrap().to_string(),
+                    v["operator"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [("non_empty".to_string(), "\"pbl\"".to_string())],
+            "{case}"
+        );
+        assert!(p
+            .validation
+            .iter()
+            .any(|v| v["check"] == "band_model" && v["operator"] == "radiation"));
+        let u0 = vec![1.0; p.dofs().n];
+        assert!(p
+            .band_jacobian_at("pbl", &u0, 0.0, &numeric::Forcing::empty())
+            .is_err());
+        let stiffness = &p.operator_json("pbl")["stiffness"];
+        let want = if case == "frozen" {
+            json!({"class": "nonstiff", "source": "run_config"})
+        } else {
+            json!({"class": "nonstiff", "source": "frozen"})
+        };
+        assert_eq!(stiffness, &want, "{case}: pbl's stiffness");
+    }
+}
+
+/// D152: a state the run config's `sampling_scale` names is sampled around
+/// its scale; the plan is otherwise the one without the key.
+#[test]
+fn sampling_scale_moves_only_the_samples() {
+    let a = planned("assembly_inline", "together");
+    let b = planned("assembly_inline", "together_scaled");
+    let strip = |p: &Planned| {
+        let mut v: Value = serde_json::from_slice(&p.plan_bytes().unwrap()).unwrap();
+        v["inputs"]["run_config"] = Value::Null;
+        v
+    };
+    assert_eq!(strip(&a), strip(&b));
+    let dofs = Dofs::new(&b.model);
+    let u0 = initial_state(&b, &dofs);
+    let scales: std::collections::BTreeMap<String, f64> =
+        [("Asm.T".to_string(), 300.0), ("Asm.q".to_string(), 0.002)].into();
+    let base = numeric::scaled_sampling_base(&u0, &dofs, &scales);
+    let (qs, _) = &dofs.states["Asm.q"];
+    let (ts, _) = &dofs.states["Asm.T"];
+    assert_eq!((base[*qs], base[*ts]), (0.002, 300.0));
+    for s in numeric::samples_around(&base, 0.0, 600.0) {
+        assert!((0.001..0.003).contains(&s.u[*qs]), "{}", s.u[*qs]);
+        assert!((150.0..450.0).contains(&s.u[*ts]), "{}", s.u[*ts]);
+    }
 }

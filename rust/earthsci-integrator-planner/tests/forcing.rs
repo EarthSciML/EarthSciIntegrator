@@ -486,7 +486,7 @@ fn forcing_in_the_plan() {
         ("mix", "Kz", ("Chem", "F"), "Scale", "static"),
     ] {
         let docs = &p.documents[op];
-        for bytes in [&docs.rhs, &docs.jacobian] {
+        for bytes in [&docs.rhs, docs.jacobian.as_ref().unwrap()] {
             let d: Value = serde_json::from_slice(bytes).unwrap();
             assert_eq!(
                 d["data_sources"],

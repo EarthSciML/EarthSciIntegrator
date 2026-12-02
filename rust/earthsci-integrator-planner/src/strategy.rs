@@ -40,6 +40,9 @@ pub enum StiffnessSource {
     ReactionSystems,
     SolverHint,
     Gershgorin,
+    /// An operator the schedule runs only frozen (D151): no Jacobian, so no
+    /// Gershgorin bound.
+    Frozen,
 }
 
 impl StiffnessSource {
@@ -49,6 +52,7 @@ impl StiffnessSource {
             StiffnessSource::ReactionSystems => "reaction_systems",
             StiffnessSource::SolverHint => "solver_hint",
             StiffnessSource::Gershgorin => "gershgorin",
+            StiffnessSource::Frozen => "frozen",
         }
     }
 }

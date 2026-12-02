@@ -46,10 +46,11 @@
 // Index loops mirror the stage formulas.
 #![allow(clippy::needless_range_loop)]
 
-use crate::linalg::{LinearSolver, LinsolveKind, MatrixStorage, Structure};
+use crate::linalg::{BandedLu, ColumnLayout, LinearSolver, LinsolveKind, MatrixStorage, Structure};
 use crate::scalar::Scalar;
 use crate::tableau::{ErrorEstimate, Family, Form, Tableau};
 use crate::NormFn;
+use std::sync::Arc;
 
 /// Which terms of the leaf a right-hand side or Jacobian call sums: all of
 /// them, or one part of an IMEX partition (run-config §4.5). Outside IMEX
@@ -221,6 +222,31 @@ impl Implicit {
         })
     }
 
+    /// Backward Euler solved as one linearly implicit step (`implicit_solve:
+    /// "linearized"` on a `BackwardEuler` leaf, D166): one Newton iteration
+    /// from the step's start state with the Jacobian there and no
+    /// convergence test, `(I − hJ(u_n, t_n)) Δ = h f(u_n, t_n)`. It is the
+    /// linearized IMEX Euler step with every term implicit, so it is built
+    /// as that form; the method keeps its own name.
+    pub fn linearized_backward_euler(t: &Tableau) -> Result<Self, String> {
+        if t.name != "BackwardEuler" {
+            return Err(format!(
+                "{}: a linearized step is IMEXEuler's or BackwardEuler's",
+                t.name
+            ));
+        }
+        Ok(Implicit {
+            name: t.name.clone(),
+            form: ImplicitForm::ImexEuler {
+                linearized: true,
+                has_explicit: false,
+            },
+            stages: 1,
+            order: 1,
+            embedded_order: None,
+        })
+    }
+
     /// Whether the method has an error estimate.
     pub fn adaptive(&self) -> bool {
         matches!(self.form, ImplicitForm::Sdirk { .. })
@@ -257,9 +283,28 @@ impl Implicit {
         structure: Structure,
         linsolve: LinsolveKind,
     ) -> Result<ImplicitWork<T>, String> {
+        let lu = LinearSolver::new(linsolve, structure, n)?;
+        Ok(self.workspace_with_matrices(n, MatrixStorage::zeros(structure, n), lu))
+    }
+
+    /// A workspace for a banded solve with a possibly mixed column layout.
+    pub fn banded_workspace<T: Scalar>(&self, layout: Arc<ColumnLayout>) -> ImplicitWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::banded(layout.clone()),
+            LinearSolver::Banded(BandedLu::with_layout(layout)),
+        )
+    }
+
+    fn workspace_with_matrices<T: Scalar>(
+        &self,
+        n: usize,
+        jac: MatrixStorage<T>,
+        lu: LinearSolver<T>,
+    ) -> ImplicitWork<T> {
         let s = self.stages.max(1);
         let v = || vec![T::zero(); n];
-        Ok(ImplicitWork {
+        ImplicitWork {
             y: vec![v(); s.max(2)],
             z: vec![v(); s],
             zc: v(),
@@ -268,9 +313,9 @@ impl Implicit {
             r: v(),
             ustep: v(),
             e: vec![0.0; n],
-            jac: MatrixStorage::zeros(structure, n),
-            w: MatrixStorage::zeros(structure, n),
-            lu: LinearSolver::new(linsolve, structure, n)?,
+            w: jac.clone(),
+            jac,
+            lu,
             unew: v(),
             fend: v(),
             prev_u: v(),
@@ -280,7 +325,7 @@ impl Implicit {
             newton_iters: 0,
             newton_solves: 0,
             mass: None,
-        })
+        }
     }
 
     /// Forms `J` of `part` at `(u, t)` and factors `M = σI − J` with

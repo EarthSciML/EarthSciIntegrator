@@ -74,6 +74,7 @@ The run config's `adjoint.functional` (architecture §4.2, §10) defines
   - Rosenbrock23, likewise: $k_{q,1} = \psi(u_n) + h d\,\psi(k_1)$, $k_{q,2} = \big((\psi(U_2) - k_{q,1}) + h d\,(\psi(k_2) - \psi(k_1))\big) + k_{q,1}$, $\Delta q = h\, k_{q,2}$;
   - SDIRK and ESDIRK: $\Delta q = \sum_i b_i\,\big(h\,\psi(Z_i)\big)$ at the stage states $Z_i$ ($Z_1 = u_n$ for an explicit first stage), summed over ascending $i$ skipping zero $b_i$. Since $\psi$ does not read $q$, the $q$ component of stage $i$ is exactly $z_{q,i} = h\,\psi(Z_i)$, with no Newton iteration;
   - θ-method: $\Delta q = (h(1-\theta))\,\psi(u_n) + \theta\,\big(h\,\psi(u_{n+1})\big)$, the first term absent at θ = 1 and the second at θ = 0, as the state's $\tau$ and $\theta z$ (spec/methods.md §6);
+  - linearized BackwardEuler (D166): the one-stage transformed Rosenbrock formula with $U_1 = u_n$, $k_1 = \Delta$, $b_1 = 1$ and $\sigma = 1/h$ gives $\Delta q = (\psi(u_n) + \psi(\Delta))/\sigma$;
   - IMEX Euler: refused at M1. Which part, $f_E$ or $f_I$, integrates $q$ is not specified (§8).
   
   A general $\psi$ under Rosenbrock methods follows later. At M1 a functional with an integral term is accepted only for a schedule that is a single leaf, and refused otherwise.

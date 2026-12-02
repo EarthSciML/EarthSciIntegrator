@@ -679,8 +679,28 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
+/// The operators the schedule runs only frozen (D145, D151): each is named
+/// by some node's `frozen` list and by no `leaf`, `coupled` or `solve` node.
+/// Such an operator's tendency is a constant of each step it is added to, so
+/// nothing reads its Jacobian.
+pub fn frozen_only(root: &Node) -> BTreeSet<String> {
+    let mut frozen = BTreeSet::new();
+    let mut advanced = BTreeSet::new();
+    for n in root.preorder() {
+        frozen.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
+        match &n.kind {
+            Kind::Leaf { ops, .. } => advanced.extend(ops.iter().cloned()),
+            Kind::Solve => {
+                advanced.insert(crate::algebraic::solve_op(n));
+            }
+            _ => {}
+        }
+    }
+    frozen.difference(&advanced).cloned().collect()
+}
+
 /// The operator names a node's `frozen` list holds, with their pointers.
-fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(Value::Array(list)) = n.value.get("frozen") {
         for (i, f) in list.iter().enumerate() {
@@ -1171,7 +1191,10 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
 fn rule_13(root: &Node) -> Result<()> {
     for n in root.leaves() {
         let alg = n.value.get("alg").and_then(Value::as_str).unwrap_or("auto");
-        if alg != "auto" && !n.dt_given() && !has_error_estimate(alg) {
+        // D166: BackwardEuler solved as one linearly implicit step has none.
+        let linearized = alg == "BackwardEuler"
+            && n.value.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
+        if alg != "auto" && !n.dt_given() && (!has_error_estimate(alg) || linearized) {
             return Err(refuse(
                 codes::ADAPTIVE_WITHOUT_ERROR_ESTIMATE,
                 n.key_ptr("alg"),
@@ -1509,6 +1532,13 @@ pub fn write(
                         .cloned()
                         .unwrap_or(json!("converged")),
                 );
+            }
+            // D166: a BackwardEuler leaf solved as one linearly implicit
+            // step says so.
+            if s.alg == "BackwardEuler" {
+                if let Some(x) = given("implicit_solve") {
+                    out.insert("implicit_solve".into(), x.clone());
+                }
             }
             if s.alg == "Theta" {
                 if let Some(t) = given("theta") {

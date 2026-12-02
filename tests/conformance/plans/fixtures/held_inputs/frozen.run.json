@@ -1,0 +1,32 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D165 with D145: radiation frozen into the boundary layer's BackwardEuler leaf; the leaf does not advance radiation, so the boundary layer holds Rad.heat.",
+  "model": "model.esm",
+  "inline": [
+    "Asm"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "leaf": "pbl",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "linsolve": "dense_lu",
+    "frozen": [
+      "radiation"
+    ]
+  }
+}

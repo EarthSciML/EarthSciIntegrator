@@ -16,15 +16,23 @@
 //! parameters in code-point order of their names, at their defaults.
 
 use crate::config::{increment_element, Node, RunConfig};
-use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing};
-use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
+use crate::forcing::{
+    plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing, StepScope,
+};
+use crate::operator::{
+    Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
+};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
+use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
     esm_problem, rhs_program, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
     SlotKind,
 };
-use earthsci_integrator_planner::numeric::{band_field, band_scatter, Dofs, Forcing, Program};
+use earthsci_integrator_planner::numeric::{
+    band_field, band_operators, band_scatter, Dofs, Forcing, Program,
+};
+use earthsci_integrator_solvers::linalg::ColumnVar;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -265,6 +273,76 @@ pub(crate) struct Document {
     /// offset, length)` and the plan document's output length, so that its
     /// output is handed on in the plan document's layout.
     remap: Option<Remap>,
+    /// A held operator's document (spec/plan.md §5.4.1, D165): the held
+    /// values and, per held observed in order, the program offset of its
+    /// state in this document.
+    held: Option<(Arc<HeldState>, Vec<usize>)>,
+}
+
+/// A held operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its
+/// held-values document and its initial values. Step values are carried by
+/// the bound leaf invocation, so concurrent runs can share this document.
+pub(crate) struct HeldState {
+    names: Vec<String>,
+    values: Document,
+    /// Each held observed's block in the held-values document's program.
+    slots: Vec<(usize, usize)>,
+    initial: Vec<Vec<f64>>,
+}
+
+impl HeldState {
+    fn new<T: Scalar>(
+        names: Vec<String>,
+        values: Document,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+    ) -> Result<HeldState, String> {
+        let slots = (1..=names.len())
+            .map(|k| {
+                let x = earthsci_integrator_planner::algebraic::frozen_state(k);
+                values
+                    .prog
+                    .block_range(&x)
+                    .ok_or_else(|| format!("its held-values document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut state = HeldState {
+            names,
+            values,
+            slots,
+            initial: Vec::new(),
+        };
+        state.initial = state
+            .sample(u, p, t)
+            .map_err(|e| format!("at the initial state: {e}"))?;
+        Ok(state)
+    }
+
+    /// Evaluates the held observeds at `(u, p, t)`.
+    fn sample<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        self.values.eval(u, p, t, |du| {
+            self.slots
+                .iter()
+                .map(|&(off, len)| du[off..off + len].to_vec())
+                .collect()
+        })
+    }
+
+    /// Where each held observed's state is in the program `prog`.
+    fn offsets_in(&self, prog: &Program) -> Result<Vec<usize>, String> {
+        self.names
+            .iter()
+            .zip(&self.slots)
+            .map(|(o, &(_, len))| match prog.block_range(o) {
+                Some((off, n)) if n == len => Ok(off),
+                Some((_, n)) => Err(format!(
+                    "its held state {o} has {n} elements, the held value {len}"
+                )),
+                None => Err(format!("it has no held state {o}")),
+            })
+            .collect()
+    }
 }
 
 impl Document {
@@ -311,6 +389,7 @@ impl Document {
             timeline,
             shifts: Vec::new(),
             remap: None,
+            held: None,
         })
     }
 
@@ -341,6 +420,25 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         let fs = self.array_inputs.forcing_set(&self.prog, forcing, p)?;
+        if let Some((state, offs)) = &self.held {
+            // §5.4.1: the held states from the values held at the step's
+            // start.
+            let current = match StepScope::holds() {
+                Some(holds) => Some(holds.get(Arc::as_ptr(state) as usize).ok_or_else(|| {
+                    "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)".to_string()
+                })?),
+                None => None,
+            };
+            let vals = current.as_deref().unwrap_or(&state.initial);
+            let extra: Vec<(usize, &[f64])> = offs
+                .iter()
+                .zip(vals)
+                .map(|(&o, v)| (o, v.as_slice()))
+                .collect();
+            return self
+                .prog
+                .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, g);
+        }
         if self.remap.is_none() {
             return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &fs, g);
         }
@@ -427,6 +525,10 @@ pub(crate) struct Switching {
     time: Option<Document>,
 }
 
+/// A state's dimension that is a column operator's axis or one of its face
+/// sets (0-based), and the shape's other index sets (D153).
+type ColumnDim = (usize, Vec<String>);
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -449,7 +551,9 @@ pub struct PlannedOperator {
     /// document, beside its canonical DOF.
     rhs_writes: Vec<(usize, usize)>,
     pub(crate) rhs: Document,
-    pub(crate) jacobian: Document,
+    /// `None` for an operator the schedule runs only frozen (D151): it
+    /// provides `rhs` only.
+    pub(crate) jacobian: Option<Document>,
     /// The time-derivative document (spec/plan.md §6.7) with, per band
     /// field, `(program offset, row variable's first canonical DOF,
     /// cells)`; `None` when the plan has none for this operator.
@@ -462,11 +566,18 @@ pub struct PlannedOperator {
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
     /// for each state of `states`, the 0-based dimension of its shape that
-    /// is that axis, if any (D131).
-    column: Option<(String, Vec<Option<usize>>)>,
+    /// is that axis or one of its face sets (`structure.column.faces`), with
+    /// the shape's other index sets, if it has exactly one such dimension
+    /// (D131, D153).
+    column: Option<(String, Vec<Option<ColumnDim>>)>,
     /// The switching surfaces (spec/methods.md §16.2), `None` for an
     /// operator without any.
     pub(crate) switching: Option<Switching>,
+    /// Its held inputs (spec/plan.md §5.4.1, D165), `None` without any.
+    held: Option<Arc<HeldState>>,
+    /// Whether its document has switching surfaces that are not located
+    /// because it has held inputs.
+    unlocated: bool,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
@@ -488,7 +599,8 @@ impl PlannedOperator {
     fn jac_doc(&self, p: &[f64]) -> &Document {
         self.shifted(p)
             .and_then(|s| s.jac.as_ref())
-            .unwrap_or(&self.jacobian)
+            .or(self.jacobian.as_ref())
+            .expect("an operator without a Jacobian document provides no Jacobian call (D151)")
     }
 
     /// Records the first evaluation fault.
@@ -614,11 +726,27 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
-        // §8.3, D131: the leaf's own state variables, whole, of one shape
-        // that holds the axis at one dimension.
+        let ColumnVariables { axis, ncols, vars } =
+            <Self as Operator<T>>::column_variables(self, dofs)?;
+        let first = vars.first()?;
+        vars.iter()
+            .all(|v| v.nv == first.nv && v.stride == first.stride)
+            .then_some(ColumnOver {
+                axis,
+                ncols,
+                n: vars.len(),
+                nv: first.nv,
+                stride: first.stride,
+            })
+    }
+    fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
+        // §8.3, D131, D153: the state variables at `dofs`, whole, each
+        // holding the axis or a face set of it at one dimension, the others
+        // the same index sets of the same extents.
         let (axis, dims) = self.column.as_ref()?;
-        let mut shape: Option<(&Vec<usize>, usize)> = None;
-        let (mut whole, mut n) = (0, 0);
+        let mut horizontal: Option<(&Vec<String>, Vec<usize>)> = None;
+        let mut vars = Vec::new();
+        let mut whole = 0;
         for ((start, ext), dim) in self.states.iter().zip(dims) {
             let len: usize = ext.iter().product();
             let lo = dofs.partition_point(|&j| j < *start);
@@ -626,30 +754,36 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             if hi == lo {
                 continue;
             }
-            let d = (*dim)?;
+            let (d, rest) = dim.as_ref()?;
             if hi - lo != len {
                 return None;
             }
-            match shape {
-                None => shape = Some((ext, d)),
-                Some((e, d0)) if e == ext && d0 == d => {}
+            let hext: Vec<usize> = ext
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != *d)
+                .map(|(_, &e)| e)
+                .collect();
+            match &horizontal {
+                None => horizontal = Some((rest, hext)),
+                Some((r0, h0)) if *r0 == rest && *h0 == hext => {}
                 _ => return None,
             }
+            vars.push(ColumnVar {
+                start: *start,
+                nv: ext[*d],
+                stride: ext[..*d].iter().product(),
+            });
             whole += len;
-            n += 1;
         }
-        let (ext, d) = shape?;
+        let (_, hext) = horizontal?;
         if whole != dofs.len() {
             return None;
         }
-        let nv = ext[d];
-        let ncells: usize = ext.iter().product();
-        Some(ColumnOver {
+        Some(ColumnVariables {
             axis: axis.clone(),
-            ncols: ncells / nv,
-            n,
-            nv,
-            stride: ext[..d].iter().product(),
+            ncols: hext.iter().product(),
+            vars,
         })
     }
     fn band_entries(&self) -> Vec<(usize, usize)> {
@@ -694,7 +828,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
         if self.rhs.prog.forcing_slot_names().is_empty()
-            && self.jacobian.prog.forcing_slot_names().is_empty()
+            && self
+                .jacobian
+                .as_ref()
+                .is_none_or(|j| j.prog.forcing_slot_names().is_empty())
         {
             return Vec::new();
         }
@@ -705,7 +842,8 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // that does not depend on t, §8.3, D102); vjp_p and the
         // second-order calls wait for U7 and U8.
         match call {
-            Call::Rhs | Call::JvpU | Call::VjpU | Call::Jac => true,
+            Call::Rhs => true,
+            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some(),
             Call::Ft => !self.depends_on_t || self.time.is_some(),
             _ => false,
         }
@@ -717,6 +855,24 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(self)
     }
 
+    fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+    fn unlocated_switching(&self) -> bool {
+        self.unlocated
+    }
+    fn hold(&self, u: &[T], p: &[f64], t: f64) {
+        if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
+            let current = match h.sample(u, p, t) {
+                Ok(values) => Some(values.into()),
+                Err(e) => {
+                    self.record("held-values", e);
+                    None
+                }
+            };
+            holds.set(Arc::as_ptr(h) as usize, current);
+        }
+    }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
         let done = self.rhs_doc(p).eval(u, p, t, |du| {
             for &(dof, off) in &self.rhs_writes {
@@ -869,16 +1025,20 @@ fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
 enum Role {
     /// A term operator of a `leaf`, `coupled` or `split_explicit` node.
     Term,
+    /// A term operator that appears only in `frozen` entries.
+    Frozen,
     /// A map operator (`{"map": op}`, §4.10).
     Map,
     /// An algebraic operator (`{"solve": op}`, §4.10).
     Algebraic,
 }
 
-/// Adds `name` to `out` unless it is there already.
+/// Adds `name` in order of first appearance. Direct use supersedes frozen use.
 fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
-    if !out.iter().any(|(n, _)| n == name) {
-        out.push((name.to_string(), role));
+    match out.iter_mut().find(|(n, _)| n == name) {
+        Some((_, previous)) if *previous == Role::Frozen => *previous = role,
+        Some(_) => {}
+        None => out.push((name.to_string(), role)),
     }
 }
 
@@ -893,10 +1053,10 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                 if k == "frozen" {
                     for e in v.as_array().into_iter().flatten() {
                         match e {
-                            Value::String(s) => add_operator(out, s, Role::Term),
+                            Value::String(s) => add_operator(out, s, Role::Frozen),
                             Value::Object(m) => {
                                 if let Some(s) = m.get("every").and_then(Value::as_str) {
-                                    add_operator(out, s, Role::Term);
+                                    add_operator(out, s, Role::Frozen);
                                 }
                             }
                             _ => {}
@@ -1019,15 +1179,16 @@ fn load_plan_from<T: Scalar>(
     struct Built {
         name: String,
         rhs_path: String,
-        jac_path: String,
+        // `None` for an operator the schedule runs only frozen (D151).
+        jac_path: Option<String>,
         rhs_prog: RhsProgram,
-        jac_prog: RhsProgram,
+        jac_prog: Option<RhsProgram>,
         time_path: Option<String>,
         time_prog: Option<RhsProgram>,
     }
     let mut built = Vec::new();
     let mut slots: BTreeMap<String, earthsci_ast::ForcingSlot> = BTreeMap::new();
-    for (name, _) in &names {
+    for (name, role) in &names {
         let entry = &plan["operators"][name];
         if !entry.is_object() {
             return Err(cfg(format!(
@@ -1052,7 +1213,14 @@ fn load_plan_from<T: Scalar>(
                 .cloned()
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no {kind} document")))
         };
-        let (rhs_path, jac_path) = (path_of(first)?, path_of("jacobian")?);
+        let rhs_path = path_of(first)?;
+        // Only a frozen-only operator can omit its Jacobian. Older plans
+        // may still list a Jacobian for such an operator (D151).
+        let jac_path = if *role == Role::Frozen {
+            docs.get(&(name.clone(), "jacobian".to_string())).cloned()
+        } else {
+            Some(path_of("jacobian")?)
+        };
         let time_path = docs
             .get(&(name.clone(), "time_derivative".to_string()))
             .cloned();
@@ -1067,23 +1235,44 @@ fn load_plan_from<T: Scalar>(
         let (rhs_prob, rhs_prog) = src
             .build_program(&rhs_path, tspan)
             .map_err(|e| refuse(name, &rhs_path, e))?;
-        let (_, jac_prog) = src
-            .build_program(&jac_path, tspan)
-            .map_err(|e| refuse(name, &jac_path, e))?;
+        let jac_prog = match &jac_path {
+            Some(jp) => Some(
+                src.build_program(jp, tspan)
+                    .map_err(|e| refuse(name, jp, e))?
+                    .1,
+            ),
+            None => None,
+        };
 
-        let this = program_dofs(&rhs_prog, |_| false);
-        let jac_states = program_dofs(&jac_prog, |n| n.starts_with(&format!("{JACOBIAN_MODEL}.")));
-        if jac_states.states != this.states {
-            return Err(refuse(
-                name,
-                &jac_path,
-                "its states are not those of the right-hand-side document",
-            ));
+        // A held operator's documents hold its held observeds as states
+        // beside the model's (spec/plan.md §5.4.1).
+        let held_names: Vec<String> = entry["held"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let this = program_dofs(&rhs_prog, |n| held_names.iter().any(|h| h == n));
+        if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
+            let jac_states = program_dofs(jprog, |n| {
+                n.starts_with(&format!("{JACOBIAN_MODEL}.")) || held_names.iter().any(|h| h == n)
+            });
+            if jac_states.states != this.states {
+                return Err(refuse(
+                    name,
+                    jp,
+                    "its states are not those of the right-hand-side document",
+                ));
+            }
         }
         // §8.4.1: a slot names a data-fed parameter of the plan, with its
         // shape.
         let sizes = index_set_sizes(src, &rhs_path).map_err(|e| refuse(name, &rhs_path, e))?;
-        let mut progs = vec![(&rhs_prog, &rhs_path), (&jac_prog, &jac_path)];
+        let mut progs = vec![(&rhs_prog, &rhs_path)];
+        if let (Some(jp), Some(path)) = (&jac_prog, &jac_path) {
+            progs.push((jp, path));
+        }
         if let (Some(tp), Some(path)) = (&time_prog, &time_path) {
             progs.push((tp, path));
         }
@@ -1211,15 +1400,20 @@ fn load_plan_from<T: Scalar>(
         let timeline = md
             .timeline(&read, &slots, tspan, data)
             .map_err(|e| cfg(format!("the data: {e}")))?;
-        if md.ic_reads(&forcing).map_err(cfg)? {
+        let first = built.first().expect("at least one operator");
+        let file = src
+            .load(&first.rhs_path)
+            .map_err(|e| refuse(&first.name, &first.rhs_path, e))?;
+        let flat = earthsci_ast::flatten(&file)
+            .map_err(|e| refuse(&first.name, &first.rhs_path, e.to_string()))?;
+        let ic_reads = earthsci_integrator_planner::model::ic_reads(&flat);
+        if forcing.keys().any(|name| ic_reads.contains(name)) {
             // §8.4.5: the initial state of EarthSciAST's Problem of the first
             // operator's derived document with the model's providers,
-            // permuted into canonical order. The derived document carries
-            // the model's `ic` equations and builds, where the model's own
-            // implicit equations may not (D140).
-            let first = &built.first().expect("at least one operator").rhs_path;
+            // permuted into canonical order. Its initial conditions include
+            // the solved-unknown guesses the planner promoted (D167).
             let prob = md
-                .derived_problem(&dir.join(first), &forcing, tspan, data)
+                .derived_problem(&dir.join(&first.rhs_path), &forcing, tspan, data)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
@@ -1363,6 +1557,7 @@ fn load_plan_from<T: Scalar>(
     let mut site_index = crate::switching::SiteIndex::default();
     let mut nslots = 0;
     let mut switch_progs: HashMap<String, SwitchingPrograms> = HashMap::new();
+    let mut unlocated: BTreeSet<String> = BTreeSet::new();
     for b in &built {
         if plan["operators"][&b.name]["kind"].as_str() != Some("rhs") {
             continue;
@@ -1374,6 +1569,13 @@ fn load_plan_from<T: Scalar>(
         let doc = read(&b.rhs_path)?;
         let found = crate::switching::discover(&doc);
         if found.is_empty() {
+            continue;
+        }
+        // An operator with held inputs (spec/plan.md §5.4.1) has no
+        // switching documents: an adaptive leaf that advances it is refused
+        // when it is built (`unlocated_switching`).
+        if plan["operators"][&b.name]["held"].is_array() {
+            unlocated.insert(b.name.clone());
             continue;
         }
         let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
@@ -1407,7 +1609,10 @@ fn load_plan_from<T: Scalar>(
             .map_err(|e| refuse(&b.name, &b.rhs_path, e))?;
         let g = build(&g, &b.rhs_path)?;
         let rhs = shifted(&doc, &b.rhs_path)?;
-        let jac = shifted(&read(&b.jac_path)?, &b.jac_path)?;
+        let jac = match &b.jac_path {
+            Some(jp) => shifted(&read(jp)?, jp)?,
+            None => None,
+        };
         let time = match &b.time_path {
             Some(tp) => shifted(&read(tp)?, tp)?,
             None => None,
@@ -1482,35 +1687,113 @@ fn load_plan_from<T: Scalar>(
                     sites,
                     n_params: m.params.len(),
                     rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
-                    jac: shifted(sp.jac, &b.jac_prog, jac_path)?,
+                    jac: match (&b.jac_prog, jac_path) {
+                        (Some(jp), Some(path)) => shifted(sp.jac, jp, path)?,
+                        _ => None,
+                    },
                     time,
                 })
             }
         };
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
-        let rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
+        let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
-        let jacobian = Document::new(jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
-            .map_err(|e| refuse(name, jac_path, e))?;
+        let mut jacobian = match (jac_prog, jac_path) {
+            (Some(jp), Some(path)) => Some(
+                Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, path, e))?,
+            ),
+            _ => None,
+        };
+        // §5.4.1, §6.9 (D165): the held inputs, held first at the initial
+        // state so that the documents can be checked there.
+        let held_names: Vec<String> = entry["held"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let held = if held_names.is_empty() {
+            None
+        } else {
+            let hp = docs
+                .get(&(name.clone(), "held".to_string()))
+                .ok_or_else(|| cfg(format!("operator {name}: the plan has no held document")))?;
+            let (_, hprog) = src
+                .build_program(hp, tspan)
+                .map_err(|e| refuse(name, hp, e))?;
+            let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
+                .map_err(|e| refuse(name, hp, e))?;
+            let state = Arc::new(
+                HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
+                    .map_err(|e| refuse(name, hp, e))?,
+            );
+            let offs = state
+                .offsets_in(&rhs.prog)
+                .map_err(|e| refuse(name, rhs_path, e))?;
+            rhs.held = Some((state.clone(), offs));
+            if let (Some(j), Some(path)) = (jacobian.as_mut(), jac_path) {
+                let offs = state
+                    .offsets_in(&j.prog)
+                    .map_err(|e| refuse(name, path, e))?;
+                j.held = Some((state.clone(), offs));
+            }
+            Some(state)
+        };
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
         // every step of the run.
-        for (doc, path) in [(&rhs, rhs_path), (&jacobian, jac_path)] {
+        let mut checked = vec![(&rhs, rhs_path)];
+        if let (Some(j), Some(path)) = (&jacobian, jac_path) {
+            checked.push((j, path));
+        }
+        for (doc, path) in checked {
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
         }
         let time_doc = match (time_prog, &b.time_path) {
             (Some(tp), Some(path)) => {
-                let d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
+                let mut d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
+                if let Some(state) = &held {
+                    let offs = state
+                        .offsets_in(&d.prog)
+                        .map_err(|e| refuse(name, path, e))?;
+                    d.held = Some((state.clone(), offs));
+                }
                 d.eval(&m.u0, &m.p, tspan.0, |_| ())
                     .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
                 Some(d)
             }
             _ => None,
         };
+        // An operator reference in a band's column index resolves against
+        // the right-hand-side document's registry, the bands' source.
+        let band_ops = if jacobian.is_some() {
+            band_operators(
+                entry["structure"]["bands"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+                || src.load(rhs_path),
+            )
+            .map_err(|e| refuse(name, rhs_path, e))?
+        } else {
+            OperatorRegistry::default()
+        };
         operators.push(Arc::new(build_operator(
-            name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc, switching,
+            name,
+            entry,
+            &m.dofs,
+            &m.shapes,
+            m.ncells,
+            rhs,
+            jacobian,
+            time_doc,
+            switching,
+            &band_ops,
+            held,
+            unlocated.contains(name),
         )?));
     }
 
@@ -1856,12 +2139,13 @@ impl PlannedFrozen {
                     .enumerate()
                     .map(|(i, &d)| (tolf[d], i))
                     .collect();
-                for (k, b) in entry["frozen_bands"]
+                let frozen_bands = entry["frozen_bands"]
                     .as_array()
-                    .ok_or_else(|| refuse(name, jp, "the plan entry has no frozen_bands"))?
-                    .iter()
-                    .enumerate()
-                {
+                    .ok_or_else(|| refuse(name, jp, "the plan entry has no frozen_bands"))?;
+                // The frozen bands come from the frozen residual document.
+                let band_ops = band_operators(frozen_bands, || src.load(rpath))
+                    .map_err(|e| refuse(name, rpath, e))?;
+                for (k, b) in frozen_bands.iter().enumerate() {
                     let field = band_field(k + 1);
                     let (base, len) = jac
                         .prog
@@ -1871,7 +2155,7 @@ impl PlannedFrozen {
                     with_coef["coef"] = json!(0);
                     let en = earthsci_astdiff::parse_band(&with_coef)
                         .map_err(|e| refuse(name, jp, format!("band {}: {e}", k + 1)))?;
-                    let scatter = band_scatter(&lf, &en, len, &field)
+                    let scatter = band_scatter(&lf, &en, &band_ops, len, &field)
                         .map_err(|e| refuse(name, jp, format!("band {}: {e}", k + 1)))?;
                     for (off, r, c) in scatter {
                         if let (Some(&ri), Some(&ci)) = (zpos.get(&r), zpos.get(&c)) {
@@ -2381,9 +2665,12 @@ fn build_operator(
     shapes: &BTreeMap<String, Vec<String>>,
     ncells: Option<usize>,
     rhs: Document,
-    jacobian: Document,
+    jacobian: Option<Document>,
     time_doc: Option<Document>,
     switching: Option<Switching>,
+    band_ops: &OperatorRegistry,
+    held: Option<Arc<HeldState>>,
+    unlocated: bool,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -2412,14 +2699,14 @@ fn build_operator(
     rhs_writes.dedup();
     let writes: Vec<usize> = rhs_writes.iter().map(|&(j, _)| j).collect();
 
-    // The band points, scattered once (spec/plan.md §6.2).
+    // The band points, scattered once (spec/plan.md §6.2); none without a
+    // Jacobian document (an operator run only frozen, D151).
     let mut points = Vec::new();
-    for (k, b) in st["bands"]
+    let bands = st["bands"]
         .as_array()
-        .ok_or_else(|| bad("no bands".into()))?
-        .iter()
-        .enumerate()
-    {
+        .ok_or_else(|| bad("no bands".into()))?;
+    for (k, b) in bands.iter().enumerate() {
+        let Some(jacobian) = &jacobian else { break };
         let field = band_field(k + 1);
         let (base, len) = jacobian
             .prog
@@ -2429,7 +2716,7 @@ fn build_operator(
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        let scatter = band_scatter(dofs, &en, len, &field)
+        let scatter = band_scatter(dofs, &en, band_ops, len, &field)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
         points.extend(scatter.into_iter().map(|(off, r, c)| (base + off, r, c)));
     }
@@ -2497,16 +2784,32 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // A column operator's axis, at its dimension of each state (D131).
+    // A column operator's axis, at its dimension of each state: the axis
+    // or one of its face sets, which the plan lists (D131, D153).
     let column = st["column"]["axis"].as_str().map(|axis| {
+        let faces: Vec<&str> = st["column"]["faces"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let vertical = |a: &str| a == axis || faces.contains(&a);
         (
             axis.to_string(),
             dofs.states
                 .keys()
                 .map(|x| {
-                    shapes
-                        .get(x)
-                        .and_then(|sh| sh.iter().position(|a| a == axis))
+                    let sh = shapes.get(x)?;
+                    let mut at = (0..sh.len()).filter(|&i| vertical(&sh[i]));
+                    let d = at.next()?;
+                    if at.next().is_some() {
+                        return None;
+                    }
+                    let rest = sh
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != d)
+                        .map(|(_, a)| a.clone())
+                        .collect();
+                    Some((d, rest))
                 })
                 .collect(),
         )
@@ -2530,6 +2833,8 @@ fn build_operator(
         points,
         time,
         switching,
+        held,
+        unlocated,
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
     })
@@ -2542,10 +2847,10 @@ mod tests {
     #[test]
     fn schedule_operators_in_tree_order() {
         let sched = json!({"sequence": [
-            {"leaf": ["kinetics", "advection"], "frozen": [{"every": "advection"}]},
+            {"leaf": "kinetics", "frozen": [{"every": "advection"}, "physics"]},
             {"map": "clip"},
             {"solve": "balance", "unknowns": ["x"]},
-            {"leaf": "kinetics"}
+            {"leaf": "advection", "frozen": ["kinetics"]}
         ]});
         let mut out = Vec::new();
         schedule_operators(&sched, &mut out);
@@ -2554,6 +2859,7 @@ mod tests {
             [
                 ("kinetics".to_string(), Role::Term),
                 ("advection".to_string(), Role::Term),
+                ("physics".to_string(), Role::Frozen),
                 ("clip".to_string(), Role::Map),
                 ("balance".to_string(), Role::Algebraic),
             ]

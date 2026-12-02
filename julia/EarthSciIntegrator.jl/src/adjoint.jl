@@ -17,6 +17,8 @@ the forward pass reached it with (the last step that ends at it).
 """
 function leaf_adjoint!(entry, λ, p̄, seeds)
     leaf = entry[2]
+    any(holds, leaf.ops.ops) &&
+        throw(UnsupportedError("adjoint: a leaf has operators with held inputs, whose adjoint is not implemented (spec/plan.md §5.4.1)"))
     leaf.state === nothing && return _leaf_adjoint!(entry, λ, p̄, seeds)
     # A leaf that advances part of the model state is reversed over its own
     # state vector. The states it does not advance are unchanged by it, and

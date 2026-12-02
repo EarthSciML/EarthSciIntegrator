@@ -94,6 +94,34 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         end
     end
 
+    @testset "a mapped guess reads data at the start of the run" begin
+        fixture = joinpath(REPO, "tests", "conformance", "plans", "fixtures", "guess_start")
+        doc = JSON.parsefile(joinpath(fixture, "model.esm"))
+        decay = toy_doc("data_decay_ic.esm")
+        doc["domain"] = decay["domain"]
+        doc["data_sources"] = Dict("Scale" => decay["data_sources"]["Scale"])
+        doc["index_sets"]["cell"]["size"] = 3
+        vars = doc["models"]["Cubic"]["variables"]
+        vars["c"]["default"] = 1.0
+        vars["z0"]["default"] = 0.5
+        doc["models"]["Seed"] = Dict(
+            "variables" => Dict(
+                "z0" => Dict(
+                    "type" => "parameter", "shape" => ["cell"], "default" => 0.5,
+                    "update" => decay["models"]["Decay"]["variables"]["s"]["update"]
+                )
+            ),
+            "equations" => []
+        )
+        doc["coupling"] = [
+            Dict("type" => "variable_map", "from" => "Seed.z0", "to" => "Cubic.z0", "transform" => "param_to_var"),
+        ]
+        rc = JSON.parsefile(joinpath(fixture, "newton.run.json"))
+        rc["model"] = "../toys/$(write_toy("mapped_guess.esm", doc))"
+        dir = plan_data_case("data.mapped_guess", rc, [0, 1])
+        @test plan_problem(dir).prob.u0 == [1.0, 1.25, 1.5]
+    end
+
     # The same initial state in a fresh session that loads EarthSciIntegrator
     # alone, not the test environment's solver packages: building the model
     # with its providers needs EarthSciAST's data-refresh extension

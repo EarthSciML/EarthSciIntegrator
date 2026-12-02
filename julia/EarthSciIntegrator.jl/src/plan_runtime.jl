@@ -93,11 +93,49 @@ struct PlanDocument{P, W}
     u0::Vector{Float64}
     pool::Vector{DocWorkspace{W}}
     lock::ReentrantLock
+    # A held operator's document (spec/plan.md §5.4.1, D165): per held
+    # observed, the slots of its state, and the held inputs whose values
+    # [`evaluate`](@ref) writes there; `nothing` otherwise.
+    held::Any
 end
 
-"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.pool, d.lock)
+"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx` `array_inputs` or `held`."""
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held) =
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.pool, d.lock, held)
+
+"""
+    HeldInputs
+
+A planned operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its held
+    observeds, the evaluator of its held-values document, the run's data when
+    that document reads any, and its initial values. Step values belong to a
+    single leaf invocation ([`with_held_inputs`](@ref)).
+"""
+mutable struct HeldInputs
+    names::Vector{String}
+    values::Any                      # the held-values document's `FrozenDocs`
+    forcing::Any                     # the run's `ForcingRuntime`, or `nothing`
+    fs::Any                          # its `EpochSetRef`
+    initial::Union{Nothing, Vector{Vector{Float64}}}
+end
+
+"""Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
+with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
+
+function current_held(h::HeldInputs)
+    values = get(task_local_storage(), :esi_held_inputs, nothing)
+    return values === nothing ? h.initial : get(values, h, nothing)
+end
+
+"""`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
+function with_held(d::PlanDocument, h::HeldInputs, opname)
+    blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
+    slots = map(h.names) do o
+        haskey(blocks, o) || throw(ConfigError("operator '$opname': $(basename(d.path)) has no held state $o"))
+        Int[d.slots[element_name(o, c)] for c in cells(blocks[o])]
+    end
+    return _with(d; held = (slots, h))
+end
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -168,7 +206,7 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), [w], ReentrantLock()
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), [w], ReentrantLock(), nothing
     )
 end
 
@@ -228,6 +266,16 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
         end
+        if d.held !== nothing
+            # §5.4.1: the held states from the values held at the step's start.
+            slots, h = d.held
+            vals = current_held(h)
+            vals === nothing &&
+                error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
+            for (sl, v) in zip(slots, vals)
+                U[sl] .= v
+            end
+        end
         EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
         return f(w.du)
     finally
@@ -250,12 +298,13 @@ mutable struct BandCache
     valid::Bool
     t::Float64
     fkey::NTuple{2, Int}
+    held::Union{Nothing, Vector{Vector{Float64}}}
     u::Vector{Float64}
     p::Vector{Float64}
     vals::Vector{Float64}
     const lock::ReentrantLock
 end
-BandCache() = BandCache(false, NaN, (0, 0), Float64[], Float64[], Float64[], ReentrantLock())
+BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
 """
     PlannedOperator
@@ -273,7 +322,7 @@ DOF of its row variable's cell that it adds into. `bandpts` are the band
 points as `(k, f, row, col)` (band, field cell, canonical row and column), in
 the order of `points`.
 """
-struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
+struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: AbstractOperator
     name::String
     writes::Vector{Int}
     structure::Structure
@@ -297,11 +346,36 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     time_fs::EpochSetRef
     class::String                # its locality class (spec/plan.md §5.2)
     # A column operator's vertical axis (`structure.column.axis`) and, for each
-    # state of the layout whose shape holds it, its 1-based dimension there
-    # (read from the right-hand-side document; D131), else `nothing`.
-    column::Union{Nothing, Tuple{String, Dict{String, Int}}}
+    # state of the layout whose shape holds it or one of its face sets
+    # (`structure.column.faces`) at exactly one dimension, that 1-based
+    # dimension and the shape's other index sets (read from the right-hand-side
+    # document; D131, D153), else `nothing`.
+    column::Union{Nothing, Tuple{String, Dict{String, Tuple{Int, Vector{String}}}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
+    # Its held inputs (spec/plan.md §5.4.1, D165), or `nothing`; and whether
+    # its right-hand side has switching surfaces that are not located
+    # because it has them.
+    held::Union{Nothing, HeldInputs}
+    unlocated::Bool
+end
+
+holds(op::PlannedOperator) = op.held !== nothing
+unlocated_switching(op::PlannedOperator) = op.unlocated
+function hold!(op::PlannedOperator, u, p, t)
+    h = op.held
+    h === nothing && return nothing
+    values = task_local_storage(:esi_held_inputs)
+    values[h] = held_values(h, u, p, t)
+    return nothing
+end
+
+function held_values(h::HeldInputs, u, p, t)
+    F = h.values
+    fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
+    return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
+        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
+    end
 end
 
 """
@@ -425,7 +499,9 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 # §8.3 (D102): `ft` is provided by an operator that does not depend on t (zero)
 # and by one the plan gives a time-derivative document.
 provides(op::PlannedOperator, call::Symbol) =
-    call === :ft ? (!op.depends_on_t || op.time !== nothing) : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+    call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
+    op.jac === nothing ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -453,15 +529,16 @@ end
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The document is evaluated once per point
-`(u, p, t)`, compared bitwise, and forcing (the call's [`forcing_key`](@ref));
+`(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
 the calls at the point it last saw reuse it.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t)
     _check_f64(u, p)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
+    held = op.held === nothing ? nothing : current_held(op.held)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     vals = evaluate_kind(op, :jac, u, p, tt) do du
@@ -470,7 +547,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     lock(c.lock) do
         resize!(c.u, length(u)) .= u
         resize!(c.p, length(p)) .= p
-        c.t, c.fkey, c.vals, c.valid = tt, fkey, vals, true
+        c.t, c.fkey, c.held, c.vals, c.valid = tt, fkey, held, vals, true
     end
     return f(vals)
 end
@@ -538,7 +615,8 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+    call === :ft ? provides(o.op, :ft) : o.op.jac === nothing ? call === :rhs :
+    invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -567,6 +645,10 @@ end
 
 switches(o::LeafOperator) = switches(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
+
+holds(o::LeafOperator) = holds(o.op)
+unlocated_switching(o::LeafOperator) = unlocated_switching(o.op)
+hold!(o::LeafOperator, x, p, t) = holds(o.op) ? with_full_state(u -> hold!(o.op, u, p, t), o, x) : nothing
 
 function rhs!(o::LeafOperator, out, x, p, t)
     d = o.op.rhs
@@ -636,23 +718,31 @@ forcing_epochs(o::LeafOperator) = forcing_epochs(o.op)
 binds_to_leaf(::PlannedOperator) = true
 
 """
-    bind_planned_leaf(ops, prob, id) -> (ops′, LeafState)
+    bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown) -> (ops′, LeafState)
 
 The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
-The leaf's storage is `block_diagonal` when every operator is pointwise with
-`structure.block` and the leaf's state variables are all arrays of one shape
-or all scalars: `ncells` that shape's cells (1 for scalars), `n` the number
-of the leaf's state variables; otherwise `dense` (§8.3).
+The first `nown` are the leaf's own; the rest are its frozen operators
+(D145). `jac_indices` identifies the operators whose Jacobian the method
+forms. The leaf's storage is `block_diagonal` when every operator is
+pointwise with `structure.block` and the leaf's state variables are all
+arrays of one shape or all scalars: `ncells` that shape's cells (1 for
+scalars), `n` the number of the leaf's state variables; otherwise `column`
+when its own operators give it columns ([`column_structure`](@ref)), else
+`dense` (§8.3).
 """
-function bind_planned_leaf(ops, prob, id)
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops, L, vars, loc)
+    st = if all(o -> o.blockable, ops)
+        block_structure(L, vars)
+    else
+        column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
+    end
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
@@ -662,42 +752,53 @@ function bind_planned_leaf(ops, prob, id)
 end
 
 """
-The `column` storage (spec/operator-interface.md §4, §8.3, D131) of a leaf of
-planned operators `ops` over state variables `vars` (`loc` the leaf index of
-each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none:
-some operator has `structure.column`, all of those name one axis, and the
-variables all have one shape that holds it, at one dimension. The
-half-bandwidths are the largest distances below and above the diagonal, in
-level-major local indices, of the band points of the leaf's `pointwise` and
-`column` operators that land in the leaf; a point that couples two columns
-gives `DenseStructure()` (that leaf cannot be `banded`).
+The `column` storage (spec/operator-interface.md §4, §8.3, D131, D153) of a
+leaf of `n` DOFs whose own (not frozen) planned operators are `ops` (`loc`
+the leaf index of each model DOF, 0 outside the leaf), or `DenseStructure()`
+when it has none. Its columns hold the states `ops` write: some operator has
+`structure.column`, all of those name one axis, and each of those states is
+whole and holds the axis or a face set of it at one dimension, over the same
+horizontal index sets and extents. The leaf's other DOFs, which only its
+frozen operators write (D145), are decoupled. The half-bandwidths are the
+largest distances below and above the diagonal, in level-major local
+indices, of the band points of `jac_ops`, the operators whose Jacobian the
+method forms, inside the columns; their points from a column row into a decoupled DOF are
+the couplings. A point that couples two columns gives `DenseStructure()`
+(that leaf cannot be `banded`).
 """
-function column_structure(ops, L::DofLayout, vars, loc)
+function column_structure(ops, jac_ops, L::DofLayout, loc, n)
     cols = [o.column for o in ops if o.column !== nothing]
-    (isempty(cols) || isempty(vars)) && return DenseStructure()
-    axis = first(first(cols))
+    isempty(cols) && return DenseStructure()
+    axis, dims = first(cols)
     all(c -> first(c) == axis, cols) || return DenseStructure()
-    exts = [L.extents[x] for x in vars]
-    all(==(first(exts)), exts) || return DenseStructure()
-    dims = [get(last(first(cols)), x, 0) for x in vars]
-    (first(dims) > 0 && all(==(first(dims)), dims)) || return DenseStructure()
-    ext, a = first(exts), first(dims)
-    stride = prod(ext[1:(a - 1)]; init = 1)
-    nv = ext[a]
-    nc = prod(ext; init = 1)
-    s0 = ColumnStructure(nc ÷ nv, length(vars), nv, stride, 0, 0)
-    kl = ku = 0
+    own = falses(length(loc))
     for o in ops
+        own[o.writes] .= true
+    end
+    vars = ColumnVar[]
+    horizontal = nothing
+    for x in keys(L.offset)
+        o0, ext = L.offset[x], L.extents[x]
+        r = (o0 + 1):(o0 + prod(ext; init = 1))
+        any(own[r]) || continue
+        (all(own[r]) && haskey(dims, x)) || return DenseStructure()
+        d, rest = dims[x]
+        h = (rest, ext[setdiff(eachindex(ext), d)])
+        horizontal === nothing && (horizontal = h)
+        horizontal == h || return DenseStructure()
+        push!(vars, ColumnVar(loc[o0 + 1] - 1, ext[d], prod(ext[1:(d - 1)]; init = 1)))
+    end
+    horizontal === nothing && return DenseStructure()
+    sort!(vars; by = v -> v.start)
+    entries = Tuple{Int, Int}[]
+    for o in jac_ops
         o.class in ("pointwise", "column") || continue
         for (_, r, c) in o.points
-            (loc[r] > 0 && loc[c] > 0) || continue
-            cr, lr = column_local(s0, loc[r] - 1)
-            cc, lc = column_local(s0, loc[c] - 1)
-            cr == cc || return DenseStructure()
-            kl, ku = max(kl, lr - lc), max(ku, lc - lr)
+            (loc[r] > 0 && loc[c] > 0) && push!(entries, (loc[r] - 1, loc[c] - 1))
         end
     end
-    return ColumnStructure(s0.ncols, s0.n, nv, stride, kl, ku)
+    s = column_layout(n, prod(last(horizontal); init = 1), vars, entries)
+    return s isa ColumnStructure ? s : DenseStructure()
 end
 
 # ---------------------------------------------------------------------------
@@ -725,9 +826,9 @@ The canonical layout (spec/plan.md §4) of a built right-hand-side document:
 its states sorted by code point, each array's cells column-major, with the
 extents its program's state layout gives.
 """
-function canonical_layout(d::PlanDocument)
+function canonical_layout(d::PlanDocument; skip = String[])
     blocks = EarthSciAST.state_layout(d.prog)
-    ext = Dict{String, Vector{Int}}(b.name => collect(Int, b.shape) for b in blocks)
+    ext = Dict{String, Vector{Int}}(b.name => collect(Int, b.shape) for b in blocks if !(String(b.name) in skip))
     offset = Dict{String, Int}()
     names = String[]
     for x in sort!(collect(keys(ext)))
@@ -794,11 +895,12 @@ function plan_problem(
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
-    inputs = increment_parameters(plan["schedule"])
+    schedule = plan["schedule"]
+    inputs = increment_parameters(schedule)
     arrays = !isempty(inputs)
     arrays && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
-    names = schedule_operators(plan["schedule"])
+    names = schedule_operators(schedule)
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
     function doc(op, kind)
         rel = "derived/$op.$kind.esm"
@@ -819,7 +921,11 @@ function plan_problem(
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
-    built = Dict{String, Tuple{PlanDocument, PlanDocument}}(n => (doc(n, first_kind(n)), doc(n, "jacobian")) for n in names)
+    # Only a frozen-only operator can omit its Jacobian. Older plans
+    # may still list a Jacobian for such an operator (D151).
+    fonly = frozen_only(build_snode(schedule, "root", "/schedule", false))
+    jacdoc(n) = n in fonly && !haskey(plan["derived"], "derived/$n.jacobian.esm") ? nothing : doc(n, "jacobian")
+    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (doc(n, first_kind(n)), jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
@@ -829,7 +935,10 @@ function plan_problem(
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
     first_rhs = built[first(names)][1]
-    L = canonical_layout(first_rhs)
+    # A held operator's documents hold its held observeds as states beside
+    # the model's (spec/plan.md §5.4.1).
+    held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
+    L = canonical_layout(first_rhs; skip = held_of(first(names)))
     # §6.8 (D132): the map and limit documents, by (name, kind).
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -837,7 +946,7 @@ function plan_problem(
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
     defaults = Dict{String, Float64}()
-    alldocs(n) = haskey(timed, n) ? (built[n]..., timed[n]) : built[n]
+    alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
     for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
@@ -892,11 +1001,18 @@ function plan_problem(
     siteindex = SiteIndex()
     nslots = 0
     swfound = Dict{String, Any}()
+    unlocated = Set{String}()
     for n in names
         first_kind(n) == "rhs" || continue
         docjson = JSON.parsefile(joinpath(dir, "derived/$n.rhs.esm"))
         found = discover(docjson)
         isempty(found) && continue
+        # An operator with held inputs has no switching documents: an
+        # adaptive leaf that advances it is refused when it is built.
+        if !isempty(held_of(n))
+            push!(unlocated, n)
+            continue
+        end
         mine = Pair{Int, Site}[]
         for s in found
             hit = find_site(siteindex, s)
@@ -946,7 +1062,7 @@ function plan_problem(
         gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
         r, j, tdoc = plan_docs
         srhs = shifted(docjson, "rhs", r)
-        sjac = shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
+        sjac = j === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
         return SwitchingDocs(
             gsites, length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
@@ -955,8 +1071,8 @@ function plan_problem(
     ops = Dict{String, AbstractOperator}()
     u0 = nothing
     for n in names
-        r, j = (bind_document(d, L, pnames, n) for d in built[n])
-        rs = canonical_layout(r)
+        r, j = (d === nothing ? nothing : bind_document(d, L, pnames, n) for d in built[n])
+        rs = canonical_layout(r; skip = held_of(n))
         rs.names == L.names ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm declares other states than derived/$(first(names)).rhs.esm"))
         x0 = r.u0[r.perm]
@@ -964,23 +1080,35 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
+        # §5.4.1, §6.9 (D165): the held inputs, held first at the initial
+        # state.
+        held = nothing
+        if !isempty(held_of(n))
+            hd = doc(n, "held")
+            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing)
+            r = with_held(r, held, n)
+            j === nothing || (j = with_held(j, held, n))
+            tdoc === nothing || (tdoc = with_held(tdoc, held, n))
+        end
         # A column operator's index-set names, for the `column` storage of a
         # banded leaf (spec/operator-interface.md §8.3, D131).
         dj = haskey(plan["operators"][n]["structure"], "column") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj)
+        op = planned_operator(
+            n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated
+        )
+        held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
-    # §8.4.5: when an `ic` equation of the plan's model reads a data-fed
-    # parameter, the run starts from EarthSciAST's initial state with the
-    # model's providers, not from the derived documents' (bound to defaults).
-    # It is built from the first operator's derived document, which holds
-    # the model's `ic` equations and builds where the model's own implicit
-    # equations may not (D140).
-    if mflat !== nothing && ic_reads(mflat, Set(keys(plan["forcing"])))
-        n1 = first(names)
-        u0 = data_initial_state(EarthSciAST.load_path(joinpath(dir, "derived/$n1.$(first_kind(n1)).esm")), F, tspan, L)
+    # §8.4.5: use the first operator's derived document to detect and
+    # evaluate initial conditions that read data. It also holds the
+    # solved-unknown guesses promoted by the planner (D167).
+    if F !== nothing
+        initial_file = EarthSciAST.load_path(first_rhs.path)
+        if ic_reads(EarthSciAST.flatten(initial_file), Set(keys(plan["forcing"])))
+            u0 = data_initial_state(initial_file, F, tspan, L)
+        end
     end
     algebraic = Dict{String, Any}()
     for n in names
@@ -1128,7 +1256,8 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
         j = bind_document(doc(name, "frozen_jacobian"), Lf, pnames, name)
         bands = BandEntry[BandEntry(b) for b in entry["frozen_bands"]]
         zpos = Dict(tolf[d] => i for (i, d) in enumerate(zdofs))
-        for (k, f, row, col) in band_points(Lf, bands)
+        # The frozen bands come from the frozen residual document.
+        for (k, f, row, col) in band_points(Lf, bands; operators = band_operators(entry["frozen_bands"], r.path))
             (haskey(zpos, row) && haskey(zpos, col)) || continue
             b = bands[k]
             ext = vcat(Lf.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
@@ -1255,7 +1384,7 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw
+    op.class, op.column, op.sw, op.held, op.unlocated
 )
 
 """
@@ -1289,19 +1418,26 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, sw = nothing; docjson = nothing)
+function planned_operator(
+        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing;
+        docjson = nothing, held = nothing, unlocated = false
+    )
     st = entry["structure"]
     column = nothing
     if haskey(st, "column") && docjson !== nothing
         axis = String(st["column"]["axis"])
-        dims = Dict{String, Int}()
+        vertical = Set{String}([axis; String.(get(st["column"], "faces", Any[]))])
+        dims = Dict{String, Tuple{Int, Vector{String}}}()
         for x in keys(L.offset)
-            k = findfirst(==(axis), declared_shape(docjson, x, name))
-            k === nothing || (dims[x] = k)
+            sh = String.(declared_shape(docjson, x, name))
+            at = findall(in(vertical), sh)
+            length(at) == 1 && (dims[x] = (only(at), sh[setdiff(eachindex(sh), at)]))
         end
         column = (axis, dims)
     end
-    bands = BandEntry[BandEntry(b) for b in st["bands"]]
+    # An operator run only frozen has no Jacobian document (D151): it gives
+    # `rhs` only, and its bands are never scattered.
+    bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
     # The band fields: JacobianEval.J_k over the row's extents and the
     # contracted dimensions (spec/plan.md §6.2), column-major.
@@ -1313,7 +1449,9 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
             end for c in cells(ext)
         ]
     end
-    bandpts = band_points(L, bands)
+    # An operator reference in a column index resolves against the
+    # registry of the bands' source, the operator's first document.
+    bandpts = j === nothing ? NTuple{4, Int}[] : band_points(L, bands; operators = band_operators(st["bands"], r.path))
     points = NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
     # §6.7: field J_k of the time-derivative document is over its row
     # variable's extents; cell f adds into that variable's cell f.
@@ -1338,7 +1476,8 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw
+        bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
+        held, unlocated
     )
 end
 

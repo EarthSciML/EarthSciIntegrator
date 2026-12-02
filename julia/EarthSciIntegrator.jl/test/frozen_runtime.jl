@@ -5,7 +5,9 @@
 # not, so the leaf advances B by the frozen tendency alone). The Rust
 # counterpart is rust/earthsci-integrator/tests/frozen_runtime.rs.
 
+import EarthSciIntegrator
 using EarthSciIntegrator: build_run, forward!, toy_problem, rhs!, gradient, fires_in, replay
+@isdefined(REPO) || include("paths.jl")
 
 fz_cfg(sch, dt; adjoint = nothing) = (
     c = Dict{String, Any}("esm_integrator" => "0.1.0", "model" => "toy:advection_reaction", "schedule" => sch, "step" => Dict("dt" => dt));
@@ -91,4 +93,21 @@ fz_cfg(sch, dt; adjoint = nothing) = (
     @test run.rejected > 0
     _, routs, _ = replay(run)
     @test routs[end][2] == run.outputs[end][2]
+end
+
+# A planned frozen leaf (fixture assembly_inline, D144, D145, D151): pbl runs
+# only frozen, so its plan has no Jacobian document and the runtime builds it
+# from its right-hand side alone; with ForwardEuler a frozen operator's step
+# is the same as advancing it in the leaf, so case `frozen` reproduces case
+# `together`. The Rust counterpart is `planned_frozen_forward_euler_equals_together`.
+@testset "planned frozen leaf without a Jacobian document (D151)" begin
+    finals = map(("frozen", "together")) do case
+        out = mktempdir()
+        EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json")), out)
+        case == "frozen" && @test !isfile(joinpath(out, "derived", "pbl.jacobian.esm"))
+        run, _ = EarthSciIntegrator.build_plan_run(out)
+        forward!(run)
+        run.outputs[end][2]
+    end
+    @test maximum(abs.(finals[1] .- finals[2]) ./ max.(abs.(finals[2]), 1.0e-300)) <= 1.0e-14
 end

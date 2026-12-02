@@ -395,6 +395,7 @@ impl<T: Scalar> ScopePlan<T> {
             } else {
                 Structure::BlockDiagonal { ncells: m, n }
             },
+            column_layout: None,
             alg: tp.alg.clone(),
             method: tp.method.clone(),
             dt_mode: tp.dt_mode,
