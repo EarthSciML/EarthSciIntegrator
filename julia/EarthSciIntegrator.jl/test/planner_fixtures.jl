@@ -395,7 +395,12 @@ const PLAN_FILES = String[]
                 for (dd, built, fields) in docs
                     parsed = EarthSciAST.load_string(dd.bytes)
                     @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
-                    B = EarthSciIntegrator.build_document(parsed, L, ctx.time; fields)
+                    # A held operator's builds keep its held states' slots and
+                    # take the values held at the last sampled state (§5.4.1).
+                    B = EarthSciIntegrator.build_document(
+                        parsed, L, ctx.time; fields, probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
+                    )
+                    B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
