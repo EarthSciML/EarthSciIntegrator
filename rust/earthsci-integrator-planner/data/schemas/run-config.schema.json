@@ -382,7 +382,12 @@
                 }
               }
             },
-            "frozen": {"$ref": "#/$defs/frozenList"}
+            "frozen": {"$ref": "#/$defs/frozenList"},
+            "hold": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            }
           }
         }
       }

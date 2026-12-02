@@ -253,6 +253,8 @@ pub struct SplitExplicitNode {
     /// The off-centring: θ = (1 + epssm)/2.
     pub epssm: f64,
     pub frozen: Option<Value>,
+    /// The observeds `hold` names (D174).
+    pub hold: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +276,11 @@ struct SplitBody {
     fast_alg: Option<FastAlg>,
     #[serde(default)]
     frozen: Option<Value>,
+    /// The observeds the fast operators hold at each stage's predictor
+    /// (D174). The planner turns them into the operators' held inputs; the
+    /// runtime reads those from the plan.
+    #[serde(default)]
+    hold: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -472,6 +479,7 @@ impl Node {
                     vertical_implicit,
                     epssm,
                     frozen: b.frozen,
+                    hold: b.hold,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

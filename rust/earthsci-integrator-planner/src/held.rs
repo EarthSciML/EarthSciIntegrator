@@ -93,6 +93,55 @@ fn held_of(
     held
 }
 
+/// The observeds of `named` that operator `op`'s terms read, directly or
+/// through observed definitions, not followed past a named one: a
+/// `split_explicit` node's `hold` (D174). Code-point order.
+fn named_of(
+    info: &ModelInfo,
+    defs: &BTreeMap<String, Vec<&earthsci_ast::Expr>>,
+    op: &Operator,
+    terms: &[Term],
+    named: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut held = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<String> = op
+        .terms
+        .iter()
+        .flat_map(|&i| terms[i].names.iter().cloned())
+        .collect();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if named.contains(&n) {
+            held.insert(n);
+            continue;
+        }
+        for d in defs.get(&n).into_iter().flatten() {
+            todo.extend(info.names_in(d));
+        }
+    }
+    held
+}
+
+/// A `split_explicit` node's `hold` list (D174), with each entry's pointer.
+fn split_hold(n: &Node) -> Vec<(String, String)> {
+    let Some(list) = n
+        .value
+        .get("split_explicit")
+        .and_then(|b| b.get("hold"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "hold");
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.as_str().map(|s| (s.to_string(), ptr(&at, i))))
+        .collect()
+}
+
 /// Every right-hand side defining each observed, in equation order (any
 /// left-hand side spelling: bare, indexed or in a `faq`).
 fn definitions(info: &ModelInfo) -> BTreeMap<String, Vec<&earthsci_ast::Expr>> {
@@ -141,21 +190,69 @@ pub fn held_inputs(
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let owners = Owners::new(rc, ops);
     let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
-    if owners.pairs.is_empty() {
+    let has_split_hold = root.preorder().iter().any(|n| !split_hold(n).is_empty());
+    if owners.pairs.is_empty() && !has_split_hold {
         return Ok(BTreeMap::new());
     }
     let defs = definitions(info);
     for n in root.preorder() {
-        let Kind::Leaf { ops: names, .. } = &n.kind else {
-            continue;
-        };
-        let advanced: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-        for name in names {
-            let Some(op) = ops.get(name) else { continue };
-            if op.is_algebraic() {
-                continue;
+        // (operator, its held set) for each operator the node advances.
+        let mut sets: Vec<(&String, BTreeSet<String>)> = Vec::new();
+        match &n.kind {
+            Kind::Leaf { ops: names, .. } => {
+                let advanced: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                for name in names {
+                    let Some(op) = ops.get(name) else { continue };
+                    if op.is_algebraic() {
+                        continue;
+                    }
+                    sets.push((name, held_of(info, &defs, &owners, op, terms, &advanced)));
+                }
             }
-            let h = held_of(info, &defs, &owners, op, terms, &advanced);
+            // D174: a split_explicit node's fast operators hold the
+            // observeds its `hold` names, at each stage's predictor; it
+            // holds nothing by the ownership rule.
+            Kind::SplitExplicit => {
+                let hold = split_hold(n);
+                if hold.is_empty() {
+                    continue;
+                }
+                for (o, at) in &hold {
+                    if !info.is_observed(o) {
+                        return Err(refuse(
+                            codes::SPLIT_EXPLICIT_INVALID,
+                            at,
+                            format!("hold names {o}, which is not an observed of the model; a split_explicit node holds observeds (spec/run-config.md §4.11)"),
+                        ));
+                    }
+                }
+                let named: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
+                let at = n.key_ptr("split_explicit");
+                let fast: Vec<String> = crate::schedule::split_ops(n)
+                    .into_iter()
+                    .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
+                    .map(|(o, _)| o)
+                    .collect();
+                let mut used = BTreeSet::new();
+                for name in &fast {
+                    let Some((key, op)) = ops.get_key_value(name) else {
+                        continue;
+                    };
+                    let h = named_of(info, &defs, op, terms, &named);
+                    used.extend(h.iter().cloned());
+                    sets.push((key, h));
+                }
+                if let Some((o, at)) = hold.iter().find(|(o, _)| !used.contains(o)) {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        at,
+                        format!("hold names {o}, which no fast operator of the node reads (spec/run-config.md §4.11)"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        for (name, h) in sets {
             match out.get(name) {
                 Some((prev, at)) if *prev != h => {
                     return Err(refuse(

@@ -1700,6 +1700,11 @@ pub fn write(
                 }
                 body.insert("frozen".into(), Value::Array(list));
             }
+            // D174: the observeds the fast operators hold at each stage's
+            // predictor (the operators' plan entries list them as `held`).
+            if let Some(h) = b.get("hold") {
+                body.insert("hold".into(), h.clone());
+            }
             out.insert("split_explicit".into(), Value::Object(body));
         }
         // Written elsewhere.

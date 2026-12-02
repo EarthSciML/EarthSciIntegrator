@@ -5,7 +5,7 @@
 //! implicit method (SDIRK/ESDIRK, the θ-method, IMEX Euler). All share the
 //! step loop below (landing on stops, control, domain, return codes).
 
-use crate::forcing::{StepHolds, StepScope, StepSpan};
+use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -557,7 +557,9 @@ impl<T: Scalar> LeafSpec<T> {
                 .iter()
                 .chain(&self.frozen)
                 .any(|o| o.holds())
-                .then(StepHolds::default),
+                // Inside a split_explicit stage (D174) the held inputs are
+                // the ones the node evaluated at the stage's predictor.
+                .then(|| StageHoldScope::current().unwrap_or_default()),
         }
     }
 
@@ -1773,11 +1775,11 @@ impl<T: Scalar> Bound<'_, T> {
     pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<HeldFrozen>) {
         let leaf = self.leaf;
         // §5.4.1 (D165): the held inputs of the leaf's operators, and of
-        // its frozen ones, at the step's start state.
-        for op in leaf.ops.iter().chain(leaf.frozen.iter()) {
-            if op.holds() {
-                self.model(u, &[], |uu, _| op.hold(uu, p, t));
-            }
+        // its frozen ones, at the step's start state; inside a
+        // split_explicit stage, those the node took at the stage's
+        // predictor instead (D174).
+        if StageHoldScope::current().is_none() {
+            self.hold_inputs(u, p, t);
         }
         // An enclosing split_explicit node's slow tendency (D173).
         let ext: Option<Vec<T>> = leaf.constant.lock().ok().and_then(|g| {
@@ -1822,6 +1824,17 @@ impl<T: Scalar> Bound<'_, T> {
             }
         }
         *self.frozen.borrow_mut() = c;
+    }
+
+    /// Evaluates the held inputs (spec/plan.md §5.4.1, D165) of the leaf's
+    /// operators, and of its frozen ones, at the leaf state `u`, into the
+    /// invocation's held values. Call it after [`set_step`](Bound::set_step).
+    pub fn hold_inputs(&self, u: &[T], p: &[f64], t: f64) {
+        for op in self.leaf.ops.iter().chain(self.leaf.frozen.iter()) {
+            if op.holds() {
+                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+            }
+        }
     }
 
     /// The constant sum [`freeze`](Bound::freeze) set, over the leaf's

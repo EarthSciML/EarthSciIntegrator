@@ -804,3 +804,432 @@ fn planned_model_matches_the_hand_written_scheme() {
         );
     }
 }
+
+/// The vertical acoustic operator with a state-dependent sound speed whose
+/// square is a held input (D174): `p_t = −c²(q, b)(∂u/∂x + ∂w/∂z)` with
+/// `c² = cs²(1 + α q + β b)`, `q` the slow-only tracer and `b` a fast state.
+/// `hold` keeps `c²` at the state it is given and counts its calls; every
+/// right-hand side reads the kept values, so the operator is linear in its
+/// states between holds, as WRF's acoustic step is about the stage's
+/// predictor.
+struct HeldAcoustic {
+    sl: Slice,
+    alpha: f64,
+    beta: f64,
+    /// The `w` and `b` rows, as in `acoustic_v`.
+    lin: Lin,
+    /// Per point `(i, k)`, its `p` row's entries without the `c²` factor.
+    prow: Vec<(usize, Vec<(usize, f64)>)>,
+    c2: std::sync::Mutex<Option<Vec<f64>>>,
+    holds: std::sync::atomic::AtomicUsize,
+}
+
+impl HeldAcoustic {
+    fn new(sl: Slice, alpha: f64, beta: f64) -> HeldAcoustic {
+        let full = sl.acoustic_v();
+        let (mut lin, mut prow) = (Vec::new(), Vec::new());
+        let c2 = sl.cs * sl.cs;
+        for (r, cs) in full.rows {
+            if r >= sl.p(0, 0) && r < sl.b(0, 0) {
+                prow.push((r, cs.into_iter().map(|(j, a)| (j, a / c2)).collect()));
+            } else {
+                lin.push((r, cs));
+            }
+        }
+        HeldAcoustic {
+            sl,
+            alpha,
+            beta,
+            lin: Lin {
+                name: "acoustic_v".into(),
+                rows: lin,
+            },
+            prow,
+            c2: std::sync::Mutex::new(None),
+            holds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// `c²` at each point of the state `u`.
+    fn c2_at(&self, u: &[f64]) -> Vec<f64> {
+        let sl = &self.sl;
+        let c2 = sl.cs * sl.cs;
+        self.prow
+            .iter()
+            .map(|(r, _)| {
+                let pt = r - sl.p(0, 0);
+                let (i, k) = (pt % sl.nx, pt / sl.nx);
+                c2 * (1.0 + self.alpha * u[sl.q(i, k)] + self.beta * u[sl.b(i, k)])
+            })
+            .collect()
+    }
+
+    fn held(&self) -> Vec<f64> {
+        self.c2
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a right-hand side before any hold")
+    }
+
+    /// `f(u)` with `c²` given.
+    fn apply_with(&self, c2: &[f64], u: &[f64]) -> Vec<f64> {
+        let mut o = apply(&self.lin, u);
+        for ((r, cs), c) in self.prow.iter().zip(c2) {
+            o[*r] += c * cs.iter().map(|&(j, a)| a * u[j]).sum::<f64>();
+        }
+        o
+    }
+}
+
+impl<T: Scalar> Operator<T> for HeldAcoustic {
+    fn name(&self) -> &str {
+        "acoustic_v"
+    }
+    fn structure(&self) -> Structure {
+        Structure::Dense
+    }
+    fn depends_on_t(&self) -> bool {
+        false
+    }
+    fn linear_in_u(&self) -> bool {
+        true
+    }
+    fn writes(&self) -> Vec<usize> {
+        let mut w: Vec<usize> = Operator::<T>::writes(&self.lin);
+        w.extend(self.prow.iter().map(|(r, _)| *r));
+        w.sort_unstable();
+        w
+    }
+    fn reads(&self) -> Option<Vec<usize>> {
+        let mut v: Vec<usize> = Operator::<T>::reads(&self.lin).unwrap();
+        v.extend(
+            self.prow
+                .iter()
+                .flat_map(|(_, c)| c.iter().map(|(j, _)| *j)),
+        );
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+    fn provides(&self, _call: Call) -> bool {
+        true
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+    fn hold(&self, u: &[T], _p: &[f64], _t: f64) {
+        let u: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        *self.c2.lock().unwrap() = Some(self.c2_at(&u));
+        self.holds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        Operator::<T>::rhs(&self.lin, out, u, p, t);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            let s: f64 = cs.iter().map(|&(j, a)| a * u[j].to_f64()).sum();
+            out[*r] += T::from_f64(c * s);
+        }
+    }
+    fn jvp_u(&self, out: &mut [T], _u: &[T], p: &[f64], t: f64, v: &[T]) {
+        Operator::<T>::rhs(self, out, v, p, t)
+    }
+    fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        Operator::<T>::vjp_u(&self.lin, out, u, p, t, w);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            for &(j, a) in cs {
+                out[j] += T::from_f64(c * a * w[*r].to_f64());
+            }
+        }
+    }
+    fn vjp_p(&self, _out: &mut [f64], _u: &[T], _p: &[f64], _t: f64, _w: &[T]) {}
+    fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
+        Operator::<T>::jac(&self.lin, out, u, p, t);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            for &(j, a) in cs {
+                out.add(*r, j, T::from_f64(c * a));
+            }
+        }
+    }
+}
+
+/// WRF's scheme with the acoustic coefficient `c²` taken at `at`: the
+/// stage's predictor (`small_step_prep`, D174), or, for the comparison that
+/// shows the hold matters, each substep's start.
+#[derive(Clone, Copy, PartialEq)]
+enum C2At {
+    Predictor,
+    Substep,
+}
+
+fn hand_step_held(
+    ha: &HeldAcoustic,
+    y0: &[f64],
+    dt: f64,
+    ns: usize,
+    theta: f64,
+    at: C2At,
+) -> Vec<f64> {
+    let sl = &ha.sl;
+    let (ah, adv) = (sl.acoustic_h(), sl.advection());
+    let n = y0.len();
+    let hrows: Vec<usize> = ah.rows.iter().map(|r| r.0).collect();
+    let mut vrows: Vec<usize> = ha.lin.rows.iter().map(|r| r.0).collect();
+    vrows.extend(ha.prow.iter().map(|r| r.0));
+    vrows.sort_unstable();
+    let fastrows: std::collections::BTreeSet<usize> = vrows.iter().chain(&hrows).copied().collect();
+    let pos: std::collections::HashMap<usize, usize> =
+        vrows.iter().enumerate().map(|(a, &j)| (j, a)).collect();
+    let mut ys = y0.to_vec();
+    let dts = dt / ns as f64;
+    for (dk, mk, tau) in [
+        (dt / 3.0, 1, dt / 3.0),
+        (0.5 * dt, ns / 2, dts),
+        (dt, ns, dts),
+    ] {
+        let rs = apply(&adv, &ys);
+        let c2_star = ha.c2_at(&ys);
+        let mut y = y0.to_vec();
+        for _ in 0..mk {
+            let fu = apply(&ah, &y);
+            for &j in &hrows {
+                y[j] += tau * (fu[j] + rs[j]);
+            }
+            let c2 = match at {
+                C2At::Predictor => c2_star.clone(),
+                C2At::Substep => ha.c2_at(&y),
+            };
+            let fv = ha.apply_with(&c2, &y);
+            // θ-step on the rows of the operator, c² fixed.
+            let m = vrows.len();
+            let mut a = vec![vec![0.0; m]; m];
+            for (a_, row) in a.iter_mut().enumerate() {
+                row[a_] += 1.0;
+            }
+            for (r, cs) in &ha.lin.rows {
+                for &(j, v) in cs {
+                    if let Some(&b) = pos.get(&j) {
+                        a[pos[r]][b] -= theta * tau * v;
+                    }
+                }
+            }
+            for ((r, cs), c) in ha.prow.iter().zip(&c2) {
+                for &(j, v) in cs {
+                    if let Some(&b) = pos.get(&j) {
+                        a[pos[r]][b] -= theta * tau * c * v;
+                    }
+                }
+            }
+            let rhs: Vec<f64> = vrows.iter().map(|&j| tau * (fv[j] + rs[j])).collect();
+            let d = solve(a, rhs);
+            for (&j, dj) in vrows.iter().zip(d) {
+                y[j] += dj;
+            }
+        }
+        for j in 0..n {
+            if !fastrows.contains(&j) {
+                y[j] = y0[j] + dk * rs[j];
+            }
+        }
+        ys = y;
+    }
+    ys
+}
+
+/// D174: a fast operator's held inputs are taken once per RK stage, at the
+/// stage's predictor, and are constants of the stage's substeps, as WRF
+/// takes its acoustic coefficients in `small_step_prep`/`calc_coef_w`.
+#[test]
+fn held_inputs_are_taken_at_each_stage_predictor() {
+    let (alpha, beta) = (0.3, 0.8);
+    let y0 = SL.smooth();
+    let (dt, ns, steps, epssm) = (0.2, 6, 5, 0.1);
+    let theta = 0.5 * (1.0 + epssm);
+    let ha = Arc::new(HeldAcoustic::new(SL, alpha, beta));
+    let mut pb = SL.problem(y0.clone());
+    pb.operators[1] = ha.clone();
+    let r = rc(node(ns, "implicit", epssm, false), dt);
+    let s = RunSpec::<f64>::with_problem(pb, &r, (0.0, dt * steps as f64), None).unwrap();
+    let got = s
+        .forward(&y0, &[])
+        .unwrap()
+        .outputs
+        .last()
+        .unwrap()
+        .1
+        .clone();
+
+    let (mut want, mut per_substep) = (y0.clone(), y0.clone());
+    for _ in 0..steps {
+        want = hand_step_held(&ha, &want, dt, ns, theta, C2At::Predictor);
+        per_substep = hand_step_held(&ha, &per_substep, dt, ns, theta, C2At::Substep);
+    }
+    let e = max_rel(&got, &want);
+    let d = max_rel(&per_substep, &want);
+    let calls = ha.holds.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("stage hold: max rel diff {e:e} from the scheme with c² at y*; that scheme differs from c² at each substep by {d:e}; {calls} holds over {steps} steps");
+    assert!(e < 1e-12, "{e:e}");
+    // The comparison is binding: holding at each substep is a different
+    // scheme, far outside round-off.
+    assert!(d > 1e-6, "{d:e}");
+    // Three stages a step, one hold each.
+    assert_eq!(calls, 3 * steps);
+}
+
+/// The scalar model of [`planned_hold`]: an oscillator `Fu`/`Fp` whose
+/// damping `Fp.cc = c(1 + a q + b p²)` is an observed reading the slow
+/// tracer `S.q` and the fast state itself, and the node's run config with
+/// `hold` set to `hold`.
+fn planned_hold_case(dir: &std::path::Path, hold: serde_json::Value) -> std::path::PathBuf {
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-held"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[
+                {"lhs":dx("u"),"rhs":mul(json!(-w), json!("Fp.p"))}]},
+            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":add(mul(json!(w), json!("Fu.u")), mul(json!(-1.0), mul(json!("cc"), json!("p"))))},
+                {"lhs":"cc","rhs":mul(json!(c), add(json!(1.0), add(mul(json!(a), json!("S.q")), mul(json!(b), mul(json!("p"), json!("p"))))))}]},
+            "S":{"variables":{"q":var(2.0),"qq":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("qq")), mul(json!(g), json!("Fp.p")))},
+                {"lhs":"qq","rhs":json!("q")}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    if !hold.is_null() {
+        body["hold"] = hold;
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
+                     "s":{"select":{"components":"S"}}},
+        "schedule":{"split_explicit":body},
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// D174, planned end to end: `hold: ["Fp.cc"]` makes the damping a held
+/// input of `fp`, taken at each stage's predictor; the run matches the
+/// scheme written out on the scalars with `cc` at `y*`.
+#[test]
+fn planned_hold() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_hold");
+    let input = planned_hold_case(&dir, json!(["Fp.cc"]));
+    let p =
+        plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
+    p.write(&dir).unwrap();
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(
+        pj["operators"]["fp"]["held"],
+        json!(["Fp.cc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert!(pj["operators"]["fu"]
+        .get("held")
+        .is_none_or(|h| h.is_null()));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let names = lp.problem.variables.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let got = &out.outputs.last().unwrap().1;
+
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let scheme = |at_predictor: bool| {
+        let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+        for _ in 0..steps {
+            let (un, pn, qn) = (u, p, q);
+            let (mut us, mut ps, mut qs) = (un, pn, qn);
+            let dts = dt / ns as f64;
+            for (dk, mk, tau) in [
+                (dt / 3.0, 1, dt / 3.0),
+                (0.5 * dt, ns / 2, dts),
+                (dt, ns, dts),
+            ] {
+                let r = -k * qs + g * ps;
+                let cs = cc(qs, ps);
+                let (mut uu, mut pp) = (un, pn);
+                for _ in 0..mk {
+                    uu += tau * (-w * pp);
+                    // At each substep's start, with q at y^n as the substeps
+                    // see it: what the node did before D174.
+                    let ck = if at_predictor { cs } else { cc(qn, pp) };
+                    pp = (pp + tau * (w * uu - (1.0 - th) * ck * pp)) / (1.0 + th * tau * ck);
+                }
+                us = uu;
+                ps = pp;
+                qs = qn + dk * r;
+            }
+            u = us;
+            p = ps;
+            q = qs;
+        }
+        (u, p, q)
+    };
+    let (u, p, q) = scheme(true);
+    let (_, p_sub, _) = scheme(false);
+    let mut worst = 0.0f64;
+    for (name, v) in names.iter().zip(got) {
+        let want = if name.contains(".u") {
+            u
+        } else if name.contains(".p") {
+            p
+        } else {
+            q
+        };
+        worst = worst.max((v - want).abs() / want.abs().max(1.0));
+        assert!(
+            (v - want).abs() <= 1e-12 * want.abs().max(1.0),
+            "{name}: {v} vs {want}"
+        );
+    }
+    eprintln!(
+        "planned hold: max rel diff {worst:e}; cc at each substep would move p by {:e}",
+        (p_sub - p).abs()
+    );
+    assert!((p_sub - p).abs() > 1e-6);
+}
+
+/// D174: `hold` names observeds a fast operator reads.
+#[test]
+fn planned_hold_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (tag, hold, ptr) in [
+        ("state", json!(["Fp.p"]), "/schedule/split_explicit/hold/0"),
+        (
+            "unread",
+            json!(["Fp.cc", "S.qq"]),
+            "/schedule/split_explicit/hold/1",
+        ),
+    ] {
+        let input = planned_hold_case(&base.join(format!("split_hold_refuse_{tag}")), hold);
+        match plan(&input, &Options::default(), &AstDiffBands) {
+            Ok(_) => panic!("{tag}: planned"),
+            Err(e) => {
+                let s = format!("{e:?}");
+                assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
+                assert!(s.contains(ptr), "{tag}: {s}");
+            }
+        }
+    }
+}

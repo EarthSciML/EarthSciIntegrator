@@ -46,6 +46,38 @@ thread_local! {
     /// duration of that call only ([`StepScope`]); `None` outside one.
     static STEP: Cell<Option<StepSpan>> = const { Cell::new(None) };
     static HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The held inputs an enclosing `split_explicit` node evaluated at the
+    /// current RK stage's predictor (D174), for the duration of the stage's
+    /// substeps only ([`StageHoldScope`]); `None` outside one.
+    static STAGE_HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+/// Marks the calling thread as running the substeps of a `split_explicit`
+/// stage (spec/methods.md §17.3, D174) until it is dropped: every leaf
+/// bound meanwhile reads its operators' held inputs from `holds`, which the
+/// node evaluated once at the stage's predictor, and does not evaluate
+/// them again at the start of its own steps.
+pub(crate) struct StageHoldScope {
+    prev: Option<StepHolds>,
+}
+
+impl StageHoldScope {
+    pub(crate) fn enter(holds: StepHolds) -> StageHoldScope {
+        StageHoldScope {
+            prev: STAGE_HOLDS.with(|c| c.replace(Some(holds))),
+        }
+    }
+
+    /// The current stage's held inputs, if the thread is inside a stage.
+    pub(crate) fn current() -> Option<StepHolds> {
+        STAGE_HOLDS.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for StageHoldScope {
+    fn drop(&mut self) {
+        STAGE_HOLDS.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 pub(crate) type HeldValues = Rc<[Vec<f64>]>;

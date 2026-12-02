@@ -1164,6 +1164,9 @@ fn build_split<T: Scalar>(
         .copied()
         .filter(|j| !fast_dofs.contains(j))
         .collect();
+    // D174: the fast operators' held inputs are taken at each stage's
+    // predictor.
+    let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
     let persist = std::sync::Mutex::new((
         slow.initial_persist(),
         fast.iter().map(|f| f.initial_persist()).collect(),
@@ -1174,6 +1177,7 @@ fn build_split<T: Scalar>(
         fast,
         slow_only,
         substeps: se.substeps,
+        holds_any,
         persist,
     })
 }

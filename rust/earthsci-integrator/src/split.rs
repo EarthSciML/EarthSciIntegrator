@@ -23,7 +23,14 @@
 //! the frozen ones) write take `y^n + Δ_k R`, the substeps' sum taken at
 //! once, as WRF's `rk_update_scalar` does. The last stage's state is
 //! `y^{n+1}`.
+//!
+//! A fast operator's held inputs (spec/plan.md §5.4.1; for a planned model
+//! the observeds the node's `hold` names, D174) are evaluated once per
+//! stage, at the stage's predictor `y*`, as WRF's `small_step_prep` and
+//! `calc_coef_w` take the acoustic coefficients there, and are constants of
+//! every substep of the stage.
 
+use crate::forcing::{StageHoldScope, StepHolds};
 use crate::leaf::{HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -43,6 +50,9 @@ pub struct SplitSpec<T: Scalar> {
     pub slow_only: Vec<usize>,
     /// `ns`, even.
     pub substeps: usize,
+    /// Whether some fast operator has held inputs, which the node holds at
+    /// each stage's predictor (D174).
+    pub holds_any: bool,
     /// The slow leaf's held frozen tendencies across invocations (D145),
     /// and each fast leaf's persistent state.
     pub persist: Mutex<(LeafPersist, Vec<LeafPersist>)>,
@@ -121,6 +131,18 @@ impl<T: Scalar> SplitSpec<T> {
                     Error::Run(format!("split_explicit {}: poisoned leaf", self.id))
                 })? = Some(r.clone());
             }
+            // The fast operators' held inputs at the stage's predictor y*,
+            // once per stage (D174): the substeps' leaves read these and
+            // take none of their own.
+            let _stage = self.holds_any.then(|| {
+                let scope = StageHoldScope::enter(StepHolds::default());
+                for f in &self.fast {
+                    let b = f.bound(&ystar);
+                    b.set_step(tk, dk);
+                    b.hold_inputs(&f.gather(&ystar), cx.p, tk);
+                }
+                scope
+            });
             let mut y = yn.clone();
             for s in 0..mk {
                 let ta = t0 + s as f64 * tau;
