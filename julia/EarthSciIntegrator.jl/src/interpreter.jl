@@ -371,7 +371,8 @@ function build_run(
                 throw(UnsupportedError("functional.integrate_in naming a leaf other than the root is not implemented in this stage"))
             root isa LeafNode ||
                 throw(UnsupportedError("a functional over \"time\" is implemented for single-leaf schedules only in this stage"))
-            root.method isa IMEXEulerMethod &&
+            # Linearized BackwardEuler uses this method too, with every term implicit.
+            root.imex !== nothing &&
                 throw(UnsupportedError("a functional over \"time\" on an IMEX Euler leaf is not implemented: spec/adjoint.md §2.1 does not say which part integrates q"))
             root.method isa ShuOsherERK &&
                 throw(UnsupportedError("a functional over \"time\" on a Shu–Osher leaf ($(root.tab.name)) is not implemented in this stage"))

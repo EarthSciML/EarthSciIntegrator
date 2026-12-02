@@ -852,11 +852,16 @@ pub fn imp_adjoint_step<T: Scalar>(
             let un = &st.y[0];
             // Ŵ = σI − J_I(u_n) with σ = 1/h is the forward factorization, bit
             // for bit, as for Rosenbrock (spec/adjoint.md §3).
-            refactor(leaf, m, w, Part::Implicit, un, p, t, h)?;
+            let sigma = refactor(leaf, m, w, Part::Implicit, un, p, t, h)?;
             let mut mu = lam.to_vec();
+            // Linearized BackwardEuler's integrated state adds the same
+            // cotangent to Δ and u_n (spec/adjoint.md §2.1).
+            let mu_q = 1.0 / sigma;
+            add_psi_grad(&mut mu, leaf, mu_q);
             w.lu.solve_t(&mut mu);
             let mut s1 = vec![T::zero(); n];
             leaf.vjp_u(&mut s1, un, p, t, &mu);
+            add_psi_grad(&mut s1, leaf, mu_q);
             for (l, &x) in lam.iter_mut().zip(&s1) {
                 *l += x;
             }

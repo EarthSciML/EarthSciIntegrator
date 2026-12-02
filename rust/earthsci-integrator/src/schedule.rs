@@ -2378,11 +2378,9 @@ impl<T: Scalar> RunSpec<T> {
                                 .into(),
                         ));
                     };
-                    if matches!(&schedule.leaves[*idx].method, LeafMethod::Imp(m, _) if m.is_imex())
-                    {
-                        // spec/adjoint.md §2.1 gives the increment of q for the
-                        // explicit and Rosenbrock families only; for IMEX Euler
-                        // it would have to say which part ψ belongs to.
+                    if schedule.leaves[*idx].alg == "IMEXEuler" {
+                        // For IMEX Euler the spec would have to say which part
+                        // ψ belongs to. Linearized BackwardEuler is all implicit.
                         return Err(Error::Unimplemented(
                             "a functional over \"time\" on an IMEXEuler leaf: the spec does not \
                              say whether the integrand is treated explicitly or implicitly"

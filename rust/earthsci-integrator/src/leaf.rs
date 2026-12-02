@@ -777,6 +777,12 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                     dq
                 }
+                // Linearized BackwardEuler uses one transformed Rosenbrock
+                // stage with U = u_n, k = Δ and σ = 1/h (spec/adjoint.md §2.1).
+                ImplicitForm::ImexEuler {
+                    linearized: true,
+                    has_explicit: false,
+                } => (self.psi(&w.y[0]) + self.psi(&w.z[0])) / (1.0 / h),
                 ImplicitForm::ImexEuler { .. } => {
                     unreachable!("the build refuses an integral term on an IMEX Euler leaf")
                 }
