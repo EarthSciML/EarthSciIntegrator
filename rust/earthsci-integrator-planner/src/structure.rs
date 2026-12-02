@@ -5,12 +5,14 @@ use crate::axes::Axes;
 use crate::error::{PlanError, Result};
 use crate::locality::{band_reach, BandEntry, Class};
 use crate::model::ModelInfo;
+use crate::numeric::{band_has_references, walk_band_points};
 use crate::operators::Operator;
 use crate::terms::Term;
 use earthsci_ast::operator_refs::OperatorRegistry;
-use earthsci_astdiff::{JacEntry, SysView};
+use earthsci_ast::Expr;
+use earthsci_astdiff::{CellBlocks, Ctx, FactorizationPlan, JacEntry, SysView};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// `structure.block` (§5.4): EarthSciASTDiff's factorization plan
 /// (`plan_factorization`), as `serialize_plan` writes it without its `type`
@@ -188,6 +190,82 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
     }
 }
 
+/// Let EarthSciASTDiff lay out the cells and walk the ordinary bands. A
+/// false guard defers each reference-based band to the registry-aware walk.
+fn cell_blocks_with_operators(
+    entries: &[JacEntry],
+    sv: &SysView,
+    ctx: &Ctx,
+    axes: &[String],
+    operators: &OperatorRegistry,
+) -> Result<Option<CellBlocks>> {
+    let mut plain = entries.to_vec();
+    for en in plain.iter_mut().filter(|en| band_has_references(en)) {
+        en.band.rows.clear();
+        en.band.ridx.clear();
+        en.band.contracted.clear();
+        en.band.guard = Some(Expr::Integer(0));
+    }
+    let Some(mut blocks) = earthsci_astdiff::cell_blocks(&plain, sv, ctx, axes)
+        .map_err(|e| PlanError::Internal(format!("cell_blocks: {}", e.0)))?
+    else {
+        return Ok(None);
+    };
+
+    let elements: HashMap<_, _> = blocks
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(i, (v, cell))| ((v.as_str(), cell.clone()), i))
+        .collect();
+    for en in entries.iter().filter(|en| band_has_references(en)) {
+        let row = sv.variables[&en.u]
+            .shape
+            .as_ref()
+            .expect("cell block shape");
+        let col = sv.variables[&en.v]
+            .shape
+            .as_ref()
+            .expect("cell block shape");
+        let cell_dims: Vec<_> = axes
+            .iter()
+            .map(|axis| {
+                let r = row.iter().position(|d| d == axis).expect("cell block axis");
+                let c = col.iter().position(|d| d == axis).expect("cell block axis");
+                (r, c)
+            })
+            .collect();
+        let col_extents: Vec<_> = col.iter().map(|d| ctx.index_sets[d]).collect();
+        let local_cell = |shape: &[String], cell: &[i64]| {
+            shape
+                .iter()
+                .zip(cell)
+                .filter_map(|(d, &i)| (!axes.contains(d)).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let same_cell = walk_band_points(en, operators, true, |r, _, c| {
+            if c.len() != col.len() {
+                return false;
+            }
+            if c.iter().zip(&col_extents).any(|(&i, &n)| i < 1 || i > n) {
+                return true;
+            }
+            if cell_dims.iter().any(|&(ri, ci)| r[ri] != c[ci]) {
+                return false;
+            }
+            let i = elements[&(en.u.as_str(), local_cell(row, r))];
+            let j = elements[&(en.v.as_str(), local_cell(col, c))];
+            blocks.pattern[i][j] = true;
+            true
+        })
+        .map_err(|e| PlanError::Internal(format!("cell_blocks: {e}")))?;
+        if !same_cell {
+            return Ok(None);
+        }
+    }
+    Ok(Some(blocks))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn structure_from(
     info: &ModelInfo,
@@ -208,9 +286,28 @@ fn structure_from(
     let mut cax: Vec<String> = axes.horizontal.clone();
     cax.extend(axes.vertical.iter().cloned());
     let cell_axes = (!cax.is_empty()).then_some(cax.as_slice());
-    let class = earthsci_astdiff::detect_structure_with(&bands, sv, &ctx, None, cell_axes)
-        .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?
-        .to_string();
+    let (class, custom_blocks) = if bands.iter().any(band_has_references) {
+        let class = earthsci_astdiff::detect_structure(&bands, &ctx);
+        let blocks = match cell_axes {
+            Some(axes) if !matches!(class, "empty" | "block_diagonal") => {
+                cell_blocks_with_operators(&bands, sv, &ctx, axes, &operators)?
+            }
+            _ => None,
+        };
+        (
+            if blocks.is_some() {
+                "cell_block"
+            } else {
+                class
+            },
+            blocks,
+        )
+    } else {
+        let class = earthsci_astdiff::detect_structure_with(&bands, sv, &ctx, None, cell_axes)
+            .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?;
+        (class, None)
+    };
+    let class = class.to_string();
 
     // linear_in_u: no coefficient reads a state, or an observed whose
     // definition reads one, transitively (`state_dependent`).
@@ -233,18 +330,22 @@ fn structure_from(
 
     let block =
         if locality == Class::Pointwise && (class == "block_diagonal" || class == "cell_block") {
-            let plan = earthsci_astdiff::plan_factorization_with(
-                &bands,
-                sv,
-                &ctx,
-                Some(&class),
-                None,
-                cell_axes,
-            )
-            .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
-            .ok_or_else(|| {
-                PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
-            })?;
+            let plan = if let Some(blocks) = custom_blocks {
+                FactorizationPlan::CellBlock(earthsci_astdiff::cell_block_lu(&blocks))
+            } else {
+                earthsci_astdiff::plan_factorization_with(
+                    &bands,
+                    sv,
+                    &ctx,
+                    Some(&class),
+                    None,
+                    cell_axes,
+                )
+                .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
+                .ok_or_else(|| {
+                    PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
+                })?
+            };
             let plan = earthsci_astdiff::serialize_plan(&plan);
             Some(block_of(plan.clone()).ok_or_else(|| {
                 PlanError::Internal(format!("serialize_plan gave no block LU: {plan}"))

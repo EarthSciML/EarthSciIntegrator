@@ -5,7 +5,7 @@
 //! band Jacobian assembled from a Jacobian document's fields.
 
 use crate::model::ModelInfo;
-use earthsci_ast::operator_refs::OperatorRegistry;
+use earthsci_ast::operator_refs::{has_reference, reference_node, Frame, OperatorRegistry};
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
     esm_problem, rhs_program, Compiler, Expr, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
@@ -970,26 +970,120 @@ pub fn observed_document(
 /// (esm-jacobian-spec §4 additivity). Its keys are the band pattern.
 pub type Sparse = BTreeMap<(usize, usize), f64>;
 
-/// An integer column index evaluated at the index bindings `bind`. An
-/// operator reference in it (esm-jacobian-spec §3.6: a column index keeps
-/// the source's references, as a subscript `x[model_layer_index(L)]` does)
-/// is evaluated as a call of its definition in `ops`, the registry of the
-/// document the band came from; nothing is expanded.
-fn eval_index(
-    c: &Expr,
+/// Evaluate a column index or guard at one point. The AST's scalar evaluator
+/// handles ordinary calls; a call that gathers a constant array needs its
+/// array argument and call frame while its gathers are folded.
+fn eval_band_value(
+    expression: &Expr,
     bind: &HashMap<String, f64>,
     ops: &OperatorRegistry,
-) -> Result<i64, String> {
-    earthsci_ast::evaluate_with_operators(c, bind, ops)
-        .map(|v| v.round() as i64)
-        .map_err(|e| format!("column index: {e:?}"))
+) -> Result<f64, String> {
+    if let Ok(value) = earthsci_ast::evaluate_with_operators(expression, bind, ops) {
+        return Ok(value);
+    }
+    let folded = fold_band_gathers(expression, bind, ops, &Frame::root())?;
+    earthsci_ast::evaluate(&folded, bind).map_err(|e| format!("{e:?}"))
 }
 
-/// The operator registry the column indices of `bands` (bands as a plan
-/// writes them) resolve against: the flattened registry of the document
-/// `load` returns, the one the bands were derived from. When no column
-/// index holds an operator reference the registry is empty and `load` is
-/// not called.
+/// Fold literal gathers at this point. Call frames resolve array arguments
+/// where the callee reads them, including when a nested call forwards them.
+fn fold_band_gathers(
+    expression: &Expr,
+    bind: &HashMap<String, f64>,
+    ops: &OperatorRegistry,
+    frame: &Frame,
+) -> Result<Expr, String> {
+    let node = match expression {
+        Expr::Variable(name) => {
+            let (value, outer) = frame.leaf(name);
+            return if matches!(value, Expr::Variable(_)) {
+                Ok(value)
+            } else {
+                fold_band_gathers(&value, bind, ops, &outer)
+            };
+        }
+        Expr::Operator(node) => node,
+        _ => return Ok(expression.clone()),
+    };
+    if let Some(call) = reference_node(node) {
+        let def = ops
+            .resolve(&call)
+            .ok_or_else(|| format!("the band operator registry does not hold {}", call.name))?;
+        if let Some(param) = def.params.iter().find(|p| call.binding(p).is_none()) {
+            return Err(format!(
+                "the reference to {} does not bind {param}",
+                call.name
+            ));
+        }
+        let body = def
+            .body
+            .as_ref()
+            .ok_or_else(|| format!("the band operator {} has no body", call.name))?;
+        let value = fold_band_gathers(body, bind, ops, &frame.enter(&call, def))?;
+        if matches!(&value, Expr::Operator(n) if n.op == "const" && n.value.as_ref().is_some_and(earthsci_ast::ConstValue::is_array))
+        {
+            return Ok(value);
+        }
+        return earthsci_ast::evaluate(&value, bind)
+            .map(Expr::Number)
+            .map_err(|e| format!("{e:?}"));
+    }
+    let mut error = None;
+    let folded = node.map_children(
+        &mut |child| match fold_band_gathers(child, bind, ops, frame) {
+            Ok(value) => value,
+            Err(e) => {
+                error.get_or_insert(e);
+                child.clone()
+            }
+        },
+    );
+    if let Some(e) = error {
+        return Err(e);
+    }
+    if folded.op == "index" {
+        if let Some(Expr::Operator(base)) = folded.args.first() {
+            if base.op == "const" {
+                let value = base.value.as_ref().ok_or("const without value")?;
+                let offsets = folded.args[1..]
+                    .iter()
+                    .map(|arg| {
+                        let number =
+                            earthsci_ast::evaluate(arg, bind).map_err(|e| format!("{e:?}"))?;
+                        usize::try_from(number.round() as i64)
+                            .ok()
+                            .and_then(|i| i.checked_sub(1))
+                            .ok_or_else(|| "out-of-range const gather".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(data) = value.as_dense() {
+                    return data
+                        .get(offsets.as_slice())
+                        .copied()
+                        .map(Expr::Number)
+                        .ok_or_else(|| "out-of-range const gather".to_string());
+                }
+                let mut cell = value.as_json().ok_or("const without value")?;
+                for i in offsets {
+                    cell = cell.get(i).ok_or("out-of-range const gather")?;
+                }
+                return cell
+                    .as_f64()
+                    .map(Expr::Number)
+                    .ok_or_else(|| "non-numeric const gather".to_string());
+            }
+        }
+    }
+    Ok(Expr::operator(folded))
+}
+
+pub(crate) fn band_has_references(en: &JacEntry) -> bool {
+    en.band.cidx.iter().any(has_reference) || en.band.guard.as_ref().is_some_and(has_reference)
+}
+
+/// The operator registry the column indices and guards of `bands` resolve
+/// against. `load` returns the document the bands were derived from and is
+/// only called when a column index or guard holds an operator reference.
 pub fn band_operators(
     bands: &[serde_json::Value],
     load: impl FnOnce() -> Result<earthsci_ast::EsmFile, String>,
@@ -1005,7 +1099,10 @@ pub fn band_operators(
             _ => false,
         }
     }
-    if !bands.iter().any(|b| has_reference(&b["col_idx"])) {
+    if !bands
+        .iter()
+        .any(|b| has_reference(&b["col_idx"]) || has_reference(&b["where"]))
+    {
         return Ok(OperatorRegistry::default());
     }
     let flat = earthsci_ast::flatten(&load()?).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
@@ -1017,12 +1114,28 @@ pub type PointVisitor<'a> = dyn FnMut(&[i64], &[i64], &[i64]) + 'a;
 
 /// Every point of band `b`: `f(row cell, contracted cell, column cell)`,
 /// row cells first index fastest, then contracted cells. `ops` is the
-/// operator registry the band's column indices resolve against.
+/// operator registry the band's column indices and guard resolve against.
 pub fn band_points(
     en: &JacEntry,
     ops: &OperatorRegistry,
     f: &mut PointVisitor,
 ) -> Result<(), String> {
+    // Coefficients already mask reference-free guards in existing plans.
+    // A reference-based band also needs its guard to bound index evaluation.
+    walk_band_points(en, ops, band_has_references(en), |cell, cc, col| {
+        f(cell, cc, col);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Visit band points until `f` returns false.
+pub(crate) fn walk_band_points(
+    en: &JacEntry,
+    ops: &OperatorRegistry,
+    check_guard: bool,
+    mut f: impl FnMut(&[i64], &[i64], &[i64]) -> bool,
+) -> Result<bool, String> {
     let b = &en.band;
     let cranges: Vec<(i64, i64)> = b.contracted.iter().map(|(_, lo, hi)| (*lo, *hi)).collect();
     let rows = if b.rows.is_empty() {
@@ -1046,15 +1159,30 @@ pub fn band_points(
             for (k, (n, _, _)) in b.contracted.iter().enumerate() {
                 bind.insert(n.clone(), cc[k] as f64);
             }
+            if check_guard {
+                if let Some(guard) = &b.guard {
+                    let value = eval_band_value(guard, &bind, ops)
+                        .map_err(|e| format!("band guard: {e}"))?;
+                    if value == 0.0 {
+                        continue;
+                    }
+                }
+            }
             let col: Vec<i64> = b
                 .cidx
                 .iter()
-                .map(|c| eval_index(c, &bind, ops))
+                .map(|c| {
+                    eval_band_value(c, &bind, ops)
+                        .map(|v| v.round() as i64)
+                        .map_err(|e| format!("column index: {e}"))
+                })
                 .collect::<Result<_, _>>()?;
-            f(cell, cc, &col);
+            if !f(cell, cc, &col) {
+                return Ok(false);
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The band pattern: every `(row DOF, column DOF)` a band reaches.
@@ -1237,6 +1365,34 @@ mod tests {
         band_points(&en, &ops, &mut |cell, _, col| cols.push((cell[0], col[0]))).unwrap();
         assert_eq!(cols, [(1, 1), (2, 2), (3, 3), (4, 3), (5, 3)]);
         assert!(band_points(&en, &OperatorRegistry::default(), &mut |_, _, _| ()).is_err());
+    }
+
+    #[test]
+    fn reference_bands_gather_tables_at_guarded_points() {
+        let band = serde_json::json!({
+            "row": "a", "col": "a", "rows": [[1, 4]], "row_idx": ["i"],
+            "where": {"op": "apply_operator", "args": [], "name": "in_table", "bindings": {"k": "i"}},
+            "col_idx": [{"op": "apply_operator", "args": [], "name": "lookup", "bindings": {"k": "i"}}],
+            "coef": 1
+        });
+        let definitions = serde_json::json!({
+            "in_table": {"params": ["k"], "body": {"op": "<=", "args": ["k", 3]}},
+            "lookup": {"params": ["k"], "body": {
+                "op": "apply_operator", "args": [], "name": "gather",
+                "bindings": {"table": {"op": "const", "args": [], "value": [3, 1, 2]}, "k": "k"}
+            }},
+            "gather": {"params": ["table", "k"], "body": {"op": "index", "args": ["table", "k"]}}
+        });
+        let ops = OperatorRegistry::from_json(definitions.as_object().unwrap());
+        let en = earthsci_astdiff::parse_band(&band).unwrap();
+        let mut points = Vec::new();
+        band_points(&en, &ops, &mut |r, _, c| points.push((r[0], c[0]))).unwrap();
+        assert_eq!(points, [(1, 3), (2, 1), (3, 2)]);
+
+        let mut guard_only = band;
+        guard_only["col_idx"] = serde_json::json!(["i"]);
+        let err = band_operators(&[guard_only], || Err("load called".to_string())).unwrap_err();
+        assert_eq!(err, "load called");
     }
 
     #[test]

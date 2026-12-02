@@ -24,7 +24,10 @@ use crate::validation;
 use earthsci_ast::TermOrigin;
 use earthsci_integrator_solvers::tableau::Family;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// What the caller may give besides the run config.
@@ -1740,13 +1743,24 @@ impl Planned {
     }
 
     /// Writes the plan directory `dir` (§1): `plan.json`, `derived/*.esm`
-    /// and `plan.report.json`.
+    /// and `plan.report.json`. Removes obsolete derived documents whose
+    /// contents still match the previous plan's manifest.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        let io = |e: std::io::Error| PlanError::Io(format!("{}: {e}", dir.display()));
-        std::fs::create_dir_all(dir.join("derived")).map_err(io)?;
-        for (path, bytes) in self.files()? {
-            std::fs::write(dir.join(path), bytes).map_err(io)?;
+        let io = |e: io::Error| PlanError::Io(format!("{}: {e}", dir.display()));
+        let mut files = self.files()?;
+        let manifest = files.remove("plan.json").expect("files includes plan.json");
+        let manifest_path = dir.join("plan.json");
+        let previous: Value = match fs::read(&manifest_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(e) => return Err(io(e)),
+        };
+        fs::create_dir_all(dir.join("derived")).map_err(io)?;
+        for (path, bytes) in &files {
+            fs::write(dir.join(path), bytes).map_err(io)?;
         }
+        remove_stale_derived(dir, &previous, &files).map_err(io)?;
+        fs::write(manifest_path, manifest).map_err(io)?;
         Ok(())
     }
 
@@ -1768,4 +1782,51 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// Remove only direct, unmodified derived files owned by the old manifest.
+fn remove_stale_derived(
+    dir: &Path,
+    previous: &Value,
+    current: &BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
+    let Some(derived) = previous["derived"].as_object() else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(dir.join("derived"))?.is_dir() {
+        return Ok(());
+    }
+    let mut buffer = [0; 8192];
+    for (path, entry) in derived {
+        let Some(name) = path.strip_prefix("derived/") else {
+            continue;
+        };
+        if name.contains(['/', '\\']) || !name.ends_with(".esm") || current.contains_key(path) {
+            continue;
+        }
+        let Some(expected) = entry["sha256"].as_str() else {
+            continue;
+        };
+        let path = dir.join(path);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        let mut source = fs::File::open(&path)?;
+        let mut hash = Sha256::new();
+        loop {
+            let length = source.read(&mut buffer)?;
+            if length == 0 {
+                break;
+            }
+            hash.update(&buffer[..length]);
+        }
+        let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if actual == expected {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }

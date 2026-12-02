@@ -813,16 +813,20 @@ fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
 enum Role {
     /// A term operator of a `leaf`, `coupled` or `split_explicit` node.
     Term,
+    /// A term operator that appears only in `frozen` entries.
+    Frozen,
     /// A map operator (`{"map": op}`, §4.10).
     Map,
     /// An algebraic operator (`{"solve": op}`, §4.10).
     Algebraic,
 }
 
-/// Adds `name` to `out` unless it is there already.
+/// Adds `name` in order of first appearance. Direct use supersedes frozen use.
 fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
-    if !out.iter().any(|(n, _)| n == name) {
-        out.push((name.to_string(), role));
+    match out.iter_mut().find(|(n, _)| n == name) {
+        Some((_, previous)) if *previous == Role::Frozen => *previous = role,
+        Some(_) => {}
+        None => out.push((name.to_string(), role)),
     }
 }
 
@@ -837,10 +841,10 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                 if k == "frozen" {
                     for e in v.as_array().into_iter().flatten() {
                         match e {
-                            Value::String(s) => add_operator(out, s, Role::Term),
+                            Value::String(s) => add_operator(out, s, Role::Frozen),
                             Value::Object(m) => {
                                 if let Some(s) = m.get("every").and_then(Value::as_str) {
-                                    add_operator(out, s, Role::Term);
+                                    add_operator(out, s, Role::Frozen);
                                 }
                             }
                             _ => {}
@@ -959,7 +963,7 @@ fn load_plan_from<T: Scalar>(
     }
     let mut built = Vec::new();
     let mut slots: BTreeMap<String, earthsci_ast::ForcingSlot> = BTreeMap::new();
-    for (name, _) in &names {
+    for (name, role) in &names {
         let entry = &plan["operators"][name];
         if !entry.is_object() {
             return Err(cfg(format!(
@@ -985,9 +989,13 @@ fn load_plan_from<T: Scalar>(
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no {kind} document")))
         };
         let rhs_path = path_of(first)?;
-        // An operator the schedule runs only frozen has no Jacobian
-        // document (spec/plan.md §6.2, D151).
-        let jac_path = docs.get(&(name.clone(), "jacobian".to_string())).cloned();
+        // Only a frozen-only operator can omit its Jacobian. Older plans
+        // may still list a Jacobian for such an operator (D151).
+        let jac_path = if *role == Role::Frozen {
+            docs.get(&(name.clone(), "jacobian".to_string())).cloned()
+        } else {
+            Some(path_of("jacobian")?)
+        };
         let time_path = docs
             .get(&(name.clone(), "time_derivative".to_string()))
             .cloned();
@@ -2505,10 +2513,10 @@ mod tests {
     #[test]
     fn schedule_operators_in_tree_order() {
         let sched = json!({"sequence": [
-            {"leaf": ["kinetics", "advection"], "frozen": [{"every": "advection"}]},
+            {"leaf": "kinetics", "frozen": [{"every": "advection"}, "physics"]},
             {"map": "clip"},
             {"solve": "balance", "unknowns": ["x"]},
-            {"leaf": "kinetics"}
+            {"leaf": "advection", "frozen": ["kinetics"]}
         ]});
         let mut out = Vec::new();
         schedule_operators(&sched, &mut out);
@@ -2517,6 +2525,7 @@ mod tests {
             [
                 ("kinetics".to_string(), Role::Term),
                 ("advection".to_string(), Role::Term),
+                ("physics".to_string(), Role::Frozen),
                 ("clip".to_string(), Role::Map),
                 ("balance".to_string(), Role::Algebraic),
             ]
