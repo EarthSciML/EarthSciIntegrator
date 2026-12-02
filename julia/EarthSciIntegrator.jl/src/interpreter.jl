@@ -371,7 +371,8 @@ function build_run(
                 throw(UnsupportedError("functional.integrate_in naming a leaf other than the root is not implemented in this stage"))
             root isa LeafNode ||
                 throw(UnsupportedError("a functional over \"time\" is implemented for single-leaf schedules only in this stage"))
-            root.method isa IMEXEulerMethod &&
+            # Linearized BackwardEuler uses this method too, with every term implicit.
+            root.imex !== nothing &&
                 throw(UnsupportedError("a functional over \"time\" on an IMEX Euler leaf is not implemented: spec/adjoint.md §2.1 does not say which part integrates q"))
             root.method isa ShuOsherERK &&
                 throw(UnsupportedError("a functional over \"time\" on a Shu–Osher leaf ($(root.tab.name)) is not implemented in this stage"))
@@ -421,7 +422,7 @@ function build_run(
             need = isempty(wrt_p) ? Symbol[] : [:vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
-            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && op in leaf.imex[2].ops
+            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
                 # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
                 linear_in_u(op) || push!(need, :hess_u)
                 isempty(wrt_p) || push!(need, :hess_p)

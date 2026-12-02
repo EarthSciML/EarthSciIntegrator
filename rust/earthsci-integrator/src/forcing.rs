@@ -45,6 +45,31 @@ thread_local! {
     /// The step of the leaf call the calling thread is making, for the
     /// duration of that call only ([`StepScope`]); `None` outside one.
     static STEP: Cell<Option<StepSpan>> = const { Cell::new(None) };
+    static HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+pub(crate) type HeldValues = Rc<[Vec<f64>]>;
+
+/// One bound leaf invocation's held inputs, keyed by its held operators.
+#[derive(Clone, Default)]
+pub(crate) struct StepHolds(Rc<RefCell<HashMap<usize, HeldValues>>>);
+
+impl StepHolds {
+    pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
+        self.0.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {
+        let mut holds = self.0.borrow_mut();
+        match values {
+            Some(v) => {
+                holds.insert(id, v);
+            }
+            None => {
+                holds.remove(&id);
+            }
+        }
+    }
 }
 
 /// Marks the calling thread as making a leaf's call inside the step `span`
@@ -53,19 +78,26 @@ thread_local! {
 /// which take only `t`, find the step it belongs to.
 pub(crate) struct StepScope {
     prev: Option<StepSpan>,
+    prev_holds: Option<StepHolds>,
 }
 
 impl StepScope {
-    pub(crate) fn enter(span: Option<StepSpan>) -> StepScope {
+    pub(crate) fn enter(span: Option<StepSpan>, holds: Option<&StepHolds>) -> StepScope {
         StepScope {
             prev: STEP.with(|c| c.replace(span)),
+            prev_holds: HOLDS.with(|c| c.replace(holds.cloned())),
         }
+    }
+
+    pub(crate) fn holds() -> Option<StepHolds> {
+        HOLDS.with(|c| c.borrow().clone())
     }
 }
 
 impl Drop for StepScope {
     fn drop(&mut self) {
         STEP.with(|c| c.set(self.prev));
+        HOLDS.with(|c| c.replace(self.prev_holds.take()));
     }
 }
 
@@ -575,7 +607,7 @@ mod tests {
         assert_eq!(sel(span(5.0, 4.0), 9.0), (0.0, 0.0));
         assert_eq!(sel(span(10.0, 10.0), 20.0), (2.0, -1.0));
         {
-            let _s = StepScope::enter(span(10.0, 2.0));
+            let _s = StepScope::enter(span(10.0, 2.0), None);
             assert_eq!(at(10.0), (1.0, -1.0));
         }
         assert_eq!(at(10.0), (1.0, -1.0));

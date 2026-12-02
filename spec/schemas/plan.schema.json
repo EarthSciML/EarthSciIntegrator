@@ -155,7 +155,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition"
+        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held"
       ]
     },
     "mapOperatorPlan": {
@@ -204,6 +204,12 @@
         },
         "frozen": {
           "description": "The frozen observeds of the operator's solving node, in order (spec/plan.md §6.5, D124, D125): the frozen residual document's FrozenEval.frozen_m holds the m-th. Present only when non-empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+        },
+        "held": {
+          "description": "The operator's held observeds in code-point order (spec/plan.md §5.4.1, D165): held at the start of each step of the node that advances it, states with the zero right-hand side in its documents; the held-values document derived/<op>.held.esm's FrozenEval.frozen_k holds the k-th. Present only when non-empty.",
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
@@ -272,7 +278,7 @@
           "additionalProperties": false,
           "properties": {
             "class": {"enum": ["stiff", "nonstiff"]},
-            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config"]}
+            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config", "frozen"]}
           }
         }
       },
@@ -359,6 +365,13 @@
           "additionalProperties": false,
           "properties": {
             "axis": {"$ref": "run-config.schema.json#/$defs/identifier"},
+            "faces": {
+              "description": "The face sets of the vertical axis (axes.faces), in code-point order; present only when there are some (spec/plan.md §5.4, D153).",
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "run-config.schema.json#/$defs/identifier"}
+            },
             "kl": {"type": "integer", "minimum": 0},
             "ku": {"type": "integer", "minimum": 0}
           }

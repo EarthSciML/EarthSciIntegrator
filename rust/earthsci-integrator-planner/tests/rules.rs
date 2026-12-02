@@ -546,7 +546,7 @@ fn lift_onto_declared_unnamed_grid() {
     let sets = json!({"cell": {"kind": "interval", "size": 4}});
     for (op, d) in &p.documents {
         let rhs: Value = serde_json::from_slice(&d.rhs).unwrap();
-        let jac: Value = serde_json::from_slice(&d.jacobian).unwrap();
+        let jac: Value = serde_json::from_slice(d.jacobian.as_ref().unwrap()).unwrap();
         assert_eq!(rhs["index_sets"], sets, "{op}.rhs index_sets");
         assert_eq!(jac["index_sets"], sets, "{op}.jacobian index_sets");
         for eq in rhs["models"]["Chem"]["equations"].as_array().unwrap() {

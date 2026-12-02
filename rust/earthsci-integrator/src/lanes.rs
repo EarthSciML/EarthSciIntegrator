@@ -303,7 +303,13 @@ impl LaneOps {
             })
         };
         let rhs = LaneDoc::new(&op.rhs, &kind, capacity, &source, "right-hand-side")?;
-        let jac = LaneDoc::new(&op.jacobian, &kind, capacity, &source, "Jacobian")?;
+        let jdoc = op.jacobian.as_ref().ok_or_else(|| {
+            format!(
+                "operator {}: it has no Jacobian document (it runs only frozen, D151)",
+                op.name
+            )
+        })?;
+        let jac = LaneDoc::new(jdoc, &kind, capacity, &source, "Jacobian")?;
         if let Some(e) = refused.borrow_mut().take() {
             return Err(e);
         }
@@ -323,7 +329,7 @@ impl LaneOps {
 
         // The Jacobian document's band fields, by their program offset.
         let mut fields: Vec<(usize, usize, usize)> = Vec::new(); // (prog base, len, lane offset)
-        for b in op.jacobian.prog.program().state_layout() {
+        for b in jdoc.prog.program().state_layout() {
             if let Some(lo) = jac.block_offset(&b.name) {
                 let len = b.shape.iter().product::<usize>().max(1);
                 fields.push((b.flat_offset, len, lo));

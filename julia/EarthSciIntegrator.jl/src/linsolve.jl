@@ -72,7 +72,7 @@ function parse_linsolve(x, s::Structure, id)
         s isa ColumnStructure || throw(
             ConfigError(
                 "leaf $id: linsolve banded needs column storage (operator-interface.md §4, §8.3: " *
-                    "the leaf's state variables of one shape holding the vertical axis of its column operators)"
+                    "the states its own operators write, each holding the vertical axis of its column operators or a face set of it, over the same horizontal positions)"
             )
         )
         isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
@@ -329,6 +329,12 @@ end
 # (spec/methods.md §4.2): Uᵀ by ascending columns as `dense_lu`'s, then for
 # j = m-1, …, 0, `y_j ← y_j - l_ij y_i` over ascending i in j+1..j+kl, then
 # exchange j undone.
+#
+# The decoupled DOFs of a column structure (D153) make W = [[A, B], [0, D]],
+# D diagonal: the solve divides the decoupled entries by D, subtracts each
+# coupling's B_rc x_c from its row in ascending coupling order, then solves
+# the columns; the transposed solve solves the columns transposed, subtracts
+# each coupling's B_rc y_r from c's entry, then divides by D.
 
 """Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based)."""
 struct BandedLU{T}
@@ -351,6 +357,12 @@ function form_W(J::BandedJacobian, α, mass = nothing)
         if mass === nothing || !mass[column_dof(s, col, c) + 1]
             o = _band_at(J, col, c, c) + 1
             W[o] = α - J.data[o]
+        end
+    end
+    nb = _nband(s)
+    @inbounds for (k, d) in enumerate(s.decoupled)
+        if mass === nothing || !mass[d + 1]
+            W[nb + k] = α - J.data[nb + k]
         end
     end
     return BandedJacobian{T}(s, m, ld, W)
@@ -395,6 +407,10 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
             end
         end
     end
+    nb = _nband(s)
+    for k in eachindex(s.decoupled)
+        _singular_pivot(a[nb + k]) && return BandedLU{T}(s, m, ld, a, perm, false)
+    end
     return BandedLU{T}(s, m, ld, a, perm, true)
 end
 
@@ -404,10 +420,20 @@ function lu_solve(F::BandedLU, b::AbstractVector)
     T = promote_type(eltype(a), eltype(b))
     x = Vector{T}(undef, length(b))
     y = Vector{T}(undef, m)
+    nb, nd = _nband(s), length(s.decoupled)
+    # The decoupled DOFs, then the couplings, into a copy of b.
+    bb = copyto!(similar(x), b)
+    @inbounds for (k, d) in enumerate(s.decoupled)
+        bb[d + 1] = bb[d + 1] / a[nb + k]
+        x[d + 1] = bb[d + 1]
+    end
+    @inbounds for (j, (r, c)) in enumerate(s.couplings)
+        bb[r + 1] = bb[r + 1] - a[nb + nd + j] * bb[c + 1]
+    end
     @inbounds for col in 0:(s.ncols - 1)
         at(r, c) = col * F.ld * m + c * F.ld + kl + ku + r - c + 1
         for l in 0:(m - 1)
-            y[l + 1] = b[column_dof(s, col, l) + 1]
+            y[l + 1] = bb[column_dof(s, col, l) + 1]
         end
         for k in 0:(m - 1)
             p = F.perm[col * m + k + 1]
@@ -458,6 +484,16 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
         for l in 0:(m - 1)
             x[column_dof(s, col, l) + 1] = y[l + 1]
         end
+    end
+    nb, nd = _nband(s), length(s.decoupled)
+    @inbounds for d in s.decoupled
+        x[d + 1] = b[d + 1]
+    end
+    @inbounds for (j, (r, c)) in enumerate(s.couplings)
+        x[c + 1] = x[c + 1] - a[nb + nd + j] * x[r + 1]
+    end
+    @inbounds for (k, d) in enumerate(s.decoupled)
+        x[d + 1] = x[d + 1] / a[nb + k]
     end
     return x
 end

@@ -80,16 +80,35 @@ end
 
 §5.5.1: `(t_s, u_s)` for s = 1, 2, 3: `t_s = t0 + (tf − t0) q_s`, `q_s` = 0.25,
 0.5, 0.75, and `u_s[n] = b_n (0.5 + r_{s,n})`, `b_n` the initial state's
-`u0[n]`, or 1 where that is zero.
+`u0[n]`, or 1 where that is zero; `base`, when given, replaces that rule
+([`sampling_base`](@ref)).
 """
-function sampled_states(u0::AbstractVector{Float64}, time::Tuple{Float64, Float64})
+function sampled_states(u0::AbstractVector{Float64}, time::Tuple{Float64, Float64}; base = nothing)
     t0, tf = time
+    b = base === nothing ? [(x != 0 ? x : 1.0) for x in u0] : base
     return [
         (
             t0 + (tf - t0) * q,
-            [(u0[n] != 0 ? u0[n] : 1.0) * (0.5 + splitmix_unit(s, n - 1)) for n in eachindex(u0)],
+            [b[n] * (0.5 + splitmix_unit(s, n - 1)) for n in eachindex(u0)],
         ) for (s, q) in enumerate((0.25, 0.5, 0.75))
     ]
+end
+
+"""
+    sampling_base(u0, L, scales) -> Vector{Float64}
+
+§5.5.1's sampling base with the run config's `sampling_scale` (D152): every
+DOF of a state `scales` names takes that state's scale; every other DOF
+`u0[n]`, or 1 where that is zero.
+"""
+function sampling_base(u0::AbstractVector{Float64}, L::DofLayout, scales::AbstractDict)
+    b = [(x != 0 ? x : 1.0) for x in u0]
+    for (name, s) in scales
+        haskey(L.offset, name) || continue
+        o = L.offset[name]
+        b[(o + 1):(o + prod(L.extents[name]; init = 1))] .= Float64(s)
+    end
+    return b
 end
 
 """
@@ -156,8 +175,13 @@ struct BuiltDocument
     prob::Any
     # The slots of each state `probes` named to `build_document`, in that
     # order (column-major over its extents): the observeds' probe states of
-    # an [`ObservedDocument`](@ref); empty otherwise.
+    # an [`ObservedDocument`](@ref), or the held states of a held operator's
+    # documents (spec/plan.md §5.4.1); empty otherwise.
     probes::Vector{Vector{Int}}
+    # A held operator's document: the held values `_slots` writes into the
+    # `probes` slots, set before each evaluation ([`hold!`](@ref)); `nothing`
+    # otherwise.
+    held::Base.RefValue{Any}
 end
 
 """
@@ -288,7 +312,8 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[], probes
     end
     return BuiltDocument(
         prog, EarthSciAST.rhs_workspace(prog), EarthSciAST.default_forcing_set(prog), pvec,
-        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob, pslots
+        zeros(EarthSciAST.tile_layout(prog).n_aux), prob.f!, u0, length(prob.u0), perm, fslots, arrays, prob, pslots,
+        Ref{Any}(nothing)
     )
 end
 
@@ -296,6 +321,12 @@ end
 function _slots(B::BuiltDocument, u::AbstractVector{T}) where {T}
     U = zeros(T, B.nslots)
     U[B.perm] = u
+    h = B.held[]
+    if h !== nothing
+        for (k, sl) in enumerate(B.probes)
+            U[sl] .= h[k]
+        end
+    end
     return U
 end
 
@@ -613,56 +644,109 @@ index_expr(c) = c isa AbstractString || c isa Real ? c : EarthSciAST.expression_
 replaced by its value at `bind`, as EarthSciASTDiff's `_fold_const_gathers`
 does before evaluating a column index or a guard (esm-jacobian-spec §4).
 """
-function fold_const_gathers(e, bind::Dict{String, Float64})
-    e isa EarthSciAST.OpExpr || return e
-    if e.op == "index" && e.args[1] isa EarthSciAST.OpExpr && e.args[1].op == "const"
-        v = e.args[1].value
-        for x in e.args[2:end]
-            v = v[eval_index(x, bind)]
-        end
-        return v isa Integer ? EarthSciAST.IntExpr(Int64(v)) : EarthSciAST.NumExpr(Float64(v))
+function fold_const_gathers(e, bind, ops = nothing)
+    if e isa EarthSciAST.VarExpr
+        value = get(bind, e.name, nothing)
+        return value isa EarthSciAST.OpExpr ? value : e
     end
-    return EarthSciAST.map_children(x -> fold_const_gathers(x, bind), e)
+    e isa EarthSciAST.OpExpr || return e
+    if e.op == "index"
+        base = fold_const_gathers(e.args[1], bind, ops)
+        if base isa EarthSciAST.OpExpr && base.op == "const"
+            value = base.value
+            for x in e.args[2:end]
+                value = value[eval_index(x, bind, ops)]
+            end
+            return value isa Integer ? EarthSciAST.IntExpr(Int64(value)) : EarthSciAST.NumExpr(Float64(value))
+        end
+    end
+    if e.op == APPLY_OPERATOR
+        ops === nothing && error("column index holds a reference to $(e.name), and the band has no operator registry")
+        haskey(ops, e.name) || error("column index references $(e.name), which the band's operator registry does not hold")
+        def = ops[e.name]
+        frame = Dict{String, Union{Float64, EarthSciAST.OpExpr}}()
+        for p in get(def, "params", String[])
+            e.bindings !== nothing && haskey(e.bindings, p) || error("the reference to $(e.name) in a column index does not bind its parameter $p")
+            frame[p] = eval_band_argument(e.bindings[p], bind, ops)
+        end
+        value = eval_band_argument(index_expr(def["body"]), frame, ops)
+        return value isa Real ? EarthSciAST.NumExpr(value) : value
+    end
+    return EarthSciAST.map_children(x -> fold_const_gathers(x, bind, ops), e)
 end
 
-"""The value of a column-index or guard expression ([`index_expr`](@ref)) with index names bound by `bind`."""
-function eval_value(e, bind::Dict{String, Float64})
+# Call frames keep a literal array whole until a callee gathers it, including
+# forwarding the same array as an argument of a nested call.
+function eval_band_argument(e, bind, ops)
     e isa AbstractString && return haskey(bind, e) ? bind[e] : error("column index names $e, which the band does not bind")
     e isa Real && return Float64(e)
-    return EarthSciAST.evaluate_expr(fold_const_gathers(e, bind), bind)
+    expr = fold_const_gathers(e, bind, ops)
+    expr isa EarthSciAST.OpExpr && expr.op == "const" && expr.value isa AbstractArray && return expr
+    scalars = bind isa Dict{String, Float64} ? bind : Dict{String, Float64}(k => v for (k, v) in bind if v isa Real)
+    return EarthSciAST.evaluate_expr(expr, scalars)
 end
 
-"""The integer value of a column-index expression ([`index_expr`](@ref)) with index names bound by `bind`."""
-eval_index(e, bind::Dict{String, Float64}) = Int(round(eval_value(e, bind)))
+"""The scalar value of a band's column index or guard, resolving calls against `ops`."""
+function eval_value(e, bind, ops = nothing)
+    value = eval_band_argument(e, bind, ops)
+    value isa Float64 || error("a band column index or guard must be scalar")
+    return value
+end
+
+"""The integer value of a band column index with index bindings `bind` and registry `ops`."""
+eval_index(e, bind, ops = nothing) = Int(round(eval_value(e, bind, ops)))
+
+has_band_reference(x) = x isa AbstractDict ? (get(x, "op", nothing) == APPLY_OPERATOR || any(has_band_reference, values(x))) :
+    x isa AbstractVector ? any(has_band_reference, x) : false
+band_has_references(b) = has_band_reference(b["col_idx"]) || has_band_reference(get(b, "where", nothing))
 
 """
-    band_points(L, bands) -> Vector{NTuple{4, Int}}
+    band_operators(bands, path) -> Union{Nothing, AbstractDict}
 
-Every point of every band (esm-jacobian-spec §4), as EarthSciASTDiff's
-`_all_points` enumerates them: `(k, f, r, c)` for band `k`, its field cell
-`f` (column-major over the row cell and the contracted cell), row DOF `r`
-and column DOF `c`. A cell the band's `where` guard excludes is not a
-point; a column index outside the column variable's extents is a ghost
-read and has no point either.
+The operator registry the column indices and guards of `bands` (as a plan
+writes them) resolve against: the flattened registry of the document at
+`path`, the one the bands were derived from. `nothing`, without reading
+`path`, when no band holds an operator reference there.
 """
-function band_points(L::DofLayout, bands::AbstractVector{BandEntry})
+function band_operators(bands, path::AbstractString)
+    any(band_has_references, bands) || return nothing
+    return EarthSciAST.flatten(EarthSciAST.load_path(path)).template_registry
+end
+
+"""Walk a band's guarded points until `visit(row, contracted, col)` returns false."""
+function walk_band_points(visit, b::BandEntry, operators)
+    rowcells = box_cells(b.rows)
+    ccells = box_cells([(lo, hi) for (_, lo, hi) in b.contracted])
+    cidx = Any[index_expr(x) for x in b.col_idx]
+    guard = b.guard === nothing ? nothing : index_expr(b.guard)
+    for cell in rowcells, cc in ccells
+        bind = Dict{String, Float64}(r => cell[d] for (d, r) in enumerate(b.row_idx) if r isa String)
+        for (j, (n, _, _)) in enumerate(b.contracted)
+            bind[n] = cc[j]
+        end
+        guard === nothing || eval_value(guard, bind, operators) != 0 || continue
+        visit(cell, cc, Int[eval_index(x, bind, operators) for x in cidx]) || return false
+    end
+    return true
+end
+
+"""
+    band_points(L, bands; operators = nothing) -> Vector{NTuple{4, Int}}
+
+Every point of every band (esm-jacobian-spec §4) as `(k, f, r, c)` for band
+`k`, its field cell `f` (column-major over the row and contracted cell),
+row DOF `r` and column DOF `c`. Excluded points and ghost reads are omitted.
+`operators` is the registry used by references in a column index or guard.
+"""
+function band_points(L::DofLayout, bands::AbstractVector{BandEntry}; operators = nothing)
     pts = NTuple{4, Int}[]
     for (k, b) in enumerate(bands)
-        rowcells = box_cells(b.rows)
-        ccells = box_cells([(lo, hi) for (_, lo, hi) in b.contracted])
         fext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
-        cidx = Any[index_expr(x) for x in b.col_idx]
-        guard = b.guard === nothing ? nothing : index_expr(b.guard)
-        for cell in rowcells, cc in ccells
-            bind = Dict{String, Float64}(r => cell[d] for (d, r) in enumerate(b.row_idx) if r isa String)
-            for (j, (n, _, _)) in enumerate(b.contracted)
-                bind[n] = cc[j]
-            end
-            guard === nothing || eval_value(guard, bind) != 0 || continue
+        walk_band_points(b, operators) do cell, cc, col
             r = dof(L, b.row, cell)
-            c = dof(L, b.col, Int[eval_index(x, bind) for x in cidx])
-            (r === nothing || c === nothing) && continue
-            push!(pts, (k, linear_index(fext, vcat(cell, cc)), r, c))
+            c = dof(L, b.col, col)
+            (r === nothing || c === nothing) || push!(pts, (k, linear_index(fext, vcat(cell, cc)), r, c))
+            return true
         end
     end
     return pts

@@ -138,6 +138,12 @@ function leaf_forward(
         leaf::LeafNode, cs::ControllerState, u0::Vector{Float64}, p, ta::Float64, tb::Float64,
         path::String, Δmacro::Float64, stops::Vector{Float64}
     )
+    held = any(holds, leaf.ops.ops)
+    advance() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held)
+    return held ? with_held_inputs(advance) : advance()
+end
+
+function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held)
     tab = leaf.tab
     adaptive = is_adaptive(leaf)
     cc = tab.controller
@@ -160,6 +166,7 @@ function leaf_forward(
     lb = filter(b -> b.second === :leaf, leaf.bindings)
     leaf_bound = !isempty(lb)
     pstep(h) = apply_bindings(p, lb, h, 0.0, 0.0)
+    reuse_stage = !held && !has_frozen(leaf.ops)
     # Switching surfaces (spec/methods.md §16): the leaf's mode, its
     # operators in that mode, and the monitors at the current state.
     sw = leaf_switching(leaf, p)
@@ -249,9 +256,8 @@ function leaf_forward(
             continue
         end
         pp = pstep(h)
-        # A frozen sum changes from step to step, so the previous step's last
-        # stage is not this step's first (D145).
-        k1 = (fsal !== nothing && (!leaf_bound || fsal_h == h) && !has_frozen(leaf.ops)) ? fsal : nothing
+        # A frozen sum or held input can change at the step boundary.
+        k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
         freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
         res = let u = u, t = t, hist = hist
@@ -298,8 +304,10 @@ function leaf_forward(
                     # the next attempt ends there.
                     lo, hi = let u = u, t = t, hist = hist, fsal = fsal, fsal_h = fsal_h
                         step = x -> begin
-                            kx = (fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
-                            r = with_step_start(() -> method_step(leaf, fsw(pstep(x)), pstep(x), u, t, x, kx, adaptive, hist, sw; estimate = false), t)
+                            kx = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
+                            px = pstep(x)
+                            held && freeze!(leaf.ops, u, px, t, x)
+                            r = with_step_start(() -> method_step(leaf, fsw(px), px, u, t, x, kx, adaptive, hist, sw; estimate = false), t)
                             nf += r.nf
                             r.newton_fail || r.singular ? nothing : r.u
                         end
@@ -384,6 +392,12 @@ function leaf_replay(
         leaf::LeafNode, u0, p, rec::LeafRecord, stops::Vector{Float64}; states = nothing, visit = nothing,
         qacc = nothing, qheld = nothing
     )
+    held = any(holds, leaf.ops.ops)
+    advance() = _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
+    return held ? with_held_inputs(advance) : advance()
+end
+
+function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     check_clips(leaf, rec)
     u = copy(u0)
     clipmap = Dict(rec.clips)
@@ -402,6 +416,7 @@ function leaf_replay(
     lb = filter(b -> b.second === :leaf, leaf.bindings)
     fsal_method = leaf.tab.first_same_as_last
     leaf_bound = !isempty(lb)
+    reuse_stage = !held && !has_frozen(leaf.ops)
     tk1_next = nothing      # time of a reused first stage, as in leaf_forward
     # The integrated functional: summed per invocation, then added to `qacc`,
     # the grouping leaf_forward and forward! use, so replay reproduces q bitwise.
@@ -413,7 +428,7 @@ function leaf_replay(
         tnew = isstop ? ts : t + h
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
-        tk1 = (tk1_next !== nothing && (!leaf_bound || hprev == h) && !has_frozen(leaf.ops)) ? tk1_next : t
+        tk1 = (reuse_stage && tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
         states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
         if isstop && h < eps(abs(t))
             tk1_next = nothing

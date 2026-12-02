@@ -11,14 +11,14 @@ use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
-use crate::operator::{ColumnOver, MapOperator, Operator, Structure};
+use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
 use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::{column_local, LinsolveKind};
+use earthsci_integrator_solvers::linalg::{ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -667,11 +667,7 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
-    // D131: a banded leaf's storage is `column` (operator-interface.md §4,
-    // §8.3), from its column operators' axis and its own states.
-    if wants_banded(l.linsolve.as_ref()) {
-        structure = column_structure(&ops, &dofs, id)?;
-    }
+    let mut column_layout = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -690,15 +686,25 @@ fn build_leaf<T: Scalar>(
             "leaf {id}: theta applies to Theta only"
         )));
     }
-    if (l.imex.is_some() || l.implicit_solve.is_some()) && tab.family != Family::Imex {
+    if l.imex.is_some() && tab.family != Family::Imex {
         return Err(Error::Config(format!(
-            "leaf {id}: imex and implicit_solve apply to IMEXEuler only"
+            "leaf {id}: imex applies to IMEXEuler only"
+        )));
+    }
+    // implicit_solve: IMEXEuler's (D43), and BackwardEuler's (D166).
+    if l.implicit_solve.is_some() && tab.family != Family::Imex && tab.name != "BackwardEuler" {
+        return Err(Error::Config(format!(
+            "leaf {id}: implicit_solve applies to IMEXEuler and BackwardEuler only"
         )));
     }
     let imex_implicit = if tab.family == Family::Imex {
         imex_partition(l.imex.as_ref(), &names, id)?
     } else {
         Vec::new()
+    };
+    let in_w = |k: usize| {
+        imex_implicit.get(k).copied().unwrap_or(true)
+            && !(tab.family == Family::Theta && l.theta == Some(0.0))
     };
     let method = match tab.family {
         Family::ExplicitRk => {
@@ -757,9 +763,8 @@ fn build_leaf<T: Scalar>(
             // so every operator it differentiates is pointwise or column.
             if matches!(ls, LinsolveKind::Banded) {
                 for (k, op) in ops.iter().enumerate() {
-                    let in_w = imex_implicit.get(k).copied().unwrap_or(true);
                     let class = op.locality_class().unwrap_or("unknown");
-                    if in_w && !matches!(class, "pointwise" | "column") {
+                    if in_w(k) && !matches!(class, "pointwise" | "column") {
                         return Err(Error::Config(format!(
                             "leaf {id}: linsolve banded factors columns, and operator {} \
                              (locality {class}) is differentiated by {alg} \
@@ -768,6 +773,9 @@ fn build_leaf<T: Scalar>(
                         )));
                     }
                 }
+                let (legacy, layout) = column_structure(&ops, &dofs, in_w, id)?;
+                structure = legacy;
+                column_layout = Some(layout);
             }
             // dense_lu factors the same entries whatever the structure, so
             // the leaf stores them dense (operator-interface.md §8.3).
@@ -788,8 +796,13 @@ fn build_leaf<T: Scalar>(
                     }
                 };
                 let has_explicit = imex_implicit.iter().any(|&i| !i);
-                let m = Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
-                    .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
+                // D166: BackwardEuler as one linearly implicit step.
+                let m = if linearized && tab.family != Family::Imex {
+                    Implicit::linearized_backward_euler(tab)
+                } else {
+                    Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                }
+                .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
                 LeafMethod::Imp(m, ls)
             }
         }
@@ -977,7 +990,7 @@ fn build_leaf<T: Scalar>(
             ops: &ops,
             dofs: &dofs,
             cells: cells_structure,
-            dense: structure == Structure::Dense,
+            dense: structure == Structure::Dense && column_layout.is_none(),
             alg: &alg,
             method: &method,
             dt_mode,
@@ -993,6 +1006,16 @@ fn build_leaf<T: Scalar>(
             needs,
         },
     )?;
+    if scope.is_some() && ops.iter().chain(frozen.iter()).any(|o| o.holds()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: operators with held inputs on a cell or shard scoped leaf are not implemented (spec/plan.md §5.4.1)"
+        )));
+    }
+    if dt_mode == DtMode::Adaptive && ops.iter().any(|o| o.unlocated_switching()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: an adaptive leaf of an operator with held inputs and switching surfaces is not implemented (spec/plan.md §5.4.1, spec/methods.md §16)"
+        )));
+    }
     if scope.is_some() && !frozen.is_empty() {
         return Err(Error::Unimplemented(format!(
             "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
@@ -1004,6 +1027,7 @@ fn build_leaf<T: Scalar>(
         dofs,
         n_model: pb.n,
         structure,
+        column_layout,
         alg,
         method,
         dt_mode,
@@ -1288,34 +1312,32 @@ fn imex_partition(
     Ok(parts)
 }
 
-/// Whether a `linsolve` value asks for `banded` (D131).
-fn wants_banded(v: Option<&serde_json::Value>) -> bool {
-    match v {
-        Some(serde_json::Value::String(s)) => s == "banded",
-        Some(serde_json::Value::Object(m)) => m.len() == 1 && m.contains_key("banded"),
-        _ => false,
-    }
-}
-
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D131): some operator is a column operator over the leaf's own
-/// states (`column_over`), all of those agree, and the half-bandwidths are
-/// the largest distances below and above the diagonal, in level-major local
-/// indices, of the band entries of the leaf's `pointwise` and `column`
-/// operators that land in the leaf.
+/// §8.3, D131, D153) over its state vector `dofs`. Its columns hold the
+/// states the leaf's own operators `ops` write: some operator is a column
+/// operator over those (`column_variables`), and all of those agree. The other
+/// DOFs of the leaf, which only its frozen operators write (D145), are
+/// decoupled. The half-bandwidths are the largest distances below and above
+/// the diagonal, in level-major local indices, of the band entries of the
+/// operators the method differentiates inside the columns; their
+/// entries from a column row into a decoupled DOF are the couplings.
 fn column_structure<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],
     dofs: &[usize],
+    in_w: impl Fn(usize) -> bool,
     id: &str,
-) -> Result<Structure, Error> {
+) -> Result<(Structure, Arc<ColumnLayout>), Error> {
     let refuse = |why: &str| {
         Error::Config(format!(
             "leaf {id}: linsolve banded needs column storage (operator-interface.md §4, §8.3): {why}"
         ))
     };
-    let mut col: Option<ColumnOver> = None;
+    let mut own: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    own.sort_unstable();
+    own.dedup();
+    let mut col: Option<ColumnVariables> = None;
     for o in ops {
-        if let Some(c) = o.column_over(dofs) {
+        if let Some(c) = o.column_variables(&own) {
             match &col {
                 None => col = Some(c),
                 Some(c0) if *c0 == c => {}
@@ -1325,38 +1347,50 @@ fn column_structure<T: Scalar>(
     }
     let Some(c) = col else {
         return Err(refuse(
-            "no column operator whose axis every one of the leaf's state variables holds, in one shape",
+            "no column operator whose axis (or a face set of it) every state the leaf's own \
+             operators write holds, over the same horizontal positions",
         ));
     };
-    let (mut kl, mut ku) = (0usize, 0usize);
-    for o in ops {
-        if !matches!(o.locality_class(), Some("pointwise") | Some("column")) {
+    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    let vars: Vec<ColumnVar> = c
+        .vars
+        .iter()
+        .map(|&var| ColumnVar {
+            start: leaf(var.start).expect("a column variable of the leaf"),
+            ..var
+        })
+        .collect();
+    let mut entries = Vec::new();
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
             continue;
         }
         for (r, cc) in o.band_entries() {
-            let (Ok(lr), Ok(lc)) = (dofs.binary_search(&r), dofs.binary_search(&cc)) else {
-                continue;
-            };
-            let (ci, a) = column_local(c.ncols, c.n, c.nv, c.stride, lr);
-            let (cj, b) = column_local(c.ncols, c.n, c.nv, c.stride, lc);
-            if ci != cj {
-                return Err(refuse(&format!(
-                    "operator {}'s entry ({r}, {cc}) couples two columns",
-                    o.name()
-                )));
+            if let (Some(lr), Some(lc)) = (leaf(r), leaf(cc)) {
+                entries.push((lr, lc));
             }
-            kl = kl.max(a.saturating_sub(b));
-            ku = ku.max(b.saturating_sub(a));
         }
     }
-    Ok(Structure::Column {
-        ncols: c.ncols,
-        n: c.n,
-        nv: c.nv,
-        stride: c.stride,
-        kl,
-        ku,
-    })
+    let layout = ColumnLayout::new(dofs.len(), c.ncols, &vars, entries).map_err(|e| refuse(&e))?;
+    let legacy = match vars.first() {
+        Some(first)
+            if layout.decoupled().is_empty()
+                && vars
+                    .iter()
+                    .all(|v| v.nv == first.nv && v.stride == first.stride) =>
+        {
+            Structure::Column {
+                ncols: c.ncols,
+                n: vars.len(),
+                nv: first.nv,
+                stride: first.stride,
+                kl: layout.kl(),
+                ku: layout.ku(),
+            }
+        }
+        _ => Structure::Dense,
+    };
+    Ok((legacy, Arc::new(layout)))
 }
 
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
@@ -1446,11 +1480,6 @@ fn linsolve(
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
         ))),
-        (LinsolveKind::Banded, _) if !matches!(structure, Structure::Column { .. }) => {
-            Err(Error::Config(format!(
-                "leaf {id}: banded needs column storage (operator-interface.md §4, §8.3)"
-            )))
-        }
         _ => Ok(kind),
     }
 }
@@ -2349,11 +2378,9 @@ impl<T: Scalar> RunSpec<T> {
                                 .into(),
                         ));
                     };
-                    if matches!(&schedule.leaves[*idx].method, LeafMethod::Imp(m, _) if m.is_imex())
-                    {
-                        // spec/adjoint.md §2.1 gives the increment of q for the
-                        // explicit and Rosenbrock families only; for IMEX Euler
-                        // it would have to say which part ψ belongs to.
+                    if schedule.leaves[*idx].alg == "IMEXEuler" {
+                        // For IMEX Euler the spec would have to say which part
+                        // ψ belongs to. Linearized BackwardEuler is all implicit.
                         return Err(Error::Unimplemented(
                             "a functional over \"time\" on an IMEXEuler leaf: the spec does not \
                              say whether the integrand is treated explicitly or implicitly"

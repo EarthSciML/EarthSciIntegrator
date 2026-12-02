@@ -22,6 +22,7 @@ use crate::Scalar;
 /// The layout and Jacobian structure (§2) and the matrix storage `jac`
 /// accumulates into (§4) live in the solvers crate, beside the linear
 /// solvers that read them.
+use earthsci_integrator_solvers::linalg::ColumnVar;
 pub use earthsci_integrator_solvers::linalg::{MatrixStorage, Structure};
 
 /// What an operator's [`jac_over`](Operator::jac_over) keeps between calls
@@ -62,33 +63,29 @@ pub fn add_restricted<T: crate::Scalar>(
             }
         }
         MatrixStorage::Banded { layout, .. } => {
-            // Only each column's band: O(N·(kl + ku + 1)) reads, not N².
-            let Structure::Column {
-                ncols,
-                n,
-                nv,
-                stride,
-                kl,
-                ku,
-            } = *layout
-            else {
-                unreachable!("banded storage has a column layout")
+            // Only each column's band, the couplings and the decoupled
+            // diagonal: O(N·(kl + ku + 1)) reads, not N².
+            let layout = layout.clone();
+            let (mloc, kl, ku) = (layout.m(), layout.kl(), layout.ku());
+            let mut put = |a: usize, b: usize| {
+                let v = m.get(d[a], d[b]);
+                if v != T::zero() {
+                    out.add(a, b, v);
+                }
             };
-            let mloc = n * nv;
-            let dof = |col, l| {
-                earthsci_integrator_solvers::linalg::column_dof(ncols, n, nv, stride, col, l)
-            };
-            for col in 0..ncols {
+            for col in 0..layout.ncols() {
                 for c in 0..mloc {
-                    let b = dof(col, c);
+                    let b = layout.dof(col, c);
                     for r in c.saturating_sub(ku)..(c + kl + 1).min(mloc) {
-                        let a = dof(col, r);
-                        let v = m.get(d[a], d[b]);
-                        if v != T::zero() {
-                            out.add(a, b, v);
-                        }
+                        put(layout.dof(col, r), b);
                     }
                 }
+            }
+            for &(a, b) in layout.couplings() {
+                put(a, b);
+            }
+            for &a in layout.decoupled() {
+                put(a, a);
             }
         }
         MatrixStorage::BlockDiagonal { ncells, n, .. } => {
@@ -107,10 +104,7 @@ pub fn add_restricted<T: crate::Scalar>(
     }
 }
 
-/// A column operator's columns over a leaf's state vector (§8.3, D131):
-/// the leaf's own state variables, `n` of them, all of one shape that holds
-/// the vertical axis `axis` (extent `nv`) at one dimension, before which the
-/// shape's extents multiply to `stride`; `ncols` columns.
+/// A column operator's uniform columns over a leaf's state vector (D131).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnOver {
     pub axis: String,
@@ -118,6 +112,15 @@ pub struct ColumnOver {
     pub n: usize,
     pub nv: usize,
     pub stride: usize,
+}
+
+/// A column operator's (potentially staggered) variables over a leaf's state.
+/// Each variable starts at a model DOF and spans all columns and its levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnVariables {
+    pub axis: String,
+    pub ncols: usize,
+    pub vars: Vec<ColumnVar>,
 }
 
 /// A call of §3, for refusals that name the missing call.
@@ -187,12 +190,33 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn locality_class(&self) -> Option<&str> {
         None
     }
-    /// A column operator's columns over a leaf's state vector, the model
-    /// state at `dofs` (ascending): `None` when the operator is not a
-    /// column operator a plan supplies, or the leaf's own states are not all
-    /// whole and of one shape that holds its axis (§8.3, D131).
+    /// A column operator's uniform columns over ascending model DOFs (D131).
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
         None
+    }
+    /// A column operator's variable layout over ascending model DOFs (D153).
+    /// The default adapts operators that declare a uniform layout with `column_over`.
+    fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
+        let ColumnOver {
+            axis,
+            ncols,
+            n,
+            nv,
+            stride,
+        } = self.column_over(dofs)?;
+        let len = ncols.checked_mul(nv)?;
+        if len == 0 || len.checked_mul(n)? != dofs.len() {
+            return None;
+        }
+        let vars = dofs
+            .chunks_exact(len)
+            .map(|d| ColumnVar {
+                start: d[0],
+                nv,
+                stride,
+            })
+            .collect();
+        Some(ColumnVariables { axis, ncols, vars })
     }
     /// The `(row, column)` model DOFs of the entries `jac` may add, when the
     /// operator knows them (a plan's band points, §8.3).
@@ -253,6 +277,21 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}
 
     /// `out += f_k(u, p, t)`.
+    /// Whether it has held inputs (spec/plan.md §5.4.1, D165): observeds
+    /// held at the start of each step of the node that advances it.
+    fn holds(&self) -> bool {
+        false
+    }
+    /// Evaluates its held inputs at the model state `u` and holds them for
+    /// the calls that follow; a no-op without held inputs. A leaf calls it
+    /// at the start of each of its steps, before its frozen operators.
+    fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether its right-hand side has switching surfaces that are not
+    /// located (an operator with held inputs, spec/plan.md §5.4.1): an
+    /// adaptive leaf that advances it is refused.
+    fn unlocated_switching(&self) -> bool {
+        false
+    }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);
     /// `out += J_k(u) v`.
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]);

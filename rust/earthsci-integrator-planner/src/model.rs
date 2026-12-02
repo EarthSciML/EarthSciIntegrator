@@ -7,7 +7,9 @@ use crate::derived::JACOBIAN_MODEL;
 use crate::error::{codes, refuse, PlanError, Result};
 use crate::operator_refs::OperatorRefs;
 use crate::runconfig::RunConfig;
-use earthsci_ast::{EsmFile, Expr, FlattenedSystem};
+use earthsci_ast::{
+    CouplingEntry, EsmFile, Expr, ExpressionNode, FlattenedSystem, VariableMapTransform,
+};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +39,12 @@ pub struct ModelInfo {
     /// non-empty one. Pass 2's locality reads it, an argument band's column
     /// being a parameter or observed (spec/plan.md §5.2.2, D105).
     pub array_shapes: BTreeMap<String, Vec<String>>,
+    /// The index sets of each observed declared without a shape whose
+    /// definition spans named index sets (esm-spec §4.3.4, "An undeclared
+    /// result takes the union"), as EarthSciASTDiff's band context infers
+    /// them: a 0-D component's coefficients lifted over a column by its
+    /// couplings. §5.1.1's cell form reads them (D163).
+    pub undeclared_axes: BTreeMap<String, Vec<String>>,
     /// Observed definitions: observed name → its right-hand side.
     pub observed_defs: BTreeMap<String, Expr>,
     /// The merged operator registry the flattened model's references
@@ -64,6 +72,11 @@ pub struct ModelInfo {
     /// The run config's `inline` components (spec/run-config.md §3.5,
     /// D144), in written order; empty when it has none.
     pub inline: Vec<String>,
+    /// The held observeds of the operator this view is built for
+    /// (spec/plan.md §5.4.1, D165): each is a state with the zero
+    /// right-hand side in that operator's documents, and its definition is
+    /// not followed. Empty for the model itself ([`ModelInfo::with_held`]).
+    pub held: BTreeSet<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -171,6 +184,21 @@ impl ModelInfo {
                 Some(out)
             }
         }
+    }
+
+    /// The model as an operator with the held observeds `held` sees it
+    /// (spec/plan.md §5.4.1, D165): their definitions are dropped, so no
+    /// closure over observeds follows them, and the derived documents
+    /// built from it declare each as a state with the zero right-hand side
+    /// in place of its definition. Its states, shapes and DOFs are the
+    /// model's: a held observed is not a state of the plan.
+    pub fn with_held(&self, held: &BTreeSet<String>) -> ModelInfo {
+        let mut out = self.clone();
+        for o in held {
+            out.observed_defs.remove(o);
+        }
+        out.held = held.clone();
+        out
     }
 
     /// Whether `name` is a state of the flattened model.
@@ -694,6 +722,7 @@ fn read_loaded(
         states: states.into_iter().collect(),
         shapes: BTreeMap::new(),
         array_shapes: BTreeMap::new(),
+        undeclared_axes: BTreeMap::new(),
         observed_defs,
         operators,
         domain: None,
@@ -711,9 +740,13 @@ fn read_loaded(
                     .collect()
             })
             .unwrap_or_default(),
+        held: BTreeSet::new(),
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
+    let mut starts = guess_starts(&info.flat, &info.solved);
+    rewrite_mapped_guesses(&info.file, &info.flat, &mut starts)?;
+    info.flat.field_ics.extend(starts);
     for z in info.solved.clone() {
         if !info.states.contains(&z) {
             info.states.push(z);
@@ -764,9 +797,31 @@ fn read_loaded(
     }
     arrays.extend(info.shapes.iter().map(|(k, v)| (k.clone(), v.clone())));
     info.array_shapes = arrays;
+    info.undeclared_axes = undeclared_axes(&info.flat)?;
     check_shapes(&info)?;
     info.residuals = crate::algebraic::residuals(&info)?;
     Ok(info)
+}
+
+/// [`ModelInfo::undeclared_axes`]: EarthSciASTDiff's band context over the
+/// flattened model, restricted to observeds declared without a shape.
+fn undeclared_axes(flat: &FlattenedSystem) -> Result<BTreeMap<String, Vec<String>>> {
+    if flat.observed_variables.values().all(|v| v.shape.is_some()) {
+        return Ok(BTreeMap::new());
+    }
+    let sv = earthsci_astdiff::sysview_flat(flat)
+        .map_err(|e| PlanError::Internal(format!("sysview_flat: {}", e.0)))?;
+    let ctx = earthsci_astdiff::ctx_of(&sv)
+        .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
+    Ok(ctx
+        .axes
+        .into_iter()
+        .filter(|(n, _)| {
+            flat.observed_variables
+                .get(n)
+                .is_some_and(|v| v.shape.is_none())
+        })
+        .collect())
 }
 
 /// The shapes the derived documents read hold together (§6.1.2, §6.1.3):
@@ -814,6 +869,104 @@ fn check_shapes(info: &ModelInfo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The starting value of each solved unknown (§4) that no `field_ics` entry
+/// starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+/// as the `ic` equation every derived document writes, the solved unknowns
+/// in code-point order. A model with no time derivative spells such a guess
+/// as an initialization equation (esm-spec §11.4.4: MOSAIC Kelvin's
+/// `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the derived
+/// documents carry only `field_ics`, so without it the unknown would have no
+/// starting value. An integer guess is written as a number, as Julia's
+/// `guesses` hold it.
+pub fn guess_starts(flat: &FlattenedSystem, solved: &BTreeSet<String>) -> Vec<(String, Expr)> {
+    let started: BTreeSet<&str> = flat.field_ics.iter().map(|(x, _)| x.as_str()).collect();
+    solved
+        .iter()
+        .filter(|z| !started.contains(z.as_str()))
+        .filter_map(|z| {
+            let g = flat.guesses.get(z)?;
+            let g = match g {
+                Expr::Integer(i) => Expr::Number(*i as f64),
+                other => other.clone(),
+            };
+            Some((z.clone(), g))
+        })
+        .collect()
+}
+
+/// EarthSciAST 0.17.0 applies named variable maps to equations but skips
+/// guesses (EarthSciAST#846). Replay those substitutions in coupling order
+/// before a guess becomes an initial condition. Expression transforms
+/// retain the target's name as an observed and need no substitution.
+fn rewrite_mapped_guesses(
+    file: &EsmFile,
+    flat: &FlattenedSystem,
+    starts: &mut [(String, Expr)],
+) -> Result<()> {
+    if earthsci_ast::LIBRARY_VERSION != "0.17.0"
+        || starts.is_empty()
+        || flat.metadata.bound_inputs.is_empty()
+    {
+        return Ok(());
+    }
+    let coupling = earthsci_ast::expand_coupling_imports(file, &Default::default())
+        .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
+    let merged = &flat.metadata.merged_variable_renames;
+    for entry in coupling.iter().flatten() {
+        let CouplingEntry::VariableMap {
+            from,
+            to,
+            transform: VariableMapTransform::Named(_),
+            factor,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let from = merged.get(from).unwrap_or(from);
+        let to = merged.get(to).unwrap_or(to);
+        let source = Expr::Variable(from.clone());
+        let replacement = match factor {
+            Some(factor) if *factor != 1.0 => Expr::operator(ExpressionNode {
+                op: "*".into(),
+                args: vec![Expr::Number(*factor), source],
+                ..Default::default()
+            }),
+            _ => source,
+        };
+        let substitutions = std::iter::once((to.clone(), replacement)).collect();
+        for (_, guess) in starts.iter_mut() {
+            *guess =
+                rename_guess_join_refs(&earthsci_ast::substitute(guess, &substitutions), to, from);
+        }
+    }
+    Ok(())
+}
+
+// Join clauses store references as strings outside the expression children.
+fn rename_guess_join_refs(expr: &Expr, to: &str, from: &str) -> Expr {
+    let Expr::Operator(node) = expr else {
+        return expr.clone();
+    };
+    let mut out = node.map_children(&mut |child| rename_guess_join_refs(child, to, from));
+    let rename = |name: &mut String| {
+        if name == to {
+            *name = from.into();
+        }
+    };
+    for join in out.join.iter_mut().flatten() {
+        join.on.iter_mut().flatten().for_each(rename);
+        if let Some(overlap) = &mut join.overlap {
+            overlap
+                .src_env
+                .iter_mut()
+                .chain(&mut overlap.tgt_env)
+                .for_each(rename);
+        }
+    }
+    Expr::operator(out)
 }
 
 /// Step 4 of spec/plan.md §4: the model's `solver.external`, resolved with

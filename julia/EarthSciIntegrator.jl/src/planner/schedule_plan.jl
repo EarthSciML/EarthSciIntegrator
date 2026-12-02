@@ -102,6 +102,23 @@ function frozen_refs(n::SNode)
 end
 
 """
+    frozen_only(root) -> Set{String}
+
+The operators the schedule runs only frozen (D145, D151): each is named by
+some node's `frozen` list and by no `leaf`, `coupled` or `solve` node. Such an
+operator's tendency is a constant of each step it is added to, so nothing
+reads its Jacobian.
+"""
+function frozen_only(root::SNode)
+    frozen, advanced = Set{String}(), Set{String}()
+    for n in allnodes(root)
+        foreach(r -> push!(frozen, r[1]), frozen_refs(n))
+        foreach(r -> push!(advanced, r[1]), operator_refs(n))
+    end
+    return setdiff(frozen, advanced)
+end
+
+"""
 The operator names in a node's `imex`, with their pointers (§7.1 rule 3):
 `explicit` before `implicit`, each in written order; a locality name is not
 an operator name. A part written as a single string points at `P/imex/<part>`.
@@ -556,7 +573,9 @@ function check_schedule(ctx, root::SNode)
         is_leaflike(n) || continue
         alg = get(n.spec, "alg", "auto")
         (alg == "auto" || haskey(n.spec, "dt")) && continue
-        has_error_estimate(TABLEAUS[alg]) || refuse(
+        # D166: BackwardEuler solved as one linearly implicit step has none.
+        linearized = alg == "BackwardEuler" && get(n.spec, "implicit_solve", "converged") == "linearized"
+        has_error_estimate(TABLEAUS[alg]) && !linearized || refuse(
             "adaptive_without_error_estimate", nptr(n, "alg"),
             "$alg has no embedded error estimate, so the leaf must give dt (D52)"
         )
@@ -624,7 +643,11 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+function default_dt_scope(ctx, n::SNode)
+    any(o -> haskey(ctx.held, o), leaf_ops(n)) && return "global"
+    any(r -> haskey(ctx.held, first(r)), frozen_refs(n)) && return "global"
+    return block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+end
 
 """Whether the leaf's state variables have index sets, so that it has cells to step alone (D147); a leaf of scalars has none."""
 function has_cells(ctx, n::SNode)
@@ -770,6 +793,7 @@ bound from the backend).
 """
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
+    fonly = frozen_only(root)
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
@@ -786,8 +810,13 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
             (:stiff, "reaction_systems")
         elseif need_locality(op) === :pointwise && hint == "high"
             (:stiff, "solver_hint")
+        elseif o in fonly
+            # D151: an operator run only frozen has no Jacobian, so no
+            # Gershgorin bound; its tendency is an explicit constant of each
+            # step, and no leaf's strategy reads its stiffness.
+            (:nonstiff, "frozen")
         else
-            rf = jacobian_reads_forcing(ctx.backend, ctx, op)
+            rf = with_op_model(() -> jacobian_reads_forcing(ctx.backend, ctx, op), ctx, op.name)
             rf === nothing && throw(PlannerStageError("whether operator $o's Jacobian reads data needs its EarthSciASTDiff bands"))
             rf && refuse(
                 "auto_stiffness_reads_forcing", nptr(n),
@@ -968,6 +997,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
+    # D166: a BackwardEuler leaf solved as one linearly implicit step says so.
+    alg == "BackwardEuler" && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[

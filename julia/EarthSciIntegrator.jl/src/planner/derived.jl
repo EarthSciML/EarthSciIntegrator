@@ -14,8 +14,8 @@ function zero_rhs(m::PlanModel, x::AbstractString)
     )
 end
 
-"""The left fold `((t₁ + t₂) + t₃) + …` of serialized terms as nested binary `+` (§6.1.2)."""
-fold_sum(xs::AbstractVector) = foldl((a, b) -> Dict{String, Any}("op" => "+", "args" => Any[a, b]), xs)
+"""The sum `t₁ + t₂ + …` of serialized terms as one n-ary `+` in term order, or the one term itself (§6.1.2, D164)."""
+fold_sum(xs::AbstractVector) = length(xs) == 1 ? xs[1] : Dict{String, Any}("op" => "+", "args" => Any[xs...])
 
 """
 The variable a non-differential equation's left-hand side defines, or
@@ -58,13 +58,13 @@ reference, transitively (§6.1.1 "live", §6.2 item 2).
 function live_observeds(m::PlanModel, names)
     defs = m.observed_rhs
     live = Set{String}()
-    stack = String[n for n in names if is_observed(m, n)]
+    stack = String[n for n in names if is_observed(m, n) && !(n in m.held)]
     while !isempty(stack)
         o = pop!(stack)
         o in live && continue
         push!(live, o)
         for r in get(defs, o, ASTExpr[]), n in EarthSciAST.free_variables(r)
-            is_observed(m, n) && !(n in live) && push!(stack, n)
+            is_observed(m, n) && !(n in live) && !(n in m.held) && push!(stack, n)
         end
     end
     return live
@@ -173,6 +173,7 @@ function _rhs_document(
         push!(get!(by_eq, t.equation, Term[]), t)
     end
     eqinfo = Dict(ei => (var, lifted) for (ei, var, lifted) in m.state_eqs)
+    held_done = Set{String}()
     for (ei, eq) in enumerate(flat.equations)
         if haskey(eqinfo, ei)
             var, lifted = eqinfo[ei]
@@ -180,7 +181,19 @@ function _rhs_document(
             push!(component_model!(models, component_of(var))["equations"], state_equation(m, ei, var, lifted, ts))
         else
             o = defined_observed(m, eq)
-            (o !== nothing && o in live) || continue
+            o === nothing && continue
+            if o in m.held
+                # §5.4.1 (D165): a held observed is a state with the zero
+                # right-hand side, in place of its definition.
+                o in held_done && continue
+                push!(held_done, o)
+                comp = component_model!(models, component_of(o))
+                comp["variables"][last_segment(o)] = frozen_declaration(m, o)
+                lhs = Dict{String, Any}("op" => "D", "args" => Any[o], "wrt" => "t")
+                push!(comp["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => zero_rhs(m, o)))
+                continue
+            end
+            o in live || continue
             push!(
                 component_model!(models, component_of(o))["equations"],
                 Dict{String, Any}("lhs" => _ser(eq.lhs), "rhs" => _ser(eq.rhs))
@@ -267,7 +280,7 @@ function forcing_stubs(m::PlanModel, fed)
     )
 end
 
-"""The equation `D(var) = …` of state `var`, flattened equation `ei`, holding the terms `ts` (§6.1.2): their left fold, inside the lift's `faq` when `lifted`, or the zero right-hand side when there are none."""
+"""The equation `D(var) = …` of state `var`, flattened equation `ei`, holding the terms `ts` (§6.1.2): their n-ary sum, inside the lift's `faq` when `lifted`, or the zero right-hand side when there are none."""
 function state_equation(m::PlanModel, ei::Int, var::AbstractString, lifted::Bool, ts::AbstractVector)
     exprs = ASTExpr[t.expr for t in ts]
     rhs = if isempty(ts)
@@ -444,7 +457,7 @@ differentiated.) Sorted by code point.
 function argument_variables(m::PlanModel, axes::Axes, t::Term)
     return sort!(
         [
-            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_param(m, v)) && haskey(m.shapes, v) &&
+            v for v in reference_arguments(m, t) if (is_observed(m, v) || is_param(m, v)) && !(v in m.held) && haskey(m.shapes, v) &&
                 any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[v])
         ]
     )
