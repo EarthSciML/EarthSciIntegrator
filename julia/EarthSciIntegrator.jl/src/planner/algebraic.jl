@@ -760,17 +760,23 @@ function check_algebraic_schedule(ctx, nodes)
             end
         end
     end
-    # Rule 18 (D125): a scale names a state-free observed or a parameter,
-    # scalar or of the unknown's shape.
+    # Rule 18 (D125, D169): a scale names a parameter or an observed that
+    # depends on no unknown of its solve node (a `solve` node's scale may
+    # read the frozen states), scalar or of the unknown's shape.
     for n in nodes, (meth, key) in node_methods(n)
         sc = get(meth, "scale", Dict{String, Any}())
         for z in sort!(String.(collect(keys(sc))))
             v = sc[z]
             v isa AbstractString || continue
             at = nptr(n, key, "scale", z)
-            name_kind(m, String(v)) === :observed && !state_free(m, String(v)) && refuse(
-                "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on a state; a scale is evaluated once per invocation (spec/run-config.md §4.10)"
-            )
+            if name_kind(m, String(v)) === :observed
+                reads = observed_closure(m, [String(v)])
+                moving = n.kind == "solve" ? any(y -> y in String.(n.spec["unknowns"]), reads) :
+                    any(y -> is_state(m, y), reads)
+                moving && refuse(
+                    "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on an unknown of node $(n.id); a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)"
+                )
+            end
             sh = get(m.shapes, String(v), String[])
             isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
                 "solve_scale_invalid", at, "the scale $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"

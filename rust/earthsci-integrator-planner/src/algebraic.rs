@@ -835,9 +835,15 @@ pub fn check_schedule(
             }
         }
     }
-    // Rule 18 (D125): a scale names a state-free observed or a parameter,
-    // scalar or of the unknown's shape.
+    // Rule 18 (D125, D169): a scale names a parameter or an observed that
+    // depends on no unknown of its solve node (a `solve` node's scale may
+    // read the frozen states), scalar or of the unknown's shape.
     for n in &nodes {
+        let zs = if matches!(n.kind, Kind::Solve) {
+            node_unknowns(n, ops, info)
+        } else {
+            Default::default()
+        };
         for (meth, key) in node_methods(n) {
             let Some(sc) = meth.get("scale").and_then(Value::as_object) else {
                 continue;
@@ -847,12 +853,20 @@ pub fn check_schedule(
             for z in keys {
                 let Some(v) = sc[z].as_str() else { continue };
                 let at = ptr(&ptr(&n.key_ptr(key), "scale"), z);
-                if info.is_observed(v) && !state_free(info, v) {
-                    return Err(refuse(
-                        codes::SOLVE_SCALE_INVALID,
-                        at,
-                        format!("the scale {v} of {z} is an observed that depends on a state; a scale is evaluated once per invocation (spec/run-config.md §4.10)"),
-                    ));
+                if info.is_observed(v) {
+                    let reads = info.close_over_observeds(&[v.to_string()].into());
+                    let moving = if matches!(n.kind, Kind::Solve) {
+                        reads.iter().any(|y| zs.contains(y))
+                    } else {
+                        reads.iter().any(|y| info.is_state(y))
+                    };
+                    if moving {
+                        return Err(refuse(
+                            codes::SOLVE_SCALE_INVALID,
+                            at,
+                            format!("the scale {v} of {z} is an observed that depends on an unknown of node {}; a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)", n.id()),
+                        ));
+                    }
                 }
                 let sh = info.shapes.get(v).cloned().unwrap_or_default();
                 if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
