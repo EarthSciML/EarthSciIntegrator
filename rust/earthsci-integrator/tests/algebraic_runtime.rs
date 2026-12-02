@@ -173,6 +173,49 @@ fn a_scale_that_is_not_positive_fails() {
     assert!(err.to_string().contains("not positive"), "{err}");
 }
 
+/// A guess that is an observed the residual does not read (D167, D170): the
+/// residual document declares it, the solve starts there and finds the roots.
+#[test]
+fn guess_start_observed() {
+    let (run, lp) = run_case("guess_start", "observed");
+    let z = at_end(&run, &lp, "Cubic.z");
+    for (zi, c) in z.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+        assert!((zi + zi.powi(3) - c).abs() <= 1e-12, "z {zi} for c {c}");
+    }
+}
+
+/// A scale that reads a state the solve node does not solve is evaluated at
+/// the node's frozen state (D169): after the forward-Euler leaf moves x from 1
+/// to 0, 0.5 + x scales the residual by 0.5 and the box converges; x - 0.5 is
+/// -0.5 there, which fails the invocation although it was 0.5 at the start.
+#[test]
+fn box_state_scale() {
+    let (run, lp) = run_case("box_state_scale", "state_scale");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert!(close(&at_end(&run, &lp, "Box.z"), &[0.5, 0.0], 1e-12));
+    let TapeRecord::Solve { active, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(active["Box.z"].lower, vec![1]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join("box_state_scale__late_scale");
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(
+        &fixtures().join("box_state_scale").join("late_scale.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir))
+    .unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let Err(err) = spec.forward(&spec.u0(), &spec.problem.p) else {
+        panic!("a scale of -0.5 at the solve's state was accepted")
+    };
+    assert!(err.to_string().contains("not positive"), "{err}");
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).

@@ -1,0 +1,118 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "guess_start_observed",
+  "description": "guess_start's cubic with the guess an observed, z0 = c/2, that the residual does not read: every derived document writes the guess as an ic equation (D167), so z0 must be declared there although no residual reaches it (spec/plan.md \u00a76.1.1)."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 4
+  }
+ },
+ "models": {
+  "Cubic": {
+   "variables": {
+    "z": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "the root in each cell (algebraic unknown), started from its guess z0"
+    },
+    "c": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    },
+    "z0": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "the starting point of the solve, an observed c/2"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "+",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "z",
+            "i"
+           ]
+          },
+          {
+           "op": "^",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "z",
+              "i"
+             ]
+            },
+            3
+           ]
+          }
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "c",
+          "i"
+         ]
+        }
+       ]
+      }
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": "z0",
+     "rhs": {
+      "op": "*",
+      "args": [
+       0.5,
+       "c"
+      ]
+     }
+    }
+   ],
+   "guesses": {
+    "z": "z0"
+   }
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 1
+  }
+ }
+}

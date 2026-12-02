@@ -172,6 +172,27 @@ end
         @test run.retcode == "SolveFailure"
         @test occursin("not positive", run.failure)
     end
+    @testset "guess_start observed: a guess the residual does not read (D170)" begin
+        run, pp = _run_case("guess_start", "observed")
+        z = _end(run, pp, "Cubic.z")
+        @test all(abs.(z .+ z .^ 3 .- [1.0, 2.0, 3.0, 4.0]) .<= 1.0e-12)
+    end
+    @testset "box_state_scale: a scale that reads a state (D169)" begin
+        # The forward-Euler leaf moves x from 1 to 0; 0.5 + x scales the
+        # residual by 0.5 at the state the solve sees and the box converges.
+        run, pp = _run_case("box_state_scale", "state_scale")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.5, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        # x - 0.5 is 0.5 at the start and -0.5 at the solve's state: the
+        # invocation fails.
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(PFIX, "box_state_scale", "late_scale.run.json")), out)
+        run2, _ = AR.build_plan_run(out)
+        AR.forward!(run2)
+        @test run2.retcode == "SolveFailure"
+        @test occursin("not positive", run2.failure)
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)
