@@ -1120,15 +1120,20 @@ fn load_plan_from<T: Scalar>(
         let timeline = md
             .timeline(&read, &slots, tspan, data)
             .map_err(|e| cfg(format!("the data: {e}")))?;
-        if md.ic_reads(&forcing).map_err(cfg)? {
+        let first = built.first().expect("at least one operator");
+        let file = src
+            .load(&first.rhs_path)
+            .map_err(|e| refuse(&first.name, &first.rhs_path, e))?;
+        let flat = earthsci_ast::flatten(&file)
+            .map_err(|e| refuse(&first.name, &first.rhs_path, e.to_string()))?;
+        let ic_reads = earthsci_integrator_planner::model::ic_reads(&flat);
+        if forcing.keys().any(|name| ic_reads.contains(name)) {
             // §8.4.5: the initial state of EarthSciAST's Problem of the first
             // operator's derived document with the model's providers,
-            // permuted into canonical order. The derived document carries
-            // the model's `ic` equations and builds, where the model's own
-            // implicit equations may not (D140).
-            let first = &built.first().expect("at least one operator").rhs_path;
+            // permuted into canonical order. Its initial conditions include
+            // the solved-unknown guesses the planner promoted (D167).
             let prob = md
-                .derived_problem(&dir.join(first), &forcing, tspan, data)
+                .derived_problem(&dir.join(&first.rhs_path), &forcing, tspan, data)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;

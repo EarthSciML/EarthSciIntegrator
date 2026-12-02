@@ -122,6 +122,43 @@ fn initial_state_reads_data() {
     }
 }
 
+#[test]
+fn mapped_guess_reads_data_at_start() {
+    let fixture = repo().join("tests/conformance/plans/fixtures/guess_start");
+    let toys = repo().join("tests/conformance/toys");
+    let read =
+        |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut doc = read(&fixture.join("model.esm"));
+    let decay = read(&toys.join("data_decay_ic.esm"));
+    doc["domain"] = decay["domain"].clone();
+    doc["data_sources"]["Scale"] = decay["data_sources"]["Scale"].clone();
+    doc["data_sources"]["Scale"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/scale.nc"));
+    doc["index_sets"]["cell"]["size"] = json!(3);
+    doc["models"]["Cubic"]["variables"]["c"]["default"] = json!(1.0);
+    doc["models"]["Cubic"]["variables"]["z0"]["default"] = json!(0.5);
+    doc["models"]["Seed"] = json!({
+        "variables": {"z0": {
+            "type": "parameter", "shape": ["cell"], "default": 0.5,
+            "update": decay["models"]["Decay"]["variables"]["s"]["update"],
+        }},
+        "equations": [],
+    });
+    doc["coupling"] = json!([
+        {"type": "variable_map", "from": "Seed.z0", "to": "Cubic.z0", "transform": "param_to_var"}
+    ]);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("mapped_guess.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (_, plan_dir, data) = planned_with("mapped_guess", &model, |rc| {
+        *rc = read(&fixture.join("newton.run.json"));
+        rc["model"] = json!(model);
+    });
+    let loaded = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    assert_eq!(loaded.problem.u0, [1.0, 1.25, 1.5]);
+}
+
 /// spec/plan.md §6.2 item 4: `data_decay_ic` with its state's `default`
 /// removed, so only the `ic` equation, which reads data, starts it. The
 /// planner gives the state the `default` 1.0 in the Jacobian document; the
