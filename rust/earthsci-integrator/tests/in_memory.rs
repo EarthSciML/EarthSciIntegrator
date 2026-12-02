@@ -72,9 +72,23 @@ fn run(lp: earthsci_integrator::planned::LoadedPlan<f64>) -> Result<Vec<(u64, Ve
         .collect())
 }
 
+/// The goldens without data that the runtime does not run from their
+/// directories either, by their paths under the fixtures: each has a step
+/// without `dt` or limits, which the runtime does not run yet (D49).
+const NOT_RUN_FROM_DISK: &[&str] = &[
+    "emission_compose/named.golden",
+    "interp_slope/named.golden",
+    "inverse_decay/auto.golden",
+    "periodic_stencil/auto.golden",
+    "pointwise_chemistry/auto.golden",
+    "pointwise_chemistry/named.golden",
+    "unnamed_lift/auto.golden",
+];
+
 #[test]
 fn every_golden_without_data_runs_the_same_from_memory() {
     let (mut ran, mut refused) = (0, 0);
+    let mut skipped = Vec::new();
     for dir in goldens() {
         let name = dir.strip_prefix(fixtures()).unwrap().display().to_string();
         let files = files(&dir);
@@ -91,12 +105,17 @@ fn every_golden_without_data_runs_the_same_from_memory() {
             continue;
         }
         // A golden the runtime does not run from its directory either (a
-        // planner-only fixture) is not this test's concern.
-        let Ok(disk) = load_plan::<f64>(&dir)
+        // planner-only fixture) is not this test's concern, but only those
+        // listed are skipped: any other failure from disk is a failure here.
+        let disk = match load_plan::<f64>(&dir)
             .map_err(|e| e.to_string())
             .and_then(run)
-        else {
-            continue;
+        {
+            Ok(d) => d,
+            Err(e) => {
+                skipped.push((name, e));
+                continue;
+            }
         };
         let memory = load_plan_files::<f64>(&files)
             .map_err(|e| e.to_string())
@@ -105,6 +124,22 @@ fn every_golden_without_data_runs_the_same_from_memory() {
         assert!(disk == memory, "{name}: the runs differ");
         ran += 1;
     }
+    let unexpected: Vec<_> = skipped
+        .iter()
+        .filter(|(n, _)| !NOT_RUN_FROM_DISK.contains(&n.as_str()))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "goldens that do not run from their directory: {unexpected:#?}"
+    );
+    let stale: Vec<_> = NOT_RUN_FROM_DISK
+        .iter()
+        .filter(|n| !skipped.iter().any(|(s, _)| s == *n))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "listed as not running from disk, but they run: {stale:?}"
+    );
     assert!(ran >= 20, "only {ran} goldens ran");
     assert!(refused >= 1, "no golden with data");
 }

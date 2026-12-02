@@ -47,51 +47,109 @@ fn every_case_plans_the_same_in_memory() {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .files()
             .unwrap();
-        let memory = plan_in_memory(&rc, &model, &Options::default(), &AstDiffBands)
+        let rc_name = rc_path.file_name().unwrap().to_str().unwrap();
+        let memory = plan_in_memory(rc_name, &rc, &model, &Options::default(), &AstDiffBands)
             .unwrap_or_else(|e| panic!("{name} in memory: {e}"))
             .files()
             .unwrap();
-        // The report names the run config by its file name, which differs.
         let keys =
             |f: &std::collections::BTreeMap<String, Vec<u8>>| f.keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&disk), keys(&memory), "{name}");
         for (path, bytes) in &disk {
-            if path == "plan.json" || path == "plan.report.json" {
-                continue;
-            }
             assert!(memory[path] == *bytes, "{name}: {path} differs");
         }
-        let plan_json = |f: &std::collections::BTreeMap<String, Vec<u8>>| {
-            let mut v: serde_json::Value = serde_json::from_slice(&f["plan.json"]).unwrap();
-            v["inputs"]["run_config"]["path"] = serde_json::Value::Null;
-            v
-        };
-        assert_eq!(plan_json(&disk), plan_json(&memory), "{name}: plan.json");
     }
 }
 
-/// The run config is read as `/run.json`, and the plan's `inputs` say so.
+/// The inverse_decay fixture's run config and model, as bytes.
+fn inverse_decay() -> (Vec<u8>, serde_json::Value) {
+    let dir = fixtures().join("inverse_decay");
+    let rc = std::fs::read(dir.join("auto.run.json")).unwrap();
+    let model = serde_json::from_slice(&std::fs::read(dir.join("model.esm")).unwrap()).unwrap();
+    (rc, model)
+}
+
+/// The plan's `inputs` name the run config by the name it is given.
 #[test]
-fn the_plan_names_the_run_config_run_json() {
-    let rc_path = fixtures().join("inverse_decay/auto.run.json");
-    let rc = std::fs::read(&rc_path).unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&rc).unwrap();
-    let model =
-        std::fs::read(rc_path.parent().unwrap().join(v["model"].as_str().unwrap())).unwrap();
-    let files = plan_in_memory(&rc, &model, &Options::default(), &AstDiffBands)
-        .unwrap()
-        .files()
-        .unwrap();
+fn the_plan_names_the_run_config_by_its_name() {
+    let (rc, model) = inverse_decay();
+    let model = serde_json::to_vec(&model).unwrap();
+    let files = plan_in_memory(
+        "decay.run.json",
+        &rc,
+        &model,
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap()
+    .files()
+    .unwrap();
     let p: serde_json::Value = serde_json::from_slice(&files["plan.json"]).unwrap();
-    assert_eq!(p["inputs"]["run_config"]["path"], "run.json");
-    assert_eq!(p["inputs"]["model"]["path"], v["model"]);
+    assert_eq!(p["inputs"]["run_config"]["path"], "decay.run.json");
+    assert_eq!(p["inputs"]["model"]["path"], "model.esm");
+}
+
+/// A model's `solver.external` naming the run config by its name matches
+/// it in memory as on disk; one naming another file does not.
+#[test]
+fn solver_external_names_the_run_config() {
+    let (rc, mut model) = inverse_decay();
+    model["solver"]["external"] = "decay.run.json".into();
+    let model = serde_json::to_vec(&model).unwrap();
+    let plan = |name: &str| plan_in_memory(name, &rc, &model, &Options::default(), &AstDiffBands);
+    plan("decay.run.json").unwrap_or_else(|e| panic!("{e}"));
+    let Err(err) = plan("other.run.json") else {
+        panic!("a model whose solver.external names another file was planned");
+    };
+    assert!(
+        err.to_string().contains("solver_external_mismatch"),
+        "{err}"
+    );
+}
+
+/// A run config name that is not a bare file name is refused.
+#[test]
+fn a_run_config_name_with_directories_is_refused() {
+    let (rc, model) = inverse_decay();
+    let model = serde_json::to_vec(&model).unwrap();
+    for name in ["", "/run.json", "sub/run.json", "..", "."] {
+        let Err(err) = plan_in_memory(name, &rc, &model, &Options::default(), &AstDiffBands) else {
+            panic!("the run config name {name:?} was accepted");
+        };
+        assert!(
+            err.to_string().contains("run_config_invalid"),
+            "{name:?}: {err}"
+        );
+    }
+}
+
+/// A model that refers to another file is refused before EarthSciAST
+/// would read it.
+#[test]
+fn a_model_that_refers_to_a_file_is_refused() {
+    let (rc, mut model) = inverse_decay();
+    model["models"]["M"]["subsystems"] = serde_json::json!({"C": {"ref": "chem.esm"}});
+    let model = serde_json::to_vec(&model).unwrap();
+    let Err(err) = plan_in_memory("run.json", &rc, &model, &Options::default(), &AstDiffBands)
+    else {
+        panic!("a model that refers to a file was planned");
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("model_load_failed"), "{msg}");
+    assert!(msg.contains("chem.esm") && msg.contains("D149"), "{msg}");
 }
 
 /// A model that is not JSON is refused as a model load failure.
 #[test]
 fn a_model_that_does_not_load_is_refused() {
     let rc = br#"{"esm_integrator": "0.1.0", "model": "m.esm", "schedule": "auto"}"#;
-    let Err(err) = plan_in_memory(rc, b"not json", &Options::default(), &AstDiffBands) else {
+    let Err(err) = plan_in_memory(
+        "run.json",
+        rc,
+        b"not json",
+        &Options::default(),
+        &AstDiffBands,
+    ) else {
         panic!("a model that is not JSON was planned");
     };
     assert!(err.to_string().contains("model_load_failed"), "{err}");

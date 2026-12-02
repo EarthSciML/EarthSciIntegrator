@@ -105,6 +105,19 @@ impl PlanFiles<'_> {
         serde_json::from_str(&self.read(rel)?).map_err(|e| format!("{rel}: {e}"))
     }
 
+    /// The derived document at `rel` held in memory, parsed. One that
+    /// refers to another file is refused: from memory there is no
+    /// directory to read it from (D149).
+    fn memory_doc(&self, rel: &str) -> Result<Value, String> {
+        let doc = self.json(rel)?;
+        if let Some(r) = earthsci_integrator_planner::model::file_reference(&doc) {
+            return Err(format!(
+                "{rel} refers to the file {r}, and a plan loaded from memory cannot refer to other files (D149)"
+            ));
+        }
+        Ok(doc)
+    }
+
     /// [`build_program`] of the derived document at `rel`. From memory it
     /// is built from its parse, which EarthSciAST reads exactly as it reads
     /// the file (numbers round-trip).
@@ -116,7 +129,7 @@ impl PlanFiles<'_> {
         match self {
             PlanFiles::Dir(d) => build_program(&d.join(rel), tspan),
             PlanFiles::Memory(_) => {
-                let doc = self.json(rel)?;
+                let doc = self.memory_doc(rel)?;
                 build_input(ProblemInput::Json(&doc), tspan)
             }
         }
@@ -126,7 +139,10 @@ impl PlanFiles<'_> {
     fn load(&self, rel: &str) -> Result<earthsci_ast::EsmFile, String> {
         match self {
             PlanFiles::Dir(d) => earthsci_ast::load_path(d.join(rel)),
-            PlanFiles::Memory(_) => earthsci_ast::load_string(&self.read(rel)?),
+            PlanFiles::Memory(_) => {
+                let doc = self.memory_doc(rel)?;
+                earthsci_ast::load_document(&doc)
+            }
         }
         .map_err(|e| format!("EarthSciAST load: {e}"))
     }

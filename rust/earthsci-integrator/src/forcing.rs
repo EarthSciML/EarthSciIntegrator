@@ -450,8 +450,8 @@ impl ModelData {
 
     /// The options EarthSciAST builds the model's and the derived documents'
     /// Problems with: the native compiler and the providers of `names`. On
-    /// wasm32 EarthSciAST takes no providers; there `names` is empty, since
-    /// a build without `esio` refuses any (and wasm32 has none).
+    /// wasm32 EarthSciAST takes no providers, so there any provider is
+    /// refused.
     fn problem_options(
         &self,
         names: &BTreeMap<String, PlanForcing>,
@@ -459,8 +459,14 @@ impl ModelData {
         opts: &DataOptions,
     ) -> Result<earthsci_ast::ProblemOptions, String> {
         let providers = self.providers(names, tspan, opts)?;
+        // EarthSciAST takes no providers on wasm32: a model built without
+        // the data it reads would run wrong, so it is refused.
         #[cfg(target_arch = "wasm32")]
-        let _ = providers;
+        if let Some(name) = providers.keys().min() {
+            return Err(format!(
+                "the data-fed parameter {name} needs a data provider, which EarthSciAST does not have on wasm32 (D149)"
+            ));
+        }
         Ok(earthsci_ast::ProblemOptions {
             base_path: self.path.parent().map(Path::to_path_buf),
             #[cfg(not(target_arch = "wasm32"))]
