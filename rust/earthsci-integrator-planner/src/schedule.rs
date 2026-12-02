@@ -324,11 +324,16 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
 /// Bindings are scoped to one invocation of the enclosing sequence.
 fn check_increments(n: &Node, earlier: &[Node], cx: &CheckContext) -> Result<()> {
     let mut seen = BTreeSet::new();
-    let recover = if matches!(n.kind, Kind::Solve) {
-        &n.value["method"]["recover"]
+    let method_key = if matches!(n.kind, Kind::Solve) {
+        "method"
     } else {
-        &n.value["initialize"]["recover"]
+        "initialize"
     };
+    let recover = n
+        .value
+        .get(method_key)
+        .and_then(|method| method.get("recover"))
+        .and_then(Value::as_array);
     for (i, binding) in n
         .value
         .get("uses_increment")
@@ -382,12 +387,9 @@ fn check_increments(n: &Node, earlier: &[Node], cx: &CheckContext) -> Result<()>
                 return Err(refuse(codes::INCREMENT_BINDING_INVALID, at,
                     format!("increment {state} needs a parameter {param} with the same shape and no other binding in this node")));
             }
-            if recover
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|action| action["scale_param"].as_str() == Some(param.as_str()))
-            {
+            if recover.into_iter().flatten().any(|action| {
+                action.get("scale_param").and_then(Value::as_str) == Some(param.as_str())
+            }) {
                 return Err(refuse(
                     codes::INCREMENT_BINDING_INVALID,
                     at,
