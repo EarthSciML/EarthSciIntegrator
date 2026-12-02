@@ -15,7 +15,7 @@ use earthsci_integrator_solvers::implicit::{
     Implicit, ImplicitForm, ImplicitOutcome, ImplicitWork, NewtonMode, Part,
 };
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
-use earthsci_integrator_solvers::linalg::LinsolveKind;
+use earthsci_integrator_solvers::linalg::{ColumnLayout, LinsolveKind};
 use earthsci_integrator_solvers::norm::{error_norm, Tolerances};
 use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rosenbrock};
 use earthsci_integrator_solvers::scalar::eps_f64;
@@ -179,9 +179,12 @@ pub struct LeafSpec<T: Scalar> {
     pub dofs: Vec<usize>,
     /// The length of the model state.
     pub n_model: usize,
-    /// The leaf's own structure and storage, over its state vector: a
-    /// `block_diagonal` block has the leaf's species only.
+    /// The leaf's uniform structure over its state vector. A block-diagonal
+    /// block has the leaf's species only. Mixed banded leaves describe their
+    /// storage through `column_layout`.
     pub structure: Structure,
+    /// The banded solver's full layout, including staggered and frozen-only DOFs.
+    pub column_layout: Option<Arc<ColumnLayout>>,
     pub alg: String,
     pub method: LeafMethod,
     pub dt_mode: DtMode,
@@ -1035,16 +1038,22 @@ impl<T: Scalar> LeafSpec<T> {
                 m: match &self.method {
                     LeafMethod::Erk(m) => MethodWork::Erk(m.workspace(n)),
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
-                        let mut w = m
-                            .workspace(n, self.structure.clone(), *ls)
-                            .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?;
+                        let mut w = match &self.column_layout {
+                            Some(layout) => m.banded_workspace(layout.clone()),
+                            None => m
+                                .workspace(n, self.structure, *ls)
+                                .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
+                        };
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
-                        let mut w = m
-                            .workspace(n, self.structure.clone(), *ls)
-                            .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?;
+                        let mut w = match &self.column_layout {
+                            Some(layout) => m.banded_workspace(layout.clone()),
+                            None => m
+                                .workspace(n, self.structure, *ls)
+                                .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
+                        };
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),

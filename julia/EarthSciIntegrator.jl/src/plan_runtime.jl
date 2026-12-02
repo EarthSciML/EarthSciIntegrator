@@ -604,26 +604,31 @@ forcing_epochs(o::LeafOperator) = forcing_epochs(o.op)
 binds_to_leaf(::PlannedOperator) = true
 
 """
-    bind_planned_leaf(ops, prob, id; nown = length(ops)) -> (ops′, LeafState)
+    bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown) -> (ops′, LeafState)
 
 The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
 The first `nown` are the leaf's own; the rest are its frozen operators
-(D145). The leaf's storage is `block_diagonal` when every operator is
+(D145). `jac_indices` identifies the operators whose Jacobian the method
+forms. The leaf's storage is `block_diagonal` when every operator is
 pointwise with `structure.block` and the leaf's state variables are all
 arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3).
 """
-function bind_planned_leaf(ops, prob, id; nown = length(ops))
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops[1:nown], L, loc, length(leaf.dofs))
+    st = if all(o -> o.blockable, ops)
+        block_structure(L, vars)
+    else
+        column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
+    end
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
@@ -642,12 +647,12 @@ whole and holds the axis or a face set of it at one dimension, over the same
 horizontal index sets and extents. The leaf's other DOFs, which only its
 frozen operators write (D145), are decoupled. The half-bandwidths are the
 largest distances below and above the diagonal, in level-major local
-indices, of the band points of `ops`' `pointwise` and `column` operators
-inside the columns; their points from a column row into a decoupled DOF are
+indices, of the band points of `jac_ops`, the operators whose Jacobian the
+method forms, inside the columns; their points from a column row into a decoupled DOF are
 the couplings. A point that couples two columns gives `DenseStructure()`
 (that leaf cannot be `banded`).
 """
-function column_structure(ops, L::DofLayout, loc, n)
+function column_structure(ops, jac_ops, L::DofLayout, loc, n)
     cols = [o.column for o in ops if o.column !== nothing]
     isempty(cols) && return DenseStructure()
     axis, dims = first(cols)
@@ -672,7 +677,7 @@ function column_structure(ops, L::DofLayout, loc, n)
     horizontal === nothing && return DenseStructure()
     sort!(vars; by = v -> v.start)
     entries = Tuple{Int, Int}[]
-    for o in ops
+    for o in jac_ops
         o.class in ("pointwise", "column") || continue
         for (_, r, c) in o.points
             (loc[r] > 0 && loc[c] > 0) && push!(entries, (loc[r] - 1, loc[c] - 1))

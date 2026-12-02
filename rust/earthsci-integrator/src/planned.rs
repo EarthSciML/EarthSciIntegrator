@@ -17,7 +17,9 @@
 
 use crate::config::RunConfig;
 use crate::forcing::{plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing};
-use crate::operator::{Call, ColumnOver, JacOverScratch, MatrixStorage, Operator, Structure};
+use crate::operator::{
+    Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
+};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
@@ -25,6 +27,7 @@ use earthsci_ast::{esm_problem, rhs_program, Compiler, ProblemInput, ProblemOpti
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, Dofs, Forcing, Program,
 };
+use earthsci_integrator_solvers::linalg::ColumnVar;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -493,7 +496,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         &self.name
     }
     fn structure(&self) -> Structure {
-        self.structure.clone()
+        self.structure
     }
     fn depends_on_t(&self) -> bool {
         self.depends_on_t
@@ -560,6 +563,20 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
+        let ColumnVariables { axis, ncols, vars } =
+            <Self as Operator<T>>::column_variables(self, dofs)?;
+        let first = vars.first()?;
+        vars.iter()
+            .all(|v| v.nv == first.nv && v.stride == first.stride)
+            .then_some(ColumnOver {
+                axis,
+                ncols,
+                n: vars.len(),
+                nv: first.nv,
+                stride: first.stride,
+            })
+    }
+    fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
         // §8.3, D131, D153: the state variables at `dofs`, whole, each
         // holding the axis or a face set of it at one dimension, the others
         // the same index sets of the same extents.
@@ -589,14 +606,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 Some((r0, h0)) if *r0 == rest && *h0 == hext => {}
                 _ => return None,
             }
-            vars.push((*start, ext[*d], ext[..*d].iter().product()));
+            vars.push(ColumnVar {
+                start: *start,
+                nv: ext[*d],
+                stride: ext[..*d].iter().product(),
+            });
             whole += len;
         }
         let (_, hext) = horizontal?;
         if whole != dofs.len() {
             return None;
         }
-        Some(ColumnOver {
+        Some(ColumnVariables {
             axis: axis.clone(),
             ncols: hext.iter().product(),
             vars,
