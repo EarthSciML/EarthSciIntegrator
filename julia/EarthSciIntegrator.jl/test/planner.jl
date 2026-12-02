@@ -87,6 +87,27 @@ end
         @test_throws PlannerStageError EarthSciIntegrator.need_locality(o4)
     end
 
+    @testset "component selectors follow retained inline observeds" begin
+        fixture = joinpath(CONF, "plans", "fixtures", "cross_component_term")
+        run = JSON.parsefile(joinpath(fixture, "by-readers.run.json"))
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        # The denominator is retained as an observed, so Met is an indirect reader.
+        run["inline"] = ["Join"]
+        model["models"]["Join"] = Dict(
+            "variables" => Dict("hcopy" => Dict("type" => "unknown")),
+            "equations" => [Dict("lhs" => "hcopy", "rhs" => "Met.h")]
+        )
+        model["coupling"][1]["connector"]["equations"][1]["expression"]["args"][2] = "Join.hcopy"
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            run_path = joinpath(dir, "by-readers.run.json")
+            write(run_path, JSON.json(run))
+            draft = EarthSciIntegrator.plan(run_path)
+            @test draft.ctx.ops["deposition"].writes == ["Chem.NO"]
+            @test draft.ctx.ops["scavenging"].writes == ["Chem.O3"]
+        end
+    end
+
     @testset "refusal fixtures" begin
         dir = joinpath(CONF, "plans", "refusals")
         expected = JSON.parsefile(joinpath(dir, "expected-codes.json"))
@@ -921,6 +942,46 @@ end
         @test [x["variable"] for x in w] == ["M.g", "M.g2"]
         @test w[1]["code"] == "unshaped_argument"
         @test w[1]["message"] == "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+    end
+
+    @testset "an inlined term of an array state, cell by cell (D144)" begin
+        # Inlining Col expands D(T) = dT into its summands; `k * T` reads the
+        # array T elementwise, so its term is a `faq` over `_r1` ranging over
+        # T's index set, written `{"from": "lev"}`, and its term document
+        # loads. Rust's cell_form writes the same range.
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "main"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict(
+                        "T" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 290.0),
+                        "src" => Dict("type" => "parameter", "shape" => ["lev"], "default" => 0.1),
+                        "k" => Dict("type" => "parameter", "default" => -1.0e-3),
+                        "dT" => Dict("type" => "unknown", "shape" => ["lev"]),
+                    ),
+                    "equations" => [
+                        Dict("lhs" => Dict("op" => "D", "args" => ["T"], "wrt" => "t"), "rhs" => "dT"),
+                        Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => ["src", Dict("op" => "*", "args" => ["k", "T"])])),
+                    ],
+                )
+            ),
+        )
+        tmp = mktempdir()
+        write(joinpath(tmp, "main.esm"), JSON.json(model))
+        write(
+            joinpath(tmp, "run.json"), JSON.json(
+                Dict("esm_integrator" => "0.1.0", "model" => "main.esm", "time" => Dict("start" => 0, "duration" => 1), "schedule" => "auto")
+            )
+        )
+        ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(joinpath(tmp, "run.json")), EarthSciIntegrator.DiffBackend())
+        terms = EarthSciIntegrator.build_terms(ctx.model; inline = ["Col"])
+        S(e) = EarthSciAST.serialize_expression(e)
+        cell = only(filter(t -> t.expr isa EarthSciAST.OpExpr && t.expr.op == "faq", terms))
+        @test S(cell.expr)["ranges"] == Dict("_r1" => Dict("from" => "lev"))
+        for t in terms
+            @test EarthSciIntegrator.load_wire(EarthSciIntegrator.rhs_document(ctx.model, "term", [t])) isa EarthSciAST.EsmFile
+        end
     end
 
     @testset "time (§7.2, D74)" begin

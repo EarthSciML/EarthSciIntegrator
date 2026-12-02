@@ -25,3 +25,7 @@ One leaf, `dyn` with `frozen: ["phys"]`, TRBDF2 at `dt: "step"`, `linsolve` `{"b
 ## rodas4
 
 As `trbdf2` with Rodas4, adaptive, `reltol` 1e-8, `abstol` 1e-10.
+
+## linearized
+
+As `trbdf2` with BackwardEuler and `implicit_solve: "linearized"` (D166): one linearly implicit step per macro step, `(I - hJ(u_n)) Δ = h f(u_n)`, with the banded W. The resolved leaf keeps `implicit_solve`. Run banded against `dense_lu` in both runtimes.

@@ -152,11 +152,36 @@ pub(crate) fn read_components<'n>(
         .collect()
 }
 
+fn is_inline_observed(info: &ModelInfo, name: &str) -> bool {
+    info.observed_defs.contains_key(name) && covered(&info.inline, component_of(name))
+}
+
+/// The names a term counts for §5.1.2 rule 2 (D144): a retained inline
+/// observed counts as the names its definition reads, transitively.
+pub(crate) fn owner_names(info: &ModelInfo, names: &BTreeSet<String>) -> BTreeSet<String> {
+    if info.inline.is_empty() {
+        return names.clone();
+    }
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<String> = names.iter().cloned().collect();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if is_inline_observed(info, &n) {
+            stack.extend(info.names_in(&info.observed_defs[n.as_str()]));
+        } else {
+            out.insert(n);
+        }
+    }
+    out
+}
+
 /// D144's expansion of the summands of one contribution through the
 /// observeds of the `inline` components (spec/plan.md §5.1.1).
 struct Inliner<'a> {
     info: &'a ModelInfo,
-    inline: &'a [String],
     /// Each inline observed's number of expanded summands.
     counts: BTreeMap<String, usize>,
     /// Whether the expansion of the current contribution replaced an
@@ -168,10 +193,6 @@ struct Inliner<'a> {
 struct NotLinear(String);
 
 impl<'a> Inliner<'a> {
-    fn is_inline_observed(&self, name: &str) -> bool {
-        self.info.observed_defs.contains_key(name) && covered(self.inline, component_of(name))
-    }
-
     /// The number of summands the inline observed `o` expands to.
     fn count(&mut self, o: &str) -> std::result::Result<usize, NotLinear> {
         if let Some(&n) = self.counts.get(o) {
@@ -187,33 +208,12 @@ impl<'a> Inliner<'a> {
         Ok(n)
     }
 
-    /// The names a term counts for §5.1.2 rule 2 (D144): an inline
-    /// observed it keeps as a reference (one that does not expand) counts
-    /// as the names its definition reads, transitively, so the term is
-    /// owned by the process the observed reads.
-    fn owner_names(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<String> = names.iter().cloned().collect();
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n.clone()) {
-                continue;
-            }
-            if self.is_inline_observed(&n) {
-                stack.extend(self.info.names_in(&self.info.observed_defs[n.as_str()]));
-            } else {
-                out.insert(n);
-            }
-        }
-        out
-    }
-
     /// The first, in code-point order, of the inline observeds `e` reads
     /// anywhere that expand to two or more summands.
     fn carries(&mut self, e: &Expr) -> std::result::Result<Option<String>, NotLinear> {
         let names: BTreeSet<String> = earthsci_ast::free_variables(e).into_iter().collect();
         for n in names {
-            if self.is_inline_observed(&n) && self.count(&n)? >= 2 {
+            if is_inline_observed(self.info, &n) && self.count(&n)? >= 2 {
                 return Ok(Some(n));
             }
         }
@@ -232,7 +232,7 @@ impl<'a> Inliner<'a> {
 
     fn expand_summand(&mut self, s: &Expr) -> std::result::Result<Vec<Expr>, NotLinear> {
         if let Expr::Variable(name) = s {
-            if self.is_inline_observed(name) {
+            if is_inline_observed(self.info, name) {
                 self.expanded = true;
                 let def = self.info.observed_defs[name.as_str()].clone();
                 return self.expand(&def);
@@ -428,7 +428,6 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
     }
     let mut inliner = Inliner {
         info,
-        inline: &info.inline,
         counts: BTreeMap::new(),
         expanded: false,
     };
@@ -503,11 +502,7 @@ pub fn terms(info: &ModelInfo) -> Result<Vec<Term>> {
                 });
             for (s, expr) in summands.enumerate() {
                 let names = info.names_in(&expr);
-                let owner_names = if info.inline.is_empty() {
-                    names.clone()
-                } else {
-                    inliner.owner_names(&names)
-                };
+                let owner_names = owner_names(info, &names);
                 out.push(Term {
                     variable: variable.to_string(),
                     equation: i,

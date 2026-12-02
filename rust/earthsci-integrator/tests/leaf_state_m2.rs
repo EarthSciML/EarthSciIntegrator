@@ -361,7 +361,7 @@ fn dense_lu_leaf_over_the_mixed_shapes_model() {
             None,
         )
         .unwrap();
-        let st = s.schedule.leaves[0].structure.clone();
+        let st = s.schedule.leaves[0].structure;
         (
             st,
             s.forward(&s.u0(), &s.problem.p)

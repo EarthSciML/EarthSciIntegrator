@@ -276,6 +276,19 @@ const PLAN_FILES = String[]
         rb = [BandEntry("a", "a", [(1, 3)], Union{String, Int}["i"], Any[ref])]
         @test EarthSciIntegrator.band_points(L, rb; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 3), (1, 3, 3, 3)]
         @test_throws ErrorException EarthSciIntegrator.band_points(L, rb)
+        # Pass a literal table through two operators. The guard excludes
+        # the third row, where the lookup would otherwise be out of bounds.
+        op(name, args...) = Dict{String, Any}("op" => name, "args" => Any[args...])
+        call(name, bindings) = merge(op("apply_operator"), Dict("name" => name, "bindings" => bindings))
+        table = merge(op("const"), Dict("value" => [2, 1]))
+        ops["gather"] = Dict("params" => ["table", "k"], "body" => op("index", "table", "k"))
+        ops["lookup"] = Dict("params" => ["k"], "body" => call("gather", Dict("table" => table, "k" => "k")))
+        ops["in_table"] = Dict("params" => ["k"], "body" => op("<=", "k", 2))
+        guarded = BandEntry(
+            "a", "a", [(1, 3)], Union{String, Int}["i"], Any[call("lookup", Dict("k" => "i"))],
+            Tuple{String, Int, Int}[], call("in_table", Dict("k" => "i"))
+        )
+        @test EarthSciIntegrator.band_points(L, [guarded]; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 1)]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
@@ -345,10 +358,12 @@ const PLAN_FILES = String[]
         # no `band_model` check and no band values (D151).
         fonly = EarthSciIntegrator.frozen_only(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
         jac_kinds(o) = o in fonly ? () : ("jacobian",)
+        # An operator with held observeds has a held-values document (§6.9, D165).
+        held_kinds(o) = haskey(p["operators"][o], "held") ? ("held",) : ()
         @test sort!(collect(keys(p["derived"]))) ==
             sort!(
             vcat(
-                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
+                ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
             )
         )
@@ -362,7 +377,7 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit")
+            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
@@ -401,7 +416,12 @@ const PLAN_FILES = String[]
                 for (dd, built, fields) in docs
                     parsed = EarthSciAST.load_string(dd.bytes)
                     @test EarthSciAST.serialize_esm_file(parsed) == EarthSciAST.serialize_esm_file(dd.file)
-                    B = EarthSciIntegrator.build_document(parsed, L, ctx.time; fields)
+                    # A held operator's builds keep its held states' slots and
+                    # take the values held at the last sampled state (§5.4.1).
+                    B = EarthSciIntegrator.build_document(
+                        parsed, L, ctx.time; fields, probes = EarthSciIntegrator.held_probes(ctx, ctx.ops[o])
+                    )
+                    B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))

@@ -124,6 +124,7 @@ include("planner/backend.jl")
 include("planner/sumcheck.jl")
 include("planner/time.jl")
 include("planner/schedule_plan.jl")
+include("planner/held.jl")
 include("planner/settings.jl")
 include("planner/planner.jl")
 

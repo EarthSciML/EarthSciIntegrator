@@ -617,7 +617,7 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
 }
 
 /// The operator names a node's `frozen` list holds, with their pointers.
-fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(Value::Array(list)) = n.value.get("frozen") {
         for (i, f) in list.iter().enumerate() {
@@ -1108,7 +1108,10 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
 fn rule_13(root: &Node) -> Result<()> {
     for n in root.leaves() {
         let alg = n.value.get("alg").and_then(Value::as_str).unwrap_or("auto");
-        if alg != "auto" && !n.dt_given() && !has_error_estimate(alg) {
+        // D166: BackwardEuler solved as one linearly implicit step has none.
+        let linearized = alg == "BackwardEuler"
+            && n.value.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
+        if alg != "auto" && !n.dt_given() && (!has_error_estimate(alg) || linearized) {
             return Err(refuse(
                 codes::ADAPTIVE_WITHOUT_ERROR_ESTIMATE,
                 n.key_ptr("alg"),
@@ -1439,6 +1442,13 @@ pub fn write(
                         .cloned()
                         .unwrap_or(json!("converged")),
                 );
+            }
+            // D166: a BackwardEuler leaf solved as one linearly implicit
+            // step says so.
+            if s.alg == "BackwardEuler" {
+                if let Some(x) = given("implicit_solve") {
+                    out.insert("implicit_solve".into(), x.clone());
+                }
             }
             if s.alg == "Theta" {
                 if let Some(t) = given("theta") {

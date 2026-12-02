@@ -240,6 +240,22 @@ fn integral_functional() {
     }
 }
 
+#[test]
+fn linearized_backward_euler_integral_adjoint() {
+    let dt = 0.05;
+    let r = rc(
+        "toy:van_der_pol/nonstiff",
+        json!({"leaf": "oscillator", "alg": "BackwardEuler", "implicit_solve": "linearized", "dt": dt}),
+        dt,
+        Some(grad_all("y", "time")),
+    );
+    let s = spec(&r, (0.0, dt), None);
+    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    // For this linear integrand, h(ψ(u_n) + ψ(Δ)) = h ψ(u_{n+1}).
+    assert!((fwd.integral - dt * fwd.final_state()[0]).abs() < 1e-14);
+    check_gradient(&r, (0.0, dt), None, "linearized BackwardEuler integral");
+}
+
 /// IMEX Euler with an explicit part: transport explicit, reaction implicit,
 /// converged and linearized (which coincide here, since reaction is linear
 /// in the state), on advection_reaction; the invariant and the adjoint.
@@ -413,13 +429,16 @@ fn implicit_refusals() {
         build(json!({"leaf": "decay", "alg": "Theta", "theta": 0.5}), None),
         "Theta without dt (D52)",
     );
-    match build(
-        json!({"leaf": "decay", "alg": "IMEXEuler", "dt": 0.1, "imex": {"implicit": "decay"}}),
-        Some(grad_all("u", "time")),
-    ) {
-        Err(Error::Unimplemented(m)) => println!("IMEX integral: {m}"),
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("IMEX integral accepted"),
+    for solve in ["converged", "linearized"] {
+        match build(
+            json!({"leaf": "decay", "alg": "IMEXEuler", "dt": 0.1,
+                   "imex": {"implicit": "decay"}, "implicit_solve": solve}),
+            Some(grad_all("u", "time")),
+        ) {
+            Err(Error::Unimplemented(m)) => assert!(m.contains("on an IMEXEuler leaf")),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("{solve} IMEX integral accepted"),
+        }
     }
 }
 

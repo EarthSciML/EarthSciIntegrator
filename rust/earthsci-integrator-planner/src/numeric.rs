@@ -5,7 +5,7 @@
 //! band Jacobian assembled from a Jacobian document's fields.
 
 use crate::model::ModelInfo;
-use earthsci_ast::operator_refs::OperatorRegistry;
+use earthsci_ast::operator_refs::{has_reference, reference_node, Frame, OperatorRegistry};
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
     esm_problem, rhs_program, Compiler, Expr, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
@@ -816,6 +816,40 @@ impl Program {
         self.eval_with(|j| u[j], |i| self.p[i], t, forcing, g)
     }
 
+    /// [`Program::with_du`] with states the DOF order does not hold set
+    /// from `extra` ([`Program::eval_with_extra`]): a held operator's held
+    /// states (spec/plan.md §5.4.1).
+    pub(crate) fn with_du_extra<R>(
+        &self,
+        u: &[f64],
+        t: f64,
+        forcing: &Forcing,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let fs = self.forcing_set(forcing)?;
+        self.eval_with_extra(|j| u[j], |i| self.p[i], t, &fs, extra, g)
+    }
+
+    /// [`Program::eval`] with the states `extra` set
+    /// ([`Program::with_du_extra`]).
+    pub fn eval_extra(
+        &self,
+        dofs: &Dofs,
+        u: &[f64],
+        t: f64,
+        forcing: &Forcing,
+        extra: &[(usize, &[f64])],
+    ) -> Result<Vec<f64>, String> {
+        self.with_du_extra(u, t, forcing, extra, |du| {
+            let mut out = vec![0.0; dofs.n];
+            for &(start, off, len) in &self.map {
+                out[start..start + len].copy_from_slice(&du[off..off + len]);
+            }
+            out
+        })
+    }
+
     /// `f(u, p, t; F)` in canonical order.
     pub fn eval(
         &self,
@@ -970,26 +1004,120 @@ pub fn observed_document(
 /// (esm-jacobian-spec §4 additivity). Its keys are the band pattern.
 pub type Sparse = BTreeMap<(usize, usize), f64>;
 
-/// An integer column index evaluated at the index bindings `bind`. An
-/// operator reference in it (esm-jacobian-spec §3.6: a column index keeps
-/// the source's references, as a subscript `x[model_layer_index(L)]` does)
-/// is evaluated as a call of its definition in `ops`, the registry of the
-/// document the band came from; nothing is expanded.
-fn eval_index(
-    c: &Expr,
+/// Evaluate a column index or guard at one point. The AST's scalar evaluator
+/// handles ordinary calls; a call that gathers a constant array needs its
+/// array argument and call frame while its gathers are folded.
+fn eval_band_value(
+    expression: &Expr,
     bind: &HashMap<String, f64>,
     ops: &OperatorRegistry,
-) -> Result<i64, String> {
-    earthsci_ast::evaluate_with_operators(c, bind, ops)
-        .map(|v| v.round() as i64)
-        .map_err(|e| format!("column index: {e:?}"))
+) -> Result<f64, String> {
+    if let Ok(value) = earthsci_ast::evaluate_with_operators(expression, bind, ops) {
+        return Ok(value);
+    }
+    let folded = fold_band_gathers(expression, bind, ops, &Frame::root())?;
+    earthsci_ast::evaluate(&folded, bind).map_err(|e| format!("{e:?}"))
 }
 
-/// The operator registry the column indices of `bands` (bands as a plan
-/// writes them) resolve against: the flattened registry of the document
-/// `load` returns, the one the bands were derived from. When no column
-/// index holds an operator reference the registry is empty and `load` is
-/// not called.
+/// Fold literal gathers at this point. Call frames resolve array arguments
+/// where the callee reads them, including when a nested call forwards them.
+fn fold_band_gathers(
+    expression: &Expr,
+    bind: &HashMap<String, f64>,
+    ops: &OperatorRegistry,
+    frame: &Frame,
+) -> Result<Expr, String> {
+    let node = match expression {
+        Expr::Variable(name) => {
+            let (value, outer) = frame.leaf(name);
+            return if matches!(value, Expr::Variable(_)) {
+                Ok(value)
+            } else {
+                fold_band_gathers(&value, bind, ops, &outer)
+            };
+        }
+        Expr::Operator(node) => node,
+        _ => return Ok(expression.clone()),
+    };
+    if let Some(call) = reference_node(node) {
+        let def = ops
+            .resolve(&call)
+            .ok_or_else(|| format!("the band operator registry does not hold {}", call.name))?;
+        if let Some(param) = def.params.iter().find(|p| call.binding(p).is_none()) {
+            return Err(format!(
+                "the reference to {} does not bind {param}",
+                call.name
+            ));
+        }
+        let body = def
+            .body
+            .as_ref()
+            .ok_or_else(|| format!("the band operator {} has no body", call.name))?;
+        let value = fold_band_gathers(body, bind, ops, &frame.enter(&call, def))?;
+        if matches!(&value, Expr::Operator(n) if n.op == "const" && n.value.as_ref().is_some_and(earthsci_ast::ConstValue::is_array))
+        {
+            return Ok(value);
+        }
+        return earthsci_ast::evaluate(&value, bind)
+            .map(Expr::Number)
+            .map_err(|e| format!("{e:?}"));
+    }
+    let mut error = None;
+    let folded = node.map_children(
+        &mut |child| match fold_band_gathers(child, bind, ops, frame) {
+            Ok(value) => value,
+            Err(e) => {
+                error.get_or_insert(e);
+                child.clone()
+            }
+        },
+    );
+    if let Some(e) = error {
+        return Err(e);
+    }
+    if folded.op == "index" {
+        if let Some(Expr::Operator(base)) = folded.args.first() {
+            if base.op == "const" {
+                let value = base.value.as_ref().ok_or("const without value")?;
+                let offsets = folded.args[1..]
+                    .iter()
+                    .map(|arg| {
+                        let number =
+                            earthsci_ast::evaluate(arg, bind).map_err(|e| format!("{e:?}"))?;
+                        usize::try_from(number.round() as i64)
+                            .ok()
+                            .and_then(|i| i.checked_sub(1))
+                            .ok_or_else(|| "out-of-range const gather".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(data) = value.as_dense() {
+                    return data
+                        .get(offsets.as_slice())
+                        .copied()
+                        .map(Expr::Number)
+                        .ok_or_else(|| "out-of-range const gather".to_string());
+                }
+                let mut cell = value.as_json().ok_or("const without value")?;
+                for i in offsets {
+                    cell = cell.get(i).ok_or("out-of-range const gather")?;
+                }
+                return cell
+                    .as_f64()
+                    .map(Expr::Number)
+                    .ok_or_else(|| "non-numeric const gather".to_string());
+            }
+        }
+    }
+    Ok(Expr::operator(folded))
+}
+
+pub(crate) fn band_has_references(en: &JacEntry) -> bool {
+    en.band.cidx.iter().any(has_reference) || en.band.guard.as_ref().is_some_and(has_reference)
+}
+
+/// The operator registry the column indices and guards of `bands` resolve
+/// against. `load` returns the document the bands were derived from and is
+/// only called when a column index or guard holds an operator reference.
 pub fn band_operators(
     bands: &[serde_json::Value],
     load: impl FnOnce() -> Result<earthsci_ast::EsmFile, String>,
@@ -1005,7 +1133,10 @@ pub fn band_operators(
             _ => false,
         }
     }
-    if !bands.iter().any(|b| has_reference(&b["col_idx"])) {
+    if !bands
+        .iter()
+        .any(|b| has_reference(&b["col_idx"]) || has_reference(&b["where"]))
+    {
         return Ok(OperatorRegistry::default());
     }
     let flat = earthsci_ast::flatten(&load()?).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
@@ -1017,12 +1148,28 @@ pub type PointVisitor<'a> = dyn FnMut(&[i64], &[i64], &[i64]) + 'a;
 
 /// Every point of band `b`: `f(row cell, contracted cell, column cell)`,
 /// row cells first index fastest, then contracted cells. `ops` is the
-/// operator registry the band's column indices resolve against.
+/// operator registry the band's column indices and guard resolve against.
 pub fn band_points(
     en: &JacEntry,
     ops: &OperatorRegistry,
     f: &mut PointVisitor,
 ) -> Result<(), String> {
+    // Coefficients already mask reference-free guards in existing plans.
+    // A reference-based band also needs its guard to bound index evaluation.
+    walk_band_points(en, ops, band_has_references(en), |cell, cc, col| {
+        f(cell, cc, col);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Visit band points until `f` returns false.
+pub(crate) fn walk_band_points(
+    en: &JacEntry,
+    ops: &OperatorRegistry,
+    check_guard: bool,
+    mut f: impl FnMut(&[i64], &[i64], &[i64]) -> bool,
+) -> Result<bool, String> {
     let b = &en.band;
     let cranges: Vec<(i64, i64)> = b.contracted.iter().map(|(_, lo, hi)| (*lo, *hi)).collect();
     let rows = if b.rows.is_empty() {
@@ -1046,15 +1193,30 @@ pub fn band_points(
             for (k, (n, _, _)) in b.contracted.iter().enumerate() {
                 bind.insert(n.clone(), cc[k] as f64);
             }
+            if check_guard {
+                if let Some(guard) = &b.guard {
+                    let value = eval_band_value(guard, &bind, ops)
+                        .map_err(|e| format!("band guard: {e}"))?;
+                    if value == 0.0 {
+                        continue;
+                    }
+                }
+            }
             let col: Vec<i64> = b
                 .cidx
                 .iter()
-                .map(|c| eval_index(c, &bind, ops))
+                .map(|c| {
+                    eval_band_value(c, &bind, ops)
+                        .map(|v| v.round() as i64)
+                        .map_err(|e| format!("column index: {e}"))
+                })
                 .collect::<Result<_, _>>()?;
-            f(cell, cc, &col);
+            if !f(cell, cc, &col) {
+                return Ok(false);
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The band pattern: every `(row DOF, column DOF)` a band reaches.
@@ -1125,6 +1287,7 @@ pub fn band_field(k: usize) -> String {
 /// The band Jacobian at `(u, t)` with the forcing `forcing` from the
 /// Jacobian document's program: band `k`'s field `JacobianEval.J_k`
 /// scattered by [`band_scatter`] and summed.
+#[allow(clippy::too_many_arguments)]
 pub fn band_jacobian(
     jac: &Program,
     dofs: &Dofs,
@@ -1133,6 +1296,7 @@ pub fn band_jacobian(
     u: &[f64],
     t: f64,
     forcing: &Forcing,
+    extra: &[(usize, &[f64])],
 ) -> Result<Sparse, String> {
     let mut points = Vec::new();
     for (k, en) in entries.iter().enumerate() {
@@ -1146,7 +1310,7 @@ pub fn band_jacobian(
                 .map(|(off, r, c)| (base + off, r, c)),
         );
     }
-    jac.with_du(u, t, forcing, |du| {
+    jac.with_du_extra(u, t, forcing, extra, |du| {
         let mut out = Sparse::new();
         for (k, r, c) in points {
             *out.entry((r, c)).or_insert(0.0) += du[k];
@@ -1165,6 +1329,7 @@ pub fn time_derivative(
     u: &[f64],
     t: f64,
     forcing: &Forcing,
+    extra: &[(usize, &[f64])],
 ) -> Result<Vec<f64>, String> {
     let mut places = Vec::new();
     for (k, en) in entries.iter().enumerate() {
@@ -1185,7 +1350,7 @@ pub fn time_derivative(
         }
         places.push((base, rows.start, len));
     }
-    doc.with_du(u, t, forcing, |du| {
+    doc.with_du_extra(u, t, forcing, extra, |du| {
         let mut out = vec![0.0; dofs.n];
         for &(base, start, len) in &places {
             for f in 0..len {
@@ -1194,6 +1359,93 @@ pub fn time_derivative(
         }
         out
     })
+}
+
+/// A held operator's held-values document (spec/plan.md §5.4.1, §6.9),
+/// compiled, with its held observeds in order: evaluated at `(u, p, t)`,
+/// the slots of `FrozenEval.frozen_k` hold the `k`-th observed.
+pub struct Held {
+    pub prog: Program,
+    pub names: Vec<String>,
+    /// Each held observed's block in `prog`: (offset, length).
+    slots: Vec<(usize, usize)>,
+}
+
+impl Held {
+    /// The held-values program of `doc` for the DOF order `dofs`, holding
+    /// `names` in order.
+    pub fn new(
+        doc: &serde_json::Value,
+        tspan: (f64, f64),
+        dofs: &Dofs,
+        names: Vec<String>,
+    ) -> Result<Held, String> {
+        let prog = Program::new(doc, tspan, dofs)?;
+        Held::of(prog, names)
+    }
+
+    /// [`Held::new`] of a program already built.
+    pub fn of(prog: Program, names: Vec<String>) -> Result<Held, String> {
+        let slots = (1..=names.len())
+            .map(|k| {
+                let x = crate::algebraic::frozen_state(k);
+                prog.block_range(&x)
+                    .ok_or_else(|| format!("the held-values document has no {x}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Held { prog, names, slots })
+    }
+
+    /// The held observeds' values at `(u, p, t)` with `forcing`, `p(i)` the
+    /// program's parameter `i`; each column-major over the observed's shape.
+    pub fn values_with(
+        &self,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        forcing: &Forcing,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.prog.eval_with(u, p, t, forcing, |du| {
+            self.slots
+                .iter()
+                .map(|&(off, len)| du[off..off + len].to_vec())
+                .collect()
+        })
+    }
+
+    /// The held observeds' values at `(u, t)` with the parameters at their
+    /// defaults.
+    pub fn values(&self, u: &[f64], t: f64, forcing: &Forcing) -> Result<Vec<Vec<f64>>, String> {
+        self.values_with(|j| u[j], |i| self.prog.default_parameters()[i], t, forcing)
+    }
+
+    /// Where each held observed's state lies in `target` (a right-hand-side,
+    /// Jacobian or time-derivative document of the held operator), in
+    /// order: its program offset. A document that lacks one, or holds it
+    /// with another number of elements, is an error.
+    pub fn offsets_in(&self, target: &Program) -> Result<Vec<usize>, String> {
+        self.names
+            .iter()
+            .zip(&self.slots)
+            .map(|(o, &(_, len))| match target.block_range(o) {
+                Some((off, n)) if n == len => Ok(off),
+                Some((_, n)) => Err(format!(
+                    "its held state {o} has {n} elements, the held value {len}"
+                )),
+                None => Err(format!("it has no held state {o}")),
+            })
+            .collect()
+    }
+}
+
+/// The `extra` states of [`Program::eval_with_extra`]: each held value at
+/// its offset.
+pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, &'a [f64])> {
+    offsets
+        .iter()
+        .zip(values)
+        .map(|(&o, v)| (o, v.as_slice()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1237,6 +1489,34 @@ mod tests {
         band_points(&en, &ops, &mut |cell, _, col| cols.push((cell[0], col[0]))).unwrap();
         assert_eq!(cols, [(1, 1), (2, 2), (3, 3), (4, 3), (5, 3)]);
         assert!(band_points(&en, &OperatorRegistry::default(), &mut |_, _, _| ()).is_err());
+    }
+
+    #[test]
+    fn reference_bands_gather_tables_at_guarded_points() {
+        let band = serde_json::json!({
+            "row": "a", "col": "a", "rows": [[1, 4]], "row_idx": ["i"],
+            "where": {"op": "apply_operator", "args": [], "name": "in_table", "bindings": {"k": "i"}},
+            "col_idx": [{"op": "apply_operator", "args": [], "name": "lookup", "bindings": {"k": "i"}}],
+            "coef": 1
+        });
+        let definitions = serde_json::json!({
+            "in_table": {"params": ["k"], "body": {"op": "<=", "args": ["k", 3]}},
+            "lookup": {"params": ["k"], "body": {
+                "op": "apply_operator", "args": [], "name": "gather",
+                "bindings": {"table": {"op": "const", "args": [], "value": [3, 1, 2]}, "k": "k"}
+            }},
+            "gather": {"params": ["table", "k"], "body": {"op": "index", "args": ["table", "k"]}}
+        });
+        let ops = OperatorRegistry::from_json(definitions.as_object().unwrap());
+        let en = earthsci_astdiff::parse_band(&band).unwrap();
+        let mut points = Vec::new();
+        band_points(&en, &ops, &mut |r, _, c| points.push((r[0], c[0]))).unwrap();
+        assert_eq!(points, [(1, 3), (2, 1), (3, 2)]);
+
+        let mut guard_only = band;
+        guard_only["col_idx"] = serde_json::json!(["i"]);
+        let err = band_operators(&[guard_only], || Err("load called".to_string())).unwrap_err();
+        assert_eq!(err, "load called");
     }
 
     #[test]

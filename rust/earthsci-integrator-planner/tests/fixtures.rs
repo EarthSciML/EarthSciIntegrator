@@ -96,6 +96,12 @@ const CASES: &[(&str, &str)] = &[
     ("picard_pairing", "newton"),
     ("toy_column_staggered", "trbdf2"),
     ("toy_column_staggered", "rodas4"),
+    ("held_inputs", "split"),
+    ("held_inputs", "frozen"),
+    ("held_inputs", "together"),
+    ("held_inputs", "split_linearized"),
+    ("held_inputs", "together_linearized"),
+    ("toy_column_staggered", "linearized"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -560,7 +566,8 @@ fn band_model_catches_errors() {
         let base = numeric::sampling_base(&u0);
         let s = &numeric::samples(&u0, tspan.0, tspan.1)[1];
         let (bands, ops) = (&p.structures[op].bands, &p.structures[op].operators);
-        let jb = numeric::band_jacobian(&jp, &dofs, bands, ops, &s.u, s.t, &s.forcing).unwrap();
+        let jb =
+            numeric::band_jacobian(&jp, &dofs, bands, ops, &s.u, s.t, &s.forcing, &[]).unwrap();
         let pattern = numeric::pattern(&dofs, bands, ops).unwrap();
         let rows = vec![true; dofs.n];
         let check = |jb: &numeric::Sparse, pattern: &numeric::Sparse| {
@@ -571,7 +578,7 @@ fn band_model_catches_errors() {
                 names: &names,
                 scale: None,
             };
-            validation::band_model(&f, &at, jb, pattern, &rows)
+            validation::band_model(&f, &at, jb, pattern, &rows, &[])
         };
         check(&jb, &pattern).unwrap();
         // A wrong value.
@@ -684,7 +691,7 @@ fn rhs_sum_catches_broken_splits() {
                 .zip(&views)
                 .map(|((o, _), v)| (o.as_str(), &v.flat))
                 .collect();
-            return Some(sumcheck::rhs_sum(&p.model, &refs));
+            return Some(sumcheck::rhs_sum(&p.model, &refs, &p.held));
         }
         None
     }
@@ -715,7 +722,7 @@ fn rhs_sum_catches_broken_splits() {
         let refs: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
             views.iter().map(|(o, v)| (o.as_str(), &v.flat)).collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).unwrap() > 0,
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap() > 0,
             "{fixture}/{case}"
         );
         // A term dropped: a fold's last summand removed.
@@ -783,7 +790,7 @@ fn rhs_sum_catches_broken_splits() {
             .map(|((o, _), v)| (o.as_str(), &v.flat))
             .collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).is_err(),
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).is_err(),
             "{fixture}/{case}: a default"
         );
     }
@@ -841,7 +848,7 @@ fn rhs_sum_catches_broken_splits() {
         .zip(&views)
         .map(|((o, _), v)| (o.as_str(), &v.flat))
         .collect();
-    let e = sumcheck::rhs_sum(&p.model, &refs).unwrap_err();
+    let e = sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap_err();
     assert!(e.contains("without defining it"), "{e}");
 }
 
@@ -1088,6 +1095,32 @@ fn cross_component_term_by_readers() {
         p.operators["scavenging"].reads,
         ["Chem.O3", "Dep.vd", "Met.h"]
     );
+}
+
+#[test]
+fn cross_component_term_by_inline_readers() {
+    let path = run_config("cross_component_term", "by-readers");
+    let mut run: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    // The denominator is retained as an observed, so Met is an indirect reader.
+    run["inline"] = json!(["Join"]);
+    model["models"]["Join"] = json!({
+        "variables": {"hcopy": {"type": "unknown"}},
+        "equations": [{"lhs": "hcopy", "rhs": "Met.h"}]
+    });
+    model["coupling"][0]["connector"]["equations"][0]["expression"]["args"][1] =
+        json!("Join.hcopy");
+    let p = earthsci_integrator_planner::plan_in_memory(
+        "by-readers.run.json",
+        &serde_json::to_vec(&run).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
 }
 
 #[test]

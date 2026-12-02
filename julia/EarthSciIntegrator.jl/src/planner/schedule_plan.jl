@@ -573,7 +573,9 @@ function check_schedule(ctx, root::SNode)
         is_leaflike(n) || continue
         alg = get(n.spec, "alg", "auto")
         (alg == "auto" || haskey(n.spec, "dt")) && continue
-        has_error_estimate(TABLEAUS[alg]) || refuse(
+        # D166: BackwardEuler solved as one linearly implicit step has none.
+        linearized = alg == "BackwardEuler" && get(n.spec, "implicit_solve", "converged") == "linearized"
+        has_error_estimate(TABLEAUS[alg]) && !linearized || refuse(
             "adaptive_without_error_estimate", nptr(n, "alg"),
             "$alg has no embedded error estimate, so the leaf must give dt (D52)"
         )
@@ -641,7 +643,11 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+function default_dt_scope(ctx, n::SNode)
+    any(o -> haskey(ctx.held, o), leaf_ops(n)) && return "global"
+    any(r -> haskey(ctx.held, first(r)), frozen_refs(n)) && return "global"
+    return block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+end
 
 """Whether the leaf's state variables have index sets, so that it has cells to step alone (D147); a leaf of scalars has none."""
 function has_cells(ctx, n::SNode)
@@ -810,7 +816,7 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
             # step, and no leaf's strategy reads its stiffness.
             (:nonstiff, "frozen")
         else
-            rf = jacobian_reads_forcing(ctx.backend, ctx, op)
+            rf = with_op_model(() -> jacobian_reads_forcing(ctx.backend, ctx, op), ctx, op.name)
             rf === nothing && throw(PlannerStageError("whether operator $o's Jacobian reads data needs its EarthSciASTDiff bands"))
             rf && refuse(
                 "auto_stiffness_reads_forcing", nptr(n),
@@ -991,6 +997,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
+    # D166: a BackwardEuler leaf solved as one linearly implicit step says so.
+    alg == "BackwardEuler" && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[

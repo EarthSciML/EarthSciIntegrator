@@ -322,8 +322,10 @@ pub fn select(
     let mut defaults = BTreeSet::new();
     for (i, t) in terms.iter().enumerate() {
         let loc = localities[i].class;
+        let owner_names;
         let reads = if t.owner.is_none() {
-            crate::terms::read_components(&t.variable, &t.names, &info.inline)
+            owner_names = crate::terms::owner_names(info, &t.names);
+            crate::terms::read_components(&t.variable, &owner_names, &info.inline)
         } else {
             BTreeSet::new()
         };
@@ -345,11 +347,6 @@ pub fn select(
                 ))
             }
             [] if t.owner.is_none() && any_components => {
-                let reads: BTreeSet<&str> = t
-                    .names
-                    .iter()
-                    .map(|n| crate::terms::component_of(n))
-                    .collect();
                 return Err(refuse(
                     codes::AMBIGUOUS_TERM_OWNER,
                     "/operators",
