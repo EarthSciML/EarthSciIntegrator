@@ -714,6 +714,8 @@ fn read_loaded(
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
+    let starts = guess_starts(&info.flat, &info.solved);
+    info.flat.field_ics.extend(starts);
     for z in info.solved.clone() {
         if !info.states.contains(&z) {
             info.states.push(z);
@@ -814,6 +816,31 @@ fn check_shapes(info: &ModelInfo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The starting value of each solved unknown (§4) that no `field_ics` entry
+/// starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+/// as the `ic` equation every derived document writes, the solved unknowns
+/// in code-point order. A model with no time derivative spells such a guess
+/// as an initialization equation (esm-spec §11.4.4: MOSAIC Kelvin's
+/// `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the derived
+/// documents carry only `field_ics`, so without it the unknown would have no
+/// starting value. An integer guess is written as a number, as Julia's
+/// `guesses` hold it.
+pub fn guess_starts(flat: &FlattenedSystem, solved: &BTreeSet<String>) -> Vec<(String, Expr)> {
+    let started: BTreeSet<&str> = flat.field_ics.iter().map(|(x, _)| x.as_str()).collect();
+    solved
+        .iter()
+        .filter(|z| !started.contains(z.as_str()))
+        .filter_map(|z| {
+            let g = flat.guesses.get(z)?;
+            let g = match g {
+                Expr::Integer(i) => Expr::Number(*i as f64),
+                other => other.clone(),
+            };
+            Some((z.clone(), g))
+        })
+        .collect()
 }
 
 /// Step 4 of spec/plan.md §4: the model's `solver.external`, resolved with
