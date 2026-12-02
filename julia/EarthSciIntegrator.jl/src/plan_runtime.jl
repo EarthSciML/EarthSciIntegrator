@@ -845,7 +845,8 @@ function plan_problem(
     for (node, roles) in plan["precision"], (role, v) in roles
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
-    names = schedule_operators(plan["schedule"])
+    schedule = plan["schedule"]
+    names = schedule_operators(schedule)
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
     function doc(op, kind)
         rel = "derived/$op.$kind.esm"
@@ -866,9 +867,10 @@ function plan_problem(
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
-    # An operator the schedule runs only frozen has no Jacobian document
-    # (spec/plan.md §6.2, D151).
-    jacdoc(n) = haskey(plan["derived"], "derived/$n.jacobian.esm") ? doc(n, "jacobian") : nothing
+    # Only a frozen-only operator can omit its Jacobian. Older plans
+    # may still list a Jacobian for such an operator (D151).
+    fonly = frozen_only(build_snode(schedule, "root", "/schedule", false))
+    jacdoc(n) = n in fonly && !haskey(plan["derived"], "derived/$n.jacobian.esm") ? nothing : doc(n, "jacobian")
     built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (doc(n, first_kind(n)), jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
     timed = Dict{String, PlanDocument}(
