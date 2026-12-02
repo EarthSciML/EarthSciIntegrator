@@ -121,3 +121,117 @@ fn together_linearized_is_one_linearly_implicit_step() {
     }
     close(&u, [t, q], "together_linearized");
 }
+
+#[test]
+fn held_regression_euler_fsal() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/held_inputs");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("held_fsal_review");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fx.join("model.esm"), dir.join("model.esm")).unwrap();
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fx.join("split.run.json")).unwrap()).unwrap();
+    rc["step"]["dt"] = 120.into();
+    rc["schedule"]["sequence"][0]["alg"] = "ForwardEuler".into();
+    rc["schedule"]["sequence"][0]["dt"] = 60.into();
+    rc["schedule"]["sequence"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("linsolve");
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    let plan_path = dir.join("plan");
+    plan(&input, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .write(&plan_path)
+        .unwrap();
+    let lp = load_plan::<f64>(&plan_path).unwrap();
+    let span = lp.tspan;
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, span, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let mut expected = 290.0;
+    for _ in 0..steps(span) / 2 {
+        for _ in 0..2 {
+            expected += DT * (C * (295.0 - expected) + F * heat(expected));
+        }
+        expected += 2.0 * DT * heat(expected);
+    }
+    assert!((out.final_state()[0] - expected).abs() <= 1e-10);
+    let replay = spec.replay(&spec.u0(), &spec.problem.p, &out.tape).unwrap();
+    assert_eq!(out.final_state(), replay.final_state());
+}
+
+#[test]
+fn held_regression_concurrent_runs() {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/held_inputs/split.golden");
+    let lp = load_plan::<f64>(&golden).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let p = &spec.problem.p;
+    let u = (0..16)
+        .map(|j| vec![270.0 + 3.0 * j as f64, 0.01])
+        .collect::<Vec<_>>();
+    let alone = u
+        .iter()
+        .map(|x| spec.forward(x, p).unwrap().final_state()[0])
+        .collect::<Vec<_>>();
+    let gate = std::sync::Barrier::new(u.len());
+    let parallel = std::thread::scope(|s| {
+        u.iter()
+            .map(|x| {
+                s.spawn(|| {
+                    gate.wait();
+                    spec.forward(x, p).unwrap().final_state()[0]
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(alone, parallel);
+}
+
+#[test]
+fn held_regression_auto_schedule() {
+    use serde_json::json;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("held_auto_review");
+    std::fs::create_dir_all(&dir).unwrap();
+    let faq =
+        |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,3]},"expr":expr});
+    let index = |name, idx| json!({"op":"index","args":[name,idx]});
+    let dx = |name| json!({"op":"D","args":[name],"wrt":"t"});
+    let u = json!({"type":"unknown","shape":["x"],"default":1.0});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"auto-held"},
+        "solver":{"time_span":{"start":0,"end":1}},
+        "index_sets":{"x":{"kind":"interval","size":3}},
+        "models":{
+            "A":{"variables":{"u":u,"obs":{"type":"unknown","shape":["x"]}},"equations":[
+                {"lhs":dx("u"),"rhs":faq(json!({"op":"*","args":[-1,index("u",json!("i"))]}))},
+                {"lhs":"obs","rhs":faq(index("u",json!({"op":"min","args":[3,{"op":"+","args":["i",1]}]})))}
+            ]},
+            "B":{"variables":{"v":u},"equations":[
+                {"lhs":dx("v"),"rhs":faq(json!({"op":"+","args":[index("A.obs",json!("i")),{"op":"*","args":[-1,index("v",json!("i"))]}]}))}
+            ]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},"operators":{"a":{"select":{"components":"A"}},"b":{"select":{"components":"B"}}},"schedule":"auto","step":{"dt":0.1}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    let p = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    p.write(&dir).unwrap();
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert_eq!(result["schedule"]["sequence"][0]["leaf"], json!(["b"]));
+    assert_eq!(
+        result["schedule"]["sequence"][0]["control"]["dt_scope"],
+        "global"
+    );
+    assert_eq!(result["schedule"]["sequence"][1]["leaf"], json!(["a"]));
+    assert_eq!(result["operators"]["b"]["held"], json!(["A.obs"]));
+}

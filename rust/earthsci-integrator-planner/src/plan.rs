@@ -517,13 +517,14 @@ fn plan_read(
     // D151: an operator the schedule runs only frozen gets no Jacobian
     // document and no band numbers; nothing reads them. (An `"auto"`
     // schedule has no `frozen` entry.)
-    let tree0 = schedule::tree(&rc, &info, &ops);
-    let frozen_only = schedule::frozen_only(&tree0);
+    let root = schedule::tree(&rc, &info, &ops);
+    let frozen_only = schedule::frozen_only(&root);
     // §5.4.1 (D165): each operator's held observeds, then, for an operator
     // that has some, its terms' band lists, locality and DOF sets again on
     // the model as it sees it (`ModelInfo::with_held`).
-    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &tree0)?;
-    drop(tree0);
+    // Preserve this tree when holds narrow a leaf's locality. Regrouping
+    // operators could put an observed back in the leaf that holds it.
+    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {
@@ -686,7 +687,6 @@ fn plan_read(
             "the model has algebraic equations; the \"auto\" schedule has no solve node or DAE (name one, spec/run-config.md §4.3, §4.10)",
         ));
     }
-    let root = schedule::tree(&rc, &info, &ops);
     let blocks: BTreeSet<String> = structures
         .iter()
         .filter(|(_, st)| st.block.is_some())
@@ -1546,11 +1546,24 @@ impl Planned {
         {
             value.insert("alg".into(), json!("Rodas4"));
         }
-        strategy::resolve_leaf(
+        let mut resolved = strategy::resolve_leaf(
             &Value::Object(value),
             &self.leaf_facts(n, facts),
             &n.pointer,
-        )
+        )?;
+        let scope = n
+            .value
+            .get("control")
+            .and_then(|c| c.get("dt_scope"))
+            .and_then(Value::as_str);
+        let holds = matches!(&n.kind, Kind::Leaf { ops, .. } if
+            ops.iter().any(|o| self.held.contains_key(o))
+                || schedule::frozen_ops(n).iter().any(|(o, _)| self.held.contains_key(o))
+        );
+        if holds && scope.is_none_or(|s| s == "auto") {
+            resolved.dt_scope = "global".into();
+        }
+        Ok(resolved)
     }
 
     /// The resolved schedule (§7.1) with every leaf's method resolved

@@ -35,17 +35,43 @@ use std::sync::Arc;
 
 /// The layout and Jacobian structure an operator declares
 /// (spec/operator-interface.md §2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Structure {
     /// No structure; DOF order is the operator set's own.
     Dense,
     /// `ncells` cells of `n` DOFs each, species-major: DOF `i` of cell `c`
     /// is at index `i·ncells + c`. The Jacobian is zero between cells.
     BlockDiagonal { ncells: usize, n: usize },
-    /// `column` storage (spec/operator-interface.md §4, D131, D153): the
-    /// leaf's columns, each a band, and its decoupled DOFs; see
-    /// [`ColumnLayout`].
-    Column(Arc<ColumnLayout>),
+    /// Uniform `column` storage (spec/operator-interface.md §4, D131).
+    /// The `n` variables have `nv` levels and the same `ncols` horizontal
+    /// positions, with product `stride` before the vertical dimension.
+    /// `kl` and `ku` are the half-bandwidths in level-major order.
+    Column {
+        ncols: usize,
+        n: usize,
+        nv: usize,
+        stride: usize,
+        kl: usize,
+        ku: usize,
+    },
+}
+
+/// `(column, local index)` of an index in uniform column storage.
+#[inline]
+pub fn column_local(ncols: usize, n: usize, nv: usize, stride: usize, d: usize) -> (usize, usize) {
+    let ncells = ncols * nv;
+    let (v, c) = (d / ncells, d % ncells);
+    let (q, r) = (c / stride, c % stride);
+    let (q, k) = (q / nv, q % nv);
+    (r + stride * q, k * n + v)
+}
+
+/// The leaf DOF of local index `l` of column `col` in uniform column storage.
+#[inline]
+pub fn column_dof(ncols: usize, n: usize, nv: usize, stride: usize, col: usize, l: usize) -> usize {
+    let (k, v) = (l / n, l % n);
+    let (q, r) = (col / stride, col % stride);
+    v * ncols * nv + r + stride * (k + nv * q)
 }
 
 /// One state variable of a [`ColumnLayout`] (D153): its DOFs are
@@ -98,6 +124,21 @@ pub struct ColumnLayout {
 }
 
 impl ColumnLayout {
+    fn from_structure(structure: Structure) -> Self {
+        let Structure::Column {
+            ncols,
+            n,
+            nv,
+            stride,
+            kl,
+            ku,
+        } = structure
+        else {
+            panic!("banded storage needs a column structure");
+        };
+        Self::uniform(ncols, n, nv, stride, kl, ku)
+    }
+
     /// The layout of a leaf of `n` DOFs whose columns hold `vars` (in the
     /// leaf's order), `ncols` columns each; every other DOF is decoupled.
     /// `entries` are the `(row, col)` leaf indices the leaf's Jacobian may
@@ -342,10 +383,17 @@ impl<T: Scalar> MatrixStorage<T> {
                 n,
                 data: vec![T::zero(); ncells * n * n],
             },
-            Structure::Column(layout) => MatrixStorage::Banded {
-                data: vec![T::zero(); layout.storage_len()],
-                layout,
-            },
+            Structure::Column { .. } => {
+                Self::banded(Arc::new(ColumnLayout::from_structure(structure)))
+            }
+        }
+    }
+
+    /// Zeroed banded storage for an explicit, possibly mixed column layout.
+    pub fn banded(layout: Arc<ColumnLayout>) -> Self {
+        Self::Banded {
+            data: vec![T::zero(); layout.storage_len()],
+            layout,
         }
     }
 
@@ -817,8 +865,13 @@ pub struct BandedLu<T> {
 }
 
 impl<T: Scalar> BandedLu<T> {
-    /// An empty factorization for storage of `layout`.
-    pub fn new(layout: Arc<ColumnLayout>) -> Self {
+    /// An empty factorization for a uniform [`Structure::Column`].
+    pub fn new(structure: Structure) -> Self {
+        Self::with_layout(Arc::new(ColumnLayout::from_structure(structure)))
+    }
+
+    /// An empty factorization for an explicit, possibly mixed column layout.
+    pub fn with_layout(layout: Arc<ColumnLayout>) -> Self {
         BandedLu {
             lu: vec![T::zero(); layout.storage_len()],
             piv: vec![0; layout.ncols() * layout.m()],
@@ -995,13 +1048,13 @@ impl<T: Scalar> LinearSolver<T> {
                     .into(),
             ),
             (LinsolveKind::BlockLu { .. }, _) => Err("block_lu needs a block_diagonal leaf".into()),
-            (LinsolveKind::Banded, Structure::Column(layout)) => {
-                Ok(LinearSolver::Banded(BandedLu::new(layout)))
+            (LinsolveKind::Banded, Structure::Column { .. }) => {
+                Ok(LinearSolver::Banded(BandedLu::new(structure)))
             }
             (LinsolveKind::Banded, _) => {
                 Err("banded needs column storage (operator-interface.md §4, §8.3)".into())
             }
-            (LinsolveKind::DenseLu, Structure::Column(_)) => {
+            (LinsolveKind::DenseLu, Structure::Column { .. }) => {
                 Err("dense_lu with column matrix storage: the leaf's storage is per column".into())
             }
         }
@@ -1220,7 +1273,14 @@ mod tests {
             (2, 2, 6, 2, 1, 4),
         ] {
             let lay = Arc::new(ColumnLayout::uniform(ncols, n, nv, stride, kl, ku));
-            let layout = Structure::Column(lay.clone());
+            let layout = Structure::Column {
+                ncols,
+                n,
+                nv,
+                stride,
+                kl,
+                ku,
+            };
             let nn = ncols * n * nv;
             let m = n * nv;
             assert_eq!(lay.m(), m);
@@ -1235,9 +1295,8 @@ mod tests {
                             assert_eq!(lay.local(ra), Some((col, a)));
                             // The one-shape formula of D131: variable i at
                             // level k is local index k·n + i.
-                            let (vi, c) = (ra / (ncols * nv), ra % (ncols * nv));
-                            let (q, rr) = (c / stride, c % stride);
-                            assert_eq!((rr + stride * (q / nv), (q % nv) * n + vi), (col, a));
+                            assert_eq!(column_local(ncols, n, nv, stride, ra), (col, a));
+                            assert_eq!(column_dof(ncols, n, nv, stride, col, a), ra);
                             jb.add(ra, cb, v);
                             jd.add(ra, cb, v);
                         }
@@ -1248,7 +1307,7 @@ mod tests {
             wb.shifted_negation(&jb, 0.3);
             let mut wd = jd.clone();
             wd.shifted_negation(&jd, 0.3);
-            let mut blu = BandedLu::new(lay.clone());
+            let mut blu = BandedLu::new(layout);
             assert!(blu.factor(wb.data()));
             swaps += blu
                 .piv
@@ -1351,7 +1410,7 @@ mod tests {
         assert!(ColumnLayout::new(n, ncols, &vars, [(s0, thd(1, 0))]).is_err());
 
         let mut r = Lcg(5);
-        let mut jb = MatrixStorage::<f64>::zeros(Structure::Column(lay.clone()), n);
+        let mut jb = MatrixStorage::<f64>::banded(lay.clone());
         let mut jd = MatrixStorage::<f64>::zeros(Structure::Dense, n);
         for &(a, b) in &entries {
             let v = r.next();
@@ -1370,7 +1429,7 @@ mod tests {
             wb.shifted_negation(&jb, sigma);
             let mut wdn = jd.clone();
             wdn.shifted_negation(&jd, sigma);
-            let mut blu = BandedLu::new(lay.clone());
+            let mut blu = BandedLu::with_layout(lay.clone());
             assert!(blu.factor(wb.data()));
             let mut dlu = DenseLu::new(n);
             assert!(dlu.factor(wdn.data()));
@@ -1397,6 +1456,6 @@ mod tests {
         mask[s0] = true;
         let mut wb = jb.clone();
         wb.shifted_negation_masked(&jb, 1.0, Some(&mask));
-        assert!(!BandedLu::new(lay.clone()).factor(wb.data()));
+        assert!(!BandedLu::with_layout(lay.clone()).factor(wb.data()));
     }
 }

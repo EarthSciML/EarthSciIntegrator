@@ -70,16 +70,24 @@ _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, held = d.hel
     HeldInputs
 
 A planned operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its held
-observeds, the evaluator of its held-values document, the run's data when
-that document reads any, and the values it last gave, at the start of the
-current step of the node that advances the operator ([`hold!`](@ref)).
+    observeds, the evaluator of its held-values document, the run's data when
+    that document reads any, and its initial values. Step values belong to a
+    single leaf invocation ([`with_held_inputs`](@ref)).
 """
 mutable struct HeldInputs
     names::Vector{String}
     values::Any                      # the held-values document's `FrozenDocs`
     forcing::Any                     # the run's `ForcingRuntime`, or `nothing`
     fs::Any                          # its `EpochSetRef`
-    current::Union{Nothing, Vector{Vector{Float64}}}
+    initial::Union{Nothing, Vector{Vector{Float64}}}
+end
+
+"""Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
+with_held_inputs(f) = task_local_storage(f, :esi_held_inputs, IdDict{HeldInputs, Vector{Vector{Float64}}}())
+
+function current_held(h::HeldInputs)
+    values = get(task_local_storage(), :esi_held_inputs, nothing)
+    return values === nothing ? h.initial : get(values, h, nothing)
 end
 
 """`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
@@ -224,9 +232,10 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
         if d.held !== nothing
             # §5.4.1: the held states from the values held at the step's start.
             slots, h = d.held
-            h.current === nothing &&
+            vals = current_held(h)
+            vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
-            for (sl, v) in zip(slots, h.current)
+            for (sl, v) in zip(slots, vals)
                 U[sl] .= v
             end
         end
@@ -252,12 +261,13 @@ mutable struct BandCache
     valid::Bool
     t::Float64
     fkey::NTuple{2, Int}
+    held::Union{Nothing, Vector{Vector{Float64}}}
     u::Vector{Float64}
     p::Vector{Float64}
     vals::Vector{Float64}
     const lock::ReentrantLock
 end
-BandCache() = BandCache(false, NaN, (0, 0), Float64[], Float64[], Float64[], ReentrantLock())
+BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
 """
     PlannedOperator
@@ -318,14 +328,17 @@ unlocated_switching(op::PlannedOperator) = op.unlocated
 function hold!(op::PlannedOperator, u, p, t)
     h = op.held
     h === nothing && return nothing
+    values = task_local_storage(:esi_held_inputs)
+    values[h] = held_values(h, u, p, t)
+    return nothing
+end
+
+function held_values(h::HeldInputs, u, p, t)
     F = h.values
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    h.current = evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
+    return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
         [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
     end
-    # The band values cached at a point were taken with the values held then.
-    lock(() -> (op.cache.valid = false), op.cache.lock)
-    return nothing
 end
 
 """
@@ -479,15 +492,16 @@ end
 
 `f(vals)`, with `vals[k]` the value of the Jacobian document at band point
 `op.points[k]` at `(u, p, t)`. The document is evaluated once per point
-`(u, p, t)`, compared bitwise, and forcing (the call's [`forcing_key`](@ref));
+`(u, p, t)`, compared bitwise, and the call's forcing and held inputs;
 the calls at the point it last saw reuse it.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t)
     _check_f64(u, p)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
+    held = op.held === nothing ? nothing : current_held(op.held)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     vals = evaluate_kind(op, :jac, u, p, tt) do du
@@ -496,7 +510,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     lock(c.lock) do
         resize!(c.u, length(u)) .= u
         resize!(c.p, length(p)) .= p
-        c.t, c.fkey, c.vals, c.valid = tt, fkey, vals, true
+        c.t, c.fkey, c.held, c.vals, c.valid = tt, fkey, held, vals, true
     end
     return f(vals)
 end
@@ -667,26 +681,31 @@ forcing_epochs(o::LeafOperator) = forcing_epochs(o.op)
 binds_to_leaf(::PlannedOperator) = true
 
 """
-    bind_planned_leaf(ops, prob, id; nown = length(ops)) -> (ops′, LeafState)
+    bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown) -> (ops′, LeafState)
 
 The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
 The first `nown` are the leaf's own; the rest are its frozen operators
-(D145). The leaf's storage is `block_diagonal` when every operator is
+(D145). `jac_indices` identifies the operators whose Jacobian the method
+forms. The leaf's storage is `block_diagonal` when every operator is
 pointwise with `structure.block` and the leaf's state variables are all
 arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3).
 """
-function bind_planned_leaf(ops, prob, id; nown = length(ops))
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
     loc = leaf.loc
     L = first(ops).layout
     vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
-    st = all(o -> o.blockable, ops) ? block_structure(L, vars) : column_structure(ops[1:nown], L, loc, length(leaf.dofs))
+    st = if all(o -> o.blockable, ops)
+        block_structure(L, vars)
+    else
+        column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
+    end
     bg = copy(prob.u0)
     bound = map(ops) do o
         pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
@@ -705,12 +724,12 @@ whole and holds the axis or a face set of it at one dimension, over the same
 horizontal index sets and extents. The leaf's other DOFs, which only its
 frozen operators write (D145), are decoupled. The half-bandwidths are the
 largest distances below and above the diagonal, in level-major local
-indices, of the band points of `ops`' `pointwise` and `column` operators
-inside the columns; their points from a column row into a decoupled DOF are
+indices, of the band points of `jac_ops`, the operators whose Jacobian the
+method forms, inside the columns; their points from a column row into a decoupled DOF are
 the couplings. A point that couples two columns gives `DenseStructure()`
 (that leaf cannot be `banded`).
 """
-function column_structure(ops, L::DofLayout, loc, n)
+function column_structure(ops, jac_ops, L::DofLayout, loc, n)
     cols = [o.column for o in ops if o.column !== nothing]
     isempty(cols) && return DenseStructure()
     axis, dims = first(cols)
@@ -735,7 +754,7 @@ function column_structure(ops, L::DofLayout, loc, n)
     horizontal === nothing && return DenseStructure()
     sort!(vars; by = v -> v.start)
     entries = Tuple{Int, Int}[]
-    for o in ops
+    for o in jac_ops
         o.class in ("pointwise", "column") || continue
         for (_, r, c) in o.points
             (loc[r] > 0 && loc[c] > 0) && push!(entries, (loc[r] - 1, loc[c] - 1))
@@ -1015,7 +1034,7 @@ function plan_problem(
         op = planned_operator(
             n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated
         )
-        held === nothing || hold!(op, u0, p, tspan[1])
+        held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end

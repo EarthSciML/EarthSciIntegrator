@@ -102,13 +102,15 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     # §7.1: the schedule's tree, as the operators' localities give it.
     sched = config["schedule"]
     splitting = m.file.solver === nothing ? nothing : m.file.solver.splitting
-    schedule_tree() = sched == "auto" ?
+    root = sched == "auto" ?
         build_snode(auto_schedule(ctx.ops, splitting), "root", "/schedule", true) :
         build_snode(sched, "root", "/schedule", false)
     # §5.4.1 (D165): each operator's held observeds, then, for an operator
     # that has some, its terms' band lists, locality and DOF sets again on
     # the model as it sees it.
-    ctx.held = held_inputs(ctx, schedule_tree())
+    # Preserve this tree when holds narrow a leaf's locality. Regrouping
+    # operators could put an observed back in the leaf that holds it.
+    ctx.held = held_inputs(ctx, root)
     for o in sort!(collect(keys(ctx.held)))
         ctx.held_models[o] = with_held(m, ctx.held[o])
         with_op_model(() -> held_terms!(ctx, ctx.ops[o], Set(ctx.held[o])), ctx, o)
@@ -116,7 +118,6 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     for o in opnames                                   # pass 4
         ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o]), ctx, o)
     end
-    root = schedule_tree()
     check_schedule(ctx, root)
     # §5.9: the pairing of each solving node, the algebraic operators' passes
     # 2–4 on their residual documents, rule 18's sign check.
