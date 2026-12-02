@@ -1491,6 +1491,9 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
     if let Some(s) = meth.get("scale") {
         out.insert("scale".into(), s.clone());
     }
+    if let Some(s) = meth.get("step_scope") {
+        out.insert("step_scope".into(), s.clone());
+    }
     if let Some(r) = meth.get("recover").and_then(Value::as_array) {
         out.insert(
             "recover".into(),

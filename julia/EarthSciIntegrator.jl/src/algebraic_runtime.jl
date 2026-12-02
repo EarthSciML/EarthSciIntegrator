@@ -240,6 +240,7 @@ struct SolveMethod
     scale::Dict{String, Any}         # unknown => number or name (D125)
     inexact::Bool                    # newton.inexact: Newton–Krylov with Eisenstat–Walker forcing (D126)
     gmres::Any                       # linsolve gmres (D136): (precond, restart, rtol, maxiter), 0 for the defaults; else nothing
+    per_block::Bool                  # step_scope block (D172): each block of the linsolve takes its own line search or pseudo-time step
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -281,7 +282,8 @@ function SolveMethod(m::AbstractDict, id)
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
         Float64(get(conv, "tol", 0.0)), _rel_norm(get(conv, "norm", "l2")), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
-        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls)
+        Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
+        get(m, "step_scope", "global") == "block"
     )
 end
 
@@ -313,7 +315,8 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
-        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres
+        Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
+        m.per_block
     )
 end
 
@@ -409,6 +412,10 @@ function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool)
     return x
 end
 
+"""The diagonal shift σ of position `i`: one number for every position, or one per position (a per-block pseudo-time step, D172)."""
+_sig(σ::Number, i) = σ
+_sig(σ::AbstractVector, i) = σ[i]
+
 """The matrix `σI − A`, with the rows `held` replaced by the identity's, block by block (`B`)."""
 function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks)
     Ms = [zeros(length(P), length(P)) for P in B.blocks]
@@ -420,7 +427,7 @@ function _block_matrices(A::AbstractDict, σ, held, B::SolveBlocks)
     for (k, P) in enumerate(B.blocks)
         M = Ms[k]
         for (i, q) in enumerate(P)
-            M[i, i] += σ
+            M[i, i] += _sig(σ, q)
             if held[q]
                 M[i, :] .= 0.0
                 M[i, i] = 1.0
@@ -543,7 +550,7 @@ function _csr(A::AbstractDict, σ, held, n)
     end
     for i in 1:n
         k = searchsortedfirst(cols[i], i)
-        vals[i][k] = held[i] ? 1.0 : vals[i][k] + σ
+        vals[i][k] = held[i] ? 1.0 : vals[i][k] + _sig(σ, i)
     end
     return cols, vals
 end
@@ -774,7 +781,14 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     m.relchange == 0 && conv(z, g) <= m.tol && return z, true, 0
     o = m.relchange == 0 ? nothing : O(z)
     B = SolveBlocks(info, m)
-    δ = m.dt0
+    # The step's groups (D172): the linsolve's blocks under `step_scope`
+    # `block`, else one group of every unknown.
+    grp = m.per_block ? Int[B.of[i][1] for i in eachindex(z)] : ones(Int, length(z))
+    ng = m.per_block ? length(B.blocks) : 1
+    gmax(v) = (out = zeros(ng); for i in eachindex(v); out[grp[i]] = max(out[grp[i]], abs(v[i])); end; out)
+    half_sq(v) = m.per_block ? (out = zeros(ng); for i in eachindex(v); out[grp[i]] += v[i] * v[i]; end; 0.5 .* out) :
+        [0.5 * sum(abs2, v)]
+    δ = fill(m.dt0, ng)
     nr_prev, η_prev = nothing, 0.5
     obar = nothing
     for k in 1:m.maxiter
@@ -816,7 +830,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
             b = copy(g)
             b[held] .= 0.0
-            s = m.gmres === nothing ? _linsolve(A, inv(δ), held, b, B, m.pivot) : _gmres(A, inv(δ), held, b, m.gmres, m.gmres.rtol)
+            σ = m.per_block ? Float64[1 / δ[grp[i]] for i in eachindex(z)] : 1 / δ[1]
+            s = m.gmres === nothing ? _linsolve(A, σ, held, b, B, m.pivot) : _gmres(A, σ, held, b, m.gmres, m.gmres.rtol)
             s === nothing && return z, false, k
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
@@ -826,7 +841,11 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             rnew = _R(znew, gnew, l, h)
             nnew = _ninf(rnew)
             isfinite(nnew) || return z, false, k
-            δ *= nnew == 0 ? m.growth : min(m.growth, n / nnew)
+            # Each group's step grows with its own residual (D172).
+            go, gn = gmax(r), gmax(rnew)
+            for k in 1:ng
+                δ[k] *= gn[k] == 0 ? m.growth : min(m.growth, go[k] / gn[k])
+            end
             z, g, r, n = znew, gnew, rnew, nnew
         else
             # The generalized Jacobian of R (§15.3): an identity row where
@@ -844,20 +863,26 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
             s .*= ω
-            α = 1.0
+            # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
+            # that decreases its own merit, else 2^-10.
+            α = ones(ng)
             if m.linesearch === :backtracking
-                φ = 0.5 * sum(abs2, r)
-                α = 2.0^-10
+                φ = half_sq(r)
+                done = falses(ng)
                 for a in (2.0^-j for j in 0:10)
-                    zt = _proj(z .+ a .* s, l, h)
-                    rt = _R(zt, G(zt), l, h)
-                    if 0.5 * sum(abs2, rt) <= (1 - 1.0e-4 * a) * φ
-                        α = a
-                        break
+                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * s[i] for i in eachindex(z)], l, h)
+                    pt = half_sq(_R(zt, G(zt), l, h))
+                    for k in 1:ng
+                        if !done[k] && pt[k] <= (1 - 1.0e-4 * a) * φ[k]
+                            α[k] = a
+                            done[k] = true
+                        end
                     end
+                    all(done) && break
                 end
+                α[.!done] .= 2.0^-10
             end
-            z = _proj(z .+ α .* s, l, h)
+            z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
             g = G(z)
             r = _R(z, g, l, h)
             n = _ninf(r)

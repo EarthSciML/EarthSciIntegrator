@@ -358,6 +358,9 @@ pub struct SolveMethod {
     pub inexact: bool,
     /// `linsolve` `gmres` (D136).
     pub gmres: Option<GmresOpts>,
+    /// `step_scope` `block` (D172): each block of the linsolve takes its own
+    /// line search or pseudo-time step.
+    pub per_block: bool,
 }
 
 /// A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136):
@@ -404,10 +407,20 @@ impl GmresOpts {
     }
 }
 
+/// The diagonal shift σ of position `i`: one for every position, or one per
+/// position (a per-block pseudo-time step, D172).
+fn sig(sigma: &[f64], i: usize) -> f64 {
+    if sigma.len() == 1 {
+        sigma[0]
+    } else {
+        sigma[i]
+    }
+}
+
 /// The compressed rows of `M = σI − A`, the rows `held` the identity's
 /// (spec/methods.md §15.3, D136): per row, its pattern (the columns of its
 /// entries and its diagonal, ascending) and values.
-fn csr(a: &Entries, sigma: f64, held: &[bool], n: usize) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
+fn csr(a: &Entries, sigma: &[f64], held: &[bool], n: usize) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
     let mut cols: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     for &(r, c) in a.keys() {
         if !held[r] && c != r {
@@ -427,7 +440,11 @@ fn csr(a: &Entries, sigma: f64, held: &[bool], n: usize) -> (Vec<Vec<usize>>, Ve
     }
     for i in 0..n {
         let k = cols[i].binary_search(&i).expect("the diagonal");
-        vals[i][k] = if held[i] { 1.0 } else { vals[i][k] + sigma };
+        vals[i][k] = if held[i] {
+            1.0
+        } else {
+            vals[i][k] + sig(sigma, i)
+        };
     }
     (cols, vals)
 }
@@ -505,7 +522,7 @@ fn ilu0_solve(cols: &[Vec<usize>], vals: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
 /// `eta ‖b‖₂`. `None` when the ILU(0) preconditioner meets a zero pivot.
 fn gmres(
     a: &Entries,
-    sigma: f64,
+    sigma: &[f64],
     held: &[bool],
     b: &[f64],
     o: &GmresOpts,
@@ -753,6 +770,7 @@ impl SolveMethod {
                 .and_then(Value::as_object)
                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
+            per_block: m.get("step_scope").and_then(Value::as_str) == Some("block"),
         })
     }
 
@@ -797,6 +815,7 @@ impl SolveMethod {
             scale: BTreeMap::new(),
             inexact: false,
             gmres: None,
+            per_block: false,
         }
     }
 }
@@ -927,7 +946,7 @@ impl<'a> Blocks<'a> {
 /// column-major dense matrix per block.
 fn block_matrices(
     a: &Entries,
-    sigma: f64,
+    sigma: &[f64],
     held: &[bool],
     bl: &Blocks<'_>,
 ) -> Result<Vec<Vec<f64>>, Error> {
@@ -949,7 +968,7 @@ fn block_matrices(
     for (blk, mm) in bl.blocks.iter().zip(ms.iter_mut()) {
         let n = blk.len();
         for (i, &q) in blk.iter().enumerate() {
-            mm[i * n + i] += sigma;
+            mm[i * n + i] += sig(sigma, q);
             if held[q] {
                 for c in 0..n {
                     mm[c * n + i] = 0.0;
@@ -965,7 +984,7 @@ fn block_matrices(
 /// one LU per block (partial pivoting); `None` when a block is singular.
 fn linsolve(
     a: &Entries,
-    sigma: f64,
+    sigma: &[f64],
     held: &[bool],
     b: &[f64],
     bl: &Blocks<'_>,
@@ -1019,7 +1038,7 @@ fn krylov_step(
         out
     };
     let lus: Option<Vec<DenseLu<f64>>> = if m.block {
-        let ms = block_matrices(a, 0.0, held, bl)?;
+        let ms = block_matrices(a, &[0.0], held, bl)?;
         let mut lus = Vec::new();
         for (blk, mm) in bl.blocks.iter().zip(&ms) {
             let mut lu = DenseLu::<f64>::new(blk.len());
@@ -1222,7 +1241,22 @@ fn attempt<T: Scalar>(
         return Ok((z, true, 0));
     }
     let mut o = observed(&z)?;
-    let mut delta = m.dt0;
+    // The step's groups (D172): the linsolve's blocks under `step_scope`
+    // `block`, else one group of every unknown.
+    let grp: Vec<usize> = if m.per_block {
+        bl.of.iter().map(|x| x.0).collect()
+    } else {
+        vec![0; nz]
+    };
+    let ng = if m.per_block { bl.blocks.len() } else { 1 };
+    let gmax = |v: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0f64; ng];
+        for (i, x) in v.iter().enumerate() {
+            out[grp[i]] = out[grp[i]].max(x.abs());
+        }
+        out
+    };
+    let mut delta = vec![m.dt0; ng];
     let mut ew: Option<(f64, f64)> = None;
     // underrelax_frozen (D139): the relaxed frozen observeds Ō_{k−1}.
     let mut obar: Option<Vec<Vec<f64>>> = None;
@@ -1286,9 +1320,14 @@ fn attempt<T: Scalar>(
                     .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
                     .collect();
                 let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
+                let sigma: Vec<f64> = if m.per_block {
+                    (0..nz).map(|i| 1.0 / delta[grp[i]]).collect()
+                } else {
+                    vec![1.0 / delta[0]]
+                };
                 let step = match &m.gmres {
-                    Some(o) => gmres(&a, 1.0 / delta, &held, &b, o, o.rtol),
-                    None => linsolve(&a, 1.0 / delta, &held, &b, bl)?,
+                    Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol),
+                    None => linsolve(&a, &sigma, &held, &b, bl)?,
                 };
                 let Some(s) = step else {
                     return Ok((z, false, k));
@@ -1306,11 +1345,15 @@ fn attempt<T: Scalar>(
                 if !nnew.is_finite() {
                     return Ok((z, false, k));
                 }
-                delta *= if nnew == 0.0 {
-                    m.growth
-                } else {
-                    m.growth.min(n / nnew)
-                };
+                // Each group's step grows with its own residual (D172).
+                let (go, gn) = (gmax(&rr), gmax(&rnew));
+                for k in 0..ng {
+                    delta[k] *= if gn[k] == 0.0 {
+                        m.growth
+                    } else {
+                        m.growth.min(go[k] / gn[k])
+                    };
+                }
                 (z, g, rr, n) = (znew, gnew, rnew, nnew);
             }
             MethodKind::Newton | MethodKind::Picard => {
@@ -1325,13 +1368,13 @@ fn attempt<T: Scalar>(
                     let eta = forcing(nr, ew);
                     ew = Some((nr, eta));
                     match &m.gmres {
-                        Some(o) => gmres(&a, 0.0, &held, &b, o, eta),
+                        Some(o) => gmres(&a, &[0.0], &held, &b, o, eta),
                         None => krylov_step(&a, &held, &b, bl, m, eta)?,
                     }
                 } else {
                     match &m.gmres {
-                        Some(o) => gmres(&a, 0.0, &held, &b, o, o.rtol),
-                        None => linsolve(&a, 0.0, &held, &b, bl)?,
+                        Some(o) => gmres(&a, &[0.0], &held, &b, o, o.rtol),
+                        None => linsolve(&a, &[0.0], &held, &b, bl)?,
                     }
                 };
                 let Some(mut s) = step else {
@@ -1341,22 +1384,52 @@ fn attempt<T: Scalar>(
                     return Ok((z, false, k));
                 }
                 s.iter_mut().for_each(|x| *x *= omega);
-                let mut alpha = 1.0;
+                // Each group's step length (D172): the first of 1, 1/2, …,
+                // 2^-10 that decreases its own merit, else 2^-10.
+                let mut alpha = vec![1.0; ng];
                 if m.backtracking {
-                    let phi = 0.5 * rr.iter().map(|x| x * x).sum::<f64>();
-                    alpha = 2f64.powi(-10);
+                    let half_sq = |v: &[f64]| -> Vec<f64> {
+                        let mut out = vec![0.0; ng];
+                        for (i, x) in v.iter().enumerate() {
+                            out[grp[i]] += x * x;
+                        }
+                        out.iter().map(|x| 0.5 * x).collect()
+                    };
+                    let phi = half_sq(&rr);
+                    let mut done = vec![false; ng];
                     for j in 0..=10 {
                         let aj = 2f64.powi(-j);
-                        let zt = proj(&(0..nz).map(|i| z[i] + aj * s[i]).collect::<Vec<_>>(), l, h);
-                        let rt = reform(&zt, &gs(&zt, p), l, h);
-                        if 0.5 * rt.iter().map(|x| x * x).sum::<f64>() <= (1.0 - 1e-4 * aj) * phi {
-                            alpha = aj;
+                        let zt = proj(
+                            &(0..nz)
+                                .map(|i| {
+                                    let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
+                                    z[i] + ai * s[i]
+                                })
+                                .collect::<Vec<_>>(),
+                            l,
+                            h,
+                        );
+                        let pt = half_sq(&reform(&zt, &gs(&zt, p), l, h));
+                        for k in 0..ng {
+                            if !done[k] && pt[k] <= (1.0 - 1e-4 * aj) * phi[k] {
+                                alpha[k] = aj;
+                                done[k] = true;
+                            }
+                        }
+                        if done.iter().all(|&x| x) {
                             break;
+                        }
+                    }
+                    for k in 0..ng {
+                        if !done[k] {
+                            alpha[k] = 2f64.powi(-10);
                         }
                     }
                 }
                 z = proj(
-                    &(0..nz).map(|i| z[i] + alpha * s[i]).collect::<Vec<_>>(),
+                    &(0..nz)
+                        .map(|i| z[i] + alpha[grp[i]] * s[i])
+                        .collect::<Vec<_>>(),
                     l,
                     h,
                 );
@@ -1665,7 +1738,7 @@ pub fn solve_adjoint<T: Scalar>(
     let n = lam.len();
     let a = r.gz(z, p);
     let bl = Blocks::adjoint(info);
-    let ms = block_matrices(&a, 0.0, held, &bl)?;
+    let ms = block_matrices(&a, &[0.0], held, &bl)?;
     let mut nu = vec![0.0; nz];
     for (blk, mm) in bl.blocks.iter().zip(&ms) {
         let k = blk.len();
@@ -1824,7 +1897,7 @@ pub fn solve_tangent<T: Scalar>(
         rhs[i] += dot(&row, dp);
     }
     let a = r.gz(z, p);
-    linsolve(&a, 0.0, held, &rhs, &Blocks::adjoint(info))?
+    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info))?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -1857,7 +1930,7 @@ pub fn replay_held<T: Scalar>(
             }
         }
         let a = r.gz(&z, p);
-        let s = linsolve(&a, 0.0, held, &g, &bl)?.ok_or_else(|| {
+        let s = linsolve(&a, &[0.0], held, &g, &bl)?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",
                 r.t

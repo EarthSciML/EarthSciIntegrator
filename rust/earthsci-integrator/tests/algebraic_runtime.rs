@@ -235,6 +235,26 @@ fn box_state_bound() {
     assert_eq!(active["Box.z"].lower, vec![1]);
 }
 
+/// Per-block step control (D172): the arctangent cell's backtracking does not
+/// shorten the exponential cell's Newton steps, so the solve takes fewer
+/// iterations; pseudo-time steps per block likewise. Same roots.
+#[test]
+fn block_steps() {
+    let want = [0.0, 100f64.ln()];
+    let mut iters = BTreeMap::new();
+    for case in ["newton_global", "newton_block", "ptc_block"] {
+        let (run, lp) = run_case("block_steps", case);
+        assert!(close(&at_end(&run, &lp, "Pair.z"), &want, 1e-11), "{case}");
+        let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+            unreachable!()
+        };
+        iters.insert(case, *iterations);
+    }
+    assert_eq!(iters["newton_global"], 11);
+    assert_eq!(iters["newton_block"], 6);
+    assert_eq!(iters["ptc_block"], 70);
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).

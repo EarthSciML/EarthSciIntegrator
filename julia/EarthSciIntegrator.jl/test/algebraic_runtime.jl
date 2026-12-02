@@ -203,6 +203,19 @@ end
         @test _solve_record(run).active["Box.z"][1] == [1]
         @test _solve_record(run).active["Box.z"][2] == [0]
     end
+    @testset "block_steps: step control per block (D172)" begin
+        # The arctangent cell's backtracking does not shorten the exponential
+        # cell's Newton steps under step_scope block; same roots.
+        iters = Dict{String, Int}()
+        for case in ("newton_global", "newton_block", "ptc_block")
+            run, pp = _run_case("block_steps", case)
+            @test isapprox(_end(run, pp, "Pair.z"), [0.0, log(100.0)]; atol = 1.0e-11)
+            iters[case] = _solve_record(run).iterations
+        end
+        @test iters["newton_global"] == 11
+        @test iters["newton_block"] == 6
+        @test iters["ptc_block"] == 70
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

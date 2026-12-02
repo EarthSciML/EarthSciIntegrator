@@ -939,6 +939,7 @@ function resolve_method(ctx, meth::AbstractDict, op)
     nm isa AbstractDict && (out["converged"]["norm"] = l1_by_norm(ctx.model, String(c["rel_change"]), String(nm["l1_by"])))
     out["maxiter"] = get(meth, "maxiter", 100)
     haskey(meth, "scale") && (out["scale"] = Dict{String, Any}(String(k) => v for (k, v) in meth["scale"]))
+    haskey(meth, "step_scope") && (out["step_scope"] = String(meth["step_scope"]))
     haskey(meth, "recover") && (out["recover"] = Any[resolve_recover(a) for a in meth["recover"]])
     return out
 end
