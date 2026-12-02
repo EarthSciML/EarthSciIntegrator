@@ -225,7 +225,7 @@ end
 
 """A solve method as the resolved plan gives it (spec/plan.md §7.1)."""
 struct SolveMethod
-    kind::Symbol                     # :newton, :picard, :ptc
+    kind::Symbol                     # :newton, :picard, :ptc, :relax
     dt0::Float64
     growth::Float64
     linesearch::Symbol
@@ -241,6 +241,8 @@ struct SolveMethod
     inexact::Bool                    # newton.inexact: Newton–Krylov with Eisenstat–Walker forcing (D126)
     gmres::Any                       # linsolve gmres (D136): (precond, restart, rtol, maxiter), 0 for the defaults; else nothing
     per_block::Bool                  # step_scope block (D172): each block of the linsolve takes its own line search or pseudo-time step
+    relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
+    accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -260,7 +262,7 @@ function _gmres_options(ls)
 end
 
 function SolveMethod(m::AbstractDict, id)
-    kind = haskey(m, "ptc") ? :ptc : haskey(m, "picard") ? :picard : :newton
+    kind = haskey(m, "ptc") ? :ptc : haskey(m, "relax") ? :relax : haskey(m, "picard") ? :picard : :newton
     conv = get(m, "converged", Dict{String, Any}("residual" => 1.0e-10))
     # The frozen observeds, in the frozen documents' order (spec/plan.md §6.5):
     # picard's freeze list, then the rel_change observed if not among them.
@@ -283,7 +285,12 @@ function SolveMethod(m::AbstractDict, id)
         Float64(get(conv, "tol", 0.0)), _rel_norm(get(conv, "norm", "l2")), Int(get(m, "maxiter", 100)), collect(Any, get(m, "recover", Any[])), pivot, block,
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
-        get(m, "step_scope", "global") == "block"
+        get(m, "step_scope", "global") == "block",
+        haskey(m, "relax") ? Dict{String, Dict{String, String}}(
+            part => Dict{String, String}(String(z) => String(o) for (z, o) in get(m["relax"], part, Dict{String, Any}()))
+            for part in ("capacity", "measure", "snap", "stop")
+        ) : nothing,
+        get(m, "on_maxiter", "fail") == "accept"
     )
 end
 
@@ -316,7 +323,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block
+        m.per_block, nothing, false
     )
 end
 
@@ -380,7 +387,11 @@ struct SolveBlocks
 end
 function SolveBlocks(info::AlgebraicInfo, m::SolveMethod)
     nz = length(info.dofs)
-    blocks = if m.block
+    blocks = if m.kind === :relax
+        # relax stops block by block (§15.9): the plan's blocks, else one
+        # block of every unknown.
+        info.blocks === nothing ? [collect(1:nz)] : info.blocks
+    elseif m.block
         info.blocks === nothing && throw(
             UnsupportedError("solve: a block linsolve, but the operator's plan entry gives no block structure (spec/plan.md §5.4)")
         )
@@ -734,9 +745,9 @@ end
 
 """The frozen documents of `info`, which a picard method or `converged.rel_change` needs (spec/plan.md §6.5)."""
 function _frozen(info::AlgebraicInfo, m::SolveMethod)
-    (m.kind === :picard || m.relchange > 0) || return nothing
+    (m.kind === :picard || m.kind === :relax || m.relchange > 0) || return nothing
     F = info.frozen
-    F === nothing && throw(ConfigError("solve: a picard method or converged.rel_change needs the operator's frozen documents (spec/plan.md §6.5), which the plan does not have"))
+    F === nothing && throw(ConfigError("solve: a picard or relax method or converged.rel_change needs the operator's frozen documents (spec/plan.md §6.5), which the plan does not have"))
     m.kind === :picard && F.jac === nothing &&
         throw(ConfigError("solve: a picard method needs the operator's frozen Jacobian document (spec/plan.md §6.5), which the plan does not have"))
     return F
@@ -768,6 +779,7 @@ from the previous iterate, so the starting iterate cannot meet it.
 function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[])
     dofs = info.dofs
     F = _frozen(info, m)
+    m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
     # convergence test on the unscaled one.
     G(z) = residual_at(ops, dofs, u, z, p, t) .* d
@@ -901,6 +913,107 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
 end
 
 """
+Per DOF of `info`, the frozen observed and element a `relax` part names for
+its unknown (§15.9), `nothing` where the part names none.
+"""
+function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
+    first = Dict{String, Int}()
+    for (i, z) in enumerate(info.names)
+        haskey(first, z) || (first[z] = i)
+    end
+    out = Union{Nothing, Tuple{Int, Int}}[]
+    for (i, z) in enumerate(info.names)
+        o = get(part, z, nothing)
+        if o === nothing
+            push!(out, nothing)
+            continue
+        end
+        k = findfirst(==(o), F.names)
+        k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
+        push!(out, (k, sizes[k] == 1 ? 1 : i - first[z] + 1))
+    end
+    return out
+end
+
+"""
+One `relax` attempt (spec/methods.md §15.9, D173): MOSAIC's mesa_ptc. Every
+pass evaluates the rate G and the relax observeds at the iterate, sets the
+snapped elements to their lower bound, stops the blocks whose stop observed is
+nonzero or whose measure is within `converged.residual`, and steps each
+element of the others by a fraction of its capacity, the fraction adapted
+from the measure's last two values.
+"""
+function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod, l, h)
+    dofs = info.dofs
+    nz = length(z0)
+    z = _proj(z0, l, h)
+    vals = frozen_values(F, _with_z(u, dofs, z), p, t)
+    sizes = length.(vals)
+    cap = _relax_slots(info, F, m.relax["capacity"], sizes)
+    meas = _relax_slots(info, F, m.relax["measure"], sizes)
+    snap = _relax_slots(info, F, m.relax["snap"], sizes)
+    stop = _relax_slots(info, F, m.relax["stop"], sizes)
+    at(v, s) = s === nothing ? nothing : v[s[1]][s[2]]
+    tol = isfinite(m.tol) ? m.tol : 0.0
+    B = SolveBlocks(info, m)
+    stopped = falses(length(B.blocks))
+    φold = zeros(nz)
+    aold = zeros(nz)
+    for k in 1:m.maxiter
+        k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
+        g = residual_at(ops, dofs, u, z, p, t)
+        # The rate: G, zero where it points out of the box at a bound.
+        rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
+        φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
+        (all(isfinite, rate) && all(isfinite, φ)) || return z, false, k
+        snapped = false
+        for i in 1:nz
+            stopped[B.of[i][1]] && continue
+            v = at(vals, snap[i])
+            if v !== nothing && v != 0 && z[i] > l[i]
+                z[i] = l[i]
+                rate[i] = 0.0
+                φ[i] = 0.0
+                snapped = true
+            end
+        end
+        # The capacity and stop observeds at the snapped iterate.
+        snapped && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
+        for (b, blk) in enumerate(B.blocks)
+            stopped[b] && continue
+            halt = any(i -> (v = at(vals, stop[i]); v !== nothing && v != 0), blk)
+            (halt || all(i -> abs(φ[i]) <= tol, blk)) && (stopped[b] = true)
+        end
+        all(stopped) && return z, true, k
+        for i in 1:nz
+            stopped[B.of[i][1]] && continue
+            # The step fraction from the measure's last two values.
+            ph = φ[i]
+            bar = (k > 1 && ph * φold[i] > 0) ? (abs(ph) - abs(φold[i])) / aold[i] : 0.0
+            α = bar < 0 ? min(3.0 * exp(max(bar, -10.0)) * abs(ph), 0.9) :
+                bar > 0 ? min(abs(ph), 0.5) : min(abs(ph) / 3.0, 0.5)
+            φold[i] = ph
+            aold[i] = α
+            fi = rate[i]
+            c = at(vals, cap[i])
+            step = if fi > 0
+                τ = c / fi
+                τ == 0 ? 0.0 : α * τ * fi
+            elseif fi < 0
+                τp = -c / fi
+                τd = -(z[i] - l[i]) / fi
+                (τp == 0 ? α * τd : α * min(τp, τd)) * fi
+            else
+                0.0
+            end
+            isfinite(step) || return z, false, k
+            z[i] = min(max(z[i] + step, l[i]), h[i])
+        end
+    end
+    return z, m.accept, m.maxiter
+end
+
+"""
     run_solve(ops, info, u, p, t, m, warm, initial, pnames) -> SolveOutcome
 
 A solve with its `recover` ladder (§15.7) and, at convergence, the active set
@@ -962,7 +1075,17 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
         end
     end
     lower, upper, degenerate = Int[], Int[], Int[]
-    if ok
+    if ok && m.kind === :relax
+        # A relax iterate is not moved: its active set is the elements at a
+        # bound, none degenerate (§15.9).
+        for i in eachindex(z)
+            if isfinite(l[i]) && z[i] <= l[i]
+                push!(lower, i)
+            elseif isfinite(h[i]) && z[i] >= h[i]
+                push!(upper, i)
+            end
+        end
+    elseif ok
         g = residual_at(ops, info.dofs, u, z, pp, t)
         ε = isfinite(m.tol) ? m.tol : 0.0
         for i in eachindex(z)

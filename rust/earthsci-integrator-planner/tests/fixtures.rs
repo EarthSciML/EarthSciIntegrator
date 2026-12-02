@@ -73,6 +73,8 @@ const CASES: &[(&str, &str)] = &[
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),
+    ("box_relax", "relax"),
+    ("box_relax", "relax_accept"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
     ("guess_start", "newton"),

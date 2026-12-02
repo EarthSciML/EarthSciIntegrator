@@ -895,6 +895,121 @@ pub fn check_schedule(
             }
         }
     }
+    check_relax(&nodes, ops, info, has_adjoint)
+}
+
+/// The parts of a `relax` method that name observeds (spec/methods.md §15.9,
+/// D173), in the frozen documents' order.
+pub const RELAX_PARTS: [&str; 4] = ["capacity", "measure", "snap", "stop"];
+
+/// Rules 2, 16 and 18 on `relax` (D173): its maps take unknowns of its solve
+/// node to observeds, scalar or of the unknown's shape, and `capacity` names
+/// every unknown; `relax` is a solve node's method, takes no `scale`,
+/// `step_scope` or `converged.rel_change`, and no `adjoint`; `on_maxiter`
+/// `accept` is relax's alone.
+fn check_relax(
+    nodes: &[&Node],
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+    has_adjoint: bool,
+) -> Result<()> {
+    for n in nodes {
+        for (meth, key) in node_methods(n) {
+            let at_m = n.key_ptr(key);
+            let relax = meth.get("relax");
+            if meth.get("on_maxiter").and_then(Value::as_str) == Some("accept") && relax.is_none() {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&at_m, "on_maxiter"),
+                    format!("on_maxiter accept keeps an unconverged iterate, which only a relax method allows; node {} (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            let Some(rx) = relax else { continue };
+            let at_r = ptr(&at_m, "relax");
+            if !matches!(n.kind, Kind::Solve) {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    at_r,
+                    format!("relax is a solve node's method; node {} is a coupled node's initialize (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            for k in ["scale", "step_scope"] {
+                if meth.get(k).is_some() {
+                    return Err(refuse(
+                        codes::SOLVE_RELAX_INVALID,
+                        ptr(&at_m, k),
+                        format!("relax takes no {k}; its steps are fractions of its capacity (spec/methods.md §15.9, D173)"),
+                    ));
+                }
+            }
+            if meth
+                .get("converged")
+                .and_then(|c| c.get("rel_change"))
+                .is_some()
+            {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&ptr(&at_m, "converged"), "rel_change"),
+                    "relax converges on its measure, converged.residual (spec/methods.md §15.9, D173)",
+                ));
+            }
+            let zs = node_unknowns(n, ops, info);
+            for part in RELAX_PARTS {
+                let Some(mp) = rx.get(part).and_then(Value::as_object) else {
+                    continue;
+                };
+                let mut keys: Vec<&String> = mp.keys().collect();
+                keys.sort();
+                for z in keys {
+                    let at = ptr(&ptr(&at_r, part), z);
+                    if !info.is_name(z) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax {part} key {z} is not a name of the flattened model"),
+                        ));
+                    }
+                    if !zs.contains(z) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!("relax {part} key {z} is not an unknown of node {}", n.id()),
+                        ));
+                    }
+                    let v = mp[z].as_str().unwrap_or_default();
+                    need_observed(info, v, at.clone(), &format!("the relax {part} of {z}"))?;
+                    let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                    if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("the relax {part} {v} of {z} has the shape {sh:?}, neither scalar nor {z}'s"),
+                        ));
+                    }
+                }
+            }
+            let cap = rx.get("capacity").and_then(Value::as_object);
+            let mut sorted: Vec<&String> = zs.iter().collect();
+            sorted.sort();
+            if let Some(z) = sorted
+                .into_iter()
+                .find(|z| !cap.is_some_and(|c| c.contains_key(z.as_str())))
+            {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&at_r, "capacity"),
+                    format!("relax capacity names no observed for the unknown {z} of node {} (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            if has_adjoint {
+                return Err(refuse(
+                    codes::UNSUPPORTED_RELAX_ADJOINT,
+                    at_r,
+                    format!("solve node {} relaxes, and the run has an adjoint; a relax iterate need not solve the residual, so the implicit-function adjoint does not apply (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1461,6 +1576,8 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
     let mut out = Map::new();
     if let Some(p) = meth.get("ptc") {
         out.insert("ptc".into(), resolve_ptc(p));
+    } else if let Some(r) = meth.get("relax") {
+        out.insert("relax".into(), r.clone());
     } else if let Some(p) = meth.get("picard") {
         out.insert("picard".into(), json!({"freeze": p["freeze"]}));
     } else {
@@ -1470,7 +1587,7 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
         );
     }
     out.insert("linsolve".into(), linsolve);
-    if meth.get("ptc").is_none() {
+    if meth.get("ptc").is_none() && meth.get("relax").is_none() {
         out.insert(
             "linesearch".into(),
             meth.get("linesearch")
@@ -1493,6 +1610,9 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
     }
     if let Some(s) = meth.get("step_scope") {
         out.insert("step_scope".into(), s.clone());
+    }
+    if let Some(s) = meth.get("on_maxiter") {
+        out.insert("on_maxiter".into(), s.clone());
     }
     if let Some(r) = meth.get("recover").and_then(Value::as_array) {
         out.insert(
@@ -1570,8 +1690,9 @@ pub fn bounds_json(info: &ModelInfo, op: &Operator) -> Option<Value> {
 /// first occurrence: picard's freeze (in written order), the rel_change
 /// observed, the observeds its method's scale names (keys in code-point
 /// order), and the observeds its unknowns' bounds name (unknowns in
-/// code-point order, lb before ub); and how many of the first are picard's
-/// freeze.
+/// code-point order, lb before ub), then a relax method's observeds
+/// (capacity, measure, snap, stop, keys in code-point order; D173); and how
+/// many of the first are picard's freeze.
 pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
     let meth = match &n.kind {
         Kind::Solve => n.value.get("method"),
@@ -1627,6 +1748,22 @@ pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
             for b in [bound_name(&v.lb), bound_name(&v.ub)].into_iter().flatten() {
                 if info.is_observed(&b) {
                     add(&b);
+                }
+            }
+        }
+    }
+    // A relax method's observeds (D173): capacity, measure, snap, stop,
+    // each's keys in code-point order.
+    if let Some(rx) = meth.get("relax") {
+        for part in RELAX_PARTS {
+            let Some(mp) = rx.get(part).and_then(Value::as_object) else {
+                continue;
+            };
+            let mut keys: Vec<&String> = mp.keys().collect();
+            keys.sort();
+            for z in keys {
+                if let Some(v) = mp[z].as_str() {
+                    add(v);
                 }
             }
         }

@@ -311,6 +311,38 @@ pub enum MethodKind {
     Ptc,
     /// Newton's iteration on the frozen Jacobian (§15.5).
     Picard,
+    /// Explicit relaxation by per-unknown steps (§15.9, D173).
+    Relax,
+}
+
+/// A `relax` method's observeds (§15.9, D173): per part, unknown to observed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RelaxOpts {
+    pub capacity: BTreeMap<String, String>,
+    pub measure: BTreeMap<String, String>,
+    pub snap: BTreeMap<String, String>,
+    pub stop: BTreeMap<String, String>,
+}
+
+impl RelaxOpts {
+    fn parse(r: &Value) -> RelaxOpts {
+        let part = |k: &str| -> BTreeMap<String, String> {
+            r.get(k)
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(z, v)| v.as_str().map(|v| (z.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        RelaxOpts {
+            capacity: part("capacity"),
+            measure: part("measure"),
+            snap: part("snap"),
+            stop: part("stop"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,6 +393,11 @@ pub struct SolveMethod {
     /// `step_scope` `block` (D172): each block of the linsolve takes its own
     /// line search or pseudo-time step.
     pub per_block: bool,
+    /// `relax`'s observeds (D173).
+    pub relax: Option<RelaxOpts>,
+    /// `on_maxiter` `accept` (D173): an attempt that reaches `maxiter`
+    /// keeps its last iterate.
+    pub accept: bool,
 }
 
 /// A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136):
@@ -719,6 +756,8 @@ impl SolveMethod {
         Ok(SolveMethod {
             kind: if ptc.is_some() {
                 MethodKind::Ptc
+            } else if m.get("relax").is_some() {
+                MethodKind::Relax
             } else if m.get("picard").is_some() {
                 MethodKind::Picard
             } else {
@@ -771,6 +810,8 @@ impl SolveMethod {
                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             per_block: m.get("step_scope").and_then(Value::as_str) == Some("block"),
+            relax: m.get("relax").map(RelaxOpts::parse),
+            accept: m.get("on_maxiter").and_then(Value::as_str) == Some("accept"),
         })
     }
 
@@ -794,6 +835,8 @@ impl SolveMethod {
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
             inexact: mm["newton"]["inexact"].as_bool().unwrap_or(false),
+            relax: None,
+            accept: false,
             ..self.clone()
         }
     }
@@ -816,6 +859,8 @@ impl SolveMethod {
             inexact: false,
             gmres: None,
             per_block: false,
+            relax: None,
+            accept: false,
         }
     }
 }
@@ -910,12 +955,22 @@ fn ninf(v: &[f64]) -> f64 {
 struct Blocks<'a> {
     blocks: std::borrow::Cow<'a, [Vec<usize>]>,
     of: Vec<(usize, usize)>,
+    /// The unknown variable of each position (a relax method's observeds
+    /// are named per unknown).
+    names: &'a [String],
 }
 
 impl<'a> Blocks<'a> {
     fn new(info: &'a AlgebraicInfo, m: &SolveMethod) -> Result<Blocks<'a>, Error> {
         let nz = info.dofs.len();
-        let blocks: std::borrow::Cow<'a, [Vec<usize>]> = if m.block {
+        let blocks: std::borrow::Cow<'a, [Vec<usize>]> = if m.kind == MethodKind::Relax {
+            // relax stops block by block (§15.9): the plan's blocks, else
+            // one block of every unknown.
+            match &info.blocks {
+                Some(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+                None => std::borrow::Cow::Owned(vec![(0..nz).collect()]),
+            }
+        } else if m.block {
             match &info.blocks {
                 Some(b) => std::borrow::Cow::Borrowed(b.as_slice()),
                 None => {
@@ -938,7 +993,11 @@ impl<'a> Blocks<'a> {
                 "solve: the plan's blocks do not cover every unknown".into(),
             ));
         }
-        Ok(Blocks { blocks, of })
+        Ok(Blocks {
+            blocks,
+            of,
+            names: &info.names,
+        })
     }
 }
 
@@ -1157,12 +1216,12 @@ fn frozen_of<'a>(
     info: &'a AlgebraicInfo,
     m: &SolveMethod,
 ) -> Result<Option<&'a dyn FrozenEval>, Error> {
-    if m.kind != MethodKind::Picard && m.rel_change.is_none() {
+    if m.kind != MethodKind::Picard && m.kind != MethodKind::Relax && m.rel_change.is_none() {
         return Ok(None);
     }
     let Some(Frozen(f)) = &info.frozen else {
         return Err(Error::Config(
-            "solve: a picard method or converged.rel_change needs the operator's frozen documents (spec/plan.md §6.5), which the plan does not have".into(),
+            "solve: a picard or relax method or converged.rel_change needs the operator's frozen documents (spec/plan.md §6.5), which the plan does not have".into(),
         ));
     };
     if m.kind == MethodKind::Picard && !f.has_jacobian() {
@@ -1212,6 +1271,9 @@ fn attempt<T: Scalar>(
     frelax: &[(usize, f64)],
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
+    if m.kind == MethodKind::Relax {
+        return relax_attempt(r, fz, bl, z0, p, m, l, h);
+    }
     // The iteration works on the scaled residual D·G (§15.1, D125); the
     // convergence test on the unscaled one.
     let gs = |z: &[f64], p: &[f64]| -> Vec<f64> {
@@ -1354,10 +1416,11 @@ fn attempt<T: Scalar>(
                         m.growth.min(go[k] / gn[k])
                     };
                 }
-                (z, g, rr, n) = (znew, gnew, rnew, nnew);
+                (z, g, rr) = (znew, gnew, rnew);
             }
-            MethodKind::Newton | MethodKind::Picard => {
-                // The generalized Jacobian of R (§15.3).
+            MethodKind::Newton | MethodKind::Picard | MethodKind::Relax => {
+                // The generalized Jacobian of R (§15.3); relax returned
+                // above.
                 let held: Vec<bool> = (0..nz)
                     .map(|i| z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i])
                     .collect();
@@ -1457,6 +1520,173 @@ fn attempt<T: Scalar>(
     Ok((z, false, m.maxiter))
 }
 
+/// Per DOF, the frozen observed and element a `relax` part names for its
+/// unknown (§15.9), `None` where the part names none.
+fn relax_slots(
+    unknowns: &[String],
+    names: &[String],
+    part: &BTreeMap<String, String>,
+    sizes: &[usize],
+) -> Result<Vec<Option<(usize, usize)>>, Error> {
+    let mut out = Vec::with_capacity(unknowns.len());
+    let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, z) in unknowns.iter().enumerate() {
+        first.entry(z.as_str()).or_insert(i);
+    }
+    for (i, z) in unknowns.iter().enumerate() {
+        let Some(o) = part.get(z) else {
+            out.push(None);
+            continue;
+        };
+        let k = names.iter().position(|x| x == o).ok_or_else(|| {
+            Error::Config(format!(
+                "solve: the relax observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
+            ))
+        })?;
+        let e = if sizes[k] == 1 {
+            0
+        } else {
+            i - first[z.as_str()]
+        };
+        out.push(Some((k, e)));
+    }
+    Ok(out)
+}
+
+/// One `relax` attempt (spec/methods.md §15.9, D173): MOSAIC's mesa_ptc.
+/// Every pass evaluates the rate G and the relax observeds at the iterate,
+/// sets the snapped elements to their lower bound, stops the blocks whose
+/// stop observed is nonzero or whose measure is within `converged.residual`,
+/// and steps each element of the others by a fraction of its capacity, the
+/// fraction adapted from the measure's last two values.
+#[allow(clippy::too_many_arguments)]
+fn relax_attempt<T: Scalar>(
+    r: &Residual<'_, T>,
+    fz: Option<&dyn FrozenEval>,
+    bl: &Blocks<'_>,
+    z0: &[f64],
+    p: &[f64],
+    m: &SolveMethod,
+    l: &[f64],
+    h: &[f64],
+) -> Result<(Vec<f64>, bool, usize), Error> {
+    let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
+    let rx = m.relax.as_ref().expect("a relax method has its options");
+    let f = fz.expect("frozen_of gives a relax method its frozen documents");
+    let nz = z0.len();
+    let names = f.names();
+    let mut z = proj(z0, l, h);
+    let vals0 = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+    let sizes: Vec<usize> = vals0.iter().map(Vec::len).collect();
+    let cap = relax_slots(bl.names, names, &rx.capacity, &sizes)?;
+    let meas = relax_slots(bl.names, names, &rx.measure, &sizes)?;
+    let snap = relax_slots(bl.names, names, &rx.snap, &sizes)?;
+    let stop = relax_slots(bl.names, names, &rx.stop, &sizes)?;
+    let at = |vals: &[Vec<f64>], s: Option<(usize, usize)>| s.map(|(k, e)| vals[k][e]);
+    let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
+    let nb = bl.blocks.len();
+    let mut stopped = vec![false; nb];
+    let mut phi_old = vec![0.0f64; nz];
+    let mut a_old = vec![0.0f64; nz];
+    let mut vals = vals0;
+    for k in 1..=m.maxiter {
+        if k > 1 {
+            vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+        }
+        let g = r.g(&z, p);
+        // The rate: G, zero where it points out of the box at a bound.
+        let mut rate: Vec<f64> = (0..nz)
+            .map(|i| {
+                if (z[i] <= l[i] && g[i] < 0.0) || (z[i] >= h[i] && g[i] > 0.0) {
+                    0.0
+                } else {
+                    g[i]
+                }
+            })
+            .collect();
+        let mut phi: Vec<f64> = (0..nz)
+            .map(|i| at(&vals, meas[i]).unwrap_or(rate[i]))
+            .collect();
+        if !rate.iter().chain(&phi).all(|x| x.is_finite()) {
+            return Ok((z, false, k));
+        }
+        let mut snapped = false;
+        for i in 0..nz {
+            if !stopped[bl.of[i].0] && at(&vals, snap[i]).is_some_and(|v| v != 0.0) && z[i] > l[i] {
+                z[i] = l[i];
+                rate[i] = 0.0;
+                phi[i] = 0.0;
+                snapped = true;
+            }
+        }
+        // The capacity and stop observeds at the snapped iterate.
+        if snapped {
+            vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+        }
+        for (b, blk) in bl.blocks.iter().enumerate() {
+            if stopped[b] {
+                continue;
+            }
+            let halt = blk
+                .iter()
+                .any(|&i| at(&vals, stop[i]).is_some_and(|v| v != 0.0));
+            if halt || blk.iter().all(|&i| phi[i].abs() <= tol) {
+                stopped[b] = true;
+            }
+        }
+        if stopped.iter().all(|&x| x) {
+            return Ok((z, true, k));
+        }
+        for i in 0..nz {
+            if stopped[bl.of[i].0] {
+                continue;
+            }
+            // The step fraction from the measure's last two values.
+            let ph = phi[i];
+            let bar = if k > 1 && ph * phi_old[i] > 0.0 {
+                (ph.abs() - phi_old[i].abs()) / a_old[i]
+            } else {
+                0.0
+            };
+            let alpha = if bar < 0.0 {
+                (3.0 * bar.max(-10.0).exp() * ph.abs()).min(0.9)
+            } else if bar > 0.0 {
+                ph.abs().min(0.5)
+            } else {
+                (ph.abs() / 3.0).min(0.5)
+            };
+            phi_old[i] = ph;
+            a_old[i] = alpha;
+            let fi = rate[i];
+            let c = at(&vals, cap[i]).expect("capacity names every unknown");
+            let step = if fi > 0.0 {
+                let tau = c / fi;
+                if tau == 0.0 {
+                    0.0
+                } else {
+                    alpha * tau * fi
+                }
+            } else if fi < 0.0 {
+                let tau_p = -c / fi;
+                let tau_d = -(z[i] - l[i]) / fi;
+                let hs = if tau_p == 0.0 {
+                    alpha * tau_d
+                } else {
+                    alpha * tau_p.min(tau_d)
+                };
+                hs * fi
+            } else {
+                0.0
+            };
+            if !step.is_finite() {
+                return Ok((z, false, k));
+            }
+            z[i] = mid(l[i], z[i] + step, h[i]);
+        }
+    }
+    Ok((z, m.accept, m.maxiter))
+}
+
 /// A solve's lower and upper bounds and scales, per unknown DOF.
 type BoxScale = (Vec<f64>, Vec<f64>, Vec<f64>);
 
@@ -1536,7 +1766,17 @@ pub fn run_solve<T: Scalar>(
         }
     }
     let (mut lower, mut upper, mut degenerate) = (vec![], vec![], vec![]);
-    if ok {
+    if ok && m.kind == MethodKind::Relax {
+        // A relax iterate is not moved: its active set is the elements at a
+        // bound, none degenerate (§15.9).
+        for i in 0..z.len() {
+            if l[i].is_finite() && z[i] <= l[i] {
+                lower.push(i);
+            } else if h[i].is_finite() && z[i] >= h[i] {
+                upper.push(i);
+            }
+        }
+    } else if ok {
         let g = r.g(&z, &pp);
         let eps = if m.tol.is_finite() { m.tol } else { 0.0 };
         for i in 0..z.len() {
@@ -1661,7 +1901,11 @@ impl<'a> Blocks<'a> {
                 of[q] = (k, i);
             }
         }
-        Blocks { blocks, of }
+        Blocks {
+            blocks,
+            of,
+            names: &info.names,
+        }
     }
 }
 

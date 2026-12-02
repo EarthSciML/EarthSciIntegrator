@@ -216,6 +216,21 @@ end
         @test iters["newton_block"] == 6
         @test iters["ptc_block"] == 70
     end
+    @testset "box_relax: MOSAIC's relaxation (D173)" begin
+        # Cell 2 snaps to 0 on the first pass, cell 3 stops when its solid
+        # passes 98% of its total (pass 4), cell 1 when its measure is within
+        # 0.01 (pass 9). With 3 passes and on_maxiter accept the solve keeps
+        # the third pass's iterate.
+        run, pp = _run_case("box_relax", "relax")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.active["Salt.E"][1] == [1]
+        @test isempty(rec.active["Salt.E"][3])
+        run, pp = _run_case("box_relax", "relax_accept")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
+        @test _solve_record(run).iterations == 3
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

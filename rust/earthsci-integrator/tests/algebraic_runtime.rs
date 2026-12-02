@@ -255,6 +255,33 @@ fn block_steps() {
     assert_eq!(iters["ptc_block"], 70);
 }
 
+/// MOSAIC's relaxation (D173): cell 2 snaps to 0 on the first pass, cell 3
+/// stops when its solid passes 98% of its total (pass 4), cell 1 when its
+/// measure is within 0.01 (pass 9). With 3 passes and `on_maxiter`
+/// `accept` the solve keeps the third pass's iterate.
+#[test]
+fn box_relax() {
+    let (run, lp) = run_case("box_relax", "relax");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[6.0232220185800935, 0.0, 9.933], 1e-12), "{e:?}");
+    let TapeRecord::Solve {
+        iterations, active, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(active["Salt.E"].lower, vec![1]);
+    assert!(active["Salt.E"].degenerate.is_empty());
+    let (run, lp) = run_case("box_relax", "relax_accept");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[8.986666666666666, 0.0, 9.933], 1e-12), "{e:?}");
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 3);
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).

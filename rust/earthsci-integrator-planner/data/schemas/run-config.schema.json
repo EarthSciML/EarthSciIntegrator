@@ -436,6 +436,18 @@
             }
           }
         },
+        "relax": {
+          "description": "Explicit relaxation by per-unknown steps, MOSAIC's mesa_ptc (spec/methods.md §15.9, D173). Each map takes unknowns of the node to observeds, scalar or of the unknown's shape, evaluated at every iterate.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capacity"],
+          "properties": {
+            "capacity": {"description": "The amount each element's step is a fraction of: a growing element steps by a fraction of its capacity, a shrinking one by a fraction of the lesser of its capacity and its distance to the lower bound. Names every unknown of the node.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "measure": {"description": "The relative residual the step fraction adapts to and the convergence test reads; an unknown it does not name uses its rate.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "snap": {"description": "Where nonzero, the element is set to its lower bound at the start of the pass and takes no step.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "stop": {"description": "Where nonzero at any element of a block, the block stops iterating.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}}
+          }
+        },
         "linsolve": {"$ref": "#/$defs/linsolve"},
         "linesearch": {"enum": ["none", "backtracking", "strong_wolfe"]},
         "anderson": {"type": "integer", "minimum": 0},
@@ -466,6 +478,10 @@
         "step_scope": {
           "description": "The step control's scope: 'global' (default), one line search or pseudo-time step for every unknown; 'block', one per block of the node's linsolve (spec/methods.md §15.3, §15.4, D172).",
           "enum": ["global", "block"]
+        },
+        "on_maxiter": {
+          "description": "What reaching maxiter does: 'fail' (default), a failed attempt; 'accept', the last iterate is the solution (relax only; spec/methods.md §15.9, D173).",
+          "enum": ["fail", "accept"]
         },
         "recover": {
           "description": "Ladder tried in order when an attempt fails (§6.3).",
@@ -517,7 +533,8 @@
       "oneOf": [
         {"required": ["newton"]},
         {"required": ["picard"]},
-        {"required": ["ptc"]}
+        {"required": ["ptc"]},
+        {"required": ["relax"]}
       ]
     },
     "newtonOptions": {
