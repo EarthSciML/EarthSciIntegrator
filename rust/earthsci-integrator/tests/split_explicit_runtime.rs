@@ -759,6 +759,10 @@ fn planned_model_matches_the_hand_written_scheme() {
         .and_then(|p| p.write(&dir))
         .unwrap_or_else(|e| panic!("plan: {e}"));
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    assert!(!dir.join("derived/s.jacobian.esm").exists());
+    assert!(!dir.join("derived/fu.jacobian.esm").exists());
+    assert!(dir.join("derived/fp.jacobian.esm").is_file());
+    assert_eq!(lp.problem.operator("fu").unwrap().reads().unwrap().len(), 3);
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();

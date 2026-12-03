@@ -685,7 +685,11 @@ fn plan_read(
             },
         )?;
         trace(&format!("operator {name}: bands and structure"));
-        if !frozen_only.contains(name) {
+        let rhs_only = rc
+            .at("/schedule")
+            .and_then(|n| schedule::jacobian_use(n, name))
+            .is_some_and(|usage| usage.rhs_only(st.bands.iter().any(|b| op.writes.contains(&b.v))));
+        if !frozen_only.contains(name) && !rhs_only {
             jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
             trace(&format!("operator {name}: jacobian document"));
         }

@@ -691,6 +691,60 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
+/// Strongest derivative requirement of all advancing uses of a named operator.
+/// Frozen uses do not increase it. An ordinary leaf keeps its full interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JacobianUse {
+    RhsOnly,
+    ImplicitSplit,
+    Full,
+}
+
+/// Accepts either the written or resolved schedule (single names or lists).
+/// Only schedule edges are traversed, so other keys that name states or
+/// observeds cannot be mistaken for operator uses.
+pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
+    use JacobianUse::*;
+    let names = |v: Option<&Value>| crate::operators::strings(v).is_some_and(|ns| ns.contains(&op));
+    if ["leaf", "coupled", "solve"]
+        .iter()
+        .any(|k| names(node.get(k)))
+    {
+        return Some(Full);
+    }
+    if let Some(b) = node.get("split_explicit") {
+        if names(b.get("fast")) {
+            return Some(
+                if b.pointer("/fast_alg/forward_backward/vertical")
+                    .and_then(Value::as_str)
+                    == Some("explicit")
+                {
+                    RhsOnly
+                } else {
+                    ImplicitSplit
+                },
+            );
+        }
+        return names(b.get("slow")).then_some(RhsOnly);
+    }
+    if let Some(children) = node
+        .get("sequence")
+        .or_else(|| node.get("strang"))
+        .and_then(Value::as_array)
+    {
+        return children.iter().filter_map(|c| jacobian_use(c, op)).max();
+    }
+    node.get("subcycle")
+        .or_else(|| node.get("every"))
+        .and_then(|c| jacobian_use(c, op))
+}
+
+impl JacobianUse {
+    pub fn rhs_only(self, self_coupled: bool) -> bool {
+        self == Self::RhsOnly || (self == Self::ImplicitSplit && !self_coupled)
+    }
+}
+
 /// The operators a `split_explicit` node advances (D173), with their
 /// pointers: `slow`, then `fast`, each a name or a list in written order.
 pub fn split_ops(n: &Node) -> Vec<(String, String)> {
@@ -1891,5 +1945,23 @@ mod tests {
             }
         )
         .all(|t| on_fixed_boundary(t, 0.0, 0.3, 0.1)));
+    }
+}
+
+#[cfg(test)]
+mod split_derivative_tests {
+    use super::*;
+    #[test]
+    fn strongest_advancing_use_wins_across_nested_nodes() {
+        use JacobianUse::*;
+        let split = json!({"split_explicit":{"slow":"s","fast":["f","g"]}});
+        let explicit = json!({"split_explicit":{"slow":"g","fast":"h",
+            "fast_alg":{"forward_backward":{"vertical":"explicit"}}}});
+        let node = json!({"sequence":[split,{"subcycle":{"strang":[explicit,{"leaf":"f","frozen":["s"]}]}}]});
+        assert_eq!(jacobian_use(&node, "s"), Some(RhsOnly));
+        assert_eq!(jacobian_use(&node, "f"), Some(Full));
+        assert_eq!(jacobian_use(&node, "g"), Some(ImplicitSplit));
+        assert_eq!(jacobian_use(&node, "h"), Some(RhsOnly));
+        assert_eq!(jacobian_use(&node, "absent"), None);
     }
 }

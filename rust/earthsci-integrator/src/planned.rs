@@ -497,6 +497,8 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// Canonical columns read, including bands without an executable field.
+    reads: Vec<usize>,
     /// Its locality class (spec/plan.md §5.2).
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
@@ -725,12 +727,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.points.iter().map(|&(_, r, c)| (r, c)).collect()
     }
     fn reads(&self) -> Option<Vec<usize>> {
-        // The columns of the Jacobian's band points: the DOFs the right-hand
-        // side depends on.
-        let mut r: Vec<usize> = self.points.iter().map(|&(_, _, c)| c).collect();
-        r.sort_unstable();
-        r.dedup();
-        Some(r)
+        Some(self.reads.clone())
     }
     fn switches(&self) -> Vec<usize> {
         self.switching
@@ -1138,9 +1135,17 @@ fn load_plan_from<T: Scalar>(
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no {kind} document")))
         };
         let rhs_path = path_of(first)?;
-        // Only a frozen-only operator can omit its Jacobian. Older plans
-        // may still list a Jacobian for such an operator (D151).
-        let jac_path = if *role == Role::Frozen {
+        let usage = earthsci_integrator_planner::schedule::jacobian_use(&plan["schedule"], name);
+        let rhs_only = usage.is_some_and(|u| {
+            u.rhs_only(entry["structure"]["bands"].as_array().is_none_or(|bs| {
+                bs.iter().any(|b| {
+                    entry["writes"]
+                        .as_array()
+                        .is_none_or(|ws| ws.contains(&b["col"]))
+                })
+            }))
+        });
+        let jac_path = if *role == Role::Frozen || rhs_only {
             docs.get(&(name.clone(), "jacobian".to_string())).cloned()
         } else {
             Some(path_of("jacobian")?)
@@ -1681,17 +1686,13 @@ fn load_plan_from<T: Scalar>(
         };
         // An operator reference in a band's column index resolves against
         // the right-hand-side document's registry, the bands' source.
-        let band_ops = if jacobian.is_some() {
-            band_operators(
-                entry["structure"]["bands"]
-                    .as_array()
-                    .map_or(&[][..], Vec::as_slice),
-                || src.load(rhs_path),
-            )
-            .map_err(|e| refuse(name, rhs_path, e))?
-        } else {
-            OperatorRegistry::default()
-        };
+        let band_ops = band_operators(
+            entry["structure"]["bands"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice),
+            || src.load(rhs_path),
+        )
+        .map_err(|e| refuse(name, rhs_path, e))?;
         operators.push(Arc::new(build_operator(
             name,
             entry,
@@ -2610,27 +2611,44 @@ fn build_operator(
     rhs_writes.dedup();
     let writes: Vec<usize> = rhs_writes.iter().map(|&(j, _)| j).collect();
 
-    // The band points, scattered once (spec/plan.md §6.2); none without a
-    // Jacobian document (an operator run only frozen, D151).
+    // The reads come from the structural bands, including when the schedule
+    // evaluates only the RHS and the planner omits the derivative program.
     let mut points = Vec::new();
+    let mut read = vec![false; dofs.n];
     let bands = st["bands"]
         .as_array()
         .ok_or_else(|| bad("no bands".into()))?;
     for (k, b) in bands.iter().enumerate() {
-        let Some(jacobian) = &jacobian else { break };
-        let field = band_field(k + 1);
-        let (base, len) = jacobian
-            .prog
-            .block_range(&field)
-            .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
         let mut with_coef = b.clone();
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        let scatter = band_scatter(dofs, &en, band_ops, len, &field)
+        if let Some(jacobian) = &jacobian {
+            let field = band_field(k + 1);
+            let (base, len) = jacobian
+                .prog
+                .block_range(&field)
+                .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
+            let scatter = band_scatter(dofs, &en, band_ops, len, &field)
+                .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
+            for (off, r, c) in scatter {
+                read[c] = true;
+                points.push((base + off, r, c));
+            }
+        } else {
+            earthsci_integrator_planner::numeric::band_points(&en, band_ops, &mut |row, _, col| {
+                if let (Some(_), Some(c)) = (dofs.dof(&en.u, row), dofs.dof(&en.v, col)) {
+                    read[c] = true;
+                }
+            })
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        points.extend(scatter.into_iter().map(|(off, r, c)| (base + off, r, c)));
+        }
     }
+    let reads = read
+        .iter()
+        .enumerate()
+        .filter_map(|(c, &used)| used.then_some(c))
+        .collect();
 
     // The time-derivative document's fields (spec/plan.md §6.7): field
     // `J_k`'s cell `f` adds into its row variable's cell `f`.
@@ -2739,6 +2757,7 @@ fn build_operator(
         linear_in_u,
         writes,
         rhs_writes,
+        reads,
         rhs,
         jacobian,
         points,
