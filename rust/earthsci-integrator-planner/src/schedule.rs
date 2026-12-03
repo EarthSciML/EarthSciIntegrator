@@ -318,6 +318,95 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
+    check_increments(root, &[], cx)
+}
+
+/// Bindings are scoped to one invocation of the enclosing sequence.
+fn check_increments(n: &Node, earlier: &[Node], cx: &CheckContext) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let method_key = if matches!(n.kind, Kind::Solve) {
+        "method"
+    } else {
+        "initialize"
+    };
+    let recover = n
+        .value
+        .get(method_key)
+        .and_then(|method| method.get("recover"))
+        .and_then(Value::as_array);
+    for (i, binding) in n
+        .value
+        .get("uses_increment")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let at = ptr(&n.key_ptr("uses_increment"), i);
+        let from = binding["from"].as_str().expect("schema");
+        if !earlier.iter().any(|node| node.id() == from) {
+            return Err(refuse(
+                codes::INCREMENT_SOURCE_INVALID,
+                ptr(&at, "from"),
+                format!("{from} is not an earlier child of the same sequence"),
+            ));
+        }
+        let states = binding["states"].as_object().expect("schema");
+        for param in states.keys().collect::<BTreeSet<_>>() {
+            let at = ptr(&ptr(&at, "states"), param);
+            let state = states[param].as_str().expect("schema");
+            must_be_parameter(param, at.clone(), cx.info)?;
+            must_be_state(state, at.clone(), cx.info)?;
+            let node_dt = n.value.get("bind_dt").and_then(|d| d.get(param));
+            let operator_dt = match &n.kind {
+                Kind::Map => cx.maps[n.value["map"].as_str().expect("schema")]
+                    .get("bind_dt")
+                    .and_then(|d| d.get(param))
+                    .is_some(),
+                Kind::Leaf { ops, .. } => ops.iter().any(|o| {
+                    cx.ops[o]
+                        .bind_dt
+                        .as_ref()
+                        .and_then(|d| d.get(param))
+                        .is_some()
+                }),
+                _ => false,
+            };
+            if !seen.insert(param)
+                || node_dt.is_some()
+                || operator_dt
+                || cx.info.data_fed.contains_key(param)
+                || cx
+                    .info
+                    .array_shapes
+                    .get(param)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    != cx.info.shapes[state]
+            {
+                return Err(refuse(codes::INCREMENT_BINDING_INVALID, at,
+                    format!("increment {state} needs a parameter {param} with the same shape and no other binding in this node")));
+            }
+            if recover.into_iter().flatten().any(|action| {
+                action.get("scale_param").and_then(Value::as_str) == Some(param.as_str())
+            }) {
+                return Err(refuse(
+                    codes::INCREMENT_BINDING_INVALID,
+                    at,
+                    format!("recover cannot scale the increment-bound parameter {param}"),
+                ));
+            }
+        }
+    }
+    if let Kind::Sequence(children) = &n.kind {
+        for (i, child) in children.iter().enumerate() {
+            check_increments(child, &children[..i], cx)?;
+        }
+    } else {
+        for child in n.children() {
+            check_increments(child, &[], cx)?;
+        }
+    }
     Ok(())
 }
 
@@ -387,6 +476,19 @@ fn check_step_limits(cx: &CheckContext) -> Result<()> {
 /// (`coupled` with algebraic operators cannot occur: algebraic equations were
 /// refused at §4 step 6.)
 fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
+    if cx.rc.at("/adjoint").is_some() {
+        if let Some(n) = root
+            .preorder()
+            .into_iter()
+            .find(|n| n.value.contains_key("uses_increment"))
+        {
+            return Err(refuse(
+                codes::UNSUPPORTED_INCREMENT_ADJOINT,
+                n.key_ptr("uses_increment"),
+                "an adjoint through a step increment is not implemented",
+            ));
+        }
+    }
     for n in root.preorder() {
         match n.kind {
             Kind::Leaf { coupled: false, .. } => {
@@ -1474,13 +1576,20 @@ pub fn write(
 ) -> Result<Value> {
     // A resolved `solve` node, or a DAE's `initialize`, by node id
     // (spec/plan.md §7.1), resolved by the caller.
-    if matches!(n.kind, Kind::Solve) {
-        return algebraic.get(n.id()).cloned().ok_or_else(|| {
-            crate::error::PlanError::Internal(format!("solve node {} is not resolved", n.id()))
-        });
-    }
     let mut out = Map::new();
+    if matches!(n.kind, Kind::Solve) {
+        out = algebraic
+            .get(n.id())
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| {
+                crate::error::PlanError::Internal(format!("solve node {} is not resolved", n.id()))
+            })?;
+    }
     out.insert("id".into(), json!(n.id()));
+    if let Some(bindings) = n.value.get("uses_increment") {
+        out.insert("uses_increment".into(), bindings.clone());
+    }
     let dur = |v: &Value, at: String| duration(v, &at, info).map(|x| json!(x));
     match &n.kind {
         Kind::Leaf {
