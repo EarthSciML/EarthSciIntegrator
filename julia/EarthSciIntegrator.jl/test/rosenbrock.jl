@@ -32,6 +32,21 @@ using LinearAlgebra: I
         end
     end
 
+    @testset "block stage arithmetic keeps concrete element types" begin
+        m = EarthSciIntegrator.method_for(TABLEAUS["Rosenbrock23"])
+        op = EarthSciIntegrator.Photochemistry(205)
+        ctx = EarthSciIntegrator.RosenbrockContext(op, LinsolveSpec(:block_lu, true), EarthSciIntegrator.structure(op), true, Int[])
+        u = repeat([10.0, 5.0, 40.0]; inner = 205)
+        p = toy_problem("toy:photostationary_cells").p
+        ws = EarthSciIntegrator.new_workspace(m)
+        tol = EarthSciIntegrator.Tolerances(1.0e-5, fill(1.0e-8, length(u)))
+        step() = EarthSciIntegrator.rosenbrock_step(m, ctx, u, p, 130.0, 0.5, nothing, true, tol; workspace = ws)
+        step()
+        # The result owns its end state and FSAL vector. Allow space for those
+        # outputs and fixed overhead, while catching scalar boxing in the stages.
+        @test (@allocated step()) < 6 * sizeof(u) + 16384
+    end
+
     @testset "dense LU against LinearAlgebra" begin
         N = 7
         A = randn(rng, N, N)

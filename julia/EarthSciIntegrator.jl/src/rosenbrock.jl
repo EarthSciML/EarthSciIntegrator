@@ -174,7 +174,6 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     if !issuccess_lu(F)
         return (; singular = true, violation = false, nf, J, ft, F, U = nothing, fv = nothing, k = nothing, u1 = nothing)
     end
-    feval(x, τ) = (out = zeros(T, N); rhs!(ctx.ops, out, x, p, τ); out)
     violation = false
     if m.form === :rosenbrock23
         dtγ = h * m.d[1]
@@ -224,7 +223,8 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
         if m.reuse_f[i]
             fv[i] = fv[i - 1]
         else
-            fv[i] = feval(Ui, t + m.c[i] * h)
+            fv[i] = zeros(T, N)
+            rhs!(ctx.ops, fv[i], Ui, p, t + m.c[i] * h)
             nf += 1
         end
         r = copy(fv[i])
