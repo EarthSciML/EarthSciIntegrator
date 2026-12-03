@@ -329,6 +329,13 @@ end
         pp = EarthSciIntegrator.plan_problem(joinpath(dir, "plan"))
         @test pp.prob.p[findfirst(==("Decay.k"), pp.prob.pnames)] === 2.0
         rm(dir; recursive = true)
+        cache = Dict{Any, Any}()
+        serial = plan_problem(plandir; cache, threads = 1).prob.operators["decay"].rhs
+        parallel = plan_problem(plandir; cache, threads = 2).prob.operators["decay"].rhs
+        @test serial.threads == 1
+        @test parallel.threads == min(2, Threads.nthreads())
+        @test (serial.pool === parallel.pool) == (Threads.nthreads() == 1)
+        @test_throws ConfigError plan_problem(plandir; threads = 0)
         # Two callers holding workspaces at once get their own auxiliary
         # buffers, as well as their slot buffers.
         d = EarthSciIntegrator.plan_problem(plandir).prob.operators["decay"].rhs
