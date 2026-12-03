@@ -88,7 +88,15 @@ fn theta_selects_blocks_from_the_restricted_jacobian() {
     assert_eq!(blocks, Structure::BlockDiagonal { ncells: 4, n: 6 });
     assert_eq!(dense, Structure::Dense);
     assert_ne!(automatic.first().unwrap().1, automatic.last().unwrap().1);
-    assert_eq!(automatic, reference);
+    // Sparse substitution and dense LU use different elimination orders.
+    assert_eq!(automatic.len(), reference.len());
+    for ((t, u), (tr, ur)) in automatic.iter().zip(&reference) {
+        assert_eq!(t, tr);
+        assert_eq!(u.len(), ur.len());
+        for (value, expected) in u.iter().zip(ur) {
+            assert!((value - expected).abs() <= 8.0 * f64::EPSILON * expected.abs().max(1.0));
+        }
+    }
     assert_eq!(run("horizontal", Some("auto")).0, Structure::Dense);
 }
 

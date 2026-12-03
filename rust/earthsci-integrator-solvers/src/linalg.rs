@@ -1148,11 +1148,11 @@ mod tests {
         solver.set_reduction(std::sync::Arc::new(
             BlockReduction::from_pattern(n, edges).unwrap(),
         ));
-        for unsafe_pivot in [false, true, false] {
+        for diag in [5.0, 1e-12, 0.0, 5.0] {
             // Lane 1 needs an interchange after the pivot in row zero.
-            matrix[(n + 1) * lanes + 1] = if unsafe_pivot { 0.0 } else { 5.0 };
+            matrix[(n + 1) * lanes + 1] = diag;
             assert!(solver.factor(&matrix));
-            assert_eq!(solver.reduced, !unsafe_pivot);
+            assert_eq!(solver.reduced, diag == 5.0);
             for transpose in [false, true] {
                 let x: Vec<f64> = (1..=n * lanes).map(|i| i as f64).collect();
                 let mut b = vec![0.0; n * lanes];
