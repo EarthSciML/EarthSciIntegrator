@@ -343,8 +343,10 @@ end
 end
 
 @testset "file-backed checkpoint replay" begin
-    c = xcase("disk", "toy:van_der_pol/nonstiff", Dict("leaf" => "oscillator", "alg" => "RK4", "dt" => 0.1),
-        Dict("dt" => 0.25), [0.0, 1.0])
+    c = xcase(
+        "disk", "toy:van_der_pol/nonstiff", Dict("leaf" => "oscillator", "alg" => "RK4", "dt" => 0.1),
+        Dict("dt" => 0.25), [0.0, 1.0]
+    )
     run = forward!(build_case(c))
     original = run.checkpoints
     mktempdir() do dir
