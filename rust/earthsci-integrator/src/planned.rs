@@ -1819,13 +1819,17 @@ fn load_plan_from<T: Scalar>(
         };
         // An operator reference in a band's column index resolves against
         // the right-hand-side document's registry, the bands' source.
-        let band_ops = band_operators(
-            entry["structure"]["bands"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice),
-            || src.load(rhs_path),
-        )
-        .map_err(|e| refuse(name, rhs_path, e))?;
+        let band_ops = if jacobian.is_some() {
+            band_operators(
+                entry["structure"]["bands"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+                || src.load(rhs_path),
+            )
+            .map_err(|e| refuse(name, rhs_path, e))?
+        } else {
+            OperatorRegistry::default()
+        };
         operators.push(Arc::new(build_operator(
             name,
             entry,
@@ -2752,29 +2756,29 @@ fn build_operator(
         .as_array()
         .ok_or_else(|| bad("no bands".into()))?;
     for (k, b) in bands.iter().enumerate() {
+        let Some(jacobian) = &jacobian else {
+            // reads() is a may-read set. A band with no executable field can
+            // conservatively cover its source variable without expanding its
+            // stencil at every grid point.
+            if let Some(cells) = b["col"].as_str().and_then(|v| dofs.dofs_of(v)) {
+                read[cells].fill(true);
+            }
+            continue;
+        };
         let mut with_coef = b.clone();
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        if let Some(jacobian) = &jacobian {
-            let field = band_field(k + 1);
-            let (base, len) = jacobian
-                .prog
-                .block_range(&field)
-                .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
-            let scatter = band_scatter(dofs, &en, band_ops, len, &field)
-                .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-            for (off, r, c) in scatter {
-                read[c] = true;
-                points.push((base + off, r, c));
-            }
-        } else {
-            earthsci_integrator_planner::numeric::band_points(&en, band_ops, &mut |row, _, col| {
-                if let (Some(_), Some(c)) = (dofs.dof(&en.u, row), dofs.dof(&en.v, col)) {
-                    read[c] = true;
-                }
-            })
+        let field = band_field(k + 1);
+        let (base, len) = jacobian
+            .prog
+            .block_range(&field)
+            .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
+        let scatter = band_scatter(dofs, &en, band_ops, len, &field)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
+        for (off, r, c) in scatter {
+            read[c] = true;
+            points.push((base + off, r, c));
         }
     }
     let reads = read
