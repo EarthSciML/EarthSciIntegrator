@@ -94,6 +94,24 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         end
     end
 
+    @testset "initial conditions follow assigned fields to their data" begin
+        doc = toy_doc("data_decay_ic.esm")
+        m = doc["models"]["Decay"]
+        m["equations"][end]["rhs"] = "Decay.seed"
+        for (name, input) in (("pressure", "Decay.s"), ("seed", "Decay.pressure"))
+            m["variables"][name] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
+            rhs = Dict(
+                "op" => "faq", "args" => [input], "ranges" => Dict("i" => Dict("from" => "x")),
+                "output_idx" => ["i"], "expr" => Dict("op" => "index", "args" => [input, "i"])
+            )
+            push!(m["equations"], Dict("lhs" => name, "rhs" => rhs))
+        end
+        rc = decay_config(write_toy("data_ic_chain.esm", doc))
+        dir = plan_data_case("data.ic_chain", rc, tspan)
+        run, _ = build_plan_run(dir)
+        @test run.u0 == [1.0, 1.25, 1.5]
+    end
+
     @testset "a mapped guess reads data at the start of the run" begin
         fixture = joinpath(REPO, "tests", "conformance", "plans", "fixtures", "guess_start")
         doc = JSON.parsefile(joinpath(fixture, "model.esm"))

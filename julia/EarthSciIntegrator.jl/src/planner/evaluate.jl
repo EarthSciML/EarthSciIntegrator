@@ -209,10 +209,16 @@ function default_array(flat::EarthSciAST.FlattenedSystem, n::AbstractString)
     return reshape(a, dims)
 end
 
-"""Whether an `ic` equation of `flat` reads one of the names `fed`, directly or through observed definitions."""
+"""Whether an `ic` equation reads a fed parameter directly or through explicit assignments."""
 function ic_reads(flat::EarthSciAST.FlattenedSystem, fed)
-    isempty(fed) && return false
-    defs = observed_definitions(flat)
+    (isempty(fed) || isempty(flat.field_ics)) && return false
+    # Derived documents can declare an assigned field as an unknown until
+    # EarthSciAST builds the program. Follow its equation in either case.
+    defs = Dict{String, Vector{ASTExpr}}()
+    for eq in flat.equations
+        n = defined_name(eq.lhs)
+        n === nothing || push!(get!(defs, n, ASTExpr[]), eq.rhs)
+    end
     seen = Set{String}()
     stack = String[]
     for (_, e) in flat.field_ics
