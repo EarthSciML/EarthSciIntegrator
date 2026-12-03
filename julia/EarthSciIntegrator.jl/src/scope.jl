@@ -1088,7 +1088,8 @@ function scoped_forward(
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
             # step attempt adds, in attempt order (§6.2).
-            cr = ul.tol === nothing ? nothing : ul.tol.cells
+            # Unit leaves have heterogeneous operator types, but a cell signal always has this layout.
+            cr = (ul.tol === nothing ? nothing : ul.tol.cells)::Union{Nothing, CellRatios}
             if cr !== nothing
                 for (kk, c) in enumerate(cells)
                     cr.acc[kk] = s.signal[c]
