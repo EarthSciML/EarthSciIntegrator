@@ -325,6 +325,9 @@ pub struct RelaxOpts {
     pub measure: BTreeMap<String, String>,
     pub snap: BTreeMap<String, String>,
     pub stop: BTreeMap<String, String>,
+    /// D174: each unknown's 1-based positions of the `group` index sets in
+    /// its shape (the plan's `group_dims`); empty without `group`.
+    pub group_dims: BTreeMap<String, Vec<usize>>,
 }
 
 impl RelaxOpts {
@@ -344,8 +347,72 @@ impl RelaxOpts {
             measure: part("measure"),
             snap: part("snap"),
             stop: part("stop"),
+            group_dims: r
+                .get("group_dims")
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .map(|(z, v)| {
+                            let d = v
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_u64)
+                                .map(|x| x as usize)
+                                .collect();
+                            (z.clone(), d)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
+}
+
+/// The blocks of a `relax` method with `group` (spec/methods.md §15.9,
+/// D174): the elements of every unknown that share their indices on the
+/// group's sets, one block per combination, in order of first appearance
+/// over the unknowns' positions. An unknown's elements are laid out first
+/// index fastest.
+fn relax_groups(
+    info: &AlgebraicInfo,
+    dims: &BTreeMap<String, Vec<usize>>,
+) -> Result<Vec<Vec<usize>>, Error> {
+    let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, z) in info.names.iter().enumerate() {
+        first.entry(z.as_str()).or_insert(i);
+    }
+    let mut key_of: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    for (i, z) in info.names.iter().enumerate() {
+        let d = dims.get(z).ok_or_else(|| {
+            Error::Config(format!(
+                "solve: relax group_dims gives no positions for the unknown {z}"
+            ))
+        })?;
+        let ext = info.extents.get(z).cloned().unwrap_or_default();
+        let mut rem = i - first[z.as_str()];
+        let mut idx = Vec::with_capacity(ext.len());
+        for &e in &ext {
+            idx.push(rem % e.max(1));
+            rem /= e.max(1);
+        }
+        let mut key = Vec::with_capacity(d.len());
+        for &p in d {
+            let v = idx.get(p.wrapping_sub(1)).copied().ok_or_else(|| {
+                Error::Config(format!(
+                    "solve: relax group_dims position {p} is outside the shape of {z}"
+                ))
+            })?;
+            key.push(v);
+        }
+        let b = *key_of.entry(key).or_insert_with(|| {
+            blocks.push(Vec::new());
+            blocks.len() - 1
+        });
+        blocks[b].push(i);
+    }
+    Ok(blocks)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -966,7 +1033,11 @@ struct Blocks<'a> {
 impl<'a> Blocks<'a> {
     fn new(info: &'a AlgebraicInfo, m: &SolveMethod) -> Result<Blocks<'a>, Error> {
         let nz = info.dofs.len();
-        let blocks: std::borrow::Cow<'a, [Vec<usize>]> = if m.kind == MethodKind::Relax {
+        let groups = m.relax.as_ref().filter(|r| !r.group_dims.is_empty());
+        let blocks: std::borrow::Cow<'a, [Vec<usize>]> = if let Some(r) = groups {
+            // relax with group (D174): the groups of the named index sets.
+            std::borrow::Cow::Owned(relax_groups(info, &r.group_dims)?)
+        } else if m.kind == MethodKind::Relax {
             // relax stops block by block (§15.9): the plan's blocks, else
             // one block of every unknown.
             match &info.blocks {

@@ -846,6 +846,21 @@ function check_relax(ctx, nodes)
                 )
             end
         end
+        # D174: the groups' index sets, each in every unknown's shape.
+        seen = Set{String}()
+        for (i, x) in enumerate(get(rx, "group", Any[]))
+            at = nptr(n, key, "relax", "group", string(i - 1))
+            x = String(x)
+            haskey(m.sizes, x) || refuse("name_unresolved", at, "relax group $x is not an index set of the model")
+            x in seen && refuse("solve_relax_invalid", at, "relax group names the index set $x twice (spec/methods.md §15.9, D174)")
+            push!(seen, x)
+            for z in sort(zs)
+                x in get(m.shapes, z, String[]) || refuse(
+                    "solve_relax_invalid", at,
+                    "relax group $x is not in the shape of the unknown $z of node $(n.id) (spec/methods.md §15.9, D174)"
+                )
+            end
+        end
         cap = get(rx, "capacity", Dict{String, Any}())
         for z in sort(zs)
             haskey(cap, z) || refuse(
@@ -994,8 +1009,9 @@ function resolve_method(ctx, meth::AbstractDict, op)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
     elseif haskey(meth, "relax")
         out["relax"] = Dict{String, Any}(
-            String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"]
+            String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"] if k != "group"
         )
+        haskey(meth["relax"], "group") && (out["relax"]["group"] = Any[String(x) for x in meth["relax"]["group"]])
     elseif haskey(meth, "picard")
         out["picard"] = Dict{String, Any}("freeze" => Any[meth["picard"]["freeze"]...])
     else
@@ -1061,12 +1077,25 @@ end
 """The resolved `solve` node (§7.1)."""
 function resolve_solve(ctx, n)
     op = ctx.ops[String(n.spec["solve"])]
+    zs = sort!(String.(collect(n.spec["unknowns"])))
+    meth = resolve_method(ctx, n.spec["method"], op)
+    resolve_relax_group!(ctx.model, zs, meth)
     return Dict{String, Any}(
         "id" => n.id, "solve" => String(n.spec["solve"]),
-        "unknowns" => Any[sort!(String.(collect(n.spec["unknowns"])))...],
+        "unknowns" => Any[zs...],
         "warm_start" => get(n.spec, "warm_start", "previous"),
-        "method" => resolve_method(ctx, n.spec["method"], op)
+        "method" => meth
     )
+end
+
+"""A `relax` method's `group_dims` (§7.1, D174): each unknown's 1-based positions in its shape of the `group` index sets, in `group`'s order."""
+function resolve_relax_group!(m::PlanModel, zs, meth)
+    rx = get(meth, "relax", nothing)
+    rx isa AbstractDict && haskey(rx, "group") || return meth
+    rx["group_dims"] = Dict{String, Any}(
+        z => Any[findfirst(==(x), m.shapes[z]) for x in rx["group"]] for z in zs
+    )
+    return meth
 end
 
 """The default consistent initialization of a DAE (spec/run-config.md §4.3)."""

@@ -988,9 +988,43 @@ fn check_relax(
                     }
                 }
             }
-            let cap = rx.get("capacity").and_then(Value::as_object);
             let mut sorted: Vec<&String> = zs.iter().collect();
             sorted.sort();
+            // D174: the groups' index sets, each in every unknown's shape.
+            if let Some(g) = rx.get("group").and_then(Value::as_array) {
+                let mut seen = BTreeSet::new();
+                for (i, x) in g.iter().enumerate() {
+                    let at = ptr(&ptr(&at_r, "group"), i);
+                    let x = x.as_str().unwrap_or_default();
+                    if !info.index_sets.contains_key(x) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax group {x} is not an index set of the model"),
+                        ));
+                    }
+                    if !seen.insert(x) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("relax group names the index set {x} twice (spec/methods.md §15.9, D174)"),
+                        ));
+                    }
+                    if let Some(z) = sorted.iter().find(|z| {
+                        !info
+                            .shapes
+                            .get(z.as_str())
+                            .is_some_and(|sh| sh.iter().any(|y| y == x))
+                    }) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("relax group {x} is not in the shape of the unknown {z} of node {} (spec/methods.md §15.9, D174)", n.id()),
+                        ));
+                    }
+                }
+            }
+            let cap = rx.get("capacity").and_then(Value::as_object);
             if let Some(z) = sorted
                 .into_iter()
                 .find(|z| !cap.is_some_and(|c| c.contains_key(z.as_str())))
@@ -1568,6 +1602,29 @@ pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
         "norm".into(),
         json!({"l1_by": x, "stride": stride, "count": count}),
     );
+}
+
+/// A `relax` method's `group_dims` (spec/plan.md §7.1, D174): each unknown's
+/// 1-based positions in its shape of the `group` index sets, in `group`'s
+/// order. `check_relax` has made sure each set is in each unknown's shape.
+pub fn resolve_relax_group(info: &ModelInfo, unknowns: &[String], m: &mut Value) {
+    let Some(rx) = m.get_mut("relax").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(sets) = rx.get("group").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let mut dims = Map::new();
+    for z in unknowns {
+        let sh = info.shapes.get(z).cloned().unwrap_or_default();
+        let pos: Vec<Value> = sets
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|x| sh.iter().position(|y| y == x).map(|i| json!(i + 1)))
+            .collect();
+        dims.insert(z.clone(), Value::Array(pos));
+    }
+    rx.insert("group_dims".into(), Value::Object(dims));
 }
 
 /// A solve method (or a DAE's `initialize`) with every option defaulted;

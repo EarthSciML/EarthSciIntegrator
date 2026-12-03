@@ -282,6 +282,35 @@ fn box_relax() {
     assert_eq!(*iterations, 3);
 }
 
+/// `relax` with `group` (D174): E[cell, salt], column-major. Grouped by
+/// cell, salt 2 of cell 1 reaching 98% solid (pass 4) stops salt 1 of
+/// cell 1 too, at 8.99 instead of 6.02; cell 2 stops when salt 2 is within
+/// 0.01 (pass 9), salt 1 having snapped to 0. Ungrouped, the blocks are the
+/// plan's, one per element, and salt 1 of cell 1 relaxes on to 6.02.
+#[test]
+fn box_relax_group() {
+    let (run, lp) = run_case("box_relax_group", "grouped");
+    let e = at_end(&run, &lp, "Salt.E");
+    let want = [8.986666666666666, 0.0, 9.933, 3.0116110092900468];
+    assert!(close(&e, &want, 1e-12), "{e:?}");
+    let TapeRecord::Solve {
+        iterations, active, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(active["Salt.E"].lower, vec![1]);
+    let (run, lp) = run_case("box_relax_group", "ungrouped");
+    let e = at_end(&run, &lp, "Salt.E");
+    let want = [6.0232220185800935, 0.0, 9.933, 3.0116110092900468];
+    assert!(close(&e, &want, 1e-12), "{e:?}");
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).

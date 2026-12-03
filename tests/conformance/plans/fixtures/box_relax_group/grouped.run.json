@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "MOSAIC's relaxation grouped by cell (D174): rtol 0.01 on the measure, 80 passes.",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.E"
+    ],
+    "method": {
+      "relax": {
+        "capacity": {
+          "Salt.E": "Salt.L"
+        },
+        "measure": {
+          "Salt.E": "Salt.phi"
+        },
+        "snap": {
+          "Salt.E": "Salt.small"
+        },
+        "stop": {
+          "Salt.E": "Salt.full"
+        },
+        "group": [
+          "cell"
+        ]
+      },
+      "converged": {
+        "residual": 0.01
+      },
+      "maxiter": 80
+    },
+    "warm_start": "initial"
+  }
+}

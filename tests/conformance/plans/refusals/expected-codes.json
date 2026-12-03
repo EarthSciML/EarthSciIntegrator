@@ -207,6 +207,10 @@
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
   },
+  "solve-relax-group": {
+    "code": "solve_relax_invalid",
+    "at": "/schedule/method/relax/group/0"
+  },
   "solve-relax-invalid": {
     "code": "solve_relax_invalid",
     "at": "/schedule/method/step_scope"

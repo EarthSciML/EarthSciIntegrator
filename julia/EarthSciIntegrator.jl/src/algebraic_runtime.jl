@@ -293,10 +293,7 @@ function SolveMethod(m::AbstractDict, id)
         Dict{String, Any}(String(k) => v for (k, v) in get(m, "scale", Dict{String, Any}())),
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
-        haskey(m, "relax") ? Dict{String, Dict{String, String}}(
-            part => Dict{String, String}(String(z) => String(o) for (z, o) in get(m["relax"], part, Dict{String, Any}()))
-            for part in ("capacity", "measure", "snap", "stop")
-        ) : nothing,
+        haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
         get(m, "on_maxiter", "fail") == "accept"
     )
 end
@@ -313,6 +310,16 @@ function _rel_norm(nm)
         Int(v)
     end
     return (pos("stride"), pos("count"))
+end
+
+"""A `relax` method's parts (D173), each unknown => observed, and with `group` its `group_dims` (D174), each unknown => 1-based positions."""
+function _relax_options(r)
+    out = Dict{String, Any}(
+        part => Dict{String, String}(String(z) => String(o) for (z, o) in get(r, part, Dict{String, Any}()))
+        for part in ("capacity", "measure", "snap", "stop")
+    )
+    haskey(r, "group_dims") && (out["group_dims"] = Dict{String, Vector{Int}}(String(z) => Int[Int(x) for x in v] for (z, v) in r["group_dims"]))
+    return out
 end
 
 """`ptc.growth`: a number, or `Inf` for "uncapped" (switched evolution relaxation, D125)."""
@@ -392,9 +399,48 @@ struct SolveBlocks
     blocks::Vector{Vector{Int}}
     of::Vector{Tuple{Int, Int}}
 end
+"""
+The blocks of a `relax` method with `group` (spec/methods.md §15.9, D174):
+the elements of every unknown that share their indices on the group's sets,
+one block per combination, in order of first appearance over the unknowns'
+positions. An unknown's elements are laid out first index fastest.
+"""
+function _relax_groups(info::AlgebraicInfo, dims)
+    first = Dict{String, Int}()
+    for (i, z) in enumerate(info.names)
+        haskey(first, z) || (first[z] = i)
+    end
+    key_of = Dict{Vector{Int}, Int}()
+    blocks = Vector{Vector{Int}}()
+    for (i, z) in enumerate(info.names)
+        haskey(dims, z) || throw(ConfigError("solve: relax group_dims gives no positions for the unknown $z"))
+        ext = get(info.extents, z, Int[])
+        rem = i - first[z]
+        idx = Int[]
+        for e in ext
+            push!(idx, rem % max(e, 1))
+            rem ÷= max(e, 1)
+        end
+        key = Int[]
+        for p in dims[z]
+            1 <= p <= length(idx) || throw(ConfigError("solve: relax group_dims position $p is outside the shape of $z"))
+            push!(key, idx[p])
+        end
+        b = get!(key_of, key) do
+            push!(blocks, Int[])
+            length(blocks)
+        end
+        push!(blocks[b], i)
+    end
+    return blocks
+end
+
 function SolveBlocks(info::AlgebraicInfo, m::SolveMethod)
     nz = length(info.dofs)
-    blocks = if m.kind === :relax
+    blocks = if m.kind === :relax && haskey(m.relax, "group_dims")
+        # relax with group (D174): the groups of the named index sets.
+        _relax_groups(info, m.relax["group_dims"])
+    elseif m.kind === :relax
         # relax stops block by block (§15.9): the plan's blocks, else one
         # block of every unknown.
         info.blocks === nothing ? [collect(1:nz)] : info.blocks
