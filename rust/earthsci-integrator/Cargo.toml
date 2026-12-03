@@ -29,7 +29,7 @@ earthsci-integrator-solvers.workspace = true
 # The data layer (spec/operator-interface.md §8.4.2): EarthSciIO's data
 # directory. Optional (the `esio` feature): without it a plan that reads
 # data is refused when it is loaded, and the crate builds for wasm32.
-earthsciio = { version = "0.4", optional = true }
+earthsciio = { version = ">=0.4, <0.6", optional = true }
 ndarray = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
