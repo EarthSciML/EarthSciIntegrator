@@ -341,17 +341,19 @@ end
             first(build_plan_run(target))
         end
         d_op = lazyplan.prob.operators["decay"]
-        @test d_op.jac isa EarthSciIntegrator.DeferredBuild
-        @test d_op.jac.value === nothing
+        handle = getfield(d_op, :jac)
+        @test handle isa EarthSciIntegrator.DeferredBuild
+        @test handle.value === nothing
         @test forward!(lazyplan).retcode == "Success"
-        @test d_op.jac.value === nothing
+        @test handle.value === nothing
         u, p, t = pp.prob.u0, pp.prob.p, first(pp.prob.tspan)
         v = ones(length(u))
         eager = pp.prob.operators["decay"]
         expected = jvp_u!(eager, zero(u), u, p, t, v)
         js = [Threads.@spawn(jvp_u!(d_op, zero(u), u, p, t, v)) for _ in 1:2]
         @test all(x -> fetch(x) == expected, js)
-        @test d_op.jac.value !== nothing
+        @test handle.value !== nothing
+        @test d_op.jac === handle.value
         @test vjp_u!(d_op, zero(u), u, p, t, v) == vjp_u!(eager, zero(u), u, p, t, v)
         rm(dir; recursive = true)
         # Two callers holding workspaces at once get their own auxiliary

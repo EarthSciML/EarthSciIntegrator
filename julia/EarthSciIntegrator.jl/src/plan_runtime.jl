@@ -331,7 +331,7 @@ mutable struct DeferredBuild{T}
     lock::ReentrantLock
 end
 DeferredBuild{T}(f) where {T} = DeferredBuild{T}(f, nothing, ReentrantLock())
-resolve(x) = x
+resolve(x::Union{Nothing, PlanDocument}) = x
 function resolve(x::DeferredBuild{T}) where {T}
     return lock(x.lock) do
         if x.value === nothing
@@ -411,6 +411,13 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     held::Union{Nothing, HeldInputs}
     unlocated::Bool
 end
+
+# Callers inspecting the public Jacobian document get the same PlanDocument
+# as an eager operator. Checking capabilities or rebinding forcing stays lazy.
+function Base.getproperty(op::PlannedOperator{R, DeferredBuild{PlanDocument}}, name::Symbol) where {R}
+    return name === :jac ? resolve(getfield(op, :jac)) : getfield(op, name)
+end
+has_jacobian(op::PlannedOperator) = getfield(op, :jac) !== nothing
 
 holds(op::PlannedOperator) = op.held !== nothing
 unlocated_switching(op::PlannedOperator) = op.unlocated
@@ -501,7 +508,7 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
             end
         end
     end
-    d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (resolve(op.jac), op.jac_fs) : (op.time, op.time_fs)
+    d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (op.jac, op.jac_fs) : (op.time, op.time_fs)
     return evaluate(f, d, u, p, t, _doc_forcing(op, d, ref, t))
 end
 
@@ -521,7 +528,7 @@ forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_st
 
 """The forcing set of `op`'s right-hand-side (`jac = false`) or Jacobian program at `t` (§8.4.1), or `nothing` without data."""
 op_forcing(op::PlannedOperator, t, jac::Bool)::Union{Nothing, EarthSciAST.ForcingSet} = op.forcing === nothing ? nothing :
-    forcing_set_for(op.forcing, (jac ? resolve(op.jac) : op.rhs).prog, t, jac ? op.jac_fs : op.rhs_fs)
+    forcing_set_for(op.forcing, (jac ? op.jac : op.rhs).prog, t, jac ? op.jac_fs : op.rhs_fs)
 
 """The forcing set of `op`'s time-derivative program at `t` (§8.4.1), or `nothing` without data."""
 op_time_forcing(op::PlannedOperator, t)::Union{Nothing, EarthSciAST.ForcingSet} = op.forcing === nothing ? nothing :
@@ -553,7 +560,7 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
-    op.jac === nothing ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+    !has_jacobian(op) ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -667,7 +674,7 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : o.op.jac === nothing ? call === :rhs :
+    call === :ft ? provides(o.op, :ft) : !has_jacobian(o.op) ? call === :rhs :
     invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
@@ -1464,7 +1471,7 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
 end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
-    op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
+    op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
     op.class, op.column, op.sw, op.held, op.unlocated
 )
