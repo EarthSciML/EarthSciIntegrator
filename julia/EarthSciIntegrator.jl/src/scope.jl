@@ -1044,7 +1044,8 @@ function scoped_forward(
     # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
     nnmask = falses(n * nc)
     nnmask[leaf.nonnegative] .= true
-    results = Any[nothing for _ in units]
+    # Each executor writes its own slot. The merge runs after every executor joins.
+    results = Vector{Union{UnitFailure, Tuple{LeafOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
     # Under `cell` with lane programs, each executor runs a lane pool of
