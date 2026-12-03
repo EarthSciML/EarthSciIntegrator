@@ -253,8 +253,10 @@ EarthSciIntegrator.depends_on_t(::M2TimeDependentOp) = true
         # §8.3 refuses that leaf under any Rosenbrock method; an operator
         # written by hand needs ft only when the method forms f_t (§3).
         rodas4 = EarthSciIntegrator.RosenbrockMethod(EarthSciIntegrator.TABLEAUS["Rodas4"])
-        fields = [getfield(rodas4, f) for f in fieldnames(EarthSciIntegrator.RosenbrockMethod)]
-        no_ft = EarthSciIntegrator.RosenbrockMethod(fields[1:(end - 1)]..., false)
+        fields = map(fieldnames(typeof(rodas4))) do f
+            f === :uses_ft ? false : getfield(rodas4, f)
+        end
+        no_ft = EarthSciIntegrator.RosenbrockMethod(fields...)
         decay = pp.prob.operators["decay"]
         hand = M2TimeDependentOp()
         @test EarthSciIntegrator.depends_on_t(decay) && EarthSciIntegrator.depends_on_t(hand)
