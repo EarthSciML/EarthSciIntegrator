@@ -60,6 +60,38 @@ fn run_fixture(fx: &str, case: &str, linsolve: Option<Value>) -> ForwardRun<f64>
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"))
 }
 
+/// Runtime-created Theta leaves can leave linsolve to the default. The
+/// column fixture also has a horizontal operator whose stencil crosses columns.
+#[test]
+fn theta_selects_blocks_from_the_restricted_jacobian() {
+    use earthsci_integrator::operator::Structure;
+
+    let run = |op: &str, solver: Option<&str>| {
+        let mut plan = load_plan::<f64>(&fixture("toy_column_imex").join("rodas4.golden")).unwrap();
+        let mut leaf = json!({"leaf": op, "alg": "Theta", "theta": 0.55, "dt": "step"});
+        if let Some(s) = solver {
+            leaf["linsolve"] = json!(s);
+        }
+        plan.run_config.schedule = leaf;
+        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let mut u = spec.u0();
+        // Give each level a distinct value so vertical diffusion affects the solution.
+        for (i, value) in u.iter_mut().enumerate() {
+            *value += (i * i) as f64 / 100.0;
+        }
+        let outputs = spec.forward(&u, &spec.problem.p).unwrap().outputs;
+        (spec.schedule.leaves[0].structure, outputs)
+    };
+
+    let (blocks, automatic) = run("vertical", None);
+    let (dense, reference) = run("vertical", Some("dense_lu"));
+    assert_eq!(blocks, Structure::BlockDiagonal { ncells: 4, n: 6 });
+    assert_eq!(dense, Structure::Dense);
+    assert_ne!(automatic.first().unwrap().1, automatic.last().unwrap().1);
+    assert_eq!(automatic, reference);
+    assert_eq!(run("horizontal", Some("auto")).0, Structure::Dense);
+}
+
 #[test]
 fn column_imex() {
     for case in ["rodas4", "trbdf2", "imex"] {

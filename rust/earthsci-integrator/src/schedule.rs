@@ -893,6 +893,19 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
+            // A Theta leaf can read a neighbouring column through a state that
+            // is fixed during the solve. Only edges between unknowns enter W.
+            let auto_solver = l.linsolve.as_ref().is_none_or(|v| v == "auto");
+            if tab.family == Family::Theta && in_w(0) && auto_solver && l.coupled.is_none() {
+                if let (Structure::Dense, [op]) = (structure, ops.as_slice()) {
+                    if let Some(planned) = op
+                        .as_any()
+                        .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                    {
+                        structure = interleaved_blocks(&dofs, &planned.points).unwrap_or(structure);
+                    }
+                }
+            }
             let ls = linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
                 // block_lu asked of a leaf an operator kept dense: say why.
                 let asks_block = matches!(
@@ -1540,6 +1553,29 @@ fn column_structure<T: Scalar>(
         _ => Structure::Dense,
     };
     Ok((legacy, Arc::new(layout)))
+}
+
+/// Uniform independent blocks of the Jacobian restricted to this leaf's DOFs.
+fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Option<Structure> {
+    // With species-major block storage, local DOF i belongs to block i % nblocks.
+    // Each row-column difference must be divisible by nblocks, as must the
+    // leaf length. Their GCD gives the largest such uniform decomposition.
+    let mut nblocks = dofs.len();
+    for &(_, row, col) in points {
+        if let (Ok(r), Ok(c)) = (dofs.binary_search(&row), dofs.binary_search(&col)) {
+            let mut offset = r.abs_diff(c);
+            while offset != 0 {
+                (nblocks, offset) = (offset, nblocks % offset);
+            }
+            if nblocks == 1 {
+                return None;
+            }
+        }
+    }
+    (nblocks > 1).then(|| Structure::BlockDiagonal {
+        ncells: nblocks,
+        n: dofs.len() / nblocks,
+    })
 }
 
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
@@ -3191,6 +3227,26 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_blocks_depend_only_on_edges_between_implicit_unknowns() {
+        let dofs = [0, 1, 2, 7, 8, 9, 10, 11, 12];
+        // Leaf rows 3 and 6 both couple to row 0. Model DOF 4 is
+        // held during the solve even if another column reads it.
+        let mut points = vec![(0, 7, 0), (1, 0, 10), (2, 12, 4)];
+        assert_eq!(
+            interleaved_blocks(&dofs, &points),
+            Some(Structure::BlockDiagonal { ncells: 3, n: 3 })
+        );
+        // One off-block dependency prevents this factorization.
+        points.push((3, 7, 8));
+        assert_eq!(interleaved_blocks(&dofs, &points), None);
+        // A purely diagonal Jacobian has one scalar per block.
+        assert_eq!(
+            interleaved_blocks(&dofs, &[(0, 7, 7)]),
+            Some(Structure::BlockDiagonal { ncells: 9, n: 1 })
+        );
+    }
 
     #[test]
     fn leaf_structure_of_part_of_the_state() {
