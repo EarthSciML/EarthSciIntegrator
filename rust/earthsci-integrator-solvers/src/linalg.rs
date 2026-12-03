@@ -667,6 +667,8 @@ pub struct BlockLu<T> {
     ncells: usize,
     n: usize,
     pivot: bool,
+    reduction: Option<std::sync::Arc<crate::reduction::BlockReduction>>,
+    reduced: bool,
     /// Factors, lane-innermost like the matrix: `(i·n + j)·ncells + c`.
     lu: Vec<T>,
     /// Row interchanges per lane: `piv[k·ncells + c]`.
@@ -685,6 +687,8 @@ impl<T: Scalar> BlockLu<T> {
             ncells,
             n,
             pivot,
+            reduction: None,
+            reduced: false,
             lu: vec![T::zero(); ncells * n * n],
             piv: (0..n)
                 .flat_map(|k| std::iter::repeat_n(k, ncells))
@@ -695,12 +699,30 @@ impl<T: Scalar> BlockLu<T> {
         }
     }
 
+    /// Install a reduction certified from the union of the structural
+    /// nonzeros of all matrices this workspace will factor.
+    pub fn set_reduction(&mut self, reduction: std::sync::Arc<crate::reduction::BlockReduction>) {
+        assert_eq!(self.n, reduction.size());
+        self.reduced = false;
+        self.ok = false;
+        self.reduction = Some(reduction);
+    }
+
     /// Factors every block of `a` (lane-innermost). Returns `false` when any
     /// lane has a zero pivot.
     pub fn factor(&mut self, a: &[T]) -> bool {
         let (nc, n) = (self.ncells, self.n);
         assert_eq!(a.len(), nc * n * n);
         self.lu.copy_from_slice(a);
+        self.reduced = false;
+        if let Some(pattern) = &self.reduction {
+            if pattern.factor(&mut self.lu, nc) {
+                self.ok = true;
+                self.reduced = true;
+                return true;
+            }
+            self.lu.copy_from_slice(a);
+        }
         self.ok = false;
         let at = |i: usize, j: usize| (i * n + j) * nc;
         for k in 0..n {
@@ -769,6 +791,13 @@ impl<T: Scalar> BlockLu<T> {
     /// cell `c` at `i·ncells + c`), which is lane-innermost.
     pub fn solve(&self, b: &mut [T]) {
         debug_assert!(self.ok);
+        if self.reduced {
+            self.reduction
+                .as_ref()
+                .expect("reduced factorization")
+                .solve(&self.lu, self.ncells, b);
+            return;
+        }
         let (nc, n, m) = (self.ncells, self.n, &self.lu);
         let at = |i: usize, j: usize| (i * n + j) * nc;
         if self.pivot {
@@ -805,6 +834,13 @@ impl<T: Scalar> BlockLu<T> {
     /// Solves every block's transposed system in place.
     pub fn solve_t(&self, b: &mut [T]) {
         debug_assert!(self.ok);
+        if self.reduced {
+            self.reduction
+                .as_ref()
+                .expect("reduced factorization")
+                .solve_t(&self.lu, self.ncells, b);
+            return;
+        }
         let (nc, n, m) = (self.ncells, self.n, &self.lu);
         let at = |i: usize, j: usize| (i * n + j) * nc;
         for j in 0..n {
@@ -1091,6 +1127,58 @@ impl<T: Scalar> LinearSolver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_blocks_solve_both_directions_and_retry_with_pivoting() {
+        use crate::reduction::BlockReduction;
+        // Row 0 substitutes into row 2, creating its tridiagonal neighbor.
+        let edges = [(0, 1), (1, 2), (2, 0), (2, 3), (3, 2)];
+        let n = 4;
+        let lanes = 2;
+        let mut matrix = vec![0.0; n * n * lanes];
+        for c in 0..lanes {
+            for i in 0..n {
+                matrix[(i * n + i) * lanes + c] = 4.0 + c as f64;
+            }
+            for (k, &(i, j)) in edges.iter().enumerate() {
+                matrix[(i * n + j) * lanes + c] = (k as f64 + 1.0) * 0.125;
+            }
+        }
+        let mut solver = BlockLu::new(lanes, n, true);
+        solver.set_reduction(std::sync::Arc::new(
+            BlockReduction::from_pattern(n, edges).unwrap(),
+        ));
+        for unsafe_pivot in [false, true, false] {
+            // Lane 1 needs an interchange after the pivot in row zero.
+            matrix[(n + 1) * lanes + 1] = if unsafe_pivot { 0.0 } else { 5.0 };
+            assert!(solver.factor(&matrix));
+            assert_eq!(solver.reduced, !unsafe_pivot);
+            for transpose in [false, true] {
+                let x: Vec<f64> = (1..=n * lanes).map(|i| i as f64).collect();
+                let mut b = vec![0.0; n * lanes];
+                for i in 0..n {
+                    for j in 0..n {
+                        let (r, k) = if transpose { (j, i) } else { (i, j) };
+                        for c in 0..lanes {
+                            b[i * lanes + c] += matrix[(r * n + k) * lanes + c] * x[j * lanes + c];
+                        }
+                    }
+                }
+                if transpose {
+                    solver.solve_t(&mut b);
+                } else {
+                    solver.solve(&mut b);
+                }
+                for (got, want) in b.iter().zip(x) {
+                    assert!((got - want).abs() < 1e-11);
+                }
+            }
+        }
+        assert!(
+            BlockReduction::from_pattern(3, (0..3).flat_map(|i| (0..3).map(move |j| (i, j))))
+                .is_none()
+        );
+    }
 
     struct Lcg(u64);
     impl Lcg {

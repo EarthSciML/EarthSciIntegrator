@@ -817,6 +817,7 @@ fn build_leaf<T: Scalar>(
     }
     let mut structure = Structure::common(over);
     let mut column_layout = None;
+    let mut block_reduction = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -903,6 +904,15 @@ fn build_leaf<T: Scalar>(
                         .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
                     {
                         structure = interleaved_blocks(&dofs, &planned.points).unwrap_or(structure);
+                        if let Structure::BlockDiagonal { ncells, n } = structure {
+                            let edges = planned.points.iter().filter_map(|&(_, row, col)| {
+                                Some((
+                                    dofs.binary_search(&row).ok()? / ncells,
+                                    dofs.binary_search(&col).ok()? / ncells,
+                                ))
+                            });
+                            block_reduction = earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(n, edges).map(Arc::new);
+                        }
                     }
                 }
             }
@@ -1190,6 +1200,7 @@ fn build_leaf<T: Scalar>(
         n_model: pb.n,
         structure,
         column_layout,
+        block_reduction,
         alg,
         method,
         dt_mode,
