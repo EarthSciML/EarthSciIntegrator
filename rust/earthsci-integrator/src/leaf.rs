@@ -1849,6 +1849,16 @@ impl<T: Scalar> Bound<'_, T> {
         }
     }
 
+    /// Keeps the carried inputs (D175) of the leaf's operators at the leaf
+    /// state `u`, the end of a `split_explicit` substep.
+    pub fn carry_inputs(&self, u: &[T], p: &[f64], t: f64) {
+        for op in self.leaf.ops.iter() {
+            if op.lags() {
+                self.model(u, &[], |uu, _| op.carry(uu, p, t));
+            }
+        }
+    }
+
     /// The constant sum [`freeze`](Bound::freeze) set, over the leaf's
     /// state vector: its frozen operators' tendency and an enclosing
     /// `split_explicit` node's constant; empty when it has neither.

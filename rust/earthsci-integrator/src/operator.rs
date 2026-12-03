@@ -297,7 +297,16 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// value at the start of the previous substep of the stage, or, when
     /// `first`, at `u` (spec/methods.md §17, D175). A no-op without lagged
     /// inputs. Call it after [`hold`](Operator::hold) has held the stage's.
+    ///
+    /// Its carried inputs (D175) it sets, for the substep's calls, to the
+    /// values [`carry`](Operator::carry) kept at the end of the step's
+    /// previous substep, or to 0 at the step's first substep.
     fn lag(&self, _u: &[T], _p: &[f64], _t: f64, _first: bool) {}
+    /// Evaluates its carried inputs (D175) at the model state `u`, the end
+    /// of a `split_explicit` substep, with its other held inputs at their
+    /// held values, and keeps them for the step's next substep. A no-op
+    /// without carried inputs.
+    fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.

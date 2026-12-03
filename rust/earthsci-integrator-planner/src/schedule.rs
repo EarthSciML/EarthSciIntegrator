@@ -1710,6 +1710,9 @@ pub fn write(
             if let Some(l) = b.get("lag") {
                 body.insert("lag".into(), l.clone());
             }
+            if let Some(c) = b.get("carry") {
+                body.insert("carry".into(), c.clone());
+            }
             out.insert("split_explicit".into(), Value::Object(body));
         }
         // Written elsewhere.

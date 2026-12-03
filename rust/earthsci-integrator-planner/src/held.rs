@@ -166,6 +166,11 @@ fn split_lag(n: &Node) -> Vec<(String, String)> {
     split_list(n, "lag")
 }
 
+/// A `split_explicit` node's `carry` list (D175), with each entry's pointer.
+fn split_carry(n: &Node) -> Vec<(String, String)> {
+    split_list(n, "carry")
+}
+
 fn split_list(n: &Node, key: &str) -> Vec<(String, String)> {
     let Some(list) = n
         .value
@@ -188,6 +193,15 @@ pub fn lag_names(root: &Node) -> BTreeSet<String> {
     root.preorder()
         .iter()
         .flat_map(|n| split_lag(n).into_iter().map(|(o, _)| o))
+        .collect()
+}
+
+/// Every observed some `split_explicit` node's `carry` names (D175): a fast
+/// operator's carried inputs are its held observeds among these.
+pub fn carry_names(root: &Node) -> BTreeSet<String> {
+    root.preorder()
+        .iter()
+        .flat_map(|n| split_carry(n).into_iter().map(|(o, _)| o))
         .collect()
 }
 
@@ -239,10 +253,9 @@ pub fn held_inputs(
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let owners = Owners::new(rc, ops);
     let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
-    let has_split_hold = root
-        .preorder()
-        .iter()
-        .any(|n| !split_hold(n).is_empty() || !split_lag(n).is_empty());
+    let has_split_hold = root.preorder().iter().any(|n| {
+        !split_hold(n).is_empty() || !split_lag(n).is_empty() || !split_carry(n).is_empty()
+    });
     if owners.pairs.is_empty() && !has_split_hold {
         return Ok(BTreeMap::new());
     }
@@ -270,10 +283,11 @@ pub fn held_inputs(
             Kind::SplitExplicit => {
                 let hold = split_hold(n);
                 let lag = split_lag(n);
-                if hold.is_empty() && lag.is_empty() {
+                let carry = split_carry(n);
+                if hold.is_empty() && lag.is_empty() && carry.is_empty() {
                     continue;
                 }
-                for (key, list) in [("hold", &hold), ("lag", &lag)] {
+                for (key, list) in [("hold", &hold), ("lag", &lag), ("carry", &carry)] {
                     for (o, at) in list {
                         if !info.is_observed(o) {
                             return Err(refuse(
@@ -285,14 +299,27 @@ pub fn held_inputs(
                     }
                 }
                 let hold_set: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
-                if let Some((o, at)) = lag.iter().find(|(o, _)| hold_set.contains(o)) {
-                    return Err(refuse(
-                        codes::SPLIT_EXPLICIT_INVALID,
-                        at,
-                        format!("lag names {o}, which hold also names; an observed is held at the stage's predictor or lagged a substep, not both (spec/run-config.md §4.11)"),
-                    ));
+                let lag_only: BTreeSet<String> = lag.iter().map(|(o, _)| o.clone()).collect();
+                for (key, list, other, other_key) in [
+                    ("lag", &lag, &hold_set, "hold"),
+                    ("carry", &carry, &hold_set, "hold"),
+                    ("carry", &carry, &lag_only, "lag"),
+                ] {
+                    if let Some((o, at)) = list.iter().find(|(o, _)| other.contains(o)) {
+                        return Err(refuse(
+                            codes::SPLIT_EXPLICIT_INVALID,
+                            at,
+                            format!("{key} names {o}, which {other_key} also names; an observed is held at the stage's predictor, lagged a substep or carried from the last substep, one of the three (spec/run-config.md §4.11)"),
+                        ));
+                    }
                 }
-                let lag_set: BTreeSet<String> = lag.iter().map(|(o, _)| o.clone()).collect();
+                // The observeds a fast operator takes from an earlier
+                // substep: `lag`'s and `carry`'s.
+                let lag_set: BTreeSet<String> = lag_only
+                    .iter()
+                    .cloned()
+                    .chain(carry.iter().map(|(o, _)| o.clone()))
+                    .collect();
                 let named: BTreeSet<String> = hold_set.union(&lag_set).cloned().collect();
                 let at = n.key_ptr("split_explicit");
                 let fast: Vec<String> = crate::schedule::split_ops(n)
@@ -314,7 +341,7 @@ pub fn held_inputs(
                     used.extend(h.iter().cloned());
                     sets.push((key, h));
                 }
-                for (key, list) in [("hold", &hold), ("lag", &lag)] {
+                for (key, list) in [("hold", &hold), ("lag", &lag), ("carry", &carry)] {
                     if let Some((o, at)) = list.iter().find(|(o, _)| !used.contains(o)) {
                         return Err(refuse(
                             codes::SPLIT_EXPLICIT_INVALID,

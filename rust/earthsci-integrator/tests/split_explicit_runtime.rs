@@ -1236,14 +1236,19 @@ fn planned_hold_refusals() {
 
 /// The scalar model of [`planned_lag`]: the oscillator of
 /// [`planned_hold_case`] with a divergence damping on `Fu` written as WRF's
-/// `smdiv` is, `u_t = −w (pe + sd (pe − pm1))`, where `pe = cc p` and
-/// `pm1 = pe` are observeds of `Fp` (`cc` held at each stage's predictor):
-/// with `lag` naming `Fp.pm1` the node hands `fu` the value `pe` had at the
-/// start of the previous substep, as WRF's `calc_p_rho` keeps `pm1`.
+/// `smdiv` is, `u_t = −w (pe + sd (pe − pm1)) − ed rc`, where `pe = c p`,
+/// `pm1 = pe` and `rc = w u` are observeds of `Fp` (`cc` held at each stage's
+/// predictor; the `ed` term only when `ed` is not 0). With `lag` naming
+/// `Fp.pm1` the node hands `fu` the value `pe` had at the start of the
+/// previous substep, as WRF's `calc_p_rho` keeps `pm1`; with `carry` naming
+/// `Fp.rc`, the value `rc` had at the end of the step's previous substep,
+/// as WRF's `advance_uv` reads `mudf` (0 in the step's first substep).
 fn planned_lag_case(
     dir: &std::path::Path,
     hold: serde_json::Value,
     lag: serde_json::Value,
+    carry: serde_json::Value,
+    ed: f64,
 ) -> std::path::PathBuf {
     let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
     let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
@@ -1254,17 +1259,27 @@ fn planned_lag_case(
     let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
     let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
     let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let mut ut = mul(
+        json!(-w),
+        add(
+            json!("Fp.pe"),
+            mul(json!(sd), sub(json!("Fp.pe"), json!("Fp.pm1"))),
+        ),
+    );
+    if ed != 0.0 {
+        ut = sub(ut, mul(json!(ed), json!("Fp.rc")));
+    }
     let model = json!({
         "esm":"1.3.0","metadata":{"name":"split-lag"},
         "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
         "models":{
-            "Fu":{"variables":{"u":var(1.0)},"equations":[
-                {"lhs":dx("u"),"rhs":mul(json!(-w), add(json!("Fp.pe"), mul(json!(sd), sub(json!("Fp.pe"), json!("Fp.pm1")))))}]},
-            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"},"pe":{"type":"unknown"},"pm1":{"type":"unknown"}},"equations":[
+            "Fu":{"variables":{"u":var(1.0)},"equations":[{"lhs":dx("u"),"rhs":ut}]},
+            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"},"pe":{"type":"unknown"},"pm1":{"type":"unknown"},"rc":{"type":"unknown"}},"equations":[
                 {"lhs":dx("p"),"rhs":add(mul(json!(w), json!("Fu.u")), mul(json!(-1.0), mul(json!("cc"), json!("p"))))},
                 {"lhs":"cc","rhs":mul(json!(c), add(json!(1.0), add(mul(json!(a), json!("S.q")), mul(json!(b), mul(json!("p"), json!("p"))))))},
                 {"lhs":"pe","rhs":mul(json!("cc"), json!("p"))},
-                {"lhs":"pm1","rhs":json!("pe")}]},
+                {"lhs":"pm1","rhs":json!("pe")},
+                {"lhs":"rc","rhs":mul(json!(w), json!("Fu.u"))}]},
             "S":{"variables":{"q":var(2.0),"qq":{"type":"unknown"}},"equations":[
                 {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("qq")), mul(json!(g), json!("Fp.p")))},
                 {"lhs":"qq","rhs":json!("q")}]}
@@ -1273,11 +1288,10 @@ fn planned_lag_case(
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     let mut body = json!({"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
         "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
-    if !hold.is_null() {
-        body["hold"] = hold;
-    }
-    if !lag.is_null() {
-        body["lag"] = lag;
+    for (key, v) in [("hold", hold), ("lag", lag), ("carry", carry)] {
+        if !v.is_null() {
+            body[key] = v;
+        }
     }
     let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
         "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
@@ -1289,17 +1303,20 @@ fn planned_lag_case(
     input
 }
 
-/// Plans and runs [`planned_lag_case`]; the final state by variable name.
+/// Plans and runs [`planned_lag_case`]; the plan and the final state by
+/// variable name.
 fn run_planned_lag(
     tag: &str,
     hold: serde_json::Value,
     lag: serde_json::Value,
+    carry: serde_json::Value,
+    ed: f64,
 ) -> (serde_json::Value, Vec<(String, f64)>) {
     use earthsci_integrator::planned::load_plan;
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
-    let input = planned_lag_case(&dir, hold, lag);
+    let input = planned_lag_case(&dir, hold, lag, carry, ed);
     let p =
         plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
     p.write(&dir).unwrap();
@@ -1325,7 +1342,20 @@ enum Pm1 {
     LaggedFreshCc,
 }
 
-fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
+/// How the scalar scheme of [`planned_lag`] takes `rc`.
+#[derive(Clone, Copy, PartialEq)]
+enum Rc {
+    /// D175's `carry`: `w u` at the end of the step's previous substep,
+    /// across stages; 0 at the step's first substep.
+    Carried,
+    /// `w u` at the end of the previous substep of the stage only, 0 at each
+    /// stage's first substep.
+    PerStage,
+    /// As without `carry`: `w u` at the substep's own start.
+    Current,
+}
+
+fn lag_scheme(m: Pm1, rcm: Rc, ed: f64) -> (f64, f64, f64) {
     let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
     let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
     let th = 0.5 * (1.0 + epssm);
@@ -1335,6 +1365,8 @@ fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
         let (un, pn, qn) = (u, p, q);
         let (mut us, mut ps, mut qs) = (un, pn, qn);
         let dts = dt / ns as f64;
+        // The end of the step's last substep, across stages.
+        let mut rc_end: Option<f64> = None;
         for (dk, mk, tau) in [
             (dt / 3.0, 1, dt / 3.0),
             (0.5 * dt, ns / 2, dts),
@@ -1344,6 +1376,7 @@ fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
             let cs = cc(qs, ps);
             let (mut uu, mut pp) = (un, pn);
             let mut last: Option<f64> = None;
+            let mut stage_end: Option<f64> = None;
             for _ in 0..mk {
                 let now = match m {
                     Pm1::LaggedFreshCc => cc(qn, pp) * pp,
@@ -1354,9 +1387,16 @@ fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
                     _ => last.unwrap_or(now),
                 };
                 last = Some(now);
+                let rc = match rcm {
+                    Rc::Carried => rc_end.unwrap_or(0.0),
+                    Rc::PerStage => stage_end.unwrap_or(0.0),
+                    Rc::Current => w * uu,
+                };
                 let pe = cs * pp;
-                uu += tau * (-w * (pe + sd * (pe - pm1)));
+                uu += tau * (-w * (pe + sd * (pe - pm1)) - ed * rc);
                 pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
+                rc_end = Some(w * uu);
+                stage_end = Some(w * uu);
             }
             us = uu;
             ps = pp;
@@ -1369,6 +1409,26 @@ fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
     (u, p, q)
 }
 
+fn pick(v: (f64, f64, f64), name: &str) -> f64 {
+    if name.contains(".u") {
+        v.0
+    } else if name.contains(".p") {
+        v.1
+    } else {
+        v.2
+    }
+}
+
+/// The largest relative difference of `got` from the scalar state `want`.
+fn worst_of(got: &[(String, f64)], want: (f64, f64, f64)) -> f64 {
+    got.iter()
+        .map(|(name, v)| {
+            let w = pick(want, name);
+            (v - w).abs() / w.abs().max(1.0)
+        })
+        .fold(0.0, f64::max)
+}
+
 /// D175, planned end to end: `lag: ["Fp.pm1"]` hands `fu` the damping
 /// pressure of the previous substep, computed with `cc` at the stage's
 /// predictor, and its own substep's at a stage's first substep (WRF's
@@ -1376,7 +1436,13 @@ fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
 /// on the scalars; without `lag` it is the undamped scheme.
 #[test]
 fn planned_lag() {
-    let (pj, got) = run_planned_lag("split_planned_lag", json!(["Fp.cc"]), json!(["Fp.pm1"]));
+    let (pj, got) = run_planned_lag(
+        "split_planned_lag",
+        json!(["Fp.cc"]),
+        json!(["Fp.pm1"]),
+        serde_json::Value::Null,
+        0.0,
+    );
     assert_eq!(
         pj["operators"]["fu"]["held"],
         json!(["Fp.cc", "Fp.pm1"]),
@@ -1404,28 +1470,12 @@ fn planned_lag() {
         "{}",
         pj["schedule"]
     );
-    let pick = |v: (f64, f64, f64), name: &str| {
-        if name.contains(".u") {
-            v.0
-        } else if name.contains(".p") {
-            v.1
-        } else {
-            v.2
-        }
-    };
-    let want = lag_scheme(Pm1::Lagged);
-    let mut worst = 0.0f64;
-    for (name, v) in &got {
-        let w = pick(want, name);
-        worst = worst.max((v - w).abs() / w.abs().max(1.0));
-        assert!(
-            (v - w).abs() <= 1e-12 * w.abs().max(1.0),
-            "{name}: {v} vs {w}"
-        );
-    }
+    let want = lag_scheme(Pm1::Lagged, Rc::Current, 0.0);
+    let worst = worst_of(&got, want);
+    assert!(worst <= 1e-12, "{worst:e}");
     // Both alternatives are different schemes, far from round-off.
-    let undamped = lag_scheme(Pm1::Current);
-    let fresh = lag_scheme(Pm1::LaggedFreshCc);
+    let undamped = lag_scheme(Pm1::Current, Rc::Current, 0.0);
+    let fresh = lag_scheme(Pm1::LaggedFreshCc, Rc::Current, 0.0);
     let d_undamped = (undamped.0 - want.0).abs();
     let d_fresh = (fresh.0 - want.0).abs();
     eprintln!("planned lag: max rel diff {worst:e}; undamped moves u by {d_undamped:e}, pm1 with cc at the lagged state by {d_fresh:e}");
@@ -1437,43 +1487,123 @@ fn planned_lag() {
         "split_planned_nolag",
         json!(["Fp.cc"]),
         serde_json::Value::Null,
+        serde_json::Value::Null,
+        0.0,
     );
-    for (name, v) in &plain {
-        let w = pick(undamped, name);
-        assert!(
-            (v - w).abs() <= 1e-12 * w.abs().max(1.0),
-            "{name}: {v} vs {w}"
-        );
-    }
+    let w = worst_of(&plain, undamped);
+    assert!(w <= 1e-12, "{w:e}");
 }
 
-/// D175: `lag` names observeds a fast operator reads, and none `hold` names.
+/// D175, planned end to end: `carry: ["Fp.rc"]` hands `fu` the value `rc`
+/// had at the end of the step's previous substep, across the step's stages,
+/// and 0 at the step's first substep, as WRF's `advance_uv` reads `mudf`;
+/// together with `lag`. The run matches the scheme written out on the
+/// scalars; carrying within a stage only, or reading `rc` at the substep's
+/// state, are different schemes.
+#[test]
+fn planned_carry() {
+    let ed = 0.8;
+    let (pj, got) = run_planned_lag(
+        "split_planned_carry",
+        json!(["Fp.cc"]),
+        json!(["Fp.pm1"]),
+        json!(["Fp.rc"]),
+        ed,
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["held"],
+        json!(["Fp.cc", "Fp.pm1", "Fp.rc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["lagged"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["carried"],
+        json!(["Fp.rc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["schedule"]["split_explicit"]["carry"],
+        json!(["Fp.rc"]),
+        "{}",
+        pj["schedule"]
+    );
+    let want = lag_scheme(Pm1::Lagged, Rc::Carried, ed);
+    let worst = worst_of(&got, want);
+    let per_stage = lag_scheme(Pm1::Lagged, Rc::PerStage, ed);
+    let current = lag_scheme(Pm1::Lagged, Rc::Current, ed);
+    let (d_stage, d_cur) = ((per_stage.0 - want.0).abs(), (current.0 - want.0).abs());
+    eprintln!("planned carry: max rel diff {worst:e}; carried within a stage only moves u by {d_stage:e}, rc at the substep's state by {d_cur:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_stage > 1e-6, "{d_stage:e}");
+    assert!(d_cur > 1e-6, "{d_cur:e}");
+}
+
+/// D175: `lag` and `carry` name observeds a fast operator reads, and each
+/// observed is held, lagged or carried, not two of these.
 #[test]
 fn planned_lag_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};
     let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for (tag, hold, lag, ptr) in [
+    let null = serde_json::Value::Null;
+    for (tag, hold, lag, carry, ptr) in [
         (
             "state",
             json!(["Fp.cc"]),
             json!(["Fp.p"]),
+            null.clone(),
             "/schedule/split_explicit/lag/0",
         ),
         (
             "both",
             json!(["Fp.cc", "Fp.pm1"]),
             json!(["Fp.pm1"]),
+            null.clone(),
             "/schedule/split_explicit/lag/0",
         ),
         (
             "unread",
             json!(["Fp.cc"]),
             json!(["Fp.pm1", "S.qq"]),
+            null.clone(),
             "/schedule/split_explicit/lag/1",
         ),
+        (
+            "carry_state",
+            json!(["Fp.cc"]),
+            null.clone(),
+            json!(["Fu.u"]),
+            "/schedule/split_explicit/carry/0",
+        ),
+        (
+            "carry_lag",
+            json!(["Fp.cc"]),
+            json!(["Fp.pm1"]),
+            json!(["Fp.pm1"]),
+            "/schedule/split_explicit/carry/0",
+        ),
+        (
+            "carry_unread",
+            json!(["Fp.cc"]),
+            null.clone(),
+            json!(["S.qq"]),
+            "/schedule/split_explicit/carry/0",
+        ),
     ] {
-        let input = planned_lag_case(&base.join(format!("split_lag_refuse_{tag}")), hold, lag);
+        let input = planned_lag_case(
+            &base.join(format!("split_lag_refuse_{tag}")),
+            hold,
+            lag,
+            carry,
+            0.0,
+        );
         match plan(&input, &Options::default(), &AstDiffBands) {
             Ok(_) => panic!("{tag}: planned"),
             Err(e) => {

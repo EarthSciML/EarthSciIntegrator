@@ -257,6 +257,8 @@ pub struct SplitExplicitNode {
     pub hold: Vec<String>,
     /// The observeds `lag` names (D175).
     pub lag: Vec<String>,
+    /// The observeds `carry` names (D175).
+    pub carry: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +290,10 @@ struct SplitBody {
     /// reads those from the plan.
     #[serde(default)]
     lag: Vec<String>,
+    /// The observeds the fast operators take from the end of the step's
+    /// previous substep (D175).
+    #[serde(default)]
+    carry: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -488,6 +494,7 @@ impl Node {
                     frozen: b.frozen,
                     hold: b.hold,
                     lag: b.lag,
+                    carry: b.carry,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

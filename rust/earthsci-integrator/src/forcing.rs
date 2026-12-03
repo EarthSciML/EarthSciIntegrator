@@ -50,6 +50,37 @@ thread_local! {
     /// current RK stage's predictor (D174), for the duration of the stage's
     /// substeps only ([`StageHoldScope`]); `None` outside one.
     static STAGE_HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The carried inputs an enclosing `split_explicit` node's step has
+    /// kept from its last substep (D175), for the duration of the step
+    /// ([`CarryScope`]); `None` outside one.
+    static CARRIED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+/// Marks the calling thread as running a `split_explicit` step (D175)
+/// until it is dropped: the fast operators keep their carried inputs here
+/// at the end of each substep, across the step's stages, and read them at
+/// the start of the next.
+pub(crate) struct CarryScope {
+    prev: Option<StepHolds>,
+}
+
+impl CarryScope {
+    pub(crate) fn enter() -> CarryScope {
+        CarryScope {
+            prev: CARRIED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The step's carried values, if the thread is inside a step.
+    pub(crate) fn current() -> Option<StepHolds> {
+        CARRIED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for CarryScope {
+    fn drop(&mut self) {
+        CARRIED.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 /// Marks the calling thread as running the substeps of a `split_explicit`

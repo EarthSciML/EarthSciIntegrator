@@ -30,7 +30,7 @@
 //! `calc_coef_w` take the acoustic coefficients there, and are constants of
 //! every substep of the stage.
 
-use crate::forcing::{StageHoldScope, StepHolds};
+use crate::forcing::{CarryScope, StageHoldScope, StepHolds};
 use crate::leaf::{HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -111,6 +111,8 @@ impl<T: Scalar> SplitSpec<T> {
             slow_persist.held = h.held;
             b.frozen_sum()
         };
+        // D175: the carried inputs, kept across the step's stages.
+        let _carry = self.lags_any.then(CarryScope::enter);
         let mut ystar = yn.clone();
         let mut r = vec![T::zero(); n];
         for (dk, mk, tau, ck) in stages(delta, self.substeps) {
@@ -185,6 +187,15 @@ impl<T: Scalar> SplitSpec<T> {
                             "split_explicit {}: fast leaf {} ({}) returned {:?} in substep {} of the stage from t = {tk}",
                             self.id, f.id, f.alg, out.retcode, s + 1
                         )));
+                    }
+                }
+                // D175: the carried inputs at the substep's end state, for
+                // the step's next substep.
+                if self.lags_any {
+                    for f in &self.fast {
+                        let b = f.bound(&y);
+                        b.set_step(ta, tb - ta);
+                        b.carry_inputs(&f.gather(&y), cx.p, tb);
                     }
                 }
             }

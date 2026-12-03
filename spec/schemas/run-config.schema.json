@@ -392,6 +392,11 @@
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
+            },
+            "carry": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
             }
           }
         }
