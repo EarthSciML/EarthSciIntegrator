@@ -267,7 +267,7 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
         throw(ConfigError("$(what(kind)) over lanes: " * sprint(showerror, e)))
     end
     rhs = build(op.rhs, "rhs")
-    jac = build(op.jac, "jacobian")
+    jac = build(resolve(op.jac), "jacobian")
     time = op.time === nothing ? nothing : build(op.time, "time_derivative")
     spec_of(dof) = begin
         for (i, s) in enumerate(species)

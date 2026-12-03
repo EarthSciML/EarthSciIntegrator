@@ -323,6 +323,41 @@ mutable struct BandCache
 end
 BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
+# A derivative can first be requested by several callers, including replay.
+# Publish only after a successful build; release the captured source afterwards.
+mutable struct DeferredBuild{T}
+    build::Union{Function, Nothing}
+    value::Union{Nothing, T}
+    lock::ReentrantLock
+end
+DeferredBuild{T}(f) where {T} = DeferredBuild{T}(f, nothing, ReentrantLock())
+resolve(x) = x
+function resolve(x::DeferredBuild{T}) where {T}
+    return lock(x.lock) do
+        if x.value === nothing
+            x.value = x.build()::T
+            x.build = nothing
+        end
+        x.value::T
+    end
+end
+
+struct DeferredPoints{N} <: AbstractVector{NTuple{N, Int}}
+    data::DeferredBuild{Vector{NTuple{N, Int}}}
+end
+DeferredPoints{N}(f::Function) where {N} = DeferredPoints{N}(DeferredBuild{Vector{NTuple{N, Int}}}(f))
+Base.size(x::DeferredPoints) = size(resolve(x.data))
+Base.getindex(x::DeferredPoints, i::Int) = resolve(x.data)[i]
+Base.IndexStyle(::Type{<:DeferredPoints}) = IndexLinear()
+# Carry the resolved vector in the iterator to avoid a lock for each entry.
+function Base.iterate(x::DeferredPoints)
+    v = resolve(x.data)
+    return isempty(v) ? nothing : (v[1], (v, 2))
+end
+function Base.iterate(::DeferredPoints, (v, i))
+    return i > length(v) ? nothing : (v[i], (v, i + 1))
+end
+
 """
     PlannedOperator
 
@@ -339,7 +374,7 @@ DOF of its row variable's cell that it adds into. `bandpts` are the band
 points as `(k, f, row, col)` (band, field cell, canonical row and column), in
 the order of `points`.
 """
-struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: AbstractOperator
+struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}} <: AbstractOperator
     name::String
     writes::Vector{Int}
     structure::Structure
@@ -347,7 +382,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     linear_in_u::Bool
     rhs::R
     jac::J
-    points::Vector{NTuple{3, Int}}
+    points::Union{Vector{NTuple{3, Int}}, DeferredPoints{3}}
     cache::BandCache
     layout::DofLayout            # the model's canonical layout
     blockable::Bool              # pointwise, with a block plan (`structure.block`)
@@ -356,7 +391,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     forcing::Union{Nothing, ForcingRuntime}
     rhs_fs::EpochSetRef
     jac_fs::EpochSetRef
-    bandpts::Vector{NTuple{4, Int}}
+    bandpts::Union{Vector{NTuple{4, Int}}, DeferredPoints{4}}
     time::Union{Nothing, PlanDocument}
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
@@ -466,7 +501,7 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
             end
         end
     end
-    d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (op.jac, op.jac_fs) : (op.time, op.time_fs)
+    d, ref = kind === :rhs ? (op.rhs, op.rhs_fs) : kind === :jac ? (resolve(op.jac), op.jac_fs) : (op.time, op.time_fs)
     return evaluate(f, d, u, p, t, _doc_forcing(op, d, ref, t))
 end
 
@@ -486,7 +521,7 @@ forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_st
 
 """The forcing set of `op`'s right-hand-side (`jac = false`) or Jacobian program at `t` (§8.4.1), or `nothing` without data."""
 op_forcing(op::PlannedOperator, t, jac::Bool)::Union{Nothing, EarthSciAST.ForcingSet} = op.forcing === nothing ? nothing :
-    forcing_set_for(op.forcing, (jac ? op.jac : op.rhs).prog, t, jac ? op.jac_fs : op.rhs_fs)
+    forcing_set_for(op.forcing, (jac ? resolve(op.jac) : op.rhs).prog, t, jac ? op.jac_fs : op.rhs_fs)
 
 """The forcing set of `op`'s time-derivative program at `t` (§8.4.1), or `nothing` without data."""
 op_time_forcing(op::PlannedOperator, t)::Union{Nothing, EarthSciAST.ForcingSet} = op.forcing === nothing ? nothing :
@@ -616,7 +651,7 @@ struct LeafOperator{O <: PlannedOperator} <: AbstractOperator
     op::O
     leaf::LeafState
     writes::Vector{Int}
-    points::Vector{NTuple{3, Int}}
+    points::Union{Vector{NTuple{3, Int}}, DeferredPoints{3}}
     structure::Structure
     background::Vector{Float64}
     pool::Vector{Vector{Float64}}
@@ -762,7 +797,8 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     end
     bg = copy(prob.u0)
     bound = map(ops) do o
-        pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
+        project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
+        pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
@@ -919,7 +955,7 @@ function plan_problem(
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(schedule)
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
-    function doc(op, kind)
+    function checked_path(op, kind)
         rel = "derived/$op.$kind.esm"
         entry = get(plan["derived"], rel, nothing)
         entry === nothing && throw(ConfigError("operator '$op': the plan lists no derived document $rel"))
@@ -927,6 +963,10 @@ function plan_problem(
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
         h = bytes2hex(sha256(read(path)))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
+        return path, h
+    end
+    function doc(op, kind)
+        path, h = checked_path(op, kind)
         cache === nothing && return build_plan_document(path, op, tspan; arrays)
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
@@ -940,9 +980,29 @@ function plan_problem(
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
     # Only a frozen-only operator can omit its Jacobian. Older plans
     # may still list a Jacobian for such an operator (D151).
-    fonly = frozen_only(build_snode(schedule, "root", "/schedule", false))
-    jacdoc(n) = n in fonly && !haskey(plan["derived"], "derived/$n.jacobian.esm") ? nothing : doc(n, "jacobian")
-    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (doc(n, first_kind(n)), jacdoc(n)) for n in names)
+    root = build_snode(schedule, "root", "/schedule", false)
+    fonly = frozen_only(root)
+    rhs = Dict(n => doc(n, first_kind(n)) for n in names)
+    # A cached plan promises to populate the caller's document cache eagerly.
+    candidates = cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
+    deferred = Dict{String, Any}()
+    function jacdoc(n)
+        entry = plan["operators"][n]
+        rel = "derived/$n.jacobian.esm"
+        n in fonly && !haskey(plan["derived"], rel) && return nothing
+        if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
+            path, _ = checked_path(n, "jacobian")
+            # Keep the verified source so that derivatives still work after a
+            # temporary plan directory is removed.
+            src = JSON.parsefile(path)
+            if deferable_jacobian(src, rhs[n], entry)
+                deferred[n] = (path, src)
+                return nothing
+            end
+        end
+        return doc(n, "jacobian")
+    end
+    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (rhs[n], jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
@@ -1111,6 +1171,10 @@ function plan_problem(
         # banded leaf (spec/operator-interface.md §8.3, D131).
         dj = haskey(plan["operators"][n]["structure"], "column") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
+        if haskey(deferred, n)
+            path, src = deferred[n]
+            j = deferred_document(path, src, n, tspan, L, pnames)
+        end
         op = planned_operator(
             n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated
         )
@@ -1434,9 +1498,57 @@ end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
+# All uses must be ordinary, globally advanced explicit leaves. Other schedule
+# nodes, local lane programs and shifted switching documents build eagerly.
+function explicit_jacobian_candidates(root)
+    eligible, eager = Set{String}(), Set{String}()
+    for node in allnodes(root)
+        alg = get(TABLEAUS, get(node.spec, "alg", ""), nothing)
+        explicit = is_leaflike(node) && alg !== nothing && alg.family === :explicit_rk &&
+            get(get(node.spec, "control", Dict()), "dt_scope", "auto") == "global"
+        union!(explicit ? eligible : eager, first.(operator_refs(node)))
+        union!(eager, first.(frozen_refs(node)))
+    end
+    return setdiff(eligible, eager)
+end
+
+# Prove that skipping the compiled document cannot hide a different input
+# signature. More general documents fall back to the normal eager builder.
+function deferable_jacobian(src, r, entry)
+    isempty(discover(JSON.parsefile(r.path))) || return false
+    flat = EarthSciAST.flatten(EarthSciAST.load_string(JSON.json(src)))
+    ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
+    params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
+    for (n, v) in flat.parameters
+        isempty(ext(v)) || continue
+        v.default isa Real && haskey(params, n) && isequal(Float64(v.default), params[n]) || return false
+    end
+    slots = Dict(s.name => s.shape for s in EarthSciAST.forcing_slots(r.prog))
+    for n in fed_parameters(flat)
+        get(slots, n, nothing) == ext(flat.parameters[n]) || return false
+    end
+    states = Dict(b.name => collect(Int, b.shape) for b in EarthSciAST.state_layout(r.prog))
+    for (n, shape) in states
+        haskey(flat.state_variables, n) && ext(flat.state_variables[n]) == shape || return false
+    end
+    for (k, raw) in enumerate(entry["structure"]["bands"])
+        b = BandEntry(raw)
+        haskey(states, b.row) && haskey(states, b.col) || return false
+        field = get(flat.state_variables, "JacobianEval.J_$k", nothing)
+        field !== nothing && ext(field) == vcat(states[b.row], Int[hi for (_, _, hi) in b.contracted]) || return false
+    end
+    return true
+end
+
+function deferred_document(path, src, name, tspan, layout, pnames)
+    return DeferredBuild{PlanDocument}() do
+        bind_document(build_plan_document(path, name, tspan; json = src), layout, pnames, name)
+    end
+end
+
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
 function planned_operator(
-        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing;
+        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         docjson = nothing, held = nothing, unlocated = false
     )
     st = entry["structure"]
@@ -1456,20 +1568,11 @@ function planned_operator(
     # `rhs` only, and its bands are never scattered.
     bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
-    # The band fields: JacobianEval.J_k over the row's extents and the
-    # contracted dimensions (spec/plan.md §6.2), column-major.
-    fields = map(enumerate(bands)) do (k, b)
-        ext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
-        Int[
-            get(j.slots, element_name("JacobianEval.J_$k", c)) do
-                throw(ConfigError("operator '$name': derived/$name.jacobian.esm has no band field element $(element_name("JacobianEval.J_$k", c))"))
-            end for c in cells(ext)
-        ]
-    end
-    # An operator reference in a column index resolves against the
-    # registry of the bands' source, the operator's first document.
-    bandpts = j === nothing ? NTuple{4, Int}[] : band_points(L, bands; operators = band_operators(st["bands"], r.path))
-    points = NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
+    operators = j === nothing ? nothing : band_operators(st["bands"], r.path)
+    make_bandpts() = band_points(L, bands; operators)
+    bandpts = j isa DeferredBuild ? DeferredPoints{4}(make_bandpts) : make_bandpts()
+    make_points() = scatter_points(resolve(j), bands, bandpts, L, name)
+    points = j isa DeferredBuild ? DeferredPoints{3}(make_points) : make_points()
     # §6.7: field J_k of the time-derivative document is over its row
     # variable's extents; cell f adds into that variable's cell f.
     tpoints = NTuple{3, Int}[]
@@ -1496,6 +1599,20 @@ function planned_operator(
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         held, unlocated
     )
+end
+
+function scatter_points(j, bands, bandpts, L, name)
+    # The band fields: JacobianEval.J_k over the row's extents and the
+    # contracted dimensions (spec/plan.md §6.2), column-major.
+    fields = map(enumerate(bands)) do (k, b)
+        ext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
+        Int[
+            get(j.slots, element_name("JacobianEval.J_$k", c)) do
+                throw(ConfigError("operator '$name': derived/$name.jacobian.esm has no band field element $(element_name("JacobianEval.J_$k", c))"))
+            end for c in cells(ext)
+        ]
+    end
+    return NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
 end
 
 """
