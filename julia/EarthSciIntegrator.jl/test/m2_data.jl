@@ -75,6 +75,16 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         for (s, b) in zip(fs.slots, fs.bufs)
             @test reinterpret(UInt64, mine[s.name]) == reinterpret(UInt64, b)
         end
+        # A different provider can add a global epoch between this provider's
+        # anchors. Reuse the two-record sample, including after a backward seek.
+        t = F.epochs[1]
+        n = "Decay.F_k"
+        a = EarthSciIntegrator.discrete_buffer(F, n, t)
+        reads = length(F.report)
+        @test EarthSciIntegrator.discrete_buffer(F, n, t + 1) === a
+        @test length(F.report) == reads
+        @test EarthSciIntegrator.discrete_buffer(F, n, F.epochs[2]) != a
+        @test EarthSciIntegrator.discrete_buffer(F, n, t) == a
         # The bracket at t₀ = 22:00 holds hours 22 and 23 of 1 January.
         K(h, i) = 1.0e-4 * (1 + i / 2 + (h % 5) / 4)
         @test mine["Decay.F_k"] == [K(h, i) for h in (22, 23) for i in 0:2][[1, 4, 2, 5, 3, 6]]
