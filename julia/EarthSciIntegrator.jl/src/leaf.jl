@@ -89,6 +89,19 @@ function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = 
     return erk_step(m, f!, u, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate)
 end
 
+# The switched operator and linear solver are fixed across attempts in a leaf.
+function forward_attempt(ctx, leaf, fsw, p, u, t, h, k1, adaptive, hist, sw, estimate, workspace)
+    prev = set_step_start!(t)
+    try
+        if ctx isa RosenbrockContext
+            return rosenbrock_step(leaf.method, ctx, u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace)
+        end
+        return method_step(leaf, fsw(p), p, u, t, h, k1, adaptive, hist, sw; estimate, workspace)
+    finally
+        set_step_start!(prev)
+    end
+end
+
 """
     leaf_switching(leaf, p) -> Union{Nothing, SwitchState}
 
@@ -178,6 +191,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     # Switching surfaces (spec/methods.md §16): the leaf's mode, its
     # operators in that mode, and the monitors at the current state.
     sw = leaf_switching(leaf, p)
+    ctx = leaf.method isa RosenbrockMethod ? rosenbrock_context(leaf, sw) : nothing
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     fsw(pp) = (out, x, τ) -> eval_rhs!(out, swops, x, pp, τ)
     mon = sw === nothing ? Float64[] : sw_begin!(sw, u, p, ta, Δ)
@@ -268,9 +282,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
         freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
-        res = let u = u, t = t, hist = hist
-            with_step_start(() -> method_step(leaf, fsw(pp), pp, u, t, h, k1, adaptive, hist, sw; workspace), t)
-        end
+        res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace)
         nf += res.nf
         # A shard unit's re-sharding signal (spec/partitioning.md §6.2): the
         # ratios of the attempt's error estimate, when it has a finite one.
@@ -315,7 +327,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
                             kx = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == x)) ? fsal : nothing
                             px = pstep(x)
                             held && freeze!(leaf.ops, u, px, t, x)
-                            r = with_step_start(() -> method_step(leaf, fsw(px), px, u, t, x, kx, adaptive, hist, sw; estimate = false, workspace), t)
+                            r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace)
                             nf += r.nf
                             r.newton_fail || r.singular ? nothing : r.u
                         end

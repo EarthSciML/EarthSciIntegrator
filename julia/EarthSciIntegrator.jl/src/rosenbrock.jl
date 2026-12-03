@@ -39,7 +39,24 @@
 struct BlockRosenbrockWorkspace
     jacobian::Vector{Float64}
     iteration_matrix::Vector{Float64}
+    permutation::Vector{Int}
+    inverse_pivots::Vector{Float64}
+    ft::Vector{Float64}
+    f0::Vector{Float64}
+    f1::Vector{Float64}
+    stage::Vector{Float64}
+    k1::Vector{Float64}
+    k2::Vector{Float64}
+    error::Vector{Float64}
 end
+
+# A forward block solve owns its workspace until the leaf returns. Tangent
+# and adjoint stage reconstruction uses independent arrays of its scalar type.
+stage_buffer(::Nothing, field, ::Type{T}, n) where {T} = Vector{T}(undef, n)
+stage_buffer(ws::BlockRosenbrockWorkspace, field, ::Type{Float64}, n) = resize!(getproperty(ws, field), n)
+stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
+stage_solve!(F::BlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
+
 
 """A Rosenbrock method: the transformed form or Rosenbrock23's ode23s form."""
 struct RosenbrockMethod <: AbstractMethod
@@ -59,7 +76,7 @@ struct RosenbrockMethod <: AbstractMethod
     workspaces::ForwardWorkspacePool{BlockRosenbrockWorkspace}
 end
 
-new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[])
+new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 8)...)
 
 function RosenbrockMethod(tab::Tableau)
     if tab.form === :rosenbrock23
@@ -122,7 +139,7 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
     jac!(ctx.ops, J, u, p, t)
     ft = nothing
     if forms_ft(m, ctx)
-        ft = zeros(T, N)
+        ft = fill!(stage_buffer(workspace, :ft, T, N), zero(T))
         ft!(ctx.ops, ft, u, p, t)
     end
     α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
@@ -130,7 +147,7 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
         factor_W(J, α, ctx.ls; mass = ctx.mass)
     else
         W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
-        lu_factor(form_W!(W, J, α, ctx.mass), ctx.ls.pivot)
+        lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots)
     end
     return J, ft, F
 end
@@ -159,17 +176,27 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     if m.form === :rosenbrock23
         dtγ = h * m.d[1]
         σ = inv(dtγ)
-        f0 = k1 === nothing ? (nf += 1; feval(u, tk1)) : k1
-        r1 = copy(f0)
+        f0 = if k1 === nothing
+            out = fill!(stage_buffer(workspace, :f0, T, N), zero(T))
+            rhs!(ctx.ops, out, u, p, tk1)
+            nf += 1
+            out
+        else
+            k1
+        end
+        r1 = copyto!(stage_buffer(workspace, :k1, T, N), f0)
         ft === nothing || _addto!(r1, dtγ, ft)
-        kk1 = lu_solve(F, r1) .* σ
-        U2 = convert(Vector{T}, copy(u))
+        kk1 = stage_solve!(F, r1, workspace)
+        kk1 .*= σ
+        U2 = copyto!(stage_buffer(workspace, :stage, T, N), u)
         _addto!(U2, h / 2, kk1)
         violation |= _stage_violation(ctx, u) || _stage_violation(ctx, U2)
-        f1 = feval(U2, t + h / 2)
+        f1 = fill!(stage_buffer(workspace, :f1, T, N), zero(T))
+        rhs!(ctx.ops, f1, U2, p, t + h / 2)
         nf += 1
-        r2 = f1 .- kk1
-        kk2 = lu_solve(F, r2)
+        r2 = stage_buffer(workspace, :k2, T, N)
+        @. r2 = f1 - kk1
+        kk2 = stage_solve!(F, r2, workspace)
         @inbounds for j in eachindex(kk2)
             kk2[j] = kk2[j] * σ + kk1[j]
         end
@@ -248,16 +275,17 @@ function rosenbrock_step(
             kk1, kk2 = st.k
             f0, f1 = st.fv
             c32 = m.c32
-            r3 = similar(f2)
+            r3 = stage_buffer(workspace, :error, eltype(f2), length(f2))
             @inbounds for j in eachindex(r3)
                 r3[j] = (f2[j] - c32 * (kk2[j] - f1[j])) - 2 * (kk1[j] - f0[j])
             end
             # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
             # second order when f depends on t (spec/methods.md §4.3, D62).
             st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
-            kk3 = lu_solve(st.F, r3) .* inv(h * m.d[1])
+            kk3 = stage_solve!(st.F, r3, workspace)
+            kk3 .*= inv(h * m.d[1])
             dto6 = h / 6
-            e = similar(f2)
+            e = kk3
             @inbounds for j in eachindex(e)
                 e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
             end

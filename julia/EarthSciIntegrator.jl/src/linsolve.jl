@@ -226,11 +226,13 @@ function form_W!(W::BlockJacobian, J::BlockJacobian, α, mass)
     return W
 end
 
-function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
+lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T} = lu_factor!(W, pivot, Int[], T[])
+function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector{T}) where {T}
     nc, n = W.ncells, W.n
     a = W.data
     at(i, j) = (i * n + j) * nc          # 0-based (i, j) → offset of lane 0, minus 1
-    perm = Vector{Int}(undef, n * nc)
+    resize!(perm, n * nc)
+    resize!(pinv, nc)
     ok = true
     @inbounds for k in 0:(n - 1)
         if pivot
@@ -259,7 +261,9 @@ function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
             _singular_pivot(a[at(k, k) + c]) && (ok = false)
         end
         ok || return BlockLU{T}(nc, n, a, perm, false)
-        pinv = [inv(a[at(k, k) + c]) for c in 1:nc]
+        for c in 1:nc
+            pinv[c] = inv(a[at(k, k) + c])
+        end
         for i in (k + 1):(n - 1)
             for c in 1:nc
                 a[at(i, k) + c] = a[at(i, k) + c] * pinv[c]
@@ -275,11 +279,13 @@ function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
 end
 
 function lu_solve(F::BlockLU, b::AbstractVector)
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+function lu_solve!(F::BlockLU, x::AbstractVector)
     nc, n, a = F.ncells, F.n, F.F
     at(i, j) = (i * n + j) * nc
-    T = promote_type(eltype(a), eltype(b))
-    x = Vector{T}(undef, length(b))
-    copyto!(x, b)
     @inbounds for k in 0:(n - 1), c in 1:nc
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
