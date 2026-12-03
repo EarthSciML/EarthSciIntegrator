@@ -1837,6 +1837,18 @@ impl<T: Scalar> Bound<'_, T> {
         }
     }
 
+    /// Takes the lagged inputs (D175) of the leaf's operators at the leaf
+    /// state `u`, the start of a `split_explicit` substep (`first`: the
+    /// stage's first). Call it inside the stage, after
+    /// [`set_step`](Bound::set_step).
+    pub fn lag_inputs(&self, u: &[T], p: &[f64], t: f64, first: bool) {
+        for op in self.leaf.ops.iter() {
+            if op.lags() {
+                self.model(u, &[], |uu, _| op.lag(uu, p, t, first));
+            }
+        }
+    }
+
     /// The constant sum [`freeze`](Bound::freeze) set, over the leaf's
     /// state vector: its frozen operators' tendency and an enclosing
     /// `split_explicit` node's constant; empty when it has neither.

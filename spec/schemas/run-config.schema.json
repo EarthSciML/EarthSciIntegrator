@@ -387,6 +387,11 @@
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
+            },
+            "lag": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
             }
           }
         }

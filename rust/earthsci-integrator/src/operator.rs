@@ -286,6 +286,18 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether some of its held inputs are lagged (D175): taken a substep
+    /// late by the `split_explicit` node that advances it.
+    fn lags(&self) -> bool {
+        false
+    }
+    /// Evaluates its lagged inputs at the model state `u`, the start of a
+    /// `split_explicit` substep, with its other held inputs at their held
+    /// values; sets each lagged input, for the substep's calls, to its
+    /// value at the start of the previous substep of the stage, or, when
+    /// `first`, at `u` (spec/methods.md §17, D175). A no-op without lagged
+    /// inputs. Call it after [`hold`](Operator::hold) has held the stage's.
+    fn lag(&self, _u: &[T], _p: &[f64], _t: f64, _first: bool) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.

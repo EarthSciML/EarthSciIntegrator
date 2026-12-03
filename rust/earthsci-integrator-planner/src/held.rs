@@ -125,20 +125,69 @@ fn named_of(
     held
 }
 
+/// The observeds of `named` that the definitions of `from` read, directly
+/// or through observed definitions, not followed past a named one: the
+/// `hold` entries a `lag` entry's value is computed from (D175).
+fn named_from(
+    info: &ModelInfo,
+    defs: &BTreeMap<String, Vec<&earthsci_ast::Expr>>,
+    from: &BTreeSet<String>,
+    named: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut held = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<String> = from
+        .iter()
+        .flat_map(|o| defs.get(o).into_iter().flatten())
+        .flat_map(|d| info.names_in(d))
+        .collect();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if named.contains(&n) {
+            held.insert(n);
+            continue;
+        }
+        for d in defs.get(&n).into_iter().flatten() {
+            todo.extend(info.names_in(d));
+        }
+    }
+    held
+}
+
 /// A `split_explicit` node's `hold` list (D174), with each entry's pointer.
 fn split_hold(n: &Node) -> Vec<(String, String)> {
+    split_list(n, "hold")
+}
+
+/// A `split_explicit` node's `lag` list (D175), with each entry's pointer.
+fn split_lag(n: &Node) -> Vec<(String, String)> {
+    split_list(n, "lag")
+}
+
+fn split_list(n: &Node, key: &str) -> Vec<(String, String)> {
     let Some(list) = n
         .value
         .get("split_explicit")
-        .and_then(|b| b.get("hold"))
+        .and_then(|b| b.get(key))
         .and_then(serde_json::Value::as_array)
     else {
         return Vec::new();
     };
-    let at = ptr(&n.key_ptr("split_explicit"), "hold");
+    let at = ptr(&n.key_ptr("split_explicit"), key);
     list.iter()
         .enumerate()
         .filter_map(|(i, v)| v.as_str().map(|s| (s.to_string(), ptr(&at, i))))
+        .collect()
+}
+
+/// Every observed some `split_explicit` node's `lag` names (D175): a fast
+/// operator's lagged inputs are its held observeds among these.
+pub fn lag_names(root: &Node) -> BTreeSet<String> {
+    root.preorder()
+        .iter()
+        .flat_map(|n| split_lag(n).into_iter().map(|(o, _)| o))
         .collect()
 }
 
@@ -190,7 +239,10 @@ pub fn held_inputs(
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let owners = Owners::new(rc, ops);
     let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
-    let has_split_hold = root.preorder().iter().any(|n| !split_hold(n).is_empty());
+    let has_split_hold = root
+        .preorder()
+        .iter()
+        .any(|n| !split_hold(n).is_empty() || !split_lag(n).is_empty());
     if owners.pairs.is_empty() && !has_split_hold {
         return Ok(BTreeMap::new());
     }
@@ -212,21 +264,36 @@ pub fn held_inputs(
             // D174: a split_explicit node's fast operators hold the
             // observeds its `hold` names, at each stage's predictor; it
             // holds nothing by the ownership rule.
+            // D175: and the observeds its `lag` names, at the start of the
+            // previous substep, with whatever `hold` entries their values
+            // are computed from.
             Kind::SplitExplicit => {
                 let hold = split_hold(n);
-                if hold.is_empty() {
+                let lag = split_lag(n);
+                if hold.is_empty() && lag.is_empty() {
                     continue;
                 }
-                for (o, at) in &hold {
-                    if !info.is_observed(o) {
-                        return Err(refuse(
-                            codes::SPLIT_EXPLICIT_INVALID,
-                            at,
-                            format!("hold names {o}, which is not an observed of the model; a split_explicit node holds observeds (spec/run-config.md §4.11)"),
-                        ));
+                for (key, list) in [("hold", &hold), ("lag", &lag)] {
+                    for (o, at) in list {
+                        if !info.is_observed(o) {
+                            return Err(refuse(
+                                codes::SPLIT_EXPLICIT_INVALID,
+                                at,
+                                format!("{key} names {o}, which is not an observed of the model; a split_explicit node's {key} names observeds (spec/run-config.md §4.11)"),
+                            ));
+                        }
                     }
                 }
-                let named: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
+                let hold_set: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
+                if let Some((o, at)) = lag.iter().find(|(o, _)| hold_set.contains(o)) {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        at,
+                        format!("lag names {o}, which hold also names; an observed is held at the stage's predictor or lagged a substep, not both (spec/run-config.md §4.11)"),
+                    ));
+                }
+                let lag_set: BTreeSet<String> = lag.iter().map(|(o, _)| o.clone()).collect();
+                let named: BTreeSet<String> = hold_set.union(&lag_set).cloned().collect();
                 let at = n.key_ptr("split_explicit");
                 let fast: Vec<String> = crate::schedule::split_ops(n)
                     .into_iter()
@@ -238,16 +305,23 @@ pub fn held_inputs(
                     let Some((key, op)) = ops.get_key_value(name) else {
                         continue;
                     };
-                    let h = named_of(info, &defs, op, terms, &named);
+                    let mut h = named_of(info, &defs, op, terms, &named);
+                    // A lagged value is computed with the operator's held
+                    // values of the `hold` entries it reads (D175), so the
+                    // operator holds those too.
+                    let lagged: BTreeSet<String> = h.intersection(&lag_set).cloned().collect();
+                    h.extend(named_from(info, &defs, &lagged, &hold_set));
                     used.extend(h.iter().cloned());
                     sets.push((key, h));
                 }
-                if let Some((o, at)) = hold.iter().find(|(o, _)| !used.contains(o)) {
-                    return Err(refuse(
-                        codes::SPLIT_EXPLICIT_INVALID,
-                        at,
-                        format!("hold names {o}, which no fast operator of the node reads (spec/run-config.md §4.11)"),
-                    ));
+                for (key, list) in [("hold", &hold), ("lag", &lag)] {
+                    if let Some((o, at)) = list.iter().find(|(o, _)| !used.contains(o)) {
+                        return Err(refuse(
+                            codes::SPLIT_EXPLICIT_INVALID,
+                            at,
+                            format!("{key} names {o}, which no fast operator of the node reads (spec/run-config.md §4.11)"),
+                        ));
+                    }
                 }
             }
             _ => {}

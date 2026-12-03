@@ -1167,6 +1167,8 @@ fn build_split<T: Scalar>(
     // D174: the fast operators' held inputs are taken at each stage's
     // predictor.
     let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
+    // D175: and their lagged inputs at each substep's start.
+    let lags_any = fast.iter().any(|f| f.ops.iter().any(|o| o.lags()));
     let persist = std::sync::Mutex::new((
         slow.initial_persist(),
         fast.iter().map(|f| f.initial_persist()).collect(),
@@ -1178,6 +1180,7 @@ fn build_split<T: Scalar>(
         slow_only,
         substeps: se.substeps,
         holds_any,
+        lags_any,
         persist,
     })
 }

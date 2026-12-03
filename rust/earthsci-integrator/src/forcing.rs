@@ -82,13 +82,27 @@ impl Drop for StageHoldScope {
 
 pub(crate) type HeldValues = Rc<[Vec<f64>]>;
 
-/// One bound leaf invocation's held inputs, keyed by its held operators.
+/// One bound leaf invocation's held inputs, keyed by its held operators;
+/// and, inside a `split_explicit` stage, each lagged operator's lagged
+/// values at the start of the last substep (D175).
 #[derive(Clone, Default)]
-pub(crate) struct StepHolds(Rc<RefCell<HashMap<usize, HeldValues>>>);
+pub(crate) struct StepHolds(
+    Rc<RefCell<HashMap<usize, HeldValues>>>,
+    Rc<RefCell<HashMap<usize, HeldValues>>>,
+);
 
 impl StepHolds {
     pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The lagged values sampled at the start of the last substep (D175).
+    pub(crate) fn last(&self, id: usize) -> Option<HeldValues> {
+        self.1.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn set_last(&self, id: usize, values: HeldValues) {
+        self.1.borrow_mut().insert(id, values);
     }
 
     pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {

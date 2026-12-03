@@ -255,6 +255,8 @@ pub struct SplitExplicitNode {
     pub frozen: Option<Value>,
     /// The observeds `hold` names (D174).
     pub hold: Vec<String>,
+    /// The observeds `lag` names (D175).
+    pub lag: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +283,11 @@ struct SplitBody {
     /// runtime reads those from the plan.
     #[serde(default)]
     hold: Vec<String>,
+    /// The observeds the fast operators take a substep late (D175). The
+    /// planner turns them into the operators' lagged inputs; the runtime
+    /// reads those from the plan.
+    #[serde(default)]
+    lag: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -480,6 +487,7 @@ impl Node {
                     epssm,
                     frozen: b.frozen,
                     hold: b.hold,
+                    lag: b.lag,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

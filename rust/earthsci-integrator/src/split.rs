@@ -53,6 +53,9 @@ pub struct SplitSpec<T: Scalar> {
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D174).
     pub holds_any: bool,
+    /// Whether some fast operator has lagged inputs, which the node takes
+    /// at the start of each substep (D175).
+    pub lags_any: bool,
     /// The slow leaf's held frozen tendencies across invocations (D145),
     /// and each fast leaf's persistent state.
     pub persist: Mutex<(LeafPersist, Vec<LeafPersist>)>,
@@ -151,6 +154,16 @@ impl<T: Scalar> SplitSpec<T> {
                 } else {
                     t0 + (s + 1) as f64 * tau
                 };
+                // D175: the lagged inputs, at this substep's start state
+                // for the next substep, and from the last substep's start
+                // for this one (this one's own in the stage's first).
+                if self.lags_any {
+                    for f in &self.fast {
+                        let b = f.bound(&y);
+                        b.set_step(ta, tb - ta);
+                        b.lag_inputs(&f.gather(&y), cx.p, ta, s == 0);
+                    }
+                }
                 for (f, fp) in self.fast.iter().zip(fast_persist.iter_mut()) {
                     let call = LeafCall {
                         p: cx.p,

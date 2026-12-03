@@ -76,6 +76,9 @@ pub struct Planned {
     /// Each operator's held observeds (§5.4.1, D165), for those that have
     /// some, in code-point order.
     pub held: BTreeMap<String, Vec<String>>,
+    /// A split_explicit node's fast operator's lagged observeds (D175): its
+    /// held observeds that the node's `lag` names, in code-point order.
+    pub lagged: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -546,6 +549,21 @@ fn plan_read(
     // Preserve this tree when holds narrow a leaf's locality. Regrouping
     // operators could put an observed back in the leaf that holds it.
     let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &root)?;
+    // D175: each fast operator's lagged observeds, among its held ones.
+    let lag_names = crate::held::lag_names(&root);
+    let lagged: BTreeMap<String, Vec<String>> = held
+        .iter()
+        .map(|(n, h)| {
+            (
+                n.clone(),
+                h.iter()
+                    .filter(|o| lag_names.contains(*o))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {
@@ -601,6 +619,7 @@ fn plan_read(
     // it, and it is written with the other derived documents.
     let mut rhs_docs = BTreeMap::new();
     let mut held_docs: BTreeMap<String, Value> = BTreeMap::new();
+    let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_flats = BTreeMap::new();
     let mut jac_docs = BTreeMap::new();
     let mut structures = BTreeMap::new();
@@ -691,6 +710,17 @@ fn plan_read(
         }
         if let Some(h) = held.get(name) {
             held_docs.insert(name.clone(), held_values_document(&info, name, h));
+            // D175: the lagged observeds' values with the operator's other
+            // held observeds as states, which the runtime sets to their
+            // held values.
+            if let Some(l) = lagged.get(name) {
+                let rest: BTreeSet<String> =
+                    h.iter().filter(|o| !l.contains(*o)).cloned().collect();
+                lagged_docs.insert(
+                    name.clone(),
+                    held_values_document(&info.with_held(&rest), name, l),
+                );
+            }
         }
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
@@ -1071,6 +1101,7 @@ fn plan_read(
 
     let mut planned = Planned {
         held: held.clone(),
+        lagged: lagged.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1142,6 +1173,10 @@ fn plan_read(
                     // §6.9 (D165): the held-values document.
                     if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
+                    }
+                    // D175: the lagged-values document.
+                    if let Some(d) = lagged_docs.get(name) {
+                        e.push(("lagged", derived::to_bytes(d)));
                     }
                     e
                 },
@@ -1491,6 +1526,10 @@ impl Planned {
         // §5.4.1 (D165): the held observeds, in order.
         if let Some(h) = self.held.get(name) {
             out.insert("held".into(), json!(h));
+        }
+        // D175: the held observeds it takes a substep late.
+        if let Some(l) = self.lagged.get(name) {
+            out.insert("lagged".into(), json!(l));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());

@@ -1233,3 +1233,254 @@ fn planned_hold_refusals() {
         }
     }
 }
+
+/// The scalar model of [`planned_lag`]: the oscillator of
+/// [`planned_hold_case`] with a divergence damping on `Fu` written as WRF's
+/// `smdiv` is, `u_t = −w (pe + sd (pe − pm1))`, where `pe = cc p` and
+/// `pm1 = pe` are observeds of `Fp` (`cc` held at each stage's predictor):
+/// with `lag` naming `Fp.pm1` the node hands `fu` the value `pe` had at the
+/// start of the previous substep, as WRF's `calc_p_rho` keeps `pm1`.
+fn planned_lag_case(
+    dir: &std::path::Path,
+    hold: serde_json::Value,
+    lag: serde_json::Value,
+) -> std::path::PathBuf {
+    let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-lag"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[
+                {"lhs":dx("u"),"rhs":mul(json!(-w), add(json!("Fp.pe"), mul(json!(sd), sub(json!("Fp.pe"), json!("Fp.pm1")))))}]},
+            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"},"pe":{"type":"unknown"},"pm1":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":add(mul(json!(w), json!("Fu.u")), mul(json!(-1.0), mul(json!("cc"), json!("p"))))},
+                {"lhs":"cc","rhs":mul(json!(c), add(json!(1.0), add(mul(json!(a), json!("S.q")), mul(json!(b), mul(json!("p"), json!("p"))))))},
+                {"lhs":"pe","rhs":mul(json!("cc"), json!("p"))},
+                {"lhs":"pm1","rhs":json!("pe")}]},
+            "S":{"variables":{"q":var(2.0),"qq":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("qq")), mul(json!(g), json!("Fp.p")))},
+                {"lhs":"qq","rhs":json!("q")}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    if !hold.is_null() {
+        body["hold"] = hold;
+    }
+    if !lag.is_null() {
+        body["lag"] = lag;
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
+                     "s":{"select":{"components":"S"}}},
+        "schedule":{"split_explicit":body},
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// Plans and runs [`planned_lag_case`]; the final state by variable name.
+fn run_planned_lag(
+    tag: &str,
+    hold: serde_json::Value,
+    lag: serde_json::Value,
+) -> (serde_json::Value, Vec<(String, f64)>) {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
+    let input = planned_lag_case(&dir, hold, lag);
+    let p =
+        plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
+    p.write(&dir).unwrap();
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let names = lp.problem.variables.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let got = out.outputs.last().unwrap().1.clone();
+    (pj, names.into_iter().zip(got).collect())
+}
+
+/// How the scalar scheme of [`planned_lag`] takes `pm1`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pm1 {
+    /// D175: `pe` at the previous substep's start, with `cc` held at the
+    /// stage's predictor; at the stage's first substep, its own start.
+    Lagged,
+    /// As without `lag`: `pe` at the substep's own start (no damping).
+    Current,
+    /// `pe` at the previous substep's start with `cc` taken there too.
+    LaggedFreshCc,
+}
+
+fn lag_scheme(m: Pm1) -> (f64, f64, f64) {
+    let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        for (dk, mk, tau) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ] {
+            let r = -k * qs + g * ps;
+            let cs = cc(qs, ps);
+            let (mut uu, mut pp) = (un, pn);
+            let mut last: Option<f64> = None;
+            for _ in 0..mk {
+                let now = match m {
+                    Pm1::LaggedFreshCc => cc(qn, pp) * pp,
+                    _ => cs * pp,
+                };
+                let pm1 = match m {
+                    Pm1::Current => cs * pp,
+                    _ => last.unwrap_or(now),
+                };
+                last = Some(now);
+                let pe = cs * pp;
+                uu += tau * (-w * (pe + sd * (pe - pm1)));
+                pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * r;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+/// D175, planned end to end: `lag: ["Fp.pm1"]` hands `fu` the damping
+/// pressure of the previous substep, computed with `cc` at the stage's
+/// predictor, and its own substep's at a stage's first substep (WRF's
+/// `calc_p_rho` with `step == 0`). The run matches the scheme written out
+/// on the scalars; without `lag` it is the undamped scheme.
+#[test]
+fn planned_lag() {
+    let (pj, got) = run_planned_lag("split_planned_lag", json!(["Fp.cc"]), json!(["Fp.pm1"]));
+    assert_eq!(
+        pj["operators"]["fu"]["held"],
+        json!(["Fp.cc", "Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["lagged"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fp"]["held"],
+        json!(["Fp.cc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert!(pj["operators"]["fp"]
+        .get("lagged")
+        .is_none_or(|h| h.is_null()));
+    assert_eq!(
+        pj["schedule"]["split_explicit"]["lag"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["schedule"]
+    );
+    let pick = |v: (f64, f64, f64), name: &str| {
+        if name.contains(".u") {
+            v.0
+        } else if name.contains(".p") {
+            v.1
+        } else {
+            v.2
+        }
+    };
+    let want = lag_scheme(Pm1::Lagged);
+    let mut worst = 0.0f64;
+    for (name, v) in &got {
+        let w = pick(want, name);
+        worst = worst.max((v - w).abs() / w.abs().max(1.0));
+        assert!(
+            (v - w).abs() <= 1e-12 * w.abs().max(1.0),
+            "{name}: {v} vs {w}"
+        );
+    }
+    // Both alternatives are different schemes, far from round-off.
+    let undamped = lag_scheme(Pm1::Current);
+    let fresh = lag_scheme(Pm1::LaggedFreshCc);
+    let d_undamped = (undamped.0 - want.0).abs();
+    let d_fresh = (fresh.0 - want.0).abs();
+    eprintln!("planned lag: max rel diff {worst:e}; undamped moves u by {d_undamped:e}, pm1 with cc at the lagged state by {d_fresh:e}");
+    assert!(d_undamped > 1e-4, "{d_undamped:e}");
+    assert!(d_fresh > 1e-8, "{d_fresh:e}");
+
+    // Without `lag`, pm1 is read at the substep's state: no damping.
+    let (_, plain) = run_planned_lag(
+        "split_planned_nolag",
+        json!(["Fp.cc"]),
+        serde_json::Value::Null,
+    );
+    for (name, v) in &plain {
+        let w = pick(undamped, name);
+        assert!(
+            (v - w).abs() <= 1e-12 * w.abs().max(1.0),
+            "{name}: {v} vs {w}"
+        );
+    }
+}
+
+/// D175: `lag` names observeds a fast operator reads, and none `hold` names.
+#[test]
+fn planned_lag_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (tag, hold, lag, ptr) in [
+        (
+            "state",
+            json!(["Fp.cc"]),
+            json!(["Fp.p"]),
+            "/schedule/split_explicit/lag/0",
+        ),
+        (
+            "both",
+            json!(["Fp.cc", "Fp.pm1"]),
+            json!(["Fp.pm1"]),
+            "/schedule/split_explicit/lag/0",
+        ),
+        (
+            "unread",
+            json!(["Fp.cc"]),
+            json!(["Fp.pm1", "S.qq"]),
+            "/schedule/split_explicit/lag/1",
+        ),
+    ] {
+        let input = planned_lag_case(&base.join(format!("split_lag_refuse_{tag}")), hold, lag);
+        match plan(&input, &Options::default(), &AstDiffBands) {
+            Ok(_) => panic!("{tag}: planned"),
+            Err(e) => {
+                let s = format!("{e:?}");
+                assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
+                assert!(s.contains(ptr), "{tag}: {s}");
+            }
+        }
+    }
+}

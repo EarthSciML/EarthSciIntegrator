@@ -1705,6 +1705,11 @@ pub fn write(
             if let Some(h) = b.get("hold") {
                 body.insert("hold".into(), h.clone());
             }
+            // D175: the observeds they take a substep late (the operators'
+            // plan entries list them as `lagged`).
+            if let Some(l) = b.get("lag") {
+                body.insert("lag".into(), l.clone());
+            }
             out.insert("split_explicit".into(), Value::Object(body));
         }
         // Written elsewhere.
