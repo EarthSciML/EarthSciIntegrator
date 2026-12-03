@@ -2773,7 +2773,11 @@ fn build_operator(
         .ok_or_else(|| bad("no bands".into()))?;
     let mut field_index = 0;
     for (k, b) in bands.iter().enumerate() {
-        let active = !split_jacobian || entry["writes"].as_array().expect("checked above").contains(&b["col"]);
+        let active = !split_jacobian
+            || entry["writes"]
+                .as_array()
+                .expect("checked above")
+                .contains(&b["col"]);
         let Some(jacobian) = jacobian.as_ref().filter(|_| active) else {
             // reads() is a may-read set. A band with no executable field can
             // conservatively cover its source variable without expanding its
