@@ -1,0 +1,41 @@
+{
+  "esm": "2.4.0",
+  "metadata": {"name": "step_increment"},
+  "index_sets": {
+    "cell": {"kind": "interval", "size": 4}
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "mass": {"type": "unknown", "shape": ["cell"], "default": 1},
+        "count": {"type": "unknown", "shape": ["cell"], "default": 3},
+        "growth": {"type": "parameter", "shape": ["cell"], "default": 0.125},
+        "remapped": {"type": "unknown", "shape": ["cell"]}
+      },
+      "equations": [
+        {
+          "lhs": {"op": "D", "args": ["mass"], "wrt": "t"},
+          "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 4]},
+            "expr": {"op": "*", "args": [0.125, "i", {"op": "index", "args": ["mass", "i"]}]}}
+        },
+        {
+          "lhs": {"op": "D", "args": ["count"], "wrt": "t"},
+          "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 4]},
+            "expr": {"op": "*", "args": [
+              {"op": "+", "args": [-0.25, {"op": "index", "args": ["growth", "i"]}]},
+              {"op": "index", "args": ["count", "i"]}
+            ]}}
+        },
+        {
+          "lhs": "remapped",
+          "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 4]},
+            "expr": {"op": "*", "args": [
+              {"op": "index", "args": ["count", "i"]},
+              {"op": "+", "args": [1, {"op": "index", "args": ["growth", "i"]}]}
+            ]}}
+        }
+      ]
+    }
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.625}}
+}

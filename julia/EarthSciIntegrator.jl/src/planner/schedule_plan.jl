@@ -407,6 +407,50 @@ function check_names(ctx, nodes)
     return nothing
 end
 
+"""Validate increment bindings against the earlier children of their sequence."""
+function check_increments(ctx, n::SNode, earlier = SNode[])
+    seen = Set{String}()
+    m = ctx.model
+    method = get(n.spec, n.kind == "solve" ? "method" : "initialize", Dict())
+    recover = get(method, "recover", Any[])
+    for (i, binding) in enumerate(get(n.spec, "uses_increment", Any[]))
+        at = nptr(n, "uses_increment", i - 1)
+        from = binding["from"]
+        any(c -> c.id == from, earlier) || refuse(
+            "increment_source_invalid", jptr(at, "from"), "$from is not an earlier child of the same sequence"
+        )
+        states = binding["states"]
+        for param in sort!(String.(collect(keys(states))))
+            loc = jptr(at, "states", param)
+            state = String(states[param])
+            need_kind(m, param, :parameter, loc, "increment parameter")
+            need_kind(m, state, :state, loc, "increment state")
+            step_bound = if n.kind == "map"
+                haskey(get(ctx.maps[n.spec["map"]], "bind_dt", Dict()), param)
+            elseif is_leaflike(n)
+                any(b -> b[1] == param, leaf_bindings(n, ctx.ops))
+            else
+                false
+            end
+            (
+                haskey(get(n.spec, "bind_dt", Dict()), param) || step_bound || param in seen || is_forcing(m, param) ||
+                    get(m.shapes, param, String[]) != get(m.shapes, state, String[])
+            ) && refuse(
+                "increment_binding_invalid", loc,
+                "increment $state needs a parameter $param with the same shape and no other binding in this node"
+            )
+            recovery_scales(recover, param) && refuse(
+                "increment_binding_invalid", loc, "recover cannot scale the increment-bound parameter $param"
+            )
+            push!(seen, param)
+        end
+    end
+    for (i, child) in enumerate(n.children)
+        check_increments(ctx, child, n.kind == "sequence" ? view(n.children, 1:(i - 1)) : SNode[])
+    end
+    return nothing
+end
+
 """
     check_schedule(ctx, root)
 
@@ -425,6 +469,13 @@ function check_schedule(ctx, root::SNode)
             refuse("name_wrong_kind", at, "step limit $l is an array observed; a limit is a scalar")
         String(l) in ctx.limits || push!(ctx.limits, String(l))
         return nothing
+    end
+    if haskey(config, "adjoint")
+        for n in nodes
+            haskey(n.spec, "uses_increment") && refuse(
+                "unsupported_increment_adjoint", nptr(n, "uses_increment"), "an adjoint through a step increment is not implemented"
+            )
+        end
     end
     # Unsupported constructs, tree order (§0.1).
     for n in nodes
@@ -592,6 +643,7 @@ function check_schedule(ctx, root::SNode)
         end
     end
     check_rule_19(ctx, nodes)
+    check_increments(ctx, root)
     return nothing
 end
 
@@ -1037,10 +1089,12 @@ The resolved schedule (spec/plan.md §7.1): every node with its `id`, leaves by
 with `period`, `phase` (default 0) and `hold` (default `none`).
 """
 function resolve_tree(ctx, n::SNode, stiff)
-    is_leaflike(n) && return resolve_leaf(ctx, n, stiff)
-    n.kind == "solve" && return resolve_solve(ctx, n)
     out = Dict{String, Any}("id" => n.id)
-    if n.kind == "sequence" || n.kind == "strang"
+    if is_leaflike(n)
+        out = resolve_leaf(ctx, n, stiff)
+    elseif n.kind == "solve"
+        out = resolve_solve(ctx, n)
+    elseif n.kind == "sequence" || n.kind == "strang"
         out[n.kind] = Any[resolve_tree(ctx, c, stiff) for c in n.children]
     elseif n.kind == "subcycle"
         out["subcycle"] = resolve_tree(ctx, n.children[1], stiff)
@@ -1070,6 +1124,7 @@ function resolve_tree(ctx, n::SNode, stiff)
         out["phase"] = ph == 0 ? 0 : plan_duration(ctx.model, ph, nptr(n, "phase"))
         out["hold"] = get(n.spec, "hold", "none")
     end
+    haskey(n.spec, "uses_increment") && (out["uses_increment"] = n.spec["uses_increment"])
     return out
 end
 

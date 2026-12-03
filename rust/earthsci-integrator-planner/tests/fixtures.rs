@@ -95,6 +95,8 @@ const CASES: &[(&str, &str)] = &[
     ("assembly_inline", "frozen_auto"),
     ("assembly_inline", "together_scaled"),
     ("assembly_inline", "together"),
+    ("step_increment", "leaf"),
+    ("step_increment", "remap"),
     ("map_parameter", "lagged"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),

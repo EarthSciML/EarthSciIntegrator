@@ -115,14 +115,22 @@ function forcing_set_for(F::ForcingRuntime, prog, t::Real, cache::EpochSetRef)
     key = forcing_key(F, t)
     c = cache[]
     c !== nothing && c.key == key && return c.fs
+    fs = epoch_forcing_set(F, prog, key)
+    cache[] = EpochSet(key, fs)
+    return fs
+end
+
+function epoch_forcing_set(F, prog, key)
     ks, kt = key
     bt = epoch_buffers(F, kt)
     bs = ks == kt ? bt : epoch_buffers(F, ks)
-    fs = EarthSciAST.forcing_set(
-        prog, [F.records[s.name] == 2 ? bt[s.name] : bs[s.name] for s in EarthSciAST.forcing_slots(prog)]
+    defaults = EarthSciAST.default_forcing_set(prog)
+    return EarthSciAST.forcing_set(
+        prog, [
+            s.kind === :array_parameter ? defaults.bufs[i] : F.records[s.name] == 2 ? bt[s.name] : bs[s.name]
+                for (i, s) in enumerate(EarthSciAST.forcing_slots(prog))
+        ]
     )
-    cache[] = EpochSet(key, fs)
-    return fs
 end
 
 """Whether `t` starts a forcing epoch other than the first (§8.4.1, D88)."""

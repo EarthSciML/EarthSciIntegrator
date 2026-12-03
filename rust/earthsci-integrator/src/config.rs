@@ -104,6 +104,15 @@ pub struct Functional {
     pub integrate_in: Option<String>,
 }
 
+/// Read state changes made by one earlier sibling of this sequence.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncrementBinding {
+    pub from: String,
+    /// Parameter name to state name.
+    pub states: BTreeMap<String, String>,
+}
+
 /// `leaf` and `coupled` options (§4.2).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +147,8 @@ pub struct LeafNode {
     pub partition: Option<Value>,
     #[serde(default)]
     pub bind_dt: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub uses_increment: Option<Vec<IncrementBinding>>,
     /// A DAE's consistent-initialization method (spec/run-config.md §4.3).
     #[serde(default)]
     pub initialize: Option<Value>,
@@ -225,12 +236,14 @@ pub enum Node {
         id: Option<String>,
         op: String,
         /// Model parameter ← step kind (spec/run-config.md §4.4, D132).
-        bind_dt: Option<std::collections::BTreeMap<String, String>>,
+        bind_dt: Option<BTreeMap<String, String>>,
+        uses_increment: Option<Vec<IncrementBinding>>,
     },
     /// A `solve` node (spec/run-config.md §4.10), as written.
     Solve {
         id: Option<String>,
         spec: Value,
+        uses_increment: Option<Vec<IncrementBinding>>,
     },
 }
 
@@ -280,7 +293,9 @@ struct MapNode {
     map: String,
     /// Written by the planner from the map operator's `bind_dt` (D132).
     #[serde(default)]
-    bind_dt: Option<std::collections::BTreeMap<String, String>>,
+    bind_dt: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    uses_increment: Option<Vec<IncrementBinding>>,
 }
 
 impl Node {
@@ -311,6 +326,13 @@ impl Node {
             )));
         }
         let de = |e: serde_json::Error| Error::Config(format!("{}: {e}", present[0]));
+        if obj.contains_key("uses_increment")
+            && !matches!(present[0], "leaf" | "coupled" | "map" | "solve")
+        {
+            return Err(Error::Config(
+                "uses_increment needs a leaf, coupled, map or solve node".into(),
+            ));
+        }
         match present[0] {
             "leaf" => {
                 let l: LeafNode = serde_json::from_value(v.clone()).map_err(de)?;
@@ -323,6 +345,12 @@ impl Node {
             "solve" => Ok(Node::Solve {
                 id: obj.get("id").and_then(Value::as_str).map(str::to_string),
                 spec: v.clone(),
+                uses_increment: obj
+                    .get("uses_increment")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(de)?,
             }),
             "sequence" | "strang" => {
                 let s: SeqNode = serde_json::from_value(v.clone()).map_err(de)?;
@@ -362,6 +390,7 @@ impl Node {
                     id: m.id,
                     op: m.map,
                     bind_dt: m.bind_dt,
+                    uses_increment: m.uses_increment,
                 })
             }
             "every" => {
@@ -383,6 +412,54 @@ impl Node {
             ))),
         }
     }
+}
+
+impl Node {
+    pub(crate) fn uses_increment(&self) -> Option<&[IncrementBinding]> {
+        match self {
+            Node::Leaf(leaf) => leaf.uses_increment.as_deref(),
+            Node::Map { uses_increment, .. } | Node::Solve { uses_increment, .. } => {
+                uses_increment.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn increment_parameters(&self, out: &mut std::collections::BTreeSet<String>) {
+        if let Some(bindings) = self.uses_increment() {
+            out.extend(bindings.iter().flat_map(|b| b.states.keys().cloned()));
+        }
+        match self {
+            Self::Sequence { children, .. } | Self::Strang { children, .. } => {
+                for child in children {
+                    child.increment_parameters(out);
+                }
+            }
+            Self::Every { child, .. } | Self::Subcycle { child, .. } => {
+                child.increment_parameters(out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An array parameter's elements in the runtime parameter vector.
+pub(crate) fn increment_element(name: &str, i: usize) -> String {
+    format!("{name}[{}]", i + 1)
+}
+
+/// The contiguous runtime slots of an increment-bound array.
+pub(crate) fn increment_range(
+    names: &[String],
+    name: &str,
+    len: usize,
+) -> Option<std::ops::Range<usize>> {
+    let first = increment_element(name, 0);
+    let start = names.iter().position(|n| n == &first)?;
+    let end = start + len;
+    let last = increment_element(name, len.checked_sub(1)?);
+    let next = increment_element(name, len);
+    (names.get(end - 1) == Some(&last) && names.get(end) != Some(&next)).then_some(start..end)
 }
 
 /// Parses a duration (§2.2): positive seconds, or `"<number> <unit>"`.

@@ -731,6 +731,27 @@ fn diagonal_pairs_on_differently_named_index_sets() {
     assert_eq!(got, ["Box.y", "Box.x"]);
 }
 
+#[test]
+fn residual_rounding_uses_the_residual_magnitude() {
+    // The finite-difference perturbation of x is only a few ulps of the
+    // residual. With a zero rounding floor the planner refuses its
+    // exact band coefficient.
+    let model = json!({
+        "esm": "2.1.0", "metadata": {"name": "residual_rounding"},
+        "models": {"Box": {
+            "variables": {"x": {"type": "unknown", "default": 1.0}},
+            "equations": [{"lhs": 0.0, "rhs": {"op": "+", "args": [1e10, "x"]}}]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {"box": {"select": {"components": "Box"}}},
+        "schedule": {"solve": "box", "unknowns": ["Box.x"], "method": {"newton": {}}}
+    });
+    run("residual_rounding", Some(&model), rc).expect("the residual band passes validation");
+}
+
 /// spec/plan.md §7.1: the consistent initialization of a coupled node with
 /// two algebraic operators (the refusal fixture dae-initialize-two-operators
 /// with other `initialize` methods): `picard`, `converged.rel_change` and a
