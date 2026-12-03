@@ -499,6 +499,8 @@ pub struct PlannedOperator {
     pub(crate) points: Vec<(usize, usize, usize)>,
     /// Canonical columns read, including bands without an executable field.
     reads: Vec<usize>,
+    /// The derivative program only covers columns of the written variables.
+    split_jacobian: bool,
     /// Its locality class (spec/plan.md §5.2).
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
@@ -769,13 +771,16 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
         self.rhs.timeline.refresh_times().to_vec()
     }
+    fn provides_jac_over(&self, dofs: &[usize]) -> bool {
+        self.jacobian.is_some() && (!self.split_jacobian || dofs == self.writes)
+    }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator
         // that does not depend on t, §8.3, D102); vjp_p and the
         // second-order calls wait for U7 and U8.
         match call {
             Call::Rhs => true,
-            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some(),
+            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some() && !self.split_jacobian,
             Call::Ft => !self.depends_on_t || self.time.is_some(),
             _ => false,
         }
@@ -1145,7 +1150,16 @@ fn load_plan_from<T: Scalar>(
                 })
             }))
         });
-        let jac_path = if *role == Role::Frozen || rhs_only {
+        let split_path = docs.get(&(name.clone(), "split_jacobian".to_string()));
+        let jac_path = if let Some(path) = split_path {
+            if usage != Some(earthsci_integrator_planner::schedule::JacobianUse::ImplicitSplit)
+                || rhs_only
+                || docs.contains_key(&(name.clone(), "jacobian".to_string()))
+            {
+                return Err(cfg(format!("operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document")));
+            }
+            Some(path.clone())
+        } else if *role == Role::Frozen || rhs_only {
             docs.get(&(name.clone(), "jacobian".to_string())).cloned()
         } else {
             Some(path_of("jacobian")?)
@@ -1704,6 +1718,7 @@ fn load_plan_from<T: Scalar>(
             time_doc,
             switching,
             &band_ops,
+            docs.contains_key(&(name.clone(), "split_jacobian".to_string())),
             held,
             unlocated.contains(name),
         )?));
@@ -2581,6 +2596,7 @@ fn build_operator(
     time_doc: Option<Document>,
     switching: Option<Switching>,
     band_ops: &OperatorRegistry,
+    split_jacobian: bool,
     held: Option<Arc<HeldState>>,
     unlocated: bool,
 ) -> Result<PlannedOperator, Error> {
@@ -2618,13 +2634,20 @@ fn build_operator(
     let bands = st["bands"]
         .as_array()
         .ok_or_else(|| bad("no bands".into()))?;
+    let mut field_index = 0;
     for (k, b) in bands.iter().enumerate() {
         let mut with_coef = b.clone();
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        if let Some(jacobian) = &jacobian {
-            let field = band_field(k + 1);
+        let active = !split_jacobian
+            || entry["writes"]
+                .as_array()
+                .expect("checked above")
+                .contains(&b["col"]);
+        if let Some(jacobian) = jacobian.as_ref().filter(|_| active) {
+            field_index += 1;
+            let field = band_field(field_index);
             let (base, len) = jacobian
                 .prog
                 .block_range(&field)
@@ -2757,6 +2780,7 @@ fn build_operator(
         linear_in_u,
         writes,
         rhs_writes,
+        split_jacobian,
         reads,
         rhs,
         jacobian,

@@ -248,6 +248,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         Vec::new()
     }
+    /// Whether this operator can assemble the Jacobian restricted to these
+    /// rows and columns. A split plan may compile just this submatrix.
+    fn provides_jac_over(&self, _dofs: &[usize]) -> bool {
+        self.provides(Call::Jac)
+    }
+
     /// Whether the operator implements `call`.
     fn provides(&self, call: Call) -> bool {
         matches!(call, Call::Rhs | Call::JvpU | Call::VjpU)

@@ -154,7 +154,7 @@
     },
     "derivedKind": {
       "enum": [
-        "rhs", "jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
+        "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
         "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held"
       ]
     },

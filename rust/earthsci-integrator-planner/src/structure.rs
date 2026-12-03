@@ -57,6 +57,8 @@ pub struct Structure {
     /// The band list, in EarthSciASTDiff's order; band `k` (1-based) is the
     /// field `J_k` of the Jacobian document.
     pub bands: Vec<JacEntry>,
+    /// Executable subset for a split solve, in the full list's order.
+    pub split_bands: Option<Vec<JacEntry>>,
     /// Pointwise operators whose class is `block_diagonal`.
     pub block: Option<Block>,
     /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
@@ -426,12 +428,17 @@ fn structure_from(
         block,
         column,
         footprint,
+        split_bands: None,
         time_bands: None,
         operators,
     })
 }
 
 impl Structure {
+    pub fn jacobian_bands(&self) -> &[JacEntry] {
+        self.split_bands.as_deref().unwrap_or(&self.bands)
+    }
+
     /// `structure` as the plan writes it (§5.4).
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
@@ -494,6 +501,7 @@ mod tests {
             block: None,
             column: Some(("lev".into(), 1, 2, vec![])),
             footprint: Some(vec![vec![-1, 0], vec![0, 0]]),
+            split_bands: None,
             time_bands: None,
             operators: OperatorRegistry::default(),
         };

@@ -761,7 +761,19 @@ fn planned_model_matches_the_hand_written_scheme() {
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     assert!(!dir.join("derived/s.jacobian.esm").exists());
     assert!(!dir.join("derived/fu.jacobian.esm").exists());
-    assert!(dir.join("derived/fp.jacobian.esm").is_file());
+    let split = dir.join("derived/fp.split_jacobian.esm");
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(split).unwrap()).unwrap();
+    assert_eq!(
+        doc["models"]["JacobianEval"]["equations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let fp = lp.problem.operator("fp").unwrap();
+    assert!(!fp.provides(earthsci_integrator::operator::Call::Jac));
+    assert!(fp.provides_jac_over(&fp.writes()));
+    assert_eq!(fp.reads().unwrap().len(), 6);
     assert_eq!(lp.problem.operator("fu").unwrap().reads().unwrap().len(), 3);
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();

@@ -853,7 +853,12 @@ fn build_leaf<T: Scalar>(
             ));
         }
         for c in &calls {
-            if !op.provides(*c) {
+            let provided = if *c == crate::operator::Call::Jac && dofs.len() < pb.n {
+                op.provides_jac_over(&dofs)
+            } else {
+                op.provides(*c)
+            };
+            if !provided {
                 return Err(Error::Config(format!(
                     "leaf {id}: operator {} does not provide {}",
                     op.name(),

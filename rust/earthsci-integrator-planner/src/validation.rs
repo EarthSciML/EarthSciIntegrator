@@ -140,6 +140,20 @@ pub fn band_model(
     rows: &[bool],
     extra: &[(usize, &[f64])],
 ) -> Result<BandModelReport, String> {
+    band_model_over(f, at, jb, pattern, rows, extra, None)
+}
+
+/// Check the Jacobian of the restricted function with external inputs held at
+/// the sample. Every active column, including off-pattern ones, is perturbed.
+pub(crate) fn band_model_over(
+    f: &Program,
+    at: &At,
+    jb: &Sparse,
+    pattern: &Sparse,
+    rows: &[bool],
+    extra: &[(usize, &[f64])],
+    columns: Option<&[bool]>,
+) -> Result<BandModelReport, String> {
     let At {
         dofs,
         sample: s,
@@ -147,7 +161,21 @@ pub fn band_model(
         names,
         scale,
     } = *at;
-    let eval = |v: &[f64]| f.eval_extra(dofs, v, s.t, &s.forcing, extra);
+    let eval = |v: &[f64]| {
+        let restricted;
+        let state = if let Some(active) = columns {
+            restricted = v
+                .iter()
+                .zip(&s.u)
+                .zip(active)
+                .map(|((&trial, &base), &vary)| if vary { trial } else { base })
+                .collect::<Vec<_>>();
+            &restricted
+        } else {
+            v
+        };
+        f.eval_extra(dofs, state, s.t, &s.forcing, extra)
+    };
     band_model_with(&eval, &s.u, base, names, jb, pattern, rows, scale)
 }
 
