@@ -73,8 +73,8 @@ impl BlockReduction {
     }
 
     /// A = L U, with a unit diagonal in U. Each pivot row has at most one
-    /// remaining off-diagonal. Accept it only if column pivoting in that row
-    /// would also select the diagonal. The caller can retry the original
+    /// remaining off-diagonal. Accept the diagonal if it is a largest entry in its
+    /// remaining row or column. The caller can retry the original
     /// matrix with pivoted dense LU on any unsuccessful factorization.
     pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> bool {
         let n = self.order.len();
@@ -95,14 +95,23 @@ impl BlockReduction {
             for lane in 0..lanes {
                 let d = a[diag + lane];
                 let v = a[upper + lane];
-                if d == T::zero()
-                    || !d.is_finite()
-                    || !v.is_finite()
-                    || v.to_f64().abs() > d.to_f64().abs()
+                if d == T::zero() || !d.is_finite() || !v.is_finite() {
+                    return false;
+                }
+                let mag = d.to_f64().abs();
+                if v.to_f64().abs() > mag
+                    && pivot.below.iter().any(|&i| {
+                        let z = a[at(i, p) + lane];
+                        !z.is_finite() || z.to_f64().abs() > mag
+                    })
                 {
                     return false;
                 }
-                a[upper + lane] = v / d;
+                let ratio = v / d;
+                if !ratio.is_finite() {
+                    return false;
+                }
+                a[upper + lane] = ratio;
             }
             for &i in &pivot.below {
                 let (ij, ip) = (at(i, q), at(i, p));
