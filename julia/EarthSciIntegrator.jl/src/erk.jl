@@ -402,25 +402,26 @@ first non-skipped term: `((α₀u⁽⁰⁾ + (hβ₀)F⁽⁰⁾) + α₁u⁽¹�
 """
 function shu_osher_combine(u, us, F, α, β, h)
     T = eltype(u)
-    acc = nothing
-    function add!(coef, x)
+    function addterm!(acc, coef, x)
         ct = convert(T, coef)
-        return if acc === nothing
-            acc = similar(u)
-            @inbounds for k in eachindex(acc)
-                acc[k] = ct * x[k]
+        if acc === nothing
+            result = similar(u)
+            @inbounds for k in eachindex(result)
+                result[k] = ct * x[k]
             end
-        else
-            @inbounds for k in eachindex(acc)
-                acc[k] = acc[k] + ct * x[k]
-            end
+            return result
         end
+        @inbounds for k in eachindex(acc)
+            acc[k] = acc[k] + ct * x[k]
+        end
+        return acc
     end
+    acc = nothing
     for j in eachindex(α)
         a = α[j]
         b = j <= length(β) ? β[j] : 0.0
-        a != 0 && add!(a, us[j])
-        b != 0 && add!(h * b, F[j])
+        a != 0 && (acc = addterm!(acc, a, us[j]))
+        b != 0 && (acc = addterm!(acc, h * b, F[j]))
     end
     return acc === nothing ? zero(u) : acc
 end

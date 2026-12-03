@@ -82,10 +82,10 @@ end
 end
 
 """The context a Rosenbrock step needs: the leaf's operators, linear solver, and whether f_t is formed."""
-struct RosenbrockContext{O}
+struct RosenbrockContext{O, S <: Structure}
     ops::O
     ls::LinsolveSpec
-    structure::Structure
+    structure::S
     depends_on_t::Bool
     check_stages::Vector{Int}    # DOFs whose stage values must be ≥ 0 (domain.check_stages), else empty
     mass::Union{Nothing, BitVector} # an index-1 DAE's algebraic rows (spec/methods.md §14.2), else nothing

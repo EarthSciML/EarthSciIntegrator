@@ -51,7 +51,7 @@ function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
 end
 
 """A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""
-struct LaneWork{W}
+mutable struct LaneWork{W}
     ws::W
     u::Vector{Float64}
     aux::Vector{Float64}
@@ -59,12 +59,16 @@ struct LaneWork{W}
     P::Vector{Float64}
     cells::Matrix{Int32}
     ts::Vector{Float64}
+    # The last single-time batch evaluated by this workspace (§7).
+    inputs::Union{Nothing, EarthSciAST.LaneInputs}
+    input_set::Union{Nothing, EarthSciAST.ForcingSet}
+    input_cells::Vector{Int}
 end
 
 function LaneWork(lp, nu::Int, na::Int, np::Int, L::Int)
     return LaneWork(
         EarthSciAST.rhs_workspace(lp), zeros(nu * L), zeros(na * L), zeros(nu * L), zeros(np),
-        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L)
+        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L), nothing, nothing, Int[]
     )
 end
 
@@ -212,7 +216,18 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             w.P[j] = p[d.pidx[j]]
         end
         fs = with_array_inputs(d.array_inputs, lane_forcing(d, F, t), p)
-        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), fs, w.cells, nb)
+        inputs = w.inputs
+        if isnothing(inputs)
+            inputs = w.inputs = EarthSciAST.lane_inputs(d.lp, L)
+        end
+        batch = @view cells[(at + 1):(at + nb)]
+        if w.input_set !== fs || w.input_cells != batch
+            w.input_set = nothing
+            EarthSciAST.gather_lane_inputs!(inputs, d.lp, w.P, Float64(t), fs, w.cells, nb)
+            copyto!(resize!(w.input_cells, nb), batch)
+            w.input_set = fs
+        end
+        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
         return g(w.du, L)
     finally
         _release(d, w)
