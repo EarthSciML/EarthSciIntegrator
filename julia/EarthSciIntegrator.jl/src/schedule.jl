@@ -112,10 +112,17 @@ implicit_context(l::LeafNode) = l.imex === nothing ?
     ImplicitContext(l.ops, nothing, l.ops, l.linsolve, structure(l.ops), something(l.tol), l.dae === nothing ? nothing : l.dae.mass) :
     ImplicitContext(l.ops, l.imex[1], l.imex[2], l.linsolve, structure(l.ops), something(l.tol))
 
+"""The state elements a sequence snapshots and the parameter slots that read them."""
+struct SequenceIncrements
+    capture::Vector{Vector{Int}}
+    read::Vector{Vector{NTuple{3, Int}}}
+end
+
 """`sequence`: the children in order over the whole interval (Lie–Trotter)."""
 struct SequenceNode <: Node
     id::String
     children::Vector{Node}
+    increments::Union{Nothing, SequenceIncrements}
 end
 
 """`strang`: `c₁(Δ/2) … cₙ₋₁(Δ/2) cₙ(Δ) cₙ₋₁(Δ/2) … c₁(Δ/2)`."""
@@ -226,7 +233,7 @@ end
 const _LEAF_KEYS = Set(
     [
         "leaf", "coupled", "initialize", "id", "alg", "theta", "implicit_solve", "dt", "control", "jacobian", "linsolve",
-        "imex", "domain", "frozen", "partition", "bind_dt",
+        "imex", "domain", "frozen", "partition", "bind_dt", "uses_increment",
     ]
 )
 const _COMBINATORS = ("leaf", "coupled", "sequence", "strang", "subcycle", "every", "split_explicit", "map", "solve")
@@ -249,6 +256,70 @@ function _dofs(prob, names)
     return sort!(unique!(reduce(vcat, (variable_dofs(prob, n) for n in names); init = Int[])))
 end
 
+increment_element(name, i) = "$name[$i]"
+
+recovery_scales(actions, name) = any(a -> a isa AbstractDict && get(a, "scale_param", nothing) == name, actions)
+
+"""The contiguous runtime slots of an increment-bound array."""
+function increment_range(names, name, n)
+    n > 0 || return nothing
+    start = findfirst(==(increment_element(name, 1)), names)
+    start === nothing && return nothing
+    stop = start + n - 1
+    get(names, stop, nothing) == increment_element(name, n) || return nothing
+    get(names, stop + 1, nothing) == increment_element(name, n + 1) && return nothing
+    return start:stop
+end
+
+function sequence_increments(specs, children, prob)
+    any(s -> haskey(s, "uses_increment"), specs) || return nothing
+    capture = [Int[] for _ in children]
+    capture_index = [Dict{Int, Int}() for _ in children]
+    pindex = Dict(name => i for (i, name) in enumerate(prob.pnames))
+    read = [NTuple{3, Int}[] for _ in children]
+    for (i, (spec, child)) in enumerate(zip(specs, children))
+        haskey(spec, "uses_increment") || continue
+        bindings = spec["uses_increment"]
+        invalid(detail) = ConfigError("node $(child.id): uses_increment $detail")
+        (bindings isa AbstractVector && !isempty(bindings)) || throw(invalid("needs at least one binding"))
+        bound = child isa Union{LeafNode, MapNode} ? first.(child.bindings) : Int[]
+        method = if child isa SolveNode
+            child.method
+        elseif child isa LeafNode && child.dae !== nothing
+            child.dae.init
+        end
+        used = Set{String}()
+        for b in bindings
+            source = findfirst(c -> c.id == b["from"], view(children, 1:(i - 1)))
+            source === nothing && throw(invalid("source $(b["from"]) must be an earlier child of the sequence"))
+            states = b["states"]
+            (states isa AbstractDict && !isempty(states)) || throw(invalid("needs at least one state"))
+            for (param, state) in states
+                method !== nothing && recovery_scales(method.recover, param) &&
+                    throw(invalid("cannot bind $param, which recover scales"))
+                dofs = variable_dofs(prob, state)
+                scalar = get(pindex, param, nothing)
+                params = scalar === nothing ?
+                    [get(pindex, increment_element(param, j), nothing) for j in eachindex(dofs)] : [scalar]
+                too_many = scalar === nothing && haskey(pindex, increment_element(param, length(dofs) + 1))
+                (length(params) == length(dofs) && !too_many && all(j -> j !== nothing && !(j in bound), params) && !(param in used)) ||
+                    throw(invalid("$param must be an unbound parameter with the shape of $state"))
+                push!(used, param)
+                for (dof, j) in zip(dofs, params)
+                    slot = get!(capture_index[source], dof) do
+                        push!(capture[source], dof)
+                        length(capture[source])
+                    end
+                    push!(read[i], (j, source, slot))
+                end
+            end
+        end
+    end
+    return SequenceIncrements(capture, read)
+end
+
+has_increments(nodes) = any(n -> n isa SequenceNode && n.increments !== nothing, nodes)
+
 """
     build_node(spec, prob, path) -> Node
 
@@ -259,20 +330,22 @@ child of a `sequence` or `strang` and `<path>.subcycle` for a `subcycle`'s
 child. The path is built from positions alone, whatever ids the ancestors
 have: the unnamed first child of a node `transport` at `root.0` is `root.0.0`.
 """
-function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
+function build_node(spec::AbstractDict, prob::ToyProblem, path::String; in_sequence = false)
     kinds = [k for k in _COMBINATORS if haskey(spec, k)]
     length(kinds) == 1 || throw(ConfigError("schedule node at $path has $(length(kinds)) combinator keys"))
     kind = only(kinds)
     id = haskey(spec, "id") ? String(spec["id"]) : path
+    haskey(spec, "uses_increment") && !(in_sequence && kind in ("leaf", "coupled", "map", "solve")) &&
+        throw(ConfigError("node $id: uses_increment needs a leaf, coupled, map or solve with an earlier sibling in a sequence"))
     if kind == "leaf"
         return build_leaf(spec, prob, id)
     elseif kind == "sequence" || kind == "strang"
         for k in keys(spec)
             k in ("id", kind) || throw(ConfigError("unknown key '$k' on $kind node $id"))
         end
-        kids = Node[build_node(c, prob, "$path.$(i - 1)") for (i, c) in enumerate(spec[kind])]
+        kids = Node[build_node(c, prob, "$path.$(i - 1)"; in_sequence = kind == "sequence") for (i, c) in enumerate(spec[kind])]
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
-        return kind == "sequence" ? SequenceNode(id, kids) : StrangNode(id, kids)
+        return kind == "sequence" ? SequenceNode(id, kids, sequence_increments(spec[kind], kids, prob)) : StrangNode(id, kids)
     elseif kind == "subcycle"
         if haskey(spec, "limits")
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))

@@ -15,6 +15,9 @@ pub mod codes {
     pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
     pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";
     pub const UNSUPPORTED_MAP_ADJOINT: &str = "unsupported_map_adjoint";
+    pub const INCREMENT_SOURCE_INVALID: &str = "increment_source_invalid";
+    pub const INCREMENT_BINDING_INVALID: &str = "increment_binding_invalid";
+    pub const UNSUPPORTED_INCREMENT_ADJOINT: &str = "unsupported_increment_adjoint";
     pub const MAP_SHAPE_MISMATCH: &str = "map_shape_mismatch";
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
     pub const UNSUPPORTED_CROSSING_UPDATE: &str = "unsupported_crossing_update";
@@ -101,6 +104,9 @@ pub mod codes {
         MAP_PARAMETER_TARGET_INVALID,
         UNSUPPORTED_MAP_ADJOINT,
         MAP_SHAPE_MISMATCH,
+        INCREMENT_SOURCE_INVALID,
+        INCREMENT_BINDING_INVALID,
+        UNSUPPORTED_INCREMENT_ADJOINT,
         UNSUPPORTED_SPLIT_EXPLICIT,
         UNSUPPORTED_CROSSING_UPDATE,
         UNSUPPORTED_DT_SCOPE,
