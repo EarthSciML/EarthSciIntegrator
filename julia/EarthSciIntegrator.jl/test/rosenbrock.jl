@@ -10,6 +10,28 @@ using LinearAlgebra: I
 @testset "Rosenbrock family" begin
     rng = Random.MersenneTwister(4242)
 
+    @testset "block stage reuse across sizes, FSAL and estimation modes" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rosenbrock23"])
+        ws = E.new_workspace(m)
+        p = E.toy_problem("toy:photostationary_cells").p
+        for nc in (3, 5, 2), pivot in (false, true), useft in (false, true)
+            op = E.Photochemistry(nc)
+            ctx = E.RosenbrockContext(op, E.LinsolveSpec(:block_lu, pivot), E.structure(op), useft, Int[])
+            u = vcat(fill(10.0, nc), fill(5.0, nc), fill(40.0, nc))
+            tol = E.Tolerances(1.0e-5, fill(1.0e-8, length(u)))
+            for k in (nothing, fill(0.1, length(u))), estimate in (false, true)
+                step(w) = E.rosenbrock_step(m, ctx, u, p, 130.0, 0.5, k, true, tol; estimate, workspace = w)
+                expected, actual = step(nothing), step(ws)
+                @test all(isequal(getfield(expected, f), getfield(actual, f)) for f in propertynames(expected))
+                # The next attempt must not overwrite either returned array.
+                u1, fsal = copy(actual.u), copy(actual.fsal)
+                step(ws)
+                @test actual.u == u1 && actual.fsal == fsal
+            end
+        end
+    end
+
     @testset "dense LU against LinearAlgebra" begin
         N = 7
         A = randn(rng, N, N)
