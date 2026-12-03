@@ -211,14 +211,19 @@ end
 function form_W(J::BlockJacobian, α, mass = nothing)
     nc, n = J.ncells, J.n
     T = promote_type(eltype(J.data), typeof(α))
-    W = Vector{T}(undef, length(J.data))
+    W = BlockJacobian(nc, n, Vector{T}(undef, length(J.data)))
+    return form_W!(W, J, α, mass)
+end
+
+function form_W!(W::BlockJacobian, J::BlockJacobian, α, mass)
+    nc, n = J.ncells, J.n
     @inbounds for i in 0:(n - 1), j in 0:(n - 1)
         base = (i * n + j) * nc
         for c in 1:nc
-            W[base + c] = i == j && (mass === nothing || !mass[i * nc + c]) ? α - J.data[base + c] : -J.data[base + c]
+            W.data[base + c] = i == j && (mass === nothing || !mass[i * nc + c]) ? α - J.data[base + c] : -J.data[base + c]
         end
     end
-    return BlockJacobian{T}(nc, n, W)
+    return W
 end
 
 function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}

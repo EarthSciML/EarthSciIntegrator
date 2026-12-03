@@ -36,6 +36,11 @@
 # with h/2 and h/6 formed as `h / 2` and `h / 6` (OrdinaryDiffEq's `dto2`,
 # `dto6`). The adjoint's transposed solves are (M⁻ᵀb)·σ.
 
+struct BlockRosenbrockWorkspace
+    jacobian::Vector{Float64}
+    iteration_matrix::Vector{Float64}
+end
+
 """A Rosenbrock method: the transformed form or Rosenbrock23's ode23s form."""
 struct RosenbrockMethod <: AbstractMethod
     tab::Tableau
@@ -51,14 +56,17 @@ struct RosenbrockMethod <: AbstractMethod
     c32::Float64
     reuse_f::Vector{Bool}        # stage i reuses stage i-1's f value
     uses_ft::Bool                # some dᵢ ≠ 0
+    workspaces::ForwardWorkspacePool{BlockRosenbrockWorkspace}
 end
+
+new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[])
 
 function RosenbrockMethod(tab::Tableau)
     if tab.form === :rosenbrock23
         d = something(tab.d)::Float64
         return RosenbrockMethod(
             tab, :rosenbrock23, 2, zeros(0, 0), zeros(0, 0), Float64[], Float64[],
-            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0
+            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0, ForwardWorkspacePool{BlockRosenbrockWorkspace}()
         )
     end
     A, C, b, c = something(tab.A), something(tab.C), something(tab.b), something(tab.c)
@@ -68,7 +76,7 @@ function RosenbrockMethod(tab::Tableau)
     reuse = [i > 2 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
     return RosenbrockMethod(
         tab, :transformed, s, A, C, b, bt, c, d, something(tab.gamma), NaN, reuse,
-        any(!iszero, d)
+        any(!iszero, d), ForwardWorkspacePool{BlockRosenbrockWorkspace}()
     )
 end
 
@@ -101,17 +109,29 @@ forms_ft(m::RosenbrockMethod, ctx::RosenbrockContext) = m.uses_ft && ctx.depends
 J(uₙ) and f_t(uₙ) at `(u, p, t)` and the factors of Ŵ (spec/methods.md §4.2).
 `ft` is `nothing` when it is not formed.
 """
-function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h)
+function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
-    J = jacobian_storage(ctx.ls, ctx.structure, T, N)
+    J = if workspace === nothing
+        jacobian_storage(ctx.ls, ctx.structure, T, N)
+    else
+        s = ctx.structure::BlockDiagonalStructure
+        # Operators add their entries into J. Clear even after a rejected or singular step.
+        BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), zero(T)))
+    end
     jac!(ctx.ops, J, u, p, t)
     ft = nothing
     if forms_ft(m, ctx)
         ft = zeros(T, N)
         ft!(ctx.ops, ft, u, p, t)
     end
-    F = factor_W(J, m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma), ctx.ls; mass = ctx.mass)
+    α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
+    F = if workspace === nothing
+        factor_W(J, α, ctx.ls; mass = ctx.mass)
+    else
+        W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
+        lu_factor(form_W!(W, J, α, ctx.mass), ctx.ls.pivot)
+    end
     return J, ft, F
 end
 
@@ -126,9 +146,9 @@ number of f evaluations, and whether W was singular or a stage state violated
 `domain.check_stages`. For Rosenbrock23 `k1` is a valid stored f(uₙ) (first
 same as last, evaluated at `tk1`) or `nothing`.
 """
-function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t)
+function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
-    J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h)
+    J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     N = length(u)
     nf = 0
     if !issuccess_lu(F)
@@ -207,9 +227,9 @@ and the unchanged state; the caller distinguishes it by `singular`.
 """
 function rosenbrock_step(
         m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1, adaptive::Bool, tol; tk1 = t,
-        ψ = nothing, estimate::Bool = adaptive
+        ψ = nothing, estimate::Bool = adaptive, workspace = nothing
     )
-    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1)
+    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
     if st.singular
         return StepResult(u, 2.0, nothing, st.nf, true, false)
     end
