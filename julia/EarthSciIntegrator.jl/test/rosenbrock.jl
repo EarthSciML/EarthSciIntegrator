@@ -21,12 +21,12 @@ using LinearAlgebra: I
             u = vcat(fill(10.0, nc), fill(5.0, nc), fill(40.0, nc))
             tol = E.Tolerances(1.0e-5, fill(1.0e-8, length(u)))
             for k in (nothing, fill(0.1, length(u))), estimate in (false, true)
-                step(w) = E.rosenbrock_step(m, ctx, u, p, 130.0, 0.5, k, true, tol; estimate, workspace = w)
+                step(w, h = 0.5) = E.rosenbrock_step(m, ctx, u, p, 130.0, h, k, true, tol; estimate, workspace = w)
                 expected, actual = step(nothing), step(ws)
                 @test all(isequal(getfield(expected, f), getfield(actual, f)) for f in propertynames(expected))
                 # The next attempt must not overwrite either returned array.
                 u1, fsal = copy(actual.u), copy(actual.fsal)
-                step(ws)
+                step(ws, 0.25)
                 @test actual.u == u1 && actual.fsal == fsal
             end
         end

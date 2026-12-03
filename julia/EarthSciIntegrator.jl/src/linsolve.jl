@@ -226,8 +226,8 @@ function form_W!(W::BlockJacobian, J::BlockJacobian, α, mass)
     return W
 end
 
-lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T} = lu_factor!(W, pivot, Int[], T[])
-function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector{T}) where {T}
+lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T} = lu_factor!(W, pivot, Int[], Vector{Base.promote_op(inv, T)}())
+function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector) where {T}
     nc, n = W.ncells, W.n
     a = W.data
     at(i, j) = (i * n + j) * nc          # 0-based (i, j) → offset of lane 0, minus 1

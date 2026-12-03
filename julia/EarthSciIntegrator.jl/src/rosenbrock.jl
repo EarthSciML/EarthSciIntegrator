@@ -54,6 +54,9 @@ end
 # and adjoint stage reconstruction uses independent arrays of its scalar type.
 stage_buffer(::Nothing, field, ::Type{T}, n) where {T} = Vector{T}(undef, n)
 stage_buffer(ws::BlockRosenbrockWorkspace, field, ::Type{Float64}, n) = resize!(getproperty(ws, field), n)
+# Without Float64 scratch, multiplication may promote the solve's element type.
+scale_stage(x, σ, ::Nothing) = x .* σ
+scale_stage(x, σ, ::BlockRosenbrockWorkspace) = (x .*= σ)
 stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
 stage_solve!(F::BlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
 
@@ -186,8 +189,7 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
         end
         r1 = copyto!(stage_buffer(workspace, :k1, T, N), f0)
         ft === nothing || _addto!(r1, dtγ, ft)
-        kk1 = stage_solve!(F, r1, workspace)
-        kk1 .*= σ
+        kk1 = scale_stage(stage_solve!(F, r1, workspace), σ, workspace)
         U2 = copyto!(stage_buffer(workspace, :stage, T, N), u)
         _addto!(U2, h / 2, kk1)
         violation |= _stage_violation(ctx, u) || _stage_violation(ctx, U2)
@@ -282,10 +284,9 @@ function rosenbrock_step(
             # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
             # second order when f depends on t (spec/methods.md §4.3, D62).
             st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
-            kk3 = stage_solve!(st.F, r3, workspace)
-            kk3 .*= inv(h * m.d[1])
+            kk3 = scale_stage(stage_solve!(st.F, r3, workspace), inv(h * m.d[1]), workspace)
             dto6 = h / 6
-            e = kk3
+            e = workspace === nothing ? similar(f2) : kk3
             @inbounds for j in eachindex(e)
                 e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
             end
