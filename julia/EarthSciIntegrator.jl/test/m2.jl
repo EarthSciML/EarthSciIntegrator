@@ -328,6 +328,31 @@ end
         write(joinpath(dir, "plan", "plan.json"), JSON.json(plan))
         pp = EarthSciIntegrator.plan_problem(joinpath(dir, "plan"))
         @test pp.prob.p[findfirst(==("Decay.k"), pp.prob.pnames)] === 2.0
+        # Advance the same plan with a global explicit method. A checkpoint
+        # user can still ask for its derivative after the plan directory is gone.
+        lazyplan = mktempdir(RESULTS_DIR) do temp
+            target = joinpath(temp, "plan")
+            cp(joinpath(dir, "plan"), target)
+            plan["schedule"] = Dict(
+                "leaf" => ["decay"], "alg" => "RK4", "dt" => 0.1,
+                "control" => Dict("dt_scope" => "global")
+            )
+            write(joinpath(target, "plan.json"), JSON.json(plan))
+            first(build_plan_run(target))
+        end
+        d_op = lazyplan.prob.operators["decay"]
+        @test d_op.jac isa EarthSciIntegrator.DeferredBuild
+        @test d_op.jac.value === nothing
+        @test forward!(lazyplan).retcode == "Success"
+        @test d_op.jac.value === nothing
+        u, p, t = pp.prob.u0, pp.prob.p, first(pp.prob.tspan)
+        v = ones(length(u))
+        eager = pp.prob.operators["decay"]
+        expected = jvp_u!(eager, zero(u), u, p, t, v)
+        js = [Threads.@spawn(jvp_u!(d_op, zero(u), u, p, t, v)) for _ in 1:2]
+        @test all(x -> fetch(x) == expected, js)
+        @test d_op.jac.value !== nothing
+        @test vjp_u!(d_op, zero(u), u, p, t, v) == vjp_u!(eager, zero(u), u, p, t, v)
         rm(dir; recursive = true)
         # Two callers holding workspaces at once get their own auxiliary
         # buffers, as well as their slot buffers.
