@@ -26,8 +26,9 @@ struct DocWorkspace{W}
 end
 
 """A new workspace for program `prog`, with `nslots` slots and `npar` parameters."""
-DocWorkspace(prog, nslots::Integer, npar::Integer) = DocWorkspace(
-    EarthSciAST.rhs_workspace(prog), zeros(nslots), zeros(nslots), zeros(npar),
+DocWorkspace(prog, nslots::Integer, npar::Integer, threads::Int = 1) = DocWorkspace(
+    applicable(EarthSciAST.rhs_workspace, prog, threads) ?
+        EarthSciAST.rhs_workspace(prog, threads) : EarthSciAST.rhs_workspace(prog), zeros(nslots), zeros(nslots), zeros(npar),
     zeros(EarthSciAST.tile_layout(prog).n_aux), EarthSciAST.default_forcing_set(prog)
 )
 
@@ -108,6 +109,7 @@ struct PlanDocument{P, W}
     array_inputs::ArrayInputs
     slots::Dict{String, Int}
     u0::Vector{Float64}
+    threads::Int
     pool::Vector{DocWorkspace{W}}
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
@@ -118,7 +120,7 @@ end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx` `array_inputs` or `held`."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.pool, d.lock, held)
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held)
 
 """
     HeldInputs
@@ -175,7 +177,7 @@ and flattened once, and the problem is built as its program (EarthSciAST's
 than loading and lowering the document again. A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
-function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing, arrays = false)
+function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing, arrays = false, threads::Int = 1)
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
@@ -221,9 +223,9 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     end
     length(prob.var_map) == nslots ||
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
-    w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
+    w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)), threads)
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), [w], ReentrantLock(), nothing
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, [w], ReentrantLock(), nothing
     )
 end
 
@@ -248,7 +250,7 @@ function _acquire(d::PlanDocument{P, W}) where {P, W}
         isempty(d.pool) ? nothing : pop!(d.pool)
     end
     w === nothing || return w
-    return DocWorkspace(d.prog, d.nslots, length(d.pidx))::DocWorkspace{W}
+    return DocWorkspace(d.prog, d.nslots, length(d.pidx), d.threads)::DocWorkspace{W}
 end
 _release(d::PlanDocument, w::DocWorkspace) = lock(() -> push!(d.pool, w), d.lock)
 
@@ -902,8 +904,10 @@ options, in neither the run config nor the plan.
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
-        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}()
+        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
+        threads::Integer = 1
     )
+    threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     planfile = joinpath(dir, "plan.json")
     plan = JSON.parsefile(planfile)
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
@@ -927,12 +931,15 @@ function plan_problem(
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
         h = bytes2hex(sha256(read(path)))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
-        cache === nothing && return build_plan_document(path, op, tspan; arrays)
+        workers = kind == "rhs" ? Int(min(threads, Threads.nthreads())) : 1
+        cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
         # interval determine its build; a document another plan built is
         # reused, under this plan's path.
-        d = get!(() -> build_plan_document(path, op, tspan; arrays), cache, (arrays ? h * ":runtime_arrays" : h, tspan))
+        key = arrays ? h * ":runtime_arrays" : h
+        workers > 1 && (key *= ":threads=$workers")
+        d = get!(() -> build_plan_document(path, op, tspan; arrays, threads = workers), cache, (key, tspan))
         return _with(d; path)
     end
     # An algebraic operator's first document is its residual document
@@ -1554,7 +1561,7 @@ function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads)
     prob, plan = pp.prob, pp.plan
     if tspan !== nothing && (Float64(tspan[1]), Float64(tspan[2])) != prob.tspan
         throw(ConfigError("run interval $(tspan) differs from the plan's time $(prob.tspan): the plan is stale (spec/plan.md §3)"))
