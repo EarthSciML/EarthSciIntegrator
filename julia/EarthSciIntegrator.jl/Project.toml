@@ -4,6 +4,7 @@ version = "0.4.0"
 authors = ["EarthSciML"]
 
 [deps]
+Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 DiffEqCallbacks = "459566f4-90b8-5000-8ac3-15dfb0a30def"
 EarthSciAST = "c7bf5e87-b31b-4281-bdce-ffb8a46ec87c"
 EarthSciASTDiff = "8f0c9a34-6c1e-4f7b-9d2a-3e5b7c1d9f42"
@@ -16,6 +17,7 @@ SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
 
 [compat]
+Serialization = "1"
 DiffEqCallbacks = "4"
 EarthSciAST = "0.17"
 EarthSciASTDiff = "0.8"

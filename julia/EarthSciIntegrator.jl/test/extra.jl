@@ -341,3 +341,23 @@ end
         @test run.accepted == 12
     end
 end
+
+@testset "file-backed checkpoint replay" begin
+    c = xcase("disk", "toy:van_der_pol/nonstiff", Dict("leaf" => "oscillator", "alg" => "RK4", "dt" => 0.1),
+        Dict("dt" => 0.25), [0.0, 1.0])
+    run = forward!(build_case(c))
+    original = run.checkpoints
+    mktempdir() do dir
+        forward!(run; checkpoint_dir = dir)
+        saved = run.checkpoints
+        @test length(saved) == length(original) > 1
+        @test [cp.u for cp in saved] == [cp.u for cp in original]
+        @test_throws BoundsError saved[0]
+        for k in 0:(length(saved) - 2)
+            @test first(EarthSciIntegrator.rerun_macro(run, k)) == original[k + 2].u
+        end
+        forward!(run)
+        @test run.checkpoints isa Vector
+        @test saved[end].u == run.u
+    end
+end
