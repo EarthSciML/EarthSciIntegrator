@@ -274,6 +274,9 @@ function tstops_known(ctx)
             end
         end
     end
+    for (d, at) in sink_cadences(m, get(config, "output", Dict()))
+        append!(out, [(τ, at) for τ in output_times(d, t0, tf)])
+    end
     return out
 end
 
@@ -584,6 +587,9 @@ function check_schedule(ctx, root::SNode)
             refuse("hold_tendency_child_not_leaf", nptr(n, "every"), "an every with hold: tendency needs a single leaf as its child")
     end
     # Rule 9: tstops on a fixed step.dt (§7.3's test).
+    if !isempty(sink_cadences(m, get(ctx.config, "output", Dict()))) && !("output" in get(step, "hit", []))
+        refuse("run_config_invalid", "/step/hit", "configured sink times require output in step.hit")
+    end
     if haskey(step, "dt")
         dt = plan_duration(m, step["dt"], "/step/dt")
         lands_inside = is_leaflike(root) && (!haskey(root.spec, "dt") || !(root.spec["dt"] in ("step", "accumulated")))

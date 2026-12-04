@@ -60,6 +60,7 @@ struct PlanDraft
     stiffness::Dict{String, Tuple{Symbol, String}}
     schedule::Dict{String, Any}
     step::Dict{String, Any}
+    output::Union{Nothing, Dict{String, Any}}
     partition::Dict{String, Any}
     precision::Dict{String, Any}
     derived::Union{Nothing, Tuple{AbstractDict, AbstractVector}}
@@ -124,6 +125,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     algebraic_structure!(ctx, root)
     # §7.3–§7.6.
     step = resolve_step(m, config)
+    output = resolve_plan_output(ctx)
     partition = resolve_partition(ctx, root)
     precision, psources = resolve_precision(ctx, root)
     haskey(config, "adjoint") && check_adjoint(ctx, root)
@@ -138,7 +140,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     # §6: derived documents (§6.7's time-derivative documents for the
     # operators Rosenbrock leaves advance), then §8 validation.
     derived = derived_and_validation(backend, ctx, schedule)
-    return PlanDraft(ctx, stiff, schedule, step, partition, precision, derived)
+    return PlanDraft(ctx, stiff, schedule, step, output, partition, precision, derived)
 end
 
 """
@@ -314,6 +316,7 @@ function plan_dict(d::PlanDraft)
             out["operators"][n][k] = io
         end
     end
+    d.output === nothing || (out["output"] = d.output)
     fj = forcing_json(ctx.model)
     fj === nothing || (out["forcing"] = fj)
     haskey(ctx.config, "adjoint") && (out["checkpoint_schedule"] = Dict{String, Any}("kind" => "all", "macro_steps" => 0))

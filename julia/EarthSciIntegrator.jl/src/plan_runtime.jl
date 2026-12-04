@@ -1712,7 +1712,10 @@ function build_plan_run(
         "esm_integrator" => plan["esm_integrator"], "schedule" => plan["schedule"], "step" => plan["step"]
     )
     # build_run makes the forcing epochs' starts tstops (§8.4.3).
-    return build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state), pp
+    adjoint = get(get(plan, "output", Dict()), "adjoint", nothing)
+    adjoint === nothing || (config["adjoint"] = adjoint)
+    output = planned_output(plan, pp.layout, prob.tspan)
+    return build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output), pp
 end
 
 """

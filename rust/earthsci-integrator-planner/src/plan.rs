@@ -108,6 +108,7 @@ pub struct Planned {
     pub schedule: Node,
     /// §7.3.
     pub step: Value,
+    pub output: Option<crate::output::Output>,
     /// §7.4.
     pub partition: Value,
     /// §7.5.
@@ -1114,6 +1115,7 @@ fn plan_read(
     trace("inputs");
     let inputs = settings::inputs(&rc, &info);
 
+    let output = crate::output::resolve(&rc, &info, interval)?;
     let mut planned = Planned {
         held: held.clone(),
         lagged: lagged.clone(),
@@ -1132,6 +1134,7 @@ fn plan_read(
         structures,
         schedule: root,
         step,
+        output,
         partition,
         precision,
         checkpoint_schedule,
@@ -2013,6 +2016,9 @@ impl Planned {
         }
         out.insert("schedule".into(), self.resolved_schedule.clone());
         out.insert("step".into(), self.step.clone());
+        if let Some(output) = &self.output {
+            out.insert("output".into(), json!(output));
+        }
         out.insert("partition".into(), self.partition.clone());
         out.insert("precision".into(), self.precision.clone());
         if let Some(c) = &self.checkpoint_schedule {

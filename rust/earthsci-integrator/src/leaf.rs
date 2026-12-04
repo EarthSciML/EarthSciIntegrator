@@ -444,6 +444,9 @@ pub struct LeafCall<'a> {
     pub macro_step: usize,
 }
 
+/// Observe a model state immediately after an accepted interior stop.
+pub(crate) type StopSample<'a, T> = dyn FnMut(f64, &[T]) -> Result<(), Error> + Send + 'a;
+
 /// What one invocation did.
 #[derive(Debug, Clone)]
 pub struct LeafOutcome<T> {
@@ -877,7 +880,8 @@ impl<T: Scalar> LeafSpec<T> {
         cache: &mut Option<(f64, f64)>,
         u: &mut [T],
         s: Accepted,
-    ) {
+        sample: &mut Option<&mut StopSample<'_, T>>,
+    ) -> Result<(), Error> {
         let (w, fsal) = lw;
         let Accepted {
             t,
@@ -937,8 +941,13 @@ impl<T: Scalar> LeafSpec<T> {
         out.steps.push([t, h]);
         out.accepted += 1;
         if let Some(ts) = stop {
-            out.stop_states.push((ts, u.to_vec()));
+            if let Some(sample) = sample {
+                sample(ts, u)?;
+            } else {
+                out.stop_states.push((ts, u.to_vec()));
+            }
         }
+        Ok(())
     }
 
     /// Locates the first crossing of the step from `(u, t)` of size `h`
@@ -1013,10 +1022,20 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
     ) -> Result<LeafOutcome<T>, Error> {
+        self.invoke_sampled(u, persist, call, None)
+    }
+
+    pub(crate) fn invoke_sampled(
+        &self,
+        u: &mut [T],
+        persist: &mut LeafPersist,
+        call: &LeafCall<'_>,
+        sample: Option<&mut StopSample<'_, T>>,
+    ) -> Result<LeafOutcome<T>, Error> {
         if let Some(plan) = &self.scope {
-            return crate::scope::invoke(self, plan, u, persist, call);
+            return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
-        self.invoke_global(u, persist, call, None)
+        self.invoke_global_sampled(u, persist, call, None, sample)
     }
 
     /// Invokes a global leaf, optionally adding its split-explicit stage's
@@ -1028,11 +1047,22 @@ impl<T: Scalar> LeafSpec<T> {
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
     ) -> Result<LeafOutcome<T>, Error> {
+        self.invoke_global_sampled(u, persist, call, stage_constant, None)
+    }
+
+    pub(crate) fn invoke_global_sampled(
+        &self,
+        u: &mut [T],
+        persist: &mut LeafPersist,
+        call: &LeafCall<'_>,
+        stage_constant: Option<&[T]>,
+        sample: Option<&mut StopSample<'_, T>>,
+    ) -> Result<LeafOutcome<T>, Error> {
         if !self.is_partial() {
             let bg: &[T] = &[];
             let mut w = self.take_work(u.len())?;
             w.m.reset_nf();
-            let out = self.invoke_with(&mut w, u, bg, persist, call, stage_constant);
+            let out = self.invoke_with(&mut w, u, bg, persist, call, stage_constant, sample);
             self.put_work(w);
             return out;
         }
@@ -1040,7 +1070,24 @@ impl<T: Scalar> LeafSpec<T> {
         let mut x = self.gather(u);
         let mut w = self.take_work(x.len())?;
         w.m.reset_nf();
-        let out = self.invoke_with(&mut w, &mut x, u, persist, call, stage_constant);
+        let out = if let Some(sample) = sample {
+            let mut v = u.to_vec();
+            let mut scatter = |t, state: &[T]| {
+                self.scatter(&mut v, state);
+                sample(t, &v)
+            };
+            self.invoke_with(
+                &mut w,
+                &mut x,
+                u,
+                persist,
+                call,
+                stage_constant,
+                Some(&mut scatter),
+            )
+        } else {
+            self.invoke_with(&mut w, &mut x, u, persist, call, stage_constant, None)
+        };
         self.put_work(w);
         let mut out = out?;
         for (_, s) in &mut out.stop_states {
@@ -1107,6 +1154,7 @@ impl<T: Scalar> LeafSpec<T> {
 
     /// One invocation on the leaf's state vector `u`, with `background` the
     /// model state at its start (unused when the leaf writes every DOF).
+    #[allow(clippy::too_many_arguments)]
     fn invoke_with(
         &self,
         lw: &mut LeafWork<T>,
@@ -1115,6 +1163,7 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
+        mut sample: Option<&mut StopSample<'_, T>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal } = lw;
         let mut b = self.bound(background);
@@ -1386,7 +1435,16 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: mask,
                     stop: (is_stop && interior).then_some(tnew),
                 };
-                self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+                self.accept(
+                    call,
+                    &mut out,
+                    (w, fsal),
+                    &mut pbuf,
+                    &mut cache,
+                    u,
+                    step,
+                    &mut sample,
+                )?;
                 held.borrow_mut().commit();
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             }
@@ -1519,7 +1577,16 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: None,
                     stop: interior.then_some(tnew),
                 };
-                self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+                self.accept(
+                    call,
+                    &mut out,
+                    (w, fsal),
+                    &mut pbuf,
+                    &mut cache,
+                    u,
+                    step,
+                    &mut sample,
+                )?;
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
                 t = tnew;
                 continue;
@@ -1640,7 +1707,16 @@ impl<T: Scalar> LeafSpec<T> {
                 clip,
                 stop: (is_stop && interior).then_some(tnew),
             };
-            self.accept(call, &mut out, (w, fsal), &mut pbuf, &mut cache, u, step);
+            self.accept(
+                call,
+                &mut out,
+                (w, fsal),
+                &mut pbuf,
+                &mut cache,
+                u,
+                step,
+                &mut sample,
+            )?;
             held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
             prev_accepted = true;

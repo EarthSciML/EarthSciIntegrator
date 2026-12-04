@@ -6,7 +6,7 @@
 # directory, so neither can reach spec/ once installed. Each keeps a copy
 # instead, and CI (ci.yml, `schemas` job) fails when a copy differs from spec/.
 #
-# Run after changing anything under spec/tableaus or the run-config schema:
+# Run after changing anything under spec/tableaus or the run-config and plan schemas:
 #   tools/sync-package-data.sh
 set -euo pipefail
 
@@ -26,3 +26,5 @@ sync_dir  spec/tableaus                         julia/EarthSciIntegrator.jl/data
 sync_file spec/schemas/run-config.schema.json   julia/EarthSciIntegrator.jl/data/schemas/run-config.schema.json
 sync_dir  spec/tableaus                         rust/earthsci-integrator-solvers/data/tableaus
 sync_file spec/schemas/run-config.schema.json   rust/earthsci-integrator-planner/data/schemas/run-config.schema.json
+sync_file spec/schemas/plan.schema.json         julia/EarthSciIntegrator.jl/data/schemas/plan.schema.json
+sync_file spec/schemas/plan.schema.json         rust/earthsci-integrator-planner/data/schemas/plan.schema.json

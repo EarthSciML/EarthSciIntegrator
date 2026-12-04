@@ -1034,9 +1034,58 @@ records, in unit order), and the invocation's code is the first non-success
 in unit order. A unit whose integration throws contributes nothing to the
 merge; after the merge, the first such exception in unit order is rethrown.
 """
-function scoped_forward(
+function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing)
+    if sample === nothing || length(stops) <= 1
+        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing)
+    end
+    return mktemp() do _, io
+        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample))
+    end
+end
+
+# Independent units can be several stops apart. Save their slices on disk
+# until the last unit reaches each stop, then assemble and emit one state.
+function scoped_sampler(io, sample, units, stops, x, n, nc)
+    offsets = [0; cumsum([sizeof(Float64) * n * length(cells) for cells in units])]
+    stride = last(offsets)
+    counts = zeros(Int, length(stops) - 1)
+    state = copy(x)
+    buffer = Float64[]
+    guard = ReentrantLock()
+    failed = Ref(false)
+    return function (i, t, values)
+        return lock(guard) do
+            failed[] && return nothing
+            try
+                j = searchsortedfirst(stops, t)
+                j < length(stops) && stops[j] == t || error("unexpected scoped output stop at t=$t")
+                base = Base.checked_mul(stride, j - 1)
+                seek(io, Base.checked_add(base, offsets[i]))
+                write(io, values)
+                counts[j] += 1
+                if counts[j] == length(units)
+                    seek(io, base)
+                    for cells in units
+                        m = length(cells)
+                        read!(io, resize!(buffer, n * m))
+                        for sp in 1:n, (k, c) in enumerate(cells)
+                            state[(sp - 1) * nc + c] = buffer[(sp - 1) * m + k]
+                        end
+                    end
+                    sample(t, state)
+                end
+            catch
+                failed[] = true
+                rethrow()
+            end
+            return nothing
+        end
+    end
+end
+
+function _scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan
+        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool
     )
     n, nc = s.n, s.ncells
     length(s.signal) == nc || (s.signal = zeros(nc); s.previous = zeros(nc))
@@ -1057,6 +1106,7 @@ function scoped_forward(
         end
     end
     units = s.kind === :cell ? [[c] for c in 1:nc] : s.shards
+    samples = spool === nothing ? nothing : scoped_sampler(spool..., units, stops, x, n, nc)
     if length(s.units) != length(units)
         s.units = [ControllerState(leaf.tab.controller) for _ in units]
     end
@@ -1119,7 +1169,8 @@ function scoped_forward(
                 end
             end
             results[i] = try
-                out = leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops))
+                visit = samples === nothing ? nothing : (t, u) -> samples(i, t, u)
+                out = leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
                 e isa InterruptException && rethrow()

@@ -29,7 +29,7 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.17.0"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.18.0"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - name: M1, M2 and M3 cases are up to date with their generators
         run: |
@@ -95,6 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
@@ -106,6 +108,20 @@ jobs:
         env:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
+      - name: Planned Zarr streams
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
+      - name: Planned Zarr streams require the native feature
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
+      - name: In-memory WebAssembly build
+        run: cargo check --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --target wasm32-unknown-unknown
+      - name: Stream the shared fixture with run_plan
+        run: |
+          fixture="$(mktemp -d)"
+          cp tests/conformance/output/{model.esm,zarr.run.json} "$fixture"
+          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one -- "$fixture/zarr.run.json" "$fixture/plan"
+          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --example run_plan -- "$fixture/plan" Air.T Sea.height
+          test -f "$fixture/results.zarr/grids/air/output_manifest.json"
+          test -f "$fixture/results.zarr/grids/sea/output_manifest.json"
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7

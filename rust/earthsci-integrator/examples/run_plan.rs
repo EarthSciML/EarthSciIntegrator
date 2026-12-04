@@ -2,7 +2,7 @@
 //! the end and the solve records.
 //!
 //! ```text
-//! cargo run --release -p earthsci-integrator --example run_plan -- [options] <plan dir> <variable>...
+//! cargo run --release -p earthsci-integrator --features zarr-output --example run_plan -- [options] <plan dir> <variable>...
 //! ```
 //!
 //! A plan that reads data (its `forcing`, spec/operator-interface.md §8.4)
@@ -58,7 +58,7 @@ fn main() {
     let t0 = Instant::now();
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
@@ -72,7 +72,7 @@ fn main() {
             panic!("forward: {e}")
         }
     };
-    let u = &run.outputs.last().unwrap().1;
+    let u = run.final_state();
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
         println!("{v} = {x:?}");

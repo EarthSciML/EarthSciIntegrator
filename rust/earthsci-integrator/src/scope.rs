@@ -24,7 +24,7 @@
 //! depends only on its own inputs, so the pool's grouping changes nothing.
 
 use crate::lanes::LaneOps;
-use crate::leaf::{DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec};
+use crate::leaf::{DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec, StopSample};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, Operator, Structure};
 use crate::planned::ScopedArrayInputs;
 use crate::tape::Retcode;
@@ -543,6 +543,120 @@ fn start_macro_step<T: Scalar>(plan: &ScopePlan<T>, persist: &mut LeafPersist, k
     persist.signal_step = Some(k);
 }
 
+/// Units can reach stops out of order relative to one another. Save their slices
+/// on disk and assemble one model state when the last unit reaches each stop.
+struct ScopedSamples<'a, 's, T> {
+    file: std::fs::File,
+    sample: &'a mut StopSample<'s, T>,
+    counts: Vec<usize>,
+    nc: usize,
+    offsets: Vec<usize>,
+    state: Vec<T>,
+    bytes: Vec<u8>,
+    failed: bool,
+}
+
+fn spool_error(e: std::io::Error) -> Error {
+    Error::Run(format!("scoped output spool: {e}"))
+}
+
+#[cfg(all(feature = "zarr-output", not(target_arch = "wasm32")))]
+fn output_spool() -> Result<std::fs::File, Error> {
+    tempfile::tempfile().map_err(spool_error)
+}
+
+#[cfg(not(all(feature = "zarr-output", not(target_arch = "wasm32"))))]
+fn output_spool() -> Result<std::fs::File, Error> {
+    Err(Error::Unimplemented(
+        "scoped streaming requires native Zarr output".into(),
+    ))
+}
+
+impl<'a, 's, T: Scalar> ScopedSamples<'a, 's, T> {
+    fn new(
+        sample: &'a mut StopSample<'s, T>,
+        bg: &[T],
+        units: &[Vec<usize>],
+        n: usize,
+        nstops: usize,
+    ) -> Result<Self, Error> {
+        let mut offsets = vec![0];
+        for cells in units {
+            offsets.push(offsets.last().unwrap() + 8 * n * cells.len());
+        }
+        Ok(Self {
+            file: output_spool()?,
+            sample,
+            counts: vec![0; nstops],
+            nc: units.iter().map(Vec::len).sum(),
+            offsets,
+            state: bg.to_vec(),
+            bytes: Vec::new(),
+            failed: false,
+        })
+    }
+
+    fn accept(
+        &mut self,
+        unit: usize,
+        t: f64,
+        x: &[T],
+        stops: &[f64],
+        units: &[Vec<usize>],
+        dofs: &[usize],
+    ) -> Result<(), Error> {
+        if self.failed {
+            return Ok(());
+        }
+        let result = self.write_sample(unit, t, x, stops, units, dofs);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn write_sample(
+        &mut self,
+        unit: usize,
+        t: f64,
+        x: &[T],
+        stops: &[f64],
+        units: &[Vec<usize>],
+        dofs: &[usize],
+    ) -> Result<(), Error> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let record = stops
+            .binary_search_by(|stop| stop.total_cmp(&t))
+            .map_err(|_| Error::Run(format!("unexpected scoped output stop at t={t}")))?;
+        let stride = *self.offsets.last().unwrap();
+        let base = stride
+            .checked_mul(record)
+            .and_then(|start| start.checked_add(stride).map(|_| start))
+            .ok_or_else(|| Error::Run("scoped output spool exceeds the file size limit".into()))?;
+        self.bytes.clear();
+        self.bytes
+            .extend(x.iter().flat_map(|v| v.to_f64().to_le_bytes()));
+        self.file
+            .seek(SeekFrom::Start((base + self.offsets[unit]) as u64))
+            .map_err(spool_error)?;
+        self.file.write_all(&self.bytes).map_err(spool_error)?;
+        self.counts[record] += 1;
+        if self.counts[record] == units.len() {
+            self.file
+                .seek(SeekFrom::Start(base as u64))
+                .map_err(spool_error)?;
+            for (i, cells) in units.iter().enumerate() {
+                self.bytes.resize(self.offsets[i + 1] - self.offsets[i], 0);
+                self.file.read_exact(&mut self.bytes).map_err(spool_error)?;
+                for (j, bytes) in self.bytes.as_chunks::<8>().0.iter().enumerate() {
+                    let dof = dofs[(j / cells.len()) * self.nc + cells[j % cells.len()]];
+                    self.state[dof] = T::from_f64(f64::from_le_bytes(*bytes));
+                }
+            }
+            (self.sample)(t, &self.state)?;
+        }
+        Ok(())
+    }
+}
+
 /// One invocation of a scoped leaf: every unit integrated over
 /// `[call.t0, call.t1]` on the executor threads, then merged.
 pub fn invoke<T: Scalar>(
@@ -551,6 +665,17 @@ pub fn invoke<T: Scalar>(
     u: &mut [T],
     persist: &mut LeafPersist,
     call: &LeafCall<'_>,
+) -> Result<LeafOutcome<T>, Error> {
+    invoke_sampled(leaf, plan, u, persist, call, None)
+}
+
+pub(crate) fn invoke_sampled<T: Scalar>(
+    leaf: &LeafSpec<T>,
+    plan: &ScopePlan<T>,
+    u: &mut [T],
+    persist: &mut LeafPersist,
+    call: &LeafCall<'_>,
+    sample: Option<&mut StopSample<'_, T>>,
 ) -> Result<LeafOutcome<T>, Error> {
     if call.replay.is_some() || call.record_stages {
         return Err(Error::Unimplemented(format!(
@@ -574,6 +699,11 @@ pub fn invoke<T: Scalar>(
         persist.units = units.iter().map(|_| leaf.initial_persist()).collect();
     }
     let bg = Arc::new(u.to_vec());
+    let samples = sample
+        .filter(|_| !call.stops.is_empty())
+        .map(|sample| ScopedSamples::new(sample, &bg, &units, n, call.stops.len()))
+        .transpose()?
+        .map(Mutex::new);
     let results: Vec<Mutex<Option<UnitResult<T>>>> =
         units.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
@@ -681,6 +811,14 @@ pub fn invoke<T: Scalar>(
             let mut p = persist_units[i].clone();
             let out = if i == error_unit {
                 Err(Error::Run(format!("test: an error integrating unit {i}")))
+            } else if let Some(samples) = &samples {
+                let mut visit = |t, x: &[T]| {
+                    samples
+                        .lock()
+                        .unwrap()
+                        .accept(i, t, x, call.stops, &units, &leaf.dofs)
+                };
+                unit.invoke_sampled(&mut x, &mut p, call, Some(&mut visit))
             } else {
                 unit.invoke(&mut x, &mut p, call)
             };

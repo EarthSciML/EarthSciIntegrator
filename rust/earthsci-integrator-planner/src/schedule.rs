@@ -1176,7 +1176,7 @@ fn eps(x: f64) -> f64 {
 }
 
 /// `λ(a, b)` of spec/plan.md §7.3: `|a − b| ≤ 100 ε(max(|a|, |b|))`.
-fn lands(a: f64, b: f64) -> bool {
+pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * eps(a.abs().max(b.abs()))
 }
 
@@ -1209,10 +1209,10 @@ fn on_fixed_boundary(tau: f64, t0: f64, tf: f64, dt: f64) -> bool {
 /// excluded; the others are kept when they lie in `(t0, tf]` (D83, the
 /// "Fixed boundaries" landing rule of spec/run-config.md §5). So `m` 0.1 on
 /// `[0, 0.3]` gives 0.1, 0.2 and 0.3, not 0.30000000000000004.
-fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
+pub(crate) fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
     // One candidate either side of the quotients, filtered by the products.
     let first = (iv.start / m).floor() as i64;
-    let last = (iv.end / m).floor() as i64 + 1;
+    let last = ((iv.end / m).floor() as i64).saturating_add(1);
     (first..=last).filter_map(move |j| {
         let t = j as f64 * m;
         if lands(t, iv.end) {
@@ -1244,6 +1244,19 @@ fn root_lands_itself(root: &Node) -> bool {
 /// SPEC FINDING (§7.3): "the adjoint's key" for an observation time off the
 /// step is read as `/adjoint/functional/over`.
 fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
+    let sinks = cx.rc.at("/output/sinks").and_then(Value::as_array);
+    if let Some(sinks) = sinks {
+        let configured = sinks.iter().any(|s| s.get("saveat").is_some())
+            || (!sinks.is_empty() && cx.rc.at("/output/saveat").is_some());
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if configured && !hit.is_some_and(|h| h.iter().any(|v| v == "output")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "configured sink times require output in step.hit",
+            ));
+        }
+    }
     let Some(dt) = cx.rc.at("/step/dt") else {
         return Ok(());
     };
@@ -1273,6 +1286,33 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
                     "/adjoint/functional/over",
                     format!("the observation time {tau} s is not t0 plus a multiple of step.dt = {dt} s"),
                 ));
+            }
+        }
+    }
+    if let Some(sinks) = sinks.filter(|s| !s.is_empty()) {
+        let cadence = cx
+            .rc
+            .at("/output/saveat")
+            .map(|v| duration(v, "/output/saveat", cx.info))
+            .transpose()?;
+        let check = |d, at: &str| {
+            if let Some(t) = multiples(d, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+            {
+                return Err(refuse(
+                    codes::TSTOP_OFF_FIXED_STEP,
+                    at,
+                    format!("output time {t} s is off the fixed step {dt} s"),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(d) = cadence {
+            check(d, "/output/saveat")?;
+        }
+        for (i, sink) in sinks.iter().enumerate() {
+            if let Some(v) = sink.get("saveat") {
+                let at = format!("/output/sinks/{i}/saveat");
+                check(duration(v, &at, cx.info)?, &at)?;
             }
         }
     }
