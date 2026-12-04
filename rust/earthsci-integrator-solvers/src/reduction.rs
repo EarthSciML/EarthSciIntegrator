@@ -18,14 +18,14 @@
 //! A factorization is accepted when partial pivoting would have taken every
 //! pivot (no remaining entry below a pivot in its column is larger), the
 //! stability of the pivoted dense LU it stands in for. Otherwise it is
-//! accepted while its growth stays small: every product `|l_ik · u_kj|` it
-//! formed within [`GROWTH`] times the block's largest entry, which bounds
-//! its backward error. A vertically implicit acoustic column needs that: its
-//! geopotential, eliminated into the vertical-velocity equation as WRF's
-//! own solver does, is a pivot partial pivoting would swap away, yet its
-//! products stay within a few tens of the block. When neither holds,
-//! `factor` returns `false` and the caller retries the original matrix with
-//! pivoted dense LU.
+//! accepted in double precision while its growth stays small: every product
+//! `|l_ik · u_kj|` it formed within [`GROWTH`] times the block's largest entry.
+//! A vertically implicit acoustic column needs that. Its geopotential,
+//! eliminated into the vertical-velocity equation as WRF's own solver does,
+//! is a pivot partial pivoting would swap away, yet its products stay
+//! within a few tens of the block. When neither holds, the caller retries with
+//! pivoted dense LU. A solve with weaker pivots also retries with dense LU
+//! if its substitutions overflow.
 
 use crate::scalar::Scalar;
 use std::collections::BTreeSet;
@@ -50,32 +50,32 @@ pub struct BlockReduction {
     touched: Vec<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptedReduction {
+    PartialPivot,
+    BoundedGrowth,
+}
+
 /// The largest `|l_ik · u_kj| / max|a|` accepted from a factorization whose
 /// pivots partial pivoting would not all have taken. Gaussian elimination's
 /// backward error is bounded by `γ_n |L||U|` (Higham, Accuracy and Stability
-/// of Numerical Algorithms, 2nd ed., Thm 9.3), so bounding the products
-/// bounds the backward error relative to the block by about `n·ε·GROWTH`,
-/// 1e-11 for a 120-unknown column. The pivots such an order takes can be far
+/// of Numerical Algorithms, 2nd ed., Thm 9.3). Bounding individual products
+/// limits their contribution to each sum in that bound. The pivots can be far
 /// smaller than their column: a column's geopotential eliminated into its
 /// vertical-velocity equation, as WRF's acoustic solver does, has
 /// multipliers of several hundred but products within a few tens of the
 /// block's largest entry.
 pub const GROWTH: f64 = 1e3;
 
-/// The largest `|l_ik|` accepted from such a factorization, which keeps its
-/// substitutions within range: the transposed solve divides by a pivot
-/// before it subtracts, so a pivot far smaller than its column can overflow
-/// there even when its products are small. A 40-level acoustic column's
+/// The largest `|l_ik|` accepted from such a factorization. Bounding the
+/// multiplier limits amplification in substitutions even when the products
+/// in the factorization are small. A 40-level acoustic column's
 /// multipliers reach about 2e4.
 pub const MULTIPLIER: f64 = 1e8;
 
-/// Multiply-adds of the elimination, per lane: what a dense LU of an
-/// `n × n` block needs is about `n³ / 3`.
-fn cost(order: &[Pivot]) -> usize {
-    order
-        .iter()
-        .map(|p| p.below.len() * (p.next.len() + 1))
-        .sum()
+/// Divisions and multiply-adds of one pivot's elimination, per lane.
+fn pivot_cost(below: usize, next: usize) -> u128 {
+    below as u128 * (next as u128 + 1)
 }
 
 impl BlockReduction {
@@ -83,9 +83,19 @@ impl BlockReduction {
         self.order.len()
     }
 
-    /// Multiply-adds of one block's factorization (diagnostics).
+    /// Operations of one block's factorization, saturated at `usize::MAX`.
     pub fn cost(&self) -> usize {
-        cost(&self.order)
+        let count = self
+            .order
+            .iter()
+            .map(|p| pivot_cost(p.below.len(), p.next.len()))
+            .sum::<u128>();
+        usize::try_from(count).unwrap_or(usize::MAX)
+    }
+
+    /// The flat positions of the original matrix's structural entries.
+    pub(crate) fn entries(&self) -> &[usize] {
+        &self.entries
     }
 
     /// The flat positions `i·n + j` the factorization reads or writes.
@@ -115,6 +125,7 @@ impl BlockReduction {
         if n < 3 {
             return None;
         }
+        n.checked_mul(n)?;
         let mut rows = vec![BTreeSet::new(); n];
         let mut columns = vec![BTreeSet::new(); n];
         for (i, j) in edges {
@@ -132,13 +143,12 @@ impl BlockReduction {
                 std::iter::once(i * n + i).chain(row.iter().map(move |&j| i * n + j))
             })
             .collect();
-        if let Some(order) = Self::path_order(n, rows.clone(), columns.clone()) {
-            return Some(Self::new(n, order, entries));
+        if rows.iter().any(|row| row.len() <= 1) {
+            if let Some(order) = Self::path_order(n, rows.clone(), columns.clone()) {
+                return Some(Self::new(n, order, entries));
+            }
         }
-        let order = Self::markowitz_order(n, rows, columns);
-        // A banded or bordered block costs O(n·band²); a pattern that fills
-        // in towards dense is left to the dense LU, which is no slower.
-        (cost(&order) * 6 <= n * n * n).then(|| Self::new(n, order, entries))
+        Self::markowitz_order(n, rows, columns).map(|order| Self::new(n, order, entries))
     }
 
     /// The order of rows with at most one remaining off-diagonal, or `None`
@@ -190,7 +200,17 @@ impl BlockReduction {
         n: usize,
         mut rows: Vec<BTreeSet<usize>>,
         mut columns: Vec<BTreeSet<usize>>,
-    ) -> Vec<Pivot> {
+    ) -> Option<Vec<Pivot>> {
+        let width = n as u128;
+        let mut budget = width.pow(3) / 6;
+        let dense_cost = (width - 1) * width * (width + 1) / 3;
+        let missing = width * (width - 1) - rows.iter().map(|row| row.len() as u128).sum::<u128>();
+        // An absent entry can save at most n operations at the pivot that
+        // removes its row or column. Elimination can add, but not remove,
+        // entries of the remaining pattern. Reject dense patterns up front.
+        if dense_cost.saturating_sub(missing * width) > budget {
+            return None;
+        }
         let mut done = vec![false; n];
         let mut order = Vec::with_capacity(n);
         for _ in 0..n {
@@ -198,6 +218,7 @@ impl BlockReduction {
                 .filter(|&i| !done[i])
                 .min_by_key(|&i| (rows[i].len() * columns[i].len(), rows[i].len(), i))
                 .expect("a remaining row");
+            budget = budget.checked_sub(pivot_cost(columns[p].len(), rows[p].len()))?;
             done[p] = true;
             let next: Vec<_> = std::mem::take(&mut rows[p]).into_iter().collect();
             for &q in &next {
@@ -218,33 +239,36 @@ impl BlockReduction {
                 below,
             });
         }
-        order
+        Some(order)
     }
 
     /// A = L U, with a unit diagonal in L. Keep the upper entries unscaled
     /// so their contribution can be subtracted before division in the solve.
     /// The factorization is accepted when partial pivoting would have taken
-    /// every pivot, or else when its products `|l_ik · u_kj|` stay within
-    /// [`GROWTH`] times the block's largest entry, lane by lane, and its
-    /// multipliers within [`MULTIPLIER`]; neither test changes the
-    /// arithmetic. Otherwise it returns `false` and the caller
+    /// every pivot, or, in double precision, when products `|l_ik · u_kj|`
+    /// stay within [`GROWTH`] times the block's largest entry, lane by lane,
+    /// and its multipliers within [`MULTIPLIER`]; neither test changes the
+    /// arithmetic. Otherwise it returns `None` and the caller
     /// retries the original matrix with pivoted dense LU.
     ///
     /// Every entry of the active matrix is checked once, when it is a
     /// pivot's diagonal, one of its upper entries, or an entry below it, so
-    /// a non-finite value anywhere in the factors returns `false`.
-    pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> bool {
+    /// a non-finite value anywhere in the factors returns `None`.
+    pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> Option<AcceptedReduction> {
         let n = self.order.len();
         let at = |i: usize, j: usize| (i * n + j) * lanes;
-        let mut scale = vec![0.0f64; lanes];
-        for &k in &self.entries {
-            for (lane, s) in scale.iter_mut().enumerate() {
-                *s = s.max(a[k * lanes + lane].to_f64().abs());
+        let allow_growth = T::EPSILON <= f64::EPSILON;
+        let mut scale = Vec::new();
+        if allow_growth {
+            scale.resize(lanes, 0.0f64);
+            for &k in &self.entries {
+                for (lane, s) in scale.iter_mut().enumerate() {
+                    *s = s.max(a[k * lanes + lane].to_f64().abs());
+                }
             }
         }
-        let mut grown = vec![0.0f64; lanes];
+        let mut grown = vec![0.0f64; scale.len()];
         let mut partial = true;
-        let mut largest = 0.0f64;
         for pivot in &self.order {
             let p = pivot.row;
             let diag = at(p, p);
@@ -256,7 +280,7 @@ impl BlockReduction {
                     .iter()
                     .any(|&q| a[at(p, q)..at(p, q) + lanes].iter().any(|v| !v.is_finite()))
             {
-                return false;
+                return None;
             }
             for &i in &pivot.below {
                 let ip = at(i, p);
@@ -264,16 +288,21 @@ impl BlockReduction {
                     let d = a[diag + lane];
                     let z = a[ip + lane];
                     if !z.is_finite() {
-                        return false;
+                        return None;
                     }
-                    if z.to_f64().abs() > d.to_f64().abs() {
+                    let weak = z.to_f64().abs() > d.to_f64().abs();
+                    if weak {
+                        if !allow_growth {
+                            return None;
+                        }
                         partial = false;
                     }
                     let multiplier = z / d;
-                    if z != T::zero() && multiplier == T::zero() {
-                        return false;
+                    if (z != T::zero() && multiplier == T::zero())
+                        || (weak && multiplier.to_f64().abs() > MULTIPLIER)
+                    {
+                        return None;
                     }
-                    largest = largest.max(multiplier.to_f64().abs());
                     a[ip + lane] = multiplier;
                 }
                 // q == i is row i's diagonal: updated, though the pattern
@@ -282,14 +311,21 @@ impl BlockReduction {
                     let (iq, pq) = (at(i, q), at(p, q));
                     for lane in 0..lanes {
                         let d = a[ip + lane] * a[pq + lane];
-                        grown[lane] = grown[lane].max(d.to_f64().abs());
+                        if allow_growth {
+                            grown[lane] = grown[lane].max(d.to_f64().abs());
+                        }
                         a[iq + lane] -= d;
                     }
                 }
             }
         }
-        partial
-            || (largest <= MULTIPLIER && grown.iter().zip(&scale).all(|(g, s)| *g <= GROWTH * s))
+        if partial {
+            Some(AcceptedReduction::PartialPivot)
+        } else if grown.iter().zip(&scale).all(|(g, s)| *g <= GROWTH * s) {
+            Some(AcceptedReduction::BoundedGrowth)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn solve<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
@@ -340,5 +376,31 @@ impl BlockReduction {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markowitz_budget_accepts_a_large_sparse_ring() {
+        // The path order cannot begin. n³ is 2³³, so this width also
+        // exercises the budget when built for a 32-bit target.
+        let n = 2048;
+        let edges = (0..n).flat_map(|i| [(i, (i + n - 1) % n), (i, (i + 1) % n)]);
+        let reduction = BlockReduction::from_pattern(n, edges).unwrap();
+        assert!(reduction.cost() < 6 * n);
+    }
+
+    #[test]
+    fn markowitz_budget_rejects_a_nearly_dense_pattern() {
+        let n = 64;
+        let edges = (0..n).flat_map(|i| {
+            (0..n)
+                .filter(move |&j| j != (i + 1) % n)
+                .map(move |j| (i, j))
+        });
+        assert!(BlockReduction::from_pattern(n, edges).is_none());
     }
 }
