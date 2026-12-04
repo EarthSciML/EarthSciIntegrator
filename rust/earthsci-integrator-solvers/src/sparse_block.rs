@@ -165,6 +165,7 @@ impl<T: Scalar> SparseBlockLu<T> {
             let diagonal = col.remove(&pivot).expect("nonzero pivot");
             self.diag[k] = diagonal;
             let inverse = T::from_f64(1.0) / diagonal;
+            let use_inverse = inverse.is_finite();
 
             let upper = &mut self.upper[k];
             upper.clear();
@@ -178,7 +179,11 @@ impl<T: Scalar> SparseBlockLu<T> {
             let lower = &mut self.lower[k];
             lower.clear();
             for (i, value) in col {
-                let multiple = value * inverse;
+                let multiple = if use_inverse {
+                    value * inverse
+                } else {
+                    value / diagonal
+                };
                 lower.push((i, multiple));
                 for &(j, entry) in upper.iter() {
                     let a = columns[j].entry(i).or_insert_with(|| {
@@ -244,6 +249,29 @@ impl<T: Scalar> SparseBlockLu<T> {
 mod tests {
     use super::*;
     use crate::linalg::{LinearSolver, MatrixStorage, Structure};
+
+    #[test]
+    fn subnormal_pivot_keeps_elimination_finite() {
+        fn check<T: Scalar>(s: T) {
+            let one = T::from_f64(1.0);
+            let mut matrix = SparseBlockMatrix::uniform(1, 2);
+            matrix.add(0, 0, s + s);
+            matrix.add(1, 0, s);
+            matrix.add(1, 1, one);
+
+            let mut lu = SparseBlockLu::new();
+            assert!(lu.factor(&matrix));
+            let mut x = [s + s, one];
+            let mut xt = x;
+            lu.solve(&mut x);
+            lu.solve_t(&mut xt);
+            assert_eq!(x, [one, one]);
+            assert_eq!(xt, [T::from_f64(0.5), one]);
+        }
+
+        check(1e-310_f64);
+        check(1e-40_f32);
+    }
 
     #[test]
     fn sparse_pivot_fill_mass_and_transpose() {

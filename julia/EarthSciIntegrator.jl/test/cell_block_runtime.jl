@@ -50,7 +50,7 @@ const CB = EarthSciIntegrator
 end
 
 """Plan and run a fixture, optionally replacing its model or solver."""
-function _cell_block_run(case; fixture = "cell_block_leaf", bins = nothing, solver = nothing, macro_dt = nothing)
+function _cell_block_run(case; fixture = "cell_block_leaf", bins = nothing, solver = nothing, macro_dt = nothing, configure! = (model, config) -> nothing)
     return mktempdir() do dir
         fx = joinpath(PFIX, fixture)
         model = JSON.parsefile(joinpath(fx, "model.esm"))
@@ -62,6 +62,7 @@ function _cell_block_run(case; fixture = "cell_block_leaf", bins = nothing, solv
         end
         config = JSON.parsefile(joinpath(fx, "$case.run.json"))
         solver === nothing || (config["schedule"]["linsolve"] = solver)
+        configure!(model, config)
         write(joinpath(dir, "model.esm"), JSON.json(model))
         macro_dt === nothing || (config["step"] = Dict("dt" => macro_dt))
         input = joinpath(dir, "case.run.json")
@@ -133,6 +134,21 @@ end
     @test !CB.issuccess_lu(CB.lu_factor(CB.form_W(J, 0.0), true))
 end
 
+@testset "sparse block LU with a subnormal pivot" begin
+    for s in (1.0e-310, Float32(1.0e-40))
+        T = typeof(s)
+        W = CB.SparseBlockJacobian{T}(CB.BlockDiagonalStructure(1, 2), 2)
+        CB.addentry!(W, 1, 1, 2s)
+        CB.addentry!(W, 2, 1, s)
+        CB.addentry!(W, 2, 2, one(T))
+        F = CB.lu_factor(W, true)
+        @test CB.issuccess_lu(F)
+        b = T[2s, 1]
+        @test CB.lu_solve(F, b) == T[1, 1]
+        @test CB.lu_solve_transpose(F, b) == T[0.5, 1]
+    end
+end
+
 @testset "sparse leaf uses scalar unknowns for auto selection" begin
     for (bins, kind) in ((15, :block_lu), (16, :sparse_block_lu))
         run = _cell_block_run("rodas4"; bins)
@@ -146,6 +162,36 @@ end
             @test run.outputs[end][2] ≈ dense.outputs[end][2] rtol = 1.0e-12
         end
     end
+end
+
+@testset "frozen-only states participate in cell block selection" begin
+    function add_frozen!(model, config, shape)
+        model["models"]["Frozen"] = Dict(
+            "variables" => Dict("q" => Dict("type" => "unknown", "shape" => shape, "default" => 0.1)),
+            "equations" => [Dict("lhs" => Dict("op" => "D", "args" => ["q"], "wrt" => "t"), "rhs" => "q")],
+        )
+        config["operators"]["extra"] = Dict("select" => Dict("components" => "Frozen"))
+        config["schedule"]["frozen"] = ["extra"]
+    end
+    run = _cell_block_run("rodas4"; bins = 15, configure! = (m, c) -> add_frozen!(m, c, ["lev"]))
+    @test run.retcode == "Success"
+    leaf = only(_cb_leaves(run.root))
+    @test leaf.linsolve.kind === :sparse_block_lu
+    @test length(first(CB.structure(leaf.ops).blocks)) == 17
+    @test_throws r"auto_strategy_unavailable" _cell_block_run("rodas4"; bins = 16, configure! = (m, c) -> add_frozen!(m, c, String[]))
+end
+
+@testset "explicit mixed-shape leaf keeps its Jacobian deferred" begin
+    function make_explicit!(_, config)
+        config["schedule"]["alg"] = "RK4"
+        config["schedule"]["dt"] = 0.001
+        config["schedule"]["control"]["dt_scope"] = "global"
+    end
+    run = _cell_block_run("rodas4"; macro_dt = 0.01, configure! = make_explicit!)
+    @test run.retcode == "Success"
+    handle = getfield(run.prob.operators["cond"], :jac)
+    @test handle isa CB.DeferredBuild
+    @test handle.value === nothing
 end
 
 @testset "sparse leaf with linearized BackwardEuler" begin

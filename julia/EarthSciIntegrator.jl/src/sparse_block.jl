@@ -72,6 +72,7 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
         diagonal = pop!(col, pivot)
         diag[k] = diagonal
         inverse = inv(diagonal)
+        use_inverse = isfinite(primal(inverse))
 
         for j in row_columns[pivot]
             j > k && push!(upper[k], (j, pop!(columns[j], pivot)))
@@ -79,7 +80,7 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
         sort!(upper[k]; by = first)
 
         for (i, value) in col
-            multiple = value * inverse
+            multiple = use_inverse ? value * inverse : value / diagonal
             push!(lower[k], (i, multiple))
             for (j, u) in upper[k]
                 a = get!(columns[j], i) do

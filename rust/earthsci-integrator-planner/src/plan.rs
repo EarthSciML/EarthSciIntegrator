@@ -1647,7 +1647,13 @@ impl Planned {
             .map(|(o, _)| self.stiffness_of(o, facts).map(|s| (o.clone(), s)))
             .collect::<Option<Vec<_>>>()
             .map(|v| v.into_iter().filter(|(_, s)| *s).map(|(o, _)| o).collect());
-        let states = settings::leaf_states(n, &self.operators);
+        // The iteration matrix also has diagonal entries for frozen-only states.
+        let mut states = settings::leaf_states(n, &self.operators);
+        for (op, _) in schedule::frozen_ops(n) {
+            states.extend(self.operators[&op].writes.iter().cloned());
+        }
+        states.sort_unstable();
+        states.dedup();
         let shapes: BTreeSet<&Vec<String>> = states.iter().map(|s| &self.model.shapes[s]).collect();
         let uniform_shapes = shapes.len() <= 1;
         // D179: the cell axes the operators' cell blocks name, and whether

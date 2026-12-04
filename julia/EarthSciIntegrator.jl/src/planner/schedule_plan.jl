@@ -720,8 +720,11 @@ function leaf_blocks(ctx, n::SNode)
     return blocks
 end
 
-"""The leaf's state variables, the states its operators write, in code-point order."""
-leaf_written(ctx, n::SNode) = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n)); init = String[])))
+"""The states the leaf advances, including frozen-only writes, in code-point order."""
+function leaf_written(ctx, n::SNode)
+    names = vcat(leaf_ops(n), first.(frozen_refs(n)))
+    return sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in names); init = String[])))
+end
 
 """
     block_storage_kind(ctx, n) -> Symbol or nothing
