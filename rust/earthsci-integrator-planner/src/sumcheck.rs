@@ -110,74 +110,133 @@ pub fn rhs_sum(
     docs: &[(&str, &FlattenedSystem)],
     held: &BTreeMap<String, Vec<String>>,
 ) -> Result<usize, String> {
-    let flat = &info.flat;
-    let obs: BTreeSet<&str> = flat.observed_variables.keys().map(String::as_str).collect();
-    let mut zeros = BTreeMap::new();
-    for x in &info.states {
-        let e: Expr = serde_json::from_value(derived::zero(info, x))
-            .map_err(|e| format!("the zero right-hand side of {x}: {e}"))?;
-        zeros.insert(x.as_str(), canonical(&e));
+    let mut sum = RhsSum::new(info)?;
+    for &(name, doc) in docs {
+        sum.add(name, doc, held)?;
     }
-    // The flattened model: each state's summands, lifted or not.
-    let mut want: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let mut lifted: BTreeMap<&str, bool> = BTreeMap::new();
-    let mut output_idx: BTreeMap<&str, Option<Vec<String>>> = BTreeMap::new();
-    for (i, eq) in flat.equations.iter().enumerate() {
-        let Some(x) = differentiated(&eq.lhs).filter(|x| info.is_state(x)) else {
-            continue;
-        };
-        let l = flat.equation_lifted.get(i).copied().unwrap_or(false);
-        let s = summands(&eq.rhs, &zeros[x], l).ok_or_else(|| {
-            format!("the flattened model's lifted equation for {x} has no faq right-hand side")
-        })?;
-        if want.insert(x, s).is_some() {
-            return Err(format!("the flattened model has two equations for {x}"));
+    sum.finish()
+}
+
+/// The structural comparison keeps only canonical summands from each
+/// right-hand side, so each flattened system can be released in pass 4.
+pub(crate) struct RhsSum<'a> {
+    info: &'a ModelInfo,
+    obs: BTreeSet<&'a str>,
+    zeros: BTreeMap<&'a str, String>,
+    want: BTreeMap<&'a str, Vec<String>>,
+    lifted: BTreeMap<&'a str, bool>,
+    output_idx: BTreeMap<&'a str, Option<Vec<String>>>,
+    observeds: Definitions,
+    ics: Vec<(String, String)>,
+    declared_params: BTreeSet<&'a str>,
+    states: BTreeSet<&'a str>,
+    got: BTreeMap<&'a str, Vec<String>>,
+}
+
+impl<'a> RhsSum<'a> {
+    pub(crate) fn new(info: &'a ModelInfo) -> Result<Self, String> {
+        let flat = &info.flat;
+        let obs: BTreeSet<&str> = flat.observed_variables.keys().map(String::as_str).collect();
+        let mut zeros = BTreeMap::new();
+        for x in &info.states {
+            let e: Expr = serde_json::from_value(derived::zero(info, x))
+                .map_err(|e| format!("the zero right-hand side of {x}: {e}"))?;
+            zeros.insert(x.as_str(), canonical(&e));
         }
-        lifted.insert(x, l);
-        output_idx.insert(x, if l { faq_output_idx(&eq.rhs) } else { None });
-    }
-    // D144, D163: a non-lifted state's summands are its terms (§5.1.1): the
-    // model's own right-hand side, expanded through inline components and
-    // with whole-array terms written cell by cell.
-    {
-        let ts = crate::terms::terms(info).map_err(|e| format!("the terms: {e}"))?;
-        for (x, l) in lifted.iter() {
-            // Without inline, a state with the zero right-hand side keeps
-            // its empty summands.
-            if !*l && (!info.inline.is_empty() || !want[x].is_empty()) {
-                want.insert(
-                    x,
-                    ts.iter()
-                        .filter(|t| t.variable == *x)
-                        .map(|t| canonical(&t.expr))
-                        .collect(),
-                );
+        // The flattened model: each state's summands, lifted or not.
+        let mut want: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut lifted: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut output_idx: BTreeMap<&str, Option<Vec<String>>> = BTreeMap::new();
+        for (i, eq) in flat.equations.iter().enumerate() {
+            let Some(x) = differentiated(&eq.lhs).filter(|x| info.is_state(x)) else {
+                continue;
+            };
+            let l = flat.equation_lifted.get(i).copied().unwrap_or(false);
+            let s = summands(&eq.rhs, &zeros[x], l).ok_or_else(|| {
+                format!("the flattened model's lifted equation for {x} has no faq right-hand side")
+            })?;
+            if want.insert(x, s).is_some() {
+                return Err(format!("the flattened model has two equations for {x}"));
+            }
+            lifted.insert(x, l);
+            output_idx.insert(x, if l { faq_output_idx(&eq.rhs) } else { None });
+        }
+        // D144, D163: a non-lifted state's summands are its terms (§5.1.1): the
+        // model's own right-hand side, expanded through inline components and
+        // with whole-array terms written cell by cell.
+        {
+            let ts = crate::terms::terms(info).map_err(|e| format!("the terms: {e}"))?;
+            for (x, l) in lifted.iter() {
+                // Without inline, a state with the zero right-hand side keeps
+                // its empty summands.
+                if !*l && (!info.inline.is_empty() || !want[x].is_empty()) {
+                    want.insert(
+                        x,
+                        ts.iter()
+                            .filter(|t| t.variable == *x)
+                            .map(|t| canonical(&t.expr))
+                            .collect(),
+                    );
+                }
             }
         }
+        // §6.1.2: a solved unknown has the zero right-hand side in every
+        // right-hand-side document (D121).
+        for z in &info.solved {
+            want.insert(z.as_str(), vec![]);
+            lifted.insert(z.as_str(), false);
+            output_idx.insert(z.as_str(), None);
+        }
+        let observeds = observed_forms(flat, &obs);
+        let ics = ic_forms(flat);
+        let declared_params: BTreeSet<&str> = flat
+            .parameters
+            .keys()
+            .map(String::as_str)
+            .filter(|p| !info.data_fed.contains_key(*p) || info.used.contains(*p))
+            .collect();
+        let states: BTreeSet<&str> = info.states.iter().map(String::as_str).collect();
+        let got = states.iter().map(|x| (*x, Vec::new())).collect();
+        Ok(Self {
+            info,
+            obs,
+            zeros,
+            want,
+            lifted,
+            output_idx,
+            observeds,
+            ics,
+            declared_params,
+            states,
+            got,
+        })
     }
-    // §6.1.2: a solved unknown has the zero right-hand side in every
-    // right-hand-side document (D121).
-    for z in &info.solved {
-        want.insert(z.as_str(), vec![]);
-        lifted.insert(z.as_str(), false);
-        output_idx.insert(z.as_str(), None);
-    }
-    let observeds = observed_forms(flat, &obs);
-    let ics = ic_forms(flat);
-    let declared_params: BTreeSet<&str> = flat
-        .parameters
-        .keys()
-        .map(String::as_str)
-        .filter(|p| !info.data_fed.contains_key(*p) || info.used.contains(*p))
-        .collect();
-    let states: BTreeSet<&str> = info.states.iter().map(String::as_str).collect();
-    let mut got: BTreeMap<&str, Vec<String>> = states.iter().map(|x| (*x, Vec::new())).collect();
-    for (o, d) in docs {
+
+    pub(crate) fn add(
+        &mut self,
+        o: &str,
+        d: &FlattenedSystem,
+        held: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        let Self {
+            info,
+            obs,
+            zeros,
+            lifted,
+            output_idx,
+            observeds,
+            ics,
+            declared_params,
+            states,
+            got,
+            ..
+        } = self;
+        let flat = &info.flat;
         let mut seen = BTreeSet::new();
         // §5.4.1 (D165): the operator's held observeds, each a state with
         // the zero right-hand side in place of its definition.
         let held_o: BTreeSet<&str> = held
-            .get(*o)
+            .get(o)
             .into_iter()
             .flatten()
             .map(String::as_str)
@@ -232,7 +291,7 @@ pub fn rhs_sum(
         // Observeds: the definitions the model gives them, and one for every
         // observed the document declares (§6.1.1 declares the observeds it
         // keeps as unknowns).
-        let defined = observed_forms(d, &obs);
+        let defined = observed_forms(d, obs);
         for (y, defs) in &defined {
             if observeds.get(y) != Some(defs) {
                 return Err(format!(
@@ -262,13 +321,13 @@ pub fn rhs_sum(
             .map(String::as_str)
             .filter(|n| !obs.contains(n))
             .collect();
-        if dstates != states {
+        if dstates != *states {
             return Err(format!(
                 "operator {o}'s right-hand-side document declares the states {dstates:?}, the model has {states:?}"
             ));
         }
         let dparams: BTreeSet<&str> = d.parameters.keys().map(String::as_str).collect();
-        if dparams != declared_params {
+        if dparams != *declared_params {
             return Err(format!(
                 "operator {o}'s right-hand-side document declares the parameters {dparams:?}, not the model's {declared_params:?}"
             ));
@@ -296,30 +355,40 @@ pub fn rhs_sum(
                 }
             }
         }
-        if ic_forms(d) != ics {
+        if ic_forms(d) != *ics {
             return Err(format!(
                 "operator {o}'s right-hand-side document's ic equations are not the model's"
             ));
         }
+        Ok(())
     }
-    let mut n = 0;
-    for x in &info.states {
-        let mut a = want[x.as_str()].clone();
-        let mut b = got[x.as_str()].clone();
-        a.sort();
-        b.sort();
-        if a != b {
-            let missing = a.iter().find(|s| !b.contains(s));
-            let extra = b.iter().find(|s| !a.contains(s));
-            return Err(format!(
+
+    pub(crate) fn finish(self) -> Result<usize, String> {
+        let Self {
+            info,
+            mut want,
+            mut got,
+            ..
+        } = self;
+        let mut n = 0;
+        for x in &info.states {
+            let mut a = want.remove(x.as_str()).expect("every state");
+            let mut b = got.remove(x.as_str()).expect("every state");
+            a.sort();
+            b.sort();
+            if a != b {
+                let missing = a.iter().find(|s| !b.contains(s));
+                let extra = b.iter().find(|s| !a.contains(s));
+                return Err(format!(
                 "the operators' right-hand sides of {x} do not sum to the model's: {}{}({} summands in the model, {} in the operators)",
                 missing.map_or(String::new(), |s| format!("the model's summand {s} is in no operator's; ")),
                 extra.map_or(String::new(), |s| format!("the operators' summand {s} is not the model's; ")),
                 a.len(),
                 b.len()
             ));
+            }
+            n += a.len();
         }
-        n += a.len();
+        Ok(n)
     }
-    Ok(n)
 }
