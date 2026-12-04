@@ -35,7 +35,6 @@ use crate::leaf::{HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use std::cell::RefCell;
-use std::sync::Mutex;
 
 /// A built `split_explicit` node.
 pub struct SplitSpec<T: Scalar> {
@@ -53,9 +52,6 @@ pub struct SplitSpec<T: Scalar> {
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D174).
     pub holds_any: bool,
-    /// The slow leaf's held frozen tendencies across invocations (D145),
-    /// and each fast leaf's persistent state.
-    pub persist: Mutex<(LeafPersist, Vec<LeafPersist>)>,
 }
 
 /// What a step needs from the executing schedule.
@@ -83,29 +79,48 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 impl<T: Scalar> SplitSpec<T> {
     /// Advances the model state `u` over `[t0, t1]` by one step; returns
     /// the right-hand-side calls it made.
-    pub fn step(&self, u: &mut [T], t0: f64, t1: f64, cx: &StepCtx<'_>) -> Result<u64, Error> {
+    pub fn step(
+        &self,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        cx: &StepCtx<'_>,
+        persist: &mut LeafPersist,
+    ) -> Result<u64, Error> {
+        let held = RefCell::new(HeldFrozen {
+            held: std::mem::take(&mut persist.held),
+            pending: Vec::new(),
+        });
+        let outcome = self.step_stages(u, t0, t1, cx, &held);
+        let mut held = held.into_inner();
+        if outcome.is_ok() {
+            held.commit();
+        }
+        persist.held = held.held;
+        outcome
+    }
+
+    fn step_stages(
+        &self,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        cx: &StepCtx<'_>,
+        held: &RefCell<HeldFrozen>,
+    ) -> Result<u64, Error> {
         let delta = t1 - t0;
         let n = u.len();
         let yn = u.to_vec();
         let mut calls = 0u64;
-        let mut guard = self
-            .persist
-            .lock()
-            .map_err(|_| Error::Run(format!("split_explicit {}: poisoned state", self.id)))?;
-        let (slow_persist, fast_persist) = &mut *guard;
+        // Fast leaves are fixed-step and have no frozen tendencies, so
+        // they do not need any checkpoint state across split invocations.
+        let mut fast_persist: Vec<_> = self.fast.iter().map(LeafSpec::initial_persist).collect();
         // The frozen sum, once at y^n (D145), with the frozen every
         // entries' held tendencies carried across steps.
-        let frozen: Vec<T> = {
+        let frozen = {
             let b = self.slow.bound(&yn);
             b.set_step(t0, delta);
-            let held = RefCell::new(HeldFrozen {
-                held: std::mem::take(&mut slow_persist.held),
-                pending: Vec::new(),
-            });
-            b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, &held);
-            let mut h = held.into_inner();
-            h.commit();
-            slow_persist.held = h.held;
+            b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, held);
             b.frozen_sum()
         };
         let mut ystar = yn.clone();
@@ -124,12 +139,23 @@ impl<T: Scalar> SplitSpec<T> {
                 for (i, &j) in self.slow.dofs.iter().enumerate() {
                     let c = frozen.get(i).copied().unwrap_or_else(T::zero);
                     r[j] = rs[i] + c;
+                    if !r[j].is_finite() {
+                        let faults: String = self
+                            .slow
+                            .ops
+                            .iter()
+                            .chain(&self.slow.frozen)
+                            .filter_map(|op| {
+                                op.fault()
+                                    .map(|msg| format!("; operator {}: {msg}", op.name()))
+                            })
+                            .collect();
+                        return Err(Error::Run(format!(
+                            "split_explicit {}: nonfinite slow tendency at DOF {j} in the stage from t = {tk}{faults}",
+                            self.id
+                        )));
+                    }
                 }
-            }
-            for f in &self.fast {
-                *f.constant.lock().map_err(|_| {
-                    Error::Run(format!("split_explicit {}: poisoned leaf", self.id))
-                })? = Some(r.clone());
             }
             // The fast operators' held inputs at the stage's predictor y*,
             // once per stage (D174): the substeps' leaves read these and
@@ -165,7 +191,7 @@ impl<T: Scalar> SplitSpec<T> {
                         tight_newton: cx.tight_newton,
                         macro_step: cx.macro_step,
                     };
-                    let out = f.invoke(&mut y, fp, &call)?;
+                    let out = f.invoke_global(&mut y, fp, &call, Some(&r))?;
                     calls += out.rhs_calls;
                     if out.retcode != Retcode::Success {
                         return Err(Error::Run(format!(
@@ -177,13 +203,14 @@ impl<T: Scalar> SplitSpec<T> {
             }
             for &j in &self.slow_only {
                 y[j] = yn[j] + T::from_f64(dk) * r[j];
+                if !y[j].is_finite() {
+                    return Err(Error::Run(format!(
+                        "split_explicit {}: nonfinite slow state at DOF {j} in the stage from t = {tk}",
+                        self.id
+                    )));
+                }
             }
             ystar = y;
-        }
-        for f in &self.fast {
-            if let Ok(mut g) = f.constant.lock() {
-                *g = None;
-            }
         }
         u.copy_from_slice(&ystar);
         Ok(calls)

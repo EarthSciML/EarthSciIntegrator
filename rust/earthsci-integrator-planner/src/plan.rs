@@ -993,8 +993,8 @@ fn plan_read(
         if op.is_algebraic() {
             continue; // an algebraic operator has no stiffness (§5.5.2)
         }
-        // The leaf that advances the operator, or for an operator only a
-        // `frozen` entry names, the leaf it is frozen into (D145).
+        // The leaf that advances the operator, or the leaf it is frozen
+        // into if there is no advancing use (D145).
         let frozen_in = |n: &&Node| {
             n.value
                 .get("frozen")
@@ -1010,7 +1010,13 @@ fn plan_read(
             .leaves()
             .into_iter()
             .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)))
-            .or_else(|| root.leaves().into_iter().find(|n| frozen_in(n)));
+            .or_else(|| {
+                if frozen_only.contains(name) {
+                    root.leaves().into_iter().find(frozen_in)
+                } else {
+                    None
+                }
+            });
         let leaf_alg = leaf.and_then(|n| n.value.get("alg").and_then(Value::as_str));
         let rs_term = op.terms.iter().any(|&i| {
             matches!(terms[i].origins.as_slice(),

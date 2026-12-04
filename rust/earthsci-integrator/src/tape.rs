@@ -515,7 +515,8 @@ pub struct Checkpoint<T> {
     pub macro_index: usize,
     pub t: f64,
     pub u: Vec<T>,
-    /// Per leaf, in schedule order.
+    /// Per ordinary leaf in schedule order, followed by the slow leaf of
+    /// each split-explicit node.
     pub leaves: Vec<LeafPersist>,
     /// The parameters the macro step that starts here runs with: the
     /// declared ones, as maps with parameter targets have left them (D146).
