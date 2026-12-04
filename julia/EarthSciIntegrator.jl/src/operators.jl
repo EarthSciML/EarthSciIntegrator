@@ -48,6 +48,41 @@ end
 Base.:(==)(a::BlockDiagonalStructure, b::BlockDiagonalStructure) = a.ncells == b.ncells && a.n == b.n
 
 """
+    CellBlockStructure
+
+The `cell_block` storage of a leaf (operator-interface.md §4, D179): the
+leaf's DOFs partitioned into independent blocks, one per cell of its
+operators' cell axes, each block's DOFs in ascending leaf order. `blocks[k]`
+holds block `k`'s 1-based leaf DOFs; `of[d]` is `(k, i)`, the block and the
+1-based place in it of leaf DOF `d`.
+"""
+struct CellBlockStructure <: Structure
+    blocks::Vector{Vector{Int}}
+    of::Vector{Tuple{Int, Int}}
+end
+
+Base.:(==)(a::CellBlockStructure, b::CellBlockStructure) = a.blocks == b.blocks
+
+"""
+    cell_block_layout(n, blocks) -> CellBlockStructure or String
+
+The `cell_block` storage of a leaf of `n` DOFs with `blocks` (1-based leaf
+DOFs, each ascending), or why it has none: a DOF in two blocks, in none, or
+outside the leaf.
+"""
+function cell_block_layout(n, blocks)
+    of = fill((0, 0), n)
+    for (k, b) in enumerate(blocks), (i, d) in enumerate(b)
+        (1 <= d <= n && of[d] == (0, 0)) || return "leaf DOF $d is in two cell blocks or outside the leaf"
+        issorted(b) || return "cell block $k is not in ascending order"
+        of[d] = (k, i)
+    end
+    d = findfirst(==((0, 0)), of)
+    d === nothing || return "leaf DOF $d is in no cell block"
+    return CellBlockStructure(blocks, of)
+end
+
+"""
     ColumnVar(start, nv, stride)
 
 One state variable of a [`ColumnStructure`](@ref) (D153): its DOFs are
@@ -178,7 +213,7 @@ end
 """The coarsest structure every structure in `ss` shares (operator-interface.md §2)."""
 function leaf_structure(ss)
     s1 = first(ss)
-    s1 isa Union{BlockDiagonalStructure, ColumnStructure} && all(s -> s == s1, ss) && return s1
+    s1 isa Union{BlockDiagonalStructure, ColumnStructure, CellBlockStructure} && all(s -> s == s1, ss) && return s1
     return DenseStructure()
 end
 
@@ -487,6 +522,25 @@ end
     return S
 end
 
+"""
+    CellBlockJacobian(s::CellBlockStructure)
+
+`cell_block` storage (operator-interface.md §4, D179): one dense matrix per
+cell block of `s`, its rows and columns the block's DOFs in order.
+"""
+struct CellBlockJacobian{T} <: JacobianStorage
+    s::CellBlockStructure
+    mats::Vector{Matrix{T}}
+end
+CellBlockJacobian{T}(s::CellBlockStructure) where {T} = CellBlockJacobian{T}(s, [zeros(T, length(b), length(b)) for b in s.blocks])
+
+@inline function addentry!(S::CellBlockJacobian, i::Integer, j::Integer, v)
+    (ki, a), (kj, b) = S.s.of[i], S.s.of[j]
+    ki == kj || throw(ArgumentError("entry ($i, $j) couples cell blocks $ki and $kj of a cell block Jacobian"))
+    S.mats[ki][a, b] += v
+    return S
+end
+
 """Dense `N × N` copy of a Jacobian storage, for tests."""
 todense(S::DenseJacobian) = copy(S.A)
 function todense(S::BlockJacobian{T}) where {T}
@@ -494,6 +548,14 @@ function todense(S::BlockJacobian{T}) where {T}
     A = zeros(T, N, N)
     for c in 0:(S.ncells - 1), i in 0:(S.n - 1), j in 0:(S.n - 1)
         A[i * S.ncells + c + 1, j * S.ncells + c + 1] = S.data[(i * S.n + j) * S.ncells + c + 1]
+    end
+    return A
+end
+function todense(S::CellBlockJacobian{T}) where {T}
+    N = length(S.s.of)
+    A = zeros(T, N, N)
+    for (b, M) in zip(S.s.blocks, S.mats)
+        A[b, b] .= M
     end
     return A
 end
@@ -519,6 +581,8 @@ jacobian_storage(::DenseStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
 # A column leaf's storage is `column` only under `banded` (linsolve.jl); for
 # any other caller it is dense.
 jacobian_storage(::ColumnStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
+# Likewise a cell block leaf's storage is `cell_block` only under `block_lu`.
+jacobian_storage(::CellBlockStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
 jacobian_storage(s::BlockDiagonalStructure, ::Type{T}, N) where {T} = BlockJacobian{T}(s.ncells, s.n)
 
 # ---------------------------------------------------------------------------

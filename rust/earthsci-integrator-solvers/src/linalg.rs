@@ -31,6 +31,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::scalar::Scalar;
+pub use crate::sparse_block::{SparseBlockLu, SparseBlockMatrix};
 use std::sync::Arc;
 
 /// The layout and Jacobian structure an operator declares
@@ -330,6 +331,92 @@ impl ColumnLayout {
     }
 }
 
+/// `cell_block` storage's layout (spec/operator-interface.md §4, D179): the
+/// leaf's DOFs partitioned into independent blocks, one per cell of its
+/// operators' cell axes, each block's DOFs in ascending leaf order. Block `k`
+/// is a dense, column-major `m_k × m_k` matrix; the blocks are stored one
+/// after another. An entry between two blocks has no place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellBlockLayout {
+    blocks: Vec<Vec<usize>>,
+    /// Per leaf DOF: its block and its place in that block.
+    of: Vec<(usize, usize)>,
+    /// Each block's first storage offset.
+    offset: Vec<usize>,
+    /// Each block's first place among all blocks' DOFs (the pivots' base).
+    start: Vec<usize>,
+    len: usize,
+}
+
+impl CellBlockLayout {
+    /// The layout of a leaf of `n` DOFs with `blocks` (each ascending). Every
+    /// DOF must be in exactly one block.
+    pub fn new(n: usize, blocks: Vec<Vec<usize>>) -> Result<Self, String> {
+        let mut of = vec![(usize::MAX, 0); n];
+        let mut offset = Vec::with_capacity(blocks.len());
+        let mut start = Vec::with_capacity(blocks.len());
+        let (mut len, mut at) = (0, 0);
+        for (k, b) in blocks.iter().enumerate() {
+            offset.push(len);
+            start.push(at);
+            len += b.len() * b.len();
+            at += b.len();
+            for (i, &d) in b.iter().enumerate() {
+                if d >= n || of[d].0 != usize::MAX {
+                    return Err(format!(
+                        "leaf DOF {d} is in two cell blocks or outside the leaf"
+                    ));
+                }
+                if i > 0 && b[i - 1] > d {
+                    return Err(format!("cell block {k} is not in ascending order"));
+                }
+                of[d] = (k, i);
+            }
+        }
+        if let Some(d) = of.iter().position(|x| x.0 == usize::MAX) {
+            return Err(format!("leaf DOF {d} is in no cell block"));
+        }
+        Ok(CellBlockLayout {
+            blocks,
+            of,
+            offset,
+            start,
+            len,
+        })
+    }
+
+    /// The number of leaf DOFs.
+    pub fn n(&self) -> usize {
+        self.of.len()
+    }
+
+    /// The blocks' leaf DOFs.
+    pub fn blocks(&self) -> &[Vec<usize>] {
+        &self.blocks
+    }
+
+    /// The storage's length: the sum of the blocks' squared sizes.
+    pub fn storage_len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn same_block(&self, row: usize, col: usize) -> bool {
+        self.of[row].0 == self.of[col].0
+    }
+
+    /// The storage offset of entry `(row, col)` (leaf indices), or why it
+    /// has none.
+    pub fn offset(&self, row: usize, col: usize) -> Result<usize, String> {
+        let ((kr, i), (kc, j)) = (self.of[row], self.of[col]);
+        if kr != kc {
+            return Err(format!(
+                "entry ({row}, {col}) couples cell blocks {kr} and {kc}"
+            ));
+        }
+        Ok(self.offset[kr] + j * self.blocks[kr].len() + i)
+    }
+}
+
 impl Structure {
     /// The coarsest structure all of `structures` share (§2): equal
     /// `block_diagonal` structures stay block diagonal; any other mix is dense.
@@ -368,6 +455,14 @@ pub enum MatrixStorage<T> {
         layout: Arc<ColumnLayout>,
         data: Vec<T>,
     },
+    /// `cell_block` storage (D179) of `layout`: each cell block's dense
+    /// `m × m` matrix, column-major, the blocks one after another.
+    CellBlock {
+        layout: Arc<CellBlockLayout>,
+        data: Vec<T>,
+    },
+    /// Sparse independent cell blocks.
+    SparseBlock(SparseBlockMatrix<T>),
 }
 
 impl<T: Scalar> MatrixStorage<T> {
@@ -389,9 +484,30 @@ impl<T: Scalar> MatrixStorage<T> {
         }
     }
 
+    pub(crate) fn for_solver(structure: Structure, n: usize, kind: LinsolveKind) -> Self {
+        match (structure, kind) {
+            (Structure::BlockDiagonal { ncells, n }, LinsolveKind::SparseBlockLu) => {
+                Self::SparseBlock(SparseBlockMatrix::uniform(ncells, n))
+            }
+            _ => Self::zeros(structure, n),
+        }
+    }
+
+    pub(crate) fn sparse_cell_block(layout: Arc<CellBlockLayout>) -> Self {
+        Self::SparseBlock(SparseBlockMatrix::mixed(layout))
+    }
+
     /// Zeroed banded storage for an explicit, possibly mixed column layout.
     pub fn banded(layout: Arc<ColumnLayout>) -> Self {
         Self::Banded {
+            data: vec![T::zero(); layout.storage_len()],
+            layout,
+        }
+    }
+
+    /// Zeroed `cell_block` storage of `layout` (D179).
+    pub fn cell_block(layout: Arc<CellBlockLayout>) -> Self {
+        Self::CellBlock {
             data: vec![T::zero(); layout.storage_len()],
             layout,
         }
@@ -405,18 +521,22 @@ impl<T: Scalar> MatrixStorage<T> {
     /// The stored entries.
     pub fn data(&self) -> &[T] {
         match self {
+            MatrixStorage::SparseBlock(a) => &a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
-            | MatrixStorage::Banded { data, .. } => data,
+            | MatrixStorage::Banded { data, .. }
+            | MatrixStorage::CellBlock { data, .. } => data,
         }
     }
 
     /// The stored entries, mutably.
     pub fn data_mut(&mut self) -> &mut [T] {
         match self {
+            MatrixStorage::SparseBlock(a) => &mut a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
-            | MatrixStorage::Banded { data, .. } => data,
+            | MatrixStorage::Banded { data, .. }
+            | MatrixStorage::CellBlock { data, .. } => data,
         }
     }
 
@@ -424,6 +544,7 @@ impl<T: Scalar> MatrixStorage<T> {
     /// storage both indices must be in the same cell.
     pub fn add(&mut self, row: usize, col: usize, v: T) {
         match self {
+            MatrixStorage::SparseBlock(a) => a.add(row, col, v),
             MatrixStorage::Dense { n, data } => data[col * *n + row] += v,
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -437,12 +558,19 @@ impl<T: Scalar> MatrixStorage<T> {
                     .unwrap_or_else(|e| panic!("column Jacobian: {e}"));
                 data[k] += v;
             }
+            MatrixStorage::CellBlock { layout, data } => {
+                let k = layout
+                    .offset(row, col)
+                    .unwrap_or_else(|e| panic!("cell block Jacobian: {e}"));
+                data[k] += v;
+            }
         }
     }
 
     /// The entry at state indices `(row, col)` (zero off the blocks).
     pub fn get(&self, row: usize, col: usize) -> T {
         match self {
+            MatrixStorage::SparseBlock(a) => a.get(row, col),
             MatrixStorage::Dense { n, data } => data[col * *n + row],
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -454,6 +582,10 @@ impl<T: Scalar> MatrixStorage<T> {
                 }
             }
             MatrixStorage::Banded { layout, data } => match layout.offset(row, col) {
+                Ok(k) => data[k],
+                Err(_) => T::zero(),
+            },
+            MatrixStorage::CellBlock { layout, data } => match layout.offset(row, col) {
                 Ok(k) => data[k],
                 Err(_) => T::zero(),
             },
@@ -480,6 +612,9 @@ impl<T: Scalar> MatrixStorage<T> {
     ) {
         let alg = |i: usize| mass.is_some_and(|m| m[i]);
         match (self, jac) {
+            (MatrixStorage::SparseBlock(a), MatrixStorage::SparseBlock(j)) => {
+                a.shift(j, sigma, mass)
+            }
             (MatrixStorage::Dense { n, data }, MatrixStorage::Dense { n: n2, data: j }) => {
                 assert_eq!(n, n2);
                 for col in 0..*n {
@@ -539,6 +674,24 @@ impl<T: Scalar> MatrixStorage<T> {
                 for (k, &d) in layout.decoupled().iter().enumerate() {
                     if !alg(d) {
                         data[nb + k] = sigma - j[nb + k];
+                    }
+                }
+            }
+            (
+                MatrixStorage::CellBlock { layout, data },
+                MatrixStorage::CellBlock {
+                    layout: l2,
+                    data: j,
+                },
+            ) => {
+                assert_eq!(layout, l2);
+                for (x, jx) in data.iter_mut().zip(j.iter()) {
+                    *x = -*jx;
+                }
+                for d in 0..layout.n() {
+                    if !alg(d) {
+                        let k = layout.offset(d, d).expect("a diagonal entry");
+                        data[k] = sigma - j[k];
                     }
                 }
             }
@@ -1052,12 +1205,172 @@ impl<T: Scalar> BandedLu<T> {
     }
 }
 
+/// `block_lu` on `cell_block` storage (D179): `dense_lu`'s arithmetic on
+/// each cell block's matrix in turn (spec/methods.md §4.2), with partial
+/// pivoting unless `pivot` is false, in which case the rows are never
+/// exchanged.
+#[derive(Debug, Clone)]
+pub struct CellBlockLu<T> {
+    layout: Arc<CellBlockLayout>,
+    pivot: bool,
+    /// The blocks' factors, as the storage lays out the blocks.
+    lu: Vec<T>,
+    /// Row interchanges: row `k` of block `b` was swapped with its row
+    /// `piv[start_b + k] ≥ k`.
+    piv: Vec<usize>,
+    /// The largest block, for a solve's gather buffer.
+    mmax: usize,
+    ok: bool,
+}
+
+impl<T: Scalar> CellBlockLu<T> {
+    /// An empty factorization over `layout`; `pivot` is `block_lu.pivot`.
+    pub fn new(layout: Arc<CellBlockLayout>, pivot: bool) -> Self {
+        let piv = layout.blocks().iter().flat_map(|b| 0..b.len()).collect();
+        let mmax = layout.blocks().iter().map(Vec::len).max().unwrap_or(0);
+        CellBlockLu {
+            lu: vec![T::zero(); layout.storage_len()],
+            layout,
+            pivot,
+            piv,
+            mmax,
+            ok: false,
+        }
+    }
+
+    /// Factors every block of `a` (`cell_block` storage). Returns `false`
+    /// when a pivot of any block is zero.
+    pub fn factor(&mut self, a: &[T]) -> bool {
+        assert_eq!(a.len(), self.lu.len());
+        self.lu.copy_from_slice(a);
+        self.ok = false;
+        let lay = &self.layout;
+        for (b, blk) in lay.blocks().iter().enumerate() {
+            let n = blk.len();
+            let o = lay.offset[b];
+            let m = &mut self.lu[o..o + n * n];
+            let piv = &mut self.piv[lay.start[b]..lay.start[b] + n];
+            for k in 0..n {
+                let mut kp = k;
+                if self.pivot {
+                    // The first row i ≥ k of largest |a_ik|.
+                    let mut amax = m[k * n + k].to_f64().abs();
+                    for i in k + 1..n {
+                        let ai = m[k * n + i].to_f64().abs();
+                        if ai > amax {
+                            kp = i;
+                            amax = ai;
+                        }
+                    }
+                }
+                piv[k] = kp;
+                if m[k * n + kp] == T::zero() {
+                    return false;
+                }
+                if kp != k {
+                    for j in 0..n {
+                        m.swap(j * n + k, j * n + kp);
+                    }
+                }
+                let inv = T::from_f64(1.0) / m[k * n + k];
+                for i in k + 1..n {
+                    m[k * n + i] *= inv;
+                }
+                for j in k + 1..n {
+                    let akj = m[j * n + k];
+                    for i in k + 1..n {
+                        let lik = m[k * n + i];
+                        m[j * n + i] -= lik * akj;
+                    }
+                }
+            }
+        }
+        self.ok = true;
+        true
+    }
+
+    /// Solves `A x = b` in place, `b` in leaf order.
+    pub fn solve(&self, b: &mut [T]) {
+        debug_assert!(self.ok);
+        let lay = &self.layout;
+        let mut x = vec![T::zero(); self.mmax];
+        for (k, blk) in lay.blocks().iter().enumerate() {
+            let n = blk.len();
+            let m = &self.lu[lay.offset[k]..lay.offset[k] + n * n];
+            let piv = &self.piv[lay.start[k]..lay.start[k] + n];
+            let x = &mut x[..n];
+            for (xi, &d) in x.iter_mut().zip(blk) {
+                *xi = b[d];
+            }
+            for (k, &p) in piv.iter().enumerate() {
+                x.swap(k, p);
+            }
+            for j in 0..n {
+                let xj = x[j];
+                for i in j + 1..n {
+                    x[i] -= m[j * n + i] * xj;
+                }
+            }
+            for j in (0..n).rev() {
+                let xj = x[j] / m[j * n + j];
+                x[j] = xj;
+                for i in 0..j {
+                    x[i] -= m[j * n + i] * xj;
+                }
+            }
+            for (xi, &d) in x.iter().zip(blk) {
+                b[d] = *xi;
+            }
+        }
+    }
+
+    /// Solves `Aᵀ x = b` in place, `b` in leaf order.
+    pub fn solve_t(&self, b: &mut [T]) {
+        debug_assert!(self.ok);
+        let lay = &self.layout;
+        let mut x = vec![T::zero(); self.mmax];
+        for (k, blk) in lay.blocks().iter().enumerate() {
+            let n = blk.len();
+            let m = &self.lu[lay.offset[k]..lay.offset[k] + n * n];
+            let piv = &self.piv[lay.start[k]..lay.start[k] + n];
+            let x = &mut x[..n];
+            for (xi, &d) in x.iter_mut().zip(blk) {
+                *xi = b[d];
+            }
+            // Uᵀ z = b: column j of Uᵀ is row j of U.
+            for j in 0..n {
+                let zj = x[j] / m[j * n + j];
+                x[j] = zj;
+                for i in j + 1..n {
+                    x[i] -= m[i * n + j] * zj;
+                }
+            }
+            // Lᵀ y = z.
+            for j in (0..n).rev() {
+                let yj = x[j];
+                for i in 0..j {
+                    x[i] -= m[i * n + j] * yj;
+                }
+            }
+            for k in (0..n).rev() {
+                x.swap(k, piv[k]);
+            }
+            for (xi, &d) in x.iter().zip(blk) {
+                b[d] = *xi;
+            }
+        }
+    }
+}
+
 /// The leaf's linear solver (`linsolve`), sized for its matrix storage.
 #[derive(Debug, Clone)]
 pub enum LinearSolver<T> {
     Dense(DenseLu<T>),
     Block(BlockLu<T>),
     Banded(BandedLu<T>),
+    /// `block_lu` on `cell_block` storage (D179).
+    CellBlock(CellBlockLu<T>),
+    SparseBlock(SparseBlockLu<T>),
 }
 
 /// Which direct solver a leaf uses.
@@ -1067,6 +1380,8 @@ pub enum LinsolveKind {
     DenseLu,
     /// `block_lu`, with `pivot`.
     BlockLu { pivot: bool },
+    /// `sparse_block_lu`, with partial pivoting confined to each block.
+    SparseBlockLu,
     /// `banded`, per column with partial pivoting (D131).
     Banded,
 }
@@ -1084,6 +1399,10 @@ impl<T: Scalar> LinearSolver<T> {
                     .into(),
             ),
             (LinsolveKind::BlockLu { .. }, _) => Err("block_lu needs a block_diagonal leaf".into()),
+            (LinsolveKind::SparseBlockLu, Structure::BlockDiagonal { .. }) => {
+                Ok(LinearSolver::SparseBlock(SparseBlockLu::new()))
+            }
+            (LinsolveKind::SparseBlockLu, _) => Err("sparse_block_lu needs block storage".into()),
             (LinsolveKind::Banded, Structure::Column { .. }) => {
                 Ok(LinearSolver::Banded(BandedLu::new(structure)))
             }
@@ -1102,6 +1421,13 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Dense(lu) => lu.factor(a.data()),
             LinearSolver::Block(lu) => lu.factor(a.data()),
             LinearSolver::Banded(lu) => lu.factor(a.data()),
+            LinearSolver::CellBlock(lu) => lu.factor(a.data()),
+            LinearSolver::SparseBlock(lu) => {
+                let MatrixStorage::SparseBlock(a) = a else {
+                    panic!("sparse_block_lu needs sparse storage");
+                };
+                lu.factor(a)
+            }
         }
     }
 
@@ -1111,6 +1437,8 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Dense(lu) => lu.solve(b),
             LinearSolver::Block(lu) => lu.solve(b),
             LinearSolver::Banded(lu) => lu.solve(b),
+            LinearSolver::CellBlock(lu) => lu.solve(b),
+            LinearSolver::SparseBlock(lu) => lu.solve(b),
         }
     }
 
@@ -1120,6 +1448,8 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Dense(lu) => lu.solve_t(b),
             LinearSolver::Block(lu) => lu.solve_t(b),
             LinearSolver::Banded(lu) => lu.solve_t(b),
+            LinearSolver::CellBlock(lu) => lu.solve_t(b),
+            LinearSolver::SparseBlock(lu) => lu.solve_t(b),
         }
     }
 }
@@ -1127,6 +1457,74 @@ impl<T: Scalar> LinearSolver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `block_lu` on `cell_block` storage (D179) is `dense_lu`'s arithmetic
+    /// on each block, bitwise, with and without pivoting, and agrees with
+    /// `dense_lu` over the whole matrix to roundoff.
+    #[test]
+    fn cell_blocks_are_dense_lu_per_block() {
+        let blocks = vec![vec![0, 3, 5], vec![1], vec![2, 4, 6, 7]];
+        let lay = Arc::new(CellBlockLayout::new(8, blocks.clone()).unwrap());
+        assert!(CellBlockLayout::new(8, vec![vec![0, 1], vec![1, 2]]).is_err());
+        assert!(CellBlockLayout::new(8, vec![vec![0, 1]]).is_err());
+        assert!(lay.offset(0, 1).is_err());
+        let mut x = 0.37_f64;
+        let mut next = || {
+            x = (x * 997.0 + 0.123).fract();
+            2.0 * x - 1.0
+        };
+        for pivot in [true, false] {
+            let mut j = MatrixStorage::<f64>::cell_block(lay.clone());
+            let mut dense = MatrixStorage::<f64>::zeros(Structure::Dense, 8);
+            for b in &blocks {
+                for &r in b {
+                    for &c in b {
+                        let v = next() + if r == c { 3.0 } else { 0.0 };
+                        j.add(r, c, v);
+                        dense.add(r, c, v);
+                    }
+                }
+            }
+            let mut w = j.clone();
+            w.shifted_negation(&j, 0.7);
+            let mut wd = dense.clone();
+            wd.shifted_negation(&dense, 0.7);
+            let mut lu = CellBlockLu::new(lay.clone(), pivot);
+            assert!(lu.factor(w.data()));
+            let b: Vec<f64> = (0..8).map(|_| next()).collect();
+            let (mut xs, mut xt) = (b.clone(), b.clone());
+            lu.solve(&mut xs);
+            lu.solve_t(&mut xt);
+            for blk in &blocks {
+                let n = blk.len();
+                let a: Vec<f64> = (0..n * n).map(|k| wd.get(blk[k % n], blk[k / n])).collect();
+                let mut d = DenseLu::new(n);
+                assert!(d.factor(&a));
+                let (mut y, mut yt): (Vec<f64>, Vec<f64>) = (
+                    blk.iter().map(|&i| b[i]).collect(),
+                    blk.iter().map(|&i| b[i]).collect(),
+                );
+                if pivot {
+                    d.solve(&mut y);
+                    d.solve_t(&mut yt);
+                    for (k, &i) in blk.iter().enumerate() {
+                        assert_eq!(xs[i], y[k]);
+                        assert_eq!(xt[i], yt[k]);
+                    }
+                }
+            }
+            let mut whole = DenseLu::new(8);
+            assert!(whole.factor(wd.data()));
+            let mut xd = b.clone();
+            whole.solve(&mut xd);
+            for (a, e) in xs.iter().zip(&xd) {
+                assert!((a - e).abs() <= 1e-12 * e.abs().max(1.0), "{a} vs {e}");
+            }
+        }
+        // A singular block makes W singular.
+        let zero = MatrixStorage::<f64>::cell_block(lay.clone());
+        assert!(!CellBlockLu::new(lay, true).factor(zero.data()));
+    }
 
     #[test]
     fn reduced_blocks_solve_both_directions_and_retry_with_pivoting() {

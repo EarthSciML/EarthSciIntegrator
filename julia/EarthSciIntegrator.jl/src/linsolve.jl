@@ -33,7 +33,7 @@
 
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
-    kind::Symbol      # :dense_lu, :block_lu or :banded
+    kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu or :banded
     pivot::Bool
 end
 
@@ -58,9 +58,17 @@ function parse_linsolve(x, s::Structure, id)
     if kind == "dense_lu"
         isempty(opts) || throw(ConfigError("leaf $id: dense_lu takes no options"))
         return LinsolveSpec(:dense_lu, true)
-    elseif kind == "block_lu"
-        s isa BlockDiagonalStructure ||
-            throw(ConfigError("leaf $id: linsolve block_lu needs a block_diagonal leaf (operator-interface.md §2); its operators' structure is dense"))
+    elseif kind in ("block_lu", "sparse_block_lu")
+        s isa Union{BlockDiagonalStructure, CellBlockStructure} ||
+            throw(ConfigError("leaf $id: linsolve $kind needs a block_diagonal or cell_block leaf (operator-interface.md §4, §8.3); its operators' structure is dense"))
+        if kind == "sparse_block_lu"
+            all(==("refine"), keys(opts)) || throw(ConfigError("leaf $id: sparse_block_lu takes only the refine option"))
+            refine = get(opts, "refine", 0)
+            refine isa Integer && !(refine isa Bool) && refine >= 0 ||
+                throw(ConfigError("leaf $id: sparse_block_lu.refine must be a non-negative integer"))
+            iszero(refine) || throw(UnsupportedError("leaf $id: sparse_block_lu.refine needs low-precision factors"))
+            return LinsolveSpec(:sparse_block_lu, true)
+        end
         for k in keys(opts)
             k in ("pivot", "refine") || throw(UnsupportedError("leaf $id: block_lu option '$k' is not implemented in this stage"))
         end
@@ -78,13 +86,14 @@ function parse_linsolve(x, s::Structure, id)
         isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
         return LinsolveSpec(:banded, true)
     else
-        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu and banded are)"))
+        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu, sparse_block_lu and banded are)"))
     end
 end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
-    ls.kind === :block_lu ? BlockJacobian{T}(s.ncells, s.n) :
+    ls.kind === :block_lu ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
+    ls.kind === :sparse_block_lu ? SparseBlockJacobian{T}(s, N) :
     ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
 
 _singular_pivot(x) = (v = primal(x); iszero(v) || isnan(v))
@@ -509,7 +518,61 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
     return x
 end
 
-issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU}) = F.ok
+# ---------------------------------------------------------------------------
+# Cell blocks (`block_lu` on `cell_block` storage, D179): `dense_lu`'s
+# arithmetic on each cell block's matrix in turn, with partial pivoting unless
+# `pivot` is false (spec/methods.md §4.2). The solves gather each block's
+# entries of the right-hand side, solve, and scatter them back.
+
+"""Per-block LU factors of a `cell_block` W."""
+struct CellBlockLU{T}
+    s::CellBlockStructure
+    F::Vector{DenseLU{T}}
+    ok::Bool
+end
+
+function form_W(J::CellBlockJacobian, α, mass = nothing)
+    T = promote_type(eltype(eltype(J.mats)), typeof(α))
+    mats = map(zip(J.s.blocks, J.mats)) do (b, A)
+        n = length(b)
+        W = Matrix{T}(undef, n, n)
+        @inbounds for j in 1:n, i in 1:n
+            W[i, j] = i == j && (mass === nothing || !mass[b[i]]) ? α - A[i, j] : -A[i, j]
+        end
+        W
+    end
+    return CellBlockJacobian{T}(J.s, mats)
+end
+
+function lu_factor(W::CellBlockJacobian{T}, pivot::Bool) where {T}
+    F = DenseLU{T}[]
+    for M in W.mats
+        f = lu_factor(M, pivot)
+        f.ok || return CellBlockLU{T}(W.s, F, false)
+        push!(F, f)
+    end
+    return CellBlockLU{T}(W.s, F, true)
+end
+
+function lu_solve(F::CellBlockLU, b::AbstractVector)
+    T = promote_type(eltype(eltype(F.F)), eltype(b))
+    x = Vector{T}(undef, length(b))
+    for (blk, f) in zip(F.s.blocks, F.F)
+        x[blk] = lu_solve(f, b[blk])
+    end
+    return x
+end
+
+function lu_solve_transpose(F::CellBlockLU, b::AbstractVector)
+    T = promote_type(eltype(eltype(F.F)), eltype(b))
+    x = Vector{T}(undef, length(b))
+    for (blk, f) in zip(F.s.blocks, F.F)
+        x[blk] = lu_solve_transpose(f, b[blk])
+    end
+    return x
+end
+
+issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU, CellBlockLU}) = F.ok
 
 """
     factor_W(J, α, ls) -> factors
@@ -517,4 +580,4 @@ issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU}) = F.ok
 Form `W = α I - J` from the Jacobian storage and factor it with the leaf's
 linear solver. Check `issuccess_lu` before solving.
 """
-factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian, CellBlockJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)

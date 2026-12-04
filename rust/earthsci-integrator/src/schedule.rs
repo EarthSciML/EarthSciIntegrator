@@ -18,7 +18,7 @@ use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::{ColumnLayout, ColumnVar, LinsolveKind};
+use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -844,6 +844,7 @@ fn build_leaf<T: Scalar>(
     }
     let mut structure = Structure::common(over);
     let mut column_layout = None;
+    let mut cell_layout: Option<Arc<CellBlockLayout>> = None;
     let mut block_reduction = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
@@ -943,21 +944,42 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
-            let ls = linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
-                // block_lu asked of a leaf an operator kept dense: say why.
-                let asks_block = matches!(
+            // A block solver can also factor mixed-shape cell blocks (D179).
+            let asks_block = l.linsolve.as_ref().is_some_and(|v| v != "auto")
+                && matches!(
                     linsolve(
                         l.linsolve.as_ref(),
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
                         id
                     ),
-                    Ok(LinsolveKind::BlockLu { .. })
+                    Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
-                match &block_err {
-                    Some(b) if asks_block => Error::Config(b.clone()),
-                    _ => e,
+            let mut cell_err = None;
+            if asks_block && !matches!(structure, Structure::BlockDiagonal { .. }) {
+                match cell_block_structure(&ops, &dofs, in_w) {
+                    Ok(layout) => cell_layout = Some(layout),
+                    Err(e) => cell_err = Some(e),
                 }
-            })?;
+            }
+            let ls = if cell_layout.is_some() {
+                linsolve(
+                    l.linsolve.as_ref(),
+                    Structure::BlockDiagonal { ncells: 1, n: 1 },
+                    id,
+                )?
+            } else {
+                linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
+                    // A block solver was requested for a dense leaf.
+                    match (&block_err, &cell_err) {
+                        (Some(b), _) if asks_block => Error::Config(b.clone()),
+                        (None, Some(c)) if asks_block => Error::Config(format!(
+                            "leaf {id}: the requested block solver needs block_diagonal or cell_block storage \
+                             (operator-interface.md §8.3): {c}"
+                        )),
+                        _ => e,
+                    }
+                })?
+            };
             // D131: a banded W holds the couplings inside each column only,
             // so every operator it differentiates is pointwise or column.
             if matches!(ls, LinsolveKind::Banded) {
@@ -1194,7 +1216,9 @@ fn build_leaf<T: Scalar>(
             ops: &ops,
             dofs: &dofs,
             cells: cells_structure,
-            dense: structure == Structure::Dense && column_layout.is_none(),
+            dense: structure == Structure::Dense
+                && column_layout.is_none()
+                && cell_layout.is_none(),
             alg: &alg,
             method: &method,
             dt_mode,
@@ -1232,6 +1256,7 @@ fn build_leaf<T: Scalar>(
         n_model: pb.n,
         structure,
         column_layout,
+        cell_layout,
         block_reduction,
         alg,
         method,
@@ -1690,6 +1715,79 @@ fn column_structure<T: Scalar>(
     Ok((legacy, Arc::new(layout)))
 }
 
+/// A leaf's `cell_block` storage (spec/operator-interface.md §4, §8.3,
+/// D179): every operator whose Jacobian the method forms (`in_w`) is
+/// pointwise with a `structure.block`, those of `cell_block` class name the
+/// same cell axes (and there is at least one), and every state variable of
+/// the leaf is whole and holds each cell axis at one dimension, with the
+/// same extents. One block per cell (column-major over the cell axes), each
+/// holding the leaf's DOFs in that cell in leaf order. Why it has none,
+/// otherwise; a band point of those operators that joins two cells is an
+/// error of the implementation.
+fn cell_block_structure<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    dofs: &[usize],
+    in_w: impl Fn(usize) -> bool,
+) -> Result<Arc<CellBlockLayout>, String> {
+    let mut axes: Option<Vec<String>> = None;
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
+            continue;
+        }
+        match o.cell_axes() {
+            None => {
+                return Err(format!(
+                    "operator {} is not pointwise with a structure.block",
+                    o.name()
+                ))
+            }
+            Some(None) => {}
+            Some(Some(a)) => match &axes {
+                None => axes = Some(a),
+                Some(b) if *b == a => {}
+                Some(b) => {
+                    return Err(format!(
+                        "operator {}'s cell axes {a:?} are not {b:?}",
+                        o.name()
+                    ))
+                }
+            },
+        }
+    }
+    let axes = axes.ok_or("no operator has a cell_block structure")?;
+    let cells = ops
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| in_w(k))
+        .find_map(|(_, o)| o.cells_over(dofs, &axes))
+        .ok_or_else(|| {
+            format!(
+                "a state variable of the leaf is not whole or does not hold each cell axis                  {axes:?} at one dimension with the same extents"
+            )
+        })?;
+    let ncells = cells.iter().max().map_or(0, |&c| c + 1);
+    let mut blocks = vec![Vec::new(); ncells];
+    for (i, &c) in cells.iter().enumerate() {
+        blocks[c].push(i);
+    }
+    blocks.retain(|b| !b.is_empty());
+    let layout = CellBlockLayout::new(dofs.len(), blocks)?;
+    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
+            continue;
+        }
+        for (r, c) in o.band_entries() {
+            if let (Some(lr), Some(lc)) = (leaf(r), leaf(c)) {
+                layout
+                    .offset(lr, lc)
+                    .map_err(|e| format!("operator {}: {e}", o.name()))?;
+            }
+        }
+    }
+    Ok(Arc::new(layout))
+}
+
 /// Uniform independent blocks of the Jacobian restricted to this leaf's DOFs.
 fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Option<Structure> {
     // With species-major block storage, local DOF i belongs to block i % nblocks.
@@ -1716,8 +1814,7 @@ fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Optio
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
-/// accepted on either structure (the leaf then stores its Jacobian dense). Without a planner
-/// (M2) the Rust implementation offers only these two direct solvers.
+/// accepted on either structure (the leaf then stores its Jacobian dense).
 fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
@@ -1731,10 +1828,11 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
             "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                 )))
             }
         },
@@ -1774,6 +1872,27 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "sparse_block_lu" => {
+                    let Value::Object(opts) = opts else {
+                        return Err(Error::Config(format!("leaf {id}: sparse_block_lu options {opts}")));
+                    };
+                    for (key, val) in opts {
+                        match (key.as_str(), val.as_u64()) {
+                            ("refine", Some(0)) => {}
+                            ("refine", Some(_)) => {
+                                return Err(Error::Unimplemented(format!(
+                                    "leaf {id}: sparse_block_lu.refine needs low-precision factors (M5)"
+                                )))
+                            }
+                            _ => {
+                                return Err(Error::Config(format!(
+                                    "leaf {id}: sparse_block_lu.{key} = {val} (refine takes a non-negative integer)"
+                                )))
+                            }
+                        }
+                    }
+                    Some(LinsolveKind::SparseBlockLu)
+                }
                 "banded" => match opts {
                     Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
                     _ => {
@@ -1784,7 +1903,7 @@ fn linsolve(
                 },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                     )))
                 }
             }
@@ -1799,6 +1918,9 @@ fn linsolve(
     match (kind, block) {
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
+        ))),
+        (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
+            "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         _ => Ok(kind),
     }
