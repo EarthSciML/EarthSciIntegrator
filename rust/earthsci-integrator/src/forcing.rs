@@ -46,17 +46,94 @@ thread_local! {
     /// duration of that call only ([`StepScope`]); `None` outside one.
     static STEP: Cell<Option<StepSpan>> = const { Cell::new(None) };
     static HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The held inputs an enclosing `split_explicit` node evaluated at the
+    /// current RK stage's predictor (D174), for the duration of the stage's
+    /// substeps only ([`StageHoldScope`]); `None` outside one.
+    static STAGE_HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The carried inputs an enclosing `split_explicit` node's step has
+    /// kept from its last substep (D175), for the duration of the step
+    /// ([`CarryScope`]); `None` outside one.
+    static CARRIED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+/// Marks the calling thread as running a `split_explicit` step (D175)
+/// until it is dropped: the fast operators keep their carried inputs here
+/// at the end of each substep, across the step's stages, and read them at
+/// the start of the next.
+pub(crate) struct CarryScope {
+    prev: Option<StepHolds>,
+}
+
+impl CarryScope {
+    pub(crate) fn enter() -> CarryScope {
+        CarryScope {
+            prev: CARRIED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The step's carried values, if the thread is inside a step.
+    pub(crate) fn current() -> Option<StepHolds> {
+        CARRIED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for CarryScope {
+    fn drop(&mut self) {
+        CARRIED.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Marks the calling thread as running the substeps of a `split_explicit`
+/// stage (spec/methods.md §17.3, D174) until it is dropped: every leaf
+/// bound meanwhile reads its operators' held inputs from `holds`, which the
+/// node evaluated once at the stage's predictor, and does not evaluate
+/// them again at the start of its own steps.
+pub(crate) struct StageHoldScope {
+    prev: Option<StepHolds>,
+}
+
+impl StageHoldScope {
+    pub(crate) fn enter(holds: StepHolds) -> StageHoldScope {
+        StageHoldScope {
+            prev: STAGE_HOLDS.with(|c| c.replace(Some(holds))),
+        }
+    }
+
+    /// The current stage's held inputs, if the thread is inside a stage.
+    pub(crate) fn current() -> Option<StepHolds> {
+        STAGE_HOLDS.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for StageHoldScope {
+    fn drop(&mut self) {
+        STAGE_HOLDS.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 pub(crate) type HeldValues = Rc<[Vec<f64>]>;
 
-/// One bound leaf invocation's held inputs, keyed by its held operators.
+/// One bound leaf invocation's held inputs, keyed by its held operators;
+/// and, inside a `split_explicit` stage, each lagged operator's lagged
+/// values at the start of the last substep (D175).
 #[derive(Clone, Default)]
-pub(crate) struct StepHolds(Rc<RefCell<HashMap<usize, HeldValues>>>);
+pub(crate) struct StepHolds(
+    Rc<RefCell<HashMap<usize, HeldValues>>>,
+    Rc<RefCell<HashMap<usize, HeldValues>>>,
+);
 
 impl StepHolds {
     pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The lagged values sampled at the start of the last substep (D175).
+    pub(crate) fn last(&self, id: usize) -> Option<HeldValues> {
+        self.1.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn set_last(&self, id: usize, values: HeldValues) {
+        self.1.borrow_mut().insert(id, values);
     }
 
     pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {

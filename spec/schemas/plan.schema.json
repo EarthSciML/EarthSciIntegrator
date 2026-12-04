@@ -155,7 +155,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held"
+        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged"
       ]
     },
     "mapOperatorPlan": {
@@ -210,6 +210,18 @@
         },
         "held": {
           "description": "The operator's held observeds in code-point order (spec/plan.md §5.4.1, D165): held at the start of each step of the node that advances it, states with the zero right-hand side in its documents; the held-values document derived/<op>.held.esm's FrozenEval.frozen_k holds the k-th. Present only when non-empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+        },
+        "lagged": {
+          "description": "The held observeds of a split_explicit node's fast operator that the node's lag names, in code-point order (spec/plan.md §5.4.1, D175): a subset of held, taken at the start of the previous substep of the stage (at the substep's own start in a stage's first), with the operator's other held observeds at their held values; the lagged-values document derived/<op>.lagged.esm's FrozenEval.frozen_k holds the k-th. Present only when non-empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+        },
+        "carried": {
+          "description": "The held observeds of a split_explicit node's fast operator that the node's carry names, in code-point order (spec/plan.md §5.4.1, D175): a subset of held, taken at the end of the previous substep of the time step (across the step's stages; zero in the step's first substep), with the operator's other held observeds at their held values; the lagged-values document derived/<op>.lagged.esm holds them after the lagged ones. Present only when non-empty.",
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
@@ -278,7 +290,7 @@
           "additionalProperties": false,
           "properties": {
             "class": {"enum": ["stiff", "nonstiff"]},
-            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config", "frozen"]}
+            "source": {"enum": ["reaction_systems", "solver_hint", "gershgorin", "run_config", "frozen", "split_explicit"]}
           }
         }
       },

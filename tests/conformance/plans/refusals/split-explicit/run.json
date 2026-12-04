@@ -26,5 +26,14 @@
         "alg": "Rosenbrock23"
       }
     ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Chem.O3",
+      "over": "final"
+    },
+    "wrt": [
+      "u0"
+    ]
   }
 }

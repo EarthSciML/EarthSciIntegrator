@@ -286,6 +286,30 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether any held input is lagged or carried into a substep (D175).
+    fn lags(&self) -> bool {
+        false
+    }
+    /// Whether any held input needs sampling at the end of a substep (D175).
+    fn carries(&self) -> bool {
+        false
+    }
+    /// Evaluates its lagged inputs at the model state `u`, the start of a
+    /// `split_explicit` substep, with its other held inputs at their held
+    /// values; sets each lagged input, for the substep's calls, to its
+    /// value at the start of the previous substep of the stage, or, when
+    /// `first`, at `u` (spec/methods.md §17, D175). A no-op without lagged
+    /// inputs. Call it after [`hold`](Operator::hold) has held the stage's.
+    ///
+    /// Its carried inputs (D175) it sets, for the substep's calls, to the
+    /// values [`carry`](Operator::carry) kept at the end of the step's
+    /// previous substep, or to 0 at the step's first substep.
+    fn lag(&self, _u: &[T], _p: &[f64], _t: f64, _first: bool) {}
+    /// Evaluates its carried inputs (D175) at the model state `u`, the end
+    /// of a `split_explicit` substep, with its other held inputs at their
+    /// held values, and keeps them for the step's next substep. A no-op
+    /// without carried inputs.
+    fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.

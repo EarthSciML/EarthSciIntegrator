@@ -1,0 +1,1720 @@
+//! `split_explicit` (spec/run-config.md §4.11, spec/methods.md §17, D173):
+//! WRF's time-split RK3 with forward–backward acoustic substeps, on a
+//! linear compressible Boussinesq x–z slice with a passive tracer.
+//!
+//! - Every step is checked against a hand-written loop of the scheme on
+//!   the same matrices.
+//! - The stability limits are the analytic ones: the horizontal
+//!   forward–backward limit `cs·τ/Δx ≤ 1` for the 2Δx wave, and the
+//!   vertically implicit θ-step's exact amplification of a vertical
+//!   acoustic mode at `cs·τ/Δz` = 5, far past the explicit limit.
+//! - With the fast terms switched off the node is Wicker–Skamarock RK3,
+//!   third order on a linear problem; the observed orders are checked.
+
+#![allow(clippy::needless_range_loop)]
+
+use earthsci_integrator::config::RunConfig;
+use earthsci_integrator::operator::{Call, MatrixStorage, Operator, Structure};
+use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::toy::ToyProblem;
+use earthsci_integrator::Scalar;
+use serde_json::json;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+/// A linear operator `f(u) = A u` over the rows it writes, with `A` sparse.
+struct Lin {
+    name: String,
+    /// `(row, [(col, a)])`, rows ascending.
+    rows: Vec<(usize, Vec<(usize, f64)>)>,
+}
+
+impl<T: Scalar> Operator<T> for Lin {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn structure(&self) -> Structure {
+        Structure::Dense
+    }
+    fn depends_on_t(&self) -> bool {
+        false
+    }
+    fn linear_in_u(&self) -> bool {
+        true
+    }
+    fn writes(&self) -> Vec<usize> {
+        self.rows.iter().map(|(r, _)| *r).collect()
+    }
+    fn reads(&self) -> Option<Vec<usize>> {
+        let mut v: Vec<usize> = self
+            .rows
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|(j, _)| *j))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+    fn provides(&self, _call: Call) -> bool {
+        true
+    }
+    fn rhs(&self, out: &mut [T], u: &[T], _p: &[f64], _t: f64) {
+        for (r, cs) in &self.rows {
+            let mut s = 0.0;
+            for &(j, a) in cs {
+                s += a * u[j].to_f64();
+            }
+            out[*r] += T::from_f64(s);
+        }
+    }
+    fn jvp_u(&self, out: &mut [T], _u: &[T], p: &[f64], t: f64, v: &[T]) {
+        Operator::<T>::rhs(self, out, v, p, t)
+    }
+    fn vjp_u(&self, out: &mut [T], _u: &[T], _p: &[f64], _t: f64, w: &[T]) {
+        for (r, cs) in &self.rows {
+            for &(j, a) in cs {
+                out[j] += T::from_f64(a * w[*r].to_f64());
+            }
+        }
+    }
+    fn vjp_p(&self, _out: &mut [f64], _u: &[T], _p: &[f64], _t: f64, _w: &[T]) {}
+    fn jac(&self, out: &mut MatrixStorage<T>, _u: &[T], _p: &[f64], _t: f64) {
+        for (r, cs) in &self.rows {
+            for &(j, a) in cs {
+                out.add(*r, j, T::from_f64(a));
+            }
+        }
+    }
+}
+
+/// The slice: `nx` periodic columns of `nz` layers, lids at both ends.
+#[derive(Clone, Copy)]
+struct Slice {
+    nx: usize,
+    nz: usize,
+    dx: f64,
+    dz: f64,
+    cs: f64,
+    n2: f64,
+    /// Advecting wind of the slow operator.
+    ubar: f64,
+    /// Rate of the frozen buoyancy damping.
+    damp: f64,
+}
+
+impl Slice {
+    fn n(&self) -> usize {
+        // u, p, b, q at nx·nz points; w at the nx·(nz−1) interior interfaces.
+        4 * self.nx * self.nz + self.nx * (self.nz - 1)
+    }
+    fn u(&self, i: usize, k: usize) -> usize {
+        k * self.nx + i % self.nx
+    }
+    fn p(&self, i: usize, k: usize) -> usize {
+        self.nx * self.nz + k * self.nx + i % self.nx
+    }
+    fn b(&self, i: usize, k: usize) -> usize {
+        2 * self.nx * self.nz + k * self.nx + i % self.nx
+    }
+    fn q(&self, i: usize, k: usize) -> usize {
+        3 * self.nx * self.nz + k * self.nx + i % self.nx
+    }
+    /// Interface `k` in `1..nz`, between layers `k − 1` and `k`.
+    fn w(&self, i: usize, k: usize) -> usize {
+        4 * self.nx * self.nz + (k - 1) * self.nx + i % self.nx
+    }
+    fn im(&self, i: usize) -> usize {
+        (i + self.nx - 1) % self.nx
+    }
+
+    /// The horizontal acoustic operator: `u_t = −∂p/∂x`.
+    fn acoustic_h(&self) -> Lin {
+        let mut rows = Vec::new();
+        for k in 0..self.nz {
+            for i in 0..self.nx {
+                rows.push((
+                    self.u(i, k),
+                    vec![
+                        (self.p(i, k), -1.0 / self.dx),
+                        (self.p(self.im(i), k), 1.0 / self.dx),
+                    ],
+                ));
+            }
+        }
+        rows.sort_by_key(|r| r.0);
+        Lin {
+            name: "acoustic_h".into(),
+            rows,
+        }
+    }
+
+    /// The rest of the fast system: `w_t = −∂p/∂z + b̄`,
+    /// `p_t = −cs²(∂u/∂x + ∂w/∂z)`, `b_t = −N² w̄`.
+    fn acoustic_v(&self) -> Lin {
+        let (nx, nz) = (self.nx, self.nz);
+        let c2 = self.cs * self.cs;
+        let mut rows = Vec::new();
+        for k in 1..nz {
+            for i in 0..nx {
+                rows.push((
+                    self.w(i, k),
+                    vec![
+                        (self.p(i, k), -1.0 / self.dz),
+                        (self.p(i, k - 1), 1.0 / self.dz),
+                        (self.b(i, k), 0.5),
+                        (self.b(i, k - 1), 0.5),
+                    ],
+                ));
+            }
+        }
+        for k in 0..nz {
+            for i in 0..nx {
+                let mut c = vec![
+                    (self.u(i + 1, k), -c2 / self.dx),
+                    (self.u(i, k), c2 / self.dx),
+                ];
+                if k + 1 < nz {
+                    c.push((self.w(i, k + 1), -c2 / self.dz));
+                }
+                if k > 0 {
+                    c.push((self.w(i, k), c2 / self.dz));
+                }
+                rows.push((self.p(i, k), c));
+                let mut c = vec![];
+                if k + 1 < nz {
+                    c.push((self.w(i, k + 1), -0.5 * self.n2));
+                }
+                if k > 0 {
+                    c.push((self.w(i, k), -0.5 * self.n2));
+                }
+                rows.push((self.b(i, k), c));
+            }
+        }
+        rows.sort_by_key(|r| r.0);
+        Lin {
+            name: "acoustic_v".into(),
+            rows,
+        }
+    }
+
+    /// Centred advection of every field by `ubar`.
+    fn advection(&self) -> Lin {
+        let s = -self.ubar / (2.0 * self.dx);
+        let mut rows = Vec::new();
+        let n = self.n();
+        // Every field's DOFs run along x in blocks of nx.
+        for r in 0..n {
+            let base = r - r % self.nx;
+            let i = r % self.nx;
+            rows.push((
+                r,
+                vec![(base + (i + 1) % self.nx, s), (base + self.im(i), -s)],
+            ));
+        }
+        Lin {
+            name: "advection".into(),
+            rows,
+        }
+    }
+
+    /// Damping of the buoyancy, frozen at the step's start.
+    fn damping(&self) -> Lin {
+        let mut rows = Vec::new();
+        for k in 0..self.nz {
+            for i in 0..self.nx {
+                rows.push((self.b(i, k), vec![(self.b(i, k), -self.damp)]));
+            }
+        }
+        rows.sort_by_key(|r| r.0);
+        Lin {
+            name: "damping".into(),
+            rows,
+        }
+    }
+
+    fn problem(&self, u0: Vec<f64>) -> ToyProblem<f64> {
+        let n = self.n();
+        ToyProblem {
+            name: "acoustic_slice".into(),
+            n,
+            param_names: vec![],
+            p: vec![],
+            u0,
+            tspan: (0.0, 1.0),
+            variables: (0..n).map(|j| format!("x{j}")).collect(),
+            cells: None,
+            operators: vec![
+                Arc::new(self.acoustic_h()),
+                Arc::new(self.acoustic_v()),
+                Arc::new(self.advection()),
+                Arc::new(self.damping()),
+            ],
+            maps: vec![],
+            invariants: vec![],
+            algebraic: Default::default(),
+            limits: Default::default(),
+        }
+    }
+
+    /// A smooth initial state touching every field.
+    fn smooth(&self) -> Vec<f64> {
+        let mut y = vec![0.0; self.n()];
+        for k in 0..self.nz {
+            for i in 0..self.nx {
+                let x = 2.0 * PI * (i as f64 + 0.5) / self.nx as f64;
+                let z = PI * (k as f64 + 0.5) / self.nz as f64;
+                y[self.p(i, k)] = x.sin() * z.cos();
+                y[self.b(i, k)] = 0.3 * (2.0 * x).cos() * z.sin();
+                y[self.q(i, k)] = 1.0 + 0.5 * x.cos();
+                y[self.u(i, k)] = 0.2 * x.cos() * z.cos();
+                if k > 0 {
+                    y[self.w(i, k)] = 0.1 * x.sin() * (PI * k as f64 / self.nz as f64).sin();
+                }
+            }
+        }
+        y
+    }
+}
+
+fn rc(node: serde_json::Value, dt: f64) -> RunConfig {
+    RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "toy:acoustic_slice",
+        "schedule": node, "step": {"dt": dt}
+    }))
+    .unwrap()
+}
+
+fn node(ns: usize, vertical: &str, epssm: f64, frozen: bool) -> serde_json::Value {
+    let mut v = json!({"split_explicit": {
+        "slow": ["advection"], "fast": ["acoustic_h", "acoustic_v"],
+        "alg": "WRF_RK3", "substeps": ns,
+        "fast_alg": {"forward_backward": {"vertical": vertical, "epssm": epssm}}}});
+    if frozen {
+        v["split_explicit"]["frozen"] = json!(["damping"]);
+    }
+    v
+}
+
+fn run(sl: &Slice, u0: &[f64], node: serde_json::Value, dt: f64, tf: f64) -> Vec<f64> {
+    let r = rc(node, dt);
+    let s = RunSpec::<f64>::with_problem(sl.problem(u0.to_vec()), &r, (0.0, tf), None).unwrap();
+    let fwd = s.forward(u0, &[]).unwrap();
+    fwd.outputs.last().unwrap().1.clone()
+}
+
+/// `A u` of a `Lin`.
+fn apply(op: &Lin, u: &[f64]) -> Vec<f64> {
+    let mut o = vec![0.0; u.len()];
+    Operator::<f64>::rhs(op, &mut o, u, &[], 0.0);
+    o
+}
+
+/// Solves the dense system `m x = r` by Gaussian elimination with partial
+/// pivoting.
+fn solve(mut m: Vec<Vec<f64>>, mut r: Vec<f64>) -> Vec<f64> {
+    let n = r.len();
+    for c in 0..n {
+        let piv = (c..n)
+            .max_by(|&a, &b| m[a][c].abs().partial_cmp(&m[b][c].abs()).unwrap())
+            .unwrap();
+        m.swap(c, piv);
+        r.swap(c, piv);
+        for row in c + 1..n {
+            let f = m[row][c] / m[c][c];
+            if f != 0.0 {
+                for k in c..n {
+                    m[row][k] -= f * m[c][k];
+                }
+                r[row] -= f * r[c];
+            }
+        }
+    }
+    let mut x = vec![0.0; n];
+    for c in (0..n).rev() {
+        let s: f64 = (c + 1..n).map(|k| m[c][k] * x[k]).sum();
+        x[c] = (r[c] - s) / m[c][c];
+    }
+    x
+}
+
+/// The scheme of spec/methods.md §17 written out on the matrices: the
+/// reference every runtime step is checked against.
+fn hand_step(
+    sl: &Slice,
+    y0: &[f64],
+    dt: f64,
+    ns: usize,
+    theta: Option<f64>,
+    frozen: bool,
+) -> Vec<f64> {
+    let (ah, av, adv, dmp) = (
+        sl.acoustic_h(),
+        sl.acoustic_v(),
+        sl.advection(),
+        sl.damping(),
+    );
+    let n = y0.len();
+    let vrows: Vec<usize> = av.rows.iter().map(|r| r.0).collect();
+    let hrows: Vec<usize> = ah.rows.iter().map(|r| r.0).collect();
+    let fastrows: std::collections::BTreeSet<usize> = vrows.iter().chain(&hrows).copied().collect();
+    let c = if frozen {
+        apply(&dmp, y0)
+    } else {
+        vec![0.0; n]
+    };
+    let mut ys = y0.to_vec();
+    let dts = dt / ns as f64;
+    for (dk, mk, tau) in [
+        (dt / 3.0, 1, dt / 3.0),
+        (0.5 * dt, ns / 2, dts),
+        (dt, ns, dts),
+    ] {
+        let rs: Vec<f64> = apply(&adv, &ys)
+            .iter()
+            .zip(&c)
+            .map(|(a, b)| a + b)
+            .collect();
+        let mut y = y0.to_vec();
+        for _ in 0..mk {
+            // Forward: u.
+            let fu = apply(&ah, &y);
+            for &j in &hrows {
+                y[j] += tau * (fu[j] + rs[j]);
+            }
+            // Backward: w, p, b, a θ-step (or a forward step).
+            let fv = apply(&av, &y);
+            match theta {
+                Some(th) => {
+                    let m = vrows.len();
+                    let pos: std::collections::HashMap<usize, usize> =
+                        vrows.iter().enumerate().map(|(a, &j)| (j, a)).collect();
+                    let mut a = vec![vec![0.0; m]; m];
+                    for (a_, (r, cs)) in av.rows.iter().enumerate() {
+                        debug_assert_eq!(pos[r], a_);
+                        a[a_][a_] += 1.0;
+                        for &(j, v) in cs {
+                            if let Some(&b) = pos.get(&j) {
+                                a[a_][b] -= th * tau * v;
+                            }
+                        }
+                    }
+                    let rhs: Vec<f64> = vrows.iter().map(|&j| tau * (fv[j] + rs[j])).collect();
+                    let d = solve(a, rhs);
+                    for (&j, dj) in vrows.iter().zip(d) {
+                        y[j] += dj;
+                    }
+                }
+                None => {
+                    for &j in &vrows {
+                        y[j] += tau * (fv[j] + rs[j]);
+                    }
+                }
+            }
+        }
+        for j in 0..n {
+            if !fastrows.contains(&j) {
+                y[j] = y0[j] + dk * rs[j];
+            }
+        }
+        ys = y;
+    }
+    ys
+}
+
+fn max_rel(a: &[f64], b: &[f64]) -> f64 {
+    let scale = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+        / scale
+}
+
+const SL: Slice = Slice {
+    nx: 8,
+    nz: 5,
+    dx: 1.0 / 8.0,
+    dz: 0.1,
+    cs: 1.0,
+    n2: 4.0,
+    ubar: 0.3,
+    damp: 0.5,
+};
+
+#[test]
+fn split_checkpoint_preserves_the_held_tendency() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut schedule = node(4, "explicit", 0.1, false);
+    schedule["split_explicit"]["frozen"] =
+        json!([{"every": "damping", "period": 2.0 * dt, "hold": "tendency"}]);
+    let spec = RunSpec::with_problem(
+        SL.problem(y0.clone()),
+        &rc(schedule, dt),
+        (0.0, 4.0 * dt),
+        None,
+    )
+    .unwrap();
+    let result = spec.forward(&y0, &[]).unwrap();
+    let mut from = result.checkpoints[1].clone();
+    let to = &result.checkpoints[2];
+    spec.macro_step(
+        from.macro_index,
+        &mut from.u,
+        &mut from.leaves,
+        &from.p,
+        from.t,
+        to.t,
+        to.t - from.t,
+        None,
+        None,
+        &mut from.every,
+    )
+    .unwrap();
+    assert_eq!(from.u, to.u);
+    assert_eq!(from.leaves, to.leaves);
+}
+
+#[test]
+fn split_rejects_nonfinite_slow_only_tendencies() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut problem = SL.problem(y0.clone());
+    problem.operators.retain(|op| op.name() != "advection");
+    let q = SL.q(0, 0);
+    problem.operators.push(Arc::new(Lin {
+        name: "advection".into(),
+        rows: vec![(q, vec![(q, f64::NAN)])],
+    }));
+    let spec = RunSpec::with_problem(
+        problem,
+        &rc(node(4, "explicit", 0.1, false), dt),
+        (0.0, dt),
+        None,
+    )
+    .unwrap();
+    let error = spec.forward(&y0, &[]).unwrap_err();
+    assert!(error.to_string().contains("nonfinite slow tendency"));
+}
+
+#[test]
+fn matches_the_hand_written_scheme() {
+    let y0 = SL.smooth();
+    let (dt, ns, steps) = (0.2, 6, 5);
+    for (vertical, epssm, theta) in [
+        ("implicit", 0.1, Some(0.55)),
+        ("implicit", 0.0, Some(0.5)),
+        ("explicit", 0.1, None),
+    ] {
+        for frozen in [false, true] {
+            let got = run(
+                &SL,
+                &y0,
+                node(ns, vertical, epssm, frozen),
+                dt,
+                dt * steps as f64,
+            );
+            let mut want = y0.clone();
+            for _ in 0..steps {
+                want = hand_step(&SL, &want, dt, ns, theta, frozen);
+            }
+            let e = max_rel(&got, &want);
+            eprintln!("vertical {vertical}, epssm {epssm}, frozen {frozen}: max rel diff {e:e}");
+            assert!(e < 1e-12, "{vertical} {epssm} {frozen}: {e:e}");
+        }
+    }
+}
+
+#[test]
+fn horizontal_forward_backward_limit_is_cs_tau_over_dx_one() {
+    // One layer: no w, so the system is u_t = −p_x, p_t = −cs² u_x, and
+    // without slow terms a step is ns forward–backward substeps. For the
+    // 2Δx wave, s = cs·τ·(2/Δx), the substep's eigenvalues solve
+    // λ² − (2 − s²)λ + 1 = 0: |λ| = 1 for s ≤ 2, and above it the larger
+    // is ((s² − 2) + √((s² − 2)² − 4))/2.
+    for ratio in [0.98, 1.02] {
+        let sl = Slice {
+            nz: 1,
+            ubar: 0.0,
+            damp: 0.0,
+            n2: 0.0,
+            ..SL
+        };
+        let ns = 4;
+        let tau = ratio * sl.dx / sl.cs;
+        let dt = tau * ns as f64;
+        let steps = 50; // 200 substeps
+        let mut y0 = vec![0.0; sl.n()];
+        for i in 0..sl.nx {
+            y0[sl.p(i, 0)] = if i % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        let got = run(
+            &sl,
+            &y0,
+            node(ns, "implicit", 0.1, false),
+            dt,
+            dt * steps as f64,
+        );
+        let amp = got.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let s = 2.0 * sl.cs * tau / sl.dx;
+        let nsub = (ns * steps) as f64;
+        if ratio < 1.0 {
+            // Neutral: the 2Δx wave's u and p stay bounded by the
+            // invariant of the forward–backward map.
+            assert!(amp < 10.0, "{ratio}: {amp}");
+        } else {
+            let lam = ((s * s - 2.0) + ((s * s - 2.0).powi(2) - 4.0).sqrt()) / 2.0;
+            let rate = amp.ln() / nsub;
+            eprintln!(
+                "cs·τ/Δx = {ratio}: growth per substep {:.9} (analytic {:.9})",
+                rate.exp(),
+                lam
+            );
+            assert!(
+                (rate - lam.ln()).abs() < 0.02 * lam.ln(),
+                "{rate} vs {}",
+                lam.ln()
+            );
+            assert!(amp > 10.0, "unstable above the limit: {amp}");
+        }
+    }
+}
+
+#[test]
+fn vertical_theta_step_amplification_is_exact() {
+    // Horizontally uniform vertical acoustic mode m: p_k = cos(mπ(k+½)/nz),
+    // w = 0, N² = 0, no slow terms. The discrete frequency is
+    // ω = (2cs/Δz)·sin(mπ/(2nz)); a θ-substep multiplies the mode's energy
+    // Σ w² + p²/cs² by |λ|² = (1 + (1−θ)²ω²τ²)/(1 + θ²ω²τ²) exactly, and a
+    // forward step by 1 + ω²τ².
+    let sl = Slice {
+        nx: 4,
+        nz: 10,
+        ubar: 0.0,
+        damp: 0.0,
+        n2: 0.0,
+        ..SL
+    };
+    let m = 3.0;
+    let omega = 2.0 * sl.cs / sl.dz * (m * PI / (2.0 * sl.nz as f64)).sin();
+    let mut y0 = vec![0.0; sl.n()];
+    for k in 0..sl.nz {
+        for i in 0..sl.nx {
+            y0[sl.p(i, k)] = (m * PI * (k as f64 + 0.5) / sl.nz as f64).cos();
+        }
+    }
+    let energy = |y: &[f64]| -> f64 {
+        let mut e = 0.0;
+        for i in 0..sl.nx {
+            for k in 0..sl.nz {
+                e += y[sl.p(i, k)].powi(2) / (sl.cs * sl.cs);
+            }
+            for k in 1..sl.nz {
+                e += y[sl.w(i, k)].powi(2);
+            }
+        }
+        e
+    };
+    let e0 = energy(&y0);
+    let ns = 6;
+    let tau = 5.0 * sl.dz / sl.cs; // five times the explicit limit
+    let dt = tau * ns as f64;
+    let steps = 4;
+    let nsub = (ns * steps) as i32;
+    let wt = omega * tau;
+    for epssm in [0.1, 0.0, 0.5] {
+        let th = 0.5 * (1.0 + epssm);
+        let got = run(
+            &sl,
+            &y0,
+            node(ns, "implicit", epssm, false),
+            dt,
+            dt * steps as f64,
+        );
+        let ratio = energy(&got) / e0;
+        let lam2 = (1.0 + (1.0 - th).powi(2) * wt * wt) / (1.0 + th * th * wt * wt);
+        let want = lam2.powi(nsub);
+        eprintln!("epssm {epssm}: energy ratio {ratio:.15e}, analytic {want:.15e}");
+        assert!(
+            (ratio - want).abs() <= 1e-10 * want.max(1e-300),
+            "{ratio} vs {want}"
+        );
+        assert!(ratio <= 1.0 + 1e-12);
+    }
+    let got = run(
+        &sl,
+        &y0,
+        node(ns, "explicit", 0.1, false),
+        dt,
+        dt * steps as f64,
+    );
+    let ratio = energy(&got) / e0;
+    let want = (1.0 + wt * wt).powi(nsub);
+    eprintln!("explicit: energy ratio {ratio:e}, analytic {want:e}");
+    assert!((ratio - want).abs() <= 1e-8 * want, "{ratio} vs {want}");
+}
+
+#[test]
+fn slow_part_is_third_order_rk3() {
+    // cs = N² = 0: the fast operators vanish, every stage is
+    // y^n + Δ_k f(y*), and the step is Wicker–Skamarock RK3, third order on
+    // a linear problem. Centred advection of q = sin(k x) is exact as
+    // sin(k x − c t), c = ubar·sin(kΔx)/Δx.
+    let sl = Slice {
+        cs: 0.0,
+        n2: 0.0,
+        damp: 0.0,
+        ubar: 1.0,
+        nx: 16,
+        nz: 2,
+        dx: 1.0 / 16.0,
+        ..SL
+    };
+    let kw = 2.0 * PI;
+    let c = sl.ubar * (kw * sl.dx).sin() / sl.dx;
+    let tf = 1.0;
+    let mut y0 = vec![0.0; sl.n()];
+    for k in 0..sl.nz {
+        for i in 0..sl.nx {
+            y0[sl.q(i, k)] = (kw * i as f64 * sl.dx).sin();
+        }
+    }
+    let mut errs = Vec::new();
+    for nsteps in [10, 20, 40, 80] {
+        let dt = tf / nsteps as f64;
+        let got = run(&sl, &y0, node(4, "implicit", 0.1, false), dt, tf);
+        let mut e = 0.0f64;
+        for k in 0..sl.nz {
+            for i in 0..sl.nx {
+                let exact = (kw * i as f64 * sl.dx - c * tf).sin();
+                e = e.max((got[sl.q(i, k)] - exact).abs());
+            }
+        }
+        errs.push(e);
+    }
+    for w in errs.windows(2) {
+        let order = (w[0] / w[1]).log2();
+        eprintln!("RK3 error {:e} -> {:e}, order {order:.3}", w[0], w[1]);
+        assert!((order - 3.0).abs() < 0.15, "order {order}");
+    }
+}
+
+#[test]
+fn refusals() {
+    let y0 = SL.smooth();
+    let try_run = |v: serde_json::Value| -> String {
+        let r = rc(v, 0.1);
+        match RunSpec::<f64>::with_problem(SL.problem(y0.clone()), &r, (0.0, 0.1), None) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    };
+    assert!(try_run(node(5, "implicit", 0.1, false)).contains("even"));
+    let mut v = node(4, "implicit", 0.1, false);
+    v["split_explicit"]["fast"] = json!(["acoustic_v", "acoustic_v"]);
+    assert!(try_run(v).contains("earlier fast operator"));
+    let mut v = node(4, "implicit", 0.1, false);
+    v["split_explicit"]["alg"] = json!("RK3");
+    assert!(try_run(v).contains("WRF_RK3"));
+}
+
+#[test]
+fn whole_scheme_converges() {
+    // Fast and slow together, no frozen operator, against a fine RK4
+    // integration of the full linear system, at a fixed ns as Δ halves.
+    // The scheme is first order: the forward–backward substep advances
+    // u before (w, p, b), a first-order splitting of the fast system
+    // (symplectic Euler on its horizontal part), whatever θ the vertical
+    // part takes; the matches_the_hand_written_scheme test shows the
+    // runtime is that scheme to roundoff.
+    let sl = Slice { damp: 0.0, ..SL };
+    let y0 = sl.smooth();
+    let tf = 0.4;
+    let ops = [sl.acoustic_h(), sl.acoustic_v(), sl.advection()];
+    let f = |y: &[f64]| -> Vec<f64> {
+        let mut o = vec![0.0; y.len()];
+        for op in &ops {
+            Operator::<f64>::rhs(op, &mut o, y, &[], 0.0);
+        }
+        o
+    };
+    let mut yr = y0.clone();
+    let h = tf / 20000.0;
+    for _ in 0..20000 {
+        let ax = |a: &[f64], s: f64, b: &[f64]| -> Vec<f64> {
+            a.iter().zip(b).map(|(x, y)| x + s * y).collect()
+        };
+        let k1 = f(&yr);
+        let k2 = f(&ax(&yr, h / 2.0, &k1));
+        let k3 = f(&ax(&yr, h / 2.0, &k2));
+        let k4 = f(&ax(&yr, h, &k3));
+        for i in 0..yr.len() {
+            yr[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    }
+    for epssm in [0.0, 0.1] {
+        let mut errs = Vec::new();
+        for nsteps in [8, 16, 32, 64] {
+            let dt = tf / nsteps as f64;
+            let got = run(&sl, &y0, node(4, "implicit", epssm, false), dt, tf);
+            errs.push(max_rel(&got, &yr));
+        }
+        let orders: Vec<f64> = errs.windows(2).map(|w| (w[0] / w[1]).log2()).collect();
+        eprintln!("epssm {epssm}: errors {errs:?}, orders {orders:?}");
+        let last = *orders.last().unwrap();
+        assert!((last - 1.0).abs() < 0.1, "epssm {epssm}: order {last}");
+    }
+}
+
+/// Planned end to end: a model whose fast part is a damped oscillator in
+/// each of three cells (`Fu`: u' = −ω p, `Fp`: p' = ω u − c p, coupled to
+/// its own state, so a θ-step) and whose slow part is a tracer that decays
+/// and is fed by p (`S`: q' = −k q + g p), planned and run through
+/// `split_explicit`, against the scheme written out on the scalars.
+#[test]
+fn planned_model_matches_the_hand_written_scheme() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    use std::path::Path;
+    let (w, c, k, g) = (3.0, 0.7, 0.4, 0.25);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let faq =
+        |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,3]},"expr":expr});
+    let ix = |name: &str| json!({"op":"index","args":[name,"i"]});
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","shape":["x"],"default":d});
+    let mul = |a: f64, b: serde_json::Value| json!({"op":"*","args":[a,b]});
+    let add = |a: serde_json::Value, b: serde_json::Value| json!({"op":"+","args":[a,b]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-oscillator"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "index_sets":{"x":{"kind":"interval","size":3}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[
+                {"lhs":dx("u"),"rhs":faq(mul(-w, ix("Fp.p")))}]},
+            "Fp":{"variables":{"p":var(0.5)},"equations":[
+                {"lhs":dx("p"),"rhs":faq(add(mul(w, ix("Fu.u")), mul(-c, ix("p"))))}]},
+            "S":{"variables":{"q":var(2.0)},"equations":[
+                {"lhs":dx("q"),"rhs":faq(add(mul(-k, ix("q")), mul(g, ix("Fp.p"))))}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
+                     "s":{"select":{"components":"S"}}},
+        "schedule":{"split_explicit":{"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+            "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}}},
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(&input, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let names = lp.problem.variables.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let got = &out.outputs.last().unwrap().1;
+
+    // The scheme on the scalars of one cell.
+    let th = 0.5 * (1.0 + epssm);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        for (dk, mk, tau) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ] {
+            let r = -k * qs + g * ps;
+            let (mut uu, mut pp) = (un, pn);
+            for _ in 0..mk {
+                uu += tau * (-w * pp);
+                pp = (pp + tau * (w * uu - (1.0 - th) * c * pp)) / (1.0 + th * tau * c);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * r;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    for (name, v) in names.iter().zip(got) {
+        let want = if name.contains(".u") {
+            u
+        } else if name.contains(".p") {
+            p
+        } else {
+            q
+        };
+        assert!(
+            (v - want).abs() <= 1e-12 * want.abs().max(1.0),
+            "{name}: {v} vs {want}"
+        );
+    }
+}
+
+/// The vertical acoustic operator with a state-dependent sound speed whose
+/// square is a held input (D174): `p_t = −c²(q, b)(∂u/∂x + ∂w/∂z)` with
+/// `c² = cs²(1 + α q + β b)`, `q` the slow-only tracer and `b` a fast state.
+/// `hold` keeps `c²` at the state it is given and counts its calls; every
+/// right-hand side reads the kept values, so the operator is linear in its
+/// states between holds, as WRF's acoustic step is about the stage's
+/// predictor.
+struct HeldAcoustic {
+    sl: Slice,
+    alpha: f64,
+    beta: f64,
+    /// The `w` and `b` rows, as in `acoustic_v`.
+    lin: Lin,
+    /// Per point `(i, k)`, its `p` row's entries without the `c²` factor.
+    prow: Vec<(usize, Vec<(usize, f64)>)>,
+    c2: std::sync::Mutex<Option<Vec<f64>>>,
+    holds: std::sync::atomic::AtomicUsize,
+}
+
+impl HeldAcoustic {
+    fn new(sl: Slice, alpha: f64, beta: f64) -> HeldAcoustic {
+        let full = sl.acoustic_v();
+        let (mut lin, mut prow) = (Vec::new(), Vec::new());
+        let c2 = sl.cs * sl.cs;
+        for (r, cs) in full.rows {
+            if r >= sl.p(0, 0) && r < sl.b(0, 0) {
+                prow.push((r, cs.into_iter().map(|(j, a)| (j, a / c2)).collect()));
+            } else {
+                lin.push((r, cs));
+            }
+        }
+        HeldAcoustic {
+            sl,
+            alpha,
+            beta,
+            lin: Lin {
+                name: "acoustic_v".into(),
+                rows: lin,
+            },
+            prow,
+            c2: std::sync::Mutex::new(None),
+            holds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// `c²` at each point of the state `u`.
+    fn c2_at(&self, u: &[f64]) -> Vec<f64> {
+        let sl = &self.sl;
+        let c2 = sl.cs * sl.cs;
+        self.prow
+            .iter()
+            .map(|(r, _)| {
+                let pt = r - sl.p(0, 0);
+                let (i, k) = (pt % sl.nx, pt / sl.nx);
+                c2 * (1.0 + self.alpha * u[sl.q(i, k)] + self.beta * u[sl.b(i, k)])
+            })
+            .collect()
+    }
+
+    fn held(&self) -> Vec<f64> {
+        self.c2
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a right-hand side before any hold")
+    }
+
+    /// `f(u)` with `c²` given.
+    fn apply_with(&self, c2: &[f64], u: &[f64]) -> Vec<f64> {
+        let mut o = apply(&self.lin, u);
+        for ((r, cs), c) in self.prow.iter().zip(c2) {
+            o[*r] += c * cs.iter().map(|&(j, a)| a * u[j]).sum::<f64>();
+        }
+        o
+    }
+}
+
+impl<T: Scalar> Operator<T> for HeldAcoustic {
+    fn name(&self) -> &str {
+        "acoustic_v"
+    }
+    fn structure(&self) -> Structure {
+        Structure::Dense
+    }
+    fn depends_on_t(&self) -> bool {
+        false
+    }
+    fn linear_in_u(&self) -> bool {
+        true
+    }
+    fn writes(&self) -> Vec<usize> {
+        let mut w: Vec<usize> = Operator::<T>::writes(&self.lin);
+        w.extend(self.prow.iter().map(|(r, _)| *r));
+        w.sort_unstable();
+        w
+    }
+    fn reads(&self) -> Option<Vec<usize>> {
+        let mut v: Vec<usize> = Operator::<T>::reads(&self.lin).unwrap();
+        v.extend(
+            self.prow
+                .iter()
+                .flat_map(|(_, c)| c.iter().map(|(j, _)| *j)),
+        );
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+    fn provides(&self, _call: Call) -> bool {
+        true
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+    fn hold(&self, u: &[T], _p: &[f64], _t: f64) {
+        let u: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        *self.c2.lock().unwrap() = Some(self.c2_at(&u));
+        self.holds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        Operator::<T>::rhs(&self.lin, out, u, p, t);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            let s: f64 = cs.iter().map(|&(j, a)| a * u[j].to_f64()).sum();
+            out[*r] += T::from_f64(c * s);
+        }
+    }
+    fn jvp_u(&self, out: &mut [T], _u: &[T], p: &[f64], t: f64, v: &[T]) {
+        Operator::<T>::rhs(self, out, v, p, t)
+    }
+    fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        Operator::<T>::vjp_u(&self.lin, out, u, p, t, w);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            for &(j, a) in cs {
+                out[j] += T::from_f64(c * a * w[*r].to_f64());
+            }
+        }
+    }
+    fn vjp_p(&self, _out: &mut [f64], _u: &[T], _p: &[f64], _t: f64, _w: &[T]) {}
+    fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
+        Operator::<T>::jac(&self.lin, out, u, p, t);
+        for ((r, cs), c) in self.prow.iter().zip(self.held()) {
+            for &(j, a) in cs {
+                out.add(*r, j, T::from_f64(c * a));
+            }
+        }
+    }
+}
+
+/// WRF's scheme with the acoustic coefficient `c²` taken at `at`: the
+/// stage's predictor (`small_step_prep`, D174), or, for the comparison that
+/// shows the hold matters, each substep's start.
+#[derive(Clone, Copy, PartialEq)]
+enum C2At {
+    Predictor,
+    Substep,
+}
+
+fn hand_step_held(
+    ha: &HeldAcoustic,
+    y0: &[f64],
+    dt: f64,
+    ns: usize,
+    theta: f64,
+    at: C2At,
+) -> Vec<f64> {
+    let sl = &ha.sl;
+    let (ah, adv) = (sl.acoustic_h(), sl.advection());
+    let n = y0.len();
+    let hrows: Vec<usize> = ah.rows.iter().map(|r| r.0).collect();
+    let mut vrows: Vec<usize> = ha.lin.rows.iter().map(|r| r.0).collect();
+    vrows.extend(ha.prow.iter().map(|r| r.0));
+    vrows.sort_unstable();
+    let fastrows: std::collections::BTreeSet<usize> = vrows.iter().chain(&hrows).copied().collect();
+    let pos: std::collections::HashMap<usize, usize> =
+        vrows.iter().enumerate().map(|(a, &j)| (j, a)).collect();
+    let mut ys = y0.to_vec();
+    let dts = dt / ns as f64;
+    for (dk, mk, tau) in [
+        (dt / 3.0, 1, dt / 3.0),
+        (0.5 * dt, ns / 2, dts),
+        (dt, ns, dts),
+    ] {
+        let rs = apply(&adv, &ys);
+        let c2_star = ha.c2_at(&ys);
+        let mut y = y0.to_vec();
+        for _ in 0..mk {
+            let fu = apply(&ah, &y);
+            for &j in &hrows {
+                y[j] += tau * (fu[j] + rs[j]);
+            }
+            let c2 = match at {
+                C2At::Predictor => c2_star.clone(),
+                C2At::Substep => ha.c2_at(&y),
+            };
+            let fv = ha.apply_with(&c2, &y);
+            // θ-step on the rows of the operator, c² fixed.
+            let m = vrows.len();
+            let mut a = vec![vec![0.0; m]; m];
+            for (a_, row) in a.iter_mut().enumerate() {
+                row[a_] += 1.0;
+            }
+            for (r, cs) in &ha.lin.rows {
+                for &(j, v) in cs {
+                    if let Some(&b) = pos.get(&j) {
+                        a[pos[r]][b] -= theta * tau * v;
+                    }
+                }
+            }
+            for ((r, cs), c) in ha.prow.iter().zip(&c2) {
+                for &(j, v) in cs {
+                    if let Some(&b) = pos.get(&j) {
+                        a[pos[r]][b] -= theta * tau * c * v;
+                    }
+                }
+            }
+            let rhs: Vec<f64> = vrows.iter().map(|&j| tau * (fv[j] + rs[j])).collect();
+            let d = solve(a, rhs);
+            for (&j, dj) in vrows.iter().zip(d) {
+                y[j] += dj;
+            }
+        }
+        for j in 0..n {
+            if !fastrows.contains(&j) {
+                y[j] = y0[j] + dk * rs[j];
+            }
+        }
+        ys = y;
+    }
+    ys
+}
+
+/// D174: a fast operator's held inputs are taken once per RK stage, at the
+/// stage's predictor, and are constants of the stage's substeps, as WRF
+/// takes its acoustic coefficients in `small_step_prep`/`calc_coef_w`.
+#[test]
+fn held_inputs_are_taken_at_each_stage_predictor() {
+    let (alpha, beta) = (0.3, 0.8);
+    let y0 = SL.smooth();
+    let (dt, ns, steps, epssm) = (0.2, 6, 5, 0.1);
+    let theta = 0.5 * (1.0 + epssm);
+    let ha = Arc::new(HeldAcoustic::new(SL, alpha, beta));
+    let mut pb = SL.problem(y0.clone());
+    pb.operators[1] = ha.clone();
+    let r = rc(node(ns, "implicit", epssm, false), dt);
+    let s = RunSpec::<f64>::with_problem(pb, &r, (0.0, dt * steps as f64), None).unwrap();
+    let got = s
+        .forward(&y0, &[])
+        .unwrap()
+        .outputs
+        .last()
+        .unwrap()
+        .1
+        .clone();
+
+    let (mut want, mut per_substep) = (y0.clone(), y0.clone());
+    for _ in 0..steps {
+        want = hand_step_held(&ha, &want, dt, ns, theta, C2At::Predictor);
+        per_substep = hand_step_held(&ha, &per_substep, dt, ns, theta, C2At::Substep);
+    }
+    let e = max_rel(&got, &want);
+    let d = max_rel(&per_substep, &want);
+    let calls = ha.holds.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("stage hold: max rel diff {e:e} from the scheme with c² at y*; that scheme differs from c² at each substep by {d:e}; {calls} holds over {steps} steps");
+    assert!(e < 1e-12, "{e:e}");
+    // The comparison is binding: holding at each substep is a different
+    // scheme, far outside round-off.
+    assert!(d > 1e-6, "{d:e}");
+    // Three stages a step, one hold each.
+    assert_eq!(calls, 3 * steps);
+}
+
+/// The scalar model of [`planned_hold`]: an oscillator `Fu`/`Fp` whose
+/// damping `Fp.cc = c(1 + a q + b p²)` is an observed reading the slow
+/// tracer `S.q` and the fast state itself, and the node's run config with
+/// `hold` set to `hold`.
+fn planned_hold_case(dir: &std::path::Path, hold: serde_json::Value) -> std::path::PathBuf {
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-held"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[
+                {"lhs":dx("u"),"rhs":mul(json!(-w), json!("Fp.p"))}]},
+            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":add(mul(json!(w), json!("Fu.u")), mul(json!(-1.0), mul(json!("cc"), json!("p"))))},
+                {"lhs":"cc","rhs":mul(json!(c), add(json!(1.0), add(mul(json!(a), json!("S.q")), mul(json!(b), mul(json!("p"), json!("p"))))))}]},
+            "S":{"variables":{"q":var(2.0),"qq":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("qq")), mul(json!(g), json!("Fp.p")))},
+                {"lhs":"qq","rhs":json!("q")}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    if !hold.is_null() {
+        body["hold"] = hold;
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
+                     "s":{"select":{"components":"S"}}},
+        "schedule":{"split_explicit":body},
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// D174, planned end to end: `hold: ["Fp.cc"]` makes the damping a held
+/// input of `fp`, taken at each stage's predictor; the run matches the
+/// scheme written out on the scalars with `cc` at `y*`.
+#[test]
+fn planned_hold() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_hold");
+    let input = planned_hold_case(&dir, json!(["Fp.cc"]));
+    let p =
+        plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
+    p.write(&dir).unwrap();
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(
+        pj["operators"]["fp"]["held"],
+        json!(["Fp.cc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert!(pj["operators"]["fu"]
+        .get("held")
+        .is_none_or(|h| h.is_null()));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let names = lp.problem.variables.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let got = &out.outputs.last().unwrap().1;
+
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let scheme = |at_predictor: bool| {
+        let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+        for _ in 0..steps {
+            let (un, pn, qn) = (u, p, q);
+            let (mut us, mut ps, mut qs) = (un, pn, qn);
+            let dts = dt / ns as f64;
+            for (dk, mk, tau) in [
+                (dt / 3.0, 1, dt / 3.0),
+                (0.5 * dt, ns / 2, dts),
+                (dt, ns, dts),
+            ] {
+                let r = -k * qs + g * ps;
+                let cs = cc(qs, ps);
+                let (mut uu, mut pp) = (un, pn);
+                for _ in 0..mk {
+                    uu += tau * (-w * pp);
+                    // At each substep's start, with q at y^n as the substeps
+                    // see it: what the node did before D174.
+                    let ck = if at_predictor { cs } else { cc(qn, pp) };
+                    pp = (pp + tau * (w * uu - (1.0 - th) * ck * pp)) / (1.0 + th * tau * ck);
+                }
+                us = uu;
+                ps = pp;
+                qs = qn + dk * r;
+            }
+            u = us;
+            p = ps;
+            q = qs;
+        }
+        (u, p, q)
+    };
+    let (u, p, q) = scheme(true);
+    let (_, p_sub, _) = scheme(false);
+    let mut worst = 0.0f64;
+    for (name, v) in names.iter().zip(got) {
+        let want = if name.contains(".u") {
+            u
+        } else if name.contains(".p") {
+            p
+        } else {
+            q
+        };
+        worst = worst.max((v - want).abs() / want.abs().max(1.0));
+        assert!(
+            (v - want).abs() <= 1e-12 * want.abs().max(1.0),
+            "{name}: {v} vs {want}"
+        );
+    }
+    eprintln!(
+        "planned hold: max rel diff {worst:e}; cc at each substep would move p by {:e}",
+        (p_sub - p).abs()
+    );
+    assert!((p_sub - p).abs() > 1e-6);
+}
+
+/// D174: `hold` names observeds a fast operator reads.
+#[test]
+fn planned_hold_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (tag, hold, ptr) in [
+        ("state", json!(["Fp.p"]), "/schedule/split_explicit/hold/0"),
+        (
+            "unread",
+            json!(["Fp.cc", "S.qq"]),
+            "/schedule/split_explicit/hold/1",
+        ),
+    ] {
+        let input = planned_hold_case(&base.join(format!("split_hold_refuse_{tag}")), hold);
+        match plan(&input, &Options::default(), &AstDiffBands) {
+            Ok(_) => panic!("{tag}: planned"),
+            Err(e) => {
+                let s = format!("{e:?}");
+                assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
+                assert!(s.contains(ptr), "{tag}: {s}");
+            }
+        }
+    }
+}
+
+/// The scalar model of [`planned_lag`]: the oscillator of
+/// [`planned_hold_case`] with a divergence damping on `Fu` written as WRF's
+/// `smdiv` is, `u_t = −w (pe + sd (pe − pm1)) − ed rc`, where `pe = c p`,
+/// `pm1 = pe` and `rc = w u` are observeds of `Fp` (`cc` held at each stage's
+/// predictor; the `ed` term only when `ed` is not 0). With `lag` naming
+/// `Fp.pm1` the node hands `fu` the value `pe` had at the start of the
+/// previous substep, as WRF's `calc_p_rho` keeps `pm1`; with `carry` naming
+/// `Fp.rc`, the value `rc` had at the end of the step's previous substep,
+/// as WRF's `advance_uv` reads `mudf` (0 in the step's first substep).
+fn planned_lag_case(
+    dir: &std::path::Path,
+    hold: serde_json::Value,
+    lag: serde_json::Value,
+    carry: serde_json::Value,
+    ed: f64,
+) -> std::path::PathBuf {
+    let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let mut ut = mul(
+        json!(-w),
+        add(
+            json!("Fp.pe"),
+            mul(json!(sd), sub(json!("Fp.pe"), json!("Fp.pm1"))),
+        ),
+    );
+    if ed != 0.0 {
+        ut = sub(ut, mul(json!(ed), json!("Fp.rc")));
+    }
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-lag"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[{"lhs":dx("u"),"rhs":ut}]},
+            "Fp":{"variables":{"p":var(0.5),"cc":{"type":"unknown"},"pe":{"type":"unknown"},"pm1":{"type":"unknown"},"rc":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":add(mul(json!(w), json!("Fu.u")), mul(json!(-1.0), mul(json!("cc"), json!("p"))))},
+                {"lhs":"cc","rhs":mul(json!(c), add(json!(1.0), add(mul(json!(a), json!("S.q")), mul(json!(b), mul(json!("p"), json!("p"))))))},
+                {"lhs":"pe","rhs":mul(json!("cc"), json!("p"))},
+                {"lhs":"pm1","rhs":json!("pe")},
+                {"lhs":"rc","rhs":mul(json!(w), json!("Fu.u"))}]},
+            "S":{"variables":{"q":var(2.0),"qq":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("qq")), mul(json!(g), json!("Fp.p")))},
+                {"lhs":"qq","rhs":json!("q")}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":"s","fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    for (key, v) in [("hold", hold), ("lag", lag), ("carry", carry)] {
+        if !v.is_null() {
+            body[key] = v;
+        }
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"Fp"}},
+                     "s":{"select":{"components":"S"}}},
+        "schedule":{"split_explicit":body},
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// Plans and runs [`planned_lag_case`]; the plan and the final state by
+/// variable name.
+fn run_planned_lag(
+    tag: &str,
+    hold: serde_json::Value,
+    lag: serde_json::Value,
+    carry: serde_json::Value,
+    ed: f64,
+) -> (serde_json::Value, Vec<(String, f64)>) {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
+    let input = planned_lag_case(&dir, hold, lag, carry, ed);
+    let p =
+        plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
+    p.write(&dir).unwrap();
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let names = lp.problem.variables.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let got = out.outputs.last().unwrap().1.clone();
+    (pj, names.into_iter().zip(got).collect())
+}
+
+/// How the scalar scheme of [`planned_lag`] takes `pm1`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pm1 {
+    /// D175: `pe` at the previous substep's start, with `cc` held at the
+    /// stage's predictor; at the stage's first substep, its own start.
+    Lagged,
+    /// As without `lag`: `pe` at the substep's own start (no damping).
+    Current,
+    /// `pe` at the previous substep's start with `cc` taken there too.
+    LaggedFreshCc,
+}
+
+/// How the scalar scheme of [`planned_lag`] takes `rc`.
+#[derive(Clone, Copy, PartialEq)]
+enum Rc {
+    /// D175's `carry`: `w u` at the end of the step's previous substep,
+    /// across stages; 0 at the step's first substep.
+    Carried,
+    /// `w u` at the end of the previous substep of the stage only, 0 at each
+    /// stage's first substep.
+    PerStage,
+    /// As without `carry`: `w u` at the substep's own start.
+    Current,
+}
+
+fn lag_scheme(m: Pm1, rcm: Rc, ed: f64) -> (f64, f64, f64) {
+    let (w, c, k, g, a, b, sd) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6, 0.35);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        // The end of the step's last substep, across stages.
+        let mut rc_end: Option<f64> = None;
+        for (dk, mk, tau) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ] {
+            let r = -k * qs + g * ps;
+            let cs = cc(qs, ps);
+            let (mut uu, mut pp) = (un, pn);
+            let mut last: Option<f64> = None;
+            let mut stage_end: Option<f64> = None;
+            for _ in 0..mk {
+                let now = match m {
+                    Pm1::LaggedFreshCc => cc(qn, pp) * pp,
+                    _ => cs * pp,
+                };
+                let pm1 = match m {
+                    Pm1::Current => cs * pp,
+                    _ => last.unwrap_or(now),
+                };
+                last = Some(now);
+                let rc = match rcm {
+                    Rc::Carried => rc_end.unwrap_or(0.0),
+                    Rc::PerStage => stage_end.unwrap_or(0.0),
+                    Rc::Current => w * uu,
+                };
+                let pe = cs * pp;
+                uu += tau * (-w * (pe + sd * (pe - pm1)) - ed * rc);
+                pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
+                rc_end = Some(w * uu);
+                stage_end = Some(w * uu);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * r;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+fn pick(v: (f64, f64, f64), name: &str) -> f64 {
+    if name.contains(".u") {
+        v.0
+    } else if name.contains(".p") {
+        v.1
+    } else {
+        v.2
+    }
+}
+
+/// The largest relative difference of `got` from the scalar state `want`.
+fn worst_of(got: &[(String, f64)], want: (f64, f64, f64)) -> f64 {
+    got.iter()
+        .map(|(name, v)| {
+            let w = pick(want, name);
+            (v - w).abs() / w.abs().max(1.0)
+        })
+        .fold(0.0, f64::max)
+}
+
+/// D175, planned end to end: `lag: ["Fp.pm1"]` hands `fu` the damping
+/// pressure of the previous substep, computed with `cc` at the stage's
+/// predictor, and its own substep's at a stage's first substep (WRF's
+/// `calc_p_rho` with `step == 0`). The run matches the scheme written out
+/// on the scalars; without `lag` it is the undamped scheme.
+#[test]
+fn planned_lag() {
+    let (pj, got) = run_planned_lag(
+        "split_planned_lag",
+        json!(["Fp.cc"]),
+        json!(["Fp.pm1"]),
+        serde_json::Value::Null,
+        0.0,
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["held"],
+        json!(["Fp.cc", "Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["lagged"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fp"]["held"],
+        json!(["Fp.cc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert!(pj["operators"]["fp"]
+        .get("lagged")
+        .is_none_or(|h| h.is_null()));
+    assert_eq!(
+        pj["schedule"]["split_explicit"]["lag"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["schedule"]
+    );
+    let want = lag_scheme(Pm1::Lagged, Rc::Current, 0.0);
+    let worst = worst_of(&got, want);
+    assert!(worst <= 1e-12, "{worst:e}");
+    // Both alternatives are different schemes, far from round-off.
+    let undamped = lag_scheme(Pm1::Current, Rc::Current, 0.0);
+    let fresh = lag_scheme(Pm1::LaggedFreshCc, Rc::Current, 0.0);
+    let d_undamped = (undamped.0 - want.0).abs();
+    let d_fresh = (fresh.0 - want.0).abs();
+    eprintln!("planned lag: max rel diff {worst:e}; undamped moves u by {d_undamped:e}, pm1 with cc at the lagged state by {d_fresh:e}");
+    assert!(d_undamped > 1e-4, "{d_undamped:e}");
+    assert!(d_fresh > 1e-8, "{d_fresh:e}");
+
+    // Without `lag`, pm1 is read at the substep's state: no damping.
+    let (_, plain) = run_planned_lag(
+        "split_planned_nolag",
+        json!(["Fp.cc"]),
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+        0.0,
+    );
+    let w = worst_of(&plain, undamped);
+    assert!(w <= 1e-12, "{w:e}");
+}
+
+/// D175, planned end to end: `carry: ["Fp.rc"]` hands `fu` the value `rc`
+/// had at the end of the step's previous substep, across the step's stages,
+/// and 0 at the step's first substep, as WRF's `advance_uv` reads `mudf`;
+/// together with `lag`. The run matches the scheme written out on the
+/// scalars; carrying within a stage only, or reading `rc` at the substep's
+/// state, are different schemes.
+#[test]
+fn planned_carry() {
+    let ed = 0.8;
+    let (pj, got) = run_planned_lag(
+        "split_planned_carry",
+        json!(["Fp.cc"]),
+        json!(["Fp.pm1"]),
+        json!(["Fp.rc"]),
+        ed,
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["held"],
+        json!(["Fp.cc", "Fp.pm1", "Fp.rc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["lagged"],
+        json!(["Fp.pm1"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["operators"]["fu"]["carried"],
+        json!(["Fp.rc"]),
+        "{}",
+        pj["operators"]
+    );
+    assert_eq!(
+        pj["schedule"]["split_explicit"]["carry"],
+        json!(["Fp.rc"]),
+        "{}",
+        pj["schedule"]
+    );
+    let want = lag_scheme(Pm1::Lagged, Rc::Carried, ed);
+    let worst = worst_of(&got, want);
+    let per_stage = lag_scheme(Pm1::Lagged, Rc::PerStage, ed);
+    let current = lag_scheme(Pm1::Lagged, Rc::Current, ed);
+    let (d_stage, d_cur) = ((per_stage.0 - want.0).abs(), (current.0 - want.0).abs());
+    eprintln!("planned carry: max rel diff {worst:e}; carried within a stage only moves u by {d_stage:e}, rc at the substep's state by {d_cur:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_stage > 1e-6, "{d_stage:e}");
+    assert!(d_cur > 1e-6, "{d_cur:e}");
+}
+
+#[test]
+fn planned_lag_policies_belong_to_each_split_node() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_lag_policies");
+    let input = planned_lag_case(
+        &dir,
+        json!(["Fp.cc", "Fp.pm1"]),
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+        0.0,
+    );
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    for (name, rhs) in [("SecondSlow", json!(1.0)), ("SecondFast", json!("Fp.pm1"))] {
+        model["models"][name] = json!({
+            "variables": {"x": {"type": "unknown", "default": 0.0}},
+            "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": rhs}]
+        });
+    }
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    config["operators"]["second_slow"] = json!({"select": {"components": "SecondSlow"}});
+    config["operators"]["second_fast"] = json!({"select": {"components": "SecondFast"}});
+    let first = config["schedule"].take();
+    config["schedule"] = json!({
+        "sequence": [
+            first,
+            {"split_explicit": {
+                "slow": "second_slow",
+                "fast": "second_fast",
+                "alg": "WRF_RK3",
+                "substeps": 4,
+                "carry": ["Fp.pm1"]
+            }}
+        ]
+    });
+    std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+    let planned = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    assert_eq!(planned.held["fu"], ["Fp.cc", "Fp.pm1"]);
+    assert!(!planned.carried.contains_key("fu"));
+    assert_eq!(planned.carried["second_fast"], ["Fp.pm1"]);
+}
+
+/// D175: `lag` and `carry` name observeds a fast operator reads, and each
+/// observed is held, lagged or carried, not two of these.
+#[test]
+fn planned_lag_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let null = serde_json::Value::Null;
+    for (tag, hold, lag, carry, ptr) in [
+        (
+            "state",
+            json!(["Fp.cc"]),
+            json!(["Fp.p"]),
+            null.clone(),
+            "/schedule/split_explicit/lag/0",
+        ),
+        (
+            "both",
+            json!(["Fp.cc", "Fp.pm1"]),
+            json!(["Fp.pm1"]),
+            null.clone(),
+            "/schedule/split_explicit/lag/0",
+        ),
+        (
+            "unread",
+            json!(["Fp.cc"]),
+            json!(["Fp.pm1", "S.qq"]),
+            null.clone(),
+            "/schedule/split_explicit/lag/1",
+        ),
+        (
+            "carry_state",
+            json!(["Fp.cc"]),
+            null.clone(),
+            json!(["Fu.u"]),
+            "/schedule/split_explicit/carry/0",
+        ),
+        (
+            "carry_lag",
+            json!(["Fp.cc"]),
+            json!(["Fp.pm1"]),
+            json!(["Fp.pm1"]),
+            "/schedule/split_explicit/carry/0",
+        ),
+        (
+            "carry_unread",
+            json!(["Fp.cc"]),
+            null.clone(),
+            json!(["S.qq"]),
+            "/schedule/split_explicit/carry/0",
+        ),
+    ] {
+        let input = planned_lag_case(
+            &base.join(format!("split_lag_refuse_{tag}")),
+            hold,
+            lag,
+            carry,
+            0.0,
+        );
+        match plan(&input, &Options::default(), &AstDiffBands) {
+            Ok(_) => panic!("{tag}: planned"),
+            Err(e) => {
+                let s = format!("{e:?}");
+                assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
+                assert!(s.contains(ptr), "{tag}: {s}");
+            }
+        }
+    }
+}

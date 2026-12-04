@@ -514,13 +514,16 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)",
                 ))
             }
-            Kind::SplitExplicit => {
+            // D173: the forward runs in the Rust runtime; its adjoint
+            // (spec/adjoint.md §5.9) is not implemented.
+            Kind::SplitExplicit if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
                     codes::UNSUPPORTED_SPLIT_EXPLICIT,
                     n.pointer.clone(),
-                    "split_explicit nodes arrive at M7",
+                    "the run config has adjoint and the schedule has a split_explicit node, whose adjoint is not implemented (spec/adjoint.md §5.9)",
                 ))
             }
+            Kind::SplitExplicit => check_split(n, cx)?,
             Kind::Subcycle(_) => {
                 if let Some(Value::Array(limits)) = n.value.get("limits") {
                     for (i, l) in limits.iter().enumerate() {
@@ -712,6 +715,7 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
             Kind::Solve => {
                 advanced.insert(crate::algebraic::solve_op(n));
             }
+            Kind::SplitExplicit => advanced.extend(split_ops(n).into_iter().map(|(o, _)| o)),
             _ => {}
         }
     }
@@ -721,9 +725,16 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
 /// The operator names a node's `frozen` list holds, with their pointers.
 pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Some(Value::Array(list)) = n.value.get("frozen") {
+    // A split_explicit node's frozen list is inside its body (D173).
+    let (list, base) = match (&n.kind, n.value.get("split_explicit")) {
+        (Kind::SplitExplicit, Some(b)) => {
+            (b.get("frozen"), ptr(&n.key_ptr("split_explicit"), "frozen"))
+        }
+        _ => (n.value.get("frozen"), n.key_ptr("frozen")),
+    };
+    if let Some(Value::Array(list)) = list {
         for (i, f) in list.iter().enumerate() {
-            let at = ptr(&n.key_ptr("frozen"), i);
+            let at = ptr(&base, i);
             match f {
                 Value::String(s) => out.push((s.clone(), at)),
                 Value::Object(o) => {
@@ -733,6 +744,75 @@ pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
                 }
                 _ => {}
             }
+        }
+    }
+    out
+}
+
+/// A `split_explicit` node's own rules (spec/run-config.md §4.11, D173):
+/// `substeps` even, no operator both slow and fast, and no state written by
+/// two fast operators.
+fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
+    let body = &n.value["split_explicit"];
+    let at = n.key_ptr("split_explicit");
+    let ns = body.get("substeps").and_then(Value::as_u64).unwrap_or(0);
+    if !ns.is_multiple_of(2) {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&at, "substeps"),
+            format!("substeps = {ns}; it must be even, so that the second stage's ns/2 substeps span Δ/2"),
+        ));
+    }
+    let ops = split_ops(n);
+    let slow: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "slow")))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let mut written: BTreeMap<&str, &str> = BTreeMap::new();
+    for (o, p) in ops.iter().filter(|(_, p)| p.starts_with(&ptr(&at, "fast"))) {
+        if slow.contains(o.as_str()) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p.clone(),
+                format!("{o} is both slow and fast"),
+            ));
+        }
+        if let Some(op) = cx.ops.get(o) {
+            for st in &op.writes {
+                if let Some(prev) = written.insert(st.as_str(), o.as_str()) {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        p.clone(),
+                        format!("fast operators {prev} and {o} both write {st}; a substep advances each fast state once"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The operators a `split_explicit` node advances (D173), with their
+/// pointers: `slow`, then `fast`, each a name or a list in written order.
+pub fn split_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let body = n.key_ptr("split_explicit");
+    for part in ["slow", "fast"] {
+        let at = ptr(&body, part);
+        match b.get(part) {
+            Some(Value::String(s)) => out.push((s.clone(), at)),
+            Some(Value::Array(list)) => {
+                for (i, e) in list.iter().enumerate() {
+                    if let Some(s) = e.as_str() {
+                        out.push((s.to_string(), ptr(&at, i)));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -783,6 +863,7 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
         if matches!(n.kind, Kind::Solve) {
             named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
         }
+        named.extend(split_ops(n));
         named.extend(frozen_ops(n));
         named.extend(imex_ops(n));
         for (op, at) in named {
@@ -855,6 +936,16 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
                 return Err(refuse(
                     codes::OPERATOR_ADVANCED_TWICE,
                     n.key_ptr("solve"),
+                    format!("{op} is advanced by two nodes"),
+                ));
+            }
+            advanced.insert(op);
+        }
+        for (op, at) in split_ops(n) {
+            if first.insert(op.clone(), n.id().to_string()).is_some() {
+                return Err(refuse(
+                    codes::OPERATOR_ADVANCED_TWICE,
+                    at,
                     format!("{op} is advanced by two nodes"),
                 ));
             }
@@ -1666,8 +1757,75 @@ pub fn write(
                 out.insert("bind_dt".into(), b.clone());
             }
         }
-        // Refused by `check`.
-        Kind::SplitExplicit | Kind::Solve => {}
+        // D173: the body as written, its operator references as lists,
+        // `fast_alg` with its defaults, and frozen durations in seconds.
+        Kind::SplitExplicit => {
+            let at = n.key_ptr("split_explicit");
+            let b = &n.value["split_explicit"];
+            let mut body = Map::new();
+            for part in ["slow", "fast"] {
+                let names: Vec<Value> = split_ops(n)
+                    .into_iter()
+                    .filter(|(_, p)| p.starts_with(&ptr(&at, part)))
+                    .map(|(o, _)| json!(o))
+                    .collect();
+                body.insert(part.into(), Value::Array(names));
+            }
+            body.insert("alg".into(), b["alg"].clone());
+            body.insert("substeps".into(), b["substeps"].clone());
+            let fb = b
+                .get("fast_alg")
+                .and_then(|f| f.get("forward_backward"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            body.insert(
+                "fast_alg".into(),
+                json!({"forward_backward": {
+                    "vertical": fb.get("vertical").cloned().unwrap_or(json!("implicit")),
+                    "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
+                }}),
+            );
+            if let Some(Value::Array(frozen)) = b.get("frozen") {
+                let mut list = Vec::new();
+                for (i, f) in frozen.iter().enumerate() {
+                    let fat = ptr(&ptr(&at, "frozen"), i);
+                    list.push(match f {
+                        Value::Object(o) => {
+                            let mut e = o.clone();
+                            for k in ["period", "phase"] {
+                                if let Some(v) = o.get(k) {
+                                    let x = if v.as_i64() == Some(0) {
+                                        json!(0)
+                                    } else {
+                                        dur(v, ptr(&fat, k))?
+                                    };
+                                    e.insert(k.into(), x);
+                                }
+                            }
+                            Value::Object(e)
+                        }
+                        other => other.clone(),
+                    });
+                }
+                body.insert("frozen".into(), Value::Array(list));
+            }
+            // D174: the observeds the fast operators hold at each stage's
+            // predictor (the operators' plan entries list them as `held`).
+            if let Some(h) = b.get("hold") {
+                body.insert("hold".into(), h.clone());
+            }
+            // D175: the observeds they take a substep late (the operators'
+            // plan entries list them as `lagged`).
+            if let Some(l) = b.get("lag") {
+                body.insert("lag".into(), l.clone());
+            }
+            if let Some(c) = b.get("carry") {
+                body.insert("carry".into(), c.clone());
+            }
+            out.insert("split_explicit".into(), Value::Object(body));
+        }
+        // Written elsewhere.
+        Kind::Solve => {}
     }
     Ok(Value::Object(out))
 }

@@ -71,6 +71,12 @@ pub enum SNode {
         id: String,
         idx: usize,
     },
+    /// A `split_explicit` node (spec/run-config.md §4.11, D173): the spec
+    /// is `Schedule::splits[idx]`.
+    SplitExplicit {
+        id: String,
+        idx: usize,
+    },
 }
 
 /// The state elements a sequence snapshots and the parameter slots that read them.
@@ -388,6 +394,8 @@ pub struct Schedule<T: Scalar> {
     pub solves: Vec<SolveSpec<T>>,
     /// The adaptive subcycles' limits (D132).
     pub limits: Vec<LimitSpec>,
+    /// The `split_explicit` nodes (D173).
+    pub splits: Vec<crate::split::SplitSpec<T>>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -409,6 +417,7 @@ impl<T: Scalar> Schedule<T> {
             maps: Vec::new(),
             solves: Vec::new(),
             limits: Vec::new(),
+            splits: Vec::new(),
         };
         if needs.adjoint {
             let mut inputs = BTreeSet::new();
@@ -448,6 +457,15 @@ impl<T: Scalar> Schedule<T> {
                 SNode::Leaf {
                     id,
                     idx: self.leaves.len() - 1,
+                }
+            }
+            Node::SplitExplicit(se) => {
+                let id = id_or(&se.id);
+                let spec = build_split(se, &id, pb, needs)?;
+                self.splits.push(spec);
+                SNode::SplitExplicit {
+                    id,
+                    idx: self.splits.len() - 1,
                 }
             }
             Node::Solve { id, spec, .. } => {
@@ -629,9 +647,14 @@ impl<T: Scalar> Schedule<T> {
         self.leaves.len()
     }
 
-    /// Fresh persistent leaf states.
+    /// Fresh persistent state for the ordinary leaves, followed by the slow
+    /// leaf of each split-explicit node.
     pub fn initial_persist(&self) -> Vec<LeafPersist> {
-        self.leaves.iter().map(|l| l.initial_persist()).collect()
+        self.leaves
+            .iter()
+            .chain(self.splits.iter().map(|split| &split.slow))
+            .map(LeafSpec::initial_persist)
+            .collect()
     }
 
     /// Methods of every leaf, `(id, alg)`.
@@ -650,6 +673,7 @@ impl SNode {
             SNode::Leaf { id, .. }
             | SNode::Map { id, .. }
             | SNode::Solve { id, .. }
+            | SNode::SplitExplicit { id, .. }
             | SNode::Sequence { id, .. }
             | SNode::Strang { id, .. }
             | SNode::Subcycle { id, .. }
@@ -661,7 +685,10 @@ impl SNode {
 
 fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
     let (id, kids): (&String, Vec<&SNode>) = match n {
-        SNode::Leaf { id, .. } | SNode::Map { id, .. } | SNode::Solve { id, .. } => (id, vec![]),
+        SNode::Leaf { id, .. }
+        | SNode::Map { id, .. }
+        | SNode::Solve { id, .. }
+        | SNode::SplitExplicit { id, .. } => (id, vec![]),
         SNode::Sequence { id, children, .. } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
@@ -1198,6 +1225,98 @@ fn build_leaf<T: Scalar>(
         dae,
         frozen,
         frozen_every,
+    })
+}
+
+/// Builds a `split_explicit` node (spec/run-config.md §4.11, D173): a
+/// leaf over the slow and frozen operators, for their right-hand side and
+/// frozen sum, and one fixed-step leaf per fast operator.
+fn build_split<T: Scalar>(
+    se: &crate::config::SplitExplicitNode,
+    id: &str,
+    pb: &ToyProblem<T>,
+    needs: Needs,
+) -> Result<crate::split::SplitSpec<T>, Error> {
+    use serde_json::json;
+    if needs.adjoint {
+        return Err(Error::Unimplemented(format!(
+            "split_explicit {id}: its adjoint is not implemented (spec/adjoint.md §5.9)"
+        )));
+    }
+    if se.substeps < 2 || !se.substeps.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: substeps = {}; it must be even, so that the second stage's ns/2 substeps span Δ/2 (spec/run-config.md §4.11)",
+            se.substeps
+        )));
+    }
+    if se.slow.is_empty() || se.fast.is_empty() {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: slow and fast each name at least one operator"
+        )));
+    }
+    let leaf_node = |v: serde_json::Value| -> Result<LeafNode, Error> {
+        serde_json::from_value(v).map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))
+    };
+    let mut slow_v = json!({"leaf": se.slow, "alg": "ForwardEuler", "dt": "step"});
+    if let Some(f) = &se.frozen {
+        slow_v["frozen"] = f.clone();
+    }
+    let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
+    let theta = 0.5 * (1.0 + se.epssm);
+    let mut fast = Vec::new();
+    let mut fast_dofs = std::collections::BTreeSet::new();
+    for name in &se.fast {
+        let op = pb.operator(name).ok_or_else(|| {
+            Error::Config(format!(
+                "split_explicit {id}: no operator named {name:?} in {}",
+                pb.name
+            ))
+        })?;
+        let writes = op.writes();
+        if let Some(j) = writes.iter().find(|j| fast_dofs.contains(*j)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: fast operator {name:?} writes DOF {j}, which an earlier fast operator writes; each substep advances every fast state once"
+            )));
+        }
+        // Coupled to its own states: unknown reads count as coupled.
+        let self_coupled = match op.reads() {
+            Some(r) => r.iter().any(|j| writes.binary_search(j).is_ok()),
+            None => true,
+        };
+        if se.slow.contains(name) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both slow and fast"
+            )));
+        }
+        let v = if se.vertical_implicit && self_coupled {
+            json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"})
+        } else {
+            json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
+        };
+        fast.push(build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.fast.{name}"),
+            pb,
+            needs,
+        )?);
+        fast_dofs.extend(writes);
+    }
+    let slow_only = slow
+        .dofs
+        .iter()
+        .copied()
+        .filter(|j| !fast_dofs.contains(j))
+        .collect();
+    // D174: the fast operators' held inputs are taken at each stage's
+    // predictor.
+    let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
+    Ok(crate::split::SplitSpec {
+        id: id.to_string(),
+        slow,
+        fast,
+        slow_only,
+        substeps: se.substeps,
+        holds_any,
     })
 }
 
@@ -2024,6 +2143,21 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         span: t1 - t0,
                     });
                 }
+            }
+            SNode::SplitExplicit { id, idx } => {
+                // No tape record of its own: the node's steps are fixed and
+                // it has no adjoint yet (spec/adjoint.md §5.9), so a replay
+                // recomputes it.
+                let _ = self.path(id);
+                let sp = &self.sched.splits[*idx];
+                let cx = crate::split::StepCtx {
+                    p: &self.p,
+                    macro_dt: self.macro_dt,
+                    macro_step: self.macro_index,
+                    tight_newton: self.tight_newton,
+                };
+                let persist = &mut self.persist[self.sched.leaves.len() + idx];
+                self.rhs_calls += sp.step(u, t0, t1, &cx, persist)?;
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);

@@ -76,6 +76,12 @@ pub struct Planned {
     /// Each operator's held observeds (§5.4.1, D165), for those that have
     /// some, in code-point order.
     pub held: BTreeMap<String, Vec<String>>,
+    /// A split_explicit node's fast operator's lagged observeds (D175): its
+    /// held observeds that the node's `lag` names, in code-point order.
+    pub lagged: BTreeMap<String, Vec<String>>,
+    /// Its carried observeds (D175): its held observeds that the node's
+    /// `carry` names, in code-point order.
+    pub carried: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -534,12 +540,22 @@ fn plan_read(
     // schedule has no `frozen` entry.)
     let root = schedule::tree(&rc, &info, &ops);
     let frozen_only = schedule::frozen_only(&root);
+    // The operators split_explicit nodes advance (D173).
+    let split_advanced: std::collections::BTreeSet<String> = root
+        .preorder()
+        .into_iter()
+        .flat_map(|n| schedule::split_ops(n).into_iter().map(|(o, _)| o))
+        .collect();
     // §5.4.1 (D165): each operator's held observeds, then, for an operator
     // that has some, its terms' band lists, locality and DOF sets again on
     // the model as it sees it (`ModelInfo::with_held`).
     // Preserve this tree when holds narrow a leaf's locality. Regrouping
     // operators could put an observed back in the leaf that holds it.
-    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &root)?;
+    let crate::held::HeldInputs {
+        held,
+        lagged,
+        carried,
+    } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {
@@ -595,6 +611,7 @@ fn plan_read(
     // it, and it is written with the other derived documents.
     let mut rhs_docs = BTreeMap::new();
     let mut held_docs: BTreeMap<String, Value> = BTreeMap::new();
+    let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_flats = BTreeMap::new();
     let mut jac_docs = BTreeMap::new();
     let mut structures = BTreeMap::new();
@@ -685,6 +702,20 @@ fn plan_read(
         }
         if let Some(h) = held.get(name) {
             held_docs.insert(name.clone(), held_values_document(&info, name, h));
+            // D175: the lagged observeds' values with the operator's other
+            // held observeds as states, which the runtime sets to their
+            // held values.
+            // Its lagged observeds, then its carried ones.
+            let mut l: Vec<String> = lagged.get(name).cloned().unwrap_or_default();
+            l.extend(carried.get(name).cloned().unwrap_or_default());
+            if !l.is_empty() {
+                let rest: BTreeSet<String> =
+                    h.iter().filter(|o| !l.contains(*o)).cloned().collect();
+                lagged_docs.insert(
+                    name.clone(),
+                    held_values_document(&info.with_held(&rest), name, &l),
+                );
+            }
         }
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
@@ -1006,6 +1037,13 @@ fn plan_read(
             // D151: an operator run only frozen has no Jacobian, so no
             // Gershgorin bound; its tendency is an explicit constant of each
             // step, and no leaf's strategy reads its stiffness.
+            // D173: a split_explicit node's method is fixed (WRF_RK3 with
+            // its forward–backward substeps), so no strategy reads the
+            // stiffness of an operator only such a node advances.
+            None if leaf.is_none() && split_advanced.contains(name.as_str()) => Stiffness {
+                stiff: false,
+                source: StiffnessSource::SplitExplicit,
+            },
             None if frozen_only.contains(name) => Stiffness {
                 stiff: false,
                 source: StiffnessSource::Frozen,
@@ -1058,6 +1096,8 @@ fn plan_read(
 
     let mut planned = Planned {
         held: held.clone(),
+        lagged: lagged.clone(),
+        carried: carried.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1129,6 +1169,10 @@ fn plan_read(
                     // §6.9 (D165): the held-values document.
                     if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
+                    }
+                    // D175: the lagged-values document.
+                    if let Some(d) = lagged_docs.get(name) {
+                        e.push(("lagged", derived::to_bytes(d)));
                     }
                     e
                 },
@@ -1478,6 +1522,14 @@ impl Planned {
         // §5.4.1 (D165): the held observeds, in order.
         if let Some(h) = self.held.get(name) {
             out.insert("held".into(), json!(h));
+        }
+        // D175: the held observeds it takes a substep late.
+        if let Some(l) = self.lagged.get(name) {
+            out.insert("lagged".into(), json!(l));
+        }
+        // D175: and those it takes from the end of the last substep.
+        if let Some(c) = self.carried.get(name) {
+            out.insert("carried".into(), json!(c));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());

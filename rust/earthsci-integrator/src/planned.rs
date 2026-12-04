@@ -17,7 +17,8 @@
 
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
-    plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing, StepScope,
+    plan_forcing, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
+    StepScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
@@ -322,6 +323,22 @@ pub(crate) struct HeldState {
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
     initial: Vec<Vec<f64>>,
+    /// A `split_explicit` fast operator's lagged observeds (D175).
+    lag: Option<LagState>,
+}
+
+/// The lagged observeds of a held operator (D175): its lagged-values
+/// document, which computes them with the operator's other held observeds
+/// as states, set to their held values.
+struct LagState {
+    doc: Document,
+    /// Each lagged or carried observed's index among the held names, its
+    /// block in the lagged-values document's program, and whether it is
+    /// carried (`carry`) rather than lagged (`lag`).
+    lagged: Vec<(usize, (usize, usize), bool)>,
+    /// Each other held observed's index among the held names and its
+    /// program offset in the lagged-values document.
+    rest: Vec<(usize, usize)>,
 }
 
 impl HeldState {
@@ -346,11 +363,88 @@ impl HeldState {
             values,
             slots,
             initial: Vec::new(),
+            lag: None,
         };
         state.initial = state
             .sample(u, p, t)
             .map_err(|e| format!("at the initial state: {e}"))?;
         Ok(state)
+    }
+
+    /// Adds the lagged-values document `doc` of the held observeds
+    /// `lagged` then `carried` (D175).
+    fn with_lag(
+        mut self,
+        lagged: &[String],
+        carried: &[String],
+        doc: Document,
+    ) -> Result<HeldState, String> {
+        let mut lag = Vec::new();
+        let mut rest = Vec::new();
+        let all: Vec<&String> = lagged.iter().chain(carried).collect();
+        for (i, o) in self.names.iter().enumerate() {
+            match all.iter().position(|l| *l == o) {
+                Some(k) => {
+                    let x = earthsci_integrator_planner::algebraic::frozen_state(k + 1);
+                    let slot = doc
+                        .prog
+                        .block_range(&x)
+                        .ok_or_else(|| format!("its lagged-values document has no {x}"))?;
+                    lag.push((i, slot, k >= lagged.len()));
+                }
+                None => {
+                    let len = self.slots[i].1;
+                    match doc.prog.block_range(o) {
+                        Some((off, n)) if n == len => rest.push((i, off)),
+                        Some((_, n)) => {
+                            return Err(format!(
+                                "its lagged-values document's held state {o} has {n} elements, the held value {len}"
+                            ))
+                        }
+                        // A held observed the lagged ones do not read.
+                        None => {}
+                    }
+                }
+            }
+        }
+        if lag.len() != all.len() {
+            return Err(format!(
+                "it lags or carries {}, which are not all among its held observeds",
+                all.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        self.lag = Some(LagState {
+            doc,
+            lagged: lag,
+            rest,
+        });
+        Ok(self)
+    }
+
+    /// Evaluates the lagged observeds at `(u, p, t)` with the other held
+    /// observeds at `held` (D175), in the order of `LagState::lagged`.
+    fn sample_lagged<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        held: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let l = self.lag.as_ref().expect("a lagged held state");
+        let extra: Vec<(usize, &[f64])> = l
+            .rest
+            .iter()
+            .map(|&(i, off)| (off, held[i].as_slice()))
+            .collect();
+        l.doc.eval_extra(u, p, t, &extra, |du| {
+            l.lagged
+                .iter()
+                .map(|&(_, (off, len), _)| du[off..off + len].to_vec())
+                .collect()
+        })
     }
 
     /// Evaluates the held observeds at `(u, p, t)`.
@@ -438,6 +532,25 @@ impl Document {
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         self.eval_with(u, p, t, self.timeline.at(t), g)
+    }
+
+    /// [`Document::eval`] with the program states `extra` set as given:
+    /// the lagged-values document's held states (D175).
+    fn eval_extra<T: Scalar, R>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = self.prog.forcing_set(self.timeline.at(t))?;
+        self.prog
+            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
     }
 
     /// [`Document::eval`] with the forcing `forcing`.
@@ -895,6 +1008,83 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn unlocated_switching(&self) -> bool {
         self.unlocated
     }
+    fn lags(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.lag.is_some())
+    }
+    fn carries(&self) -> bool {
+        self.held
+            .as_ref()
+            .and_then(|h| h.lag.as_ref())
+            .is_some_and(|l| l.lagged.iter().any(|e| e.2))
+    }
+    fn lag(&self, u: &[T], p: &[f64], t: f64, first: bool) {
+        let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) else {
+            return;
+        };
+        let Some(l) = &h.lag else { return };
+        let id = Arc::as_ptr(h) as usize;
+        let Some(cur) = holds.get(id) else {
+            self.record(
+                "lagged-values",
+                "its held inputs were not held at the stage's predictor before its lagged ones (D175)".into(),
+            );
+            return;
+        };
+        let now: HeldValues = match h.sample_lagged(u, p, t, &cur) {
+            Ok(v) => v.into(),
+            Err(e) => {
+                self.record("lagged-values", e);
+                holds.set(id, None);
+                return;
+            }
+        };
+        let take = if first {
+            now.clone()
+        } else {
+            holds.last(id).unwrap_or_else(|| now.clone())
+        };
+        // The carried ones from the end of the step's last substep, 0 at
+        // its first.
+        let carried = CarryScope::current().and_then(|c| c.get(id));
+        let mut next: Vec<Vec<f64>> = cur.to_vec();
+        for (j, &(i, (_, len), is_carried)) in l.lagged.iter().enumerate() {
+            next[i] = if is_carried {
+                carried
+                    .as_ref()
+                    .map_or_else(|| vec![0.0; len], |c| c[j].clone())
+            } else {
+                take[j].clone()
+            };
+        }
+        holds.set(id, Some(next.into()));
+        holds.set_last(id, now);
+    }
+    fn carry(&self, u: &[T], p: &[f64], t: f64) {
+        let (Some(h), Some(holds), Some(store)) =
+            (&self.held, StepScope::holds(), CarryScope::current())
+        else {
+            return;
+        };
+        let Some(l) = &h.lag else { return };
+        if !l.lagged.iter().any(|e| e.2) {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        let Some(cur) = holds.get(id) else {
+            self.record(
+                "lagged-values",
+                "its held inputs were not held at the stage's predictor before its carried ones (D175)".into(),
+            );
+            return;
+        };
+        match h.sample_lagged(u, p, t, &cur) {
+            Ok(v) => store.set(id, Some(v.into())),
+            Err(e) => {
+                self.record("lagged-values", e);
+                store.set(id, None);
+            }
+        }
+    }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
             let current = match h.sample(u, p, t) {
@@ -1099,7 +1289,9 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     continue;
                 }
                 let role = match k.as_str() {
-                    "leaf" | "coupled" | "split_explicit" => Some(Role::Term),
+                    // A split_explicit node's body holds its slow and fast
+                    // operators (D173).
+                    "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     _ => None,
@@ -1767,10 +1959,36 @@ fn load_plan_from<T: Scalar>(
                 .map_err(|e| refuse(name, hp, e))?;
             let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
-            let state = Arc::new(
-                HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
-                    .map_err(|e| refuse(name, hp, e))?,
-            );
+            let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(name, hp, e))?;
+            // D175: a split_explicit fast operator's lagged observeds.
+            let names_of = |k: &str| -> Vec<String> {
+                entry[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let lagged = names_of("lagged");
+            let carried = names_of("carried");
+            if !lagged.is_empty() || !carried.is_empty() {
+                let lp = docs
+                    .get(&(name.clone(), "lagged".to_string()))
+                    .ok_or_else(|| {
+                        cfg(format!("operator {name}: the plan has no lagged document"))
+                    })?;
+                let (_, lprog) = src
+                    .build_program(lp, tspan)
+                    .map_err(|e| refuse(name, lp, e))?;
+                let ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, lp, e))?;
+                state = state
+                    .with_lag(&lagged, &carried, ldoc)
+                    .map_err(|e| refuse(name, lp, e))?;
+            }
+            let state = Arc::new(state);
             let offs = state
                 .offsets_in(&rhs.prog)
                 .map_err(|e| refuse(name, rhs_path, e))?;
