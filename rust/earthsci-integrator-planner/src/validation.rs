@@ -487,8 +487,9 @@ pub(crate) fn band_model_with(
                 ((a - b).abs() <= ta.max(tb)).then_some((da / ta).max(db / tb))
             };
             if let Some(steps) = residual_steps.as_ref().filter(|_| !full_resolved) {
-                // For an entirely zero row, require agreement through the
-                // largest coloured perturbation because it has no row scale.
+                // An entirely zero row has no derivative scale. Use the
+                // widest probes to confirm at least one side stays flat.
+                let mut flat_sides = [flat_residual; 2];
                 let mut previous = None;
                 for (j, (st, pair)) in steps.iter().zip(&mut larger_residual_pairs).enumerate() {
                     let Some((p, m)) = pair
@@ -497,6 +498,7 @@ pub(crate) fn band_model_with(
                     else {
                         previous = None;
                         flat_residual = false;
+                        flat_sides = [false; 2];
                         continue;
                     };
                     let h = st[c];
@@ -505,17 +507,24 @@ pub(crate) fn band_model_with(
                     // residual with room for both endpoints.
                     let floor = 4.0 * EPS * floor_scale(r, p[r], m[r]) / h;
                     let t = relative + floor;
-                    flat_residual = flat_residual && p[r] == f0[r] && m[r] == f0[r];
+                    let forward_flat = p[r] == f0[r];
+                    let backward_flat = m[r] == f0[r];
+                    let both_flat = forward_flat && backward_flat;
                     let flat_resolved = if row_max == 0.0 {
-                        j + 1 == steps.len()
+                        let branch_jump =
+                            (p[r] - m[r]).abs() > 1e3 * EPS * floor_scale(r, p[r], m[r]);
+                        flat_sides[0] &= forward_flat && (backward_flat || branch_jump);
+                        flat_sides[1] &= backward_flat && (forward_flat || branch_jump);
+                        j + 1 == steps.len() && (flat_sides[0] || flat_sides[1])
                     } else {
-                        !under_resolved(floor, row_max)
+                        flat_residual && both_flat && !under_resolved(floor, row_max)
                     };
-                    if flat_residual && t.is_finite() && flat_resolved {
+                    if t.is_finite() && flat_resolved {
                         report.record_fallback(0.0);
                         report.accepted_by_residual_steps += 1;
                         continue 'entry;
                     }
+                    flat_residual = flat_residual && both_flat;
                     if let Some(ratio) = agree(&mut previous, value, floor) {
                         report.record_fallback(ratio);
                         report.accepted_by_residual_steps += 1;
@@ -1105,15 +1114,34 @@ mod tests {
     }
 
     #[test]
-    fn zero_residual_row_requires_exact_agreement_through_the_largest_step() {
+    fn zero_residual_row_requires_a_flat_branch_at_the_largest_step() {
         let u = [1e-10];
         let jb = sparse(&[((0, 0), 0.0)]);
         let r = check(|_| vec![-1.0], &u, &jb).expect("every stencil sees a constant row");
         assert_eq!(r.accepted_by_residual_steps, 1, "{r:?}");
 
-        // The nominal probes round to the sample. Only the largest probe
-        // sees the change, and its central difference is still zero.
+        // The widest step can cross a branch on one side of the sample.
+        // A rounding-sized change gives no such evidence.
         let h = (u[0] + EPS.cbrt() * u[0]) - u[0];
+        let jump = |size, threshold| {
+            move |v: &[f64]| {
+                let delta = if v[0] < u[0] - threshold * h {
+                    size
+                } else {
+                    0.0
+                };
+                vec![-1.0 + delta]
+            }
+        };
+        for threshold in [32.0, 500.0] {
+            let r =
+                check(jump(1.0, threshold), &u, &jb).expect("one side stays on the flat branch");
+            assert_eq!(r.accepted_by_residual_steps, 1, "{r:?}");
+            assert!(check(jump(EPS, threshold), &u, &jb).is_err());
+        }
+
+        // Equal shifts on both sides would still give a zero central
+        // difference. Neither endpoint remains on the sample's plateau.
         let f = |v: &[f64]| {
             let jump = if (v[0] - u[0]).abs() > 500.0 * h {
                 1e-8
