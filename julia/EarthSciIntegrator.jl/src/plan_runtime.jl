@@ -886,14 +886,16 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing) -> PlanProblem
+    plan_problem(dir; cache = nothing, threads = 1) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
 `derived/<name>.jacobian.esm` (spec/operator-interface.md §8). A derived
 document whose bytes do not hash to the plan's `derived` entry is refused:
-the plan is stale. `cache`, a dictionary, keeps built documents by their hash
-across plans, so a document many plans share is built once.
+the plan is stale. `cache`, a dictionary, reuses built documents across plans
+with the same effective worker budget. `threads` bounds the workers of full-domain
+RHS workspaces when EarthSciAST supports threaded workspaces. Otherwise the
+effective budget is one.
 
 A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 `inputs.model.path` relative to `dir`) and checked against the plan's hash,
@@ -908,6 +910,8 @@ function plan_problem(
         threads::Integer = 1
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
+    rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
+        Int(min(threads, Threads.nthreads())) : 1
     planfile = joinpath(dir, "plan.json")
     plan = JSON.parsefile(planfile)
     VersionNumber(plan["esm_integrator"]) == SPEC_VERSION ||
@@ -931,12 +935,12 @@ function plan_problem(
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
         h = bytes2hex(sha256(read(path)))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
-        workers = kind == "rhs" ? Int(min(threads, Threads.nthreads())) : 1
+        workers = kind == "rhs" ? rhs_workers : 1
         cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
-        # interval determine its build; a document another plan built is
-        # reused, under this plan's path.
+        # interval determine its build. Reuse it, under this plan's path, if
+        # its workspaces also have the same worker budget.
         key = arrays ? h * ":runtime_arrays" : h
         workers > 1 && (key *= ":threads=$workers")
         d = get!(() -> build_plan_document(path, op, tspan; arrays, threads = workers), cache, (key, tspan))
@@ -1056,10 +1060,10 @@ function plan_problem(
     function switching_docs(n, plan_docs)
         haskey(swfound, n) || return nothing
         docjson, mine = swfound[n]
-        function bj(d, kind)
+        function bj(d, kind; threads = 1)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; json = d, arrays), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; json = d, arrays, threads), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
@@ -1070,7 +1074,7 @@ function plan_problem(
         function shifted(d, kind, plan_doc)
             x = with_shifts(d, mine)
             x === nothing && return nothing
-            sd = bj(x, kind)
+            sd = bj(x, kind; threads = plan_doc.threads)
             shifts = NTuple{3, Int}[
                 (first_slot(sd, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
             ]
@@ -1550,12 +1554,11 @@ A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
 step, over the plan's `time`. A caller's `tspan` other than the plan's is
 refused (the plan is stale, spec/plan.md §3). Run it with [`forward!`](@ref).
-`threads` is the number of executor threads a leaf with `dt_scope` `cell` or
-`shard` runs its units on (spec/partitioning.md §4, D99: a run-time option,
-never a plan key; no result depends on it), at most Julia's own thread count
-in parallel. `whole_state` is for tests only: scoped leaves evaluate their
-operators over the whole state instead of their lane programs (the oracle of
-spec/partitioning.md §9.3).
+`threads` bounds parallelism within a full-domain RHS via [`plan_problem`](@ref)
+and across the units of a leaf with `dt_scope` `cell` or `shard`
+(spec/partitioning.md §4, D99). `whole_state` is for tests only: scoped leaves
+evaluate their operators over the whole state instead of their lane programs
+(the oracle of spec/partitioning.md §9.3).
 """
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
