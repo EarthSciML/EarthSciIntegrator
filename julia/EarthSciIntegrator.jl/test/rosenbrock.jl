@@ -10,6 +10,61 @@ using LinearAlgebra: I
 @testset "Rosenbrock family" begin
     rng = Random.MersenneTwister(4242)
 
+    @testset "block stage reuse across sizes, FSAL and estimation modes" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rosenbrock23"])
+        ws = E.new_workspace(m)
+        p = E.toy_problem("toy:photostationary_cells").p
+        for nc in (3, 5, 2), pivot in (false, true), useft in (false, true)
+            op = E.Photochemistry(nc)
+            ctx = E.RosenbrockContext(op, E.LinsolveSpec(:block_lu, pivot), E.structure(op), useft, Int[])
+            u = vcat(fill(10.0, nc), fill(5.0, nc), fill(40.0, nc))
+            tol = E.Tolerances(1.0e-5, fill(1.0e-8, length(u)))
+            for k in (nothing, fill(0.1, length(u))), estimate in (false, true)
+                step(w, h = 0.5) = E.rosenbrock_step(m, ctx, u, p, 130.0, h, k, true, tol; estimate, workspace = w)
+                expected, actual = step(nothing), step(ws)
+                @test all(isequal(getfield(expected, f), getfield(actual, f)) for f in propertynames(expected))
+                # The next attempt must not overwrite either returned array.
+                u1, fsal = copy(actual.u), copy(actual.fsal)
+                step(ws, 0.25)
+                @test actual.u == u1 && actual.fsal == fsal
+            end
+        end
+    end
+
+    @testset "block stage arithmetic keeps concrete element types" begin
+        m = EarthSciIntegrator.method_for(TABLEAUS["Rosenbrock23"])
+        op = EarthSciIntegrator.Photochemistry(205)
+        ctx = EarthSciIntegrator.RosenbrockContext(op, LinsolveSpec(:block_lu, true), EarthSciIntegrator.structure(op), true, Int[])
+        u = repeat([10.0, 5.0, 40.0]; inner = 205)
+        p = toy_problem("toy:photostationary_cells").p
+        ws = EarthSciIntegrator.new_workspace(m)
+        tol = EarthSciIntegrator.Tolerances(1.0e-5, fill(1.0e-8, length(u)))
+        step() = EarthSciIntegrator.rosenbrock_step(m, ctx, u, p, 130.0, 0.5, nothing, true, tol; workspace = ws)
+        step()
+        # The result owns its end state and FSAL vector. Allow space for those
+        # outputs and fixed overhead, while catching scalar boxing in the stages.
+        @test (@allocated step()) < 6 * sizeof(u) + 16384
+    end
+
+    @testset "allocating Rosenbrock23 stages preserve promoted residuals" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rosenbrock23"])
+        op = E.Photochemistry(2)
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:block_lu, true), E.structure(op), true, Int[])
+        u = Float32[10, 11, 5, 6, 40, 42]
+        p = Float32.(toy_problem("toy:photostationary_cells").p)
+        fsal = fill(1 / 3, length(u))
+        h = 0.5
+        st = E.rosenbrock_stages(m, ctx, u, p, 130.0, h, fsal)
+        dtγ = h * m.d[1]
+        σ = inv(dtγ)
+        k1 = lu_solve(st.F, fsal .+ dtγ .* st.ft) .* σ
+        k2 = lu_solve(st.F, st.fv[2] .- k1) .* σ .+ k1
+        @test st.k[1] == k1
+        @test st.k[2] == k2
+    end
+
     @testset "dense LU against LinearAlgebra" begin
         N = 7
         A = randn(rng, N, N)
