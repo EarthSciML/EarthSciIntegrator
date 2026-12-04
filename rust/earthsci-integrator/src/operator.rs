@@ -310,6 +310,13 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn switches(&self) -> Vec<usize> {
         Vec::new()
     }
+    /// Per switching surface of [`switches`](Self::switches), `(K, side)`:
+    /// the side, −1 or +1, its site's first comparison takes where its
+    /// switching function is 0, as written (spec/methods.md §16.3, D180).
+    /// A surface not listed starts there on +1.
+    fn switch_zero_sides(&self) -> Vec<(usize, i8)> {
+        Vec::new()
+    }
     /// `out[K] = g_K(u, p, t)` for each of its switching surfaces `K`
     /// (spec/methods.md §16.2); `out` is long enough for every one.
     fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}

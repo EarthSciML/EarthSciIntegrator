@@ -118,6 +118,8 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "rodas4_dense"),
     ("cell_block_leaf", "trbdf2_nopivot"),
     ("cell_block_leaf", "trbdf2_dense"),
+    ("zero_side", "tsit5"),
+    ("zero_side", "forward_euler"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.

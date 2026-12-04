@@ -1,0 +1,169 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "zero_side",
+  "description": "Issue #136, D180: s and q are exactly 0 and stay 0. As written, s > 0 and 0 < s are false there and q >= 0 is true, so c' = 0, d' = 0.1 and e' = 0: c(10) = 1, d(10) = 2, e(10) = 1. s >= 0 is a cell of the site of s > 0 (spec/methods.md \u00a716.1), which starts on the side its first comparison, s > 0, takes at 0: f' = 0 and f(10) = 1 on an adaptive leaf, where as written it is 0.1."
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "s": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "a quantity that is exactly zero and stays zero"
+    },
+    "q": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "another one, compared with >="
+    },
+    "c": {
+     "type": "unknown",
+     "units": "1",
+     "default": 1.0,
+     "description": "what s > 0 decides"
+    },
+    "d": {
+     "type": "unknown",
+     "units": "1",
+     "default": 1.0,
+     "description": "what q >= 0 decides"
+    },
+    "e": {
+     "type": "unknown",
+     "units": "1",
+     "default": 1.0,
+     "description": "what 0 < s, the flipped form of s > 0, decides"
+    },
+    "f": {
+     "type": "unknown",
+     "units": "1",
+     "default": 1.0,
+     "description": "what s >= 0, a cell of the site of s > 0, decides"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "s"
+      ],
+      "wrt": "t"
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "q"
+      ],
+      "wrt": "t"
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "c"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": ">",
+        "args": [
+         "s",
+         0.0
+        ]
+       },
+       -0.1,
+       0.0
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "d"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": ">=",
+        "args": [
+         "q",
+         0.0
+        ]
+       },
+       0.1,
+       0.0
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "e"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         0.0,
+         "s"
+        ]
+       },
+       -0.1,
+       0.0
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "f"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": ">=",
+        "args": [
+         "s",
+         0.0
+        ]
+       },
+       0.1,
+       0.0
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 10
+  }
+ }
+}

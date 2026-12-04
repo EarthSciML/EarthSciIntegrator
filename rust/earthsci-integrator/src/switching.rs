@@ -65,6 +65,11 @@ pub struct Site {
     /// The same for `b OP a`.
     pub fkey: String,
     pub fnames: Vec<String>,
+    /// The side the comparison takes where `g = 0`, as written: −1 for
+    /// `a > b` and `a <= b` (false and true, as on the side `g < 0`), +1
+    /// for `a >= b` and `a < b` (spec/methods.md §16.3, D180). A site's is
+    /// that of its first comparison.
+    pub zero: i8,
 }
 
 impl Site {
@@ -82,6 +87,7 @@ impl Site {
         ext: Vec<usize>,
         shape: Vec<String>,
         elementwise: bool,
+        zero: i8,
         (ca, cb, cidx): (&Value, &Value, &[String]),
     ) -> Site {
         let (key, cnames) = cell_key(ca, cb, cidx);
@@ -98,6 +104,7 @@ impl Site {
             cnames,
             fkey,
             fnames,
+            zero,
         }
     }
 
@@ -511,7 +518,8 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
     let names = Names::new(doc);
     let mut out = Vec::new();
     type Ctx = Option<FaqCtx>;
-    fn site(a: &Value, b: &Value, ctx: &Ctx, names: &Names) -> Option<Site> {
+    fn site(op: &str, a: &Value, b: &Value, ctx: &Ctx, names: &Names) -> Option<Site> {
+        let zero = zero_side(op);
         if !(names.varies(a, &mut Vec::new()) || names.varies(b, &mut Vec::new())) {
             return None;
         }
@@ -525,6 +533,7 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
                 vec![],
                 vec![],
                 false,
+                zero,
                 (a, b, &[]),
             ));
         }
@@ -545,6 +554,7 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
                     keep.iter().map(|&j| ext[j]).collect(),
                     vec![],
                     false,
+                    zero,
                     (a, b, out),
                 ))
             }
@@ -574,6 +584,7 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
                     ext,
                     shape,
                     true,
+                    zero,
                     (&ia, &ib, &cn),
                 ))
             }
@@ -583,7 +594,7 @@ pub fn occurrences(doc: &Value, offsets: bool) -> Vec<(Vec<Seg>, Site)> {
         let Some(op) = c["op"].as_str() else { return };
         let args = c["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         if COMPARISONS.contains(&op) && args.len() == 2 {
-            if let Some(s) = site(&args[0], &args[1], ctx, names) {
+            if let Some(s) = site(op, &args[0], &args[1], ctx, names) {
                 out.push((path, s));
             }
         } else if matches!(op, "and" | "or" | "not") {
@@ -873,6 +884,17 @@ enum Reached {
     Slide,
 }
 
+/// The side the comparison `a OP b` takes where `g = a − b = 0`, as
+/// written (spec/methods.md §16.3, D180): −1 where it is the value it has
+/// on the side `g < 0` (`a > b` false, `a <= b` true), +1 otherwise.
+pub fn zero_side(op: &str) -> i8 {
+    if matches!(op, ">" | "<=") {
+        -1
+    } else {
+        1
+    }
+}
+
 /// The cube root of the machine epsilon, the relative size of the central
 /// differences of §16.4, as a literal so that both implementations use the
 /// same value.
@@ -907,6 +929,9 @@ pub struct Switched<'b, 'a, T: Scalar> {
     /// a Rosenbrock method, which needs the exact Jacobian and time
     /// derivative of the sliding field.
     can_slide: bool,
+    /// Per surface, the side its site's first comparison takes where its
+    /// switching function is 0, as written (§16.3, D180).
+    zero: Vec<i8>,
     scale: Cell<f64>,
     gbuf: RefCell<Vec<f64>>,
 }
@@ -923,6 +948,16 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         ks.dedup();
         let last = *ks.last()?;
         let n = ks.len();
+        let sides: HashMap<usize, i8> = b
+            .leaf
+            .ops
+            .iter()
+            .flat_map(|o| o.switch_zero_sides())
+            .collect();
+        let zero = ks
+            .iter()
+            .map(|k| sides.get(k).copied().unwrap_or(1))
+            .collect();
         Some(Switched {
             b,
             ks,
@@ -932,6 +967,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
                 sliding: Vec::new(),
             }),
             can_slide,
+            zero,
             scale: Cell::new(1.0),
             gbuf: RefCell::new(vec![0.0; last + 1]),
         })
@@ -1224,15 +1260,24 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The mode at the start of an invocation, at `(u, t)` (§16.3): each
-    /// surface on the side of the sign of its function; a surface on which
-    /// the state lies exactly is decided as a surface reached.
+    /// surface on the side of the sign of its function, and one on which
+    /// the state lies exactly on the side its comparison takes there as
+    /// written (D180); a surface on which the state lies exactly is then
+    /// decided as a surface reached, and keeps that side when neither
+    /// side's field moves its function.
     pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
         let g = self.g(u, p, t);
         {
             let mut mode = self.mode.borrow_mut();
             mode.sliding.clear();
             for (i, &x) in g.iter().enumerate() {
-                mode.side[i] = if x < 0.0 { -1 } else { 1 };
+                mode.side[i] = if x < 0.0 {
+                    -1
+                } else if x > 0.0 {
+                    1
+                } else {
+                    self.zero[i]
+                };
             }
         }
         for (i, &x) in g.iter().enumerate() {

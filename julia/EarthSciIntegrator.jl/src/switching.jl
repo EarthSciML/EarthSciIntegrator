@@ -38,7 +38,8 @@ its output order, with the first and last value of each one's range (`lo`,
 without indices), that shape and its extents; the extents are empty for a
 scalar site. `key` is the comparison per cell with its index names numbered
 in order of first appearance, `cnames` those names by number (§16.1); `fkey`
-and `fnames` are the same for `b OP a`.
+and `fnames` are the same for `b OP a`. `zero` is the side the comparison takes
+where `g = 0`, as written (§16.3, D180); a site's is its first comparison's.
 """
 struct Site
     a::Any
@@ -52,6 +53,7 @@ struct Site
     cnames::Vector{String}
     fkey::String
     fnames::Vector{String}
+    zero::Int8
 end
 
 # A canonical JSON text of `x`, object keys sorted, for comparing operands.
@@ -108,11 +110,18 @@ function _cell_key(x, y, idx::Vector{String})
 end
 
 # A comparison `a OP b` as a site with its keys (§16.1).
-function _make_site(a, b, idx, lo, ext, shape, elementwise, ca, cb, cidx)
+function _make_site(a, b, idx, lo, ext, shape, elementwise, zero, ca, cb, cidx)
     key, cnames = _cell_key(ca, cb, cidx)
     fkey, fnames = _cell_key(cb, ca, cidx)
-    return Site(a, b, idx, lo, ext, shape, elementwise, key, cnames, fkey, fnames)
+    return Site(a, b, idx, lo, ext, shape, elementwise, key, cnames, fkey, fnames, zero)
 end
+
+"""
+The side the comparison `a OP b` takes where `g = a - b = 0`, as written
+(spec/methods.md §16.3, D180): -1 where it is the value it has on the side
+`g < 0` (`a > b` false, `a <= b` true), +1 otherwise.
+"""
+zero_side(op) = op in (">", "<=") ? Int8(-1) : Int8(1)
 
 # The number of each of site `s`'s cell dimensions among its key's names
 # (`fnames` when `flipped`).
@@ -334,11 +343,12 @@ function _equations(doc)
     return out
 end
 
-function _site(n::_DocNames, a, b, ctx)
+function _site(n::_DocNames, op, a, b, ctx)
+    zero = zero_side(op)
     (_varies(n, a, String[]) || _varies(n, b, String[])) || return nothing
     none = String[]
     if _scalar(n, a, none, none) && _scalar(n, b, none, none)
-        return _make_site(a, b, none, Int[], Int[], none, false, a, b, none)
+        return _make_site(a, b, none, Int[], Int[], none, false, zero, a, b, none)
     end
     if ctx !== nothing
         out, lo, ext = ctx
@@ -346,7 +356,7 @@ function _site(n::_DocNames, a, b, ctx)
         # Its cells: the `faq`'s index names the operands read, in output order.
         _, read = _cell_key(a, b, out)
         keep = findall(in(read), out)
-        return _make_site(a, b, out[keep], lo[keep], ext[keep], none, false, a, b, out)
+        return _make_site(a, b, out[keep], lo[keep], ext[keep], none, false, zero, a, b, out)
     end
     oka, sa = _elementwise(n, a)
     okb, sb = _elementwise(n, b)
@@ -364,7 +374,7 @@ function _site(n::_DocNames, a, b, ctx)
     # Per cell: every array of the shape read at the cell's indices.
     cn = _cell_names(length(shape))
     return _make_site(
-        a, b, none, ones(Int, length(shape)), Int[n.sizes[x] for x in shape], copy(shape), true,
+        a, b, none, ones(Int, length(shape)), Int[n.sizes[x] for x in shape], copy(shape), true, zero,
         _indexed(a, n, shape, cn), _indexed(b, n, shape, cn), cn
     )
 end
@@ -390,7 +400,7 @@ function occurrences(doc; offsets::Bool = false)
         op isa AbstractString || return
         args = _args(c)
         if op in _COMPARISONS && length(args) == 2
-            s = _site(names, args[1], args[2], ctx)
+            s = _site(names, op, args[1], args[2], ctx)
             s === nothing || push!(out, (path, s))
         elseif op in ("and", "or", "not")
             for (j, x) in enumerate(args)
@@ -576,6 +586,13 @@ end
 """The plan-wide slots of an operator's switching surfaces, ascending (none by default)."""
 switches(::AbstractOperator) = Int[]
 switches(s::OperatorSum) = sort!(unique!(reduce(vcat, (switches(op) for op in s.ops); init = Int[])))
+"""
+Per switching surface of [`switches`](@ref), `K => side`: the side, -1 or +1,
+its site's first comparison takes where its switching function is 0, as
+written (spec/methods.md §16.3, D180). A surface not listed starts there on +1.
+"""
+switch_zero_sides(::AbstractOperator) = Pair{Int, Int8}[]
+switch_zero_sides(s::OperatorSum) = reduce(vcat, (switch_zero_sides(op) for op in s.ops); init = Pair{Int, Int8}[])
 """`out[K] = g_K(u, p, t)` for each slot `K` of the operator's switching surfaces (spec/methods.md §16.2)."""
 switching!(::AbstractOperator, out, u, p, t) = out
 function switching!(s::OperatorSum, out, u, p, t)
@@ -607,6 +624,7 @@ mutable struct SwitchState{O}
     np::Int
     mode::SwMode
     can_slide::Bool
+    zero::Vector{Int8}
     scale::Float64
     ops::O
 end
@@ -615,7 +633,9 @@ end
 function SwitchState(ops, nparams::Int, can_slide::Bool)
     ks = switches(ops)
     isempty(ks) && return nothing
-    return SwitchState(ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), Int[]), can_slide, 1.0, ops)
+    sides = Dict{Int, Int8}(switch_zero_sides(ops))
+    zero = Int8[get(sides, k, Int8(1)) for k in ks]
+    return SwitchState(ks, nparams, nparams + last(ks), SwMode(fill(Int8(1), length(ks)), Int[]), can_slide, zero, 1.0, ops)
 end
 
 """Part `ops` of a leaf's operators evaluated in the leaf's mode (§16.3); `s.ops` is the whole leaf."""
@@ -814,10 +834,16 @@ function _apply!(s::SwitchState, i::Int, r::Int, u, p, t)
     return
 end
 
-"""The mode at the start of an invocation, at `(u, t)` (§16.3)."""
+"""
+The mode at the start of an invocation, at `(u, t)` (§16.3): each surface on
+the side of the sign of its function, and one on which the state lies exactly
+on the side its comparison takes there as written (D180); a surface on which
+the state lies exactly is then decided as a surface reached, and keeps that
+side when neither side's field moves its function.
+"""
 function sw_start!(s::SwitchState, u, p, t)
     g = switching_values(s, u, p, t)
-    s.mode = SwMode(Int8[x < 0 ? -1 : 1 for x in g], Int[])
+    s.mode = SwMode(Int8[x < 0 ? -1 : x > 0 ? 1 : s.zero[i] for (i, x) in enumerate(g)], Int[])
     for (i, x) in enumerate(g)
         x == 0 && _apply!(s, i, _reached(s, s.mode, i, x, u, p, t), u, p, t)
     end
