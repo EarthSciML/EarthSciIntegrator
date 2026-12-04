@@ -186,7 +186,7 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
         else
             k1
         end
-        r1 = copyto!(stage_buffer(workspace, :k1, T, N), f0)
+        r1 = workspace === nothing ? copy(f0) : copyto!(stage_buffer(workspace, :k1, T, N), f0)
         ft === nothing || _addto!(r1, dtγ, ft)
         kk1 = scale_stage(stage_solve!(F, r1, workspace), σ, workspace)
         U2 = copyto!(stage_buffer(workspace, :stage, T, N), u)
@@ -195,8 +195,12 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
         f1 = fill!(stage_buffer(workspace, :f1, T, N), zero(T))
         rhs!(ctx.ops, f1, U2, p, t + h / 2)
         nf += 1
-        r2 = stage_buffer(workspace, :k2, T, N)
-        @. r2 = f1 - kk1
+        r2 = if workspace === nothing
+            f1 .- kk1
+        else
+            dest = stage_buffer(workspace, :k2, T, N)
+            @. dest = f1 - kk1
+        end
         kk2 = stage_solve!(F, r2, workspace)
         @inbounds for j in eachindex(kk2)
             kk2[j] = kk2[j] * σ + kk1[j]
@@ -248,6 +252,27 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     return (; singular = false, violation, nf, J, ft, F, U, fv, k, u1)
 end
 
+# Dispatch on the stage data before doing the per-element error arithmetic.
+function rosenbrock23_error_norm(m, st, f2, u, h, tol, workspace)
+    kk1, kk2 = st.k
+    f0, f1 = st.fv
+    c32 = m.c32
+    r3 = stage_buffer(workspace, :error, eltype(f2), length(f2))
+    @inbounds for j in eachindex(r3)
+        r3[j] = (f2[j] - c32 * (kk2[j] - f1[j])) - 2 * (kk1[j] - f0[j])
+    end
+    # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
+    # second order when f depends on t (spec/methods.md §4.3, D62).
+    st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
+    kk3 = scale_stage(stage_solve!(st.F, r3, workspace), inv(h * m.d[1]), workspace)
+    dto6 = h / 6
+    e = workspace === nothing ? similar(f2) : kk3
+    @inbounds for j in eachindex(e)
+        e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
+    end
+    return estimate_norm(e, u, st.u1, tol)
+end
+
 """
     rosenbrock_step(m, ctx, u, p, t, h, k1, adaptive, tol; tk1, estimate = adaptive) -> StepResult
 
@@ -273,25 +298,7 @@ function rosenbrock_step(
         rhs!(ctx.ops, f2, u1, p, t + h)
         nf += 1
         fsal = f2
-        if estimate
-            kk1, kk2 = st.k
-            f0, f1 = st.fv
-            c32 = m.c32
-            r3 = stage_buffer(workspace, :error, eltype(f2), length(f2))
-            @inbounds for j in eachindex(r3)
-                r3[j] = (f2[j] - c32 * (kk2[j] - f1[j])) - 2 * (kk1[j] - f0[j])
-            end
-            # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
-            # second order when f depends on t (spec/methods.md §4.3, D62).
-            st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
-            kk3 = scale_stage(stage_solve!(st.F, r3, workspace), inv(h * m.d[1]), workspace)
-            dto6 = h / 6
-            e = workspace === nothing ? similar(f2) : kk3
-            @inbounds for j in eachindex(e)
-                e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
-            end
-            E = estimate_norm(e, u, u1, tol)
-        end
+        estimate && (E = rosenbrock23_error_norm(m, st, f2, u, h, tol, workspace))
     elseif estimate
         m.tab.error_estimate === :embedded ||
             throw(ConfigError("method $(m.tab.name) has no error estimate; give the leaf a dt (D52)"))

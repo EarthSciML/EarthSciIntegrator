@@ -47,6 +47,24 @@ using LinearAlgebra: I
         @test (@allocated step()) < 6 * sizeof(u) + 16384
     end
 
+    @testset "allocating Rosenbrock23 stages preserve promoted residuals" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rosenbrock23"])
+        op = E.Photochemistry(2)
+        ctx = E.RosenbrockContext(op, LinsolveSpec(:block_lu, true), E.structure(op), true, Int[])
+        u = Float32[10, 11, 5, 6, 40, 42]
+        p = Float32.(toy_problem("toy:photostationary_cells").p)
+        fsal = fill(1 / 3, length(u))
+        h = 0.5
+        st = E.rosenbrock_stages(m, ctx, u, p, 130.0, h, fsal)
+        dtγ = h * m.d[1]
+        σ = inv(dtγ)
+        k1 = lu_solve(st.F, fsal .+ dtγ .* st.ft) .* σ
+        k2 = lu_solve(st.F, st.fv[2] .- k1) .* σ .+ k1
+        @test st.k[1] == k1
+        @test st.k[2] == k2
+    end
+
     @testset "dense LU against LinearAlgebra" begin
         N = 7
         A = randn(rng, N, N)
