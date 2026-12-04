@@ -2477,3 +2477,151 @@ fn planned_scalar_last_refusals() {
         }
     }
 }
+
+/// D183: a model whose slow operator forces the fast state `p` by
+/// `m(q) h` and whose `finish_last` operator takes `Δ m(q*) h` back out
+/// after the last stage's substeps, `q*` the last stage's predictor: WRF's
+/// `rk_addtend_dry` forcing by the previous step's diabatic heating and
+/// `small_step_finish`'s removal of it on `rk_step == rk_order`.
+fn planned_finish_case(dir: &std::path::Path, finish: bool) -> std::path::PathBuf {
+    let (w, c, k, g, a, c0, h) = (3.0, 0.7, 0.4, 0.25, 0.3, 1.5, 0.8);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let mass = mul(json!(c0), add(json!(1.0), mul(json!(a), json!("S.q"))));
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-finish"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[{"lhs":dx("u"),"rhs":mul(json!(-w), json!("Fp.p"))}]},
+            "Fp":{"variables":{"p":var(0.5),"pt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":json!("pt")},
+                {"lhs":"pt","rhs":sub(add(json!("A.g"), json!("H.f")), json!("Rm.f"))}]},
+            "A":{"variables":{"g":{"type":"unknown"}},"equations":[
+                {"lhs":"g","rhs":sub(mul(json!(w), json!("Fu.u")), mul(json!(c), json!("Fp.p")))}]},
+            "H":{"variables":{"f":{"type":"unknown"}},"equations":[{"lhs":"f","rhs":mul(mass.clone(), json!(h))}]},
+            "Rm":{"variables":{"f":{"type":"unknown"}},"equations":[{"lhs":"f","rhs":mul(mass, json!(h))}]},
+            "S":{"variables":{"q":var(2.0)},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("q")), mul(json!(g), json!("Fp.p")))}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":["s","heat"],"fast":["fu","fp"],"alg":"WRF_RK3","substeps":ns,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    if finish {
+        body["finish_last"] = json!(["remove"]);
+    } else {
+        body["frozen"] = json!(["remove"]);
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"A"}},
+                     "s":{"select":{"components":"S"}},"heat":{"select":{"components":"H"}},
+                     "remove":{"select":{"components":"Rm"}}},
+        "schedule":{"split_explicit":body},
+        "inline":["Fp"],
+        "step":{"dt":dt}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// Where [`finish_scheme`] takes the removal's mass.
+#[derive(Clone, Copy, PartialEq)]
+enum RemoveAt {
+    /// D183: at the last stage's predictor, once, after its substeps.
+    LastPredictor,
+    /// At the step's end state (a map after the node).
+    StepEnd,
+    /// Not removed.
+    None,
+}
+
+fn finish_scheme(at: RemoveAt) -> (f64, f64, f64) {
+    let (w, c, k, g, a, c0, h) = (3.0, 0.7, 0.4, 0.25, 0.3, 1.5, 0.8);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let m = |q: f64| c0 * (1.0 + a * q) * h;
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 2.0f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        let stages = [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ];
+        for (si, (dk, mk, tau)) in stages.into_iter().enumerate() {
+            let rq = -k * qs + g * ps;
+            let rp = m(qs);
+            let (mut uu, mut pp) = (un, pn);
+            for _ in 0..mk {
+                uu += tau * (-w * pp);
+                pp = (pp + tau * (w * uu - (1.0 - th) * c * pp + rp)) / (1.0 + th * tau * c);
+            }
+            if si == 2 && at == RemoveAt::LastPredictor {
+                pp -= dk * m(qs);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * rq;
+        }
+        if at == RemoveAt::StepEnd {
+            ps -= dt * m(qs);
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+#[test]
+fn planned_finish_last() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_last");
+    let input = planned_finish_case(&dir, true);
+    let (pj, got) = run_planned(&input);
+    assert_eq!(
+        pj["schedule"]["split_explicit"]["finish_last"],
+        json!(["remove"]),
+        "{}",
+        pj["schedule"]
+    );
+    let want = finish_scheme(RemoveAt::LastPredictor);
+    let worst = worst_of(&got, want);
+    let end = finish_scheme(RemoveAt::StepEnd);
+    let none = finish_scheme(RemoveAt::None);
+    let (d_end, d_none) = ((end.1 - want.1).abs(), (none.1 - want.1).abs());
+    eprintln!("planned finish_last: max rel diff {worst:e}; the mass at the step's end moves p by {d_end:e}, no removal by {d_none:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_end > 1e-6, "{d_end:e}");
+    assert!(d_none > 1e-3, "{d_none:e}");
+}
+
+#[test]
+fn planned_finish_last_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_refusals");
+    let input = planned_finish_case(&dir, true);
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    // Named both slow and finish_last.
+    rc["schedule"]["split_explicit"]["finish_last"] = json!(["heat"]);
+    rc["schedule"]["split_explicit"]["frozen"] = json!(["remove"]);
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+        panic!("finish_last naming a slow operator is refused");
+    };
+    let err = e.to_string();
+    assert!(
+        err.contains("split_explicit_invalid") && err.contains("finish_last"),
+        "{err}"
+    );
+}

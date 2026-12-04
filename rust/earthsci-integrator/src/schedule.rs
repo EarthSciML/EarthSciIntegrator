@@ -1422,6 +1422,45 @@ fn build_split<T: Scalar>(
             )));
         }
     }
+    // D183: the last stage's finishing operators, which may write fast
+    // states: their increment is added once, after the substeps.
+    let finish_last = if se.finish_last.is_empty() {
+        None
+    } else {
+        for name in &se.finish_last {
+            let part = if se.slow.contains(name) {
+                "slow"
+            } else if se.fast.contains(name) {
+                "fast"
+            } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+                "scalar"
+            } else {
+                continue;
+            };
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both finish_last and {part}"
+            )));
+        }
+        let v = json!({"leaf": se.finish_last, "alg": "ForwardEuler", "dt": "step"});
+        Some(build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.finish_last"),
+            pb,
+            needs,
+        )?)
+    };
+    if let Some(fl) = &finish_last {
+        if let Some(op) = fl
+            .ops
+            .iter()
+            .find(|op| !op.averaged().is_empty() || !op.started().is_empty() || op.holds())
+        {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: finish_last operator {:?} has held inputs; it is evaluated at the last stage's predictor and holds nothing",
+                op.name()
+            )));
+        }
+    }
     let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
     for (key, verb, when, expected, actual) in [
         (
@@ -1488,6 +1527,7 @@ fn build_split<T: Scalar>(
         fast,
         scalar,
         scalar_last,
+        finish_last,
         scalar_binds,
         slow_only,
         substeps: se.substeps,

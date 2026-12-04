@@ -389,6 +389,7 @@
             "fast": {"$ref": "#/$defs/operatorRefs"},
             "scalar": {"$ref": "#/$defs/operatorRefs"},
             "scalar_last": {"$ref": "#/$defs/operatorRefs"},
+            "finish_last": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {

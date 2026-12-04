@@ -846,6 +846,31 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             }
         }
     }
+    // D183: a last-stage finishing operator is none of the node's other
+    // parts. It may write fast states: its increment is added once, after
+    // the last stage's substeps (WRF's small_step_finish).
+    let finish_ptr = ptr(&at, "finish_last");
+    let scalars: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| in_part(p, &scalar_ptr) || in_part(p, &last_ptr))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
+        let other = if slow.contains(o.as_str()) {
+            "slow"
+        } else if fast.contains(o.as_str()) {
+            "fast"
+        } else if scalars.contains(o.as_str()) {
+            "scalar"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            p.clone(),
+            format!("{o} is both finish_last and {other} (spec/run-config.md §4.11)"),
+        ));
+    }
     // D181: the last-stage scalar operators replace the scalar ones on the
     // step's last stage, so they write exactly the states those write.
     let writes_of = |part: &str| -> BTreeSet<String> {
@@ -909,8 +934,11 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return (names(b.get("slow")) || names(b.get("scalar")) || names(b.get("scalar_last")))
-            .then_some(RhsOnly);
+        return (names(b.get("slow"))
+            || names(b.get("scalar"))
+            || names(b.get("scalar_last"))
+            || names(b.get("finish_last")))
+        .then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
@@ -939,7 +967,7 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
         return out;
     };
     let body = n.key_ptr("split_explicit");
-    for part in ["slow", "fast", "scalar", "scalar_last"] {
+    for part in ["slow", "fast", "scalar", "scalar_last", "finish_last"] {
         let at = ptr(&body, part);
         match b.get(part) {
             Some(Value::String(s)) => out.push((s.clone(), at)),
@@ -2000,7 +2028,7 @@ pub fn write(
             let at = n.key_ptr("split_explicit");
             let b = &n.value["split_explicit"];
             let mut body = Map::new();
-            for part in ["slow", "fast", "scalar", "scalar_last"] {
+            for part in ["slow", "fast", "scalar", "scalar_last", "finish_last"] {
                 let names: Vec<Value> = split_ops(n)
                     .into_iter()
                     .filter(|(_, p)| in_part(p, &ptr(&at, part)))
@@ -2008,7 +2036,8 @@ pub fn write(
                     .collect();
                 // D178, D181: `scalar` and `scalar_last` only when the node
                 // has such operators.
-                if !part.starts_with("scalar") || !names.is_empty() {
+                // D183: `finish_last` likewise.
+                if !(part.starts_with("scalar") || part == "finish_last") || !names.is_empty() {
                     body.insert(part.into(), Value::Array(names));
                 }
             }

@@ -38,6 +38,12 @@
 //! A scalar operator's step-start inputs (D181) are taken once, at `y^n`.
 //! A scalar operator's `bind_dt` parameters are set to the stage's `Δ_k`
 //! (`leaf`, `node`) or to the macro step (`macro`).
+//!
+//! The `finish_last` operators (D183) are evaluated once, at the last
+//! stage's predictor, and their increment `Δ F(y*)` is added after that
+//! stage's substeps, to fast states too: WRF's `small_step_finish` takes the
+//! previous step's diabatic heating back out of θ there, with the column
+//! mass of the last stage's start.
 
 use crate::forcing::{
     AverageScope, CarryScope, StageHoldScope, StartScope, StepHolds, StepScope, StepSpan,
@@ -64,6 +70,11 @@ pub struct SplitSpec<T: Scalar> {
     /// The scalar operators evaluated in place of `scalar` on the step's
     /// last stage (D181): they write the same states.
     pub scalar_last: Option<LeafSpec<T>>,
+    /// The operators evaluated once at the last stage's predictor, their
+    /// increment over the stage, `Δ F(y*)`, added after its substeps and
+    /// scalar update (D183), as WRF's `small_step_finish` removes the
+    /// previous step's diabatic heating on `rk_step == rk_order`.
+    pub finish_last: Option<LeafSpec<T>>,
     /// Parameter bindings for each scalar operator.
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// The model DOFs that the slow, frozen or scalar operators write and
@@ -368,6 +379,27 @@ impl<T: Scalar> SplitSpec<T> {
                         "split_explicit {}: nonfinite slow state at DOF {j} in the stage from t = {tk}",
                         self.id
                     )));
+                }
+            }
+            // D183: on the last stage, the finishing operators at the
+            // stage's predictor y*, their increment Δ_k F added once.
+            if k + 1 == all_stages.len() {
+                if let Some(fl) = &self.finish_last {
+                    let b = fl.bound(&ystar);
+                    b.set_step(tk, dk);
+                    let x = fl.gather(&ystar);
+                    let mut rs = vec![T::zero(); x.len()];
+                    b.rhs(&mut rs, &x, cx.p, tk);
+                    calls += 1;
+                    for (i, &j) in fl.dofs.iter().enumerate() {
+                        y[j] += T::from_f64(dk) * rs[i];
+                        if !y[j].is_finite() {
+                            return Err(Error::Run(format!(
+                                "split_explicit {}: nonfinite state at DOF {j} after the last stage's finishing operators",
+                                self.id
+                            )));
+                        }
+                    }
                 }
             }
             ystar = y;

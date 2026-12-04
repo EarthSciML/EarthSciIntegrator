@@ -1511,9 +1511,9 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     // A split_explicit node's body holds its slow and fast
                     // operators (D175), its scalar ones (D178) and its
                     // last stage's (D181).
-                    "leaf" | "coupled" | "slow" | "fast" | "scalar" | "scalar_last" => {
-                        Some(Role::Term)
-                    }
+                    // And its last stage's finishing operators (D183).
+                    "leaf" | "coupled" | "slow" | "fast" | "scalar" | "scalar_last"
+                    | "finish_last" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     "frozen" | "bind_dt" | "scalar_bind_dt" => continue,
