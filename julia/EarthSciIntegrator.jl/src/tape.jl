@@ -247,7 +247,13 @@ end
 
 save_checkpoint!(checkpoints, ::Nothing, cp) = push!(checkpoints, cp)
 function save_checkpoint!(checkpoints::FileCheckpoints, io::IO, cp)
+    # Serialize first so a single write reports how much of the record reached the stream.
+    buffer = IOBuffer()
+    serialize(buffer, cp)
+    record = take!(buffer)
     pos = position(io)
-    serialize(io, cp)
+    written = write(io, record)
+    written == length(record) || error("short write to checkpoint file $(checkpoints.path): wrote $written of $(length(record)) bytes")
+    flush(io)
     return push!(checkpoints.offsets, pos)
 end

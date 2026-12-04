@@ -350,8 +350,12 @@ end
     run = forward!(build_case(c))
     original = run.checkpoints
     mktempdir() do dir
-        forward!(run; checkpoint_dir = dir)
+        cd(dir) do
+            mkpath("checkpoints")
+            forward!(run; checkpoint_dir = "checkpoints")
+        end
         saved = run.checkpoints
+        @test dirname(saved.path) == joinpath(realpath(dir), "checkpoints")
         @test length(saved) == length(original) > 1
         @test [cp.u for cp in saved] == [cp.u for cp in original]
         @test_throws BoundsError saved[0]
@@ -361,5 +365,19 @@ end
         forward!(run)
         @test run.checkpoints isa Vector
         @test saved[end].u == run.u
+
+        # A failed attempt on an already successful run must clear its success status.
+        @test_throws Union{SystemError, Base.IOError} forward!(run; checkpoint_dir = joinpath(dir, "missing"))
+        @test run.retcode == "Failure"
+        @test !isempty(run.failure)
+        forward!(run; checkpoint_dir = dir)
+        @test run.retcode == "Success"
+        @test isempty(run.failure)
+
+        # A short write must never create a readable entry in the index.
+        short = IOBuffer(; maxsize = 1)
+        index = EarthSciIntegrator.FileCheckpoints(saved.path, Int64[])
+        @test_throws "short write to checkpoint file" EarthSciIntegrator.save_checkpoint!(index, short, first(original))
+        @test isempty(index)
     end
 end

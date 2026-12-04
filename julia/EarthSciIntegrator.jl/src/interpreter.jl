@@ -824,7 +824,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
 end
 
 """
-    forward!(run) -> run
+    forward!(run; checkpoint_dir=nothing) -> run
 
 Run the schedule forward over the case's interval with every leaf's
 controller on, recording the tape, a checkpoint at every macro-step boundary,
@@ -835,14 +835,21 @@ Pass `checkpoint_dir` to keep the complete checkpoints in a unique temporary
 file in that directory. Indexed reads and replay load one checkpoint at a time.
 The directory must exist and remain available while using the run. Julia
 removes the temporary file on normal process exit. Each solve uses a new file.
+An error writing the file throws and marks the run unsuccessful.
 """
 function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = nothing)
     checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
-    path, io = mktemp(checkpoint_dir)
-    try
-        return _forward!(run, FileCheckpoints(path, Int64[]), io)
-    finally
-        close(io)
+    return try
+        path, io = mktemp(abspath(checkpoint_dir))
+        try
+            return _forward!(run, FileCheckpoints(path, Int64[]), io)
+        finally
+            close(io)
+        end
+    catch err
+        run.retcode = "Failure"
+        run.failure = sprint(showerror, err)
+        rethrow()
     end
 end
 
@@ -916,6 +923,7 @@ function _forward!(run::Run, checkpoints, io)
         K = length(run.bounds) - 1
         save_checkpoint!(checkpoints, io, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
         run.retcode = "Success"
+        run.failure = ""
     catch e
         e isa RunFailure || rethrow()
         run.retcode = e.retcode
