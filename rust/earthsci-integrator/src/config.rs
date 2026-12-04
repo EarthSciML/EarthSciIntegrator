@@ -30,8 +30,6 @@ pub struct RunConfig {
     pub adjoint: Option<Adjoint>,
     #[serde(default)]
     pub output: Option<Value>,
-    #[serde(skip)]
-    pub(crate) planned_output: Option<earthsci_integrator_planner::output::Output>,
     #[serde(default)]
     pub restart: Option<Value>,
 }

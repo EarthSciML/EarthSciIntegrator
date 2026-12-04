@@ -1176,7 +1176,7 @@ fn eps(x: f64) -> f64 {
 }
 
 /// `λ(a, b)` of spec/plan.md §7.3: `|a − b| ≤ 100 ε(max(|a|, |b|))`.
-fn lands(a: f64, b: f64) -> bool {
+pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * eps(a.abs().max(b.abs()))
 }
 

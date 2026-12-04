@@ -445,7 +445,7 @@ pub struct LeafCall<'a> {
 }
 
 /// Observe a model state immediately after an accepted interior stop.
-pub(crate) type StopSample<'a, T> = dyn FnMut(f64, &[T]) -> Result<(), Error> + 'a;
+pub(crate) type StopSample<'a, T> = dyn FnMut(f64, &[T]) -> Result<(), Error> + Send + 'a;
 
 /// What one invocation did.
 #[derive(Debug, Clone)]
@@ -1022,10 +1022,20 @@ impl<T: Scalar> LeafSpec<T> {
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
     ) -> Result<LeafOutcome<T>, Error> {
+        self.invoke_sampled(u, persist, call, None)
+    }
+
+    pub(crate) fn invoke_sampled(
+        &self,
+        u: &mut [T],
+        persist: &mut LeafPersist,
+        call: &LeafCall<'_>,
+        sample: Option<&mut StopSample<'_, T>>,
+    ) -> Result<LeafOutcome<T>, Error> {
         if let Some(plan) = &self.scope {
-            return crate::scope::invoke(self, plan, u, persist, call);
+            return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
-        self.invoke_global(u, persist, call, None)
+        self.invoke_global_sampled(u, persist, call, None, sample)
     }
 
     /// Invokes a global leaf, optionally adding its split-explicit stage's

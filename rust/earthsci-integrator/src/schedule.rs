@@ -2147,17 +2147,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
                 };
-                let out = if is_root && leaf.scope.is_none() && self.sample.is_some() {
-                    leaf.invoke_global_sampled(
-                        u,
-                        &mut self.persist[*idx],
-                        &call,
-                        None,
-                        self.sample.as_deref_mut(),
-                    )?
+                let sample = if is_root {
+                    self.sample.as_deref_mut()
                 } else {
-                    leaf.invoke(u, &mut self.persist[*idx], &call)?
+                    None
                 };
+                let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
                 self.rhs_calls += out.rhs_calls;
                 self.integral += out.integral;
                 self.stop_states.extend(out.stop_states.iter().cloned());
@@ -2591,13 +2586,27 @@ impl<T: Scalar> RunSpec<T> {
         for (k, v) in [
             ("partition", &rc.partition),
             ("precision", &rc.precision),
-            ("output", &rc.output),
             ("restart", &rc.restart),
         ] {
             if v.is_some() {
                 return Err(Error::Unimplemented(format!("run config key {k:?} at M1")));
             }
         }
+        // The filesystem plan loader puts the resolved wire format in the
+        // existing output slot. Raw run-config sinks still need planning.
+        let mut planned_output: Option<earthsci_integrator_planner::output::Output> =
+            match &rc.output {
+                Some(o) if o.get("time_units").is_some() => Some(
+                    serde_json::from_value(o.clone())
+                        .map_err(|e| Error::Config(format!("plan output: {e}")))?,
+                ),
+                Some(_) => {
+                    return Err(Error::Unimplemented(
+                        "run config key \"output\" at M1".into(),
+                    ))
+                }
+                None => None,
+            };
         let step = rc.step.clone().unwrap_or_default();
         // spec/run-config.md §5 (D132): limits, the resolution (which also
         // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
@@ -2672,8 +2681,7 @@ impl<T: Scalar> RunSpec<T> {
         // [t0, t_f] is refused (run-config §7.3).
         let mut out_times: Vec<f64> = match saveat {
             Some(s) => s.to_vec(),
-            None => rc
-                .planned_output
+            None => planned_output
                 .as_ref()
                 .map_or_else(|| vec![tspan.1], |o| o.times.clone()),
         };
@@ -2774,7 +2782,9 @@ impl<T: Scalar> RunSpec<T> {
             let times = match f.over.as_str() {
                 "final" => vec![tspan.1],
                 // A point term at each output time after t0 (run-config §7.2).
-                "saveat" => out_times.clone(),
+                "saveat" => planned_output
+                    .as_ref()
+                    .map_or_else(|| out_times.clone(), |o| o.times.clone()),
                 // The integral term: an auxiliary state q' = ψ(u), q(t0) = 0,
                 // integrated by the last leaf of the macro-step schedule or
                 // by `integrate_in` (spec/adjoint.md §2.1, D26, D39). At M1
@@ -2856,19 +2866,6 @@ impl<T: Scalar> RunSpec<T> {
         extra.dedup();
         let mut stop_times = out_times.clone();
         stop_times.extend(&extra);
-        if let Some(output) = &rc.planned_output {
-            stop_times.push(tspan.1);
-            stop_times.sort_by(f64::total_cmp);
-            for time in output.sinks.iter().flat_map(|s| s.times.iter().copied()) {
-                let i = stop_times.partition_point(|&t| t < time);
-                if !stop_times[i.saturating_sub(1)..(i + 1).min(stop_times.len())]
-                    .iter()
-                    .any(|&t| crate::output::lands(t, time))
-                {
-                    stop_times.insert(i, time);
-                }
-            }
-        }
         stop_times.sort_by(f64::total_cmp);
         stop_times.dedup();
         let mut tstops = stop_times.clone();
@@ -2892,43 +2889,55 @@ impl<T: Scalar> RunSpec<T> {
             tstops.sort_by(f64::total_cmp);
             tstops.dedup();
         }
-        let mut limit_stops = Vec::new();
-        let (bounds, reasons) = if limits.is_some() {
-            limit_stops = tstops.clone();
-            limit_stops.push(tspan.1);
+        if limits.is_some() {
+            tstops.push(tspan.1);
             // Under limits the firing times of `every` nodes are tstops
             // (spec/run-config.md §4.9, §5).
             for (period, phase) in every_nodes(&schedule.root) {
                 let mut tau = next_firing(period, phase, tspan.0);
                 while tau <= tspan.1 {
                     if tau > tspan.0 {
-                        limit_stops.push(tau);
+                        tstops.push(tau);
                     }
                     tau = next_firing(period, phase, f64::from_bits(tau.to_bits() + 1));
                 }
             }
+        }
+        let root_substeps = match schedule.root {
+            SNode::Leaf { idx, .. } => matches!(
+                schedule.leaves[idx].dt_mode,
+                DtMode::Adaptive | DtMode::Fixed(_)
+            ),
+            _ => false,
+        };
+        let can_add_stops = limits.is_some() || root_substeps;
+        if let Some(output) = planned_output.as_mut().filter(|_| can_add_stops) {
+            tstops.push(tspan.1);
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+            crate::output::merge_stops(&mut tstops, output, true)?;
+        }
+        let mut limit_stops = Vec::new();
+        let (bounds, reasons) = if limits.is_some() {
+            limit_stops = tstops;
             limit_stops.sort_by(f64::total_cmp);
             limit_stops.dedup();
             (vec![tspan.0], vec![])
         } else {
             macro_bounds(tspan.0, tspan.1, macro_dt, &tstops)
         };
+        if let Some(output) = &mut planned_output {
+            if !can_add_stops {
+                crate::output::merge_stops(&mut bounds[1..].to_vec(), output, false)?;
+            }
+            stop_times.extend(output.sinks.iter().flat_map(|s| s.times.iter().copied()));
+            stop_times.sort_by(f64::total_cmp);
+            stop_times.dedup();
+        }
         let is_bound = |x: f64| bounds.binary_search_by(|b| b.total_cmp(&x)).is_ok();
-        for &x in stop_times.iter().filter(|_| limits.is_none()) {
-            // Output times are tstops: macro-step boundaries under a fixed
-            // step.dt (run-config §8 rule 9), or stops inside the interval of a
-            // root leaf that substeps (spec/methods.md §10). A "step" or
-            // "accumulated" leaf takes exactly one step of the node's Δ
-            // (run-config §4.2), so it cannot land on one.
-            if !is_bound(x) {
-                let substeps = match schedule.root {
-                    SNode::Leaf { idx, .. } => matches!(
-                        schedule.leaves[idx].dt_mode,
-                        DtMode::Adaptive | DtMode::Fixed(_)
-                    ),
-                    _ => false,
-                };
-                if !substeps {
+        if limits.is_none() && !root_substeps {
+            for &x in &stop_times {
+                if !is_bound(x) {
                     return Err(Error::Config(format!(
                         "tstop {x} is not a multiple of step.dt = {macro_dt}, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"
                     )));
@@ -2950,7 +2959,7 @@ impl<T: Scalar> RunSpec<T> {
             tspan,
             macro_dt,
             output_times: out_times,
-            planned_output: rc.planned_output.clone(),
+            planned_output,
             stop_times,
             refresh_times: extra,
             bounds,
@@ -3386,12 +3395,9 @@ impl<T: Scalar> RunSpec<T> {
                         .binary_search_by(|x| x.total_cmp(t))
                         .is_ok()
                         || self.planned_output.as_ref().is_some_and(|o| {
-                            o.sinks.iter().any(|s| {
-                                let i = s.times.partition_point(|&x| x < *t);
-                                s.times[i.saturating_sub(1)..(i + 1).min(s.times.len())]
-                                    .iter()
-                                    .any(|&x| crate::output::lands(x, *t))
-                            })
+                            o.sinks
+                                .iter()
+                                .any(|s| s.times.binary_search_by(|x| x.total_cmp(t)).is_ok())
                         })
                 })
                 .collect(),

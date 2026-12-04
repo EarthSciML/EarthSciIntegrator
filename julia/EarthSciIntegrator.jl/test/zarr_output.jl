@@ -121,3 +121,68 @@ end
         @test_throws "not committed" EarthSciIO.read_record(joinpath(store, "grids/sea"), "Sea.height", 2)
     end
 end
+
+
+@testset "Planned Zarr stops and adjoint" begin
+    for case in (:shared_stop, :fine_cadence, :scoped, :adjoint)
+        @testset "$case" begin
+            mktempdir() do dir
+                for name in ("model.esm", "zarr.run.json")
+                    cp(joinpath(ZARR_FIXTURE, name), joinpath(dir, name))
+                end
+                rc = joinpath(dir, "zarr.run.json")
+                config = zarr_json(rc)
+                step, schedule, output = (config[k] for k in ("step", "schedule", "output"))
+                resize!(output["sinks"], 1)
+                sink = only(output["sinks"])
+                if case === :shared_stop
+                    schedule["dt"] = "step"
+                    step["dt"] = step["hit_multiples"] = 0.1
+                    pop!(output, "saveat")
+                    sink["saveat"] = nextfloat(0.1)
+                elseif case === :fine_cadence
+                    t0, d = 2.0^20, 2.0^-26
+                    config["time"] = Dict("start" => t0, "end" => t0 + 8d)
+                    step["dt"] = 8d
+                    pop!(output, "saveat")
+                    sink["saveat"] = d
+                elseif case === :scoped
+                    model = joinpath(dir, "model.esm")
+                    air_model = zarr_json(model)
+                    delete!(air_model["models"], "Sea")
+                    air_model["models"]["Air"]["equations"][2]["rhs"] = Dict("op" => "*", "args" => [-0.125, "tracer"])
+                    open(io -> EarthSciIntegrator.JSON.print(io, air_model), model, "w")
+                    config["operators"]["trend"]["select"]["components"] = ["Air"]
+                    schedule["control"] = Dict("dt_scope" => "cell")
+                else
+                    step["dt"] = 0.1
+                    config["adjoint"] = Dict("functional" => Dict("sum" => "Air.T", "over" => "saveat"), "wrt" => ["u0"])
+                end
+                open(io -> EarthSciIntegrator.JSON.print(io, config), rc, "w")
+                if case === :fine_cadence
+                    @test_throws "landing tolerance" EarthSciIntegrator.plan(rc)
+                    @test !ispath(joinpath(dir, "results.zarr"))
+                    return
+                end
+                p = joinpath(dir, "plan")
+                EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(rc), p)
+                run, _ = EarthSciIntegrator.build_plan_run(p; saveat = case === :adjoint ? [0.3] : nothing)
+                EarthSciIntegrator.forward!(run)
+                @test run.retcode == "Success"
+                air = joinpath(dir, "results.zarr", "grids", "air")
+                @test zarr_prefix(air) == 4
+                @test only(EarthSciIO.read_record(air, "time", 1)) == 0.1
+                if case === :scoped
+                    decoded = vec(permutedims(EarthSciIO.read_record(air, "Air.T", 1)))
+                    expected = zarr_json(ZARR_FIXTURE, "expected.json")["records"]["grids/air"]
+                    @test decoded ≈ expected["base"] .+ 0.1 .* expected["rate"]
+                elseif case === :adjoint
+                    @test first.(run.outputs) == [0.0, 0.3]
+                    J, λ, _ = EarthSciIntegrator.gradient(run)
+                    @test J ≈ 1938.6
+                    @test all(==(3.0), λ[EarthSciIntegrator.variable_dofs(run.prob, "Air.T")])
+                end
+            end
+        end
+    end
+end

@@ -58,7 +58,7 @@ fn main() {
     let t0 = Instant::now();
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {

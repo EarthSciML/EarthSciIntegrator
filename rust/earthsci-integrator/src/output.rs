@@ -8,6 +8,45 @@ pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()))
 }
 
+/// Assign each sink record to an existing stop when it lands within tolerance.
+pub(crate) fn merge_stops(
+    stops: &mut Vec<f64>,
+    output: &mut Output,
+    allow_interior: bool,
+) -> Result<(), Error> {
+    for sink in &mut output.sinks {
+        let mut previous = None;
+        for time in &mut sink.times {
+            let i = stops.partition_point(|&t| t < *time);
+            let nearby = &stops[i.saturating_sub(1)..(i + 1).min(stops.len())];
+            if let Some(&stop) = nearby
+                .iter()
+                .filter(|&&t| lands(t, *time))
+                .min_by(|&&a, &&b| (a - *time).abs().total_cmp(&(b - *time).abs()))
+            {
+                *time = stop;
+            } else if allow_interior {
+                stops.insert(i, *time);
+            } else {
+                return Err(Error::Config(format!(
+                    "sink {} group {:?}: t={time} cannot land on a fixed macro-step boundary",
+                    sink.path.display(),
+                    sink.group
+                )));
+            }
+            if previous.is_some_and(|p| p >= *time) {
+                return Err(Error::Config(format!(
+                    "sink {} group {:?}: successive records share a stop at t={time}",
+                    sink.path.display(),
+                    sink.group
+                )));
+            }
+            previous = Some(*time);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(
     output: &Output,
     tspan: (f64, f64),
@@ -29,6 +68,11 @@ pub(crate) fn validate(
         {
             return Err(bad(
                 "expected an absolute local path, a valid group, times and variables",
+            ));
+        }
+        if s.times.windows(2).any(|w| lands(w[0], w[1])) {
+            return Err(bad(
+                "successive sink times fall within the same landing tolerance",
             ));
         }
         let mut nodes = BTreeSet::from(["time".to_string()]);
@@ -312,7 +356,7 @@ mod filesystem {
                         .sink
                         .times
                         .get(s.committed - 1)
-                        .is_some_and(|&t| lands(time, t))
+                        .is_some_and(|&t| time == t)
                 {
                     continue;
                 }

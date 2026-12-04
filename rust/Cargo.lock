@@ -726,6 +726,7 @@ dependencies = [
  "ndarray",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "zarrs",
 ]

@@ -292,7 +292,6 @@ function build_run(
         ConfigError("an operator of the schedule reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
     )
     stops = sort!(unique!(vcat(outs, epochs, Float64[Float64(x) for x in tstops if t0 < x <= tf])))
-    planned_output === nothing || add_sink_stops!(stops, planned_output, tf)
     # `hit_multiples` (spec/run-config.md §5): every multiple k·m of it from
     # model time zero in (t₀, t_f], each the binary64 product.
     if haskey(step, "hit_multiples")
@@ -320,17 +319,27 @@ function build_run(
             end
         end
         sort!(unique!(stops))
-    else
-        bounds, reasons = macro_bounds(t0, tf, dt, stops)
     end
-    for τ in (limits === nothing ? stops : Float64[])
-        # Output times are tstops. Under a fixed step.dt they must be macro-step
-        # boundaries (spec/run-config.md §8 rule 9), except that when the root is a
-        # single leaf they are stops inside its interval (spec/methods.md §10).
-        # A leaf with dt "step" or "accumulated" takes exactly one step of its
-        # interval (spec/run-config.md §4.2), so it cannot land on one.
-        τ in bounds || (root isa LeafNode && (root.dt === nothing || root.dt isa Float64)) ||
-            throw(ConfigError("tstop $τ is not a multiple of step.dt = $dt, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"))
+    root_substeps = root isa LeafNode && (root.dt === nothing || root.dt isa Float64)
+    can_add_stops = limits !== nothing || root_substeps
+    if planned_output !== nothing
+        if haskey(config, "adjoint") && config["adjoint"]["functional"]["over"] == "saveat"
+            append!(stops, planned_output.times)
+            sort!(unique!(stops))
+        end
+        can_add_stops && (planned_output = merge_sink_stops!(stops, planned_output, tf))
+    end
+    if limits === nothing
+        bounds, reasons = macro_bounds(t0, tf, dt, stops)
+        if !root_substeps
+            for τ in stops
+                τ in bounds ||
+                    throw(ConfigError("tstop $τ is not a multiple of step.dt = $dt, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"))
+            end
+            if planned_output !== nothing
+                planned_output = merge_sink_stops!(bounds[2:end], planned_output, tf; allow_interior = false)
+            end
+        end
     end
 
     functional = nothing
@@ -634,7 +643,7 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
         mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
     end
-    sample = if ctx.sample === nothing || node.scope !== nothing
+    sample = if ctx.sample === nothing || node !== run.root
         nothing
     else
         full = copy(u)
@@ -670,7 +679,7 @@ function _advance!(
             throw(UnsupportedError("leaf $(node.id): replaying a dt_scope cell or shard leaf from the tape arrives with M4 (spec/partitioning.md §11)"))
         out = scoped_forward(
             node, node.scope, collect(Float64, u), collect(Float64, model), pinv, ta, tb, path, ctx.Δmacro, stops, ctx.k,
-            run.prob.pnames, run.tspan
+            run.prob.pnames, run.tspan; sample = ctx.sample
         )
         push!(mode.tape, out.record)
         if mode.tape === run.tape
@@ -872,10 +881,12 @@ function record_output!(run, streams, stream_only, t, u)
     stream_sample!(streams, t, u)
     i = searchsortedfirst(run.output_times, t)
     memory_time = i <= length(run.output_times) && run.output_times[i] == t
+    if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
+        obs = run.planned_output.times
+        j = searchsortedfirst(obs, t)
+        j <= length(obs) && obs[j] == t && (run.output_reduction += phi(run.functional, u))
+    end
     if stream_only
-        if memory_time && run.functional !== nothing && run.functional.over === :saveat
-            run.output_reduction += phi(run.functional, u)
-        end
         t == run.tspan[2] && push!(run.outputs, (t, copy(u)))
     elseif memory_time
         push!(run.outputs, (t, copy(u)))
@@ -1079,7 +1090,11 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     u = convert(Vector{T}, copy(u0))
     pp = convert(Vector{T}, copy(p))
     outputs = Tuple{Float64, Vector{T}}[]
-    visit = (t, x) -> (t in run.output_times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
+    times = run.output_times
+    if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
+        times = sort!(unique!(vcat(times, run.planned_output.times)))
+    end
+    visit = (t, x) -> (t in times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
     K = length(run.bounds) - 1
     haskey(tape, "macro:$K") && throw(ReplayMismatchError("the tape has more than the run's $K macro steps"))
     timefun = run.functional !== nothing && run.functional.over === :time
@@ -1087,7 +1102,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     for k in 0:(K - 1)
         u = replay_macro(run, k, u, pp; tape, visit, qacc)
         tb = run.bounds[k + 2]
-        tb in run.output_times && push!(outputs, (tb, copy(u)))
+        tb in times && push!(outputs, (tb, copy(u)))
     end
     sort!(outputs; by = first)
     return u, outputs, (timefun ? qacc[] : nothing)
@@ -1107,8 +1122,9 @@ function functional_value(run::Run, u, outputs, q = run.q)
         return q
     elseif F.over === :final
         return phi(F, u)
-    elseif outputs === run.outputs && run.planned_output !== nothing && run.planned_output.stream_only
-        return run.output_reduction
+    elseif run.planned_output !== nothing
+        outputs === run.outputs && return run.output_reduction
+        return sum(phi(F, u) for (t, u) in outputs if t in run.planned_output.times)
     else
         return sum(phi(F, u) for (t, u) in outputs if t > run.tspan[1])
     end

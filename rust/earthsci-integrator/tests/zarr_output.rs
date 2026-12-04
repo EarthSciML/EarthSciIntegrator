@@ -103,6 +103,27 @@ fn plans_two_grids_and_validates_destinations_and_stops() {
     assert!(!f.0.join("results.zarr").exists());
 }
 
+#[test]
+fn rejects_a_cadence_finer_than_the_landing_tolerance() {
+    let f = Fixture::new();
+    let rc = f.0.join("zarr.run.json");
+    let mut config = read(&rc);
+    let start = 2.0_f64.powi(20);
+    let cadence = 2.0_f64.powi(-26);
+    config["time"] = serde_json::json!({"start": start, "end": start + 8.0 * cadence});
+    config["step"]["dt"] = (8.0 * cadence).into();
+    config["output"].as_object_mut().unwrap().remove("saveat");
+    config["output"]["sinks"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["output"]["sinks"][0]["saveat"] = cadence.into();
+    fs::write(&rc, config.to_string()).unwrap();
+    let error = plan(&rc, &Options::default(), &AstDiffBands).err().unwrap();
+    assert!(error.to_string().contains("landing tolerance"), "{error}");
+    assert!(!f.0.join("results.zarr").exists());
+}
+
 #[cfg(not(feature = "zarr-output"))]
 #[test]
 fn load_refuses_unavailable_zarr_feature() {
@@ -350,6 +371,83 @@ mod zarr {
             .unwrap_err()
             .to_string();
         assert!(err.contains("existing output stream"), "{err}");
+    }
+
+    #[test]
+    fn nearby_hit_multiple_supplies_the_sink_stop() {
+        let f = Fixture::new();
+        let rc = f.0.join("zarr.run.json");
+        let mut config = read(&rc);
+        config["schedule"]["dt"] = "step".into();
+        config["step"]["dt"] = 0.1.into();
+        config["step"]["hit_multiples"] = 0.1.into();
+        config["output"].as_object_mut().unwrap().remove("saveat");
+        config["output"]["sinks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        config["output"]["sinks"][0]["saveat"] = 0.10000000000000002.into();
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&f.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let store = group(&f.0.join("results.zarr"), "grids/air");
+        let time = read_record(store, "time", 1, &Region::default()).unwrap();
+        assert!(matches!(time, TypedVec::F64(v) if v == [0.1]));
+    }
+
+    #[test]
+    fn scoped_leaf_streams_merged_records() {
+        let f = Fixture::new();
+        let rc = f.0.join("zarr.run.json");
+        let mut config = read(&rc);
+        let model = f.0.join("model.esm");
+        let mut air_model = read(&model);
+        air_model["models"].as_object_mut().unwrap().remove("Sea");
+        air_model["models"]["Air"]["equations"][1]["rhs"] =
+            serde_json::json!({"op": "*", "args": [-0.125, "tracer"]});
+        fs::write(&model, air_model.to_string()).unwrap();
+        config["operators"]["trend"]["select"]["components"] = serde_json::json!(["Air"]);
+        config["schedule"]["control"] = serde_json::json!({"dt_scope": "cell"});
+        config["output"]["sinks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        fs::write(&rc, config.to_string()).unwrap();
+        let p = f.plan();
+        let lp = load_plan::<f64>(&p).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let expected = read(&f.0.join("expected.json"));
+        let output = &read(&p.join("plan.json"))["output"];
+        verify_records(&f.0.join("results.zarr"), &expected["records"], output);
+    }
+
+    #[test]
+    fn stream_only_keeps_the_planned_adjoint_cadence() {
+        let f = Fixture::new();
+        let rc = f.0.join("zarr.run.json");
+        let mut config = read(&rc);
+        config["step"]["dt"] = 0.1.into();
+        config["output"]["sinks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        config["adjoint"] =
+            serde_json::json!({"functional": {"sum": "Air.T", "over": "saveat"}, "wrt": ["u0"]});
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&f.plan()).unwrap();
+        let dofs = lp.state_dofs["Air.T"].clone();
+        let spec =
+            RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, Some(&[0.3])).unwrap();
+        let result = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        assert_eq!(
+            result.outputs.iter().map(|o| o.0).collect::<Vec<_>>(),
+            [0.0, 0.3]
+        );
+        let grad = spec.gradient(&result, &spec.problem.p).unwrap();
+        assert!((grad.functional - 1938.6).abs() < 1.0e-10);
+        assert!(dofs.iter().all(|&i| grad.u0[i] == 3.0));
     }
 
     #[test]

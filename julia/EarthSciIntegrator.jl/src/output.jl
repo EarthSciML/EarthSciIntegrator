@@ -74,7 +74,9 @@ function planned_output(plan, layout, tspan)
         path, group = s["path"], s["group"]
         isabspath(path) && !occursin('\0', path) && valid_stream_group(group) ||
             throw(ConfigError("invalid absolute sink path or relative group at $path group $(repr(group))"))
-        valid_times(s["times"]) || throw(ConfigError("sink times must be increasing and inside the run interval"))
+        times = s["times"]
+        valid_times(times) && !any(lands_near(times[i - 1], times[i]) for i in 2:length(times)) ||
+            throw(ConfigError("sink times must be increasing, separated by more than the landing tolerance and inside the run interval"))
         nodes = Set(["time"])
         for (name, a) in s["axes"]
             a["node"] == stream_node(name) && a["length"] > 0 && !(a["node"] in nodes) ||
@@ -100,18 +102,37 @@ function planned_output(plan, layout, tspan)
     return PlannedOutput(sinks, fields, Float64.(out["times"]), out["stream_only"], out["time_units"])
 end
 
-# Preserve the representative of a memory or forcing stop when a sink time
-# falls within its landing tolerance.
-function add_sink_stops!(stops, output::PlannedOutput, tf)
+# Use an existing stop for each sink time within its landing tolerance.
+function merge_sink_stops!(stops, output::PlannedOutput, tf; allow_interior = true)
     push!(stops, tf)
-    sort!(stops)
-    for s in output.sinks, t in s["times"]
-        time = Float64(t)
-        i = searchsortedfirst(stops, time)
-        any(x -> lands_near(x, time), @view(stops[max(1, i - 1):min(i, length(stops))])) ||
-            insert!(stops, i, time)
+    sort!(unique!(stops))
+    sinks = map(output.sinks) do sink
+        times = Float64[]
+        for t in sink["times"]
+            time = Float64(t)
+            i = searchsortedfirst(stops, time)
+            previous = i > 1 ? stops[i - 1] : -Inf
+            following = i <= length(stops) ? stops[i] : Inf
+            near_previous = isfinite(previous) && lands_near(previous, time)
+            near_following = isfinite(following) && lands_near(following, time)
+            if near_previous && (!near_following || abs(previous - time) <= abs(following - time))
+                time = previous
+            elseif near_following
+                time = following
+            elseif allow_interior
+                insert!(stops, i, time)
+            else
+                throw(ConfigError("sink $(describe_stream(sink)): t=$time cannot land on a fixed macro-step boundary"))
+            end
+            isempty(times) || time > last(times) ||
+                throw(ConfigError("sink $(describe_stream(sink)): successive records share a stop at t=$time"))
+            push!(times, time)
+        end
+        copy_with_times = copy(sink)
+        copy_with_times["times"] = times
+        return copy_with_times
     end
-    return unique!(stops)
+    return PlannedOutput(AbstractDict[sinks...], output.fields, output.times, output.stream_only, output.time_units)
 end
 
 function stream_schema(s, time_units)
@@ -199,7 +220,7 @@ end
 function stream_sample!(streams, t, u)
     for s in streams
         i = s.committed
-        i == 0 || (i <= length(s.times) && lands_near(s.times[i], t)) || continue
+        i == 0 || (i <= length(s.times) && s.times[i] == t) || continue
         arrays = Dict(f.node => reshape(view(u, f.dofs), Tuple(f.shape)) for f in s.fields)
         try
             EarthSciIO.write_record!(PLAN_ZARR_WRITER, s.handle, t, arrays)

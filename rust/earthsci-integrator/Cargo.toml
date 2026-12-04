@@ -37,11 +37,12 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 time = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3", optional = true }
 zarrs = { version = "0.23", default-features = false, features = ["filesystem"], optional = true }
 
 [features]
 # Filesystem Zarr v3 output from planned runs.
-zarr-output = ["dep:earthsciio", "dep:zarrs"]
+zarr-output = ["dep:earthsciio", "dep:tempfile", "dep:zarrs"]
 default = ["esio"]
 # Read the data a plan's `forcing` names (spec/operator-interface.md
 # §8.4.2) through EarthSciIO: EarthSciAST's `esio` providers and EarthSciIO's

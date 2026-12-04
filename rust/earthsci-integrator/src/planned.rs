@@ -2243,8 +2243,13 @@ fn load_plan_from<T: Scalar>(
     if !plan["step"].is_null() {
         rc["step"] = plan["step"].clone();
     }
-    let mut run_config = RunConfig::from_value(&rc)?;
-    run_config.planned_output = output;
+    if let Some(output) = output {
+        if let Some(adjoint) = output.adjoint {
+            rc["adjoint"] = adjoint;
+        }
+        rc["output"] = plan["output"].clone();
+    }
+    let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {
         problem,
         run_config,

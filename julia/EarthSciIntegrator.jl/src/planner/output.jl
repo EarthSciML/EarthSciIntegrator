@@ -91,9 +91,18 @@ function resolve_plan_output(ctx)
             variables[name] = v
         end
         d = haskey(sink, "saveat") ? plan_duration(model, sink["saveat"], jptr(at, "saveat")) : default
-        Dict{String, Any}("path" => path, "group" => group, "times" => times(d), "axes" => axes, "variables" => variables)
+        ts = times(d)
+        any(lands_near(ts[j - 1], ts[j]) for j in 2:length(ts)) &&
+            invalid(jptr(at, "saveat"), "successive sink times fall within the same landing tolerance")
+        Dict{String, Any}("path" => path, "group" => group, "times" => ts, "axes" => axes, "variables" => variables)
     end
     conflict = stream_conflict(resolved)
     conflict === nothing || invalid("/output/sinks", conflict)
-    return Dict{String, Any}("times" => times(default), "stream_only" => stream_only, "time_units" => "seconds since $origin", "sinks" => resolved)
+    planned = Dict{String, Any}("times" => times(default), "stream_only" => stream_only, "time_units" => "seconds since $origin", "sinks" => resolved)
+    if haskey(ctx.config, "adjoint")
+        adjoint = copy(ctx.config["adjoint"])
+        pop!(adjoint, "checkpoint", nothing)
+        planned["adjoint"] = adjoint
+    end
+    return planned
 end

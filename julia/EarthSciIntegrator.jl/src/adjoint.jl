@@ -136,7 +136,8 @@ function gradient(run::Run)
     g = phi_gradient(F, N)
     # Over time, J = q(t_f) and q̄ ≡ 1 is carried by the integrating leaf's
     # adjoint steps (spec/adjoint.md §2.1); there are no point terms.
-    seedtimes = F.over === :final ? [run.tspan[2]] : F.over === :time ? Float64[] : run.output_times
+    saveat = run.planned_output === nothing ? run.output_times : run.planned_output.times
+    seedtimes = F.over === :final ? [run.tspan[2]] : F.over === :time ? Float64[] : saveat
     seeds = Dict{Float64, Vector{Float64}}(τ => g for τ in seedtimes)
     λ = zeros(N)
     p̄ = zeros(P)

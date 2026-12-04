@@ -615,8 +615,11 @@ in-memory `times`, `stream_only`, `time_units`, and each sink's resolved
 `path`, `group`, `times`, `axes`, and `variables`. A sink's absolute local
 path preserves the original run-config directory when the plan is loaded
 from another directory. The root group is represented by an empty string.
-Each planned time list excludes the initial time. A plan without sinks omits
-the object.
+Each planned time list excludes the initial time. A plan with sinks and an
+adjoint also records its functional and differentiation targets under
+`output.adjoint`. The `output.times` list supplies the adjoint's point
+observations over `saveat`, including when a caller supplies a separate
+in-memory sampling schedule. A plan without sinks omits the object.
 
 Each stream writes binary64 state snapshots in declared model axis order,
 with the binary64 `time` dimension first. The time coordinate has units
@@ -637,6 +640,9 @@ duplicate destinations, and group paths that enter another stream's array.
 The native Rust runtime needs the `zarr-output` feature. In Julia, load the
 plan with `build_plan_run` and use `forward!`. In Rust, the regular
 `run_plan` example loads and streams such plans with the feature enabled.
+Rust's loaded run config carries the resolved sinks into `RunSpec::with_problem`.
+Scoped leaves stage slices in a temporary file and emit a record when all
+units have reached its stop.
 Each writer claims a fresh destination and flushes one-record time shards as
 the run advances. On an I/O error the already-committed records remain
 readable through each group's manifest. The error identifies the store,

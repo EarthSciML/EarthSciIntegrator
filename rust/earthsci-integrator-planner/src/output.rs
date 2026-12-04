@@ -16,6 +16,8 @@ pub struct Output {
     pub times: Vec<f64>,
     pub stream_only: bool,
     pub time_units: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjoint: Option<Value>,
     pub sinks: Vec<Sink>,
 }
 
@@ -339,10 +341,17 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
             .map(|v| duration(v, &format!("{at}/saveat"), model))
             .transpose()?
             .or(cadence);
+        let times = times(d);
+        if times.windows(2).any(|w| crate::schedule::lands(w[0], w[1])) {
+            return Err(invalid(
+                &format!("{at}/saveat"),
+                "successive sink times fall within the same landing tolerance".into(),
+            ));
+        }
         resolved.push(Sink {
             path,
             group: group.into(),
-            times: times(d),
+            times,
             axes,
             variables,
         });
@@ -352,6 +361,12 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
         times: times(cadence),
         stream_only: rc.at("/output/stream_only") == Some(&Value::Bool(true)),
         time_units: format!("seconds since {origin}"),
+        adjoint: rc.at("/adjoint").cloned().map(|mut a| {
+            a.as_object_mut()
+                .expect("validated adjoint")
+                .remove("checkpoint");
+            a
+        }),
         sinks: resolved,
     }))
 }
