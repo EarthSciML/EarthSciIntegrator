@@ -387,10 +387,9 @@ pub(crate) fn held_input_policies(
                 // D181: `scalar_last` may list scalar operators too: the
                 // last stage evaluates exactly the operators it lists.
                 for (name, path) in split.iter().filter(|(_, p)| p.starts_with(&scalar_at)) {
-                    if let Some((_, other)) = split
-                        .iter()
-                        .find(|(o, p)| o == name && !p.starts_with(&scalar_at))
-                    {
+                    if let Some((_, other)) = split.iter().find(|(o, p)| {
+                        o == name && !p.starts_with(&scalar_at) && !p.starts_with(&last_at)
+                    }) {
                         let part = if other.starts_with(&fast_at) {
                             "fast"
                         } else {

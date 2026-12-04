@@ -894,10 +894,8 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return (names(b.get("slow"))
-            || names(b.get("scalar"))
-            || names(b.get("scalar_last")))
-        .then_some(RhsOnly);
+        return (names(b.get("slow")) || names(b.get("scalar")) || names(b.get("scalar_last")))
+            .then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
