@@ -95,6 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
@@ -110,6 +112,8 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
       - name: Planned Zarr streams require the native feature
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
+      - name: In-memory WebAssembly build
+        run: cargo check --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --target wasm32-unknown-unknown
       - name: Stream the shared fixture with run_plan
         run: |
           fixture="$(mktemp -d)"
