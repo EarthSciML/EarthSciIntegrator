@@ -2605,7 +2605,8 @@ fn planned_finish_last() {
 
 #[test]
 fn planned_finish_last_bind_dt() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_bind_dt");
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_bind_dt");
     let input = planned_finish_case(&dir, true);
     let model_path = dir.join("model.esm");
     let mut model: serde_json::Value =
@@ -2621,7 +2622,8 @@ fn planned_finish_last_bind_dt() {
     let rhs = &mut remove["equations"][0]["rhs"];
     *rhs = json!({"op": "*", "args": [rhs.take(), scale]});
     std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
-    let mut rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
     let bindings = json!({"Rm.leaf_dt": "leaf", "Rm.node_dt": "node", "Rm.macro_dt": "macro"});
     rc["operators"]["remove"]["bind_dt"] = bindings.clone();
     rc["step"]["dt"] = json!(0.2);
@@ -2683,17 +2685,21 @@ fn planned_finish_last_refuses_algebraic_operator() {
     let mut model: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
     model["models"]["Z"] = json!({
-        "variables": {"z": {"type": "unknown", "default": 0.0}},
+        "variables": {
+            "z": {"type": "unknown", "default": 0.0},
+            "w": {"type": "unknown", "default": 0.0}
+        },
         "equations": [
             {"lhs": {"op": "-", "args": ["z", 1.0]}, "rhs": 0.0},
-            {"lhs": {"op": "+", "args": ["z", 2.0]}, "rhs": 0.0}
+            {"lhs": {"op": "+", "args": ["w", 2.0]}, "rhs": 0.0}
         ]
     });
     std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
 
-    // A valid solve covers z, so the unknown-coverage check alone cannot
-    // catch the second residual being assigned to finish_last.
-    let mut rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    // Solve the first residual and require a kind error on the second
+    // residual's finish_last entry.
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
     rc["operators"]["alg"] = json!({"select": {"terms": ["Z.residual[1]"]}});
     rc["operators"]["bad_finish"] = json!({"select": {"terms": ["Z.residual[2]"]}});
     let mut split = rc["schedule"].take();

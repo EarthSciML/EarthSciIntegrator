@@ -2134,7 +2134,10 @@ pub fn write(
                     finish_binds.insert(o, bind);
                 }
             }
-            for (key, binds) in [("scalar_bind_dt", scalar_binds), ("finish_bind_dt", finish_binds)] {
+            for (key, binds) in [
+                ("scalar_bind_dt", scalar_binds),
+                ("finish_bind_dt", finish_binds),
+            ] {
                 if !binds.is_empty() {
                     body.insert(key.into(), Value::Object(binds));
                 }
