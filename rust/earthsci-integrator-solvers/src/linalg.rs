@@ -822,6 +822,8 @@ pub struct BlockLu<T> {
     pivot: bool,
     reduction: Option<std::sync::Arc<crate::reduction::BlockReduction>>,
     reduced: bool,
+    /// Original structural entries, saved only when accepting a weak pivot.
+    weak_matrix: Vec<T>,
     /// Factors, lane-innermost like the matrix: `(i·n + j)·ncells + c`.
     lu: Vec<T>,
     /// Row interchanges per lane: `piv[k·ncells + c]`.
@@ -842,6 +844,7 @@ impl<T: Scalar> BlockLu<T> {
             pivot,
             reduction: None,
             reduced: false,
+            weak_matrix: Vec::new(),
             lu: vec![T::zero(); ncells * n * n],
             piv: (0..n)
                 .flat_map(|k| std::iter::repeat_n(k, ncells))
@@ -857,6 +860,7 @@ impl<T: Scalar> BlockLu<T> {
     pub fn set_reduction(&mut self, reduction: std::sync::Arc<crate::reduction::BlockReduction>) {
         assert_eq!(self.n, reduction.size());
         self.reduced = false;
+        self.weak_matrix.clear();
         self.ok = false;
         self.reduction = Some(reduction);
     }
@@ -867,19 +871,32 @@ impl<T: Scalar> BlockLu<T> {
         let (nc, n) = (self.ncells, self.n);
         assert_eq!(a.len(), nc * n * n);
         self.reduced = false;
+        self.weak_matrix.clear();
         if let Some(pattern) = &self.reduction {
             // The reduction reads and writes only its pattern and fill: copy
             // those, not the whole of every block.
             for &k in pattern.touched() {
                 self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[k * nc..(k + 1) * nc]);
             }
-            if pattern.factor(&mut self.lu, nc) {
+            if let Some(accepted) = pattern.factor(&mut self.lu, nc) {
+                if accepted == crate::reduction::AcceptedReduction::BoundedGrowth {
+                    self.weak_matrix.reserve(pattern.entries().len() * nc);
+                    for &k in pattern.entries() {
+                        self.weak_matrix.extend_from_slice(&a[k * nc..(k + 1) * nc]);
+                    }
+                }
                 self.ok = true;
                 self.reduced = true;
                 return true;
             }
         }
         self.lu.copy_from_slice(a);
+        self.factor_dense()
+    }
+
+    /// Factors the dense matrix already in the workspace.
+    fn factor_dense(&mut self) -> bool {
+        let (nc, n) = (self.ncells, self.n);
         self.ok = false;
         let at = |i: usize, j: usize| (i * n + j) * nc;
         for k in 0..n {
@@ -944,15 +961,48 @@ impl<T: Scalar> BlockLu<T> {
         true
     }
 
+    fn solve_reduced(&self, b: &mut [T], transpose: bool) {
+        let nc = self.ncells;
+        let b = &mut b[..nc * self.n];
+        let pattern = self.reduction.as_ref().expect("reduced factorization");
+        let original_rhs = (!self.weak_matrix.is_empty()).then(|| b.to_vec());
+        if transpose {
+            pattern.solve_t(&self.lu, nc, b);
+        } else {
+            pattern.solve(&self.lu, nc, b);
+        }
+        let Some(original_rhs) = original_rhs else {
+            return;
+        };
+        if b.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        // A weak pivot can overflow substitution for this RHS even though
+        // its factors are finite. Reconstruct the matrix only on that path.
+        let mut dense = Self::new(nc, self.n, self.pivot);
+        for (&k, values) in pattern
+            .entries()
+            .iter()
+            .zip(self.weak_matrix.chunks_exact(nc))
+        {
+            dense.lu[k * nc..(k + 1) * nc].copy_from_slice(values);
+        }
+        if dense.factor_dense() {
+            b.copy_from_slice(&original_rhs);
+            if transpose {
+                dense.solve_t(b);
+            } else {
+                dense.solve(b);
+            }
+        }
+    }
+
     /// Solves every block's system in place; `b` is species-major (DOF `i` of
     /// cell `c` at `i·ncells + c`), which is lane-innermost.
     pub fn solve(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         if self.reduced {
-            self.reduction
-                .as_ref()
-                .expect("reduced factorization")
-                .solve(&self.lu, self.ncells, b);
+            self.solve_reduced(b, false);
             return;
         }
         let (nc, n, m) = (self.ncells, self.n, &self.lu);
@@ -992,10 +1042,7 @@ impl<T: Scalar> BlockLu<T> {
     pub fn solve_t(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         if self.reduced {
-            self.reduction
-                .as_ref()
-                .expect("reduced factorization")
-                .solve_t(&self.lu, self.ncells, b);
+            self.solve_reduced(b, true);
             return;
         }
         let (nc, n, m) = (self.ncells, self.n, &self.lu);
@@ -1720,6 +1767,46 @@ mod tests {
                 assert!((a - b).abs() < 1e-13 * scale, "{a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn weak_reduced_pivot_retries_overflowing_substitution() {
+        use crate::reduction::BlockReduction;
+
+        let mut solver = BlockLu::new(1, 3, true);
+        solver.set_reduction(std::sync::Arc::new(
+            BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap(),
+        ));
+
+        assert!(solver.factor(&[0.5, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        assert!(solver.reduced);
+        let mut b = [1e308, 0.0, 1.0];
+        solver.solve(&mut b);
+        assert_eq!(b, [0.0, 1e308, 1.0]);
+        let mut b = [1e308, 0.0, 1.0];
+        solver.solve_t(&mut b);
+        assert_eq!(b, [0.0, 1e308, 1.0]);
+        let mut b = [1.0, 0.0, 1.0];
+        solver.solve(&mut b);
+        assert_eq!(b, [0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn weak_float32_pivot_keeps_pivoted_precision() {
+        use crate::reduction::BlockReduction;
+
+        let mut solver = BlockLu::new(1, 3, true);
+        solver.set_reduction(std::sync::Arc::new(
+            BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap(),
+        ));
+
+        let d = 2.0_f32.powi(-9);
+        let delta = 2.0_f32.powi(-17);
+        assert!(solver.factor(&[d, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+        assert!(!solver.reduced);
+        let mut b = [1.0, 1.0 + delta, 1.0];
+        solver.solve(&mut b);
+        assert_eq!(b, [delta, 1.0, 1.0]);
     }
 
     #[test]
