@@ -77,6 +77,8 @@ pub struct SplitSpec<T: Scalar> {
     pub finish_last: Option<LeafSpec<T>>,
     /// Parameter bindings for each scalar operator.
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
+    /// Parameter bindings for each finishing operator.
+    pub finish_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// The model DOFs that the slow, frozen or scalar operators write and
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
@@ -110,8 +112,13 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 }
 
 impl<T: Scalar> SplitSpec<T> {
-    fn scalar_params<'a>(&self, name: &str, cx: &StepCtx<'a>, dt: f64) -> Cow<'a, [f64]> {
-        let Some(binds) = self.scalar_binds.get(name) else {
+    fn operator_params<'a>(
+        bindings: &BTreeMap<String, Vec<(usize, BindKind)>>,
+        name: &str,
+        cx: &StepCtx<'a>,
+        dt: f64,
+    ) -> Cow<'a, [f64]> {
+        let Some(binds) = bindings.get(name) else {
             return Cow::Borrowed(cx.p);
         };
         let mut params = cx.p.to_vec();
@@ -195,7 +202,7 @@ impl<T: Scalar> SplitSpec<T> {
                 None,
             );
             for op in &starting {
-                let p = self.scalar_params(op.name(), cx, delta);
+                let p = Self::operator_params(&self.scalar_binds, op.name(), cx, delta);
                 op.start_step(&yn, &p, t0);
             }
             scope
@@ -214,7 +221,7 @@ impl<T: Scalar> SplitSpec<T> {
             let scalar_params: Vec<_> = stage_scalar
                 .iter()
                 .flat_map(|leaf| &leaf.ops)
-                .map(|op| self.scalar_params(op.name(), cx, dk))
+                .map(|op| Self::operator_params(&self.scalar_binds, op.name(), cx, dk))
                 .collect();
             let averaging: Vec<_> = stage_scalar
                 .iter()
@@ -352,7 +359,7 @@ impl<T: Scalar> SplitSpec<T> {
                 b.set_step(tk, dk);
                 let x = sc.gather(&ystar);
                 let mut rs = vec![T::zero(); x.len()];
-                b.scalar_rhs(&mut rs, &x, scalar_params.iter().map(Cow::as_ref), tk);
+                b.rhs_with_params(&mut rs, &x, scalar_params.iter(), tk);
                 calls += 1;
                 for (i, &j) in sc.dofs.iter().enumerate() {
                     r[j] += rs[i];
@@ -389,7 +396,11 @@ impl<T: Scalar> SplitSpec<T> {
                     b.set_step(tk, dk);
                     let x = fl.gather(&ystar);
                     let mut rs = vec![T::zero(); x.len()];
-                    b.rhs(&mut rs, &x, cx.p, tk);
+                    let params = fl
+                        .ops
+                        .iter()
+                        .map(|op| Self::operator_params(&self.finish_binds, op.name(), cx, dk));
+                    b.rhs_with_params(&mut rs, &x, params, tk);
                     calls += 1;
                     for (i, &j) in fl.dofs.iter().enumerate() {
                         y[j] += T::from_f64(dk) * rs[i];

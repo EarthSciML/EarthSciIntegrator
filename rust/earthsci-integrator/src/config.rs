@@ -293,6 +293,8 @@ pub struct SplitExplicitNode {
     pub bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
     pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned finishing operators.
+    pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +359,9 @@ struct SplitBody {
     /// The individual bindings from the planned scalar operators.
     #[serde(default)]
     scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned finishing operators.
+    #[serde(default)]
+    finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -589,6 +594,7 @@ impl Node {
                     finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
+                    finish_bind_dt: b.finish_bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

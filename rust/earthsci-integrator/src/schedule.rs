@@ -1428,12 +1428,19 @@ fn build_split<T: Scalar>(
         None
     } else {
         for name in &se.finish_last {
+            if pb.algebraic.contains_key(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: finish_last operator {name:?} is algebraic"
+                )));
+            }
             let part = if se.slow.contains(name) {
                 "slow"
             } else if se.fast.contains(name) {
                 "fast"
             } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
                 "scalar"
+            } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+                "frozen"
             } else {
                 continue;
             };
@@ -1509,6 +1516,18 @@ fn build_split<T: Scalar>(
             scalar_binds.insert(name.clone(), binds.into_iter().collect());
         }
     }
+    let mut finish_binds = BTreeMap::new();
+    for (name, bindings) in &se.finish_bind_dt {
+        if !se.finish_last.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: finish_bind_dt names {name:?}, which is not a finish_last operator"
+            )));
+        }
+        let binds = resolve_bind_dt(&pb.param_names, Some(bindings), &context)?;
+        if !binds.is_empty() {
+            finish_binds.insert(name.clone(), binds);
+        }
+    }
     let mut slow_only: Vec<usize> = slow
         .dofs
         .iter()
@@ -1529,6 +1548,7 @@ fn build_split<T: Scalar>(
         scalar_last,
         finish_last,
         scalar_binds,
+        finish_binds,
         slow_only,
         substeps: se.substeps,
         holds_any,

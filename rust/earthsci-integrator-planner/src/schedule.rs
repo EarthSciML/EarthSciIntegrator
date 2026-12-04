@@ -675,12 +675,14 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(split) = n.value.get("split_explicit") {
             let at = n.key_ptr("split_explicit");
             bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
-            if split.get("scalar_bind_dt").is_some() {
-                return Err(refuse(
-                    codes::RUN_CONFIG_INVALID,
-                    ptr(&at, "scalar_bind_dt"),
-                    "use an operator's bind_dt to set its own bindings; scalar_bind_dt is written by the planner",
-                ));
+            for key in ["scalar_bind_dt", "finish_bind_dt"] {
+                if split.get(key).is_some() {
+                    return Err(refuse(
+                        codes::RUN_CONFIG_INVALID,
+                        ptr(&at, key),
+                        format!("use an operator's bind_dt to set its own bindings; {key} is written by the planner"),
+                    ));
+                }
             }
         }
         let control = n.key_ptr("control");
@@ -855,13 +857,23 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| in_part(p, &scalar_ptr) || in_part(p, &last_ptr))
         .map(|(o, _)| o.as_str())
         .collect();
+    let frozen: BTreeSet<String> = frozen_ops(n).into_iter().map(|(o, _)| o).collect();
     for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
+        if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                p.clone(),
+                format!("finish_last operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
         let other = if slow.contains(o.as_str()) {
             "slow"
         } else if fast.contains(o.as_str()) {
             "fast"
         } else if scalars.contains(o.as_str()) {
             "scalar"
+        } else if frozen.contains(o) {
+            "frozen"
         } else {
             continue;
         };
@@ -2106,16 +2118,26 @@ pub fn write(
             if let Some(bind) = b.get("bind_dt") {
                 body.insert("bind_dt".into(), bind.clone());
             }
-            // Keep each scalar operator's parameters on that operator (D181).
+            // Keep each scalar or finishing operator's bindings on that operator.
             let scalar_at = ptr(&at, "scalar");
             let last_at = ptr(&at, "scalar_last");
-            let binds: Map<String, Value> = split_ops(n)
-                .into_iter()
-                .filter(|(_, p)| in_part(p, &scalar_at) || in_part(p, &last_at))
-                .filter_map(|(o, _)| Some((o.clone(), ops.get(&o)?.bind_dt.clone()?)))
-                .collect();
-            if !binds.is_empty() {
-                body.insert("scalar_bind_dt".into(), Value::Object(binds));
+            let finish_at = ptr(&at, "finish_last");
+            let mut scalar_binds = Map::new();
+            let mut finish_binds = Map::new();
+            for (o, p) in split_ops(n) {
+                let Some(bind) = ops.get(&o).and_then(|op| op.bind_dt.clone()) else {
+                    continue;
+                };
+                if in_part(&p, &scalar_at) || in_part(&p, &last_at) {
+                    scalar_binds.insert(o, bind);
+                } else if in_part(&p, &finish_at) {
+                    finish_binds.insert(o, bind);
+                }
+            }
+            for (key, binds) in [("scalar_bind_dt", scalar_binds), ("finish_bind_dt", finish_binds)] {
+                if !binds.is_empty() {
+                    body.insert(key.into(), Value::Object(binds));
+                }
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }

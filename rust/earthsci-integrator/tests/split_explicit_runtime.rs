@@ -2604,24 +2604,111 @@ fn planned_finish_last() {
 }
 
 #[test]
+fn planned_finish_last_bind_dt() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_bind_dt");
+    let input = planned_finish_case(&dir, true);
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    let remove = &mut model["models"]["Rm"];
+    for name in ["leaf_dt", "node_dt", "macro_dt"] {
+        remove["variables"][name] = json!({"type": "parameter", "default": 1.0});
+    }
+    // Two split invocations of 0.1 per macro step of 0.2. With all three
+    // bindings applied, the scale is one and the removal is unchanged.
+    let local_dt = json!({"op": "+", "args": ["leaf_dt", {"op": "*", "args": [2, "node_dt"]}]});
+    let scale = json!({"op": "+", "args": [local_dt, {"op": "*", "args": [3.5, "macro_dt"]}]});
+    let rhs = &mut remove["equations"][0]["rhs"];
+    *rhs = json!({"op": "*", "args": [rhs.take(), scale]});
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let bindings = json!({"Rm.leaf_dt": "leaf", "Rm.node_dt": "node", "Rm.macro_dt": "macro"});
+    rc["operators"]["remove"]["bind_dt"] = bindings.clone();
+    rc["step"]["dt"] = json!(0.2);
+    let split = rc["schedule"].take();
+    rc["schedule"] = json!({"subcycle": split, "n": 2});
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+
+    let (pj, got) = run_planned(&input);
+    assert_eq!(
+        pj["schedule"]["subcycle"]["split_explicit"]["finish_bind_dt"]["remove"],
+        bindings
+    );
+    let worst = worst_of(&got, finish_scheme(RemoveAt::LastPredictor));
+    assert!(worst <= 1e-12, "{worst:e}");
+}
+
+#[test]
 fn planned_finish_last_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};
     let dir =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_refusals");
     let input = planned_finish_case(&dir, true);
-    let mut rc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
-    // Named both slow and finish_last.
-    rc["schedule"]["split_explicit"]["finish_last"] = json!(["heat"]);
-    rc["schedule"]["split_explicit"]["frozen"] = json!(["remove"]);
+    let rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    for (finish, frozen, other) in [
+        ("heat", json!("remove"), "slow"),
+        ("remove", json!("remove"), "frozen"),
+        (
+            "remove",
+            json!({"every": "remove", "period": 1.0, "hold": "tendency"}),
+            "frozen",
+        ),
+    ] {
+        let mut rc = rc.clone();
+        rc["schedule"]["split_explicit"]["finish_last"] = json!([finish]);
+        rc["schedule"]["split_explicit"]["frozen"] = json!([frozen]);
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+        let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+            panic!("finish_last naming a {other} operator is refused");
+        };
+        let err = e.to_string();
+        assert!(
+            err.contains("split_explicit_invalid")
+                && err.contains("/split_explicit/finish_last/0")
+                && err.contains(&format!("both finish_last and {other}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn planned_finish_last_refuses_algebraic_operator() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_finish_algebraic");
+    let input = planned_finish_case(&dir, true);
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["models"]["Z"] = json!({
+        "variables": {"z": {"type": "unknown", "default": 0.0}},
+        "equations": [
+            {"lhs": {"op": "-", "args": ["z", 1.0]}, "rhs": 0.0},
+            {"lhs": {"op": "+", "args": ["z", 2.0]}, "rhs": 0.0}
+        ]
+    });
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    // A valid solve covers z, so the unknown-coverage check alone cannot
+    // catch the second residual being assigned to finish_last.
+    let mut rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    rc["operators"]["alg"] = json!({"select": {"terms": ["Z.residual[1]"]}});
+    rc["operators"]["bad_finish"] = json!({"select": {"terms": ["Z.residual[2]"]}});
+    let mut split = rc["schedule"].take();
+    split["split_explicit"]["finish_last"] = json!(["remove", "bad_finish"]);
+    rc["schedule"] = json!({"sequence": [
+        {"solve": "alg", "unknowns": ["Z.z"], "method": {"newton": {}}},
+        split
+    ]});
     std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
     let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
-        panic!("finish_last naming a slow operator is refused");
+        panic!("finish_last naming an algebraic operator is refused");
     };
     let err = e.to_string();
     assert!(
-        err.contains("split_explicit_invalid") && err.contains("finish_last"),
+        err.contains("operator_kind_mismatch") && err.contains("/split_explicit/finish_last/1"),
         "{err}"
     );
 }

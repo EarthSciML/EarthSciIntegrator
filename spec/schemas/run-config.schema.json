@@ -439,6 +439,12 @@
               "type": "object",
               "propertyNames": {"$ref": "#/$defs/operatorName"},
               "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "finish_bind_dt": {
+              "description": "Operator-specific finish_last bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
             }
           }
         }

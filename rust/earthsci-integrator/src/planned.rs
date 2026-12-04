@@ -1516,7 +1516,7 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     | "finish_last" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
-                    "frozen" | "bind_dt" | "scalar_bind_dt" => continue,
+                    "frozen" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt" => continue,
                     _ => None,
                 };
                 match (role, v) {
