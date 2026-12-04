@@ -60,7 +60,7 @@ mutable struct Run
     # Filled by forward!
     controllers::Dict{String, ControllerState}
     tape::Tape
-    checkpoints::Vector{Checkpoint}
+    checkpoints::Union{Vector{Checkpoint}, FileCheckpoints}
     outputs::Vector{Tuple{Float64, Vector{Float64}}}
     u::Vector{Float64}
     accepted::Int
@@ -824,18 +824,40 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
 end
 
 """
-    forward!(run) -> run
+    forward!(run; checkpoint_dir=nothing) -> run
 
 Run the schedule forward over the case's interval with every leaf's
 controller on, recording the tape, a checkpoint at every macro-step boundary,
 and the outputs. A non-success return code from any leaf ends the run with
 that code (spec/methods.md §12), stored in `run.retcode` and `run.failure`.
+
+Pass `checkpoint_dir` to keep the complete checkpoints in a unique temporary
+file in that directory. Indexed reads and replay load one checkpoint at a time.
+The directory must exist and remain available while using the run. Julia
+removes the temporary file on normal process exit. Each solve uses a new file.
+An error writing the file throws and marks the run unsuccessful.
 """
-function forward!(run::Run)
+function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = nothing)
+    checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
+    return try
+        path, io = mktemp(abspath(checkpoint_dir))
+        try
+            return _forward!(run, FileCheckpoints(path, Int64[]), io)
+        finally
+            close(io)
+        end
+    catch err
+        run.retcode = "Failure"
+        run.failure = sprint(showerror, err)
+        rethrow()
+    end
+end
+
+function _forward!(run::Run, checkpoints, io)
     run.pcur = nothing
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
     run.tape = Tape()
-    run.checkpoints = Checkpoint[]
+    run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
     run.accepted = run.rejected = run.nf = 0
     run.q = 0.0
@@ -864,7 +886,7 @@ function forward!(run::Run)
                     # step.after (D138): the leading solve nodes run first,
                     # at ta, and the limits are evaluated on their result.
                     push!(run.every_at, copy(run.every_last))
-                    push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+                    save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
                     n0 = length(run.tape.records)
                     history = Vector{eltype(u)}[]
@@ -888,7 +910,7 @@ function forward!(run::Run)
             ta, tb = run.bounds[k + 1], run.bounds[k + 2]
             if lead == 0
                 push!(run.every_at, copy(run.every_last))
-                push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+                save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                 ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
@@ -899,8 +921,9 @@ function forward!(run::Run)
             tb in run.output_times && push!(run.outputs, (tb, copy(u)))
         end
         K = length(run.bounds) - 1
-        push!(run.checkpoints, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+        save_checkpoint!(checkpoints, io, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
         run.retcode = "Success"
+        run.failure = ""
     catch e
         e isa RunFailure || rethrow()
         run.retcode = e.retcode
