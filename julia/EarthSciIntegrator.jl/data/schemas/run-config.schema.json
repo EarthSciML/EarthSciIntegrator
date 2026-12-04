@@ -729,7 +729,7 @@
             "description": "An expression limit (spec/run-config.md §3.4, D178): an expression over the flattened model's qualified names, its value in seconds, the minimum over its cells when it reads arrays outside a faq.",
             "type": "object", "required": ["name", "expr"], "additionalProperties": false,
             "properties": {
-              "name": {"description": "The limit's name: its limit document is derived/<name>.limit.esm and a step it sizes records it as its reason.", "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+              "name": {"description": "The limit's name: its limit document is derived/<name>.limit.esm and a step it sizes records it as its reason.", "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "not": {"const": "auto"}},
               "expr": {"description": "An esm expression (a number, a qualified name, or an operator node)."}
             }
           }

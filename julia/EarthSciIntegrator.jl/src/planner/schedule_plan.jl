@@ -1226,6 +1226,13 @@ function check_forcing_refresh(ctx, step::AbstractDict)
                 "a step must not cross a forcing epoch (spec/plan.md §7.3)"
         )
     end
+    for n in limit_forcing(m, ctx.config)
+        m.forcing[n].cadence == "discrete" || continue
+        refuse(
+            "forcing_refresh_not_hit", hit === nothing ? "/step" : "/step/hit",
+            "a step limit reads the time-varying data-fed parameter $n, so step.hit must name forcing_refresh"
+        )
+    end
     return nothing
 end
 
@@ -1233,28 +1240,45 @@ end
 # ---------------------------------------------------------------------------
 # Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D178)
 
-"""
-    expr_limits(config) -> Vector{Tuple{String, Any}}
-
-Every expression limit `(name, expr)` of the run config, `step.limits` and
-every subcycle's, in code-point order of name (§6.8, D178).
-"""
-function expr_limits(config)
-    out = Dict{String, Any}()
-    add(list) = for l in list
-        l isa AbstractDict && haskey(l, "expr") && (out[String(l["name"])] = l["expr"])
-    end
-    add(get(get(config, "step", Dict{String, Any}()), "limits", Any[]))
+"""The limits of the macro step and every adaptive subcycle."""
+function limit_lists(config)
+    lists = Any[get(get(config, "step", Dict{String, Any}()), "limits", Any[])]
     function walk(x)
         if x isa AbstractDict
-            haskey(x, "subcycle") && haskey(x, "limits") && add(x["limits"])
+            haskey(x, "subcycle") && haskey(x, "limits") && push!(lists, x["limits"])
             foreach(walk, values(x))
         elseif x isa AbstractVector
             foreach(walk, x)
         end
+        return nothing
     end
     walk(get(config, "schedule", nothing))
+    return lists
+end
+
+"""Every expression limit `(name, expr)` in code-point order of name."""
+function expr_limits(config)
+    out = Dict{String, Any}()
+    for list in limit_lists(config), l in list
+        l isa AbstractDict && haskey(l, "expr") && (out[String(l["name"])] = l["expr"])
+    end
     return Tuple{String, Any}[(k, out[k]) for k in sort!(collect(keys(out)))]
+end
+
+"""Data-fed parameters used by observed or expression step limits."""
+function limit_forcing(m::PlanModel, config)
+    isempty(m.forcing) && return String[]
+    refs = Set{String}()
+    for list in limit_lists(config), l in list
+        if l isa AbstractString
+            push!(refs, String(l))
+        elseif haskey(l, "expr")
+            expression_refs = Set{String}()
+            shape = expr_limit_shape(m, l["expr"], Set{String}(), expression_refs)
+            shape isa Tuple || union!(refs, expression_refs)
+        end
+    end
+    return sort!(forcing_among(m, observed_closure(m, sort!(collect(refs)))))
 end
 
 """
@@ -1271,7 +1295,7 @@ function expr_limit_shape(m::PlanModel, e, bound::Set{String}, refs::Set{String}
         (s in bound || s == "t") && return String[]
         name_kind(m, s) === nothing && return ("name_unresolved", "$s is not a name of the flattened model")
         push!(refs, s)
-        return get(m.shapes, s, String[])
+        return _name_shape(m, s)
     end
     e isa Number && return String[]
     e isa AbstractString && return name(String(e))
@@ -1304,7 +1328,8 @@ function expr_limit_shape(m::PlanModel, e, bound::Set{String}, refs::Set{String}
         return ("limit_expr_invalid", "an expression limit cannot contain makearray")
     end
     shape = String[]
-    for a in args
+    bindings = get(e, "bindings", Dict{String, Any}())
+    for a in Iterators.flatten((args, values(bindings)))
         s = expr_limit_shape(m, a, bound, refs)
         s isa Tuple && return s
         isempty(s) && continue
@@ -1328,12 +1353,13 @@ function expr_limit_rhs(m::PlanModel, e)
     (shape isa Tuple || isempty(shape)) && return e
     names = ["_l$k" for k in eachindex(shape)]
     function at_cell(x)
-        x isa AbstractString && haskey(m.shapes, x) && return Dict{String, Any}("op" => "index", "args" => Any[String(x), names...])
+        x isa AbstractString && !isempty(_name_shape(m, x)) && return Dict{String, Any}("op" => "index", "args" => Any[String(x), names...])
         x isa AbstractDict || return x
         op = get(x, "op", "")
         (op == "index" || op == "faq") && return x
         y = Dict{String, Any}(k => v for (k, v) in x)
         haskey(y, "args") && (y["args"] = Any[at_cell(a) for a in y["args"]])
+        haskey(y, "bindings") && (y["bindings"] = Dict{String, Any}(k => at_cell(v) for (k, v) in y["bindings"]))
         return y
     end
     return Dict{String, Any}(

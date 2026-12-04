@@ -109,6 +109,37 @@ fn buffers_at_t0_are_esm_problems() {
 }
 
 #[test]
+fn expression_limit_reads_the_current_forcing_record() {
+    use earthsci_integrator::schedule::RunSpec;
+    use earthsci_integrator::tape::TapeRecord;
+
+    let model = repo().join("tests/conformance/toys/data_decay.esm");
+    let (_, dir, data) = planned_with("data_decay_expression_limit", &model, |rc| {
+        rc["step"] = json!({
+            "hit": ["forcing_refresh"],
+            "limits": [{"name": "forcing_cap", "expr": {"op": "/", "args": [
+                0.09, {"op": "index", "args": ["Decay.F_k", 1, 1]}
+            ]}}]
+        });
+    });
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let first = run
+        .tape
+        .records
+        .iter()
+        .find_map(|r| match r {
+            TapeRecord::Macro { dt, reason, .. } => Some((*dt, reason.as_str())),
+            _ => None,
+        })
+        .unwrap();
+    // The first record is 0.00015. Its default 0.0001 would give 900 s.
+    assert_eq!(first.1, "forcing_cap");
+    assert!((first.0 - 600.0).abs() < 1e-10, "{first:?}");
+}
+
+#[test]
 fn initial_state_reads_data() {
     let (case, plan_dir, data) = planned("data_decay_ic", "data_decay_ic.esm");
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();

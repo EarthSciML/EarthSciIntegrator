@@ -993,9 +993,8 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
     for (o, e) in expr_limits(ctx.config)
         refs = Set{String}()
         expr_limit_shape(m, e, Set{String}(), refs)
-        obs = sort!([x for x in refs if is_observed(m, x)])
         extra = Any[(frozen_state(1), Dict{String, Any}("type" => "unknown", "default" => 0.0), expr_limit_rhs(m, e))]
-        d = DerivedDocument(_rhs_document(m, o, Term[], false; extra, extra_refs = obs))
+        d = DerivedDocument(_rhs_document(m, o, Term[], false; extra, extra_refs = sort!(collect(refs))))
         path = "derived/$o.limit.esm"
         b.observed_docs[path] = d
         derived[path] = Dict{String, Any}("kind" => "limit", "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))

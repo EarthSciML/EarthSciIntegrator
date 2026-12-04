@@ -88,6 +88,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     # owners, each term's locality, selection, then operator classes.
     ctx.terms = build_terms(m; inline = String[String(x) for x in get(config, "inline", String[])])  # D144
     mark_used_forcing!(m, ctx.terms)                     # §4.1
+    union!(m.used_forcing, limit_forcing(m, config))
     term_localities!(ctx, ctx.terms)
     ctx.maps = map_operators(m, config)                  # §5.1.5, before selection's refusals
     ctx.ops = select_operators(m, ctx.terms, config)
