@@ -1423,9 +1423,11 @@ fn build_split<T: Scalar>(
         }
     }
     let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
-    for (key, expected, actual) in [
+    for (key, verb, when, expected, actual) in [
         (
             "average",
+            "averages",
+            "",
             &se.average,
             scalar_ops
                 .clone()
@@ -1434,18 +1436,20 @@ fn build_split<T: Scalar>(
         ),
         (
             "step_start",
+            "samples",
+            " at the step's start",
             &se.step_start,
             scalar_ops.clone().flat_map(|op| op.started()).collect(),
         ),
     ] {
         if let Some(o) = expected.iter().find(|o| !actual.contains(*o)) {
             return Err(Error::Config(format!(
-                "split_explicit {id}: {key} names {o:?}, which no scalar operator reads with that sampling policy (spec/run-config.md §4.11)"
+                "split_explicit {id}: {key} names {o:?}, which no scalar operator of the node {verb}{when} (spec/run-config.md §4.11)"
             )));
         }
         if let Some(o) = actual.iter().find(|o| !expected.contains(*o)) {
             return Err(Error::Config(format!(
-                "split_explicit {id}: a scalar operator has held input {o:?}, which {key} does not name (spec/run-config.md §4.11)"
+                "split_explicit {id}: a scalar operator {verb} {o:?}{when}, which the node's {key} does not name (spec/run-config.md §4.11)"
             )));
         }
     }
