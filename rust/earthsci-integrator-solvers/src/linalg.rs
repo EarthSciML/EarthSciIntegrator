@@ -434,53 +434,6 @@ impl Structure {
     }
 }
 
-/// Independent blocks sharing a certified pattern, with lanes contiguous
-/// for each stored entry. Elimination fill is allocated by the solver.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReducedBlockMatrix<T> {
-    ncells: usize,
-    pattern: Arc<BlockReduction>,
-    data: Vec<T>,
-    /// Off-pattern entries inside a block become negative zero after -J.
-    implicit_zero: T,
-}
-
-impl<T: Scalar> ReducedBlockMatrix<T> {
-    /// Adds values at the stored state indices, with lanes innermost.
-    pub fn add_block_entries(&mut self, mut value: impl FnMut(usize, usize) -> T) {
-        let nc = self.ncells;
-        let n = self.pattern.size();
-        for (slot, &k) in self.pattern.entries().iter().enumerate() {
-            let (row, col) = (k / n * nc, k % n * nc);
-            for c in 0..nc {
-                self.data[slot * nc + c] += value(row + c, col + c);
-            }
-        }
-    }
-
-    fn shift(&mut self, jac: &Self, sigma: T, mass: Option<&[bool]>) {
-        assert_eq!(self.ncells, jac.ncells);
-        assert!(Arc::ptr_eq(&self.pattern, &jac.pattern) || self.pattern == jac.pattern);
-        self.implicit_zero = -jac.implicit_zero;
-        for (dst, &src) in self.data.iter_mut().zip(&jac.data) {
-            *dst = -src;
-        }
-        let nc = self.ncells;
-        let n = self.pattern.size();
-        for (slot, &k) in self.pattern.entries().iter().enumerate() {
-            let row = k / n;
-            if row == k % n {
-                for lane in 0..nc {
-                    if !mass.is_some_and(|m| m[row * nc + lane]) {
-                        let at = slot * nc + lane;
-                        self.data[at] = sigma - jac.data[at];
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Storage `jac` accumulates into (spec/operator-interface.md §4).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatrixStorage<T> {
@@ -493,8 +446,6 @@ pub enum MatrixStorage<T> {
         n: usize,
         data: Vec<T>,
     },
-    /// Block-diagonal storage for a known structural pattern.
-    ReducedBlock(ReducedBlockMatrix<T>),
     /// `column` storage (D131, D153) of `layout`: per column, LAPACK band
     /// storage of its `m × m` matrix with room for pivoting's fill,
     /// `ld = 2kl + ku + 1` rows by `m` columns, column-major, local entry
@@ -511,7 +462,8 @@ pub enum MatrixStorage<T> {
         layout: Arc<CellBlockLayout>,
         data: Vec<T>,
     },
-    /// Sparse independent cell blocks.
+    /// Sparse independent cell blocks, including lane-innermost storage for a
+    /// certified pattern.
     SparseBlock(SparseBlockMatrix<T>),
 }
 
@@ -548,12 +500,7 @@ impl<T: Scalar> MatrixStorage<T> {
     }
 
     pub(crate) fn reduced_block(ncells: usize, pattern: Arc<BlockReduction>) -> Self {
-        Self::ReducedBlock(ReducedBlockMatrix {
-            ncells,
-            data: vec![T::zero(); pattern.entries().len() * ncells],
-            pattern,
-            implicit_zero: T::zero(),
-        })
+        Self::SparseBlock(SparseBlockMatrix::reduced(ncells, pattern))
     }
 
     /// Zeroed banded storage for an explicit, possibly mixed column layout.
@@ -574,9 +521,9 @@ impl<T: Scalar> MatrixStorage<T> {
 
     /// Sets every entry to zero.
     pub fn clear(&mut self) {
-        self.data_mut().fill(T::zero());
-        if let MatrixStorage::ReducedBlock(a) = self {
-            a.implicit_zero = T::zero();
+        match self {
+            MatrixStorage::SparseBlock(a) => a.clear(),
+            _ => self.data_mut().fill(T::zero()),
         }
     }
 
@@ -584,7 +531,6 @@ impl<T: Scalar> MatrixStorage<T> {
     pub fn data(&self) -> &[T] {
         match self {
             MatrixStorage::SparseBlock(a) => &a.data,
-            MatrixStorage::ReducedBlock(a) => &a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
             | MatrixStorage::Banded { data, .. }
@@ -596,7 +542,6 @@ impl<T: Scalar> MatrixStorage<T> {
     pub fn data_mut(&mut self) -> &mut [T] {
         match self {
             MatrixStorage::SparseBlock(a) => &mut a.data,
-            MatrixStorage::ReducedBlock(a) => &mut a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
             | MatrixStorage::Banded { data, .. }
@@ -606,22 +551,10 @@ impl<T: Scalar> MatrixStorage<T> {
 
     /// Adds `v` to the entry at state indices `(row, col)`. For block-diagonal
     /// storage both indices must be in the same cell. With a certified
-    /// pattern, the entry must also belong to that pattern.
+    /// pattern, nonzero values must also belong to that pattern.
     pub fn add(&mut self, row: usize, col: usize, v: T) {
         match self {
             MatrixStorage::SparseBlock(a) => a.add(row, col, v),
-            MatrixStorage::ReducedBlock(a) => {
-                let nc = a.ncells;
-                assert_eq!(
-                    row % nc,
-                    col % nc,
-                    "block-diagonal entry ({row}, {col}) crosses cells"
-                );
-                let slot = a.pattern.entry_slot(row / nc, col / nc).unwrap_or_else(|| {
-                    panic!("block-diagonal entry ({row}, {col}) is outside its pattern")
-                });
-                a.data[slot * nc + row % nc] += v;
-            }
             MatrixStorage::Dense { n, data } => data[col * *n + row] += v,
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -648,15 +581,6 @@ impl<T: Scalar> MatrixStorage<T> {
     pub fn get(&self, row: usize, col: usize) -> T {
         match self {
             MatrixStorage::SparseBlock(a) => a.get(row, col),
-            MatrixStorage::ReducedBlock(a) => {
-                let nc = a.ncells;
-                if row % nc != col % nc {
-                    return T::zero();
-                }
-                a.pattern
-                    .entry_slot(row / nc, col / nc)
-                    .map_or(a.implicit_zero, |slot| a.data[slot * nc + row % nc])
-            }
             MatrixStorage::Dense { n, data } => data[col * *n + row],
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -699,9 +623,6 @@ impl<T: Scalar> MatrixStorage<T> {
         let alg = |i: usize| mass.is_some_and(|m| m[i]);
         match (self, jac) {
             (MatrixStorage::SparseBlock(a), MatrixStorage::SparseBlock(j)) => {
-                a.shift(j, sigma, mass)
-            }
-            (MatrixStorage::ReducedBlock(a), MatrixStorage::ReducedBlock(j)) => {
                 a.shift(j, sigma, mass)
             }
             (MatrixStorage::Dense { n, data }, MatrixStorage::Dense { n: n2, data: j }) => {
@@ -913,6 +834,8 @@ pub struct BlockLu<T> {
     reduced: bool,
     /// Original structural entries, saved only when accepting a weak pivot.
     weak_matrix: Vec<T>,
+    /// Value of unstored entries in a saved compact matrix.
+    weak_implicit_zero: T,
     /// Factors, lane-innermost in the reduction's slots or in dense order.
     lu: Vec<T>,
     /// Row interchanges per lane: `piv[k·ncells + c]`.
@@ -934,6 +857,7 @@ impl<T: Scalar> BlockLu<T> {
             reduction: None,
             reduced: false,
             weak_matrix: Vec::new(),
+            weak_implicit_zero: T::zero(),
             lu: Vec::new(),
             piv: (0..n)
                 .flat_map(|k| std::iter::repeat_n(k, ncells))
@@ -966,14 +890,15 @@ impl<T: Scalar> BlockLu<T> {
         self.factor_dense()
     }
 
-    fn factor_reduced_matrix(&mut self, a: &ReducedBlockMatrix<T>) -> bool {
-        assert_eq!(self.ncells, a.ncells);
-        let pattern = self.reduction.as_ref().expect("a block reduction");
-        assert!(Arc::ptr_eq(pattern, &a.pattern) || pattern == &a.pattern);
-        if self.try_reduction(&a.data, Some(a.implicit_zero)) {
+    fn factor_reduced_matrix(&mut self, a: &SparseBlockMatrix<T>) -> bool {
+        let (ncells, pattern, zero) = a.reduction().expect("a reduced block matrix");
+        assert_eq!(self.ncells, ncells);
+        let reduction = self.reduction.as_ref().expect("a block reduction");
+        assert!(Arc::ptr_eq(reduction, pattern) || reduction == pattern);
+        if self.try_reduction(&a.data, Some(zero)) {
             return true;
         }
-        self.expand_pattern(a.pattern.entries(), &a.data, a.implicit_zero);
+        self.expand_pattern(pattern.entries(), &a.data, zero);
         self.factor_dense()
     }
 
@@ -986,7 +911,9 @@ impl<T: Scalar> BlockLu<T> {
             return false;
         };
         let nc = self.ncells;
-        self.lu.resize(pattern.positions().len() * nc, T::zero());
+        let len = pattern.positions().len() * nc;
+        let was_dense = self.lu.len() > len;
+        self.lu.resize(len, T::zero());
         if let Some(zero) = implicit_zero {
             let (entries, fill) = self.lu.split_at_mut(a.len());
             entries.copy_from_slice(a);
@@ -999,7 +926,13 @@ impl<T: Scalar> BlockLu<T> {
         let Some(accepted) = pattern.factor(&mut self.lu, nc) else {
             return false;
         };
+        // Keep the allocation across successive dense retries, then give it
+        // back once reduced factors can take over.
+        if was_dense {
+            self.lu.shrink_to_fit();
+        }
         if accepted == AcceptedReduction::BoundedGrowth {
+            self.weak_implicit_zero = implicit_zero.unwrap_or_else(T::zero);
             if implicit_zero.is_some() {
                 self.weak_matrix.extend_from_slice(a);
             } else {
@@ -1109,7 +1042,11 @@ impl<T: Scalar> BlockLu<T> {
         // A weak pivot can overflow substitution for this RHS even though
         // its factors are finite. Reconstruct the matrix only on that path.
         let mut dense = Self::new(nc, self.n, self.pivot);
-        dense.expand_pattern(pattern.entries(), &self.weak_matrix, T::zero());
+        dense.expand_pattern(
+            pattern.entries(),
+            &self.weak_matrix,
+            self.weak_implicit_zero,
+        );
         if dense.factor_dense() {
             b.copy_from_slice(&original_rhs);
             if transpose {
@@ -1577,7 +1514,9 @@ impl<T: Scalar> LinearSolver<T> {
         match self {
             LinearSolver::Dense(lu) => lu.factor(a.data()),
             LinearSolver::Block(lu) => match a {
-                MatrixStorage::ReducedBlock(a) => lu.factor_reduced_matrix(a),
+                MatrixStorage::SparseBlock(a) if a.reduction().is_some() => {
+                    lu.factor_reduced_matrix(a)
+                }
                 _ => lu.factor(a.data()),
             },
             LinearSolver::Banded(lu) => lu.factor(a.data()),
@@ -1756,10 +1695,11 @@ mod tests {
         let mut mass = vec![false; n * lanes];
         mass[0] = true;
 
-        for (iteration, diag) in [5.0, 0.0, 5.0].into_iter().enumerate() {
+        for diag in [5.0, 0.0, 5.0] {
             jac.clear();
             dense_jac.clear();
             for matrix in [&mut jac, &mut dense_jac] {
+                matrix.add(0, 3 * lanes, -0.0);
                 for c in 0..lanes {
                     for i in 0..n {
                         let at = i * lanes + c;
@@ -1781,14 +1721,17 @@ mod tests {
                     );
                 }
             }
-            let MatrixStorage::ReducedBlock(matrix) = &shifted else {
+            let MatrixStorage::SparseBlock(matrix) = &shifted else {
                 unreachable!();
             };
             assert!(compact_lu.factor_reduced_matrix(matrix));
             assert!(dense_input_lu.factor(dense_shifted.data()));
             assert_eq!(compact_lu.reduced, diag != 0.0);
-            if iteration == 0 {
+            if compact_lu.reduced {
                 assert_eq!(compact_lu.lu.len(), (n + edges.len() + 1) * lanes);
+                assert!(compact_lu.lu.capacity() < n * n * lanes);
+            } else {
+                assert_eq!(compact_lu.lu.len(), n * n * lanes);
             }
             for solve in [BlockLu::solve, BlockLu::solve_t] {
                 let mut x = [1.0; 8];
@@ -1943,21 +1886,32 @@ mod tests {
     #[test]
     fn weak_reduced_pivot_retries_overflowing_substitution() {
         let pattern = Arc::new(BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap());
-        let mut matrix = MatrixStorage::reduced_block(1, pattern.clone());
-        for (i, j, value) in [(0, 0, 0.5), (0, 1, 1.0), (1, 0, 1.0), (2, 2, 1.0)] {
-            matrix.add(i, j, value);
+        let mut jac = MatrixStorage::reduced_block(1, pattern.clone());
+        let mut dense_jac = MatrixStorage::zeros(Structure::BlockDiagonal { ncells: 1, n: 3 }, 3);
+        for (i, j, value) in [(0, 0, 0.5), (0, 1, -1.0), (1, 0, -1.0), (1, 1, 1.0)] {
+            jac.add(i, j, value);
+            dense_jac.add(i, j, value);
         }
+        let mut matrix = jac.clone();
+        matrix.shifted_negation(&jac, 1.0);
+        let mut dense_matrix = dense_jac.clone();
+        dense_matrix.shifted_negation(&dense_jac, 1.0);
+
         let mut solver = BlockLu::new(1, 3, true);
         solver.set_reduction(pattern);
         let mut solver = LinearSolver::Block(solver);
         assert!(solver.factor(&matrix));
         assert!(matches!(&solver, LinearSolver::Block(lu) if lu.reduced));
-        let mut b = [1e308, 0.0, 1.0];
-        solver.solve(&mut b);
-        assert_eq!(b, [0.0, 1e308, 1.0]);
-        let mut b = [1e308, 0.0, 1.0];
-        solver.solve_t(&mut b);
-        assert_eq!(b, [0.0, 1e308, 1.0]);
+        let mut dense = LinearSolver::Block(BlockLu::new(1, 3, true));
+        assert!(dense.factor(&dense_matrix));
+        for solve in [LinearSolver::solve, LinearSolver::solve_t] {
+            let mut b = [1e308, 0.0, -0.0];
+            let mut expected = b;
+            solve(&dense, &mut expected);
+            solve(&solver, &mut b);
+            assert_eq!(b, [0.0, 1e308, 0.0]);
+            assert_eq!(b.map(f64::to_bits), expected.map(f64::to_bits));
+        }
         let mut b = [1.0, 0.0, 1.0];
         solver.solve(&mut b);
         assert_eq!(b, [0.0, 1.0, 1.0]);

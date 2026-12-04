@@ -80,7 +80,7 @@ fn theta_selects_blocks_from_the_restricted_jacobian() {
             let jac = &work.imp().unwrap().jac;
             assert!(matches!(
                 jac,
-                earthsci_integrator::operator::MatrixStorage::ReducedBlock(_)
+                earthsci_integrator::operator::MatrixStorage::SparseBlock(_)
             ));
             assert!(jac.data().len() < ncells * n * n);
             leaf.put_work(work);

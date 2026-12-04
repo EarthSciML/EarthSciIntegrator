@@ -1,6 +1,7 @@
 //! Sparse Jacobian storage and pivoted LU for independent leaf blocks.
 
 use crate::linalg::CellBlockLayout;
+use crate::reduction::BlockReduction;
 use crate::Scalar;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,14 +10,18 @@ use std::sync::Arc;
 enum Blocks {
     Uniform(usize),
     Mixed(Arc<CellBlockLayout>),
+    Reduced(usize, Arc<BlockReduction>),
 }
 
-/// Sparse columns with an entry slot for every diagonal and assembled band point.
+/// Sparse storage for independent blocks, assembled by column or in slots
+/// from a certified pattern shared by all lanes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseBlockMatrix<T> {
     blocks: Blocks,
     columns: Vec<HashMap<usize, usize>>,
     pub(crate) data: Vec<T>,
+    /// Off-pattern entries within a reduced block become negative zero after -J.
+    implicit_zero: T,
 }
 
 impl<T: Scalar> SparseBlockMatrix<T> {
@@ -29,18 +34,59 @@ impl<T: Scalar> SparseBlockMatrix<T> {
         Self::new(Blocks::Mixed(layout), n)
     }
 
+    pub(crate) fn reduced(ncells: usize, pattern: Arc<BlockReduction>) -> Self {
+        let len = ncells * pattern.entries().len();
+        Self {
+            blocks: Blocks::Reduced(ncells, pattern),
+            columns: Vec::new(),
+            data: vec![T::zero(); len],
+            implicit_zero: T::zero(),
+        }
+    }
+
     fn new(blocks: Blocks, n: usize) -> Self {
         Self {
             blocks,
             columns: (0..n).map(|i| HashMap::from([(i, i)])).collect(),
             data: vec![T::zero(); n],
+            implicit_zero: T::zero(),
         }
+    }
+
+    pub(crate) fn reduction(&self) -> Option<(usize, &Arc<BlockReduction>, T)> {
+        match &self.blocks {
+            Blocks::Reduced(ncells, pattern) => Some((*ncells, pattern, self.implicit_zero)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.data.fill(T::zero());
+        self.implicit_zero = T::zero();
     }
 
     pub(crate) fn add(&mut self, row: usize, col: usize, value: T) {
         let same_block = match &self.blocks {
             Blocks::Uniform(ncells) => row % ncells == col % ncells,
             Blocks::Mixed(layout) => layout.same_block(row, col),
+            Blocks::Reduced(ncells, pattern) => {
+                let lane = row % ncells;
+                assert_eq!(
+                    lane,
+                    col % ncells,
+                    "entry ({row}, {col}) crosses cell blocks"
+                );
+                let (i, j) = (row / ncells, col / ncells);
+                if let Some(slot) = pattern.entry_slot(i, j) {
+                    self.data[slot * ncells + lane] += value;
+                } else {
+                    assert!(
+                        value == T::zero() && i < pattern.size() && j < pattern.size(),
+                        "block-diagonal entry ({row}, {col}) is outside its pattern"
+                    );
+                }
+                return;
+            }
         };
         assert!(
             same_block,
@@ -80,16 +126,57 @@ impl<T: Scalar> SparseBlockMatrix<T> {
                     }
                 }
             }
+            Blocks::Reduced(ncells, pattern) => {
+                let width = pattern.size();
+                for (slot, &k) in pattern.entries().iter().enumerate() {
+                    let (row, col) = (k / width * ncells, k % width * ncells);
+                    for lane in 0..ncells {
+                        self.data[slot * ncells + lane] += entry(row + lane, col + lane);
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn get(&self, row: usize, col: usize) -> T {
+        if let Some((ncells, pattern, zero)) = self.reduction() {
+            if row % ncells != col % ncells {
+                return T::zero();
+            }
+            return pattern
+                .entry_slot(row / ncells, col / ncells)
+                .map_or(zero, |slot| self.data[slot * ncells + row % ncells]);
+        }
         self.columns[col]
             .get(&row)
             .map_or(T::zero(), |&i| self.data[i])
     }
 
     pub(crate) fn shift(&mut self, jac: &Self, sigma: T, mass: Option<&[bool]>) {
+        if let (Blocks::Reduced(ncells, pattern), Blocks::Reduced(jcells, jpattern)) =
+            (&self.blocks, &jac.blocks)
+        {
+            assert_eq!(ncells, jcells);
+            assert!(Arc::ptr_eq(pattern, jpattern) || pattern == jpattern);
+            self.implicit_zero = -jac.implicit_zero;
+            for (dst, &src) in self.data.iter_mut().zip(&jac.data) {
+                *dst = -src;
+            }
+            let ncells = *ncells;
+            let width = pattern.size();
+            for (slot, &k) in pattern.entries().iter().enumerate() {
+                let row = k / width;
+                if row == k % width {
+                    for lane in 0..ncells {
+                        if !mass.is_some_and(|m| m[row * ncells + lane]) {
+                            let at = slot * ncells + lane;
+                            self.data[at] = sigma - jac.data[at];
+                        }
+                    }
+                }
+            }
+            return;
+        }
         assert_eq!(self.blocks, jac.blocks);
         self.columns.clone_from(&jac.columns);
         self.data.resize(jac.data.len(), T::zero());
@@ -123,6 +210,10 @@ impl<T: Scalar> SparseBlockLu<T> {
     }
 
     pub(crate) fn factor(&mut self, matrix: &SparseBlockMatrix<T>) -> bool {
+        assert!(
+            matrix.reduction().is_none(),
+            "sparse_block_lu needs assembled columns"
+        );
         let n = matrix.columns.len();
         let mut columns: Vec<HashMap<usize, T>> = matrix
             .columns
