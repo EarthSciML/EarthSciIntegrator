@@ -236,12 +236,6 @@ pub struct LeafSpec<T: Scalar> {
     /// `every` (`hold: "tendency"`): re-evaluated only on steps that contain
     /// a firing time `phase + k·period`, and held in between (D145).
     pub frozen_every: Vec<Option<(f64, f64)>>,
-    /// A constant tendency over the model state that an enclosing
-    /// `split_explicit` node sets for each RK stage (spec/run-config.md
-    /// §4.11, D173): the slow tendency at the stage's predictor, added to
-    /// every right-hand side of the leaf's steps, like the frozen sum.
-    /// `None` outside a `split_explicit` node.
-    pub constant: Mutex<Option<Vec<T>>>,
 }
 
 /// A unit leaf's link to its operators and its re-sharding signal
@@ -504,12 +498,6 @@ impl<T: Scalar> LeafSpec<T> {
         buf
     }
 
-    /// Whether an enclosing `split_explicit` node has set a constant
-    /// tendency (D173).
-    pub fn has_constant(&self) -> bool {
-        self.constant.lock().map(|g| g.is_some()).unwrap_or(false)
-    }
-
     /// Whether the leaf advances only part of the model state: its
     /// operators' writes are not every DOF (operator-interface.md §1, §8.2).
     pub fn is_partial(&self) -> bool {
@@ -552,6 +540,7 @@ impl<T: Scalar> LeafSpec<T> {
             w: RefCell::new(Some(w)),
             step: Cell::new(None),
             frozen: RefCell::new(Vec::new()),
+            stage_constant: None,
             holds: self
                 .ops
                 .iter()
@@ -1026,11 +1015,23 @@ impl<T: Scalar> LeafSpec<T> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke(self, plan, u, persist, call);
         }
+        self.invoke_global(u, persist, call, None)
+    }
+
+    /// Invokes a global leaf, optionally adding its split-explicit stage's
+    /// slow tendency to each RHS evaluation (D173).
+    pub(crate) fn invoke_global(
+        &self,
+        u: &mut [T],
+        persist: &mut LeafPersist,
+        call: &LeafCall<'_>,
+        stage_constant: Option<&[T]>,
+    ) -> Result<LeafOutcome<T>, Error> {
         if !self.is_partial() {
             let bg: &[T] = &[];
             let mut w = self.take_work(u.len())?;
             w.m.reset_nf();
-            let out = self.invoke_with(&mut w, u, bg, persist, call);
+            let out = self.invoke_with(&mut w, u, bg, persist, call, stage_constant);
             self.put_work(w);
             return out;
         }
@@ -1038,7 +1039,7 @@ impl<T: Scalar> LeafSpec<T> {
         let mut x = self.gather(u);
         let mut w = self.take_work(x.len())?;
         w.m.reset_nf();
-        let out = self.invoke_with(&mut w, &mut x, u, persist, call);
+        let out = self.invoke_with(&mut w, &mut x, u, persist, call, stage_constant);
         self.put_work(w);
         let mut out = out?;
         for (_, s) in &mut out.stop_states {
@@ -1105,9 +1106,11 @@ impl<T: Scalar> LeafSpec<T> {
         background: &[T],
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
+        stage_constant: Option<&[T]>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal } = lw;
-        let b = self.bound(background);
+        let mut b = self.bound(background);
+        b.stage_constant = stage_constant;
         // The held frozen tendencies, carried across invocations (D145).
         // A step attempt's firings stay pending until the step is accepted.
         let held = RefCell::new(HeldFrozen {
@@ -1200,7 +1203,7 @@ impl<T: Scalar> LeafSpec<T> {
                 (!leaf_bound || hb == h)
                     && self.frozen.is_empty()
                     && b.holds.is_none()
-                    && !self.has_constant()
+                    && b.stage_constant.is_none()
             });
             let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
@@ -1676,6 +1679,8 @@ pub struct Bound<'a, T: Scalar> {
     /// The frozen operators' sum at the current step's start, over the
     /// leaf's DOFs ([`freeze`](Bound::freeze)); empty when the leaf has none.
     frozen: RefCell<Vec<T>>,
+    /// The model-space slow tendency of this invocation's split RK stage.
+    stage_constant: Option<&'a [T]>,
     /// Held inputs belong to this invocation, including its rejected steps.
     holds: Option<StepHolds>,
 }
@@ -1781,18 +1786,10 @@ impl<T: Scalar> Bound<'_, T> {
         if StageHoldScope::current().is_none() {
             self.hold_inputs(u, p, t);
         }
-        // An enclosing split_explicit node's slow tendency (D173).
-        let ext: Option<Vec<T>> = leaf.constant.lock().ok().and_then(|g| {
-            g.as_ref()
-                .map(|v| leaf.dofs.iter().map(|&j| v[j]).collect())
-        });
         if leaf.frozen.is_empty() {
-            if let Some(e) = ext {
-                *self.frozen.borrow_mut() = e;
-            }
             return;
         }
-        let mut c = ext.unwrap_or_else(|| vec![T::zero(); u.len()]);
+        let mut c = vec![T::zero(); u.len()];
         let mut hf = held.borrow_mut();
         let HeldFrozen { held, pending } = &mut *hf;
         held.resize(leaf.frozen.len(), None);
@@ -1837,9 +1834,8 @@ impl<T: Scalar> Bound<'_, T> {
         }
     }
 
-    /// The constant sum [`freeze`](Bound::freeze) set, over the leaf's
-    /// state vector: its frozen operators' tendency and an enclosing
-    /// `split_explicit` node's constant; empty when it has neither.
+    /// The frozen operators' sum over the leaf's DOFs, or an empty vector
+    /// when the leaf has none.
     pub fn frozen_sum(&self) -> Vec<T> {
         self.frozen.borrow().clone()
     }
@@ -1990,6 +1986,11 @@ impl<T: Scalar> Bound<'_, T> {
             let c = self.frozen.borrow();
             for (o, &x) in out.iter_mut().zip(c.iter()) {
                 *o += x;
+            }
+            if let Some(slow) = self.stage_constant {
+                for (o, &j) in out.iter_mut().zip(&self.dofs) {
+                    *o += slow[j];
+                }
             }
         }
     }

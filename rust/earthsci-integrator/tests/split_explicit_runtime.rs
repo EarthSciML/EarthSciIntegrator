@@ -442,6 +442,62 @@ const SL: Slice = Slice {
 };
 
 #[test]
+fn split_checkpoint_preserves_the_held_tendency() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut schedule = node(4, "explicit", 0.1, false);
+    schedule["split_explicit"]["frozen"] =
+        json!([{"every": "damping", "period": 2.0 * dt, "hold": "tendency"}]);
+    let spec = RunSpec::with_problem(
+        SL.problem(y0.clone()),
+        &rc(schedule, dt),
+        (0.0, 4.0 * dt),
+        None,
+    )
+    .unwrap();
+    let result = spec.forward(&y0, &[]).unwrap();
+    let mut from = result.checkpoints[1].clone();
+    let to = &result.checkpoints[2];
+    spec.macro_step(
+        from.macro_index,
+        &mut from.u,
+        &mut from.leaves,
+        &from.p,
+        from.t,
+        to.t,
+        to.t - from.t,
+        None,
+        None,
+        &mut from.every,
+    )
+    .unwrap();
+    assert_eq!(from.u, to.u);
+    assert_eq!(from.leaves, to.leaves);
+}
+
+#[test]
+fn split_rejects_nonfinite_slow_only_tendencies() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut problem = SL.problem(y0.clone());
+    problem.operators.retain(|op| op.name() != "advection");
+    let q = SL.q(0, 0);
+    problem.operators.push(Arc::new(Lin {
+        name: "advection".into(),
+        rows: vec![(q, vec![(q, f64::NAN)])],
+    }));
+    let spec = RunSpec::with_problem(
+        problem,
+        &rc(node(4, "explicit", 0.1, false), dt),
+        (0.0, dt),
+        None,
+    )
+    .unwrap();
+    let error = spec.forward(&y0, &[]).unwrap_err();
+    assert!(error.to_string().contains("nonfinite slow tendency"));
+}
+
+#[test]
 fn matches_the_hand_written_scheme() {
     let y0 = SL.smooth();
     let (dt, ns, steps) = (0.2, 6, 5);

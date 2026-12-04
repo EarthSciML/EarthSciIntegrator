@@ -647,19 +647,14 @@ impl<T: Scalar> Schedule<T> {
         self.leaves.len()
     }
 
-    /// Fresh persistent leaf states.
+    /// Fresh persistent state for the ordinary leaves, followed by the slow
+    /// leaf of each split-explicit node.
     pub fn initial_persist(&self) -> Vec<LeafPersist> {
-        // A split_explicit node keeps its leaves' persistent state itself;
-        // a run starts it afresh.
-        for sp in &self.splits {
-            if let Ok(mut g) = sp.persist.lock() {
-                *g = (
-                    sp.slow.initial_persist(),
-                    sp.fast.iter().map(|f| f.initial_persist()).collect(),
-                );
-            }
-        }
-        self.leaves.iter().map(|l| l.initial_persist()).collect()
+        self.leaves
+            .iter()
+            .chain(self.splits.iter().map(|split| &split.slow))
+            .map(LeafSpec::initial_persist)
+            .collect()
     }
 
     /// Methods of every leaf, `(id, alg)`.
@@ -1230,7 +1225,6 @@ fn build_leaf<T: Scalar>(
         dae,
         frozen,
         frozen_every,
-        constant: Default::default(),
     })
 }
 
@@ -1316,10 +1310,6 @@ fn build_split<T: Scalar>(
     // D174: the fast operators' held inputs are taken at each stage's
     // predictor.
     let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
-    let persist = std::sync::Mutex::new((
-        slow.initial_persist(),
-        fast.iter().map(|f| f.initial_persist()).collect(),
-    ));
     Ok(crate::split::SplitSpec {
         id: id.to_string(),
         slow,
@@ -1327,7 +1317,6 @@ fn build_split<T: Scalar>(
         slow_only,
         substeps: se.substeps,
         holds_any,
-        persist,
     })
 }
 
@@ -2167,7 +2156,8 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     macro_step: self.macro_index,
                     tight_newton: self.tight_newton,
                 };
-                self.rhs_calls += sp.step(u, t0, t1, &cx)?;
+                let persist = &mut self.persist[self.sched.leaves.len() + idx];
+                self.rhs_calls += sp.step(u, t0, t1, &cx, persist)?;
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
