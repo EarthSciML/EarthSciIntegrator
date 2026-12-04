@@ -330,6 +330,60 @@ end
         write(joinpath(dir, "plan", "plan.json"), JSON.json(plan))
         pp = EarthSciIntegrator.plan_problem(joinpath(dir, "plan"))
         @test pp.prob.p[findfirst(==("Decay.k"), pp.prob.pnames)] === 2.0
+        # Advance the same plan with a global explicit method. A checkpoint
+        # user can still ask for its derivative after the plan directory is gone.
+        lazyplan = mktempdir(RESULTS_DIR) do temp
+            target = joinpath(temp, "plan")
+            cp(joinpath(dir, "plan"), target)
+            plan["schedule"] = Dict(
+                "leaf" => ["decay"], "alg" => "RK4", "dt" => 0.1,
+                "control" => Dict("dt_scope" => "global")
+            )
+            planpath = joinpath(target, "plan.json")
+            write(planpath, JSON.json(plan))
+            run, _ = build_plan_run(target)
+            _, validated = build_plan_run(target; eager_jacobians = true)
+            @test getfield(validated.prob.operators["decay"], :jac) isa EarthSciIntegrator.PlanDocument
+
+            rel = "derived/decay.jacobian.esm"
+            jacpath = joinpath(target, rel)
+            function replace_jacobian(src)
+                write(jacpath, src)
+                plan["derived"][rel]["sha256"] = bytes2hex(EarthSciIntegrator.sha256(src))
+                write(planpath, JSON.json(plan))
+                return nothing
+            end
+            broken = JSON.parsefile(jacpath)
+            broken["index_sets"]["cell"] = Dict("kind" => "interval", "size" => 1)
+            fields = broken["models"]["JacobianEval"]
+            fields["variables"]["missing"] = Dict("type" => "parameter", "shape" => ["cell"])
+            only(fields["equations"])["rhs"] = Dict("op" => "index", "args" => ["missing", 1])
+            replace_jacobian(JSON.json(broken))
+            _, lazy_broken = build_plan_run(target)
+            @test_throws ConfigError lazy_broken.prob.operators["decay"].jac
+            @test_throws ConfigError build_plan_run(target; eager_jacobians = true)
+
+            replace_jacobian("{")
+            @test_throws r"operator 'decay': building decay\.jacobian\.esm failed" build_plan_run(target)
+            return run
+        end
+        d_op = lazyplan.prob.operators["decay"]
+        handle = getfield(d_op, :jac)
+        @test handle isa EarthSciIntegrator.DeferredBuild
+        @test handle.value === nothing
+        @test EarthSciIntegrator.reads(d_op, lazyplan.prob.N) == [1]
+        @test handle.value === nothing
+        @test forward!(lazyplan).retcode == "Success"
+        @test handle.value === nothing
+        u, p, t = pp.prob.u0, pp.prob.p, first(pp.prob.tspan)
+        v = ones(length(u))
+        eager = pp.prob.operators["decay"]
+        expected = jvp_u!(eager, zero(u), u, p, t, v)
+        js = [Threads.@spawn(jvp_u!(d_op, zero(u), u, p, t, v)) for _ in 1:2]
+        @test all(x -> fetch(x) == expected, js)
+        @test handle.value !== nothing
+        @test d_op.jac === handle.value
+        @test vjp_u!(d_op, zero(u), u, p, t, v) == vjp_u!(eager, zero(u), u, p, t, v)
         rm(dir; recursive = true)
         cache = Dict{Any, Any}()
         serial = plan_problem(plandir; cache, threads = 1).prob.operators["decay"].rhs

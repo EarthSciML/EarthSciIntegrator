@@ -170,6 +170,15 @@ function program_slots(prog)
     return slots
 end
 
+function with_plan_document_error(f, path, opname)
+    try
+        return f()
+    catch e
+        e isa InterruptException && rethrow()
+        throw(ConfigError("operator '$opname': building $(basename(path)) failed: " * sprint(showerror, e)))
+    end
+end
+
 """
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
@@ -182,10 +191,10 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
-    # `json` is a document the runtime made from the one at `path`
-    # (spec/methods.md §16.2), built in its place.
-    prob, prog, u0 = try
-        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(JSON.json(json))
+    # `json` holds verified source for a deferred build or a document the
+    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2).
+    prob, prog, u0 = with_plan_document_error(path, opname) do
+        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
         flat = EarthSciAST.flatten(file)
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
@@ -198,9 +207,6 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
             prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, runtime_array_parameters = arrays)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
-    catch e
-        e isa InterruptException && rethrow()
-        throw(ConfigError("operator '$opname': building $(basename(path)) failed: " * sprint(showerror, e)))
     end
     nslots = EarthSciAST.n_states(prog)
     nslots == length(prob.u0) ||
@@ -325,6 +331,41 @@ mutable struct BandCache
 end
 BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
+# A derivative can first be requested by several callers, including replay.
+# Publish only after a successful build; release the captured source afterwards.
+mutable struct DeferredBuild{T}
+    build::Union{Function, Nothing}
+    value::Union{Nothing, T}
+    lock::ReentrantLock
+end
+DeferredBuild{T}(f) where {T} = DeferredBuild{T}(f, nothing, ReentrantLock())
+resolve(x::Union{Nothing, PlanDocument}) = x
+function resolve(x::DeferredBuild{T}) where {T}
+    return lock(x.lock) do
+        if x.value === nothing
+            x.value = x.build()::T
+            x.build = nothing
+        end
+        x.value::T
+    end
+end
+
+struct DeferredPoints{N} <: AbstractVector{NTuple{N, Int}}
+    data::DeferredBuild{Vector{NTuple{N, Int}}}
+end
+DeferredPoints{N}(f::Function) where {N} = DeferredPoints{N}(DeferredBuild{Vector{NTuple{N, Int}}}(f))
+Base.size(x::DeferredPoints) = size(resolve(x.data))
+Base.getindex(x::DeferredPoints, i::Int) = resolve(x.data)[i]
+Base.IndexStyle(::Type{<:DeferredPoints}) = IndexLinear()
+# Carry the resolved vector in the iterator to avoid a lock for each entry.
+function Base.iterate(x::DeferredPoints)
+    v = resolve(x.data)
+    return isempty(v) ? nothing : (v[1], (v, 2))
+end
+function Base.iterate(::DeferredPoints, (v, i))
+    return i > length(v) ? nothing : (v[i], (v, i + 1))
+end
+
 """
     PlannedOperator
 
@@ -341,7 +382,7 @@ DOF of its row variable's cell that it adds into. `bandpts` are the band
 points as `(k, f, row, col)` (band, field cell, canonical row and column), in
 the order of `points`.
 """
-struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: AbstractOperator
+struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}} <: AbstractOperator
     name::String
     writes::Vector{Int}
     structure::Structure
@@ -349,7 +390,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     linear_in_u::Bool
     rhs::R
     jac::J
-    points::Vector{NTuple{3, Int}}
+    points::Union{Vector{NTuple{3, Int}}, DeferredPoints{3}}
     cache::BandCache
     layout::DofLayout            # the model's canonical layout
     blockable::Bool              # pointwise, with a block plan (`structure.block`)
@@ -358,7 +399,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     forcing::Union{Nothing, ForcingRuntime}
     rhs_fs::EpochSetRef
     jac_fs::EpochSetRef
-    bandpts::Vector{NTuple{4, Int}}
+    bandpts::Union{Vector{NTuple{4, Int}}, DeferredPoints{4}}
     time::Union{Nothing, PlanDocument}
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
@@ -378,6 +419,13 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument}} <: 
     held::Union{Nothing, HeldInputs}
     unlocated::Bool
 end
+
+# Callers inspecting the public Jacobian document get the same PlanDocument
+# as an eager operator. Checking capabilities or rebinding forcing stays lazy.
+function Base.getproperty(op::PlannedOperator{R, DeferredBuild{PlanDocument}}, name::Symbol) where {R}
+    return name === :jac ? resolve(getfield(op, :jac)) : getfield(op, name)
+end
+has_jacobian(op::PlannedOperator) = getfield(op, :jac) !== nothing
 
 holds(op::PlannedOperator) = op.held !== nothing
 unlocated_switching(op::PlannedOperator) = op.unlocated
@@ -510,7 +558,7 @@ writes(op::PlannedOperator, N) = op.writes
 # also rest on: a dependence the planner's bands miss would make vjp_u wrong
 # for a leaf over every state too, so the bands' completeness is the planner's
 # to guarantee (esm-jacobian-spec), not something this check can add.
-reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, c) in op.points]))
+reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, _, c) in op.bandpts]))
 # §8.3: a Rosenbrock leaf on a planned operator that depends on t and has no
 # time-derivative document is refused, whatever the method's dᵢ.
 ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
@@ -520,7 +568,7 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
-    op.jac === nothing ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+    !has_jacobian(op) ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -618,7 +666,7 @@ struct LeafOperator{O <: PlannedOperator} <: AbstractOperator
     op::O
     leaf::LeafState
     writes::Vector{Int}
-    points::Vector{NTuple{3, Int}}
+    points::Union{Vector{NTuple{3, Int}}, DeferredPoints{3}}
     structure::Structure
     background::Vector{Float64}
     pool::Vector{Vector{Float64}}
@@ -634,7 +682,7 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : o.op.jac === nothing ? call === :rhs :
+    call === :ft ? provides(o.op, :ft) : !has_jacobian(o.op) ? call === :rhs :
     invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
@@ -764,7 +812,8 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     end
     bg = copy(prob.u0)
     bound = map(ops) do o
-        pts = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
+        project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
+        pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
@@ -886,16 +935,19 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing, threads = 1) -> PlanProblem
+    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
 `derived/<name>.jacobian.esm` (spec/operator-interface.md §8). A derived
 document whose bytes do not hash to the plan's `derived` entry is refused:
-the plan is stale. `cache`, a dictionary, reuses built documents across plans
-with the same effective worker budget. `threads` bounds the workers of full-domain
-RHS workspaces when EarthSciAST supports threaded workspaces. Otherwise the
-effective budget is one.
+the plan is stale. For eligible global explicit Runge–Kutta operators,
+Jacobian source is checked at setup and native compilation is deferred until
+first use. Set `eager_jacobians = true` to validate native Jacobian builds
+during setup. `cache`, a dictionary, reuses eagerly built documents across
+plans with the same effective worker budget. `threads` bounds the workers of
+full-domain RHS workspaces when EarthSciAST supports threaded workspaces.
+Otherwise the effective budget is one.
 
 A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 `inputs.model.path` relative to `dir`) and checked against the plan's hash,
@@ -907,7 +959,7 @@ options, in neither the run config nor the plan.
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
-        threads::Integer = 1
+        threads::Integer = 1, eager_jacobians::Bool = false
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
@@ -927,14 +979,19 @@ function plan_problem(
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(schedule)
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
-    function doc(op, kind)
+    function checked_path(op, kind)
         rel = "derived/$op.$kind.esm"
         entry = get(plan["derived"], rel, nothing)
         entry === nothing && throw(ConfigError("operator '$op': the plan lists no derived document $rel"))
         path = joinpath(dir, rel)
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
-        h = bytes2hex(sha256(read(path)))
+        bytes = read(path)
+        h = bytes2hex(sha256(bytes))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
+        return path, h, bytes
+    end
+    function doc(op, kind)
+        path, h, _ = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
         cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
         # A derived document is self-contained (spec/plan.md §6.1: no data
@@ -951,9 +1008,32 @@ function plan_problem(
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
     # Only a frozen-only operator can omit its Jacobian. Older plans
     # may still list a Jacobian for such an operator (D151).
-    fonly = frozen_only(build_snode(schedule, "root", "/schedule", false))
-    jacdoc(n) = n in fonly && !haskey(plan["derived"], "derived/$n.jacobian.esm") ? nothing : doc(n, "jacobian")
-    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (doc(n, first_kind(n)), jacdoc(n)) for n in names)
+    root = build_snode(schedule, "root", "/schedule", false)
+    fonly = frozen_only(root)
+    rhs = Dict(n => doc(n, first_kind(n)) for n in names)
+    # A cached plan promises to populate the caller's document cache eagerly.
+    candidates = !eager_jacobians && cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
+    deferred = Dict{String, Any}()
+    function jacdoc(n)
+        entry = plan["operators"][n]
+        rel = "derived/$n.jacobian.esm"
+        n in fonly && !haskey(plan["derived"], rel) && return nothing
+        if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
+            path, _, bytes = checked_path(n, "jacobian")
+            # Keep the verified source so that derivatives still work after a
+            # temporary plan directory is removed.
+            src = String(bytes)
+            defer = with_plan_document_error(path, n) do
+                deferable_jacobian(src, rhs[n], entry)
+            end
+            if defer
+                deferred[n] = (path, src)
+                return nothing
+            end
+        end
+        return doc(n, "jacobian")
+    end
+    built = Dict{String, Tuple{PlanDocument, Union{Nothing, PlanDocument}}}(n => (rhs[n], jacdoc(n)) for n in names)
     # §6.7 (D102): the time-derivative documents the plan gives.
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
@@ -1063,7 +1143,7 @@ function plan_problem(
         function bj(d, kind; threads = 1)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; json = d, arrays, threads), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; json = JSON.json(d), arrays, threads), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
@@ -1122,6 +1202,10 @@ function plan_problem(
         # banded leaf (spec/operator-interface.md §8.3, D131).
         dj = haskey(plan["operators"][n]["structure"], "column") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
+        if haskey(deferred, n)
+            path, src = deferred[n]
+            j = deferred_document(path, src, n, tspan, L, pnames)
+        end
         op = planned_operator(
             n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated
         )
@@ -1410,7 +1494,7 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
 end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
-    op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
+    op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
     op.class, op.column, op.sw, op.held, op.unlocated
 )
@@ -1445,9 +1529,57 @@ end
 
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
+# All uses must be ordinary, globally advanced explicit leaves. Other schedule
+# nodes, local lane programs and shifted switching documents build eagerly.
+function explicit_jacobian_candidates(root)
+    eligible, eager = Set{String}(), Set{String}()
+    for node in allnodes(root)
+        alg = get(TABLEAUS, get(node.spec, "alg", ""), nothing)
+        explicit = is_leaflike(node) && alg !== nothing && alg.family === :explicit_rk &&
+            get(get(node.spec, "control", Dict()), "dt_scope", "auto") in ("auto", "global")
+        union!(explicit ? eligible : eager, first.(operator_refs(node)))
+        union!(eager, first.(frozen_refs(node)))
+    end
+    return setdiff(eligible, eager)
+end
+
+# Prove that skipping the compiled document cannot hide a different input
+# signature. More general documents fall back to the normal eager builder.
+function deferable_jacobian(src, r, entry)
+    isempty(discover(JSON.parsefile(r.path))) || return false
+    flat = EarthSciAST.flatten(EarthSciAST.load_string(src))
+    ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
+    params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
+    for (n, v) in flat.parameters
+        isempty(ext(v)) || continue
+        v.default isa Real && haskey(params, n) && isequal(Float64(v.default), params[n]) || return false
+    end
+    slots = Dict(s.name => s.shape for s in EarthSciAST.forcing_slots(r.prog))
+    for n in fed_parameters(flat)
+        get(slots, n, nothing) == ext(flat.parameters[n]) || return false
+    end
+    states = Dict(b.name => collect(Int, b.shape) for b in EarthSciAST.state_layout(r.prog))
+    for (n, shape) in states
+        haskey(flat.state_variables, n) && ext(flat.state_variables[n]) == shape || return false
+    end
+    for (k, raw) in enumerate(entry["structure"]["bands"])
+        b = BandEntry(raw)
+        haskey(states, b.row) && haskey(states, b.col) || return false
+        field = get(flat.state_variables, "JacobianEval.J_$k", nothing)
+        field !== nothing && ext(field) == vcat(states[b.row], Int[hi for (_, _, hi) in b.contracted]) || return false
+    end
+    return true
+end
+
+function deferred_document(path, src, name, tspan, layout, pnames)
+    return DeferredBuild{PlanDocument}() do
+        bind_document(build_plan_document(path, name, tspan; json = src), layout, pnames, name)
+    end
+end
+
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
 function planned_operator(
-        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument}, time = nothing, sw = nothing;
+        name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
         docjson = nothing, held = nothing, unlocated = false
     )
     st = entry["structure"]
@@ -1467,20 +1599,11 @@ function planned_operator(
     # `rhs` only, and its bands are never scattered.
     bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
-    # The band fields: JacobianEval.J_k over the row's extents and the
-    # contracted dimensions (spec/plan.md §6.2), column-major.
-    fields = map(enumerate(bands)) do (k, b)
-        ext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
-        Int[
-            get(j.slots, element_name("JacobianEval.J_$k", c)) do
-                throw(ConfigError("operator '$name': derived/$name.jacobian.esm has no band field element $(element_name("JacobianEval.J_$k", c))"))
-            end for c in cells(ext)
-        ]
-    end
-    # An operator reference in a column index resolves against the
-    # registry of the bands' source, the operator's first document.
-    bandpts = j === nothing ? NTuple{4, Int}[] : band_points(L, bands; operators = band_operators(st["bands"], r.path))
-    points = NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
+    operators = j === nothing ? nothing : band_operators(st["bands"], r.path)
+    make_bandpts() = band_points(L, bands; operators)
+    bandpts = j isa DeferredBuild ? DeferredPoints{4}(make_bandpts) : make_bandpts()
+    make_points() = scatter_points(resolve(j), bands, bandpts, L, name)
+    points = j isa DeferredBuild ? DeferredPoints{3}(make_points) : make_points()
     # §6.7: field J_k of the time-derivative document is over its row
     # variable's extents; cell f adds into that variable's cell f.
     tpoints = NTuple{3, Int}[]
@@ -1507,6 +1630,20 @@ function planned_operator(
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
         held, unlocated
     )
+end
+
+function scatter_points(j, bands, bandpts, L, name)
+    # The band fields: JacobianEval.J_k over the row's extents and the
+    # contracted dimensions (spec/plan.md §6.2), column-major.
+    fields = map(enumerate(bands)) do (k, b)
+        ext = vcat(L.extents[b.row], Int[hi for (_, _, hi) in b.contracted])
+        Int[
+            get(j.slots, element_name("JacobianEval.J_$k", c)) do
+                throw(ConfigError("operator '$name': derived/$name.jacobian.esm has no band field element $(element_name("JacobianEval.J_$k", c))"))
+            end for c in cells(ext)
+        ]
+    end
+    return NTuple{3, Int}[(fields[k][f], row, col) for (k, f, row, col) in bandpts]
 end
 
 """
@@ -1548,12 +1685,13 @@ function block_structure(L::DofLayout, vars)
 end
 
 """
-    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing) -> (Run, PlanProblem)
+    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false) -> (Run, PlanProblem)
 
 A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
 step, over the plan's `time`. A caller's `tspan` other than the plan's is
 refused (the plan is stale, spec/plan.md §3). Run it with [`forward!`](@ref).
+Set `eager_jacobians = true` to validate every native Jacobian build during setup.
 `threads` bounds parallelism within a full-domain RHS via [`plan_problem`](@ref)
 and across the units of a leaf with `dt_scope` `cell` or `shard`
 (spec/partitioning.md §4, D99). `whole_state` is for tests only: scoped leaves
@@ -1562,9 +1700,10 @@ evaluate their operators over the whole state instead of their lane programs
 """
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
-        cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false
+        cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
+        eager_jacobians::Bool = false
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians)
     prob, plan = pp.prob, pp.plan
     if tspan !== nothing && (Float64(tspan[1]), Float64(tspan[2])) != prob.tspan
         throw(ConfigError("run interval $(tspan) differs from the plan's time $(prob.tspan): the plan is stale (spec/plan.md §3)"))
