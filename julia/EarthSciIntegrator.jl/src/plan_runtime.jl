@@ -650,8 +650,8 @@ end
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
 function with_full_state(f, o::LeafOperator, x)
     _check_f64(x, o.background)
-    full = lock(() -> isempty(o.pool) ? nothing : pop!(o.pool), o.lock)
-    full === nothing && (full = similar(o.background))
+    borrowed = lock(() -> isempty(o.pool) ? nothing : pop!(o.pool), o.lock)
+    full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
         return f(full)
