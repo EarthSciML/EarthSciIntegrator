@@ -286,10 +286,15 @@ pub struct SplitExplicitNode {
     pub scalar_last: Vec<String>,
     /// The observeds `step_start` names (D181).
     pub step_start: Vec<String>,
+    /// The operators whose increment is added once, after the last
+    /// stage's substeps, from the last stage's predictor (D183).
+    pub finish_last: Vec<String>,
     /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
     pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned finishing operators.
+    pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -344,12 +349,19 @@ struct SplitBody {
     /// (D181). The planner turns them into the operators' held inputs.
     #[serde(default)]
     step_start: Vec<String>,
+    /// The operators evaluated once at the last stage's predictor, their
+    /// increment over the stage added after its substeps (D183).
+    #[serde(default)]
+    finish_last: Option<OperatorRefs>,
     /// Default scalar bindings.
     #[serde(default)]
     bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
     #[serde(default)]
     scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned finishing operators.
+    #[serde(default)]
+    finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -579,8 +591,10 @@ impl Node {
                     average: b.average,
                     scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
                     step_start: b.step_start,
+                    finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
+                    finish_bind_dt: b.finish_bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

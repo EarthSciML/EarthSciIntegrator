@@ -2052,17 +2052,17 @@ impl<T: Scalar> Bound<'_, T> {
         self.rhs_part(Part::All, out, u, p, t)
     }
 
-    /// Sums the split scalar tendencies using each operator's parameters.
-    pub(crate) fn scalar_rhs<'p>(
+    /// Sums the split tendencies using each operator's parameters.
+    pub(crate) fn rhs_with_params<P: AsRef<[f64]>>(
         &self,
         out: &mut [T],
         u: &[T],
-        params: impl Iterator<Item = &'p [f64]>,
+        params: impl Iterator<Item = P>,
         t: f64,
     ) {
         self.lift(out, u, true, &[], |o, uu, _| {
             for (op, p) in self.leaf.ops.iter().zip(params) {
-                op.rhs(o, uu, p, t);
+                op.rhs(o, uu, p.as_ref(), t);
             }
         });
     }
