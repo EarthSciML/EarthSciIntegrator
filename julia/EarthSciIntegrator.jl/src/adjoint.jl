@@ -104,6 +104,7 @@ returns the cotangent at its start and its contribution to `p̄` (all
 parameters, bound ones included; [`gradient`](@ref) drops those).
 """
 function macro_adjoint(run::Run, k::Integer, λ::Vector{Float64}; seeds = Dict{Float64, Vector{Float64}}())
+    has_increments(allnodes(run.root)) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     cp = run.checkpoints[k + 1]
     trace = Any[]
     replay_macro(run, k, copy(cp.u), run.p; trace)

@@ -1,0 +1,59 @@
+{
+  "model": {
+    "esm": "2.4.0",
+    "metadata": {"name": "increment_solve"},
+    "index_sets": {"cell": {"kind": "interval", "size": 2}},
+    "models": {
+      "Box": {
+        "variables": {
+          "mass": {"type": "unknown", "shape": ["cell"], "default": 1},
+          "z": {"type": "unknown", "shape": ["cell"], "default": 0, "lb": 0, "ub": "cap"},
+          "cap": {"type": "parameter", "shape": ["cell"], "default": 10},
+          "factor": {"type": "parameter", "default": 1}
+        },
+        "equations": [
+          {
+            "lhs": {"op": "D", "args": ["mass"], "wrt": "t"},
+            "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 2]},
+              "expr": {"op": "*", "args": [0.25, "i"]}}
+          },
+          {
+            "lhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": {"from": "cell"}},
+              "expr": {"op": "-", "args": [{"op": "index", "args": ["z", "i"]}, {"op": "*", "args": [2, "factor"]}]}},
+            "rhs": 0
+          }
+        ]
+      },
+      "Clock": {
+        "variables": {"x": {"type": "unknown", "default": 0}},
+        "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": 1}]
+      }
+    },
+    "solver": {"time_span": {"start": 0, "end": 1}}
+  },
+  "config": {
+    "esm_integrator": "0.1.0",
+    "model": "model.esm",
+    "operators": {
+      "grow": {"select": {"variables": "Box.mass"}},
+      "tick": {"select": {"variables": "Clock.x"}},
+      "box": {"select": {"variables": "Box.z"}}
+    },
+    "step": {"dt": 1},
+    "schedule": {
+      "sequence": [
+        {"id": "grow", "leaf": "grow", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}},
+        {"id": "tick", "leaf": "tick", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}},
+        {
+          "solve": "box",
+          "unknowns": ["Box.z"],
+          "method": {"newton": {}, "scale": {"Box.z": "Box.cap"}},
+          "uses_increment": [
+            {"from": "grow", "states": {"Box.cap": "Box.mass"}},
+            {"from": "tick", "states": {"Box.factor": "Clock.x"}}
+          ]
+        }
+      ]
+    }
+  }
+}
