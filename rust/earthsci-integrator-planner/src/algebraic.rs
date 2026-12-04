@@ -497,6 +497,7 @@ pub fn check_schedule(
     root: &Node,
     ops: &BTreeMap<String, Operator>,
     info: &ModelInfo,
+    has_adjoint: bool,
 ) -> Result<()> {
     let nodes = root.preorder();
     for n in &nodes {
@@ -817,7 +818,10 @@ pub fn check_schedule(
             }
         }
     }
-    // §5.9.7: a bound is a number, a parameter or a state-free observed (D125).
+    // §5.9.7 (D125, D171): a bound is a number, a parameter or an observed;
+    // an observed that reads states (none of the node's unknowns, rule 18
+    // above) is evaluated at the frozen state, and refused under `adjoint`,
+    // whose reverse pass sends a bound's cotangent to the parameters only.
     for n in &nodes {
         if !matches!(n.kind, Kind::Solve) {
             continue;
@@ -825,19 +829,35 @@ pub fn check_schedule(
         for (i, z) in written_unknowns(n).iter().enumerate() {
             let v = &info.flat.state_variables[z];
             for b in [bound_name(&v.lb), bound_name(&v.ub)].into_iter().flatten() {
-                if !state_free(info, &b) {
+                if state_free(info, &b) {
+                    continue;
+                }
+                if !info.is_observed(&b) {
                     return Err(refuse(
                         codes::UNSUPPORTED_BOUND_REFERENCE,
                         ptr(&n.key_ptr("unknowns"), i),
-                        format!("the bound {b} of {z} depends on a state; a bound that moves with the state is a later addition (spec/plan.md §5.9.7)"),
+                        format!("the bound {b} of {z} is a state; a bound names a number, a parameter or an observed (spec/plan.md §5.9.7)"),
+                    ));
+                }
+                if has_adjoint {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_BOUND_REFERENCE,
+                        ptr(&n.key_ptr("unknowns"), i),
+                        format!("the bound {b} of {z} depends on a state, and the run has an adjoint; the derivative of a bound with respect to the state is a later addition (spec/plan.md §5.9.7, D171)"),
                     ));
                 }
             }
         }
     }
-    // Rule 18 (D125): a scale names a state-free observed or a parameter,
-    // scalar or of the unknown's shape.
+    // Rule 18 (D125, D169): a scale names a parameter or an observed that
+    // depends on no unknown of its solve node (a `solve` node's scale may
+    // read the frozen states), scalar or of the unknown's shape.
     for n in &nodes {
+        let zs = if matches!(n.kind, Kind::Solve) {
+            node_unknowns(n, ops, info)
+        } else {
+            Default::default()
+        };
         for (meth, key) in node_methods(n) {
             let Some(sc) = meth.get("scale").and_then(Value::as_object) else {
                 continue;
@@ -847,12 +867,20 @@ pub fn check_schedule(
             for z in keys {
                 let Some(v) = sc[z].as_str() else { continue };
                 let at = ptr(&ptr(&n.key_ptr(key), "scale"), z);
-                if info.is_observed(v) && !state_free(info, v) {
-                    return Err(refuse(
-                        codes::SOLVE_SCALE_INVALID,
-                        at,
-                        format!("the scale {v} of {z} is an observed that depends on a state; a scale is evaluated once per invocation (spec/run-config.md §4.10)"),
-                    ));
+                if info.is_observed(v) {
+                    let reads = info.close_over_observeds(&[v.to_string()].into());
+                    let moving = if matches!(n.kind, Kind::Solve) {
+                        reads.iter().any(|y| zs.contains(y))
+                    } else {
+                        reads.iter().any(|y| info.is_state(y))
+                    };
+                    if moving {
+                        return Err(refuse(
+                            codes::SOLVE_SCALE_INVALID,
+                            at,
+                            format!("the scale {v} of {z} is an observed that depends on an unknown of node {}; a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)", n.id()),
+                        ));
+                    }
                 }
                 let sh = info.shapes.get(v).cloned().unwrap_or_default();
                 if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
@@ -864,6 +892,155 @@ pub fn check_schedule(
                         ),
                     ));
                 }
+            }
+        }
+    }
+    check_relax(&nodes, ops, info, has_adjoint)
+}
+
+/// The parts of a `relax` method that name observeds (spec/methods.md §15.9,
+/// D173), in the frozen documents' order.
+pub const RELAX_PARTS: [&str; 4] = ["capacity", "measure", "snap", "stop"];
+
+/// Rules 2, 16 and 18 on `relax` (D173): its maps take unknowns of its solve
+/// node to observeds, scalar or of the unknown's shape, and `capacity` names
+/// every unknown; `relax` is a solve node's method, takes no `scale`,
+/// `step_scope` or `converged.rel_change`, and no `adjoint`; `on_maxiter`
+/// `accept` is relax's alone.
+fn check_relax(
+    nodes: &[&Node],
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+    has_adjoint: bool,
+) -> Result<()> {
+    for n in nodes {
+        for (meth, key) in node_methods(n) {
+            let at_m = n.key_ptr(key);
+            let relax = meth.get("relax");
+            if meth.get("on_maxiter").and_then(Value::as_str) == Some("accept") && relax.is_none() {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&at_m, "on_maxiter"),
+                    format!("on_maxiter accept keeps an unconverged iterate, which only a relax method allows; node {} (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            let Some(rx) = relax else { continue };
+            let at_r = ptr(&at_m, "relax");
+            if !matches!(n.kind, Kind::Solve) {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    at_r,
+                    format!("relax is a solve node's method; node {} is a coupled node's initialize (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            for k in ["scale", "step_scope"] {
+                if meth.get(k).is_some() {
+                    return Err(refuse(
+                        codes::SOLVE_RELAX_INVALID,
+                        ptr(&at_m, k),
+                        format!("relax takes no {k}; its steps are fractions of its capacity (spec/methods.md §15.9, D173)"),
+                    ));
+                }
+            }
+            if meth
+                .get("converged")
+                .and_then(|c| c.get("rel_change"))
+                .is_some()
+            {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&ptr(&at_m, "converged"), "rel_change"),
+                    "relax converges on its measure, converged.residual (spec/methods.md §15.9, D173)",
+                ));
+            }
+            let zs = node_unknowns(n, ops, info);
+            for part in RELAX_PARTS {
+                let Some(mp) = rx.get(part).and_then(Value::as_object) else {
+                    continue;
+                };
+                let mut keys: Vec<&String> = mp.keys().collect();
+                keys.sort();
+                for z in keys {
+                    let at = ptr(&ptr(&at_r, part), z);
+                    if !info.is_name(z) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax {part} key {z} is not a name of the flattened model"),
+                        ));
+                    }
+                    if !zs.contains(z) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!("relax {part} key {z} is not an unknown of node {}", n.id()),
+                        ));
+                    }
+                    let v = mp[z].as_str().unwrap_or_default();
+                    need_observed(info, v, at.clone(), &format!("the relax {part} of {z}"))?;
+                    let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                    if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("the relax {part} {v} of {z} has the shape {sh:?}, neither scalar nor {z}'s"),
+                        ));
+                    }
+                }
+            }
+            let mut sorted: Vec<&String> = zs.iter().collect();
+            sorted.sort();
+            // D174: the groups' index sets, each in every unknown's shape.
+            if let Some(g) = rx.get("group").and_then(Value::as_array) {
+                let mut seen = BTreeSet::new();
+                for (i, x) in g.iter().enumerate() {
+                    let at = ptr(&ptr(&at_r, "group"), i);
+                    let x = x.as_str().unwrap_or_default();
+                    if !info.index_sets.contains_key(x) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax group {x} is not an index set of the model"),
+                        ));
+                    }
+                    if !seen.insert(x) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("relax group names the index set {x} twice (spec/methods.md §15.9, D174)"),
+                        ));
+                    }
+                    if let Some(z) = sorted.iter().find(|z| {
+                        !info
+                            .shapes
+                            .get(z.as_str())
+                            .is_some_and(|sh| sh.iter().any(|y| y == x))
+                    }) {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("relax group {x} is not in the shape of the unknown {z} of node {} (spec/methods.md §15.9, D174)", n.id()),
+                        ));
+                    }
+                }
+            }
+            let cap = rx.get("capacity").and_then(Value::as_object);
+            if let Some(z) = sorted
+                .into_iter()
+                .find(|z| !cap.is_some_and(|c| c.contains_key(z.as_str())))
+            {
+                return Err(refuse(
+                    codes::SOLVE_RELAX_INVALID,
+                    ptr(&at_r, "capacity"),
+                    format!("relax capacity names no observed for the unknown {z} of node {} (spec/methods.md §15.9, D173)", n.id()),
+                ));
+            }
+            if has_adjoint {
+                return Err(refuse(
+                    codes::UNSUPPORTED_RELAX_ADJOINT,
+                    at_r,
+                    format!("solve node {} relaxes, and the run has an adjoint; a relax iterate need not solve the residual, so the implicit-function adjoint does not apply (spec/methods.md §15.9, D173)", n.id()),
+                ));
             }
         }
     }
@@ -1427,12 +1604,37 @@ pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
     );
 }
 
+/// A `relax` method's `group_dims` (spec/plan.md §7.1, D174): each unknown's
+/// 1-based positions in its shape of the `group` index sets, in `group`'s
+/// order. `check_relax` has made sure each set is in each unknown's shape.
+pub fn resolve_relax_group(info: &ModelInfo, unknowns: &[String], m: &mut Value) {
+    let Some(rx) = m.get_mut("relax").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(sets) = rx.get("group").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let mut dims = Map::new();
+    for z in unknowns {
+        let sh = info.shapes.get(z).cloned().unwrap_or_default();
+        let pos: Vec<Value> = sets
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|x| sh.iter().position(|y| y == x).map(|i| json!(i + 1)))
+            .collect();
+        dims.insert(z.clone(), Value::Array(pos));
+    }
+    rx.insert("group_dims".into(), Value::Object(dims));
+}
+
 /// A solve method (or a DAE's `initialize`) with every option defaulted;
 /// `linsolve` the resolved linear solver.
 pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
     let mut out = Map::new();
     if let Some(p) = meth.get("ptc") {
         out.insert("ptc".into(), resolve_ptc(p));
+    } else if let Some(r) = meth.get("relax") {
+        out.insert("relax".into(), r.clone());
     } else if let Some(p) = meth.get("picard") {
         out.insert("picard".into(), json!({"freeze": p["freeze"]}));
     } else {
@@ -1442,7 +1644,7 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
         );
     }
     out.insert("linsolve".into(), linsolve);
-    if meth.get("ptc").is_none() {
+    if meth.get("ptc").is_none() && meth.get("relax").is_none() {
         out.insert(
             "linesearch".into(),
             meth.get("linesearch")
@@ -1462,6 +1664,12 @@ pub fn resolve_method(meth: &Value, linsolve: Value) -> Value {
     );
     if let Some(s) = meth.get("scale") {
         out.insert("scale".into(), s.clone());
+    }
+    if let Some(s) = meth.get("step_scope") {
+        out.insert("step_scope".into(), s.clone());
+    }
+    if let Some(s) = meth.get("on_maxiter") {
+        out.insert("on_maxiter".into(), s.clone());
     }
     if let Some(r) = meth.get("recover").and_then(Value::as_array) {
         out.insert(
@@ -1539,8 +1747,9 @@ pub fn bounds_json(info: &ModelInfo, op: &Operator) -> Option<Value> {
 /// first occurrence: picard's freeze (in written order), the rel_change
 /// observed, the observeds its method's scale names (keys in code-point
 /// order), and the observeds its unknowns' bounds name (unknowns in
-/// code-point order, lb before ub); and how many of the first are picard's
-/// freeze.
+/// code-point order, lb before ub), then a relax method's observeds
+/// (capacity, measure, snap, stop, keys in code-point order; D173); and how
+/// many of the first are picard's freeze.
 pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
     let meth = match &n.kind {
         Kind::Solve => n.value.get("method"),
@@ -1596,6 +1805,22 @@ pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
             for b in [bound_name(&v.lb), bound_name(&v.ub)].into_iter().flatten() {
                 if info.is_observed(&b) {
                     add(&b);
+                }
+            }
+        }
+    }
+    // A relax method's observeds (D173): capacity, measure, snap, stop,
+    // each's keys in code-point order.
+    if let Some(rx) = meth.get("relax") {
+        for part in RELAX_PARTS {
+            let Some(mp) = rx.get(part).and_then(Value::as_object) else {
+                continue;
+            };
+            let mut keys: Vec<&String> = mp.keys().collect();
+            keys.sort();
+            for z in keys {
+                if let Some(v) = mp[z].as_str() {
+                    add(v);
                 }
             }
         }

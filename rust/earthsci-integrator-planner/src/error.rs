@@ -74,6 +74,7 @@ pub mod codes {
     pub const SOLVE_BOUNDS_INVALID: &str = "solve_bounds_invalid";
     pub const SOLVE_BOUNDS_SIGN: &str = "solve_bounds_sign";
     pub const SOLVE_SCALE_INVALID: &str = "solve_scale_invalid";
+    pub const SOLVE_RELAX_INVALID: &str = "solve_relax_invalid";
     pub const OPERATOR_MIXES_KINDS: &str = "operator_mixes_kinds";
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
     pub const ALGEBRAIC_UNKNOWN_UNSOLVED: &str = "algebraic_unknown_unsolved";
@@ -86,6 +87,7 @@ pub mod codes {
     pub const UNSUPPORTED_DAE_INITIALIZE: &str = "unsupported_dae_initialize";
     pub const UNSUPPORTED_SOLVE_OPTION: &str = "unsupported_solve_option";
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
+    pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
 
     /// Every code above, for the test that checks them against
     /// spec/planner-errors.json.
@@ -160,6 +162,7 @@ pub mod codes {
         SOLVE_BOUNDS_INVALID,
         SOLVE_BOUNDS_SIGN,
         SOLVE_SCALE_INVALID,
+        SOLVE_RELAX_INVALID,
         OPERATOR_MIXES_KINDS,
         OPERATOR_KIND_MISMATCH,
         ALGEBRAIC_UNKNOWN_UNSOLVED,
@@ -172,6 +175,7 @@ pub mod codes {
         UNSUPPORTED_DAE_INITIALIZE,
         UNSUPPORTED_SOLVE_OPTION,
         UNSUPPORTED_BOUND_REFERENCE,
+        UNSUPPORTED_RELAX_ADJOINT,
     ];
 }
 

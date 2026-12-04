@@ -746,36 +746,132 @@ function check_algebraic_schedule(ctx, nodes)
             end
         end
     end
-    # §5.9.7: a bound is a number, a parameter or a state-free observed (D125).
+    # §5.9.7 (D125, D171): a bound is a number, a parameter or an observed;
+    # an observed that reads states (none of the node's unknowns, rule 18
+    # above) is evaluated at the frozen state, and refused under `adjoint`,
+    # whose reverse pass sends a bound's cotangent to the parameters only.
     for n in nodes
         n.kind == "solve" || continue
         for (i, z) in enumerate(n.spec["unknowns"])
             v = m.flat.state_variables[String(z)]
             for bnd in (v.lb, v.ub)
                 bnd isa AbstractString || continue
-                state_free(m, String(bnd)) || refuse(
+                state_free(m, String(bnd)) && continue
+                name_kind(m, String(bnd)) === :observed || refuse(
                     "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
-                    "the bound $bnd of $z is a $(something(name_kind(m, String(bnd)), "name")) that depends on a state; a bound that moves with the state is a later addition (spec/plan.md §5.9.7)"
+                    "the bound $bnd of $z is a state; a bound names a number, a parameter or an observed (spec/plan.md §5.9.7)"
+                )
+                haskey(ctx.config, "adjoint") && refuse(
+                    "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
+                    "the bound $bnd of $z depends on a state, and the run has an adjoint; the derivative of a bound with respect to the state is a later addition (spec/plan.md §5.9.7, D171)"
                 )
             end
         end
     end
-    # Rule 18 (D125): a scale names a state-free observed or a parameter,
-    # scalar or of the unknown's shape.
+    # Rule 18 (D125, D169): a scale names a parameter or an observed that
+    # depends on no unknown of its solve node (a `solve` node's scale may
+    # read the frozen states), scalar or of the unknown's shape.
     for n in nodes, (meth, key) in node_methods(n)
         sc = get(meth, "scale", Dict{String, Any}())
         for z in sort!(String.(collect(keys(sc))))
             v = sc[z]
             v isa AbstractString || continue
             at = nptr(n, key, "scale", z)
-            name_kind(m, String(v)) === :observed && !state_free(m, String(v)) && refuse(
-                "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on a state; a scale is evaluated once per invocation (spec/run-config.md §4.10)"
-            )
+            if name_kind(m, String(v)) === :observed
+                reads = observed_closure(m, [String(v)])
+                moving = n.kind == "solve" ? any(y -> y in String.(n.spec["unknowns"]), reads) :
+                    any(y -> is_state(m, y), reads)
+                moving && refuse(
+                    "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on an unknown of node $(n.id); a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)"
+                )
+            end
             sh = get(m.shapes, String(v), String[])
             isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
                 "solve_scale_invalid", at, "the scale $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
             )
         end
+    end
+    check_relax(ctx, nodes)
+    return nothing
+end
+
+"""The parts of a `relax` method that name observeds (spec/methods.md §15.9, D173), in the frozen documents' order."""
+const RELAX_PARTS = ("capacity", "measure", "snap", "stop")
+
+"""
+    check_relax(ctx, nodes)
+
+Rules 2, 16 and 18 on `relax` (D173): its maps take unknowns of its solve
+node to observeds, scalar or of the unknown's shape, and `capacity` names
+every unknown; `relax` is a solve node's method, takes no `scale`,
+`step_scope` or `converged.rel_change`, and no `adjoint`; `on_maxiter`
+`accept` is relax's alone.
+"""
+function check_relax(ctx, nodes)
+    m = ctx.model
+    for n in nodes, (meth, key) in node_methods(n)
+        get(meth, "on_maxiter", "fail") == "accept" && !haskey(meth, "relax") && refuse(
+            "solve_relax_invalid", nptr(n, key, "on_maxiter"),
+            "on_maxiter accept keeps an unconverged iterate, which only a relax method allows; node $(n.id) (spec/methods.md §15.9, D173)"
+        )
+        haskey(meth, "relax") || continue
+        rx = meth["relax"]
+        n.kind == "solve" || refuse(
+            "solve_relax_invalid", nptr(n, key, "relax"),
+            "relax is a solve node's method; node $(n.id) is a coupled node's initialize (spec/methods.md §15.9, D173)"
+        )
+        for k in ("scale", "step_scope")
+            haskey(meth, k) && refuse(
+                "solve_relax_invalid", nptr(n, key, k),
+                "relax takes no $k; its steps are fractions of its capacity (spec/methods.md §15.9, D173)"
+            )
+        end
+        haskey(get(meth, "converged", Dict{String, Any}()), "rel_change") && refuse(
+            "solve_relax_invalid", nptr(n, key, "converged", "rel_change"),
+            "relax converges on its measure, converged.residual (spec/methods.md §15.9, D173)"
+        )
+        zs = node_unknowns(ctx, n)
+        for part in RELAX_PARTS
+            mp = get(rx, part, nothing)
+            mp isa AbstractDict || continue
+            for z in sort!(String.(collect(keys(mp))))
+                at = nptr(n, key, "relax", part, z)
+                name_kind(m, z) === nothing && refuse("name_unresolved", at, "relax $part key $z is not a name of the flattened model")
+                z in zs || refuse("name_wrong_kind", at, "relax $part key $z is not an unknown of node $(n.id)")
+                v = String(mp[z])
+                need_kind(m, v, :observed, at, "the relax $part of $z")
+                sh = get(m.shapes, v, String[])
+                isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
+                    "solve_relax_invalid", at, "the relax $part $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
+                )
+            end
+        end
+        # D174: the groups' index sets, each in every unknown's shape.
+        seen = Set{String}()
+        for (i, x) in enumerate(get(rx, "group", Any[]))
+            at = nptr(n, key, "relax", "group", string(i - 1))
+            x = String(x)
+            haskey(m.sizes, x) || refuse("name_unresolved", at, "relax group $x is not an index set of the model")
+            x in seen && refuse("solve_relax_invalid", at, "relax group names the index set $x twice (spec/methods.md §15.9, D174)")
+            push!(seen, x)
+            for z in sort(zs)
+                x in get(m.shapes, z, String[]) || refuse(
+                    "solve_relax_invalid", at,
+                    "relax group $x is not in the shape of the unknown $z of node $(n.id) (spec/methods.md §15.9, D174)"
+                )
+            end
+        end
+        cap = get(rx, "capacity", Dict{String, Any}())
+        for z in sort(zs)
+            haskey(cap, z) || refuse(
+                "solve_relax_invalid", nptr(n, key, "relax", "capacity"),
+                "relax capacity names no observed for the unknown $z of node $(n.id) (spec/methods.md §15.9, D173)"
+            )
+        end
+        haskey(ctx.config, "adjoint") && refuse(
+            "unsupported_relax_adjoint", nptr(n, key, "relax"),
+            "solve node $(n.id) relaxes, and the run has an adjoint; a relax iterate need not solve the residual, so the implicit-function adjoint does not apply (spec/methods.md §15.9, D173)"
+        )
     end
     return nothing
 end
@@ -911,6 +1007,11 @@ function resolve_method(ctx, meth::AbstractDict, op)
         p = meth["ptc"]
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
+    elseif haskey(meth, "relax")
+        out["relax"] = Dict{String, Any}(
+            String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"] if k != "group"
+        )
+        haskey(meth["relax"], "group") && (out["relax"]["group"] = Any[String(x) for x in meth["relax"]["group"]])
     elseif haskey(meth, "picard")
         out["picard"] = Dict{String, Any}("freeze" => Any[meth["picard"]["freeze"]...])
     else
@@ -918,13 +1019,15 @@ function resolve_method(ctx, meth::AbstractDict, op)
         out["newton"] = Dict{String, Any}(k => v for (k, v) in nw)
     end
     out["linsolve"] = solve_linsolve(ctx, meth, op)
-    haskey(meth, "ptc") || (out["linesearch"] = get(meth, "linesearch", "none"))
+    haskey(meth, "ptc") || haskey(meth, "relax") || (out["linesearch"] = get(meth, "linesearch", "none"))
     c = get(meth, "converged", Dict{String, Any}("residual" => 1.0e-10))
     out["converged"] = Dict{String, Any}(k => v for (k, v) in c)
     nm = get(c, "norm", "l2")
     nm isa AbstractDict && (out["converged"]["norm"] = l1_by_norm(ctx.model, String(c["rel_change"]), String(nm["l1_by"])))
     out["maxiter"] = get(meth, "maxiter", 100)
     haskey(meth, "scale") && (out["scale"] = Dict{String, Any}(String(k) => v for (k, v) in meth["scale"]))
+    haskey(meth, "step_scope") && (out["step_scope"] = String(meth["step_scope"]))
+    haskey(meth, "on_maxiter") && (out["on_maxiter"] = String(meth["on_maxiter"]))
     haskey(meth, "recover") && (out["recover"] = Any[resolve_recover(a) for a in meth["recover"]])
     return out
 end
@@ -974,12 +1077,25 @@ end
 """The resolved `solve` node (§7.1)."""
 function resolve_solve(ctx, n)
     op = ctx.ops[String(n.spec["solve"])]
+    zs = sort!(String.(collect(n.spec["unknowns"])))
+    meth = resolve_method(ctx, n.spec["method"], op)
+    resolve_relax_group!(ctx.model, zs, meth)
     return Dict{String, Any}(
         "id" => n.id, "solve" => String(n.spec["solve"]),
-        "unknowns" => Any[sort!(String.(collect(n.spec["unknowns"])))...],
+        "unknowns" => Any[zs...],
         "warm_start" => get(n.spec, "warm_start", "previous"),
-        "method" => resolve_method(ctx, n.spec["method"], op)
+        "method" => meth
     )
+end
+
+"""A `relax` method's `group_dims` (§7.1, D174): each unknown's 1-based positions in its shape of the `group` index sets, in `group`'s order."""
+function resolve_relax_group!(m::PlanModel, zs, meth)
+    rx = get(meth, "relax", nothing)
+    rx isa AbstractDict && haskey(rx, "group") || return meth
+    rx["group_dims"] = Dict{String, Any}(
+        z => Any[findfirst(==(x), m.shapes[z]) for x in rx["group"]] for z in zs
+    )
+    return meth
 end
 
 """The default consistent initialization of a DAE (spec/run-config.md §4.3)."""
@@ -994,9 +1110,10 @@ const DEFAULT_INITIALIZE = Dict{String, Any}(
 """
 A solving node's frozen observeds (§6.5, D124, D125), each once at its first
 occurrence: picard's freeze (in written order), the rel_change observed, the
-observeds its method's scale names (keys in code-point order), and the
+observeds its method's scale names (keys in code-point order), the
 observeds its unknowns' bounds name (unknowns in code-point order, lb before
-ub); and how many of the first are picard's freeze.
+ub), then a relax method's observeds (capacity, measure, snap, stop, keys in
+code-point order; D173); and how many of the first are picard's freeze.
 """
 function node_frozen(ctx, n)
     meth = n.kind == "solve" ? n.spec["method"] : get(n.spec, "initialize", nothing)
@@ -1020,6 +1137,14 @@ function node_frozen(ctx, n)
             for bnd in (sv.lb, sv.ub)
                 bnd isa AbstractString && name_kind(m, String(bnd)) === :observed && add(bnd)
             end
+        end
+    end
+    rx = get(meth, "relax", nothing)
+    if rx isa AbstractDict
+        for part in RELAX_PARTS
+            mp = get(rx, part, nothing)
+            mp isa AbstractDict || continue
+            foreach(z -> add(mp[z]), sort!(String.(collect(keys(mp)))))
         end
     end
     return out, nfreeze

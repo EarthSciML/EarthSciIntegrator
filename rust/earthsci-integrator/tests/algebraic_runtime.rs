@@ -8,8 +8,10 @@ use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::{ActiveSet, Tape, TapeRecord};
+use earthsci_integrator::Error;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -25,21 +27,45 @@ fn run_case(fixture: &str, case: &str) -> (ForwardRun<f64>, Dofs) {
         .join("algebraic_runtime")
         .join(format!("{fixture}__{case}"));
     let _ = std::fs::remove_dir_all(&dir);
-    plan(
+    run_config(
         &fixtures().join(fixture).join(format!("{case}.run.json")),
-        &Options::default(),
-        &AstDiffBands,
+        &dir,
     )
-    .and_then(|p| p.write(&dir))
-    .unwrap_or_else(|e| panic!("{fixture}/{case}: plan: {e}"));
-    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{fixture}/{case}: load: {e}"));
+    .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"))
+}
+
+fn run_config(config: &Path, dir: &Path) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    plan(config, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", config.display()));
+    let lp = load_plan::<f64>(dir).unwrap();
     let dofs = lp.state_dofs.clone();
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
-        .unwrap_or_else(|e| panic!("{fixture}/{case}: run spec: {e}"));
-    let run = spec
-        .forward(&spec.u0(), &spec.problem.p)
-        .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"));
-    (run, dofs)
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p)?;
+    Ok((run, dofs))
+}
+
+fn run_variant(
+    fixture: &str,
+    case: &str,
+    name: &str,
+    change: impl FnOnce(&mut Value, &mut Value),
+) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    let input = fixtures().join(fixture);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_name = format!("{case}.run.json");
+    let read =
+        |path: &str| serde_json::from_slice(&std::fs::read(input.join(path)).unwrap()).unwrap();
+    let (mut model, mut config) = (read("model.esm"), read(&config_name));
+    change(&mut model, &mut config);
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let config_path = dir.join(config_name);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    run_config(&config_path, &dir.join("plan"))
 }
 
 fn at_end(run: &ForwardRun<f64>, lp: &Dofs, v: &str) -> Vec<f64> {
@@ -171,6 +197,196 @@ fn a_scale_that_is_not_positive_fails() {
         panic!("a scale of -1 was accepted")
     };
     assert!(err.to_string().contains("not positive"), "{err}");
+}
+
+/// A guess that is an observed the residual does not read (D167, D170): the
+/// residual document declares it, the solve starts there and finds the roots.
+#[test]
+fn guess_start_observed() {
+    let (run, lp) = run_case("guess_start", "observed");
+    let z = at_end(&run, &lp, "Cubic.z");
+    for (zi, c) in z.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+        assert!((zi + zi.powi(3) - c).abs() <= 1e-12, "z {zi} for c {c}");
+    }
+}
+
+/// A scale that reads a state the solve node does not solve is evaluated at
+/// the node's frozen state (D169): after the forward-Euler leaf moves x from 1
+/// to 0, 0.5 + x scales the residual by 0.5 and the box converges; x - 0.5 is
+/// -0.5 there, which fails the invocation although it was 0.5 at the start.
+#[test]
+fn box_state_scale() {
+    let (run, lp) = run_case("box_state_scale", "state_scale");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert!(close(&at_end(&run, &lp, "Box.z"), &[0.5, 0.0], 1e-12));
+    let TapeRecord::Solve { active, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(active["Box.z"].lower, vec![1]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join("box_state_scale__late_scale");
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(
+        &fixtures()
+            .join("box_state_scale")
+            .join("late_scale.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .and_then(|p| p.write(&dir))
+    .unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let Err(err) = spec.forward(&spec.u0(), &spec.problem.p) else {
+        panic!("a scale of -0.5 at the solve's state was accepted")
+    };
+    assert!(err.to_string().contains("not positive"), "{err}");
+}
+
+/// An upper bound that reads a state the solve node does not solve is
+/// evaluated at the node's frozen state (D171): after the forward-Euler leaf
+/// moves x from 1 to 0, zmax (1 + x) caps z at (0.25, 10), so z[1] ends at its
+/// upper bound 0.25 (at the run's start the cap would be 0.5, the unbounded
+/// solution's z[1]).
+#[test]
+fn box_state_bound() {
+    let (run, lp) = run_case("box_state_bound", "state_bound");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert!(close(&at_end(&run, &lp, "Box.z"), &[0.25, 0.0], 1e-12));
+    let TapeRecord::Solve { active, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(active["Box.z"].upper, vec![0]);
+    assert_eq!(active["Box.z"].lower, vec![1]);
+}
+
+/// Per-block step control (D172): the arctangent cell's backtracking does not
+/// shorten the exponential cell's Newton steps, so the solve takes fewer
+/// iterations; pseudo-time steps per block likewise. Same roots.
+#[test]
+fn block_steps() {
+    let want = [0.0, 100f64.ln()];
+    let mut iters = BTreeMap::new();
+    for case in ["newton_global", "newton_block", "ptc_block"] {
+        let (run, lp) = run_case("block_steps", case);
+        assert!(close(&at_end(&run, &lp, "Pair.z"), &want, 1e-11), "{case}");
+        let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+            unreachable!()
+        };
+        iters.insert(case, *iterations);
+    }
+    assert_eq!(iters["newton_global"], 11);
+    assert_eq!(iters["newton_block"], 6);
+    assert_eq!(iters["ptc_block"], 70);
+}
+
+#[test]
+fn uncapped_ptc_keeps_shift_for_converged_block() {
+    let (run, lp) = run_variant(
+        "block_steps",
+        "ptc_block",
+        "uncapped_zero_block",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z0"]["default"][0] = json!(0.0);
+            let expr = &mut pair["equations"][0]["lhs"]["expr"];
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            expr["args"][0]["args"][1] = json!({"op": "*", "args": [z, z, z]});
+            expr["args"][1]["args"][1]["args"][0] = z;
+            cfg["schedule"]["method"]["ptc"]["growth"] = json!("uncapped");
+        },
+    )
+    .unwrap();
+    assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
+}
+
+#[test]
+fn relax_snap_requires_a_finite_lower_bound() {
+    let result = run_variant("box_relax", "relax", "unbounded_relax_snap", |model, _| {
+        model["models"]["Salt"]["variables"]["E"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lb");
+    });
+    assert!(matches!(result, Err(Error::Run(ref message))
+        if message.contains("relax.snap requires a finite lower bound for Salt.E")));
+}
+
+#[test]
+fn relax_ignores_nonfinite_measure_after_block_stops() {
+    let (run, lp) = run_variant("box_relax", "relax", "stopped_relax_measure", |model, _| {
+        let expr = &mut model["models"]["Salt"]["equations"][3]["rhs"]["expr"];
+        // Cell 2 snaps to zero and stops on pass one. Its measure is infinite
+        // on the remaining passes, while the other two cells keep stepping.
+        *expr = json!({"op": "ifelse", "args": [
+            {"op": "==", "args": ["i", 2]},
+            {"op": "/", "args": [1.0, {"op": "index", "args": ["E", "i"]}]},
+            expr
+        ]});
+    })
+    .unwrap();
+    assert!(close(
+        &at_end(&run, &lp, "Salt.E"),
+        &[6.0232220185800935, 0.0, 9.933],
+        1e-12
+    ));
+}
+
+/// MOSAIC's relaxation (D173): cell 2 snaps to 0 on the first pass, cell 3
+/// stops when its solid passes 98% of its total (pass 4), cell 1 when its
+/// measure is within 0.01 (pass 9). With 3 passes and `on_maxiter`
+/// `accept` the solve keeps the third pass's iterate.
+#[test]
+fn box_relax() {
+    let (run, lp) = run_case("box_relax", "relax");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[6.0232220185800935, 0.0, 9.933], 1e-12), "{e:?}");
+    let TapeRecord::Solve {
+        iterations, active, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(active["Salt.E"].lower, vec![1]);
+    assert!(active["Salt.E"].degenerate.is_empty());
+    let (run, lp) = run_case("box_relax", "relax_accept");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[8.986666666666666, 0.0, 9.933], 1e-12), "{e:?}");
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 3);
+}
+
+/// `relax` with `group` (D174): E[cell, salt], column-major. Grouped by
+/// cell, salt 2 of cell 1 reaching 98% solid (pass 4) stops salt 1 of
+/// cell 1 too, at 8.99 instead of 6.02; cell 2 stops when salt 2 is within
+/// 0.01 (pass 9), salt 1 having snapped to 0. Ungrouped, the blocks are the
+/// plan's, one per element, and salt 1 of cell 1 relaxes on to 6.02.
+#[test]
+fn box_relax_group() {
+    let (run, lp) = run_case("box_relax_group", "grouped");
+    let e = at_end(&run, &lp, "Salt.E");
+    let want = [8.986666666666666, 0.0, 9.933, 3.0116110092900468];
+    assert!(close(&e, &want, 1e-12), "{e:?}");
+    let TapeRecord::Solve {
+        iterations, active, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(active["Salt.E"].lower, vec![1]);
+    let (run, lp) = run_case("box_relax_group", "ungrouped");
+    let e = at_end(&run, &lp, "Salt.E");
+    let want = [6.0232220185800935, 0.0, 9.933, 3.0116110092900468];
+    assert!(close(&e, &want, 1e-12), "{e:?}");
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
 }
 
 #[test]

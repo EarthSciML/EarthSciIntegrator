@@ -765,7 +765,13 @@ fn solved_document(
     extra: &[(String, Value, Value)],
     refs: &BTreeSet<String>,
 ) -> Value {
-    let live = live_observeds(info, refs);
+    // §6.1.1: the observeds `refs` reach and those every `ic` equation (all
+    // are written, a solved unknown's guess among them, D167) references.
+    let mut live_roots = refs.clone();
+    for (_, e) in &info.flat.field_ics {
+        live_roots.extend(info.names_in(e));
+    }
+    let live = live_observeds(info, &live_roots);
     let forcing = forcing_of(info, refs);
     let rhs = |i: usize, x: &str| state_rhs(info, i, x, &[]);
     let mut tree = tree(info, &live, &forcing, &rhs, zrhs);

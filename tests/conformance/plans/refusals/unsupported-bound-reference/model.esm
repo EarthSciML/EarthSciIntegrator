@@ -2,7 +2,7 @@
   "esm": "2.1.0",
   "metadata": {
     "name": "box_lcp_state_bound",
-    "description": "spec/toy-problems.md \u00a71.8 whose upper bound zcap reads the state Feed.q of another component, so it would move with the state: unsupported_bound_reference (spec/plan.md \u00a75.9.7, D125)."
+    "description": "spec/toy-problems.md \u00a71.8 whose upper bound zcap reads the state Feed.q of another component, in a run with an adjoint: the bound is evaluated at the frozen state (D171), but its derivative with respect to the state is not specified, so unsupported_bound_reference (spec/plan.md \u00a75.9.7)."
   },
   "index_sets": {
     "k": {

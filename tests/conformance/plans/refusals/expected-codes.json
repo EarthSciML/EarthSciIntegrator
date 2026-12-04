@@ -207,6 +207,14 @@
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
   },
+  "solve-relax-group": {
+    "code": "solve_relax_invalid",
+    "at": "/schedule/method/relax/group/0"
+  },
+  "solve-relax-invalid": {
+    "code": "solve_relax_invalid",
+    "at": "/schedule/method/step_scope"
+  },
   "solve-scale-invalid": {
     "code": "solve_scale_invalid",
     "at": "/schedule/method/scale/Box.z"
@@ -267,9 +275,17 @@
     "code": "unsupported_bound_reference",
     "at": "/schedule/sequence/0/unknowns/0"
   },
+  "unsupported-bound-state": {
+    "code": "unsupported_bound_reference",
+    "at": "/schedule/sequence/0/unknowns/0"
+  },
   "unsupported-dae-bounds": {
     "code": "unsupported_dae_bounds",
     "at": "/schedule"
+  },
+  "unsupported-relax-adjoint": {
+    "code": "unsupported_relax_adjoint",
+    "at": "/schedule/method/relax"
   },
   "unsupported-solve-option": {
     "code": "unsupported_solve_option",

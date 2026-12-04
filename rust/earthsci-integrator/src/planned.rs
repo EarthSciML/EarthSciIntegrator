@@ -1512,7 +1512,7 @@ fn load_plan_from<T: Scalar>(
                     let pn = v.as_str().unwrap_or_default();
                     match m.params.iter().position(|x| x == pn) {
                         Some(i) => vec![Some(crate::algebraic::Bound::Param(i)); n],
-                        // A state-free observed bound reads the frozen
+                        // An observed bound reads the frozen
                         // residual document once per invocation (D125).
                         None if frozen_names.contains(&pn) => (0..n)
                             .map(|e| Some(crate::algebraic::Bound::Obs(pn.to_string(), e)))

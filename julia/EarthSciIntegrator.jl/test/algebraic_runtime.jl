@@ -172,6 +172,78 @@ end
         @test run.retcode == "SolveFailure"
         @test occursin("not positive", run.failure)
     end
+    @testset "guess_start observed: a guess the residual does not read (D170)" begin
+        run, pp = _run_case("guess_start", "observed")
+        z = _end(run, pp, "Cubic.z")
+        @test all(abs.(z .+ z .^ 3 .- [1.0, 2.0, 3.0, 4.0]) .<= 1.0e-12)
+    end
+    @testset "box_state_scale: a scale that reads a state (D169)" begin
+        # The forward-Euler leaf moves x from 1 to 0; 0.5 + x scales the
+        # residual by 0.5 at the state the solve sees and the box converges.
+        run, pp = _run_case("box_state_scale", "state_scale")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.5, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        # x - 0.5 is 0.5 at the start and -0.5 at the solve's state: the
+        # invocation fails.
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(PFIX, "box_state_scale", "late_scale.run.json")), out)
+        run2, _ = AR.build_plan_run(out)
+        AR.forward!(run2)
+        @test run2.retcode == "SolveFailure"
+        @test occursin("not positive", run2.failure)
+    end
+    @testset "box_state_bound: an upper bound that reads a state (D171)" begin
+        # The forward-Euler leaf moves x from 1 to 0; zmax (1 + x) caps z at
+        # (0.25, 10) at the state the solve sees, so z[1] ends at its upper
+        # bound (at the run's start the cap would be 0.5).
+        run, pp = _run_case("box_state_bound", "state_bound")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.25, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        @test _solve_record(run).active["Box.z"][2] == [0]
+    end
+    @testset "block_steps: step control per block (D172)" begin
+        # The arctangent cell's backtracking does not shorten the exponential
+        # cell's Newton steps under step_scope block; same roots.
+        iters = Dict{String, Int}()
+        for case in ("newton_global", "newton_block", "ptc_block")
+            run, pp = _run_case("block_steps", case)
+            @test isapprox(_end(run, pp, "Pair.z"), [0.0, log(100.0)]; atol = 1.0e-11)
+            iters[case] = _solve_record(run).iterations
+        end
+        @test iters["newton_global"] == 11
+        @test iters["newton_block"] == 6
+        @test iters["ptc_block"] == 70
+    end
+    @testset "box_relax: MOSAIC's relaxation (D173)" begin
+        # Cell 2 snaps to 0 on the first pass, cell 3 stops when its solid
+        # passes 98% of its total (pass 4), cell 1 when its measure is within
+        # 0.01 (pass 9). With 3 passes and on_maxiter accept the solve keeps
+        # the third pass's iterate.
+        run, pp = _run_case("box_relax", "relax")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.active["Salt.E"][1] == [1]
+        @test isempty(rec.active["Salt.E"][3])
+        run, pp = _run_case("box_relax", "relax_accept")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
+        @test _solve_record(run).iterations == 3
+    end
+    @testset "box_relax_group: relax grouped by index sets (D174)" begin
+        # E[cell, salt], column-major. Grouped by cell, salt 2 of cell 1
+        # reaching 98% solid (pass 4) stops salt 1 of cell 1 too; cell 2
+        # stops at pass 9. Ungrouped, the plan's blocks are one per element.
+        run, pp = _run_case("box_relax_group", "grouped")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.active["Salt.E"][1] == [1]
+        run, pp = _run_case("box_relax_group", "ungrouped")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
+        @test _solve_record(run).iterations == 9
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

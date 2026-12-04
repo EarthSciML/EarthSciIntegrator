@@ -33,5 +33,15 @@
         "dt": 1
       }
     ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Box.z",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "params:numeric"
+    ]
   }
 }

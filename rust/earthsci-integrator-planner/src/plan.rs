@@ -1671,6 +1671,7 @@ impl Planned {
                     .map(str::to_string)
                     .collect();
                 unknowns.sort();
+                crate::algebraic::resolve_relax_group(&self.model, &unknowns, &mut resolved);
                 out.insert(n.id().to_string(), json!({
                     "id": n.id(), "solve": o, "unknowns": unknowns,
                     "warm_start": n.value.get("warm_start").cloned().unwrap_or_else(|| json!("previous")),
