@@ -2804,6 +2804,21 @@ fn build_operator(
             points.push((base + off, r, c));
         }
     }
+    if let Some(jacobian) = jacobian.as_ref().filter(|_| split_jacobian) {
+        let prefix = format!("{JACOBIAN_MODEL}.");
+        let count = jacobian
+            .prog
+            .program()
+            .writes()
+            .iter()
+            .filter(|field| field.starts_with(&prefix))
+            .count();
+        if count != field_index {
+            return Err(bad(format!(
+                "its split_jacobian document has {count} band fields, expected {field_index}"
+            )));
+        }
+    }
     let reads = read
         .iter()
         .enumerate()

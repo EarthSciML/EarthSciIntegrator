@@ -773,7 +773,7 @@ fn whole_scheme_converges() {
 /// `split_explicit`, against the scheme written out on the scalars.
 #[test]
 fn planned_model_matches_the_hand_written_scheme() {
-    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator::planned::{load_plan, load_plan_files};
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};
     use std::path::Path;
@@ -811,9 +811,9 @@ fn planned_model_matches_the_hand_written_scheme() {
         "step":{"dt":dt}});
     let input = dir.join("case.run.json");
     std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
-    plan(&input, &Options::default(), &AstDiffBands)
-        .and_then(|p| p.write(&dir))
-        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let planned =
+        plan(&input, &Options::default(), &AstDiffBands).unwrap_or_else(|e| panic!("plan: {e}"));
+    planned.write(&dir).unwrap();
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     assert!(!dir.join("derived/s.jacobian.esm").exists());
     assert!(!dir.join("derived/fu.jacobian.esm").exists());
@@ -875,6 +875,38 @@ fn planned_model_matches_the_hand_written_scheme() {
             "{name}: {v} vs {want}"
         );
     }
+
+    // A regular leaf makes the planner emit a full Jacobian.
+    // Older plans may use it for the split schedule, but it must keep its kind.
+    let mut full_rc = rc;
+    full_rc["schedule"] = json!({"leaf":["fu", "fp", "s"], "alg":"ForwardEuler", "dt":"step"});
+    std::fs::write(&input, serde_json::to_vec(&full_rc).unwrap()).unwrap();
+    let full = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    let full_path = "derived/fp.jacobian.esm";
+    let split_path = "derived/fp.split_jacobian.esm";
+    let mut files = planned.files().unwrap();
+    let mut manifest = planned.plan_json();
+    let derived = manifest["derived"].as_object_mut().unwrap();
+    derived.remove(split_path).unwrap();
+    derived.insert(full_path.into(), full.derived_json()[full_path].clone());
+    files.remove(split_path).unwrap();
+    files.insert(
+        full_path.into(),
+        full.documents["fp"].jacobian.clone().unwrap(),
+    );
+    files.insert("plan.json".into(), serde_json::to_vec(&manifest).unwrap());
+    load_plan_files::<f64>(&files).unwrap_or_else(|e| panic!("load legacy full Jacobian: {e}"));
+
+    manifest["derived"][full_path]["kind"] = json!("split_jacobian");
+    files.insert("plan.json".into(), serde_json::to_vec(&manifest).unwrap());
+    let Err(e) = load_plan_files::<f64>(&files) else {
+        panic!("mislabeled full Jacobian was accepted")
+    };
+    assert!(
+        e.to_string()
+            .contains("operator fp: its split_jacobian document has 2 band fields, expected 1"),
+        "{e}"
+    );
 }
 
 /// The vertical acoustic operator with a state-dependent sound speed whose
