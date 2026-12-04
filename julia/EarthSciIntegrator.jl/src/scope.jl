@@ -61,7 +61,7 @@ mutable struct LaneWork{W}
     ts::Vector{Float64}
     # The last single-time batch evaluated by this workspace (§7).
     inputs::Union{Nothing, EarthSciAST.LaneInputs}
-    input_set::Union{Nothing, EarthSciAST.ForcingSet}
+    input_epoch::Union{Nothing, UInt64}
     input_cells::Vector{Int}
 end
 
@@ -216,20 +216,27 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             w.P[j] = p[d.pidx[j]]
         end
         fs = with_array_inputs(d.array_inputs, lane_forcing(d, F, t), p)
+        epoch = EarthSciAST.forcing_epoch(fs)
         inputs = w.inputs
         if isnothing(inputs)
             inputs = w.inputs = EarthSciAST.lane_inputs(d.lp, L)
         end
         batch = @view cells[(at + 1):(at + nb)]
-        if w.input_set !== fs || w.input_cells != batch
-            w.input_set = nothing
+        if w.input_epoch != epoch || w.input_cells != batch
+            w.input_epoch = nothing
             EarthSciAST.gather_lane_inputs!(inputs, d.lp, w.P, Float64(t), fs, w.cells, nb)
             copyto!(resize!(w.input_cells, nb), batch)
-            w.input_set = fs
+            w.input_epoch = epoch
+        else
+            # LaneInputs uses this set to prime any reads outside its slices.
+            inputs.fs[] = fs
         end
         EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
         return g(w.du, L)
     finally
+        # Reuse the slices without keeping full forcing buffers alive in the pool.
+        inputs = w.inputs
+        inputs === nothing || (inputs.fs[] = nothing)
         _release(d, w)
     end
 end

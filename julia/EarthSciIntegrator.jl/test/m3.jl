@@ -238,6 +238,11 @@ end
                         end
                     end
                 end
+                # Returning the workspace preserves the slices but releases
+                # its reference to the full forcing set.
+                w = only(lo.rhs.pool)
+                @test w.inputs.fs[] === nothing
+                @test w.input_epoch == EarthSciIntegrator.EarthSciAST.forcing_epoch(EarthSciIntegrator.lane_forcing(lo.rhs, F, t))
             end
             @test bad == 0
         end
