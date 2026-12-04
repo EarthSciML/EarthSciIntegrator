@@ -168,6 +168,15 @@ function program_slots(prog)
     return slots
 end
 
+function with_plan_document_error(f, path, opname)
+    try
+        return f()
+    catch e
+        e isa InterruptException && rethrow()
+        throw(ConfigError("operator '$opname': building $(basename(path)) failed: " * sprint(showerror, e)))
+    end
+end
+
 """
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
@@ -180,10 +189,10 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
-    # `json` is a document the runtime made from the one at `path`
-    # (spec/methods.md §16.2), built in its place.
-    prob, prog, u0 = try
-        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(JSON.json(json))
+    # `json` holds verified source for a deferred build or a document the
+    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2).
+    prob, prog, u0 = with_plan_document_error(path, opname) do
+        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
         flat = EarthSciAST.flatten(file)
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
@@ -196,9 +205,6 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
             prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, runtime_array_parameters = arrays)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
-    catch e
-        e isa InterruptException && rethrow()
-        throw(ConfigError("operator '$opname': building $(basename(path)) failed: " * sprint(showerror, e)))
     end
     nslots = EarthSciAST.n_states(prog)
     nslots == length(prob.u0) ||
@@ -550,7 +556,7 @@ writes(op::PlannedOperator, N) = op.writes
 # also rest on: a dependence the planner's bands miss would make vjp_u wrong
 # for a leaf over every state too, so the bands' completeness is the planner's
 # to guarantee (esm-jacobian-spec), not something this check can add.
-reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, c) in op.points]))
+reads(op::PlannedOperator, N) = sort!(unique!(Int[c for (_, _, _, c) in op.bandpts]))
 # §8.3: a Rosenbrock leaf on a planned operator that depends on t and has no
 # time-derivative document is refused, whatever the method's dᵢ.
 ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
@@ -927,13 +933,16 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing) -> PlanProblem
+    plan_problem(dir; cache = nothing, eager_jacobians = false) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
 `derived/<name>.jacobian.esm` (spec/operator-interface.md §8). A derived
 document whose bytes do not hash to the plan's `derived` entry is refused:
-the plan is stale. `cache`, a dictionary, keeps built documents by their hash
+the plan is stale. For eligible global explicit Runge–Kutta operators,
+Jacobian source is checked at setup and native compilation is deferred until
+first use. Set `eager_jacobians = true` to validate native Jacobian builds
+during setup. `cache`, a dictionary, keeps eagerly built documents by their hash
 across plans, so a document many plans share is built once.
 
 A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
@@ -945,7 +954,8 @@ options, in neither the run config nor the plan.
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
-        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}()
+        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
+        eager_jacobians::Bool = false
     )
     planfile = joinpath(dir, "plan.json")
     plan = JSON.parsefile(planfile)
@@ -992,7 +1002,7 @@ function plan_problem(
     fonly = frozen_only(root)
     rhs = Dict(n => doc(n, first_kind(n)) for n in names)
     # A cached plan promises to populate the caller's document cache eagerly.
-    candidates = cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
+    candidates = !eager_jacobians && cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
     deferred = Dict{String, Any}()
     function jacdoc(n)
         entry = plan["operators"][n]
@@ -1002,8 +1012,11 @@ function plan_problem(
             path, _, bytes = checked_path(n, "jacobian")
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
-            src = JSON.parse(String(bytes))
-            if deferable_jacobian(src, rhs[n], entry)
+            src = String(bytes)
+            defer = with_plan_document_error(path, n) do
+                deferable_jacobian(src, rhs[n], entry)
+            end
+            if defer
                 deferred[n] = (path, src)
                 return nothing
             end
@@ -1120,7 +1133,7 @@ function plan_problem(
         function bj(d, kind)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
-                bind_document(build_plan_document(label, n, tspan; json = d, arrays), L, pnames, n)
+                bind_document(build_plan_document(label, n, tspan; json = JSON.json(d), arrays), L, pnames, n)
             catch e
                 e isa ConfigError || rethrow()
                 throw(ConfigError("operator '$n': with its switching surfaces: " * e.msg))
@@ -1524,7 +1537,7 @@ end
 # signature. More general documents fall back to the normal eager builder.
 function deferable_jacobian(src, r, entry)
     isempty(discover(JSON.parsefile(r.path))) || return false
-    flat = EarthSciAST.flatten(EarthSciAST.load_string(JSON.json(src)))
+    flat = EarthSciAST.flatten(EarthSciAST.load_string(src))
     ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
     params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
     for (n, v) in flat.parameters
@@ -1662,12 +1675,13 @@ function block_structure(L::DofLayout, vars)
 end
 
 """
-    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing) -> (Run, PlanProblem)
+    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false) -> (Run, PlanProblem)
 
 A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
 step, over the plan's `time`. A caller's `tspan` other than the plan's is
 refused (the plan is stale, spec/plan.md §3). Run it with [`forward!`](@ref).
+Set `eager_jacobians = true` to validate every native Jacobian build during setup.
 `threads` is the number of executor threads a leaf with `dt_scope` `cell` or
 `shard` runs its units on (spec/partitioning.md §4, D99: a run-time option,
 never a plan key; no result depends on it), at most Julia's own thread count
@@ -1677,9 +1691,10 @@ spec/partitioning.md §9.3).
 """
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
-        cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false
+        cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
+        eager_jacobians::Bool = false
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, eager_jacobians)
     prob, plan = pp.prob, pp.plan
     if tspan !== nothing && (Float64(tspan[1]), Float64(tspan[2])) != prob.tspan
         throw(ConfigError("run interval $(tspan) differs from the plan's time $(prob.tspan): the plan is stale (spec/plan.md §3)"))

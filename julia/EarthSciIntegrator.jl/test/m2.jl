@@ -337,12 +337,39 @@ end
                 "leaf" => ["decay"], "alg" => "RK4", "dt" => 0.1,
                 "control" => Dict("dt_scope" => "global")
             )
-            write(joinpath(target, "plan.json"), JSON.json(plan))
-            first(build_plan_run(target))
+            planpath = joinpath(target, "plan.json")
+            write(planpath, JSON.json(plan))
+            run, _ = build_plan_run(target)
+            _, validated = build_plan_run(target; eager_jacobians = true)
+            @test getfield(validated.prob.operators["decay"], :jac) isa EarthSciIntegrator.PlanDocument
+
+            rel = "derived/decay.jacobian.esm"
+            jacpath = joinpath(target, rel)
+            function replace_jacobian(src)
+                write(jacpath, src)
+                plan["derived"][rel]["sha256"] = bytes2hex(EarthSciIntegrator.sha256(src))
+                write(planpath, JSON.json(plan))
+                return nothing
+            end
+            broken = JSON.parsefile(jacpath)
+            broken["index_sets"]["cell"] = Dict("kind" => "interval", "size" => 1)
+            fields = broken["models"]["JacobianEval"]
+            fields["variables"]["missing"] = Dict("type" => "parameter", "shape" => ["cell"])
+            only(fields["equations"])["rhs"] = Dict("op" => "index", "args" => ["missing", 1])
+            replace_jacobian(JSON.json(broken))
+            _, lazy_broken = build_plan_run(target)
+            @test_throws ConfigError lazy_broken.prob.operators["decay"].jac
+            @test_throws ConfigError build_plan_run(target; eager_jacobians = true)
+
+            replace_jacobian("{")
+            @test_throws r"operator 'decay': building decay\.jacobian\.esm failed" build_plan_run(target)
+            return run
         end
         d_op = lazyplan.prob.operators["decay"]
         handle = getfield(d_op, :jac)
         @test handle isa EarthSciIntegrator.DeferredBuild
+        @test handle.value === nothing
+        @test EarthSciIntegrator.reads(d_op, lazyplan.prob.N) == [1]
         @test handle.value === nothing
         @test forward!(lazyplan).retcode == "Success"
         @test handle.value === nothing
