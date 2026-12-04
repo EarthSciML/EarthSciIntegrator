@@ -106,6 +106,18 @@ jobs:
         env:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
+      - name: Planned Zarr streams
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
+      - name: Planned Zarr streams require the native feature
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
+      - name: Stream the shared fixture with run_plan
+        run: |
+          fixture="$(mktemp -d)"
+          cp tests/conformance/output/{model.esm,zarr.run.json} "$fixture"
+          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one -- "$fixture/zarr.run.json" "$fixture/plan"
+          cargo run --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --example run_plan -- "$fixture/plan" Air.T Sea.height
+          test -f "$fixture/results.zarr/grids/air/output_manifest.json"
+          test -f "$fixture/results.zarr/grids/sea/output_manifest.json"
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7

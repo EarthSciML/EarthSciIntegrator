@@ -1,0 +1,38 @@
+{
+  "esm": "2.4.0",
+  "metadata": {"name": "zarr_output"},
+  "domain": {"temporal": {"reference_time": "2001-02-03T04:05:06Z"}},
+  "index_sets": {
+    "x": {"kind": "interval", "size": 2},
+    "y": {"kind": "interval", "size": 3},
+    "basin": {"kind": "interval", "size": 4}
+  },
+  "coordinates": {
+    "x": {"values": [10, 13], "units": "m", "axis": "X"},
+    "y": {"values": [30, 35, 42], "units": "m", "axis": "Y"},
+    "basin": {"values": [1, 4, 9, 16]}
+  },
+  "models": {
+    "Air": {
+      "variables": {
+        "T": {"type": "unknown", "shape": ["x", "y"], "default": [[100, 102, 104], [110, 112, 114]], "units": "K"},
+        "rate": {"type": "parameter", "shape": ["x", "y"], "default": [[1, 2, 3], [4, 5, 6]], "units": "K/s"},
+        "tracer": {"type": "unknown", "shape": ["x", "y"], "default": 1}
+      },
+      "equations": [
+        {"lhs": {"op": "D", "args": ["T"], "wrt": "t"}, "rhs": "rate"},
+        {"lhs": {"op": "D", "args": ["tracer"], "wrt": "t"}, "rhs": 0}
+      ]
+    },
+    "Sea": {
+      "variables": {
+        "height": {"type": "unknown", "shape": ["basin"], "default": [20, 21, 24, 29], "units": "m"},
+        "rate": {"type": "parameter", "shape": ["basin"], "default": [2, 3, 5, 7], "units": "m/s"}
+      },
+      "equations": [
+        {"lhs": {"op": "D", "args": ["height"], "wrt": "t"}, "rhs": "rate"}
+      ]
+    }
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.3}}
+}

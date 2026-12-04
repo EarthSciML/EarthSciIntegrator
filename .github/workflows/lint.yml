@@ -24,6 +24,6 @@ jobs:
       rust-dirs: '["rust"]'
       # The runtime is also linted without EarthSciIO (`esio`, D149), the
       # build EarthSciAST's browser module links.
-      rust-clippy: '[{"dir": "rust"}, {"dir": "rust", "args": "-p earthsci-integrator --no-default-features"}]'
+      rust-clippy: '[{"dir": "rust"}, {"dir": "rust", "args": "-p earthsci-integrator --no-default-features"}, {"dir": "rust", "args": "-p earthsci-integrator --features zarr-output"}]'
       python-dir: "."
       julia-paths: "."

@@ -1886,7 +1886,7 @@ pub enum AdjRecord<T> {
 }
 
 /// Executes the schedule over one macro step.
-struct Exec<'a, T: Scalar> {
+struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
@@ -1904,6 +1904,7 @@ struct Exec<'a, T: Scalar> {
     /// §8.4.1).
     no_reuse: Vec<f64>,
     stop_states: Vec<(f64, Vec<T>)>,
+    sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
     rhs_calls: u64,
     /// The integral term's increment over this macro step (D26).
     integral: f64,
@@ -1933,7 +1934,7 @@ pub struct MacroOut<T> {
     pub p: Option<Vec<f64>>,
 }
 
-impl<'a, T: Scalar> Exec<'a, T> {
+impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn path(&mut self, id: &str) -> String {
         let o = self.occ.entry(id.to_string()).or_insert(0);
         let p = if *o == 0 {
@@ -2146,7 +2147,17 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
                 };
-                let out = leaf.invoke(u, &mut self.persist[*idx], &call)?;
+                let out = if is_root && leaf.scope.is_none() && self.sample.is_some() {
+                    leaf.invoke_global_sampled(
+                        u,
+                        &mut self.persist[*idx],
+                        &call,
+                        None,
+                        self.sample.as_deref_mut(),
+                    )?
+                } else {
+                    leaf.invoke(u, &mut self.persist[*idx], &call)?
+                };
                 self.rhs_calls += out.rhs_calls;
                 self.integral += out.integral;
                 self.stop_states.extend(out.stop_states.iter().cloned());
@@ -2489,6 +2500,7 @@ pub struct RunSpec<T: Scalar> {
     pub macro_dt: f64,
     /// Output times, ascending.
     pub output_times: Vec<f64>,
+    planned_output: Option<earthsci_integrator_planner::output::Output>,
     /// The times a root leaf that substeps stops at, ascending: the output
     /// times and the other tstops (the plan's forcing epochs,
     /// spec/operator-interface.md §8.4.3).
@@ -2660,7 +2672,10 @@ impl<T: Scalar> RunSpec<T> {
         // [t0, t_f] is refused (run-config §7.3).
         let mut out_times: Vec<f64> = match saveat {
             Some(s) => s.to_vec(),
-            None => vec![tspan.1],
+            None => rc
+                .planned_output
+                .as_ref()
+                .map_or_else(|| vec![tspan.1], |o| o.times.clone()),
         };
         if let Some(x) = out_times.iter().find(|x| !(tspan.0..=tspan.1).contains(*x)) {
             return Err(Error::Config(format!(
@@ -2841,6 +2856,19 @@ impl<T: Scalar> RunSpec<T> {
         extra.dedup();
         let mut stop_times = out_times.clone();
         stop_times.extend(&extra);
+        if let Some(output) = &rc.planned_output {
+            stop_times.push(tspan.1);
+            stop_times.sort_by(f64::total_cmp);
+            for time in output.sinks.iter().flat_map(|s| s.times.iter().copied()) {
+                let i = stop_times.partition_point(|&t| t < time);
+                if !stop_times[i.saturating_sub(1)..(i + 1).min(stop_times.len())]
+                    .iter()
+                    .any(|&t| crate::output::lands(t, time))
+                {
+                    stop_times.insert(i, time);
+                }
+            }
+        }
         stop_times.sort_by(f64::total_cmp);
         stop_times.dedup();
         let mut tstops = stop_times.clone();
@@ -2922,6 +2950,7 @@ impl<T: Scalar> RunSpec<T> {
             tspan,
             macro_dt,
             output_times: out_times,
+            planned_output: rc.planned_output.clone(),
             stop_times,
             refresh_times: extra,
             bounds,
@@ -3025,6 +3054,19 @@ impl<T: Scalar> RunSpec<T> {
         tight_newton: bool,
     ) -> Result<ForwardRun<T>, Error> {
         let t0 = self.tspan.0;
+        let output = self.planned_output.as_ref();
+        let stream_only = output.is_some_and(|o| o.stream_only);
+        if output.is_some() && u0.len() != self.problem.n {
+            return Err(Error::Config(
+                "initial state does not match the planned output layout".into(),
+            ));
+        }
+        let mut streams = crate::output::Streams::open(
+            output.filter(|_| tape.is_none()),
+            &self.problem.variables,
+            t0,
+        )?;
+        streams.sample(t0, u0)?;
         let mut u = u0.to_vec();
         let mut persist = self.schedule.initial_persist();
         let mut out = ForwardRun {
@@ -3112,6 +3154,21 @@ impl<T: Scalar> RunSpec<T> {
                     _ => return Err(Error::Run(format!("replay: no macro record {k}"))),
                 }
             }
+            let mut sample = |t, state: &[T]| {
+                streams.sample(t, state)?;
+                if !stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&t))
+                        .is_ok()
+                {
+                    out.outputs.push((t, state.to_vec()));
+                }
+                Ok(())
+            };
+            let sample = output
+                .filter(|_| tape.is_none())
+                .map(|_| &mut sample as &mut crate::leaf::StopSample<'_, T>);
             let mo = self.macro_step_with(
                 k,
                 &mut u,
@@ -3123,6 +3180,7 @@ impl<T: Scalar> RunSpec<T> {
                 tight_newton,
                 Some(&mut every_last),
                 lead,
+                sample,
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -3137,7 +3195,18 @@ impl<T: Scalar> RunSpec<T> {
             };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
-            out.outputs.extend(mo.stop_states);
+            for (t, state) in mo.stop_states {
+                streams.sample(t, &state)?;
+                if !stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&t))
+                        .is_ok()
+                {
+                    out.outputs.push((t, state));
+                }
+            }
+            streams.sample(tb, &u)?;
             out.tape.records.extend(mo.records);
             out.tape.records.push(TapeRecord::Macro {
                 path: k.to_string(),
@@ -3153,10 +3222,12 @@ impl<T: Scalar> RunSpec<T> {
                 p: pcur.clone(),
                 every: every_last.clone(),
             });
-            if self
-                .output_times
-                .binary_search_by(|x| x.total_cmp(&tb))
-                .is_ok()
+            if (stream_only && tb == self.tspan.1)
+                || (!stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&tb))
+                        .is_ok())
             {
                 out.outputs.push((tb, u.clone()));
             }
@@ -3166,13 +3237,14 @@ impl<T: Scalar> RunSpec<T> {
         out.accepted = a;
         out.rejected = r;
         out.outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        if out.outputs.len() != self.output_times.len() + 1 {
+        if !stream_only && out.outputs.len() != self.output_times.len() + 1 {
             return Err(Error::Run(format!(
                 "outputs at {:?}, expected t0 and {:?}",
                 out.outputs.iter().map(|o| o.0).collect::<Vec<_>>(),
                 self.output_times
             )));
         }
+        streams.close(self.tspan.1)?;
         Ok(out)
     }
 
@@ -3207,11 +3279,12 @@ impl<T: Scalar> RunSpec<T> {
             false,
             Some(every),
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn macro_step_with(
+    fn macro_step_with<'s>(
         &self,
         k: usize,
         u: &mut [T],
@@ -3223,6 +3296,7 @@ impl<T: Scalar> RunSpec<T> {
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
+        sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
         let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
@@ -3244,6 +3318,7 @@ impl<T: Scalar> RunSpec<T> {
             stops,
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
+            sample,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
@@ -3310,6 +3385,14 @@ impl<T: Scalar> RunSpec<T> {
                     self.output_times
                         .binary_search_by(|x| x.total_cmp(t))
                         .is_ok()
+                        || self.planned_output.as_ref().is_some_and(|o| {
+                            o.sinks.iter().any(|s| {
+                                let i = s.times.partition_point(|&x| x < *t);
+                                s.times[i.saturating_sub(1)..(i + 1).min(s.times.len())]
+                                    .iter()
+                                    .any(|&x| crate::output::lands(x, *t))
+                            })
+                        })
                 })
                 .collect(),
             rhs_calls: ex.rhs_calls,

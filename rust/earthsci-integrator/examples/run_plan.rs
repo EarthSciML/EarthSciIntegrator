@@ -2,7 +2,7 @@
 //! the end and the solve records.
 //!
 //! ```text
-//! cargo run --release -p earthsci-integrator --example run_plan -- [options] <plan dir> <variable>...
+//! cargo run --release -p earthsci-integrator --features zarr-output --example run_plan -- [options] <plan dir> <variable>...
 //! ```
 //!
 //! A plan that reads data (its `forcing`, spec/operator-interface.md §8.4)
@@ -72,7 +72,7 @@ fn main() {
             panic!("forward: {e}")
         }
     };
-    let u = &run.outputs.last().unwrap().1;
+    let u = run.final_state();
     for v in &vars {
         let x: Vec<f64> = dofs[v].iter().map(|&j| u[j]).collect();
         println!("{v} = {x:?}");

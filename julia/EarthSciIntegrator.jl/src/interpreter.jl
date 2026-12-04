@@ -62,6 +62,9 @@ mutable struct Run
     tape::Tape
     checkpoints::Union{Vector{Checkpoint}, FileCheckpoints}
     outputs::Vector{Tuple{Float64, Vector{Float64}}}
+    pending_outputs::Vector{Tuple{Float64, Vector{Float64}}}
+    planned_output::Union{Nothing, PlannedOutput}
+    output_reduction::Float64
     u::Vector{Float64}
     accepted::Int
     rejected::Int
@@ -191,7 +194,8 @@ come from the conformance case (spec/toy-problems.md §2). Raises
 function build_run(
         config::AbstractDict; tspan, saveat = nothing, prob::ToyProblem = toy_problem(config["model"]),
         p::AbstractVector = prob.p, u0::AbstractVector = prob.u0, tstops::AbstractVector = Float64[],
-        partition::Union{Nothing, AbstractDict} = nothing, threads::Integer = 1, whole_state::Bool = false
+        partition::Union{Nothing, AbstractDict} = nothing, threads::Integer = 1, whole_state::Bool = false,
+        planned_output::Union{Nothing, PlannedOutput} = nothing
     )
     for k in keys(config)
         k in _TOP_KEYS || throw(ConfigError("unknown top-level key '$k'"))
@@ -271,6 +275,7 @@ function build_run(
     # Output times are exactly the listed ones, t_f alone by default; t_f is not
     # added to a list that omits it, and a listed t₀ adds nothing, since the
     # initial state is always reported (spec/run-config.md §7.3).
+    saveat === nothing && planned_output !== nothing && (saveat = planned_output.times)
     outs = saveat === nothing ? [tf] : sort!(unique!(Float64[Float64(x) for x in saveat]))
     for τ in outs
         (t0 <= τ <= tf) || throw(ConfigError("output time $τ outside [$t0, $tf]"))
@@ -287,6 +292,7 @@ function build_run(
         ConfigError("an operator of the schedule reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
     )
     stops = sort!(unique!(vcat(outs, epochs, Float64[Float64(x) for x in tstops if t0 < x <= tf])))
+    planned_output === nothing || add_sink_stops!(stops, planned_output, tf)
     # `hit_multiples` (spec/run-config.md §5): every multiple k·m of it from
     # model time zero in (t₀, t_f], each the binary64 product.
     if haskey(step, "hit_multiples")
@@ -445,7 +451,8 @@ function build_run(
     return Run(
         prob, collect(Float64, p), collect(Float64, u0), root, leaves, (t0, tf), dt, bounds, reasons, outs, stops,
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
-        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0, limits,
+        Tuple{Float64, Vector{Float64}}[], Tuple{Float64, Vector{Float64}}[], planned_output, 0.0,
+        Float64[], 0, 0, 0, "Default", "", 0.0, limits,
         Dict{String, Float64}(), Dict{String, Float64}[], nothing
     )
 end
@@ -510,8 +517,9 @@ mutable struct ExecCtx{M}
     occ::Dict{String, Int}
     mode::M
     increment_params::Union{Nothing, AbstractVector}
+    sample::Union{Nothing, Function}
 end
-ExecCtx(k, Δ, occ, mode) = ExecCtx(k, Δ, occ, mode, nothing)
+ExecCtx(k, Δ, occ, mode, increments = nothing) = ExecCtx(k, Δ, occ, mode, increments, nothing)
 
 """Forward mode: controllers on, records written to `tape`."""
 struct ForwardMode
@@ -626,17 +634,23 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
         mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
     end
-    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode, ctx.increment_params)
-    n0 = length(run.outputs)
+    sample = if ctx.sample === nothing || node.scope !== nothing
+        nothing
+    else
+        full = copy(u)
+        (t, x) -> ctx.sample(t, place!(full, S.dofs, x))
+    end
+    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode, ctx.increment_params, sample)
+    n0 = length(run.pending_outputs)
     # The integrand's part over states the leaf does not advance, constant
     # over [ta, tb] (spec/adjoint.md §2.1), added to the invocation's q.
     ψ = node.ψ
     qheld = (ψ === nothing || isempty(ψ.held)) ? nothing : held_integral(ψ, u, tb - ta)
     # `bound` is a new node; whether the leaf is the root is the original's.
     x = _advance!(run, sub, bound, u[S.dofs], ta, tb, node === run.root; qheld, model = u)
-    for i in (n0 + 1):length(run.outputs)
-        t, xi = run.outputs[i]
-        run.outputs[i] = (t, _scatter(S, u, xi))
+    for i in (n0 + 1):length(run.pending_outputs)
+        t, xi = run.pending_outputs[i]
+        run.pending_outputs[i] = (t, _scatter(S, u, xi))
     end
     return _scatter(S, u, x)
 end
@@ -663,7 +677,7 @@ function _advance!(
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
             run.nf += out.nf
-            append!(run.outputs, out.interior)
+            out.record.retcode == "Success" && append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" || throw(
             RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))")
@@ -672,14 +686,14 @@ function _advance!(
     end
     if mode isa ForwardMode
         cs = get!(() -> ControllerState(node.tab.controller), mode.controllers, node.id)
-        out = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops)
+        out = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
         push!(mode.tape, out.record)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
             run.nf += out.nf
             run.q += qheld === nothing ? out.q : out.q + qheld
-            append!(run.outputs, out.interior)
+            append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" ||
             throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)"))
@@ -838,8 +852,8 @@ removes the temporary file on normal process exit. Each solve uses a new file.
 An error writing the file throws and marks the run unsuccessful.
 """
 function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = nothing)
-    checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
     return try
+        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
         path, io = mktemp(abspath(checkpoint_dir))
         try
             return _forward!(run, FileCheckpoints(path, Int64[]), io)
@@ -849,11 +863,42 @@ function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = not
     catch err
         run.retcode = "Failure"
         run.failure = sprint(showerror, err)
+        empty!(run.pending_outputs)
         rethrow()
     end
 end
 
+function record_output!(run, streams, stream_only, t, u)
+    stream_sample!(streams, t, u)
+    i = searchsortedfirst(run.output_times, t)
+    memory_time = i <= length(run.output_times) && run.output_times[i] == t
+    if stream_only
+        if memory_time && run.functional !== nothing && run.functional.over === :saveat
+            run.output_reduction += phi(run.functional, u)
+        end
+        t == run.tspan[2] && push!(run.outputs, (t, copy(u)))
+    elseif memory_time
+        push!(run.outputs, (t, copy(u)))
+    end
+    return nothing
+end
+
+function drain_output!(run, streams, stream_only)
+    for (t, u) in run.pending_outputs
+        record_output!(run, streams, stream_only, t, u)
+    end
+    empty!(run.pending_outputs)
+    return nothing
+end
+
 function _forward!(run::Run, checkpoints, io)
+    streams = open_streams(run.planned_output, run.tspan[1])
+    stream_only = run.planned_output !== nothing && run.planned_output.stream_only
+    stream_sample!(streams, run.tspan[1], run.u0)
+    sample = run.planned_output === nothing ? nothing :
+        (t, u) -> record_output!(run, streams, stream_only, t, u)
+    empty!(run.pending_outputs)
+    run.output_reduction = 0.0
     run.pcur = nothing
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
     run.tape = Tape()
@@ -911,21 +956,24 @@ function _forward!(run::Run, checkpoints, io)
             if lead == 0
                 push!(run.every_at, copy(run.every_last))
                 save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
-                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
+                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
                 ctx.Δmacro = tb - ta
                 u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
             end
             push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
-            tb in run.output_times && push!(run.outputs, (tb, copy(u)))
+            drain_output!(run, streams, stream_only)
+            record_output!(run, streams, stream_only, tb, u)
         end
         K = length(run.bounds) - 1
         save_checkpoint!(checkpoints, io, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+        close_streams!(streams, run.tspan[2])
         run.retcode = "Success"
         run.failure = ""
     catch e
         e isa RunFailure || rethrow()
+        drain_output!(run, streams, stream_only)
         run.retcode = e.retcode
         run.failure = e.msg
     end
@@ -1059,6 +1107,8 @@ function functional_value(run::Run, u, outputs, q = run.q)
         return q
     elseif F.over === :final
         return phi(F, u)
+    elseif outputs === run.outputs && run.planned_output !== nothing && run.planned_output.stream_only
+        return run.output_reduction
     else
         return sum(phi(F, u) for (t, u) in outputs if t > run.tspan[1])
     end
