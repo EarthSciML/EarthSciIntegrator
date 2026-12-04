@@ -8,8 +8,10 @@ use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::{ActiveSet, Tape, TapeRecord};
+use earthsci_integrator::Error;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -25,21 +27,45 @@ fn run_case(fixture: &str, case: &str) -> (ForwardRun<f64>, Dofs) {
         .join("algebraic_runtime")
         .join(format!("{fixture}__{case}"));
     let _ = std::fs::remove_dir_all(&dir);
-    plan(
+    run_config(
         &fixtures().join(fixture).join(format!("{case}.run.json")),
-        &Options::default(),
-        &AstDiffBands,
+        &dir,
     )
-    .and_then(|p| p.write(&dir))
-    .unwrap_or_else(|e| panic!("{fixture}/{case}: plan: {e}"));
-    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{fixture}/{case}: load: {e}"));
+    .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"))
+}
+
+fn run_config(config: &Path, dir: &Path) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    plan(config, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", config.display()));
+    let lp = load_plan::<f64>(dir).unwrap();
     let dofs = lp.state_dofs.clone();
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
-        .unwrap_or_else(|e| panic!("{fixture}/{case}: run spec: {e}"));
-    let run = spec
-        .forward(&spec.u0(), &spec.problem.p)
-        .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"));
-    (run, dofs)
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p)?;
+    Ok((run, dofs))
+}
+
+fn run_variant(
+    fixture: &str,
+    case: &str,
+    name: &str,
+    change: impl FnOnce(&mut Value, &mut Value),
+) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    let input = fixtures().join(fixture);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_name = format!("{case}.run.json");
+    let read =
+        |path: &str| serde_json::from_slice(&std::fs::read(input.join(path)).unwrap()).unwrap();
+    let (mut model, mut config) = (read("model.esm"), read(&config_name));
+    change(&mut model, &mut config);
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let config_path = dir.join(config_name);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    run_config(&config_path, &dir.join("plan"))
 }
 
 fn at_end(run: &ForwardRun<f64>, lp: &Dofs, v: &str) -> Vec<f64> {
@@ -253,6 +279,58 @@ fn block_steps() {
     assert_eq!(iters["newton_global"], 11);
     assert_eq!(iters["newton_block"], 6);
     assert_eq!(iters["ptc_block"], 70);
+}
+
+#[test]
+fn uncapped_ptc_keeps_shift_for_converged_block() {
+    let (run, lp) = run_variant(
+        "block_steps",
+        "ptc_block",
+        "uncapped_zero_block",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z0"]["default"][0] = json!(0.0);
+            let expr = &mut pair["equations"][0]["lhs"]["expr"];
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            expr["args"][0]["args"][1] = json!({"op": "*", "args": [z, z, z]});
+            expr["args"][1]["args"][1]["args"][0] = z;
+            cfg["schedule"]["method"]["ptc"]["growth"] = json!("uncapped");
+        },
+    )
+    .unwrap();
+    assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
+}
+
+#[test]
+fn relax_snap_requires_a_finite_lower_bound() {
+    let result = run_variant("box_relax", "relax", "unbounded_relax_snap", |model, _| {
+        model["models"]["Salt"]["variables"]["E"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lb");
+    });
+    assert!(matches!(result, Err(Error::Run(ref message))
+        if message.contains("relax.snap requires a finite lower bound for Salt.E")));
+}
+
+#[test]
+fn relax_ignores_nonfinite_measure_after_block_stops() {
+    let (run, lp) = run_variant("box_relax", "relax", "stopped_relax_measure", |model, _| {
+        let expr = &mut model["models"]["Salt"]["equations"][3]["rhs"]["expr"];
+        // Cell 2 snaps to zero and stops on pass one. Its measure is infinite
+        // on the remaining passes, while the other two cells keep stepping.
+        *expr = json!({"op": "ifelse", "args": [
+            {"op": "==", "args": ["i", 2]},
+            {"op": "/", "args": [1.0, {"op": "index", "args": ["E", "i"]}]},
+            expr
+        ]});
+    })
+    .unwrap();
+    assert!(close(
+        &at_end(&run, &lp, "Salt.E"),
+        &[6.0232220185800935, 0.0, 9.933],
+        1e-12
+    ));
 }
 
 /// MOSAIC's relaxation (D173): cell 2 snaps to 0 on the first pass, cell 3

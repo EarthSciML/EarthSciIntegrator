@@ -1484,6 +1484,10 @@ fn attempt<T: Scalar>(
                 // Each group's step grows with its own residual (D172).
                 let (go, gn) = (gmax(&rr), gmax(&rnew));
                 for k in 0..ng {
+                    // Keep the shift for a zero-residual block while other blocks iterate.
+                    if m.per_block && m.growth.is_infinite() && gn[k] == 0.0 {
+                        continue;
+                    }
                     delta[k] *= if gn[k] == 0.0 {
                         m.growth
                     } else {
@@ -1681,7 +1685,7 @@ fn relax_attempt<T: Scalar>(
         let mut phi: Vec<f64> = (0..nz)
             .map(|i| at(&vals, meas[i]).unwrap_or(rate[i]))
             .collect();
-        if !rate.iter().chain(&phi).all(|x| x.is_finite()) {
+        if !(0..nz).all(|i| stopped[bl.of[i].0] || (rate[i].is_finite() && phi[i].is_finite())) {
             return Ok((z, false, k));
         }
         let mut snapped = false;
@@ -1787,6 +1791,15 @@ pub fn run_solve<T: Scalar>(
         if let Some(i) = (0..l.len()).find(|&i| l[i] > h[i]) {
             return Err(Error::Run(format!(
                 "solve: the lower bound of {} exceeds its upper bound",
+                info.names[i]
+            )));
+        }
+        let bad_snap = m.relax.as_ref().and_then(|relax| {
+            (0..l.len()).find(|&i| relax.snap.contains_key(&info.names[i]) && !l[i].is_finite())
+        });
+        if let Some(i) = bad_snap {
+            return Err(Error::Run(format!(
+                "solve node {id}: relax.snap requires a finite lower bound for {}",
                 info.names[i]
             )));
         }

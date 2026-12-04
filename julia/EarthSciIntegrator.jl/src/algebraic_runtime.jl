@@ -316,7 +316,7 @@ end
 function _relax_options(r)
     out = Dict{String, Any}(
         part => Dict{String, String}(String(z) => String(o) for (z, o) in get(r, part, Dict{String, Any}()))
-        for part in ("capacity", "measure", "snap", "stop")
+            for part in ("capacity", "measure", "snap", "stop")
     )
     haskey(r, "group_dims") && (out["group_dims"] = Dict{String, Vector{Int}}(String(z) => Int[Int(x) for x in v] for (z, v) in r["group_dims"]))
     return out
@@ -850,9 +850,21 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # `block`, else one group of every unknown.
     grp = m.per_block ? Int[B.of[i][1] for i in eachindex(z)] : ones(Int, length(z))
     ng = m.per_block ? length(B.blocks) : 1
-    gmax(v) = (out = zeros(ng); for i in eachindex(v); out[grp[i]] = max(out[grp[i]], abs(v[i])); end; out)
-    half_sq(v) = m.per_block ? (out = zeros(ng); for i in eachindex(v); out[grp[i]] += v[i] * v[i]; end; 0.5 .* out) :
-        [0.5 * sum(abs2, v)]
+    function gmax(v)
+        out = zeros(ng)
+        for i in eachindex(v)
+            out[grp[i]] = max(out[grp[i]], abs(v[i]))
+        end
+        return out
+    end
+    function half_sq(v)
+        m.per_block || return [0.5 * sum(abs2, v)]
+        out = zeros(ng)
+        for i in eachindex(v)
+            out[grp[i]] += v[i] * v[i]
+        end
+        return 0.5 .* out
+    end
     δ = fill(m.dt0, ng)
     nr_prev, η_prev = nothing, 0.5
     obar = nothing
@@ -909,6 +921,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # Each group's step grows with its own residual (D172).
             go, gn = gmax(r), gmax(rnew)
             for k in 1:ng
+                # Keep the shift for a zero-residual block while other blocks iterate.
+                m.per_block && isinf(m.growth) && gn[k] == 0 && continue
                 δ[k] *= gn[k] == 0 ? m.growth : min(m.growth, go[k] / gn[k])
             end
             z, g, r, n = znew, gnew, rnew, nnew
@@ -1018,7 +1032,8 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         # The rate: G, zero where it points out of the box at a bound.
         rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
         φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
-        (all(isfinite, rate) && all(isfinite, φ)) || return z, false, k
+        all(i -> stopped[B.of[i][1]] || (isfinite(rate[i]) && isfinite(φ[i])), 1:nz) ||
+            return z, false, k
         snapped = false
         for i in 1:nz
             stopped[B.of[i][1]] && continue
@@ -1084,6 +1099,13 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
         any(i -> l[i] > h[i], eachindex(l)) && throw(
             ConfigError("solve: the lower bound of $(info.names[findfirst(i -> l[i] > h[i], eachindex(l))]) exceeds its upper bound")
         )
+        if m.kind === :relax
+            snap = m.relax["snap"]
+            bad = findfirst(i -> haskey(snap, info.names[i]) && !isfinite(l[i]), eachindex(l))
+            bad === nothing || throw(
+                RunFailure("SolveFailure", "solve node $id: relax.snap requires a finite lower bound for $(info.names[bad])")
+            )
+        end
         return l, h, d
     end
     l, h, d = box(p)
