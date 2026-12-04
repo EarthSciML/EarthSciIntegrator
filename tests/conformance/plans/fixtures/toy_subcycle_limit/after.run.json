@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "../../../toys/subcycle_limit.esm",
-  "description": "An adaptive subcycle over the solve and the decay leaf, sized by the expression limit zlim = 0.1/Box.k, the minimum over the cells, evaluated after the solve z_solve on each substep (D178).",
+  "description": "An adaptive subcycle over the solve and the decay leaf, sized by the expression limit zlim = 0.1/Box.k, the minimum over the cells, evaluated after the solve z_solve on each substep (D182).",
   "operators": {
     "alg": {
       "select": {

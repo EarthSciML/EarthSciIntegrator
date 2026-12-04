@@ -1295,7 +1295,7 @@ fn plan_read(
             derived::to_bytes(&doc),
         ));
     }
-    // §6.8 (D178): each expression limit's document, `D(frozen_1)` its
+    // §6.8 (D182): each expression limit's document, `D(frozen_1)` its
     // expression (the minimum over its cells for an array one).
     for (n, e) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
         let mut refs = BTreeSet::new();

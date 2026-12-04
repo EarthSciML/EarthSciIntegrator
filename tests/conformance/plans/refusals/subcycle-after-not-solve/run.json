@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "../../../toys/subcycle_limit.esm",
-  "description": "A subcycle's after names the decay leaf, which would run before its substep's size is known (D178).",
+  "description": "A subcycle's after names the decay leaf, which would run before its substep's size is known (D182).",
   "operators": {
     "alg": {
       "select": {

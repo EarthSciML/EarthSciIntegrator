@@ -1,6 +1,6 @@
 # toy_subcycle_limit: expected plan contents
 
-spec/toy-problems.md §1.14 (`tests/conformance/toys/subcycle_limit.esm`): the algebraic operator `alg` (`Box.z` over `cell`, `z + z^3 ~ c`), the rhs operator `decay` (`x' = -z x`), and an adaptive `subcycle` over the solve and the decay leaf sized by an expression limit (spec/run-config.md §3.4, §4.8; spec/plan.md §6.8; D178). The leaf's `dt_scope` is given as `global`.
+spec/toy-problems.md §1.14 (`tests/conformance/toys/subcycle_limit.esm`): the algebraic operator `alg` (`Box.z` over `cell`, `z + z^3 ~ c`), the rhs operator `decay` (`x' = -z x`), and an adaptive `subcycle` over the solve and the decay leaf sized by an expression limit (spec/run-config.md §3.4, §4.8; spec/plan.md §6.8; D182). The leaf's `dt_scope` is given as `global`.
 
 ## after
 

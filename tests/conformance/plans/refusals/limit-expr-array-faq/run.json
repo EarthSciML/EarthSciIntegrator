@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "../../../toys/subcycle_limit.esm",
-  "description": "An expression limit whose faq has output indices: a limit is one value, so the faq must reduce over every index (D178).",
+  "description": "An expression limit whose faq has output indices: a limit is one value, so the faq must reduce over every index (D182).",
   "operators": {
     "alg": {
       "select": {

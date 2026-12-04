@@ -115,7 +115,7 @@ end
 
 """
 `step.after` (spec/run-config.md §5, D138) and a subcycle's `after` (§4.8,
-D178): the position of child `id` of `seq`, the root or the subcycle's child,
+D182): the position of child `id` of `seq`, the root or the subcycle's child,
 which must be a `sequence`, every child up to it a `solve` node. `what` names
 the key in messages.
 """
@@ -133,7 +133,7 @@ end
 function limit_spec(list, prob::ToyProblem, what)
     entries = Any[]
     for l in list
-        # An expression limit (D178) has the limit document of its name.
+        # An expression limit (D182) has the limit document of its name.
         l isa AbstractDict && haskey(l, "name") && (l = String(l["name"]))
         if l isa AbstractString
             haskey(prob.limits, l) ||
@@ -824,7 +824,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
     recorded = mode isa ReplayMode && node.after > 0 ? tape_record(mode.tape, path, SubcycleRecord, ta, tb) : nothing
     while a != tb
         if node.after > 0
-            # D178: the leading solves at the substep's start, then the limits
+            # D182: the leading solves at the substep's start, then the limits
             # on the state they leave; their records carry the substep's Δ.
             seq = node.child
             history = Vector{eltype(u)}[]

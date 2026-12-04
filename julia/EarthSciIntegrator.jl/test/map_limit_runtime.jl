@@ -143,7 +143,7 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         end
         @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
     end
-    @testset "a subcycle sized by an expression limit after its solve (D178)" begin
+    @testset "a subcycle sized by an expression limit after its solve (D182)" begin
         # toy_subcycle_limit (spec/toy-problems.md §1.14): zlim = 0.1/(z + 0.01),
         # its minimum over the cells, after the solve of z + z³ = c.
         z = [0.2367329038645632, 0.6823278038280195, 1.0]

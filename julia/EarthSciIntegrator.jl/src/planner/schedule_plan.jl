@@ -508,7 +508,7 @@ function check_schedule(ctx, root::SNode)
         l isa AbstractString && observed_limit(l, jptr("/step/limits", i - 1))
     end
     sort!(ctx.limits)
-    # §7.1 (D178): the expression limits, step.limits then the subcycles' in
+    # §7.1 (D182): the expression limits, step.limits then the subcycles' in
     # tree order, entries in written order.
     seen = Set{String}()
     lists = Any[(get(step, "limits", Any[]), "/step/limits")]
@@ -626,7 +626,7 @@ function check_schedule(ctx, root::SNode)
             "step has neither dt nor limits, and the schedule root is not a single adaptive leaf or coupled node"
         )
     end
-    # Rule 12 (D178): a subcycle's after names a child of its sequence, a
+    # Rule 12 (D182): a subcycle's after names a child of its sequence, a
     # solve node with only solve nodes before it.
     for n in nodes
         (n.kind == "subcycle" && haskey(n.spec, "after")) || continue
@@ -1182,7 +1182,7 @@ function resolve_tree(ctx, n::SNode, stiff)
                     Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
                     for (i, l) in enumerate(n.spec["limits"])
             ]
-            # Its leading solves (D178), as given.
+            # Its leading solves (D182), as given.
             haskey(n.spec, "after") && (out["after"] = n.spec["after"])
             # Its own resolution (D142): seconds, or "none".
             if haskey(n.spec, "resolution")
@@ -1238,7 +1238,7 @@ end
 
 
 # ---------------------------------------------------------------------------
-# Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D178)
+# Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
 
 """The limits of the macro step and every adaptive subcycle."""
 function limit_lists(config)
@@ -1284,7 +1284,7 @@ end
 """
     expr_limit_shape(m, e, bound, refs) -> Vector{String} or (code, message)
 
-The shape of an expression limit (D178), the model names it reads added to
+The shape of an expression limit (D182), the model names it reads added to
 `refs`: a number, `t` and an index name bound by an enclosing `faq` are
 scalars; a model name has its variable's shape; `index` is a scalar; a `faq`
 is one when it has no output indices (an array-valued `faq` is refused); any
@@ -1343,7 +1343,7 @@ function expr_limit_shape(m::PlanModel, e, bound::Set{String}, refs::Set{String}
 end
 
 """
-`D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D178): the
+`D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182): the
 expression when it is a scalar, else the minimum over the cells of its shape
 of the expression read cell by cell, each array name outside a `faq` read at
 the cell.

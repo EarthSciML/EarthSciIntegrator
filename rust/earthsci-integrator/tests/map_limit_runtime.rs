@@ -269,7 +269,7 @@ fn subcycle_resolution() {
 }
 
 /// An adaptive subcycle sized by an expression limit after its leading solve
-/// (D178) on toy_subcycle_limit (spec/toy-problems.md §1.14): zlim =
+/// (D182) on toy_subcycle_limit (spec/toy-problems.md §1.14): zlim =
 /// 0.1/(z + 0.01), its minimum over the cells, evaluated after the solve of
 /// z + z³ = c on each substep.
 #[test]

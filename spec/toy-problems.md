@@ -114,7 +114,7 @@ Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solv
 - Schedule `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`.
 - Case `after` (`step.after: "z_solve"`): every macro step sees the solved $z$, $\mathrm{lim} = 0.14444$, floored to 0.14: seven steps of 0.14 (reason `Box.lim`), then 0.02 (`tstop`); $x(1) = (1 - 0.14 z)^7 (1 - 0.02 z)$. Case `before` (the default): the first step sees the warm start $z = 0$, $\mathrm{lim} = 10$, so one step of 1 (`max`); $x(1) = 1 - z$.
 
-### 1.14 `subcycle_limit` (D178)
+### 1.14 `subcycle_limit` (D182)
 
 An adaptive `subcycle` sized by an expression limit after its leading solve (spec/run-config.md §3.4, §4.8). Fixture `toy_subcycle_limit`.
 

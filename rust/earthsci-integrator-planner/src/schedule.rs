@@ -1419,7 +1419,7 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
-    // A subcycle's `after` (D178) names a child of its sequence, a solve node
+    // A subcycle's `after` (D182) names a child of its sequence, a solve node
     // with only solve nodes before it, as step.after does the root's.
     for n in root.preorder() {
         let (Kind::Subcycle(child), Some(a)) = (&n.kind, n.value.get("after")) else {
@@ -1942,7 +1942,7 @@ pub fn write(
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
                     if l.is_string() || l.get("expr").is_some() {
-                        // An observed limit, or an expression limit (D178),
+                        // An observed limit, or an expression limit (D182),
                         // as written (§7.1, D132).
                         list.push(l.clone());
                         continue;
@@ -1960,7 +1960,7 @@ pub fn write(
                     };
                     out.insert("resolution".into(), v);
                 }
-                // Its leading solves (D178), as given.
+                // Its leading solves (D182), as given.
                 if let Some(a) = n.value.get("after") {
                     out.insert("after".into(), a.clone());
                 }
@@ -2296,7 +2296,7 @@ mod split_derivative_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D178)
+// Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
 
 /// Every `limits` list of the run config with its pointer: `step.limits`,
 /// then each subcycle's, in tree order.
@@ -2329,7 +2329,7 @@ pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<
 }
 
 /// Every expression limit, `(name, expr)`, in code-point order of name
-/// (§6.8, D178).
+/// (§6.8, D182).
 pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
     let mut out = BTreeMap::new();
     for (list, _) in limit_lists(root, rc) {
@@ -2342,7 +2342,7 @@ pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
     out.into_iter().collect()
 }
 
-/// §7.1 (D178): each expression limit, `step.limits` then the subcycles' in
+/// §7.1 (D182): each expression limit, `step.limits` then the subcycles' in
 /// tree order, entries in written order: its name is an identifier without
 /// a dot used by no other expression limit (`limit_expr_invalid` at
 /// `name`); its expression's names resolve (`name_unresolved` at `expr`) and
@@ -2370,7 +2370,7 @@ fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
 
 type ShapeError = (&'static str, String);
 
-/// The shape of an expression limit (D178), and the model names it reads,
+/// The shape of an expression limit (D182), and the model names it reads,
 /// into `refs`: a number, `t` and an index name bound by an enclosing `faq`
 /// are scalars; a model name has its variable's shape; `index` is a scalar;
 /// a `faq` is one when it has no output indices (an array-valued `faq` is
@@ -2481,7 +2481,7 @@ pub fn expr_shape(
     }
 }
 
-/// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D178):
+/// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182):
 /// the expression itself when it is a scalar, else the minimum over the
 /// cells of its shape of the expression read cell by cell, each array
 /// name outside a `faq` read at the cell.

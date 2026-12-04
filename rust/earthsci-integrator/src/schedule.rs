@@ -57,7 +57,7 @@ pub enum SNode {
         child: Box<SNode>,
         limits: usize,
         /// The number of leading children of its sequence run at each
-        /// substep's start before the limits are evaluated (D178); 0 for
+        /// substep's start before the limits are evaluated (D182); 0 for
         /// none.
         after: usize,
     },
@@ -277,7 +277,7 @@ impl LimitSpec {
     ) -> Result<Self, Error> {
         let mut entries = Vec::new();
         for l in v.as_array().into_iter().flatten() {
-            // An expression limit (D178) has the limit document of its name.
+            // An expression limit (D182) has the limit document of its name.
             let named = l
                 .as_str()
                 .or_else(|| l.get("name").and_then(|n| n.as_str()));
@@ -370,7 +370,7 @@ impl LimitSpec {
 }
 
 /// `step.after` (spec/run-config.md §5, D138) and a subcycle's `after`
-/// (§4.8, D178): the position (1-based) of child `id` of `seq`, the root or
+/// (§4.8, D182): the position (1-based) of child `id` of `seq`, the root or
 /// the subcycle's child, which must be a `sequence`, every child up to it a
 /// `solve` node. `what` names the key in messages.
 fn after_count(seq: &SNode, id: &str, what: &str) -> Result<usize, Error> {
@@ -622,7 +622,7 @@ impl<T: Scalar> Schedule<T> {
                         needs,
                         false,
                     )?);
-                    // D178: its leading solves, as step.after's (D138).
+                    // D182: its leading solves, as step.after's (D138).
                     let after = match after {
                         Some(a) => after_count(&child, a, &format!("subcycle {id}: after"))?,
                         None => 0,

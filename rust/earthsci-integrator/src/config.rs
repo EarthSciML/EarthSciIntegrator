@@ -225,7 +225,7 @@ pub enum Node {
         /// Its own resolution under limits, a duration or "none" (D142).
         resolution: Option<Value>,
         /// Under limits, the id of a child of its sequence after whose
-        /// leading solves the limits are evaluated (D178).
+        /// leading solves the limits are evaluated (D182).
         after: Option<String>,
     },
     /// `every` (spec/run-config.md §4.9), `hold` none.
@@ -504,7 +504,7 @@ impl Node {
                 }
                 if s.after.is_some() && s.limits.is_none() {
                     return Err(Error::Config(
-                        "subcycle after needs limits (spec/run-config.md §4.8, D178)".into(),
+                        "subcycle after needs limits (spec/run-config.md §4.8, D182)".into(),
                     ));
                 }
                 Ok(Node::Subcycle {

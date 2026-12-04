@@ -2,7 +2,7 @@
  "esm": "2.1.0",
  "metadata": {
   "name": "subcycle_limit",
-  "description": "spec/toy-problems.md \u00a71.14: three cells, algebraic z with z + z^3 = c (c = 0.25, 1, 2), x' = -z x, and the observed k = z + 0.01; an adaptive subcycle over the solve and the decay leaf, sized by the expression limit 0.1/k (its minimum over the cells) after the solve (D178)."
+  "description": "spec/toy-problems.md \u00a71.14: three cells, algebraic z with z + z^3 = c (c = 0.25, 1, 2), x' = -z x, and the observed k = z + 0.01; an adaptive subcycle over the solve and the decay leaf, sized by the expression limit 0.1/k (its minimum over the cells) after the solve (D182)."
  },
  "index_sets": {
   "cell": {
