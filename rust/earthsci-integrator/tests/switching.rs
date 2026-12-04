@@ -468,3 +468,33 @@ fn zero_side_of_a_site_is_its_first_comparisons() {
     );
     assert_eq!([">", "<=", ">=", "<"].map(zero_side), [-1, -1, 1, 1]);
 }
+
+#[test]
+fn zero_start_resolves_outgoing_modes_before_checking_sliding() {
+    let out = plan_case("slide", "Rodas4", "_zero_start", |rc| {
+        rc["model"] = conformance()
+            .join("toys/switch_zero_start.esm")
+            .to_str()
+            .unwrap()
+            .into();
+        rc["operators"]["f"] = json!({"select": {"components": "F"}});
+        rc["schedule"]["frozen"] = json!(["f"]);
+        rc["step"]["dt"] = 1.into();
+    });
+    let lp = load_plan::<f64>(&out).unwrap();
+    let names = ["M.x", "M.y", "M.c", "M.n", "F.d"];
+    let dofs = names.map(|name| lp.state_dofs[name][0]);
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let fwd = spec.forward(&u0, &p).unwrap();
+    let u = &fwd.outputs.last().unwrap().1;
+    // The outgoing y mode makes x cross rather than slide. The active
+    // comparison of s wins over the frozen one. NaN keeps its old side.
+    for ((name, j), want) in names.into_iter().zip(dofs).zip([2.0, 2.0, 0.0, 2.0, 2.0]) {
+        assert!((u[j] - want).abs() <= 1e-12, "{name}: {}", u[j]);
+    }
+    assert!(matches!(
+        check_replay(&spec, &fwd, &u0, &p),
+        Outcome::Pass(_)
+    ));
+}
