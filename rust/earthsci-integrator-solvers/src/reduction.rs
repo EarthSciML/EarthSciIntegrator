@@ -72,52 +72,45 @@ impl BlockReduction {
         (order.len() == n).then_some(Self { order })
     }
 
-    /// A = L U, with a unit diagonal in U. Each pivot row has at most one
-    /// remaining off-diagonal. Accept the diagonal if it is a largest entry in its
-    /// remaining row or column. The caller can retry the original
-    /// matrix with pivoted dense LU on any unsuccessful factorization.
+    /// A = L U, with a unit diagonal in L. Keep the upper entry unscaled
+    /// so its contribution can be subtracted before division in the solve.
+    /// Accept a pivot only when partial pivoting would also use that row.
+    /// The caller can retry the original matrix with pivoted dense LU.
     pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> bool {
         let n = self.order.len();
         let at = |i: usize, j: usize| (i * n + j) * lanes;
         for pivot in &self.order {
             let p = pivot.row;
             let diag = at(p, p);
-            let Some(q) = pivot.next else {
-                if a[diag..diag + lanes]
-                    .iter()
-                    .any(|&d| d == T::zero() || !d.is_finite())
-                {
-                    return false;
-                }
-                continue;
-            };
-            let upper = at(p, q);
-            for lane in 0..lanes {
-                let d = a[diag + lane];
-                let v = a[upper + lane];
-                if d == T::zero() || !d.is_finite() || !v.is_finite() {
-                    return false;
-                }
-                let mag = d.to_f64().abs();
-                if v.to_f64().abs() > mag
-                    && pivot.below.iter().any(|&i| {
-                        let z = a[at(i, p) + lane];
-                        !z.is_finite() || z.to_f64().abs() > mag
-                    })
-                {
-                    return false;
-                }
-                let ratio = v / d;
-                if !ratio.is_finite() {
-                    return false;
-                }
-                a[upper + lane] = ratio;
+            let upper = pivot.next.map(|q| (q, at(p, q)));
+            if a[diag..diag + lanes]
+                .iter()
+                .any(|&d| d == T::zero() || !d.is_finite())
+                || upper.is_some_and(|(_, pq)| a[pq..pq + lanes].iter().any(|v| !v.is_finite()))
+            {
+                return false;
             }
             for &i in &pivot.below {
-                let (ij, ip) = (at(i, q), at(i, p));
+                let ip = at(i, p);
+                let update = upper.map(|(q, pq)| (at(i, q), pq));
                 for lane in 0..lanes {
-                    let change = a[ip + lane] * a[upper + lane];
-                    a[ij + lane] -= change;
+                    let d = a[diag + lane];
+                    let z = a[ip + lane];
+                    if !z.is_finite() || z.to_f64().abs() > d.to_f64().abs() {
+                        return false;
+                    }
+                    let multiplier = z / d;
+                    if z != T::zero() && multiplier == T::zero() {
+                        return false;
+                    }
+                    a[ip + lane] = multiplier;
+                    if let Some((iq, pq)) = update {
+                        let value = a[iq + lane] - multiplier * a[pq + lane];
+                        if !value.is_finite() {
+                            return false;
+                        }
+                        a[iq + lane] = value;
+                    }
                 }
             }
         }
@@ -128,9 +121,6 @@ impl BlockReduction {
         let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
         for pivot in &self.order {
             let p = pivot.row;
-            for c in 0..lanes {
-                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
-            }
             for &i in &pivot.below {
                 for c in 0..lanes {
                     let change = a[at(i, p) + c] * b[p * lanes + c];
@@ -146,6 +136,9 @@ impl BlockReduction {
                     b[p * lanes + c] -= change;
                 }
             }
+            for c in 0..lanes {
+                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+            }
         }
     }
 
@@ -153,6 +146,9 @@ impl BlockReduction {
         let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
         for pivot in &self.order {
             let p = pivot.row;
+            for c in 0..lanes {
+                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+            }
             if let Some(q) = pivot.next {
                 for c in 0..lanes {
                     let change = a[at(p, q) + c] * b[p * lanes + c];
@@ -167,9 +163,6 @@ impl BlockReduction {
                     let change = a[at(i, p) + c] * b[i * lanes + c];
                     b[p * lanes + c] -= change;
                 }
-            }
-            for c in 0..lanes {
-                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
             }
         }
     }

@@ -1180,6 +1180,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reduced_blocks_preserve_numerical_range() {
+        use crate::reduction::BlockReduction;
+
+        let mut solver = BlockLu::new(1, 3, true);
+        solver.set_reduction(std::sync::Arc::new(
+            BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap(),
+        ));
+
+        // Dividing the first RHS by d before back substitution would overflow.
+        let d = 2.0_f64.powi(-300);
+        let v = 2.0_f64.powi(700);
+        assert!(solver.factor(&[d, v, 0.0, d / 2.0, v, 0.0, 0.0, 0.0, 1.0]));
+        assert!(solver.reduced);
+        let mut b = [2.0_f64.powi(750), 2.0_f64.powi(750), 1.0];
+        solver.solve(&mut b);
+        assert_eq!(b, [0.0, 2.0_f64.powi(50), 1.0]);
+
+        // Normalizing the upper entry by the first pivot would erase the fill.
+        // The larger lower entry calls for a row interchange instead.
+        let d = 2.0_f64.powi(300);
+        let v = 2.0_f64.powi(-780);
+        let z = 2.0_f64.powi(500);
+        let e = 2.0_f64.powi(-579);
+        assert!(solver.factor(&[d, v, 0.0, z, e, 0.0, 0.0, 0.0, 1.0]));
+        assert!(!solver.reduced);
+        let mut b = [-2.0_f64.powi(-680), 0.0, 1.0];
+        solver.solve(&mut b);
+        assert_eq!(b, [-2.0_f64.powi(-979), 2.0_f64.powi(100), 1.0]);
+        let mut b = [d, v, 1.0];
+        solver.solve_t(&mut b);
+        assert_eq!(b, [1.0, 0.0, 1.0]);
+
+        // A first pivot that is largest only in its row can cause overflow
+        // in the transposed solve with an unscaled upper factor.
+        let d = 2.0_f64.powi(-300);
+        assert!(solver.factor(&[d, d, 0.0, 1.0, 0.5, 0.0, 0.0, 0.0, 1.0]));
+        assert!(!solver.reduced);
+        let mut b = [2.0_f64.powi(750), 2.0_f64.powi(749), 1.0];
+        solver.solve_t(&mut b);
+        assert_eq!(b, [0.0, 2.0_f64.powi(750), 1.0]);
+    }
+
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> f64 {
