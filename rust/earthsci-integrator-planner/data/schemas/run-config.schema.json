@@ -387,6 +387,7 @@
           "properties": {
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
+            "scalar": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -416,6 +417,11 @@
               "uniqueItems": true
             },
             "carry": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "average": {
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true

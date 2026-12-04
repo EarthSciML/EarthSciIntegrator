@@ -281,6 +281,12 @@
           "minItems": 1,
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
         },
+        "averaged": {
+          "description": "The held observeds of a split_explicit node's scalar operator, which the node's average names, in code-point order (spec/plan.md §5.4.1, D178): equal to held, taken at their mean over the RK stage's substeps of their value at the end of each substep, while the operator is evaluated once per stage at the stage's predictor, after the substeps. Present only when non-empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+        },
         "vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp document (spec/plan.md §6.6, D127). Present only when the run config has adjoint."},
         "frozen_vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's frozen_vjp document (spec/plan.md §6.6, D127). Present only when a bound references a state-free observed and the run config has adjoint."},
         "frozen_bands": {

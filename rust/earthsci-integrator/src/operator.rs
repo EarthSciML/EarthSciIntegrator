@@ -355,6 +355,19 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// held values, and keeps them for the step's next substep. A no-op
     /// without carried inputs.
     fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Its averaged inputs (D178), by qualified observed name, if it is a
+    /// `split_explicit` scalar operator that averages some; empty otherwise.
+    fn averaged(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Evaluates its averaged inputs (D178) at the model state `u`, the end
+    /// of a `split_explicit` substep, and adds them to the stage's sums. A
+    /// no-op without averaged inputs.
+    fn accumulate(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Sets its averaged inputs, for the calls that follow in the current
+    /// step scope, to the stage's sums divided by `m`, the stage's substep
+    /// count (D178). A no-op without averaged inputs.
+    fn average(&self, _m: usize) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.
