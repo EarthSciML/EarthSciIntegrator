@@ -713,16 +713,20 @@ impl<T: Scalar> BlockLu<T> {
     pub fn factor(&mut self, a: &[T]) -> bool {
         let (nc, n) = (self.ncells, self.n);
         assert_eq!(a.len(), nc * n * n);
-        self.lu.copy_from_slice(a);
         self.reduced = false;
         if let Some(pattern) = &self.reduction {
+            // The reduction reads and writes only its pattern and fill: copy
+            // those, not the whole of every block.
+            for &k in pattern.touched() {
+                self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[k * nc..(k + 1) * nc]);
+            }
             if pattern.factor(&mut self.lu, nc) {
                 self.ok = true;
                 self.reduced = true;
                 return true;
             }
-            self.lu.copy_from_slice(a);
         }
+        self.lu.copy_from_slice(a);
         self.ok = false;
         let at = |i: usize, j: usize| (i * n + j) * nc;
         for k in 0..n {
@@ -1178,6 +1182,146 @@ mod tests {
             BlockReduction::from_pattern(3, (0..3).flat_map(|i| (0..3).map(move |j| (i, j))))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bordered_banded_blocks_reduce_and_match_pivoted_lu() {
+        use crate::reduction::BlockReduction;
+        // A column of three variables per level, coupled to the levels above
+        // and below, with one column-wide unknown (the last) bordering every
+        // row and column: no path order exists, but a Markowitz one does, and
+        // its fill stays in the band and the border.
+        let (levels, per): (usize, usize) = (12, 3);
+        let n = levels * per + 1;
+        let mut edges = Vec::new();
+        for k in 0..levels {
+            for a in 0..per {
+                for l in k.saturating_sub(1)..(k + 2).min(levels) {
+                    for b in 0..per {
+                        edges.push((k * per + a, l * per + b));
+                    }
+                }
+                edges.push((k * per + a, n - 1));
+                edges.push((n - 1, k * per + a));
+            }
+        }
+        let reduction = BlockReduction::from_pattern(n, edges.iter().copied()).unwrap();
+        assert!(reduction.cost() * 10 < n * n * n / 3);
+        let lanes = 3;
+        let mut matrix = vec![0.0; n * n * lanes];
+        for c in 0..lanes {
+            for (k, &(i, j)) in edges.iter().enumerate() {
+                // deterministic off-diagonals in [-0.5, 0.5)
+                let v = ((k * 7919 + c * 104729) % 1000) as f64 / 1000.0 - 0.5;
+                matrix[(i * n + j) * lanes + c] = v;
+            }
+            for i in 0..n {
+                matrix[(i * n + i) * lanes + c] = 12.0 + c as f64;
+            }
+        }
+        let mut reduced = BlockLu::new(lanes, n, true);
+        reduced.set_reduction(std::sync::Arc::new(reduction));
+        let mut dense = BlockLu::new(lanes, n, true);
+        assert!(reduced.factor(&matrix));
+        assert!(reduced.reduced);
+        assert!(dense.factor(&matrix));
+        for transpose in [false, true] {
+            let b0: Vec<f64> = (0..n * lanes).map(|i| (i as f64 * 0.37).sin()).collect();
+            let (mut x, mut y) = (b0.clone(), b0);
+            if transpose {
+                reduced.solve_t(&mut x);
+                dense.solve_t(&mut y);
+            } else {
+                reduced.solve(&mut x);
+                dense.solve(&mut y);
+            }
+            for (a, b) in x.iter().zip(&y) {
+                assert!((a - b).abs() < 1e-13 * (1.0 + b.abs()), "{a} vs {b}");
+            }
+        }
+        // A pivot partial pivoting would not take is kept while the factors
+        // stay small (here |l u| / max|a| ~ 20) and agrees with pivoted LU ...
+        let mut weak = matrix.clone();
+        for c in 0..lanes {
+            weak[c] = 1e-3;
+        }
+        assert!(reduced.factor(&weak));
+        assert!(reduced.reduced);
+        assert!(dense.factor(&weak));
+        let b0: Vec<f64> = (0..n * lanes).map(|i| (i as f64 * 0.37).cos()).collect();
+        let (mut x, mut y) = (b0.clone(), b0);
+        reduced.solve(&mut x);
+        dense.solve(&mut y);
+        for (a, b) in x.iter().zip(&y) {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()), "{a} vs {b}");
+        }
+        // ... and one whose factors would grow past GROWTH falls back to dense.
+        for c in 0..lanes {
+            weak[c] = 1e-9;
+        }
+        assert!(reduced.factor(&weak));
+        assert!(!reduced.reduced);
+    }
+
+    #[test]
+    fn acoustic_columns_reduce_despite_large_multipliers() {
+        use crate::reduction::BlockReduction;
+        // sigma I - J of a vertically implicit acoustic column: phi_k reads
+        // w_k (d phi/dt = g w), w_k reads phi_k and phi_{k+1} (the vertical
+        // pressure gradient). The couplings are hundreds of times sigma, so
+        // partial pivoting would interchange rows, yet eliminating phi into
+        // the w equations (WRF's own solve) forms small products.
+        let (levels, lanes) = (40, 2);
+        let n = 2 * levels + 1; // w_0..w_L, phi_0..phi_{L-1}
+        let (w, ph) = (|k: usize| k, |k: usize| levels + 1 + k);
+        let mut edges = Vec::new();
+        for k in 0..levels {
+            edges.push((ph(k), w(k)));
+            edges.push((w(k), ph(k)));
+            if k + 1 < levels {
+                edges.push((w(k + 1), ph(k + 1)));
+                edges.push((w(k + 1), ph(k)));
+            }
+        }
+        let reduction = BlockReduction::from_pattern(n, edges.iter().copied()).unwrap();
+        let mut matrix = vec![0.0; n * n * lanes];
+        for c in 0..lanes {
+            let sigma = 0.45 + 0.1 * c as f64;
+            for i in 0..n {
+                matrix[(i * n + i) * lanes + c] = sigma;
+            }
+            for k in 0..levels {
+                // -g w_k in phi_k's row, scaled as WRF's are
+                matrix[(ph(k) * n + w(k)) * lanes + c] = -310.0;
+                // the pressure gradient (phi_{k} - phi_{k-1}) in w_k's row
+                matrix[(w(k) * n + ph(k)) * lanes + c] = 3e-3;
+                if k + 1 < levels {
+                    matrix[(w(k + 1) * n + ph(k + 1)) * lanes + c] = 3e-3;
+                    matrix[(w(k + 1) * n + ph(k)) * lanes + c] = -3e-3;
+                }
+            }
+        }
+        let mut reduced = BlockLu::new(lanes, n, true);
+        reduced.set_reduction(std::sync::Arc::new(reduction));
+        let mut dense = BlockLu::new(lanes, n, true);
+        assert!(reduced.factor(&matrix));
+        assert!(reduced.reduced);
+        assert!(dense.factor(&matrix));
+        for transpose in [false, true] {
+            let b0: Vec<f64> = (0..n * lanes).map(|i| (i as f64 * 0.61).sin()).collect();
+            let (mut x, mut y) = (b0.clone(), b0);
+            if transpose {
+                reduced.solve_t(&mut x);
+                dense.solve_t(&mut y);
+            } else {
+                reduced.solve(&mut x);
+                dense.solve(&mut y);
+            }
+            let scale = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (a, b) in x.iter().zip(&y) {
+                assert!((a - b).abs() < 1e-13 * scale, "{a} vs {b}");
+            }
+        }
     }
 
     #[test]
