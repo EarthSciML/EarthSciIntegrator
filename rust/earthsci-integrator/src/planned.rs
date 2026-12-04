@@ -1424,6 +1424,20 @@ fn load_plan_from<T: Scalar>(
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
     };
+    let output: Option<earthsci_integrator_planner::output::Output> = plan
+        .get("output")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan output: {e}"))))
+        .transpose()?;
+    if output.is_some() && !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require the native zarr-output feature".into(),
+        ));
+    }
+    if output.is_some() && matches!(src, PlanFiles::Memory(..)) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require loading from the filesystem".into(),
+        ));
+    }
     let schedule = Node::from_value(&plan["schedule"])?;
     let mut increment_params = BTreeSet::new();
     schedule.increment_parameters(&mut increment_params);
@@ -1464,6 +1478,7 @@ fn load_plan_from<T: Scalar>(
         u0: Vec<f64>,
         /// Each state's index sets (empty for a scalar).
         shapes: BTreeMap<String, Vec<String>>,
+        sizes: BTreeMap<String, usize>,
         /// The number of cells of the states' one shape, when they share
         /// one (§8.3).
         ncells: Option<usize>,
@@ -1655,6 +1670,7 @@ fn load_plan_from<T: Scalar>(
                     p,
                     u0,
                     shapes,
+                    sizes,
                     ncells,
                 });
             }
@@ -2270,6 +2286,9 @@ fn load_plan_from<T: Scalar>(
             limits.insert(o.clone(), Arc::new(f));
         }
     }
+    if let Some(output) = &output {
+        crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
+    }
     let by_cell = m.shapes.values().all(|s| s.len() == 1 && s[0] == "cell");
     let problem = ToyProblem {
         name: plan["inputs"]["model"]["path"]
@@ -2303,6 +2322,12 @@ fn load_plan_from<T: Scalar>(
     });
     if !plan["step"].is_null() {
         rc["step"] = plan["step"].clone();
+    }
+    if let Some(output) = output {
+        if let Some(adjoint) = output.adjoint {
+            rc["adjoint"] = adjoint;
+        }
+        rc["output"] = plan["output"].clone();
     }
     let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {
