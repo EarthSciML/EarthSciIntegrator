@@ -1349,11 +1349,6 @@ fn build_split<T: Scalar>(
                     }
                 )));
             }
-            if part == "scalar_last" && se.scalar.contains(name) {
-                return Err(Error::Config(format!(
-                    "split_explicit {id}: operator {name:?} is both scalar and scalar_last"
-                )));
-            }
             let op = pb.operator(name).ok_or_else(|| {
                 Error::Config(format!(
                     "split_explicit {id}: no operator named {name:?} in {}",

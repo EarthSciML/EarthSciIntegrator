@@ -384,19 +384,8 @@ pub(crate) fn held_input_policies(
                 // D178: a scalar operator is neither slow nor fast (refused
                 // here, before two policies of one operator would be).
                 let split = crate::schedule::split_ops(n);
-                // D181: a last-stage scalar operator replaces the scalar
-                // ones on the last stage; it is not one of them too.
-                for (name, path) in split.iter().filter(|(_, p)| p.starts_with(&last_at)) {
-                    if split.iter().any(|(o, p)| {
-                        o == name && p.starts_with(&scalar_at) && !p.starts_with(&last_at)
-                    }) {
-                        return Err(refuse(
-                            codes::SPLIT_EXPLICIT_INVALID,
-                            path,
-                            format!("{name} is both scalar and scalar_last; scalar_last names the operators evaluated in place of the scalar ones on the step's last stage (spec/run-config.md §4.11)"),
-                        ));
-                    }
-                }
+                // D181: `scalar_last` may list scalar operators too: the
+                // last stage evaluates exactly the operators it lists.
                 for (name, path) in split.iter().filter(|(_, p)| p.starts_with(&scalar_at)) {
                     if let Some((_, other)) = split
                         .iter()

@@ -1066,7 +1066,19 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
             }
             advanced.insert(op);
         }
-        for (op, at) in split_ops(n) {
+        // D181: `scalar_last` may list the node's scalar operators again.
+        let scalar_at = ptr(&n.key_ptr("split_explicit"), "scalar");
+        let last_at = ptr(&n.key_ptr("split_explicit"), "scalar_last");
+        let split = split_ops(n);
+        let scalar: BTreeSet<&str> = split
+            .iter()
+            .filter(|(_, p)| in_part(p, &scalar_at))
+            .map(|(o, _)| o.as_str())
+            .collect();
+        for (op, at) in split.iter().cloned() {
+            if in_part(&at, &last_at) && scalar.contains(op.as_str()) {
+                continue;
+            }
             if first.insert(op.clone(), n.id().to_string()).is_some() {
                 return Err(refuse(
                     codes::OPERATOR_ADVANCED_TWICE,

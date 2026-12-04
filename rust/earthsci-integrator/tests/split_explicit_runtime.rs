@@ -2035,7 +2035,10 @@ fn planned_pd_case(dir: &std::path::Path, k2: f64) -> std::path::PathBuf {
         ]
     });
     // TL's own `c` is T's (operator_compose), so its term is authored by
-    // TL and the run config can select it apart from T's.
+    // TL and the run config can select it apart from T's. TL writes the
+    // limiter's correction to T's decay, max(0, floor - decay), so the
+    // plain model is the limited tracer and the last stage, which
+    // evaluates both operators, is max(decay, floor).
     model["models"]["TL"] = json!({
         "variables": {
             "cl": {"type": "unknown", "default": 1.5},
@@ -2044,8 +2047,9 @@ fn planned_pd_case(dir: &std::path::Path, k2: f64) -> std::path::PathBuf {
         },
         "equations": [
             {"lhs": {"op": "D", "args": ["cl"], "wrt": "t"},
-             "rhs": {"op": "max", "args": [decay,
-                 {"op": "/", "args": [{"op": "*", "args": [{"op": "-", "args": ["alpha"]}, "T.cn"]}, "dt"]}]}}
+             "rhs": {"op": "max", "args": [0.0, {"op": "-", "args": [
+                 {"op": "/", "args": [{"op": "*", "args": [{"op": "-", "args": ["alpha"]}, "T.cn"]}, "dt"]},
+                 decay]}]}}
         ]
     });
     model["coupling"] = json!([{"type": "operator_compose", "systems": ["T", "TL"],
@@ -2054,7 +2058,7 @@ fn planned_pd_case(dir: &std::path::Path, k2: f64) -> std::path::PathBuf {
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
     config["operators"]["scl"] = json!({"select": {"components": "TL"}, "bind_dt": {"TL.dt": "node"}});
-    config["schedule"]["split_explicit"]["scalar_last"] = json!("scl");
+    config["schedule"]["split_explicit"]["scalar_last"] = json!(["sc", "scl"]);
     config["schedule"]["split_explicit"]["step_start"] = json!(["T.cn"]);
     std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
     input
@@ -2144,7 +2148,7 @@ fn planned_scalar_last_step_start() {
     assert_eq!(pj["operators"]["scl"]["averaged"], json!(["Fu.uf"]), "{}", pj["operators"]);
     assert_eq!(pj["operators"]["scl"]["held"], json!(["Fu.uf", "T.cn"]), "{}", pj["operators"]);
     assert!(pj["operators"]["sc"].get("step_start").is_none_or(|h| h.is_null()));
-    assert_eq!(pj["schedule"]["split_explicit"]["scalar_last"], json!(["scl"]), "{}", pj["schedule"]);
+    assert_eq!(pj["schedule"]["split_explicit"]["scalar_last"], json!(["sc", "scl"]), "{}", pj["schedule"]);
     assert_eq!(pj["schedule"]["split_explicit"]["step_start"], json!(["T.cn"]), "{}", pj["schedule"]);
     let (want, fired) = pd_scheme(k2, Start::StepStart, 1.0);
     let worst = worst_of4(&got, want);
@@ -2199,8 +2203,8 @@ fn pd_scheme_unlimited(k2: f64) -> f64 {
 }
 
 /// D181: `step_start` names an observed a scalar operator reads, not a
-/// state, nor one `average` names; `scalar_last` operators are not also
-/// scalar ones, and write the scalar operators' states.
+/// state, nor one `average` names; `scalar_last` operators write the
+/// scalar operators' states.
 #[test]
 fn planned_scalar_last_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -2210,7 +2214,6 @@ fn planned_scalar_last_refusals() {
         ("state", "/schedule/split_explicit/step_start/0"),
         ("averaged", "/schedule/split_explicit/step_start/0"),
         ("unread", "/schedule/split_explicit/step_start/1"),
-        ("both", "/schedule/split_explicit/scalar_last"),
         ("writes", "/schedule/split_explicit/scalar_last"),
     ] {
         let dir = base.join(format!("split_pd_refuse_{tag}"));
@@ -2222,7 +2225,6 @@ fn planned_scalar_last_refusals() {
             "state" => node["step_start"] = json!(["T.c"]),
             "averaged" => node["step_start"] = json!(["Fu.uf"]),
             "unread" => node["step_start"] = json!(["T.cn", "Fp.cc"]),
-            "both" => node["scalar_last"] = json!(["scl", "sc"]),
             _ => {
                 // The last-stage operator also writes a state of its own.
                 let model_path = dir.join("model.esm");
