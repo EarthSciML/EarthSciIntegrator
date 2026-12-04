@@ -944,8 +944,7 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
-            // block_lu asked of a leaf whose storage is not block_diagonal
-            // factors its cell blocks (D179) when it has them.
+            // A block solver can also factor mixed-shape cell blocks (D179).
             let asks_block = l.linsolve.as_ref().is_some_and(|v| v != "auto")
                 && matches!(
                     linsolve(
@@ -953,7 +952,7 @@ fn build_leaf<T: Scalar>(
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
                         id
                     ),
-                    Ok(LinsolveKind::BlockLu { .. })
+                    Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
             let mut cell_err = None;
             if asks_block && !matches!(structure, Structure::BlockDiagonal { .. }) {
@@ -970,11 +969,11 @@ fn build_leaf<T: Scalar>(
                 )?
             } else {
                 linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
-                    // block_lu asked of a leaf an operator kept dense: say why.
+                    // A block solver was requested for a dense leaf.
                     match (&block_err, &cell_err) {
                         (Some(b), _) if asks_block => Error::Config(b.clone()),
                         (None, Some(c)) if asks_block => Error::Config(format!(
-                            "leaf {id}: block_lu needs block_diagonal or cell_block storage \
+                            "leaf {id}: the requested block solver needs block_diagonal or cell_block storage \
                              (operator-interface.md §8.3): {c}"
                         )),
                         _ => e,
@@ -1815,8 +1814,7 @@ fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Optio
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
-/// accepted on either structure (the leaf then stores its Jacobian dense). Without a planner
-/// (M2) the Rust implementation offers only these two direct solvers.
+/// accepted on either structure (the leaf then stores its Jacobian dense).
 fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
@@ -1830,10 +1828,11 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
             "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                 )))
             }
         },
@@ -1873,6 +1872,27 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "sparse_block_lu" => {
+                    let Value::Object(opts) = opts else {
+                        return Err(Error::Config(format!("leaf {id}: sparse_block_lu options {opts}")));
+                    };
+                    for (key, val) in opts {
+                        match (key.as_str(), val.as_u64()) {
+                            ("refine", Some(0)) => {}
+                            ("refine", Some(_)) => {
+                                return Err(Error::Unimplemented(format!(
+                                    "leaf {id}: sparse_block_lu.refine needs low-precision factors (M5)"
+                                )))
+                            }
+                            _ => {
+                                return Err(Error::Config(format!(
+                                    "leaf {id}: sparse_block_lu.{key} = {val} (refine takes a non-negative integer)"
+                                )))
+                            }
+                        }
+                    }
+                    Some(LinsolveKind::SparseBlockLu)
+                }
                 "banded" => match opts {
                     Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
                     _ => {
@@ -1883,7 +1903,7 @@ fn linsolve(
                 },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                     )))
                 }
             }
@@ -1898,6 +1918,9 @@ fn linsolve(
     match (kind, block) {
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
+        ))),
+        (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
+            "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         _ => Ok(kind),
     }

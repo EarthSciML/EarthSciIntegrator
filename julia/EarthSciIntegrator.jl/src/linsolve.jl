@@ -33,7 +33,7 @@
 
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
-    kind::Symbol      # :dense_lu, :block_lu or :banded
+    kind::Symbol      # :dense_lu, :block_lu, :sparse_block_lu or :banded
     pivot::Bool
 end
 
@@ -58,9 +58,17 @@ function parse_linsolve(x, s::Structure, id)
     if kind == "dense_lu"
         isempty(opts) || throw(ConfigError("leaf $id: dense_lu takes no options"))
         return LinsolveSpec(:dense_lu, true)
-    elseif kind == "block_lu"
+    elseif kind in ("block_lu", "sparse_block_lu")
         s isa Union{BlockDiagonalStructure, CellBlockStructure} ||
-            throw(ConfigError("leaf $id: linsolve block_lu needs a block_diagonal or cell_block leaf (operator-interface.md §4, §8.3); its operators' structure is dense"))
+            throw(ConfigError("leaf $id: linsolve $kind needs a block_diagonal or cell_block leaf (operator-interface.md §4, §8.3); its operators' structure is dense"))
+        if kind == "sparse_block_lu"
+            all(==("refine"), keys(opts)) || throw(ConfigError("leaf $id: sparse_block_lu takes only the refine option"))
+            refine = get(opts, "refine", 0)
+            refine isa Integer && !(refine isa Bool) && refine >= 0 ||
+                throw(ConfigError("leaf $id: sparse_block_lu.refine must be a non-negative integer"))
+            iszero(refine) || throw(UnsupportedError("leaf $id: sparse_block_lu.refine needs low-precision factors"))
+            return LinsolveSpec(:sparse_block_lu, true)
+        end
         for k in keys(opts)
             k in ("pivot", "refine") || throw(UnsupportedError("leaf $id: block_lu option '$k' is not implemented in this stage"))
         end
@@ -78,13 +86,14 @@ function parse_linsolve(x, s::Structure, id)
         isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
         return LinsolveSpec(:banded, true)
     else
-        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu and banded are)"))
+        throw(UnsupportedError("leaf $id: linsolve '$kind' is not implemented in this stage (dense_lu, block_lu, sparse_block_lu and banded are)"))
     end
 end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
     ls.kind === :block_lu ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
+    ls.kind === :sparse_block_lu ? SparseBlockJacobian{T}(s, N) :
     ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
 
 _singular_pivot(x) = (v = primal(x); iszero(v) || isnan(v))

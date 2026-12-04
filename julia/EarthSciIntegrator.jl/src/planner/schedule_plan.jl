@@ -930,15 +930,11 @@ end
 """
     leaf_block_size(ctx, n, at) -> Int
 
-The number of variables in the union of the leaf's operators' `structure.block`
-variables (§5.5.3), when the leaf's Jacobian storage is `block_diagonal` or
-`cell_block` (D179): every operator has `structure.block`, and the leaf's
-state variables (the states its operators write, §5.5.3) are all arrays of
-one shape or all scalars, or each holds the cell axes the operators' cell
-blocks name. Otherwise `auto_strategy_unavailable`.
+The number of scalar unknowns per block (§5.5.3). A block holds one element
+per written state with block_diagonal storage, or every element of those
+states at one cell of the shared cell axes with cell_block storage (D179).
 """
 function leaf_block_size(ctx, n::SNode, at)
-    vars = Set{String}()
     for o in leaf_ops(n)
         s = ctx.ops[o].structure
         s === nothing && throw(PlannerStageError("the block size of leaf $(n.id) needs operator $o's structure (EarthSciASTDiff)"))
@@ -946,13 +942,16 @@ function leaf_block_size(ctx, n::SNode, at)
             "auto_strategy_unavailable", at,
             "operator $o has no structure.block, so leaf $(n.id) has no block_diagonal or cell_block storage for block_lu"
         )
-        union!(vars, String.(s["block"]["vars"]))
     end
-    block_storage_kind(ctx, n) === nothing && refuse(
+    storage = block_storage_kind(ctx, n)
+    storage === nothing && refuse(
         "auto_strategy_unavailable", at,
         "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, nor all over its operators' cell axes, so it has no block_diagonal or cell_block storage for block_lu"
     )
-    return length(vars)
+    written = leaf_written(ctx, n)
+    storage === :block_diagonal && return length(written)
+    axes = first(b["cell_axes"] for b in leaf_blocks(ctx, n) if haskey(b, "cell_axes"))
+    return sum(x -> prod((ctx.model.sizes[a] for a in ctx.model.shapes[x] if !(a in axes)); init = 1), written)
 end
 
 _pointwise_linsolve(size::Int) = size <= 16 ? Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0)) :

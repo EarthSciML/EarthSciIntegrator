@@ -31,6 +31,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::scalar::Scalar;
+pub use crate::sparse_block::{SparseBlockLu, SparseBlockMatrix};
 use std::sync::Arc;
 
 /// The layout and Jacobian structure an operator declares
@@ -399,6 +400,10 @@ impl CellBlockLayout {
         self.len
     }
 
+    pub(crate) fn same_block(&self, row: usize, col: usize) -> bool {
+        self.of[row].0 == self.of[col].0
+    }
+
     /// The storage offset of entry `(row, col)` (leaf indices), or why it
     /// has none.
     pub fn offset(&self, row: usize, col: usize) -> Result<usize, String> {
@@ -456,6 +461,8 @@ pub enum MatrixStorage<T> {
         layout: Arc<CellBlockLayout>,
         data: Vec<T>,
     },
+    /// Sparse independent cell blocks.
+    SparseBlock(SparseBlockMatrix<T>),
 }
 
 impl<T: Scalar> MatrixStorage<T> {
@@ -475,6 +482,19 @@ impl<T: Scalar> MatrixStorage<T> {
                 Self::banded(Arc::new(ColumnLayout::from_structure(structure)))
             }
         }
+    }
+
+    pub(crate) fn for_solver(structure: Structure, n: usize, kind: LinsolveKind) -> Self {
+        match (structure, kind) {
+            (Structure::BlockDiagonal { ncells, n }, LinsolveKind::SparseBlockLu) => {
+                Self::SparseBlock(SparseBlockMatrix::uniform(ncells, n))
+            }
+            _ => Self::zeros(structure, n),
+        }
+    }
+
+    pub(crate) fn sparse_cell_block(layout: Arc<CellBlockLayout>) -> Self {
+        Self::SparseBlock(SparseBlockMatrix::mixed(layout))
     }
 
     /// Zeroed banded storage for an explicit, possibly mixed column layout.
@@ -501,6 +521,7 @@ impl<T: Scalar> MatrixStorage<T> {
     /// The stored entries.
     pub fn data(&self) -> &[T] {
         match self {
+            MatrixStorage::SparseBlock(a) => &a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
             | MatrixStorage::Banded { data, .. }
@@ -511,6 +532,7 @@ impl<T: Scalar> MatrixStorage<T> {
     /// The stored entries, mutably.
     pub fn data_mut(&mut self) -> &mut [T] {
         match self {
+            MatrixStorage::SparseBlock(a) => &mut a.data,
             MatrixStorage::Dense { data, .. }
             | MatrixStorage::BlockDiagonal { data, .. }
             | MatrixStorage::Banded { data, .. }
@@ -522,6 +544,7 @@ impl<T: Scalar> MatrixStorage<T> {
     /// storage both indices must be in the same cell.
     pub fn add(&mut self, row: usize, col: usize, v: T) {
         match self {
+            MatrixStorage::SparseBlock(a) => a.add(row, col, v),
             MatrixStorage::Dense { n, data } => data[col * *n + row] += v,
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -547,6 +570,7 @@ impl<T: Scalar> MatrixStorage<T> {
     /// The entry at state indices `(row, col)` (zero off the blocks).
     pub fn get(&self, row: usize, col: usize) -> T {
         match self {
+            MatrixStorage::SparseBlock(a) => a.get(row, col),
             MatrixStorage::Dense { n, data } => data[col * *n + row],
             MatrixStorage::BlockDiagonal { ncells, n, data } => {
                 let (i, c) = (row / *ncells, row % *ncells);
@@ -588,6 +612,9 @@ impl<T: Scalar> MatrixStorage<T> {
     ) {
         let alg = |i: usize| mass.is_some_and(|m| m[i]);
         match (self, jac) {
+            (MatrixStorage::SparseBlock(a), MatrixStorage::SparseBlock(j)) => {
+                a.shift(j, sigma, mass)
+            }
             (MatrixStorage::Dense { n, data }, MatrixStorage::Dense { n: n2, data: j }) => {
                 assert_eq!(n, n2);
                 for col in 0..*n {
@@ -1343,6 +1370,7 @@ pub enum LinearSolver<T> {
     Banded(BandedLu<T>),
     /// `block_lu` on `cell_block` storage (D179).
     CellBlock(CellBlockLu<T>),
+    SparseBlock(SparseBlockLu<T>),
 }
 
 /// Which direct solver a leaf uses.
@@ -1352,6 +1380,8 @@ pub enum LinsolveKind {
     DenseLu,
     /// `block_lu`, with `pivot`.
     BlockLu { pivot: bool },
+    /// `sparse_block_lu`, with partial pivoting confined to each block.
+    SparseBlockLu,
     /// `banded`, per column with partial pivoting (D131).
     Banded,
 }
@@ -1369,6 +1399,10 @@ impl<T: Scalar> LinearSolver<T> {
                     .into(),
             ),
             (LinsolveKind::BlockLu { .. }, _) => Err("block_lu needs a block_diagonal leaf".into()),
+            (LinsolveKind::SparseBlockLu, Structure::BlockDiagonal { .. }) => {
+                Ok(LinearSolver::SparseBlock(SparseBlockLu::new()))
+            }
+            (LinsolveKind::SparseBlockLu, _) => Err("sparse_block_lu needs block storage".into()),
             (LinsolveKind::Banded, Structure::Column { .. }) => {
                 Ok(LinearSolver::Banded(BandedLu::new(structure)))
             }
@@ -1388,6 +1422,12 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Block(lu) => lu.factor(a.data()),
             LinearSolver::Banded(lu) => lu.factor(a.data()),
             LinearSolver::CellBlock(lu) => lu.factor(a.data()),
+            LinearSolver::SparseBlock(lu) => {
+                let MatrixStorage::SparseBlock(a) = a else {
+                    panic!("sparse_block_lu needs sparse storage");
+                };
+                lu.factor(a)
+            }
         }
     }
 
@@ -1398,6 +1438,7 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Block(lu) => lu.solve(b),
             LinearSolver::Banded(lu) => lu.solve(b),
             LinearSolver::CellBlock(lu) => lu.solve(b),
+            LinearSolver::SparseBlock(lu) => lu.solve(b),
         }
     }
 
@@ -1408,6 +1449,7 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Block(lu) => lu.solve_t(b),
             LinearSolver::Banded(lu) => lu.solve_t(b),
             LinearSolver::CellBlock(lu) => lu.solve_t(b),
+            LinearSolver::SparseBlock(lu) => lu.solve_t(b),
         }
     }
 }

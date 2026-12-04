@@ -139,10 +139,10 @@ pub struct LeafFacts {
     /// (spec/operator-interface.md §8.3, D179); false while the structure
     /// is not known.
     pub cell_block_shapes: bool,
-    /// The size of the union of its operators' `structure.block` variables
+    /// The number of scalar unknowns per block
     /// when every operator has `structure.block`, `Some(None)` when one has
     /// none; `None` when structure is not known.
-    pub block_vars: Option<Option<usize>>,
+    pub block_size: Option<Option<usize>>,
     /// A `coupled` node rather than a `leaf`: never sharded, so its
     /// `dt_scope` is `global` (spec/partitioning.md §2.1).
     pub coupled: bool,
@@ -229,7 +229,7 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
                 return Err(not_block());
             }
             let block = facts
-                .block_vars
+                .block_size
                 .ok_or_else(|| not_known("the block size of a pointwise leaf"))?;
             let storage =
                 (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
@@ -257,7 +257,7 @@ pub fn block_storage(facts: &LeafFacts) -> bool {
         && block_diagonal_storage(
             facts.class,
             facts.uniform_shapes && facts.blocks_diagonal,
-            matches!(facts.block_vars, Some(Some(_))),
+            matches!(facts.block_size, Some(Some(_))),
         )
 }
 
@@ -393,7 +393,7 @@ mod tests {
             uniform_shapes: true,
             blocks_diagonal: true,
             cell_block_shapes: false,
-            block_vars: Some(Some(3)),
+            block_size: Some(Some(3)),
             depends_on_t: false,
             coupled: false,
             binds_leaf_dt: false,
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(r.dt_scope, "cell");
         let mut f = facts(Class::Pointwise, true);
         f.reltol = 1e-6;
-        f.block_vars = Some(Some(17));
+        f.block_size = Some(Some(17));
         let r = resolve_leaf(&auto, &f, "/schedule").unwrap();
         assert_eq!(r.alg, "Rodas4");
         assert_eq!(r.linsolve, Some(json!({"sparse_block_lu": {"refine": 0}})));
@@ -528,12 +528,12 @@ mod tests {
             };
             assert_eq!(resolve_leaf(&auto, &g, "/schedule").unwrap().alg, alg);
         }
-        f.block_vars = Some(None);
+        f.block_size = Some(None);
         assert_eq!(
             code(resolve_leaf(&auto, &f, "/schedule")),
             codes::AUTO_STRATEGY_UNAVAILABLE
         );
-        f.block_vars = Some(Some(2));
+        f.block_size = Some(Some(2));
         f.uniform_shapes = false;
         assert_eq!(
             code(resolve_leaf(&auto, &f, "/schedule")),

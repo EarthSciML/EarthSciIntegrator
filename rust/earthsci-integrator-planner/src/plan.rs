@@ -1620,16 +1620,6 @@ impl Planned {
         let states = settings::leaf_states(n, &self.operators);
         let shapes: BTreeSet<&Vec<String>> = states.iter().map(|s| &self.model.shapes[s]).collect();
         let uniform_shapes = shapes.len() <= 1;
-        let block_vars = facts.map(|f| {
-            let mut union = BTreeSet::new();
-            for o in &names {
-                match f.block_vars.get(o) {
-                    Some(Some(vars)) => union.extend(vars.iter().cloned()),
-                    _ => return None,
-                }
-            }
-            Some(union.len())
-        });
         // D179: the cell axes the operators' cell blocks name, and whether
         // every leaf state holds each of them at one dimension, with the
         // same extents.
@@ -1659,6 +1649,28 @@ impl Planned {
                     .collect();
                 exts.len() == 1 && !exts.contains(&None)
             });
+        let block_size = facts.map(|f| {
+            if !names
+                .iter()
+                .all(|o| f.block_vars.get(o).is_some_and(Option::is_some))
+            {
+                return None;
+            }
+            if cell_block_shapes {
+                let axes = named.first().expect("one set of cell axes");
+                Some(states.iter().fold(0usize, |size, s| {
+                    let elements = self.model.shapes[s]
+                        .iter()
+                        .filter(|a| !axes.contains(a))
+                        .fold(1usize, |n, a| {
+                            n.saturating_mul(self.model.index_sets[a] as usize)
+                        });
+                    size.saturating_add(elements)
+                }))
+            } else {
+                Some(states.len())
+            }
+        });
         LeafFacts {
             class: schedule::leaf_class(n, &self.operators),
             stiff: stiffs.map(|v| v.into_iter().any(|s| s)),
@@ -1669,7 +1681,7 @@ impl Planned {
             uniform_shapes,
             blocks_diagonal,
             cell_block_shapes,
-            block_vars,
+            block_size,
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),

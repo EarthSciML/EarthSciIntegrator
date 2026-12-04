@@ -185,7 +185,7 @@ pub struct LeafSpec<T: Scalar> {
     pub structure: Structure,
     /// The banded solver's full layout, including staggered and frozen-only DOFs.
     pub column_layout: Option<Arc<ColumnLayout>>,
-    /// `block_lu` on `cell_block` storage (D179): the leaf's cell blocks.
+    /// The leaf's mixed-shape cell blocks (D179).
     pub cell_layout: Option<Arc<CellBlockLayout>>,
     pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
     pub alg: String,
@@ -1117,6 +1117,9 @@ impl<T: Scalar> LeafSpec<T> {
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
                         let mut w = match (&self.column_layout, &self.cell_layout, ls) {
                             (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, Some(layout), LinsolveKind::SparseBlockLu) => {
+                                m.sparse_block_workspace(layout.clone())
+                            }
                             (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
                                 m.cell_block_workspace(layout.clone(), *pivot)
                             }
@@ -1130,6 +1133,9 @@ impl<T: Scalar> LeafSpec<T> {
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
                         let mut w = match (&self.column_layout, &self.cell_layout, ls) {
                             (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, Some(layout), LinsolveKind::SparseBlockLu) => {
+                                m.sparse_block_workspace(layout.clone())
+                            }
                             (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
                                 m.cell_block_workspace(layout.clone(), *pivot)
                             }
