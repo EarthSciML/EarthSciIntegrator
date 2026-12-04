@@ -521,53 +521,134 @@ end
 # ---------------------------------------------------------------------------
 # Cell blocks (`block_lu` on `cell_block` storage, D179): `dense_lu`'s
 # arithmetic on each cell block's matrix in turn, with partial pivoting unless
-# `pivot` is false (spec/methods.md §4.2). The solves gather each block's
-# entries of the right-hand side, solve, and scatter them back.
+# `pivot` is false (spec/methods.md §4.2). The blocks' matrices lie in one
+# vector (`CellBlockStructure`); the factorization is done in place on it, and
+# the solves work on each block's entries of the right-hand side where they
+# lie, through the block's leaf DOFs, so neither gathers nor allocates per
+# block. With a forward workspace (rosenbrock.jl) the Jacobian, W and the row
+# exchanges reuse its vectors.
 
-"""Per-block LU factors of a `cell_block` W."""
+"""Per-block LU factors of a `cell_block` W, in place in `F` (laid out as the storage); `perm[start[k] + i]` the row of block `k` swapped with its row `i`."""
 struct CellBlockLU{T}
     s::CellBlockStructure
-    F::Vector{DenseLU{T}}
+    F::Vector{T}
+    perm::Vector{Int}
     ok::Bool
 end
 
 function form_W(J::CellBlockJacobian, α, mass = nothing)
-    T = promote_type(eltype(eltype(J.mats)), typeof(α))
-    mats = map(zip(J.s.blocks, J.mats)) do (b, A)
-        n = length(b)
-        W = Matrix{T}(undef, n, n)
-        @inbounds for j in 1:n, i in 1:n
-            W[i, j] = i == j && (mass === nothing || !mass[b[i]]) ? α - A[i, j] : -A[i, j]
-        end
-        W
-    end
-    return CellBlockJacobian{T}(J.s, mats)
+    T = promote_type(eltype(J.data), typeof(α))
+    return form_W!(CellBlockJacobian{T}(J.s, Vector{T}(undef, length(J.data))), J, α, mass)
 end
 
-function lu_factor(W::CellBlockJacobian{T}, pivot::Bool) where {T}
-    F = DenseLU{T}[]
-    for M in W.mats
-        f = lu_factor(M, pivot)
-        f.ok || return CellBlockLU{T}(W.s, F, false)
-        push!(F, f)
+function form_W!(W::CellBlockJacobian, J::CellBlockJacobian, α, mass)
+    s = J.s
+    @inbounds for (k, b) in enumerate(s.blocks)
+        n, o = length(b), s.offset[k]
+        for j in 1:n, i in 1:n
+            A = J.data[o + (j - 1) * n + i]
+            W.data[o + (j - 1) * n + i] = i == j && (mass === nothing || !mass[b[i]]) ? α - A : -A
+        end
     end
-    return CellBlockLU{T}(W.s, F, true)
+    return W
+end
+
+lu_factor(W::CellBlockJacobian, pivot::Bool) = lu_factor!(W, pivot, Int[])
+function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) where {T}
+    s, a = W.s, W.data
+    resize!(perm, length(s.of))
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for k in 1:n
+            perm[p0 + k] = k
+        end
+        for k in 1:n
+            if pivot
+                p = k
+                best = abs(primal(a[at(k, k)]))
+                for i in (k + 1):n
+                    v = abs(primal(a[at(i, k)]))
+                    if v > best
+                        best, p = v, i
+                    end
+                end
+                perm[p0 + k] = p
+                if p != k
+                    for j in 1:n
+                        a[at(k, j)], a[at(p, j)] = a[at(p, j)], a[at(k, j)]
+                    end
+                end
+            end
+            piv = a[at(k, k)]
+            _singular_pivot(piv) && return CellBlockLU{T}(s, a, perm, false)
+            pinv = inv(piv)
+            for i in (k + 1):n
+                a[at(i, k)] = a[at(i, k)] * pinv
+            end
+            for j in (k + 1):n
+                akj = a[at(k, j)]
+                for i in (k + 1):n
+                    a[at(i, j)] = a[at(i, j)] - a[at(i, k)] * akj
+                end
+            end
+        end
+    end
+    return CellBlockLU{T}(s, a, perm, true)
 end
 
 function lu_solve(F::CellBlockLU, b::AbstractVector)
-    T = promote_type(eltype(eltype(F.F)), eltype(b))
-    x = Vector{T}(undef, length(b))
-    for (blk, f) in zip(F.s.blocks, F.F)
-        x[blk] = lu_solve(f, b[blk])
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+"""`W⁻¹ x` in place: `dense_lu`'s solve on each block's entries of `x`."""
+function lu_solve!(F::CellBlockLU, x::AbstractVector)
+    s, a = F.s, F.F
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for k in 1:n
+            p = F.perm[p0 + k]
+            p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
+        end
+        for j in 1:n, i in (j + 1):n
+            x[b[i]] = x[b[i]] - a[at(i, j)] * x[b[j]]
+        end
+        for j in n:-1:1
+            x[b[j]] = x[b[j]] / a[at(j, j)]
+            for i in 1:(j - 1)
+                x[b[i]] = x[b[i]] - a[at(i, j)] * x[b[j]]
+            end
+        end
     end
     return x
 end
 
 function lu_solve_transpose(F::CellBlockLU, b::AbstractVector)
-    T = promote_type(eltype(eltype(F.F)), eltype(b))
-    x = Vector{T}(undef, length(b))
-    for (blk, f) in zip(F.s.blocks, F.F)
-        x[blk] = lu_solve_transpose(f, b[blk])
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve_transpose!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+"""`W⁻ᵀ x` in place: `dense_lu`'s transposed solve on each block's entries of `x`."""
+function lu_solve_transpose!(F::CellBlockLU, x::AbstractVector)
+    s, a = F.s, F.F
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for j in 1:n
+            x[b[j]] = x[b[j]] / a[at(j, j)]
+            for i in (j + 1):n
+                x[b[i]] = x[b[i]] - a[at(j, i)] * x[b[j]]
+            end
+        end
+        for j in n:-1:2, i in 1:(j - 1)
+            x[b[i]] = x[b[i]] - a[at(j, i)] * x[b[j]]
+        end
+        for k in n:-1:1
+            p = F.perm[p0 + k]
+            p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
+        end
     end
     return x
 end

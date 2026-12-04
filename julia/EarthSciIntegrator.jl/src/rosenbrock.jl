@@ -58,7 +58,24 @@ stage_buffer(ws::BlockRosenbrockWorkspace, field, ::Type{Float64}, n) = resize!(
 scale_stage(x, σ, ::Nothing) = x .* σ
 scale_stage(x, σ, ::BlockRosenbrockWorkspace) = (x .*= σ)
 stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
-stage_solve!(F::BlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
+stage_solve!(F::Union{BlockLU, CellBlockLU}, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
+
+# A forward workspace's Jacobian and factors of W, cleared (block_diagonal
+# storage, or cell_block storage, D179).
+function workspace_jacobian(s::BlockDiagonalStructure, workspace)
+    return BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), 0.0))
+end
+function workspace_jacobian(s::CellBlockStructure, workspace)
+    return CellBlockJacobian{Float64}(s, fill!(resize!(workspace.jacobian, storage_length(s)), 0.0))
+end
+function workspace_factor(J::BlockJacobian, α, ctx, workspace)
+    W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
+    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots)
+end
+function workspace_factor(J::CellBlockJacobian, α, ctx, workspace)
+    W = CellBlockJacobian{Float64}(J.s, resize!(workspace.iteration_matrix, length(J.data)))
+    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation)
+end
 
 
 """A Rosenbrock method: the transformed form or Rosenbrock23's ode23s form."""
@@ -132,13 +149,9 @@ J(uₙ) and f_t(uₙ) at `(u, p, t)` and the factors of Ŵ (spec/methods.md §4.
 function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
-    J = if workspace === nothing
-        jacobian_storage(ctx.ls, ctx.structure, T, N)
-    else
-        s = ctx.structure::BlockDiagonalStructure
-        # Operators add their entries into J. Clear even after a rejected or singular step.
-        BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), zero(T)))
-    end
+    # Operators add their entries into J. A workspace's is cleared even after
+    # a rejected or singular step.
+    J = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) : workspace_jacobian(ctx.structure, workspace)
     jac!(ctx.ops, J, u, p, t)
     ft = nothing
     if forms_ft(m, ctx)
@@ -146,12 +159,7 @@ function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u
         ft!(ctx.ops, ft, u, p, t)
     end
     α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
-    F = if workspace === nothing
-        factor_W(J, α, ctx.ls; mass = ctx.mass)
-    else
-        W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
-        lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots)
-    end
+    F = workspace === nothing ? factor_W(J, α, ctx.ls; mass = ctx.mass) : workspace_factor(J, α, ctx, workspace)
     return J, ft, F
 end
 

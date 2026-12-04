@@ -1883,7 +1883,8 @@ fn cell_block_structure<T: Scalar>(
         .find_map(|(_, o)| o.cells_over(dofs, &axes))
         .ok_or_else(|| {
             format!(
-                "a state variable of the leaf is not whole or does not hold each cell axis                  {axes:?} at one dimension with the same extents"
+                "a state variable of the leaf is not whole or does not hold each cell axis \
+                 {axes:?} at one dimension with the same extents"
             )
         })?;
     let ncells = cells.iter().max().map_or(0, |&c| c + 1);

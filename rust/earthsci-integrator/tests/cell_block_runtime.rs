@@ -16,13 +16,13 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Plans and runs `case` of cell_block_leaf; returns the run and the leaf's
+/// Plans and runs `case` of fixture `name`; returns the run and the leaf's
 /// cell blocks, when it has them.
-fn run_case(case: &str) -> (ForwardRun<f64>, Option<Vec<Vec<usize>>>) {
-    let fx = fixture("cell_block_leaf");
+fn run_case(name: &str, case: &str) -> (ForwardRun<f64>, Option<Vec<Vec<usize>>>) {
+    let fx = fixture(name);
     let model = read_json(&fx.join("model.esm"));
     let config = read_json(&fx.join(format!("{case}.run.json")));
-    let (run, blocks, _) = run_config(case, &model, &config);
+    let (run, blocks, _) = run_config(&format!("{name}/{case}"), &model, &config);
     (run, blocks)
 }
 
@@ -67,22 +67,39 @@ fn run_config(
 
 /// cell_block_leaf: `Cond.g` over lev (3) and `Cond.r` over lev × bin
 /// (3 × 2), one 3 × 3 block per level (`g[l]`, `r[l, 1]`, `r[l, 2]` in
-/// leaf order, 0-based leaf indices). Against the same leaf with dense_lu,
-/// to roundoff, with the same steps.
+/// leaf order, 0-based leaf indices). cell_block_wide: 16 gases over lev
+/// and `Cond.r`, one 18 × 18 block per level, with `linsolve` omitted
+/// (18 unknowns resolve to sparse_block_lu). Against the same
+/// leaf with dense_lu, to roundoff, with the same steps.
 #[test]
 fn cell_block_leaf() {
-    for (case, dense) in [
-        ("linearized", "linearized_dense"),
-        ("rodas4", "rodas4_dense"),
-        ("trbdf2_nopivot", "trbdf2_dense"),
+    let wide: Vec<Vec<usize>> = (0..3)
+        .map(|l| (0..16).map(|g| 3 * g + l).chain([48 + l, 51 + l]).collect())
+        .collect();
+    for (fixture, case, dense, want) in [
+        (
+            "cell_block_leaf",
+            "linearized",
+            "linearized_dense",
+            vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5, 8]],
+        ),
+        (
+            "cell_block_leaf",
+            "rodas4",
+            "rodas4_dense",
+            vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5, 8]],
+        ),
+        (
+            "cell_block_leaf",
+            "trbdf2_nopivot",
+            "trbdf2_dense",
+            vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5, 8]],
+        ),
+        ("cell_block_wide", "rodas4", "rodas4_dense", wide),
     ] {
-        let (run, blocks) = run_case(case);
-        assert_eq!(
-            blocks,
-            Some(vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5, 8]]),
-            "{case}"
-        );
-        let (reference, none) = run_case(dense);
+        let (run, blocks) = run_case(fixture, case);
+        assert_eq!(blocks, Some(want), "{fixture}/{case}");
+        let (reference, none) = run_case(fixture, dense);
         assert_eq!(none, None, "{dense}");
         assert_eq!(
             run.tape.records.len(),

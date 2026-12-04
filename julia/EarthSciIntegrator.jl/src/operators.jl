@@ -54,11 +54,16 @@ The `cell_block` storage of a leaf (operator-interface.md §4, D179): the
 leaf's DOFs partitioned into independent blocks, one per cell of its
 operators' cell axes, each block's DOFs in ascending leaf order. `blocks[k]`
 holds block `k`'s 1-based leaf DOFs; `of[d]` is `(k, i)`, the block and the
-1-based place in it of leaf DOF `d`.
+1-based place in it of leaf DOF `d`. The blocks' matrices lie one after
+another in one vector, each column-major: entry `(i, j)` of block `k` is at
+`offset[k] + (j - 1) * length(blocks[k]) + i`; `start[k] + i` is the place of
+block `k`'s row `i` among all the blocks' rows.
 """
 struct CellBlockStructure <: Structure
     blocks::Vector{Vector{Int}}
     of::Vector{Tuple{Int, Int}}
+    offset::Vector{Int}
+    start::Vector{Int}
 end
 
 Base.:(==)(a::CellBlockStructure, b::CellBlockStructure) = a.blocks == b.blocks
@@ -79,8 +84,13 @@ function cell_block_layout(n, blocks)
     end
     d = findfirst(==((0, 0)), of)
     d === nothing || return "leaf DOF $d is in no cell block"
-    return CellBlockStructure(blocks, of)
+    offset = cumsum([0; [length(b)^2 for b in blocks]])
+    start = cumsum([0; [length(b) for b in blocks]])
+    return CellBlockStructure(blocks, of, offset[1:(end - 1)], start[1:(end - 1)])
 end
+
+"""The length of the vector that holds every block's matrix ([`CellBlockStructure`](@ref))."""
+storage_length(s::CellBlockStructure) = isempty(s.blocks) ? 0 : s.offset[end] + length(s.blocks[end])^2
 
 """
     ColumnVar(start, nv, stride)
@@ -526,18 +536,20 @@ end
     CellBlockJacobian(s::CellBlockStructure)
 
 `cell_block` storage (operator-interface.md §4, D179): one dense matrix per
-cell block of `s`, its rows and columns the block's DOFs in order.
+cell block of `s`, its rows and columns the block's DOFs in order, laid out
+in `data` as [`CellBlockStructure`](@ref) says.
 """
 struct CellBlockJacobian{T} <: JacobianStorage
     s::CellBlockStructure
-    mats::Vector{Matrix{T}}
+    data::Vector{T}
 end
-CellBlockJacobian{T}(s::CellBlockStructure) where {T} = CellBlockJacobian{T}(s, [zeros(T, length(b), length(b)) for b in s.blocks])
+CellBlockJacobian{T}(s::CellBlockStructure) where {T} = CellBlockJacobian{T}(s, zeros(T, storage_length(s)))
 
 @inline function addentry!(S::CellBlockJacobian, i::Integer, j::Integer, v)
     (ki, a), (kj, b) = S.s.of[i], S.s.of[j]
     ki == kj || throw(ArgumentError("entry ($i, $j) couples cell blocks $ki and $kj of a cell block Jacobian"))
-    S.mats[ki][a, b] += v
+    k = S.s.offset[ki] + (b - 1) * length(S.s.blocks[ki]) + a
+    S.data[k] += v
     return S
 end
 
@@ -554,8 +566,9 @@ end
 function todense(S::CellBlockJacobian{T}) where {T}
     N = length(S.s.of)
     A = zeros(T, N, N)
-    for (b, M) in zip(S.s.blocks, S.mats)
-        A[b, b] .= M
+    for (k, b) in enumerate(S.s.blocks)
+        n = length(b)
+        A[b, b] .= reshape(view(S.data, S.s.offset[k] .+ (1:(n * n))), n, n)
     end
     return A
 end

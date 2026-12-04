@@ -1033,7 +1033,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 # time-derivative documents (§6.7, D102).
                 alg = reltol >= 1.0e-3 ? "Rosenbrock23" : "Rodas4"
                 jac === nothing && (jac = "symbolic")
-                # The row needs block_diagonal storage even when linsolve is given.
+                # The row needs block_diagonal or cell_block storage even
+                # when linsolve is given.
                 bsize = leaf_block_size(ctx, n, at)
                 ls === nothing && (ls = _pointwise_linsolve(bsize))
             else

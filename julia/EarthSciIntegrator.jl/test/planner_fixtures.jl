@@ -611,6 +611,17 @@ const PLAN_FILES = String[]
             Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
     end
 
+    # The 18 scalar unknowns per cell block exceed the automatic threshold.
+    @testset "a wide cell_block leaf takes sparse_block_lu" begin
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "cell_block_wide", "rodas4.run.json"))
+        p = JSON.parse(EarthSciIntegrator.plan_json(d))
+        block = p["operators"]["cond"]["structure"]["block"]
+        @test length(block["vars"]) == 17
+        @test length(block["elements"]) == 18
+        @test p["schedule"]["linsolve"] == Dict("sparse_block_lu" => Dict("refine" => 0))
+        @test p["schedule"]["control"]["dt_scope"] == "global"
+    end
+
     # D152: a state the run config's `sampling_scale` names is sampled around
     # its scale; every other state keeps the default rule.
     @testset "sampling_scale" begin
