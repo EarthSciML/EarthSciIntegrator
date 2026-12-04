@@ -646,9 +646,9 @@ impl<'a, 's, T: Scalar> ScopedSamples<'a, 's, T> {
             for (i, cells) in units.iter().enumerate() {
                 self.bytes.resize(self.offsets[i + 1] - self.offsets[i], 0);
                 self.file.read_exact(&mut self.bytes).map_err(spool_error)?;
-                for (j, bytes) in self.bytes.chunks_exact(8).enumerate() {
+                for (j, bytes) in self.bytes.as_chunks::<8>().0.iter().enumerate() {
                     let dof = dofs[(j / cells.len()) * self.nc + cells[j % cells.len()]];
-                    self.state[dof] = T::from_f64(f64::from_le_bytes(bytes.try_into().unwrap()));
+                    self.state[dof] = T::from_f64(f64::from_le_bytes(*bytes));
                 }
             }
             (self.sample)(t, &self.state)?;
