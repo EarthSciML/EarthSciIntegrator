@@ -465,6 +465,15 @@ pub(crate) fn band_model_with(
             let (p, mm) = fpm[&(r, c)];
             let full_resolved =
                 !under_resolved(1e3 * EPS * floor_scale(r, p, mm) / step[c], row_max);
+            // Smaller probes establish that an inactive branch is flat
+            // near the sample. Wider probes check that rounding has not
+            // erased its slope.
+            let mut flat_residual = !full_resolved
+                && vb == 0.0
+                && p.is_finite()
+                && p == f0[r]
+                && mm == f0[r]
+                && flat_at_smaller_steps[i].into_iter().all(|flat| flat);
             // Require successive residual estimates to agree with the
             // bands and each other at their resolved tolerances.
             let agree = |prior: &mut Option<(f64, f64, f64)>, value: f64, floor: f64| {
@@ -478,15 +487,8 @@ pub(crate) fn band_model_with(
                 ((a - b).abs() <= ta.max(tb)).then_some((da / ta).max(db / tb))
             };
             if let Some(steps) = residual_steps.as_ref().filter(|_| !full_resolved) {
-                // Inactive branches give an exactly flat residual near the
-                // sample. A wider probe must resolve a slope on the row's
-                // scale. For an entirely zero row, require exact agreement
-                // through the largest configured perturbation.
-                let mut flat_residual = vb == 0.0
-                    && p.is_finite()
-                    && p == f0[r]
-                    && mm == f0[r]
-                    && flat_at_smaller_steps[i].into_iter().all(|flat| flat);
+                // For an entirely zero row, require agreement through the
+                // largest coloured perturbation because it has no row scale.
                 let mut previous = None;
                 for (j, (st, pair)) in steps.iter().zip(&mut larger_residual_pairs).enumerate() {
                     let Some((p, m)) = pair
@@ -581,6 +583,28 @@ pub(crate) fn band_model_with(
             // In a residual, the row-scaled stencil can reach far beyond
             // a clamp in a trace constituent. Try closer isolated probes
             // where the response still rises above the rounding grain.
+            if flat_residual {
+                for divisor in RESIDUAL_ROW_STEP_DIVISORS.into_iter().rev() {
+                    let probe = (u[c] + h / divisor) - u[c];
+                    if probe <= step[c] {
+                        continue;
+                    }
+                    let Some((p, m)) = single_column_pair(probe) else {
+                        break;
+                    };
+                    if p != f0[r] || m != f0[r] {
+                        break;
+                    }
+                    let floor = 4.0 * EPS * floor_scale(r, p, m) / probe;
+                    if floor.is_finite() && !under_resolved(floor, row_max) {
+                        check_other_columns(&mut report)?;
+                        report.record_fallback(0.0);
+                        report.accepted_by_residual_row_steps += 1;
+                        continue 'entry;
+                    }
+                }
+            }
+
             if !full_resolved && vb != 0.0 {
                 let mut previous = [None; 3];
                 for divisor in RESIDUAL_ROW_STEP_DIVISORS {
@@ -1077,6 +1101,21 @@ mod tests {
             vec![-1.0 + jump]
         };
         assert!(check(f, &u, &jb).is_err());
+    }
+
+    #[test]
+    fn isolated_residual_probe_confirms_a_zero_trace_coefficient() {
+        let u = [8e-19, 1.0];
+        let jb = sparse(&[((0, 0), 0.0), ((0, 1), 1.0), ((1, 1), 1.0)]);
+        let f = |v: &[f64]| {
+            let jump = if v[0] > 1e-10 { 1e-6 } else { 0.0 };
+            vec![v[1] - 1.25 + jump, v[1]]
+        };
+        let r = check(f, &u, &jb).expect("an isolated step resolves the flat branch");
+        assert_eq!(r.accepted_by_residual_row_steps, 1, "{r:?}");
+
+        let sloped = |v: &[f64]| vec![f(v)[0] + 0.05 * (v[0] - u[0]), v[1]];
+        assert!(check(sloped, &u, &jb).is_err());
     }
 
     #[test]
