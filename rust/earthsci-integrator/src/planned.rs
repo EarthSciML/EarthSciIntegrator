@@ -1285,34 +1285,19 @@ fn add_operator(out: &mut Vec<(String, Role)>, name: &str, role: Role) {
     }
 }
 
-/// The operators a schedule node uses, in tree order (depth first, each
-/// node's keys in the order the plan writes them), each once, with how the
-/// node uses it.
+/// The operators a schedule node uses, in tree order (depth first), each once,
+/// with how the node uses it. A leaf's own operators precede its frozen ones.
 fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
     match node {
         Value::Object(o) => {
             for (k, v) in o {
-                // A leaf's frozen operators (D145): names, or every entries.
-                if k == "frozen" {
-                    for e in v.as_array().into_iter().flatten() {
-                        match e {
-                            Value::String(s) => add_operator(out, s, Role::Frozen),
-                            Value::Object(m) => {
-                                if let Some(s) = m.get("every").and_then(Value::as_str) {
-                                    add_operator(out, s, Role::Frozen);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
                 let role = match k.as_str() {
                     // A split_explicit node's body holds its slow and fast
                     // operators (D175).
                     "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
+                    "frozen" => continue,
                     _ => None,
                 };
                 match (role, v) {
@@ -1323,6 +1308,13 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                         }
                     }
                     _ => schedule_operators(v, out),
+                }
+            }
+            // A leaf's frozen operators (D145): names, or every entries.
+            for e in node["frozen"].as_array().into_iter().flatten() {
+                let name = e.as_str().or_else(|| e["every"].as_str());
+                if let Some(name) = name {
+                    add_operator(out, name, Role::Frozen);
                 }
             }
         }
@@ -3188,7 +3180,7 @@ mod tests {
     #[test]
     fn schedule_operators_in_tree_order() {
         let sched = json!({"sequence": [
-            {"leaf": "kinetics", "frozen": [{"every": "advection"}, "physics"]},
+            {"frozen": [{"every": "advection"}, "physics"], "leaf": "kinetics"},
             {"map": "clip"},
             {"solve": "balance", "unknowns": ["x"]},
             {"leaf": "advection", "frozen": ["kinetics"]}

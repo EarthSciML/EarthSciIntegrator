@@ -179,6 +179,26 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         end
     end
 
+    @testset "the outgoing modes settle before checking startup sliding" begin
+        out = _switch_plan(
+            "slide", "Rodas4", rc -> begin
+                rc["model"] = joinpath(CONF, "toys", "switch_zero_start.esm")
+                rc["operators"]["f"] = Dict("select" => Dict("components" => "F"))
+                rc["schedule"]["frozen"] = ["f"]
+                rc["step"]["dt"] = 1
+            end
+        )
+        run, pp = SW.build_plan_run(out)
+        SW.forward!(run)
+        _, routs, _ = SW.replay(run)
+        names = ["M.x", "M.y", "M.c", "M.n", "F.d"]
+        u = run.outputs[end][2][SW.layout_dofs(pp, names)]
+        # The outgoing y mode makes x cross rather than slide. The active
+        # comparison of s wins over the frozen one. NaN keeps its old side.
+        @test u ≈ [2.0, 2.0, 0.0, 2.0, 2.0] atol = 1.0e-12
+        @test _bitwise(routs, run.outputs)
+    end
+
     @testset "issue #81 slides" begin
         for alg in (_SW_METHODS..., "BackwardEuler")
             xs, run, routs = _switch_run("slide", alg)

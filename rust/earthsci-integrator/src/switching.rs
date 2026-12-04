@@ -22,7 +22,7 @@ use crate::Scalar;
 use earthsci_integrator_solvers::implicit::Part;
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The model component of the variables the runtime adds to a document:
 /// the shift states `shift_K` and the switching functions `g_K`
@@ -872,10 +872,29 @@ pub fn switching_document(doc: &Value, sites: &[(usize, Site)]) -> Result<Value,
 /// A leaf's mode (spec/methods.md §16.3): the side each of its surfaces is
 /// held on (−1: `g < 0`, +1: `g > 0`) and the surfaces it slides on,
 /// ascending.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Mode {
     pub side: Vec<i8>,
     pub sliding: Vec<usize>,
+}
+
+impl Mode {
+    fn decide(&mut self, i: usize, decision: Reached) {
+        let position = self.sliding.binary_search(&i);
+        match decision {
+            Reached::Side(side) => {
+                self.side[i] = side;
+                if let Ok(j) = position {
+                    self.sliding.remove(j);
+                }
+            }
+            Reached::Slide => {
+                if let Err(j) = position {
+                    self.sliding.insert(j, i);
+                }
+            }
+        }
+    }
 }
 
 /// What a leaf's surface does where the trajectory reaches it.
@@ -1193,7 +1212,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The decision of §16.4 for surface `i`, reached at `(u, t)`.
-    fn reached(&self, mode: &Mode, i: usize, g: f64, u: &[T], p: &[f64], t: f64) -> Reached {
+    fn reached(&self, mode: &Mode, i: usize, side: i8, u: &[T], p: &[f64], t: f64) -> Reached {
         let (dm, dp) = self.sides(mode, i, u, p, t);
         if dm > 0.0 && dp < 0.0 {
             Reached::Slide
@@ -1201,92 +1220,96 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
             Reached::Side(1)
         } else if dp < 0.0 {
             Reached::Side(-1)
-        } else if g > 0.0 {
-            Reached::Side(1)
-        } else if g < 0.0 {
-            Reached::Side(-1)
         } else {
-            Reached::Side(mode.side[i])
+            Reached::Side(side)
         }
     }
 
-    /// Applies a decision to the leaf's mode at `(u, t)`. A surface that
-    /// joins others in sliding must be independent of each: neither's
-    /// switch may move the other's switching function (§16.5).
-    fn apply(&self, i: usize, r: Reached, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
-        match r {
-            Reached::Side(s) => {
-                self.mode.borrow_mut().side[i] = s;
-                Ok(())
-            }
-            Reached::Slide => {
-                if !self.can_slide {
-                    return Err(format!(
-                        "both sides of switching surface {} point into it, a sliding mode, which a \
-                         Rosenbrock method cannot integrate: it needs the exact Jacobian and time \
-                         derivative of the sliding vector field (spec/methods.md §16.5); use an \
-                         SDIRK or explicit method",
-                        self.ks[i] + 1
-                    ));
-                }
-                let mut m = self.mode.borrow().clone();
-                m.sliding.push(i);
-                m.sliding.sort_unstable();
-                if m.sliding.len() > 1 {
-                    let s = self.slide(&m, u, p, t);
-                    for (j, fj, _, _, _) in &s.each {
-                        for (k, _, dmk, dpk, _) in &s.each {
-                            if j == k || (*j != i && *k != i) {
-                                continue;
-                            }
-                            let c = self.dg(*k, fj, u, p, t) - dmk;
-                            if c.abs() > COUPLED * (dmk.abs() + dpk.abs()) {
-                                return Err(format!(
-                                    "the sliding modes on switching surfaces {} and {} are coupled: \
-                                     the switch on one moves the other's switching function, a \
-                                     sliding mode on two surfaces at once, which is not supported \
-                                     (spec/methods.md §16.7)",
-                                    self.ks[*j] + 1,
-                                    self.ks[*k] + 1
-                                ));
-                            }
-                        }
+    /// Sliding surfaces must be supported by the method and independent of
+    /// each other (§16.5). At a crossing only pairs with the newly joined
+    /// surface need checking. At startup the whole mode is new.
+    fn check_sliding(
+        &self,
+        mode: &Mode,
+        joined: Option<usize>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+    ) -> Result<(), String> {
+        let Some(i) = joined.or_else(|| mode.sliding.first().copied()) else {
+            return Ok(());
+        };
+        if !self.can_slide {
+            return Err(format!(
+                "both sides of switching surface {} point into it, a sliding mode, which a \
+                 Rosenbrock method cannot integrate: it needs the exact Jacobian and time \
+                 derivative of the sliding vector field (spec/methods.md §16.5); use an \
+                 SDIRK or explicit method",
+                self.ks[i] + 1
+            ));
+        }
+        if mode.sliding.len() > 1 {
+            let s = self.slide(mode, u, p, t);
+            for (j, fj, _, _, _) in &s.each {
+                for (k, _, dmk, dpk, _) in &s.each {
+                    if j == k || joined.is_some_and(|i| *j != i && *k != i) {
+                        continue;
+                    }
+                    let c = self.dg(*k, fj, u, p, t) - dmk;
+                    if c.abs() > COUPLED * (dmk.abs() + dpk.abs()) {
+                        return Err(format!(
+                            "the sliding modes on switching surfaces {} and {} are coupled: \
+                             the switch on one moves the other's switching function, a \
+                             sliding mode on two surfaces at once, which is not supported \
+                             (spec/methods.md §16.7)",
+                            self.ks[*j] + 1,
+                            self.ks[*k] + 1
+                        ));
                     }
                 }
-                *self.mode.borrow_mut() = m;
-                Ok(())
             }
         }
+        Ok(())
     }
 
-    /// The mode at the start of an invocation, at `(u, t)` (§16.3): each
-    /// surface on the side of the sign of its function, and one on which
-    /// the state lies exactly on the side its comparison takes there as
-    /// written (D180); a surface on which the state lies exactly is then
-    /// decided as a surface reached, and keeps that side when neither
-    /// side's field moves its function.
+    /// The mode at the start of an invocation, at `(u, t)` (§16.3).
     pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
         let g = self.g(u, p, t);
-        {
-            let mut mode = self.mode.borrow_mut();
-            mode.sliding.clear();
-            for (i, &x) in g.iter().enumerate() {
-                mode.side[i] = if x < 0.0 {
-                    -1
-                } else if x > 0.0 {
-                    1
-                } else {
-                    self.zero[i]
-                };
+        let at_zero: Vec<usize> = (0..g.len()).filter(|&i| g[i] == 0.0).collect();
+        let mut mode = Mode {
+            side: g
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    if x == 0.0 {
+                        self.zero[i]
+                    } else if x < 0.0 {
+                        -1
+                    } else {
+                        1
+                    }
+                })
+                .collect(),
+            sliding: Vec::new(),
+        };
+        // Another zero surface can change this one's rates as it adopts its
+        // outgoing mode. Validate sliding only once those decisions agree.
+        let mut seen = HashSet::new();
+        loop {
+            let before = mode.clone();
+            for &i in &at_zero {
+                let r = self.reached(&mode, i, self.zero[i], u, p, t);
+                mode.decide(i, r);
+            }
+            if at_zero.len() <= 1 || mode == before {
+                break;
+            }
+            if !seen.insert(before) {
+                return Err("the switching modes at the start of the invocation cycle (spec/methods.md §16.3)".into());
             }
         }
-        for (i, &x) in g.iter().enumerate() {
-            if x == 0.0 {
-                let mode = self.mode.borrow().clone();
-                let r = self.reached(&mode, i, x, u, p, t);
-                self.apply(i, r, u, p, t)?;
-            }
-        }
+        self.check_sliding(&mode, None, u, p, t)?;
+        *self.mode.borrow_mut() = mode;
         Ok(())
     }
 
@@ -1332,9 +1355,20 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         let g = self.g(u, p, t);
         for (i, &gi) in g.iter().enumerate() {
             if cross(i) {
-                let mode = self.mode.borrow().clone();
-                let r = self.reached(&mode, i, gi, u, p, t);
-                self.apply(i, r, u, p, t)?;
+                let mut mode = self.mode.borrow_mut();
+                let side = if gi > 0.0 {
+                    1
+                } else if gi < 0.0 {
+                    -1
+                } else {
+                    mode.side[i]
+                };
+                let r = self.reached(&mode, i, side, u, p, t);
+                let joined = matches!(r, Reached::Slide);
+                mode.decide(i, r);
+                if joined {
+                    self.check_sliding(&mode, Some(i), u, p, t)?;
+                }
             }
         }
         Ok(())

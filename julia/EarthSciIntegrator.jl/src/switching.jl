@@ -790,24 +790,34 @@ sw_crossed(start, stop) = any(j -> start[j] >= 0 && stop[j] < 0, eachindex(start
 sw_phi(start, m) = minimum((m[j] for j in eachindex(start) if start[j] >= 0); init = Inf)
 
 """The decision of §16.4 for surface `i`, reached at `(u, t)`: `0` to slide, else the side."""
-function _reached(s::SwitchState, mode::SwMode, i::Int, g, u, p, t)
+function _reached(s::SwitchState, mode::SwMode, i::Int, side::Int8, u, p, t)
     dm, dp = _sides(s, mode, i, u, p, t)
-    dm > 0 && dp < 0 && return 0
-    dm > 0 && return 1
-    dp < 0 && return -1
-    g > 0 && return 1
-    g < 0 && return -1
-    return Int(mode.side[i])
+    dm > 0 && dp < 0 && return Int8(0)
+    dm > 0 && return Int8(1)
+    dp < 0 && return Int8(-1)
+    return side
 end
 
-function _apply!(s::SwitchState, i::Int, r::Int, u, p, t)
-    mode = s.mode
+function _decide!(mode::SwMode, i::Int, r::Int8)
+    j = searchsortedfirst(mode.sliding, i)
+    present = j <= length(mode.sliding) && mode.sliding[j] == i
     if r != 0
-        side = copy(mode.side)
-        side[i] = Int8(r)
-        s.mode = SwMode(side, copy(mode.sliding))
-        return
+        mode.side[i] = r
+        present && deleteat!(mode.sliding, j)
+    else
+        present || insert!(mode.sliding, j, i)
     end
+    return
+end
+
+"""
+Sliding surfaces must be supported by the method and independent of each
+other (§16.5). At a crossing only pairs with the newly joined surface need
+checking. At startup the whole mode is new.
+"""
+function _check_sliding(s::SwitchState, mode::SwMode, joined, u, p, t)
+    isempty(mode.sliding) && return
+    i = joined === nothing ? first(mode.sliding) : joined
     s.can_slide || throw(
         UnsupportedError(
             "both sides of switching surface $(s.ks[i]) point into it, a sliding mode, which a Rosenbrock " *
@@ -815,11 +825,10 @@ function _apply!(s::SwitchState, i::Int, r::Int, u, p, t)
                 "field (spec/methods.md §16.5); use an SDIRK or explicit method"
         )
     )
-    m = SwMode(copy(mode.side), sort!(vcat(mode.sliding, i)))
-    if length(m.sliding) > 1
-        _, each = _slide(s, m, u, p, t)
+    if length(mode.sliding) > 1
+        _, each = _slide(s, mode, u, p, t)
         for (j, fj, _, _, _) in each, (k, _, dmk, dpk, _) in each
-            (j == k || (j != i && k != i)) && continue
+            (j == k || (joined !== nothing && j != joined && k != joined)) && continue
             c = _dg(s, k, fj, u, p, t) - dmk
             abs(c) > _COUPLED * (abs(dmk) + abs(dpk)) && throw(
                 UnsupportedError(
@@ -830,23 +839,28 @@ function _apply!(s::SwitchState, i::Int, r::Int, u, p, t)
             )
         end
     end
-    s.mode = m
     return
 end
 
-"""
-The mode at the start of an invocation, at `(u, t)` (§16.3): each surface on
-the side of the sign of its function, and one on which the state lies exactly
-on the side its comparison takes there as written (D180); a surface on which
-the state lies exactly is then decided as a surface reached, and keeps that
-side when neither side's field moves its function.
-"""
+"""The mode at the start of an invocation, at `(u, t)` (§16.3)."""
 function sw_start!(s::SwitchState, u, p, t)
     g = switching_values(s, u, p, t)
-    s.mode = SwMode(Int8[x < 0 ? -1 : x > 0 ? 1 : s.zero[i] for (i, x) in enumerate(g)], Int[])
-    for (i, x) in enumerate(g)
-        x == 0 && _apply!(s, i, _reached(s, s.mode, i, x, u, p, t), u, p, t)
+    at_zero = findall(iszero, g)
+    mode = SwMode(Int8[x == 0 ? s.zero[i] : x < 0 ? -1 : 1 for (i, x) in enumerate(g)], Int[])
+    # Another zero surface can change this one's rates as it adopts its
+    # outgoing mode. Validate sliding only once those decisions agree.
+    seen = Set{Tuple{Vector{Int8}, Vector{Int}}}()
+    while true
+        before = (copy(mode.side), copy(mode.sliding))
+        for i in at_zero
+            _decide!(mode, i, _reached(s, mode, i, s.zero[i], u, p, t))
+        end
+        (length(at_zero) <= 1 || (mode.side, mode.sliding) == before) && break
+        before in seen && throw(UnsupportedError("the switching modes at the start of the invocation cycle (spec/methods.md §16.3)"))
+        push!(seen, before)
     end
+    _check_sliding(s, mode, nothing, u, p, t)
+    s.mode = mode
     return s
 end
 
@@ -864,7 +878,14 @@ function sw_after!(s::SwitchState, start, stop, u, p, t)
     end
     g = switching_values(s, u, p, t)
     for (i, gi) in enumerate(g)
-        cross(i) && _apply!(s, i, _reached(s, s.mode, i, gi, u, p, t), u, p, t)
+        if cross(i)
+            side = gi > 0 ? Int8(1) : gi < 0 ? Int8(-1) : s.mode.side[i]
+            r = _reached(s, s.mode, i, side, u, p, t)
+            mode = SwMode(copy(s.mode.side), copy(s.mode.sliding))
+            _decide!(mode, i, r)
+            r == 0 && _check_sliding(s, mode, i, u, p, t)
+            s.mode = mode
+        end
     end
     return s
 end

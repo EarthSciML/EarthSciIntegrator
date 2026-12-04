@@ -1,0 +1,49 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "switch_zero_start",
+    "description": "Simultaneous zero surfaces, a shared comparison across active and frozen operators, and a NaN switching function."
+  },
+  "models": {
+    "M": {
+      "variables": {
+        "x": {"type": "unknown", "units": "1", "default": 0.0},
+        "y": {"type": "unknown", "units": "1", "default": 0.0},
+        "s": {"type": "unknown", "units": "1", "default": 0.0},
+        "c": {"type": "unknown", "units": "1", "default": 0.0},
+        "n": {"type": "unknown", "units": "1", "default": 0.0}
+      },
+      "equations": [
+        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": {
+          "op": "ifelse", "args": [
+            {"op": ">", "args": ["x", 0]},
+            {"op": "ifelse", "args": [{"op": ">", "args": ["y", 0]}, 1, -1]},
+            1
+          ]
+        }},
+        {"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": 1},
+        {"lhs": {"op": "D", "args": ["s"], "wrt": "t"}, "rhs": 0},
+        {"lhs": {"op": "D", "args": ["c"], "wrt": "t"}, "rhs": {
+          "op": "ifelse", "args": [{"op": ">", "args": ["s", 0]}, 1, 0]
+        }},
+        {"lhs": {"op": "D", "args": ["n"], "wrt": "t"}, "rhs": {
+          "op": "ifelse", "args": [{"op": "<=", "args": [
+            {"op": "/", "args": [-1, {"op": "*", "args": ["s", "s"]}]},
+            {"op": "/", "args": [-2, {"op": "*", "args": ["s", "s"]}]}
+          ]}, 1, 0]
+        }}
+      ]
+    },
+    "F": {
+      "variables": {
+        "d": {"type": "unknown", "units": "1", "default": 0.0}
+      },
+      "equations": [
+        {"lhs": {"op": "D", "args": ["d"], "wrt": "t"}, "rhs": {
+          "op": "ifelse", "args": [{"op": ">=", "args": ["M.s", 0]}, 1, 0]
+        }}
+      ]
+    }
+  },
+  "solver": {"time_span": {"start": 0, "end": 2}}
+}
