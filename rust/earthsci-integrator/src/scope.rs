@@ -26,6 +26,7 @@
 use crate::lanes::LaneOps;
 use crate::leaf::{DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, Operator, Structure};
+use crate::planned::ScopedArrayInputs;
 use crate::tape::Retcode;
 use crate::tape::{LeafPersist, ShardRecord, UnitCounts};
 use crate::{Error, Scalar};
@@ -422,7 +423,6 @@ impl<T: Scalar> ScopePlan<T> {
             dae: None,
             frozen: Vec::new(),
             frozen_every: Vec::new(),
-            constant: Default::default(),
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),
@@ -620,7 +620,9 @@ pub fn invoke<T: Scalar>(
         }
     }
     let in_integrand = &in_integrand;
+    let array_inputs = ScopedArrayInputs::default();
     let work = |k: usize| {
+        let _arrays = array_inputs.enter();
         let batch = batchers[k / lanes_per]
             .as_ref()
             .map(|b| (Arc::clone(b), k % lanes_per));

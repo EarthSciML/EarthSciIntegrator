@@ -442,6 +442,62 @@ const SL: Slice = Slice {
 };
 
 #[test]
+fn split_checkpoint_preserves_the_held_tendency() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut schedule = node(4, "explicit", 0.1, false);
+    schedule["split_explicit"]["frozen"] =
+        json!([{"every": "damping", "period": 2.0 * dt, "hold": "tendency"}]);
+    let spec = RunSpec::with_problem(
+        SL.problem(y0.clone()),
+        &rc(schedule, dt),
+        (0.0, 4.0 * dt),
+        None,
+    )
+    .unwrap();
+    let result = spec.forward(&y0, &[]).unwrap();
+    let mut from = result.checkpoints[1].clone();
+    let to = &result.checkpoints[2];
+    spec.macro_step(
+        from.macro_index,
+        &mut from.u,
+        &mut from.leaves,
+        &from.p,
+        from.t,
+        to.t,
+        to.t - from.t,
+        None,
+        None,
+        &mut from.every,
+    )
+    .unwrap();
+    assert_eq!(from.u, to.u);
+    assert_eq!(from.leaves, to.leaves);
+}
+
+#[test]
+fn split_rejects_nonfinite_slow_only_tendencies() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut problem = SL.problem(y0.clone());
+    problem.operators.retain(|op| op.name() != "advection");
+    let q = SL.q(0, 0);
+    problem.operators.push(Arc::new(Lin {
+        name: "advection".into(),
+        rows: vec![(q, vec![(q, f64::NAN)])],
+    }));
+    let spec = RunSpec::with_problem(
+        problem,
+        &rc(node(4, "explicit", 0.1, false), dt),
+        (0.0, dt),
+        None,
+    )
+    .unwrap();
+    let error = spec.forward(&y0, &[]).unwrap_err();
+    assert!(error.to_string().contains("nonfinite slow tendency"));
+}
+
+#[test]
 fn matches_the_hand_written_scheme() {
     let y0 = SL.smooth();
     let (dt, ns, steps) = (0.2, 6, 5);
@@ -1543,6 +1599,54 @@ fn planned_carry() {
     assert!(worst <= 1e-12, "{worst:e}");
     assert!(d_stage > 1e-6, "{d_stage:e}");
     assert!(d_cur > 1e-6, "{d_cur:e}");
+}
+
+#[test]
+fn planned_lag_policies_belong_to_each_split_node() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_lag_policies");
+    let input = planned_lag_case(
+        &dir,
+        json!(["Fp.cc", "Fp.pm1"]),
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+        0.0,
+    );
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    for (name, rhs) in [("SecondSlow", json!(1.0)), ("SecondFast", json!("Fp.pm1"))] {
+        model["models"][name] = json!({
+            "variables": {"x": {"type": "unknown", "default": 0.0}},
+            "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": rhs}]
+        });
+    }
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    config["operators"]["second_slow"] = json!({"select": {"components": "SecondSlow"}});
+    config["operators"]["second_fast"] = json!({"select": {"components": "SecondFast"}});
+    let first = config["schedule"].take();
+    config["schedule"] = json!({
+        "sequence": [
+            first,
+            {"split_explicit": {
+                "slow": "second_slow",
+                "fast": "second_fast",
+                "alg": "WRF_RK3",
+                "substeps": 4,
+                "carry": ["Fp.pm1"]
+            }}
+        ]
+    });
+    std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+    let planned = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    assert_eq!(planned.held["fu"], ["Fp.cc", "Fp.pm1"]);
+    assert!(!planned.carried.contains_key("fu"));
+    assert_eq!(planned.carried["second_fast"], ["Fp.pm1"]);
 }
 
 /// D175: `lag` and `carry` name observeds a fast operator reads, and each

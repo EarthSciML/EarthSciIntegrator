@@ -3,6 +3,7 @@
 //! spec/run-config.md §4.3, §4.10; D95, D120–D122). The Julia
 //! implementation is `algebraic_runtime.jl`; this follows it.
 
+use crate::config::increment_range;
 use crate::operator::Operator;
 use crate::tape::ActiveSet;
 use crate::{Error, Scalar};
@@ -195,7 +196,7 @@ impl AlgebraicInfo {
 
     /// The scale of each unknown DOF under method `m` (spec/methods.md §15.1,
     /// D125): 1 where `scale` names no unknown, else a number, a parameter,
-    /// an array parameter's default, or a frozen observed (scalar or one per
+    /// an array parameter, or a frozen observed (scalar or one per
     /// element). A scale that is not positive and finite fails the
     /// invocation.
     pub fn scale(
@@ -231,6 +232,8 @@ impl AlgebraicInfo {
                     } else {
                         o.clone()
                     }
+                } else if let Some(range) = increment_range(pnames, name, n) {
+                    p[range].to_vec()
                 } else {
                     let doc = self.doc.as_ref().ok_or_else(|| {
                         Error::Config(format!(

@@ -551,24 +551,11 @@ fn plan_read(
     // the model as it sees it (`ModelInfo::with_held`).
     // Preserve this tree when holds narrow a leaf's locality. Regrouping
     // operators could put an observed back in the leaf that holds it.
-    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &root)?;
-    // D175: each fast operator's lagged observeds, among its held ones.
-    let among = |names: &BTreeSet<String>| -> BTreeMap<String, Vec<String>> {
-        held.iter()
-            .map(|(n, h)| {
-                (
-                    n.clone(),
-                    h.iter()
-                        .filter(|o| names.contains(*o))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .filter(|(_, l)| !l.is_empty())
-            .collect()
-    };
-    let lagged = among(&crate::held::lag_names(&root));
-    let carried = among(&crate::held::carry_names(&root));
+    let crate::held::HeldInputs {
+        held,
+        lagged,
+        carried,
+    } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {

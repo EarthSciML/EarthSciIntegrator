@@ -6,8 +6,8 @@
 //! (controller off), which the adjoint and the frozen-tape finite
 //! differences use.
 
-use crate::algebraic::{run_solve, DaeSpec, Residual, SolveMethod, SolveSpec};
-use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
+use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
@@ -22,7 +22,7 @@ use earthsci_integrator_solvers::linalg::{ColumnLayout, ColumnVar, LinsolveKind}
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -39,6 +39,7 @@ pub enum SNode {
     Sequence {
         id: String,
         children: Vec<SNode>,
+        increments: Option<SequenceIncrements>,
     },
     Strang {
         id: String,
@@ -76,6 +77,121 @@ pub enum SNode {
         id: String,
         idx: usize,
     },
+}
+
+/// The state elements a sequence snapshots and the parameter slots that read them.
+#[derive(Debug, Clone)]
+pub struct SequenceIncrements {
+    capture: Vec<Vec<usize>>,
+    read: Vec<Vec<(usize, usize, usize)>>,
+}
+
+impl SequenceIncrements {
+    fn build<T: Scalar>(
+        nodes: &[Node],
+        children: &[SNode],
+        schedule: &Schedule<T>,
+        problem: &ToyProblem<T>,
+    ) -> Result<Option<Self>, Error> {
+        if nodes.iter().all(|n| n.uses_increment().is_none()) {
+            return Ok(None);
+        }
+        let mut capture = vec![Vec::new(); children.len()];
+        let mut capture_index = vec![HashMap::new(); children.len()];
+        let pindex: HashMap<_, _> = problem
+            .param_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut read = vec![Vec::new(); children.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(bindings) = node.uses_increment() else {
+                continue;
+            };
+            let invalid = |detail: String| {
+                Error::Config(format!(
+                    "node {}: uses_increment {detail}",
+                    children[i].id()
+                ))
+            };
+            if bindings.is_empty() {
+                return Err(invalid("needs at least one binding".into()));
+            }
+            let bound = match &children[i] {
+                SNode::Leaf { idx, .. } => &schedule.leaves[*idx].binds[..],
+                SNode::Map { idx, .. } => &schedule.maps[*idx].binds[..],
+                _ => &[],
+            };
+            let recover: &[Recover] = match &children[i] {
+                SNode::Solve { idx, .. } => &schedule.solves[*idx].method.recover,
+                SNode::Leaf { idx, .. } => schedule.leaves[*idx]
+                    .dae
+                    .as_ref()
+                    .map_or(&[], |d| d.init.recover.as_slice()),
+                _ => &[],
+            };
+            let mut used = BTreeSet::new();
+            for binding in bindings {
+                let source = children[..i]
+                    .iter()
+                    .position(|c| c.id() == binding.from)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "source {} must be an earlier child of the sequence",
+                            binding.from
+                        ))
+                    })?;
+                if binding.states.is_empty() {
+                    return Err(invalid("needs at least one state".into()));
+                }
+                for (parameter, state) in &binding.states {
+                    if recover.iter().any(|action| {
+                        matches!(action, Recover::ScaleParam { param, .. } if param == parameter)
+                    }) {
+                        return Err(invalid(format!(
+                            "cannot bind {parameter}, which recover scales"
+                        )));
+                    }
+                    let dofs: Vec<_> = problem
+                        .variables
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, name)| (name == state).then_some(j))
+                        .collect();
+                    let slot = |name: &str| pindex.get(name).copied();
+                    let mut params = slot(parameter).into_iter().collect::<Vec<_>>();
+                    if params.is_empty() {
+                        params = (0..dofs.len())
+                            .map(|j| slot(&increment_element(parameter, j)))
+                            .collect::<Option<_>>()
+                            .unwrap_or_default();
+                        if slot(&increment_element(parameter, dofs.len())).is_some() {
+                            params.clear();
+                        }
+                    }
+                    if dofs.is_empty()
+                        || params.len() != dofs.len()
+                        || !used.insert(parameter)
+                        || params.iter().any(|j| bound.iter().any(|(k, _)| j == k))
+                    {
+                        return Err(invalid(format!(
+                            "{parameter} must be an unbound parameter with the shape of {state}"
+                        )));
+                    }
+                    for (dof, param) in dofs.into_iter().zip(params) {
+                        let slots = &mut capture[source];
+                        let slot = *capture_index[source].entry(dof).or_insert_with(|| {
+                            slots.push(dof);
+                            slots.len() - 1
+                        });
+                        read[i].push((param, source, slot));
+                    }
+                }
+            }
+        }
+        Ok(Some(Self { capture, read }))
+    }
 }
 
 /// Every `every` node's `(period, phase)`, in tree order.
@@ -303,7 +419,16 @@ impl<T: Scalar> Schedule<T> {
             limits: Vec::new(),
             splits: Vec::new(),
         };
-        let root = s.build_node(node, "root", pb, needs)?;
+        if needs.adjoint {
+            let mut inputs = BTreeSet::new();
+            node.increment_parameters(&mut inputs);
+            if !inputs.is_empty() {
+                return Err(Error::Unimplemented(
+                    "the adjoint through uses_increment is not implemented".into(),
+                ));
+            }
+        }
+        let root = s.build_node(node, "root", pb, needs, false)?;
         s.root = root;
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
@@ -316,7 +441,13 @@ impl<T: Scalar> Schedule<T> {
         path: &str,
         pb: &ToyProblem<T>,
         needs: Needs,
+        in_sequence: bool,
     ) -> Result<SNode, Error> {
+        if !in_sequence && node.uses_increment().is_some() {
+            return Err(Error::Config(format!(
+                "{path}: uses_increment needs an earlier sibling in a sequence"
+            )));
+        }
         let id_or = |id: &Option<String>| id.clone().unwrap_or_else(|| path.to_string());
         Ok(match node {
             Node::Leaf(l) => {
@@ -337,7 +468,7 @@ impl<T: Scalar> Schedule<T> {
                     idx: self.splits.len() - 1,
                 }
             }
-            Node::Solve { id, spec } => {
+            Node::Solve { id, spec, .. } => {
                 let id = id_or(id);
                 let name = spec["solve"].as_str().unwrap_or_default();
                 let op = pb.operator(name).ok_or_else(|| {
@@ -372,7 +503,9 @@ impl<T: Scalar> Schedule<T> {
                     idx: self.solves.len() - 1,
                 }
             }
-            Node::Map { id, op, bind_dt } => {
+            Node::Map {
+                id, op, bind_dt, ..
+            } => {
                 let id = id_or(id);
                 let m = pb.map(op).ok_or_else(|| {
                     Error::Config(format!("map node {id}: no map operator named {op:?}"))
@@ -415,13 +548,19 @@ impl<T: Scalar> Schedule<T> {
                 // root, `<path>.0`, `<path>.1`, …, whatever ids their
                 // ancestors have (spec/plan.md §3).
                 let id = id_or(id);
+                let sequence = matches!(node, Node::Sequence { .. });
                 let kids = children
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| self.build_node(c, &format!("{path}.{i}"), pb, needs))
+                    .map(|(i, c)| self.build_node(c, &format!("{path}.{i}"), pb, needs, sequence))
                     .collect::<Result<Vec<_>, _>>()?;
-                if matches!(node, Node::Sequence { .. }) {
-                    SNode::Sequence { id, children: kids }
+                if sequence {
+                    let increments = SequenceIncrements::build(children, &kids, self, pb)?;
+                    SNode::Sequence {
+                        id,
+                        children: kids,
+                        increments,
+                    }
                 } else {
                     SNode::Strang { id, children: kids }
                 }
@@ -440,7 +579,7 @@ impl<T: Scalar> Schedule<T> {
                     Some(v) => parse_duration(v)?,
                 };
                 let child =
-                    Box::new(self.build_node(child, &format!("{path}.every"), pb, needs)?);
+                    Box::new(self.build_node(child, &format!("{path}.every"), pb, needs, false)?);
                 SNode::Every {
                     id,
                     child,
@@ -469,8 +608,13 @@ impl<T: Scalar> Schedule<T> {
                         };
                     }
                     self.limits.push(spec);
-                    let child =
-                        Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
+                    let child = Box::new(self.build_node(
+                        child,
+                        &format!("{path}.subcycle"),
+                        pb,
+                        needs,
+                        false,
+                    )?);
                     return Ok(SNode::AdaptiveSubcycle {
                         id,
                         child,
@@ -486,8 +630,13 @@ impl<T: Scalar> Schedule<T> {
                 }
                 // The child's path is `<path>.subcycle` (spec/plan.md §3).
                 let id = id_or(id);
-                let child =
-                    Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
+                let child = Box::new(self.build_node(
+                    child,
+                    &format!("{path}.subcycle"),
+                    pb,
+                    needs,
+                    false,
+                )?);
                 SNode::Subcycle { id, child, n }
             }
         })
@@ -498,19 +647,14 @@ impl<T: Scalar> Schedule<T> {
         self.leaves.len()
     }
 
-    /// Fresh persistent leaf states.
+    /// Fresh persistent state for the ordinary leaves, followed by the slow
+    /// leaf of each split-explicit node.
     pub fn initial_persist(&self) -> Vec<LeafPersist> {
-        // A split_explicit node keeps its leaves' persistent state itself;
-        // a run starts it afresh.
-        for sp in &self.splits {
-            if let Ok(mut g) = sp.persist.lock() {
-                *g = (
-                    sp.slow.initial_persist(),
-                    sp.fast.iter().map(|f| f.initial_persist()).collect(),
-                );
-            }
-        }
-        self.leaves.iter().map(|l| l.initial_persist()).collect()
+        self.leaves
+            .iter()
+            .chain(self.splits.iter().map(|split| &split.slow))
+            .map(LeafSpec::initial_persist)
+            .collect()
     }
 
     /// Methods of every leaf, `(id, alg)`.
@@ -545,7 +689,7 @@ fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<
         | SNode::Map { id, .. }
         | SNode::Solve { id, .. }
         | SNode::SplitExplicit { id, .. } => (id, vec![]),
-        SNode::Sequence { id, children } | SNode::Strang { id, children } => {
+        SNode::Sequence { id, children, .. } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
         SNode::Subcycle { id, child, .. }
@@ -1081,7 +1225,6 @@ fn build_leaf<T: Scalar>(
         dae,
         frozen,
         frozen_every,
-        constant: Default::default(),
     })
 }
 
@@ -1167,12 +1310,6 @@ fn build_split<T: Scalar>(
     // D174: the fast operators' held inputs are taken at each stage's
     // predictor.
     let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
-    // D175: and their lagged inputs at each substep's start.
-    let lags_any = fast.iter().any(|f| f.ops.iter().any(|o| o.lags()));
-    let persist = std::sync::Mutex::new((
-        slow.initial_persist(),
-        fast.iter().map(|f| f.initial_persist()).collect(),
-    ));
     Ok(crate::split::SplitSpec {
         id: id.to_string(),
         slow,
@@ -1180,8 +1317,6 @@ fn build_split<T: Scalar>(
         slow_only,
         substeps: se.substeps,
         holds_any,
-        lags_any,
-        persist,
     })
 }
 
@@ -1801,6 +1936,41 @@ impl<'a, T: Scalar> Exec<'a, T> {
         }
     }
 
+    /// Advance a range of children, retaining only the requested increments.
+    /// The root's step.after prefix and suffix share the same history.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_sequence(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        range: std::ops::Range<usize>,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
+        for i in range {
+            let Some(inc) = increments else {
+                self.exec(&children[i], u, t0, t1, false)?;
+                continue;
+            };
+            let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
+            let params = (!inc.read[i].is_empty()).then(|| {
+                let mut p = self.p.to_vec();
+                for &(param, source, slot) in &inc.read[i] {
+                    p[param] = history[source][slot];
+                }
+                p
+            });
+            self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
+            for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
+                *value = u[j].to_f64() - *value;
+            }
+            history.push(before);
+        }
+        Ok(())
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -1809,11 +1979,24 @@ impl<'a, T: Scalar> Exec<'a, T> {
         t1: f64,
         is_root: bool,
     ) -> Result<(), Error> {
+        self.exec_node(node, u, t0, t1, is_root, None)
+    }
+
+    fn exec_node(
+        &mut self,
+        node: &SNode,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        is_root: bool,
+        increment_params: Option<&[f64]>,
+    ) -> Result<(), Error> {
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
             SNode::Leaf { id, idx } => {
                 let path = self.path(id);
+                let params = increment_params.unwrap_or(&self.p);
                 let leaf = &self.sched.leaves[*idx];
                 // An index-1 DAE starts every invocation from a consistent z
                 // (spec/methods.md §14.4).
@@ -1827,7 +2010,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         t: t0,
                     };
                     let o = run_solve(
-                        &r, &d.info, &self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, params, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -1853,7 +2036,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                                 &r,
                                 &d.info,
                                 &z,
-                                &self.p,
+                                params,
                                 &vec![false; nz],
                                 &vec![false; nz],
                             )?;
@@ -1899,7 +2082,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     vec![]
                 };
                 let call = LeafCall {
-                    p: &self.p,
+                    p: params,
                     t0,
                     t1,
                     delta,
@@ -1973,10 +2156,12 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     macro_step: self.macro_index,
                     tight_newton: self.tight_newton,
                 };
-                self.rhs_calls += sp.step(u, t0, t1, &cx)?;
+                let persist = &mut self.persist[self.sched.leaves.len() + idx];
+                self.rhs_calls += sp.step(u, t0, t1, &cx, persist)?;
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
+                let params = increment_params.unwrap_or(&self.p);
                 let m = &self.sched.maps[*idx];
                 let dt = match m.bind {
                     BindKind::Leaf | BindKind::Node => delta,
@@ -1987,9 +2172,9 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
-                    &self.p
+                    params
                 } else {
-                    let mut q = self.p.to_vec();
+                    let mut q = params.to_vec();
                     for &(i, k) in &m.binds {
                         q[i] = match k {
                             BindKind::Macro => self.macro_dt,
@@ -2032,14 +2217,25 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     mask,
                 });
             }
-            SNode::Sequence { children, .. } => {
-                for c in children {
-                    self.exec(c, u, t0, t1, false)?;
-                }
+            SNode::Sequence {
+                children,
+                increments,
+                ..
+            } => {
+                self.exec_sequence(
+                    children,
+                    increments.as_ref(),
+                    0..children.len(),
+                    &mut Vec::new(),
+                    u,
+                    t0,
+                    t1,
+                )?;
             }
             SNode::Solve { id, idx } => {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
+                let params = increment_params.unwrap_or(&self.p);
                 let z = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
@@ -2062,7 +2258,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
                             let (pp, _) = crate::algebraic::recorded_scaling(
-                                &s.method, recover, &s.pnames, &self.p,
+                                &s.method, recover, &s.pnames, params,
                             );
                             let r = Residual {
                                 ops: &s.ops,
@@ -2092,7 +2288,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             t: t0,
                         };
                         let o = run_solve(
-                            &r, &s.info, &self.p, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, params, &s.pnames, &s.method, &warm, &s.initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -3005,13 +3201,20 @@ impl<T: Scalar> RunSpec<T> {
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {
-            (Some((j, tau)), SNode::Sequence { children, .. }, Some(lim)) => {
+            (
+                Some((j, tau)),
+                SNode::Sequence {
+                    children,
+                    increments,
+                    ..
+                },
+                Some(lim),
+            ) => {
                 // step.after (D138): the leading solve nodes at t0, then the
                 // limits on their result give the macro step's end; their
                 // records carry its Δ.
-                for c in &children[..j] {
-                    ex.exec(c, u, t0, t0, false)?;
-                }
+                let mut history = Vec::new();
+                ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
                 let (h, reason, isstop) = lim.step(u, p, t0, tau, "tstop")?;
                 let t1 = if isstop { tau } else { t0 + h };
                 for r in &mut ex.tape_out {
@@ -3021,9 +3224,15 @@ impl<T: Scalar> RunSpec<T> {
                 }
                 ex.macro_dt = t1 - t0;
                 ex.stops = stops_in(t0, t1);
-                for c in &children[j..] {
-                    ex.exec(c, u, t0, t1, false)?;
-                }
+                ex.exec_sequence(
+                    children,
+                    increments.as_ref(),
+                    j..children.len(),
+                    &mut history,
+                    u,
+                    t0,
+                    t1,
+                )?;
                 lead_step = Some((t1, reason));
             }
             (Some(_), _, _) => {

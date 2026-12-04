@@ -115,7 +115,7 @@ end
 """
 The scale of each unknown DOF of `info` under method `m` (spec/methods.md
 §15.1, D125): 1 where `scale` names no unknown, else a number, a parameter,
-an array parameter's default, or a frozen observed (scalar or one per
+an array parameter, or a frozen observed (scalar or one per
 element). A scale that is not positive and finite fails the invocation.
 """
 function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
@@ -139,7 +139,8 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
                 o = obs[name]
                 length(o) == 1 ? fill(o[1], n) : o
             else
-                array_default(info.doc, name, info.extents[z], id)
+                r = increment_range(pnames, name, n)
+                r === nothing ? array_default(info.doc, name, info.extents[z], id) : view(p, r)
             end
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
@@ -185,9 +186,15 @@ function algebraic_info(name, entry, L::DofLayout, pnames::Vector{String}, docjs
                 i = findfirst(==(pn), pnames)
                 # A state-free observed bound reads the frozen residual
                 # document once per invocation (D125).
-                i !== nothing ? fill((:param, i), n) :
-                    pn in frozen ? [(:obs, pn, e) for e in 1:n] :
-                    [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)]
+                if i !== nothing
+                    fill((:param, i), n)
+                elseif pn in frozen
+                    [(:obs, pn, e) for e in 1:n]
+                else
+                    r = increment_range(pnames, pn, n)
+                    r === nothing ? [(:const, x) for x in array_default(docjson, pn, L.extents[z], name)] :
+                        [(:param, j) for j in r]
+                end
             end
             dest[(k + 1):(k + n)] = src
         end
@@ -1039,7 +1046,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     info = node.info
     out = copy(u)
     if mode isa ForwardMode
-        p = _params(run, mode)
+        p = _params(run, ctx)
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
         o = run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id)
@@ -1052,12 +1059,12 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
     z = rec.z
     if mode.trace !== nothing
         # The replay for the reverse pass: the tape's z, bit for bit (spec/adjoint.md §4.6).
-        push!(mode.trace, (:solve, node, rec, Float64.(u), Float64.(_params(run, mode)), ta))
+        push!(mode.trace, (:solve, node, rec, Float64.(u), Float64.(_params(run, ctx)), ta))
     elseif NEWTON_TIGHT[]
         # At perturbed inputs: the tape's active set held, the free rows
         # converged to roundoff (spec/adjoint.md §4.6, §7.2; D127).
         held, up = held_set(info, rec.active)
-        pp, _ = recorded_scaling(node.method, rec.recover, run.prob.pnames, Float64.(_params(run, mode)))
+        pp, _ = recorded_scaling(node.method, rec.recover, run.prob.pnames, Float64.(_params(run, ctx)))
         z = replay_held(node.ops, info, u, rec.z, pp, ta, held, up)
     end
     out[info.dofs] = z
@@ -1120,7 +1127,7 @@ the run with `InitialFailure`.
 """
 function dae_initialize(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64)
     d = node.dae
-    p = _params(run, ctx.mode)
+    p = _params(run, ctx)
     uf = Float64.(u)
     z0 = uf[d.info.dofs]
     o = run_solve(d.ops, d.info, uf, p, ta, d.init, z0, run.u0[d.info.dofs], run.prob.pnames; id = node.id)

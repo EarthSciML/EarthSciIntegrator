@@ -187,24 +187,6 @@ fn split_list(n: &Node, key: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every observed some `split_explicit` node's `lag` names (D175): a fast
-/// operator's lagged inputs are its held observeds among these.
-pub fn lag_names(root: &Node) -> BTreeSet<String> {
-    root.preorder()
-        .iter()
-        .flat_map(|n| split_lag(n).into_iter().map(|(o, _)| o))
-        .collect()
-}
-
-/// Every observed some `split_explicit` node's `carry` names (D175): a fast
-/// operator's carried inputs are its held observeds among these.
-pub fn carry_names(root: &Node) -> BTreeSet<String> {
-    root.preorder()
-        .iter()
-        .flat_map(|n| split_carry(n).into_iter().map(|(o, _)| o))
-        .collect()
-}
-
 /// Every right-hand side defining each observed, in equation order (any
 /// left-hand side spelling: bare, indexed or in a `faq`).
 fn definitions(info: &ModelInfo) -> BTreeMap<String, Vec<&earthsci_ast::Expr>> {
@@ -240,10 +222,22 @@ fn closure(
     out
 }
 
-/// Every term operator's held observeds (§5.4.1, D165), for the operators
-/// that have some. An operator advanced by two nodes whose held sets
-/// differ, and a held observed an `ic` equation reads (directly or through
-/// observeds), are `unsupported_held_inputs` (rule 16).
+#[derive(Default, PartialEq, Eq)]
+struct HoldPolicy {
+    held: BTreeSet<String>,
+    lagged: BTreeSet<String>,
+    carried: BTreeSet<String>,
+}
+
+/// The resolved held observeds and their sampling policies, by operator.
+#[derive(Default)]
+pub(crate) struct HeldInputs {
+    pub held: BTreeMap<String, Vec<String>>,
+    pub lagged: BTreeMap<String, Vec<String>>,
+    pub carried: BTreeMap<String, Vec<String>>,
+}
+
+/// Every term operator's held observeds (§5.4.1, D165).
 pub fn held_inputs(
     rc: &RunConfig,
     info: &ModelInfo,
@@ -251,18 +245,30 @@ pub fn held_inputs(
     terms: &[Term],
     root: &Node,
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    Ok(held_input_policies(rc, info, ops, terms, root)?.held)
+}
+
+/// Held inputs with their lagged and carried subsets (D175).
+/// An operator advanced by two nodes with different policies, or an
+/// `ic` equation reading a held observed, is `unsupported_held_inputs`.
+pub(crate) fn held_input_policies(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    ops: &BTreeMap<String, Operator>,
+    terms: &[Term],
+    root: &Node,
+) -> Result<HeldInputs> {
     let owners = Owners::new(rc, ops);
-    let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
+    let mut out: BTreeMap<String, (HoldPolicy, String)> = BTreeMap::new();
     let has_split_hold = root.preorder().iter().any(|n| {
         !split_hold(n).is_empty() || !split_lag(n).is_empty() || !split_carry(n).is_empty()
     });
     if owners.pairs.is_empty() && !has_split_hold {
-        return Ok(BTreeMap::new());
+        return Ok(HeldInputs::default());
     }
     let defs = definitions(info);
     for n in root.preorder() {
-        // (operator, its held set) for each operator the node advances.
-        let mut sets: Vec<(&String, BTreeSet<String>)> = Vec::new();
+        let mut policies = Vec::new();
         match &n.kind {
             Kind::Leaf { ops: names, .. } => {
                 let advanced: BTreeSet<&str> = names.iter().map(String::as_str).collect();
@@ -271,7 +277,13 @@ pub fn held_inputs(
                     if op.is_algebraic() {
                         continue;
                     }
-                    sets.push((name, held_of(info, &defs, &owners, op, terms, &advanced)));
+                    policies.push((
+                        name,
+                        HoldPolicy {
+                            held: held_of(info, &defs, &owners, op, terms, &advanced),
+                            ..HoldPolicy::default()
+                        },
+                    ));
                 }
             }
             // D174: a split_explicit node's fast operators hold the
@@ -284,9 +296,6 @@ pub fn held_inputs(
                 let hold = split_hold(n);
                 let lag = split_lag(n);
                 let carry = split_carry(n);
-                if hold.is_empty() && lag.is_empty() && carry.is_empty() {
-                    continue;
-                }
                 for (key, list) in [("hold", &hold), ("lag", &lag), ("carry", &carry)] {
                     for (o, at) in list {
                         if !info.is_observed(o) {
@@ -300,6 +309,7 @@ pub fn held_inputs(
                 }
                 let hold_set: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
                 let lag_only: BTreeSet<String> = lag.iter().map(|(o, _)| o.clone()).collect();
+                let carry_only: BTreeSet<String> = carry.iter().map(|(o, _)| o.clone()).collect();
                 for (key, list, other, other_key) in [
                     ("lag", &lag, &hold_set, "hold"),
                     ("carry", &carry, &hold_set, "hold"),
@@ -315,31 +325,28 @@ pub fn held_inputs(
                 }
                 // The observeds a fast operator takes from an earlier
                 // substep: `lag`'s and `carry`'s.
-                let lag_set: BTreeSet<String> = lag_only
-                    .iter()
-                    .cloned()
-                    .chain(carry.iter().map(|(o, _)| o.clone()))
-                    .collect();
+                let lag_set: BTreeSet<String> = lag_only.union(&carry_only).cloned().collect();
                 let named: BTreeSet<String> = hold_set.union(&lag_set).cloned().collect();
                 let at = n.key_ptr("split_explicit");
-                let fast: Vec<String> = crate::schedule::split_ops(n)
-                    .into_iter()
-                    .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
-                    .map(|(o, _)| o)
-                    .collect();
+                let fast_at = ptr(&at, "fast");
                 let mut used = BTreeSet::new();
-                for name in &fast {
-                    let Some((key, op)) = ops.get_key_value(name) else {
+                for (name, path) in crate::schedule::split_ops(n) {
+                    let Some((key, op)) = ops.get_key_value(&name) else {
                         continue;
                     };
-                    let mut h = named_of(info, &defs, op, terms, &named);
-                    // A lagged value is computed with the operator's held
-                    // values of the `hold` entries it reads (D175), so the
-                    // operator holds those too.
-                    let lagged: BTreeSet<String> = h.intersection(&lag_set).cloned().collect();
-                    h.extend(named_from(info, &defs, &lagged, &hold_set));
-                    used.extend(h.iter().cloned());
-                    sets.push((key, h));
+                    let mut policy = HoldPolicy::default();
+                    if path.starts_with(&fast_at) && !named.is_empty() {
+                        policy.held = named_of(info, &defs, op, terms, &named);
+                        policy.lagged = policy.held.intersection(&lag_only).cloned().collect();
+                        policy.carried = policy.held.intersection(&carry_only).cloned().collect();
+                        // Prior-substep observeds use the stage's `hold` values.
+                        let prior = policy.lagged.union(&policy.carried).cloned().collect();
+                        policy
+                            .held
+                            .extend(named_from(info, &defs, &prior, &hold_set));
+                        used.extend(policy.held.iter().cloned());
+                    }
+                    policies.push((key, policy));
                 }
                 for (key, list) in [("hold", &hold), ("lag", &lag), ("carry", &carry)] {
                     if let Some((o, at)) = list.iter().find(|(o, _)| !used.contains(o)) {
@@ -353,22 +360,20 @@ pub fn held_inputs(
             }
             _ => {}
         }
-        for (name, h) in sets {
+        for (name, policy) in policies {
             match out.get(name) {
-                Some((prev, at)) if *prev != h => {
+                Some((prev, at)) if *prev != policy => {
                     return Err(refuse(
                         codes::UNSUPPORTED_HELD_INPUTS,
                         &n.pointer,
                         format!(
-                            "operator {name} is advanced here and at {at} with different held observeds ({} here, {} there); an operator holds one set (spec/plan.md §5.4.1)",
-                            list(&h),
-                            list(prev)
+                            "operator {name} is advanced here and at {at} with different held inputs or sampling policies (spec/plan.md §5.4.1)"
                         ),
                     ));
                 }
                 Some(_) => {}
                 None => {
-                    out.insert(name.clone(), (h, n.pointer.clone()));
+                    out.insert(name.clone(), (policy, n.pointer.clone()));
                 }
             }
         }
@@ -380,28 +385,26 @@ pub fn held_inputs(
         ic_names.extend(info.names_in(e));
     }
     let ic_reach = closure(info, &defs, ic_names);
-    for (name, (h, at)) in &out {
-        if let Some(o) = h.iter().find(|o| ic_reach.contains(*o)) {
+    let mut resolved = HeldInputs::default();
+    for (name, (policy, at)) in out {
+        if let Some(o) = policy.held.iter().find(|o| ic_reach.contains(*o)) {
             return Err(refuse(
                 codes::UNSUPPORTED_HELD_INPUTS,
-                at,
+                &at,
                 format!(
                     "operator {name} holds observed {o}, which an ic equation reads; a held observed that starts a state is not specified (spec/plan.md §5.4.1)"
                 ),
             ));
         }
+        for (names, by_operator) in [
+            (policy.held, &mut resolved.held),
+            (policy.lagged, &mut resolved.lagged),
+            (policy.carried, &mut resolved.carried),
+        ] {
+            if !names.is_empty() {
+                by_operator.insert(name.clone(), names.into_iter().collect());
+            }
+        }
     }
-    Ok(out
-        .into_iter()
-        .filter(|(_, (h, _))| !h.is_empty())
-        .map(|(n, (h, _))| (n, h.into_iter().collect()))
-        .collect())
-}
-
-fn list(h: &BTreeSet<String>) -> String {
-    if h.is_empty() {
-        "none".into()
-    } else {
-        h.iter().cloned().collect::<Vec<_>>().join(", ")
-    }
+    Ok(resolved)
 }
