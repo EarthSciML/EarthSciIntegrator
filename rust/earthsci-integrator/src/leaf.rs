@@ -1131,25 +1131,26 @@ impl<T: Scalar> LeafSpec<T> {
                         w
                     })),
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
-                        let mut w = match (&self.column_layout, &self.cell_layout, ls) {
-                            (Some(layout), _, _) => m.banded_workspace(layout.clone()),
-                            (None, Some(layout), LinsolveKind::SparseBlockLu) => {
+                        let mut w = match (
+                            &self.column_layout,
+                            &self.cell_layout,
+                            &self.block_reduction,
+                            ls,
+                        ) {
+                            (Some(layout), _, _, _) => m.banded_workspace(layout.clone()),
+                            (None, Some(layout), _, LinsolveKind::SparseBlockLu) => {
                                 m.sparse_block_workspace(layout.clone())
                             }
-                            (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
+                            (None, Some(layout), _, LinsolveKind::BlockLu { pivot }) => {
                                 m.cell_block_workspace(layout.clone(), *pivot)
+                            }
+                            (None, None, Some(pattern), LinsolveKind::BlockLu { pivot }) => {
+                                m.reduced_block_workspace(n, pattern.clone(), *pivot)
                             }
                             _ => m
                                 .workspace(n, self.structure, *ls)
                                 .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
                         };
-                        if let (
-                            Some(pattern),
-                            earthsci_integrator_solvers::linalg::LinearSolver::Block(lu),
-                        ) = (&self.block_reduction, &mut w.lu)
-                        {
-                            lu.set_reduction(pattern.clone());
-                        }
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),

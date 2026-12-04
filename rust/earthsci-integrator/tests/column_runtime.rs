@@ -74,6 +74,17 @@ fn theta_selects_blocks_from_the_restricted_jacobian() {
         }
         plan.run_config.schedule = leaf;
         let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let leaf = &spec.schedule.leaves[0];
+        if let Structure::BlockDiagonal { ncells, n } = leaf.structure {
+            let mut work = leaf.take_work(ncells * n).unwrap();
+            let jac = &work.imp().unwrap().jac;
+            assert!(matches!(
+                jac,
+                earthsci_integrator::operator::MatrixStorage::ReducedBlock(_)
+            ));
+            assert!(jac.data().len() < ncells * n * n);
+            leaf.put_work(work);
+        }
         let mut u = spec.u0();
         // Give each level a distinct value so vertical diffusion affects the solution.
         for (i, value) in u.iter_mut().enumerate() {

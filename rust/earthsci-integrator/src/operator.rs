@@ -52,6 +52,7 @@ pub fn add_restricted<T: crate::Scalar>(
 ) {
     match out {
         MatrixStorage::SparseBlock(a) => a.add_block_entries(|r, c| m.get(d[r], d[c])),
+        MatrixStorage::ReducedBlock(a) => a.add_block_entries(|r, c| m.get(d[r], d[c])),
         MatrixStorage::Dense { n, .. } => {
             let n = *n;
             for b in 0..n {
