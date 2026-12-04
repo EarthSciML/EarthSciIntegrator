@@ -81,12 +81,12 @@ end
 
 new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 8)...)
 
-function RosenbrockMethod(tab::Tableau)
+function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockRosenbrockWorkspace}())
     if tab.form === :rosenbrock23
         d = something(tab.d)::Float64
         return RosenbrockMethod(
             tab, :rosenbrock23, 2, zeros(0, 0), zeros(0, 0), Float64[], Float64[],
-            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0, ForwardWorkspacePool{BlockRosenbrockWorkspace}()
+            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0, workspaces
         )
     end
     A, C, b, c = something(tab.A), something(tab.C), something(tab.b), something(tab.c)
@@ -96,7 +96,7 @@ function RosenbrockMethod(tab::Tableau)
     reuse = [i > 2 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
     return RosenbrockMethod(
         tab, :transformed, s, A, C, b, bt, c, d, something(tab.gamma), NaN, reuse,
-        any(!iszero, d), ForwardWorkspacePool{BlockRosenbrockWorkspace}()
+        any(!iszero, d), workspaces
     )
 end
 

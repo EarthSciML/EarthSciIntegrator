@@ -320,6 +320,13 @@ end
 
 has_increments(nodes) = any(n -> n isa SequenceNode && n.increments !== nothing, nodes)
 
+struct ForwardWorkspacePools
+    shu_osher::Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}
+    rosenbrock::ForwardWorkspacePool{BlockRosenbrockWorkspace}
+end
+
+ForwardWorkspacePools() = ForwardWorkspacePools(Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}())
+
 """
     build_node(spec, prob, path) -> Node
 
@@ -330,7 +337,7 @@ child of a `sequence` or `strang` and `<path>.subcycle` for a `subcycle`'s
 child. The path is built from positions alone, whatever ids the ancestors
 have: the unnamed first child of a node `transport` at `root.0` is `root.0.0`.
 """
-function build_node(spec::AbstractDict, prob::ToyProblem, path::String; in_sequence = false)
+function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspace_pools = ForwardWorkspacePools(); in_sequence = false)
     kinds = [k for k in _COMBINATORS if haskey(spec, k)]
     length(kinds) == 1 || throw(ConfigError("schedule node at $path has $(length(kinds)) combinator keys"))
     kind = only(kinds)
@@ -338,12 +345,12 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String; in_seque
     haskey(spec, "uses_increment") && !(in_sequence && kind in ("leaf", "coupled", "map", "solve")) &&
         throw(ConfigError("node $id: uses_increment needs a leaf, coupled, map or solve with an earlier sibling in a sequence"))
     if kind == "leaf"
-        return build_leaf(spec, prob, id)
+        return build_leaf(spec, prob, id, workspace_pools)
     elseif kind == "sequence" || kind == "strang"
         for k in keys(spec)
             k in ("id", kind) || throw(ConfigError("unknown key '$k' on $kind node $id"))
         end
-        kids = Node[build_node(c, prob, "$path.$(i - 1)"; in_sequence = kind == "sequence") for (i, c) in enumerate(spec[kind])]
+        kids = Node[build_node(c, prob, "$path.$(i - 1)", workspace_pools; in_sequence = kind == "sequence") for (i, c) in enumerate(spec[kind])]
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
         return kind == "sequence" ? SequenceNode(id, kids, sequence_increments(spec[kind], kids, prob)) : StrangNode(id, kids)
     elseif kind == "subcycle"
@@ -351,13 +358,13 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String; in_seque
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
             r = get(spec, "resolution", nothing)
             res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
-            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), limit_spec(spec["limits"], prob, "subcycle $id"), res)
+            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools), limit_spec(spec["limits"], prob, "subcycle $id"), res)
         end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))
-        return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), Int(n))
+        return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools), Int(n))
     elseif kind == "every"
         for k in keys(spec)
             k in ("id", "every", "period", "phase", "hold") || throw(ConfigError("unknown key '$k' on every node $id"))
@@ -366,11 +373,11 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String; in_seque
             throw(UnsupportedError("every node $id: hold \"tendency\" is not implemented in this stage"))
         P = parse_duration(spec["period"], prob, "every $id: period")
         φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
-        return EveryNode(id, build_node(spec["every"], prob, "$path.every"), P, φ)
+        return EveryNode(id, build_node(spec["every"], prob, "$path.every", workspace_pools), P, φ)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"
-        return build_leaf(spec, prob, id)
+        return build_leaf(spec, prob, id, workspace_pools)
     elseif kind == "map"
         name = String(spec["map"])
         haskey(prob.maps, name) || throw(ConfigError("map node $id names '$name', which is not a map operator of $(prob.name)"))
@@ -717,7 +724,7 @@ end
 commit_frozen!(s::OperatorSum) = (foreach(op -> op isa FrozenTendency && commit_frozen!(op), s.ops); nothing)
 has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
 
-function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
+function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_pools = ForwardWorkspacePools())
     for k in keys(spec)
         k in _LEAF_KEYS || throw(ConfigError("unknown key '$k' on leaf $id"))
     end
@@ -855,7 +862,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         opsE = isempty(expl) ? nothing : OperatorSum([opof[n] for n in names if n in expl])
         imex = (opsE, opsI)
     end
-    method = method_for(tab; theta, linearized = isolve == "linearized")
+    method = method_for(tab; theta, linearized = isolve == "linearized", workspace_pools)
     # D166: BackwardEuler solved as one linearly implicit step is the
     # linearized IMEX Euler step with every term implicit.
     isolve == "linearized" && tab.name == "BackwardEuler" && (method = IMEXEulerMethod(tab, true))

@@ -11,8 +11,8 @@
 """A method family's step. Families implemented later (SDIRK, IMEX, θ) add subtypes."""
 abstract type AbstractMethod end
 
-# Owned by a method in a run. Concurrent shard invocations lease separate
-# workspaces, which have no numerical state to checkpoint or replay.
+# Shared by compatible methods in a run. Concurrent shard invocations lease
+# separate workspaces, which have no numerical state to checkpoint or replay.
 struct ForwardWorkspacePool{W}
     available::Vector{W}
     lock::ReentrantLock
@@ -74,7 +74,7 @@ function ButcherERK(tab::Tableau)
     return ButcherERK(tab, s, A, b, c, collect(active), last_end)
 end
 
-function ShuOsherERK(tab::Tableau)
+function ShuOsherERK(tab::Tableau, pools = nothing)
     α, β, c = something(tab.alpha), something(tab.beta), something(tab.c)
     s = size(α, 1)
     needs = [any(i -> β[i, j + 1] != 0, (j + 1):s) for j in 0:(s - 1)]
@@ -83,7 +83,9 @@ function ShuOsherERK(tab::Tableau)
             bt != 0 && (needs[j] = true)
         end
     end
-    return ShuOsherERK(tab, s, α, β, c, needs, ForwardWorkspacePool{ShuOsherWorkspace}())
+    workspaces = pools === nothing ? ForwardWorkspacePool{ShuOsherWorkspace}() :
+        get!(() -> ForwardWorkspacePool{ShuOsherWorkspace}(), pools, s)
+    return ShuOsherERK(tab, s, α, β, c, needs, workspaces)
 end
 
 """
@@ -94,12 +96,14 @@ is the leaf's θ for the θ-method, `linearized` IMEX Euler's
 `implicit_solve: "linearized"`. A family or form without an implementation is
 refused with an [`UnsupportedError`](@ref).
 """
-function method_for(tab::Tableau; theta::Float64 = NaN, linearized::Bool = false)
+function method_for(tab::Tableau; theta::Float64 = NaN, linearized::Bool = false, workspace_pools = nothing)
     if tab.family === :explicit_rk
         tab.form === :butcher && return ButcherERK(tab)
-        tab.form === :shu_osher && return ShuOsherERK(tab)
+        tab.form === :shu_osher && return ShuOsherERK(tab, workspace_pools === nothing ? nothing : workspace_pools.shu_osher)
     elseif tab.family === :rosenbrock
-        tab.form in (:rosenbrock_transformed, :rosenbrock23) && return RosenbrockMethod(tab)
+        if tab.form in (:rosenbrock_transformed, :rosenbrock23)
+            return workspace_pools === nothing ? RosenbrockMethod(tab) : RosenbrockMethod(tab, workspace_pools.rosenbrock)
+        end
     elseif tab.family === :sdirk
         tab.form === :sdirk && return SDIRKMethod(tab)
     elseif tab.family === :theta

@@ -1,6 +1,27 @@
 @testset "forward solver workspaces" begin
     E = EarthSciIntegrator
 
+    @testset "compatible schedule leaves share a run's scratch" begin
+        algorithms = ("Rosenbrock23", "Rodas4", "SSPRK43", "SSPRK43", "SSPRK33")
+        cfg = Dict(
+            "esm_integrator" => string(E.SPEC_VERSION), "model" => "toy:photostationary_cells",
+            "schedule" => Dict("sequence" => [Dict("leaf" => "photochemistry", "alg" => alg, "dt" => "step") for alg in algorithms]),
+            "step" => Dict("dt" => 0.5)
+        )
+        run = E.build_run(cfg; tspan = (0.0, 1.0))
+        other = E.build_run(cfg; tspan = (0.0, 1.0))
+        pools = [leaf.method.workspaces for leaf in run.root.children]
+        @test pools[1] === pools[2]
+        @test pools[3] === pools[4]
+        @test pools[3] !== pools[5]
+        @test pools[1] !== other.root.children[1].method.workspaces
+        @test pools[3] !== other.root.children[3].method.workspaces
+        E.forward!(run)
+        @test run.retcode == "Success"
+        @test length(pools[1].available) == length(pools[3].available) == length(pools[5].available) == 1
+        @test isequal(first(E.replay(run)), run.u)
+    end
+
     @testset "Shu–Osher step results survive scratch reuse" begin
         m = E.method_for(E.TABLEAUS["SSPRK43"])
         ws = E.new_workspace(m)
