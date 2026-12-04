@@ -46,6 +46,7 @@ pub struct Documents {
     /// `<op>.jacobian.esm`'s bytes; `None` for an operator the schedule runs
     /// only frozen (D151).
     pub jacobian: Option<Vec<u8>>,
+    pub jacobian_kind: &'static str,
     /// `<op>.time_derivative.esm`'s bytes, when §6.7 emits one.
     pub time_derivative: Option<Vec<u8>>,
     /// The first document's kind: `rhs`, or `residual` for an algebraic
@@ -60,7 +61,7 @@ impl Documents {
     pub fn kinds(&self) -> Vec<(&'static str, &Vec<u8>)> {
         let mut out = vec![(self.rhs_kind, &self.rhs)];
         if let Some(j) = &self.jacobian {
-            out.push(("jacobian", j));
+            out.push((self.jacobian_kind, j));
         }
         if let Some(t) = &self.time_derivative {
             out.push(("time_derivative", t));
@@ -320,8 +321,8 @@ impl<'a> Numbers<'a> {
             let samples = &self.states.as_ref().expect("set above").1;
             let tspan = self.tspan();
             let jac_prog = Program::new(jacobian, tspan, &self.dofs).map_err(internal)?;
-            let pattern =
-                numeric::pattern(&self.dofs, &st.bands, &st.operators).map_err(internal)?;
+            let pattern = numeric::pattern(&self.dofs, st.jacobian_bands(), &st.operators)
+                .map_err(internal)?;
             let owners = self.dofs.owners();
             let rows = owners
                 .iter()
@@ -356,7 +357,7 @@ impl<'a> Numbers<'a> {
                     numeric::band_jacobian(
                         &jac_prog,
                         &self.dofs,
-                        &st.bands,
+                        st.jacobian_bands(),
                         &st.operators,
                         &s.u,
                         s.t,
@@ -679,7 +680,7 @@ fn plan_read(
             )));
         }
         let held_dependent;
-        let st = structure::structure(
+        let mut st = structure::structure(
             oinfo,
             &axes,
             op,
@@ -696,8 +697,21 @@ fn plan_read(
             },
         )?;
         trace(&format!("operator {name}: bands and structure"));
-        if !frozen_only.contains(name) {
-            jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+        let usage = rc
+            .at("/schedule")
+            .and_then(|n| schedule::jacobian_use(n, name));
+        let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
+        let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
+        if !frozen_only.contains(name) && !rhs_only {
+            if usage == Some(schedule::JacobianUse::ImplicitSplit)
+                && st.bands.iter().any(|b| !own_column(b))
+            {
+                st.split_bands = Some(st.bands.iter().filter(|b| own_column(b)).cloned().collect());
+            }
+            jac_docs.insert(
+                name.clone(),
+                derived::jacobian_document(&sv, st.jacobian_bands())?,
+            );
             trace(&format!("operator {name}: jacobian document"));
         }
         if let Some(h) = held.get(name) {
@@ -1004,8 +1018,8 @@ fn plan_read(
         if op.is_algebraic() {
             continue; // an algebraic operator has no stiffness (§5.5.2)
         }
-        // The leaf that advances the operator, or for an operator only a
-        // `frozen` entry names, the leaf it is frozen into (D145).
+        // The leaf that advances the operator, or the leaf it is frozen
+        // into if there is no advancing use (D145).
         let frozen_in = |n: &&Node| {
             n.value
                 .get("frozen")
@@ -1021,7 +1035,13 @@ fn plan_read(
             .leaves()
             .into_iter()
             .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)))
-            .or_else(|| root.leaves().into_iter().find(|n| frozen_in(n)));
+            .or_else(|| {
+                if frozen_only.contains(name) {
+                    root.leaves().into_iter().find(frozen_in)
+                } else {
+                    None
+                }
+            });
         let leaf_alg = leaf.and_then(|n| n.value.get("alg").and_then(Value::as_str));
         let rs_term = op.terms.iter().any(|&i| {
             matches!(terms[i].origins.as_slice(),
@@ -1157,6 +1177,11 @@ fn plan_read(
             name.clone(),
             Documents {
                 rhs: derived::to_bytes(doc),
+                jacobian_kind: if planned.structures[name].split_bands.is_some() {
+                    "split_jacobian"
+                } else {
+                    "jacobian"
+                },
                 jacobian: jac_docs.get(name).map(derived::to_bytes),
                 time_derivative: time_docs.get(name).map(|(d, _)| derived::to_bytes(d)),
                 rhs_kind: if planned.operators[name].is_algebraic() {
@@ -1307,15 +1332,19 @@ fn plan_read(
             };
             // §5.4.1: the held values stay those of the sampled state.
             let extra = numeric::held_extra(&on.rhs_held, hv);
-            let r = validation::band_model(rhs, &at, jb, &on.pattern, &on.rows, &extra).map_err(
-                |m| {
+            let columns = planned.structures[name]
+                .split_bands
+                .as_ref()
+                .map(|_| on.rows.as_slice());
+            let r =
+                validation::band_model_over(rhs, &at, jb, &on.pattern, &on.rows, &extra, columns)
+                    .map_err(|m| {
                     refuse(
                         codes::VALIDATION_BAND_MODEL_FAILED,
                         "/model",
                         format!("operator {name} at t = {}: {m}", s.t),
                     )
-                },
-            )?;
+                })?;
             measured.push(r.to_json());
         }
         planned
@@ -1852,7 +1881,7 @@ impl Planned {
             .map_err(internal)?;
         let names = dofs.element_names();
         let st = &self.structures[op];
-        let (bands, ops) = (&st.bands, &st.operators);
+        let (bands, ops) = (st.jacobian_bands(), &st.operators);
         let mut out: BTreeMap<(String, String), f64> = numeric::pattern(&dofs, bands, ops)
             .map_err(internal)?
             .keys()

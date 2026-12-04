@@ -4,6 +4,7 @@
 
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, plan_in_memory, Options};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
@@ -27,6 +28,49 @@ fn cases() -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[test]
+fn a_split_operator_frozen_in_an_auto_leaf_needs_no_jacobian() {
+    let decay = |rate: f64| {
+        json!({
+            "variables":{"x":{"type":"unknown","default":1.0}},
+            "equations":[{"lhs":{"op":"D","args":["x"],"wrt":"t"},
+                          "rhs":{"op":"*","args":[rate,"x"]}}]
+        })
+    };
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-with-frozen-use"},
+        "solver":{"time_span":{"start":0,"end":1}},
+        "models":{"Slow":decay(-1.0),"Fast":decay(-2.0),"Other":decay(-3.0)}
+    });
+    let rc = json!({
+        "esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{
+            "slow":{"select":{"components":"Slow"}},
+            "fast":{"select":{"components":"Fast"}},
+            "other":{"select":{"components":"Other"}}
+        },
+        "schedule":{"sequence":[
+            {"split_explicit":{"slow":"slow","fast":"fast","alg":"WRF_RK3","substeps":2}},
+            {"leaf":"other","alg":"auto","frozen":["slow"]}
+        ]},
+        "step":{"dt":0.1}
+    });
+    let planned = plan_in_memory(
+        "split.run.json",
+        &serde_json::to_vec(&rc).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert!(planned.documents["slow"].jacobian.is_none());
+    assert_eq!(
+        planned.stiffness["slow"].to_json()["source"],
+        "split_explicit"
+    );
+    assert!(planned.documents["other"].jacobian.is_some());
 }
 
 #[test]
