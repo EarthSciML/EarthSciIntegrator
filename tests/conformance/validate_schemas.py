@@ -56,12 +56,13 @@ DOCUMENTS = [
     ("tests/conformance/plans/fixtures/*/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/refusals/*/run.json", "run-config.schema.json", True),
     ("tests/conformance/switching/*.run.json", "run-config.schema.json", True),
+    ("tests/conformance/output/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/fixtures/*/*.expected-plan.json", "plan.schema.json", False),
     ("tests/conformance/plans/fixtures/*/*.golden/plan.json", "plan.schema.json", False),
 ]
 PLAN_FIXTURES = FIXTURES / "plans" / "fixtures"
 REFUSALS = FIXTURES / "plans" / "refusals"
-ESM_VERSION = "0.17.0"  # EarthSciAST (spec/plan.md §0.2)
+ESM_VERSION = "0.18.0"  # EarthSciAST (spec/plan.md §0.2)
 
 
 def load(path):

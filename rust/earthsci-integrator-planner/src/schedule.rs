@@ -671,6 +671,17 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
         node_durations(n, info)?;
         bind_dt_keys(n.value.get("bind_dt"), &n.key_ptr("bind_dt"), info)?;
+        if let Some(split) = n.value.get("split_explicit") {
+            let at = n.key_ptr("split_explicit");
+            bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
+            if split.get("scalar_bind_dt").is_some() {
+                return Err(refuse(
+                    codes::RUN_CONFIG_INVALID,
+                    ptr(&at, "scalar_bind_dt"),
+                    "use an operator's bind_dt to set its own bindings; scalar_bind_dt is written by the planner",
+                ));
+            }
+        }
         let control = n.key_ptr("control");
         if let Some(Value::Object(abstol)) = n.value.get("control").and_then(|c| c.get("abstol")) {
             let keys: BTreeSet<&String> = abstol.keys().collect();
@@ -798,22 +809,26 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
         .map(|(o, _)| o.as_str())
         .collect();
-    for (o, p) in ops
-        .iter()
-        .filter(|(_, p)| p.starts_with(&ptr(&at, "scalar")))
-    {
+    let scalar_ptr = ptr(&at, "scalar");
+    let last_ptr = ptr(&at, "scalar_last");
+    for (o, p) in &ops {
+        let part = if in_part(p, &scalar_ptr) {
+            "scalar"
+        } else if in_part(p, &last_ptr) {
+            "scalar_last"
+        } else {
+            continue;
+        };
         if slow.contains(o.as_str()) || fast.contains(o.as_str()) {
+            let other = if slow.contains(o.as_str()) {
+                "slow"
+            } else {
+                "fast"
+            };
             return Err(refuse(
                 codes::SPLIT_EXPLICIT_INVALID,
                 p.clone(),
-                format!(
-                    "{o} is both scalar and {}",
-                    if slow.contains(o.as_str()) {
-                        "slow"
-                    } else {
-                        "fast"
-                    }
-                ),
+                format!("{o} is both {part} and {other} (spec/run-config.md §4.11)"),
             ));
         }
         if let Some(op) = cx.ops.get(o) {
@@ -825,7 +840,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
                 return Err(refuse(
                     codes::SPLIT_EXPLICIT_INVALID,
                     p.clone(),
-                    format!("scalar operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
+                    format!("{part} operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
                 ));
             }
         }
@@ -839,7 +854,6 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             .flat_map(|op| op.writes.iter().cloned())
             .collect()
     };
-    let last_ptr = ptr(&at, "scalar_last");
     if ops.iter().any(|(_, p)| in_part(p, &last_ptr)) {
         let (sc, last) = (writes_of("scalar"), writes_of("scalar_last"));
         if sc != last {
@@ -856,7 +870,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
 
 /// Whether the pointer `p` is the part `part_ptr` itself or one of its
 /// entries (`.../scalar` is not a part of `.../scalar_last`).
-fn in_part(p: &str, part_ptr: &str) -> bool {
+pub(crate) fn in_part(p: &str, part_ptr: &str) -> bool {
     p == part_ptr || p.starts_with(&format!("{part_ptr}/"))
 }
 
@@ -1257,7 +1271,7 @@ fn eps(x: f64) -> f64 {
 }
 
 /// `λ(a, b)` of spec/plan.md §7.3: `|a − b| ≤ 100 ε(max(|a|, |b|))`.
-fn lands(a: f64, b: f64) -> bool {
+pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * eps(a.abs().max(b.abs()))
 }
 
@@ -1290,10 +1304,10 @@ fn on_fixed_boundary(tau: f64, t0: f64, tf: f64, dt: f64) -> bool {
 /// excluded; the others are kept when they lie in `(t0, tf]` (D83, the
 /// "Fixed boundaries" landing rule of spec/run-config.md §5). So `m` 0.1 on
 /// `[0, 0.3]` gives 0.1, 0.2 and 0.3, not 0.30000000000000004.
-fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
+pub(crate) fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
     // One candidate either side of the quotients, filtered by the products.
     let first = (iv.start / m).floor() as i64;
-    let last = (iv.end / m).floor() as i64 + 1;
+    let last = ((iv.end / m).floor() as i64).saturating_add(1);
     (first..=last).filter_map(move |j| {
         let t = j as f64 * m;
         if lands(t, iv.end) {
@@ -1325,6 +1339,19 @@ fn root_lands_itself(root: &Node) -> bool {
 /// SPEC FINDING (§7.3): "the adjoint's key" for an observation time off the
 /// step is read as `/adjoint/functional/over`.
 fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
+    let sinks = cx.rc.at("/output/sinks").and_then(Value::as_array);
+    if let Some(sinks) = sinks {
+        let configured = sinks.iter().any(|s| s.get("saveat").is_some())
+            || (!sinks.is_empty() && cx.rc.at("/output/saveat").is_some());
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if configured && !hit.is_some_and(|h| h.iter().any(|v| v == "output")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "configured sink times require output in step.hit",
+            ));
+        }
+    }
     let Some(dt) = cx.rc.at("/step/dt") else {
         return Ok(());
     };
@@ -1354,6 +1381,33 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
                     "/adjoint/functional/over",
                     format!("the observation time {tau} s is not t0 plus a multiple of step.dt = {dt} s"),
                 ));
+            }
+        }
+    }
+    if let Some(sinks) = sinks.filter(|s| !s.is_empty()) {
+        let cadence = cx
+            .rc
+            .at("/output/saveat")
+            .map(|v| duration(v, "/output/saveat", cx.info))
+            .transpose()?;
+        let check = |d, at: &str| {
+            if let Some(t) = multiples(d, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+            {
+                return Err(refuse(
+                    codes::TSTOP_OFF_FIXED_STEP,
+                    at,
+                    format!("output time {t} s is off the fixed step {dt} s"),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(d) = cadence {
+            check(d, "/output/saveat")?;
+        }
+        for (i, sink) in sinks.iter().enumerate() {
+            if let Some(v) = sink.get("saveat") {
+                let at = format!("/output/sinks/{i}/saveat");
+                check(duration(v, &at, cx.info)?, &at)?;
             }
         }
     }
@@ -1972,21 +2026,19 @@ pub fn write(
             if let Some(a) = b.get("step_start") {
                 body.insert("step_start".into(), a.clone());
             }
-            // D181: the scalar and last-stage operators' bind_dt, set to the
-            // stage's Δ_k (the macro step for "macro") when they are
-            // evaluated.
-            let mut binds = Map::new();
-            for (o, p) in split_ops(n) {
-                if in_part(&p, &ptr(&at, "scalar")) || in_part(&p, &ptr(&at, "scalar_last")) {
-                    if let Some(Value::Object(m)) = ops.get(&o).and_then(|op| op.bind_dt.as_ref()) {
-                        for (k, v) in m {
-                            binds.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
+            if let Some(bind) = b.get("bind_dt") {
+                body.insert("bind_dt".into(), bind.clone());
             }
+            // Keep each scalar operator's parameters on that operator (D181).
+            let scalar_at = ptr(&at, "scalar");
+            let last_at = ptr(&at, "scalar_last");
+            let binds: Map<String, Value> = split_ops(n)
+                .into_iter()
+                .filter(|(_, p)| in_part(p, &scalar_at) || in_part(p, &last_at))
+                .filter_map(|(o, _)| Some((o.clone(), ops.get(&o)?.bind_dt.clone()?)))
+                .collect();
             if !binds.is_empty() {
-                body.insert("bind_dt".into(), Value::Object(binds));
+                body.insert("scalar_bind_dt".into(), Value::Object(binds));
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }

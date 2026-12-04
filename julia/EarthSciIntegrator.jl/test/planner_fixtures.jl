@@ -1030,32 +1030,29 @@ const PLAN_FILES = String[]
             e
         end
         @test err isa PlannerRefusal && err.code == "band_model_failed" && err.at == "/model"
-        # The refusal names the third term, erf(x), with that term's own
+        # The refusal names the third term, gamma(x), with that term's own
         # document's message.
-        @test occursin("term (K.y, 0, 1): ", err.msg) && occursin("erf", err.msg)
-        # EarthSciASTDiff's structure-only mode refuses what the full mode
-        # refuses (esm-jacobian-spec §2.1, EarthSciASTDiff 0.4.0), so pass 2's
-        # probe fails in either mode, and the halving search finds the same
-        # term with the same message, in batches of any size.
+        @test occursin("term (K.y, 0, 1): ", err.msg) && occursin("gamma", err.msg)
+        # EarthSciASTDiff knows gamma's sparsity. Its coefficient
+        # search must identify the same term in batches of any size.
         b = DiffBackend()
         ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(cfg), b)
         terms = EarthSciIntegrator.build_terms(ctx.model)
-        for coefficients in (false, true)
-            @test EarthSciIntegrator.probe_band_dicts(b, ctx, terms; coefficients) === nothing
-            e1 = try
-                EarthSciIntegrator.term_band_dicts(b, ctx, terms[3]; coefficients); nothing
+        @test EarthSciIntegrator.probe_band_dicts(b, ctx, terms) !== nothing
+        @test EarthSciIntegrator.probe_band_dicts(b, ctx, terms; coefficients = true) === nothing
+        e1 = try
+            EarthSciIntegrator.term_band_dicts(b, ctx, terms[3]; coefficients = true); nothing
+        catch e
+            e
+        end
+        @test e1 isa PlannerRefusal && e1.msg == err.msg
+        for large in (0, 1, 3)
+            e2 = try
+                EarthSciIntegrator.all_term_bands(b, ctx, terms; large, coefficients = true); nothing
             catch e
                 e
             end
-            @test e1 isa PlannerRefusal && e1.msg == err.msg
-            for large in (0, 1, 3)
-                e2 = try
-                    EarthSciIntegrator.all_term_bands(b, ctx, terms; large, coefficients); nothing
-                catch e
-                    e
-                end
-                @test e2 isa PlannerRefusal && e2.code == err.code && e2.msg == err.msg
-            end
+            @test e2 isa PlannerRefusal && e2.code == err.code && e2.msg == err.msg
         end
         # Pass 4's search, alone, refuses the same way.
         e3 = try
@@ -1078,8 +1075,8 @@ const PLAN_FILES = String[]
         doc["models"]["K"]["equations"][2]["rhs"] = Dict(
             "op" => "+", "args" => Any[
                 Dict("op" => "*", "args" => Any[-1, "k", y]), Dict("op" => "*", "args" => Any[2, y]),
-                Dict("op" => "*", "args" => Any[3, "k", x]), Dict("op" => "erf", "args" => Any[y]),
-                Dict("op" => "*", "args" => Any[5, x]), Dict("op" => "erf", "args" => Any[x]),
+                Dict("op" => "*", "args" => Any[3, "k", x]), Dict("op" => "gamma", "args" => Any[y]),
+                Dict("op" => "*", "args" => Any[5, x]), Dict("op" => "gamma", "args" => Any[x]),
                 Dict("op" => "*", "args" => Any[7, y]),
             ]
         )
@@ -1092,7 +1089,7 @@ const PLAN_FILES = String[]
             e
         end
         @test err isa PlannerRefusal && err.code == "band_model_failed" && err.at == "/model"
-        @test occursin("term (K.y, 0, 3): ", err.msg) && occursin("erf", err.msg)
+        @test occursin("term (K.y, 0, 3): ", err.msg) && occursin("gamma", err.msg)
         b = DiffBackend()
         ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(joinpath(dir, "run.json")), b)
         terms = EarthSciIntegrator.build_terms(ctx.model)
@@ -1128,8 +1125,8 @@ const PLAN_FILES = String[]
                 continue        # refused before pass 2
             end
             isempty(terms) && continue
-            # Both modes: pass 2's structure-only one and the full one, in
-            # each of which band-model-failed's probe and its third term fail.
+            # Probe both structure and coefficients. The gamma fixture
+            # fails only with coefficients.
             for coefficients in (false, true)
                 probe = EarthSciIntegrator.probe_band_dicts(b, ctx, terms; coefficients)
                 each = try

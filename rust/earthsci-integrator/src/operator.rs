@@ -316,23 +316,21 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// held values, and keeps them for the step's next substep. A no-op
     /// without carried inputs.
     fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Whether it is a `split_explicit` scalar operator with averaged inputs
-    /// (D178).
-    fn averages(&self) -> bool {
-        false
+    /// Its averaged inputs (D178), by qualified observed name, if it is a
+    /// `split_explicit` scalar operator that averages some; empty otherwise.
+    fn averaged(&self) -> &[String] {
+        &[]
     }
     /// Evaluates its averaged inputs (D178) at the model state `u`, the end
     /// of a `split_explicit` substep, and adds them to the stage's sums. A
     /// no-op without averaged inputs.
     fn accumulate(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Sets its averaged inputs, for the calls that follow in the current
-    /// step scope, to the stage's sums divided by `m`, the stage's substep
-    /// count (D178). A no-op without averaged inputs.
+    /// Sets the held inputs for the scalar tendency: the stage's averages
+    /// over its `m` substeps (D178) and the step-start values (D181).
     fn average(&self, _m: usize) {}
-    /// Whether it is a `split_explicit` scalar operator with inputs taken at
-    /// the step's start state (D181).
-    fn starts(&self) -> bool {
-        false
+    /// Inputs taken at the split step's start, by qualified observed name.
+    fn started(&self) -> &[String] {
+        &[]
     }
     /// Evaluates its step-start inputs (D181) at the model state `u`, the
     /// state the step starts from, and keeps them for the step's stages. A

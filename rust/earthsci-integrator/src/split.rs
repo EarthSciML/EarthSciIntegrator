@@ -45,7 +45,9 @@ use crate::forcing::{
 use crate::leaf::{BindKind, HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A built `split_explicit` node.
 pub struct SplitSpec<T: Scalar> {
@@ -62,6 +64,8 @@ pub struct SplitSpec<T: Scalar> {
     /// The scalar operators evaluated in place of `scalar` on the step's
     /// last stage (D181): they write the same states.
     pub scalar_last: Option<LeafSpec<T>>,
+    /// Parameter bindings for each scalar operator.
+    pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// The model DOFs that the slow, frozen or scalar operators write and
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
@@ -95,6 +99,20 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 }
 
 impl<T: Scalar> SplitSpec<T> {
+    fn scalar_params<'a>(&self, name: &str, cx: &StepCtx<'a>, dt: f64) -> Cow<'a, [f64]> {
+        let Some(binds) = self.scalar_binds.get(name) else {
+            return Cow::Borrowed(cx.p);
+        };
+        let mut params = cx.p.to_vec();
+        for &(i, kind) in binds {
+            params[i] = match kind {
+                BindKind::Leaf | BindKind::Node => dt,
+                BindKind::Macro => cx.macro_dt,
+            };
+        }
+        Cow::Owned(params)
+    }
+
     /// Advances the model state `u` over `[t0, t1]` by one step; returns
     /// the right-hand-side calls it made.
     pub fn step(
@@ -152,12 +170,22 @@ impl<T: Scalar> SplitSpec<T> {
             .iter()
             .chain(&self.scalar_last)
             .flat_map(|leaf| &leaf.ops);
-        let starting: Vec<_> = scalar_ops.clone().filter(|op| op.starts()).collect();
+        let mut sampled = BTreeSet::new();
+        let starting: Vec<_> = scalar_ops
+            .filter(|op| !op.started().is_empty() && sampled.insert(op.name()))
+            .collect();
         let _start = (!starting.is_empty()).then(|| {
             let scope = StartScope::enter();
-            let _step = StepScope::enter(Some(StepSpan { start: t0, h: delta }), None);
+            let _step = StepScope::enter(
+                Some(StepSpan {
+                    start: t0,
+                    h: delta,
+                }),
+                None,
+            );
             for op in &starting {
-                op.start_step(&yn, cx.p, t0);
+                let p = self.scalar_params(op.name(), cx, delta);
+                op.start_step(&yn, &p, t0);
             }
             scope
         });
@@ -172,12 +200,16 @@ impl<T: Scalar> SplitSpec<T> {
             } else {
                 self.scalar.as_ref()
             };
-            // D178: the scalar operators whose averaged inputs the
-            // substeps sample.
+            let scalar_params: Vec<_> = stage_scalar
+                .iter()
+                .flat_map(|leaf| &leaf.ops)
+                .map(|op| self.scalar_params(op.name(), cx, dk))
+                .collect();
             let averaging: Vec<_> = stage_scalar
                 .iter()
                 .flat_map(|leaf| &leaf.ops)
-                .filter(|op| op.averages())
+                .zip(&scalar_params)
+                .filter(|(op, _)| !op.averaged().is_empty())
                 .collect();
             // R = slow(y*) + frozen, over the model state.
             {
@@ -275,11 +307,20 @@ impl<T: Scalar> SplitSpec<T> {
                         op.carry(&y, cx.p, tb);
                     }
                 }
-                // D178: the averaged inputs at the substep's end state.
+                // D178: the averaged inputs at the substep's end: the fast
+                // states as the substep left them, every other state at the
+                // stage's predictor (the slow-only and scalar states of `y`
+                // are still y^n; they are updated after the substeps). The
+                // planner refuses an averaged observed that reads a held,
+                // lagged or carried one, so nothing is held here.
                 if !averaging.is_empty() {
+                    let mut z = y.clone();
+                    for &j in &self.slow_only {
+                        z[j] = ystar[j];
+                    }
                     let _step = StepScope::enter(Some(span), None);
-                    for op in &averaging {
-                        op.accumulate(&y, cx.p, tb);
+                    for (op, p) in &averaging {
+                        op.accumulate(&z, p, tb);
                     }
                 }
             }
@@ -289,33 +330,18 @@ impl<T: Scalar> SplitSpec<T> {
             // with the time-averaged mass fluxes ru_m, rv_m, ww_m).
             if let Some(sc) = stage_scalar {
                 let avg = StepHolds::default();
-                if !averaging.is_empty() {
+                {
                     let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&avg));
-                    for op in &averaging {
+                    for op in &sc.ops {
                         op.average(mk);
                     }
                 }
                 let _scope = StageHoldScope::enter(avg);
-                // D181: its bind_dt parameters, at the stage's Δ_k.
-                let pbuf: Vec<f64>;
-                let p = if sc.binds.is_empty() {
-                    cx.p
-                } else {
-                    let mut buf = cx.p.to_vec();
-                    for &(i, kind) in &sc.binds {
-                        buf[i] = match kind {
-                            BindKind::Leaf | BindKind::Node => dk,
-                            BindKind::Macro => cx.macro_dt,
-                        };
-                    }
-                    pbuf = buf;
-                    &pbuf
-                };
                 let b = sc.bound(&ystar);
                 b.set_step(tk, dk);
                 let x = sc.gather(&ystar);
                 let mut rs = vec![T::zero(); x.len()];
-                b.rhs(&mut rs, &x, p, tk);
+                b.scalar_rhs(&mut rs, &x, scalar_params.iter().map(Cow::as_ref), tk);
                 calls += 1;
                 for (i, &j) in sc.dofs.iter().enumerate() {
                     r[j] += rs[i];

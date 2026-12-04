@@ -275,17 +275,18 @@ pub struct SplitExplicitNode {
     /// The scalar operators (D178): evaluated once per stage, after the
     /// substeps, at the stage's predictor.
     pub scalar: Vec<String>,
-    /// The observeds `average` names (D178).
+    /// The observeds `average` names (D178). The runtime checks that they
+    /// are exactly the scalar operators' averaged inputs.
     pub average: Vec<String>,
     /// The scalar operators evaluated in place of `scalar` on the step's
     /// last stage (D181).
     pub scalar_last: Vec<String>,
     /// The observeds `step_start` names (D181).
     pub step_start: Vec<String>,
-    /// The scalar and last-stage operators' `bind_dt` (D181), which the
-    /// planner gathers from their operator entries: set to the stage's
-    /// `Δ_k` when they are evaluated.
+    /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
+    /// The individual bindings from the planned scalar operators.
+    pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -328,7 +329,8 @@ struct SplitBody {
     scalar: Option<OperatorRefs>,
     /// The observeds the scalar operators take at their mean over the
     /// stage's substeps (D178). The planner turns them into the operators'
-    /// averaged inputs; the runtime reads those from the plan.
+    /// averaged inputs; the runtime reads those from the plan and checks
+    /// that they are these.
     #[serde(default)]
     average: Vec<String>,
     /// The operators evaluated in place of the scalar ones on the step's
@@ -339,9 +341,12 @@ struct SplitBody {
     /// (D181). The planner turns them into the operators' held inputs.
     #[serde(default)]
     step_start: Vec<String>,
-    /// The scalar operators' `bind_dt`, gathered by the planner (D181).
+    /// Default scalar bindings.
     #[serde(default)]
     bind_dt: Option<BTreeMap<String, String>>,
+    /// The individual bindings from the planned scalar operators.
+    #[serde(default)]
+    scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -564,6 +569,7 @@ impl Node {
                     scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
                     step_start: b.step_start,
                     bind_dt: b.bind_dt,
+                    scalar_bind_dt: b.scalar_bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(
