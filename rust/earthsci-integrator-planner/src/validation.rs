@@ -46,8 +46,10 @@ pub struct BandModelReport {
     pub accepted_by_spread: usize,
     /// How many entries agreed at two intermediate steps.
     pub accepted_by_intermediate_steps: usize,
-    /// How many residual entries required two larger coloured stencils.
+    /// How many residual entries were checked using larger coloured stencils.
     pub accepted_by_residual_steps: usize,
+    /// How many residual entries agreed at two isolated row-scaled steps.
+    pub accepted_by_residual_row_steps: usize,
     /// The largest acceptance ratio over the entries a fallback accepted
     /// (0 when there are none).
     pub worst_accepted_at_smaller_step: f64,
@@ -76,6 +78,7 @@ impl BandModelReport {
                 "one_sided_spread": self.accepted_by_spread,
                 "central_at_intermediate_steps": self.accepted_by_intermediate_steps,
                 "central_at_residual_steps": self.accepted_by_residual_steps,
+                "residual_row_steps": self.accepted_by_residual_row_steps,
             },
             "worst_accepted_at_smaller_step_over_tolerance": self.worst_accepted_at_smaller_step,
         })
@@ -167,9 +170,12 @@ fn usable_step(u: f64, h: f64) -> bool {
 /// large disagreement with the full-step central difference.
 const SPREAD_TOLERANCE_FACTOR: f64 = 10.0;
 
-/// Multiples of the full step to try below the row-scaled step. Limit the
+/// Multiples of the full step for the larger-step fallbacks. Limit the
 /// search to perturbations within about 0.62% of the column's sampling scale.
 const INTERMEDIATE_STEP_FACTORS: [f64; 5] = [4.0, 16.0, 64.0, 256.0, 1024.0];
+
+/// Steps below the row scale for an algebraic coefficient lost to rounding.
+const RESIDUAL_ROW_STEP_DIVISORS: [f64; 8] = [10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8];
 
 /// An algebraic residual's offset can dwarf the change the nominal step
 /// measures. A rounding allowance above 1% of the row signal is too large
@@ -399,6 +405,7 @@ pub(crate) fn band_model_with(
         // What each entry's smaller steps gave (central, forward, backward
         // per step), for the refusal message.
         let mut tried = vec![[[f64::NAN; 3]; SMALLER_STEPS.len()]; entries.len()];
+        let mut flat_at_smaller_steps = vec![[false; SMALLER_STEPS.len()]; entries.len()];
         let mut open: Vec<usize> = (0..entries.len()).collect();
         for (j, st) in smaller.iter().enumerate() {
             if open.is_empty() {
@@ -421,6 +428,7 @@ pub(crate) fn band_model_with(
                     ((f0[r] - fm[r]) / h, floor(f0[r], fm[r])),
                 ];
                 tried[i][j] = diffs.map(|(v, _)| v);
+                flat_at_smaller_steps[i][j] = fp[r] == f0[r] && fm[r] == f0[r];
                 let relative = 1e-6 * m[&r];
                 match diffs.iter().position(|(v, floor)| {
                     let d = (vb - v).abs();
@@ -457,34 +465,60 @@ pub(crate) fn band_model_with(
             let (p, mm) = fpm[&(r, c)];
             let full_resolved =
                 !under_resolved(1e3 * EPS * floor_scale(r, p, mm) / step[c], row_max);
+            // Require successive residual estimates to agree with the
+            // bands and each other at their resolved tolerances.
+            let agree = |prior: &mut Option<(f64, f64, f64)>, value: f64, floor: f64| {
+                let t = relative + floor;
+                let d = (value - vb).abs();
+                let current =
+                    (d.is_finite() && t.is_finite() && d <= t && !under_resolved(floor, row_max))
+                        .then_some((value, t, d));
+                let previous = std::mem::replace(prior, current);
+                let ((a, ta, da), (b, tb, db)) = (previous?, current?);
+                ((a - b).abs() <= ta.max(tb)).then_some((da / ta).max(db / tb))
+            };
             if let Some(steps) = residual_steps.as_ref().filter(|_| !full_resolved) {
-                let mut previous: Option<(f64, f64, f64)> = None;
-                for (st, pair) in steps.iter().zip(&mut larger_residual_pairs) {
-                    let current = pair
+                // Inactive branches give an exactly flat residual near the
+                // sample. A wider probe must resolve a slope on the row's
+                // scale. For an entirely zero row, require exact agreement
+                // through the largest configured perturbation.
+                let mut flat_residual = vb == 0.0
+                    && p.is_finite()
+                    && p == f0[r]
+                    && mm == f0[r]
+                    && flat_at_smaller_steps[i].into_iter().all(|flat| flat);
+                let mut previous = None;
+                for (j, (st, pair)) in steps.iter().zip(&mut larger_residual_pairs).enumerate() {
+                    let Some((p, m)) = pair
                         .get_or_insert_with(|| residual_pair(k, st, None))
                         .as_ref()
-                        .and_then(|(p, m)| {
-                            let h = st[c];
-                            let value = (p[r] - m[r]) / (2.0 * h);
-                            // Compare against the local rounding grain of
-                            // the residual with room for both endpoints.
-                            let floor = 4.0 * EPS * floor_scale(r, p[r], m[r]) / h;
-                            let t = relative + floor;
-                            let d = (value - vb).abs();
-                            (d.is_finite()
-                                && t.is_finite()
-                                && d <= t
-                                && !under_resolved(floor, row_max))
-                            .then_some((value, t, d))
-                        });
-                    if let (Some((a, ta, da)), Some((b, tb, db))) = (previous, current) {
-                        if (a - b).abs() <= ta.max(tb) {
-                            report.record_fallback((da / ta).max(db / tb));
-                            report.accepted_by_residual_steps += 1;
-                            continue 'entry;
-                        }
+                    else {
+                        previous = None;
+                        flat_residual = false;
+                        continue;
+                    };
+                    let h = st[c];
+                    let value = (p[r] - m[r]) / (2.0 * h);
+                    // Compare against the local rounding grain of the
+                    // residual with room for both endpoints.
+                    let floor = 4.0 * EPS * floor_scale(r, p[r], m[r]) / h;
+                    let t = relative + floor;
+                    flat_residual = flat_residual && p[r] == f0[r] && m[r] == f0[r];
+                    let flat_resolved = if row_max == 0.0 {
+                        j + 1 == steps.len()
+                    } else {
+                        !under_resolved(floor, row_max)
+                    };
+                    if flat_residual && t.is_finite() && flat_resolved {
+                        report.record_fallback(0.0);
+                        report.accepted_by_residual_steps += 1;
+                        continue 'entry;
                     }
-                    previous = current;
+                    if let Some(ratio) = agree(&mut previous, value, floor) {
+                        report.record_fallback(ratio);
+                        report.accepted_by_residual_steps += 1;
+                        continue 'entry;
+                    }
                 }
             }
 
@@ -515,20 +549,24 @@ pub(crate) fn band_model_with(
             };
             let mut up = u.to_vec();
             let mut um = u.to_vec();
-            let mut central_at = |h: f64| {
+            let mut single_column_pair = |h: f64| {
                 if !usable_step(u[c], h) {
                     return None;
                 }
                 up[c] = u[c] + h;
                 um[c] = u[c] - h;
-                let (Ok(fp), Ok(fm)) = (f(&up), f(&um)) else {
-                    return None;
-                };
-                let v = (fp[r] - fm[r]) / (2.0 * h);
-                let floor = 1e3 * EPS * floor_scale(r, fp[r], fm[r]) / h;
-                Some((v, floor))
+                Some((f(&up).ok()?[r], f(&um).ok()?[r]))
             };
-            let scaled = if h > step[c] { central_at(h) } else { None };
+            let central = |(p, m): (f64, f64), h: f64| {
+                let v = (p - m) / (2.0 * h);
+                let floor = 1e3 * EPS * floor_scale(r, p, m) / h;
+                (v, floor)
+            };
+            let scaled = if h > step[c] {
+                single_column_pair(h).map(|pair| central(pair, h))
+            } else {
+                None
+            };
             if let Some((v, floor)) = scaled {
                 let t = relative + floor;
                 let d = (vb - v).abs();
@@ -540,6 +578,37 @@ pub(crate) fn band_model_with(
                 }
             }
 
+            // In a residual, the row-scaled stencil can reach far beyond
+            // a clamp in a trace constituent. Try closer isolated probes
+            // where the response still rises above the rounding grain.
+            if !full_resolved && vb != 0.0 {
+                let mut previous = [None; 3];
+                for divisor in RESIDUAL_ROW_STEP_DIVISORS {
+                    let probe = (u[c] + h / divisor) - u[c];
+                    if probe <= step[c] {
+                        break;
+                    }
+                    let Some((p, m)) = single_column_pair(probe) else {
+                        previous = [None; 3];
+                        continue;
+                    };
+                    let diffs = [
+                        ((p - m) / (2.0 * probe), p, m),
+                        ((p - f0[r]) / probe, p, f0[r]),
+                        ((f0[r] - m) / probe, f0[r], m),
+                    ];
+                    for ((value, a, b), prior) in diffs.into_iter().zip(&mut previous) {
+                        let floor = 4.0 * EPS * floor_scale(r, a, b) / probe;
+                        if let Some(ratio) = agree(prior, value, floor) {
+                            check_other_columns(&mut report)?;
+                            report.record_fallback(ratio);
+                            report.accepted_by_residual_row_steps += 1;
+                            continue 'entry;
+                        }
+                    }
+                }
+            }
+
             let t = &tried[i];
             let v = ji(r, c);
             let ratio = ((vb - v).abs() / tau) / SPREAD_TOLERANCE_FACTOR;
@@ -548,6 +617,7 @@ pub(crate) fn band_model_with(
                 .map(|estimates| estimates[0])
                 .filter(|v| v.is_finite())
                 .fold((v, v), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let central_spread = max_central - min_central;
             // Each interval comes from a single perturbation size. Pooling
             // endpoints from different steps can hide differing local slopes.
             // A wide interval alone is also possible on a smooth row whose
@@ -555,7 +625,7 @@ pub(crate) fn band_model_with(
             if full_resolved
                 && tau.is_finite()
                 && ratio <= 1.0
-                && max_central - min_central > tau
+                && central_spread > tau
                 && !under_resolved((vb - v).abs(), row_max)
                 && t.iter().any(|&[_, forward, backward]| {
                     forward.is_finite()
@@ -570,17 +640,20 @@ pub(crate) fn band_model_with(
 
             // Intermediate steps can resolve cancellation while staying
             // closer to the sample. Require two consecutive estimates to
-            // match the band and each other at the original tolerance.
+            // match the band and each other at the original tolerance. Go
+            // past the row-scaled step only if the local estimates scatter.
+            let can_go_wider = central_spread.is_finite() && central_spread > tau;
             let mut previous: Option<f64> = None;
             for factor in INTERMEDIATE_STEP_FACTORS
                 .into_iter()
                 .filter(|_| full_resolved)
             {
                 let mid = (u[c] + factor * step[c]) - u[c];
-                if mid >= h {
+                if mid >= h && !can_go_wider {
                     break;
                 }
-                let current = central_at(mid)
+                let current = single_column_pair(mid)
+                    .map(|pair| central(pair, mid))
                     .map(|(v, _)| v)
                     .filter(|v| v.is_finite() && tau.is_finite() && (vb - v).abs() <= tau);
                 if let (Some(v), Some(p)) = (current, previous) {
@@ -599,7 +672,7 @@ pub(crate) fn band_model_with(
                 "cannot be checked against"
             };
             return Err(format!(
-                "J[{}, {}]: bands give {vb:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e}); the larger residual steps, intermediate steps and bounded one-sided spread also reject the band value",
+                "J[{}, {}]: bands give {vb:e}, central differences {v:e}, {comparison} the tolerance {tau:e}; the central, forward and backward differences gave no usable agreement at the step over 10 ({:e}, {:e}, {:e}), over 100 ({:e}, {:e}, {:e}) or at the row-scaled step ({:e}); the larger residual steps, isolated residual steps, intermediate steps and bounded one-sided spread also reject the band value",
                 names[r],
                 names[c],
                 t[0][0],
@@ -905,6 +978,32 @@ mod tests {
     }
 
     #[test]
+    fn two_intermediate_steps_resolve_cancellation_without_a_larger_row_step() {
+        // The hidden offset quantizes the flux without contributing to the
+        // row scale. The row's only column already sets the row-scaled step.
+        let slope = 0.047826917;
+        let f = |v: &[f64]| vec![(10_000.0 + slope * (v[0] - 1.0)) - 10_000.0];
+        let jb = sparse(&[((0, 0), slope)]);
+        let r = check(f, &[1.0], &jb).expect("larger steps resolve the cancelled flux");
+        assert_eq!(r.accepted_by_intermediate_steps, 1, "{r:?}");
+
+        let wrong = sparse(&[((0, 0), slope * (1.0 + 5e-6))]);
+        assert!(check(f, &[1.0], &wrong).is_err());
+    }
+
+    #[test]
+    fn intermediate_steps_do_not_override_agreeing_local_differences() {
+        let f = |v: &[f64]| {
+            let x = v[0] - 1.0;
+            vec![x + 100.0 * x.powi(3)]
+        };
+        // The 4x and 16x stencils are both close enough to the wrong
+        // coefficient. The nominal and smaller stencils agree on the slope.
+        let jb = sparse(&[((0, 0), 1.00000105)]);
+        assert!(check(f, &[1.0], &jb).is_err());
+    }
+
+    #[test]
     fn isolated_estimates_check_the_rest_of_the_colour() {
         let u = [1.0, 1.0, 100.0];
         let jb = sparse(&[((0, 0), 1.0), ((0, 2), 1.0)]);
@@ -934,6 +1033,65 @@ mod tests {
         assert_eq!(r.accepted_by_residual_steps, 1);
         let wrong = sparse(&[((0, 0), 100.0)]);
         assert!(check(f, &[1.0], &wrong).is_err());
+    }
+
+    #[test]
+    fn zero_residual_coefficient_agrees_before_a_branch_switch() {
+        let u = [1e-10, 1e-3];
+        let h = (u[0] + EPS.cbrt() * u[0]) - u[0];
+        let f = |v: &[f64]| {
+            let dx = v[0] - u[0];
+            let jump = if dx > 500.0 * h { 1e-10 } else { 0.0 };
+            vec![1.0 + (v[1] - u[1]) + jump, v[1]]
+        };
+        let jb = sparse(&[((0, 0), 0.0), ((0, 1), 1.0), ((1, 1), 1.0)]);
+        let r = check(f, &u, &jb).expect("the residual is flat near the sample");
+        assert_eq!(r.accepted_by_residual_steps, 1, "{r:?}");
+
+        // The same nominal and smaller stencils round to zero even for
+        // a nonzero derivative. A larger stencil must distinguish it.
+        let sloped = |v: &[f64]| {
+            let mut fv = f(v);
+            fv[0] += 0.05 * (v[0] - u[0]);
+            fv
+        };
+        assert!(check(sloped, &u, &jb).is_err());
+    }
+
+    #[test]
+    fn zero_residual_row_requires_exact_agreement_through_the_largest_step() {
+        let u = [1e-10];
+        let jb = sparse(&[((0, 0), 0.0)]);
+        let r = check(|_| vec![-1.0], &u, &jb).expect("every stencil sees a constant row");
+        assert_eq!(r.accepted_by_residual_steps, 1, "{r:?}");
+
+        // The nominal probes round to the sample. Only the largest probe
+        // sees the change, and its central difference is still zero.
+        let h = (u[0] + EPS.cbrt() * u[0]) - u[0];
+        let f = |v: &[f64]| {
+            let jump = if (v[0] - u[0]).abs() > 500.0 * h {
+                1e-8
+            } else {
+                0.0
+            };
+            vec![-1.0 + jump]
+        };
+        assert!(check(f, &u, &jb).is_err());
+    }
+
+    #[test]
+    fn row_scaled_residual_probes_resolve_a_clamped_trace_constituent() {
+        let u = [1e-19, 1.0, 1.0];
+        let f = |v: &[f64]| vec![v[1] + 2.0 * v[0].max(0.0), v[1], 0.0];
+        let band = |slope| sparse(&[((0, 0), slope), ((0, 1), 1.0), ((1, 1), 1.0)]);
+        let jb = band(2.0);
+        let r = check(f, &u, &jb).expect("the positive probes resolve the local slope");
+        assert_eq!(r.accepted_by_residual_row_steps, 1, "{r:?}");
+        assert!(check(f, &u, &band(2.001)).is_err());
+
+        let missing = |v: &[f64]| vec![f(v)[0] + 1e-7 * (v[2] - 1.0), v[1], 0.0];
+        let err = check(missing, &u, &jb).unwrap_err();
+        assert!(err.contains("the bands omit"), "{err}");
     }
 
     #[test]
