@@ -3,6 +3,7 @@
 //! the files `plan` of the run config on disk gives, byte for byte.
 
 use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::numeric;
 use earthsci_integrator_planner::{plan, plan_in_memory, Options};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,86 @@ fn a_split_operator_frozen_in_an_auto_leaf_needs_no_jacobian() {
         "split_explicit"
     );
     assert!(planned.documents["other"].jacobian.is_some());
+}
+
+#[test]
+fn frozen_and_rhs_only_operators_keep_recurrence_structure() {
+    let x = json!({"op":"index","args":["x","k"]});
+    let lag = json!({"op":"index","args":["sweep",{"op":"-","args":["k",1]}]});
+    let column = |expr| json!({"op":"faq","args":[],"output_idx":["k"],"ranges":{"k":{"from":"lev"}},"expr":expr});
+    let mut model = json!({
+        "esm":"1.3.0","metadata":{"name":"rhs-only-sweep"},
+        "solver":{"time_span":{"start":0,"end":1}},
+        "index_sets":{"lev":{"kind":"interval","size":4}},
+        "models":{
+            "Column":{
+                "variables":{
+                    "x":{"type":"unknown","shape":["lev"],"default":1.0},
+                    "sweep":{"type":"unknown","shape":["lev"]}
+                },
+                "equations":[
+                    {"lhs":"sweep","rhs":null},
+                    {"lhs":{"op":"D","args":["x"],"wrt":"t"},
+                     "rhs":column(json!({"op":"index","args":["sweep","k"]}))}
+                ]
+            },
+            "Other":{
+                "variables":{"y":{"type":"unknown","default":1.0}},
+                "equations":[{"lhs":{"op":"D","args":["y"],"wrt":"t"},"rhs":"y"}]
+            }
+        }
+    });
+    let mut rc = json!({
+        "esm_integrator":"0.1.0","model":"model.esm","axes":{"vertical":"lev"},
+        "operators":{
+            "phys":{"select":{"components":"Column"}},
+            "other":{"select":{"components":"Other"}}
+        },
+        "step":{"dt":0.1}
+    });
+    let split = json!({
+        "split_explicit":{"slow":"phys","fast":"other","alg":"WRF_RK3","substeps":2}
+    });
+    for (lag_coefficient, linear) in [(json!(0.5), true), (x.clone(), false)] {
+        model["models"]["Column"]["equations"][0]["rhs"] = column(json!({
+            "op":"ifelse","args":[{"op":"<=","args":["k",1]},x,
+                {"op":"+","args":[x,{"op":"*","args":[lag_coefficient,lag]}]}]
+        }));
+        for schedule in [
+            json!({"leaf":"other","alg":"ForwardEuler","dt":"step","frozen":["phys"]}),
+            split.clone(),
+            json!({"split_explicit":{
+                "slow":"other","fast":"phys","alg":"WRF_RK3","substeps":2,
+                "fast_alg":{"forward_backward":{"vertical":"explicit"}}
+            }}),
+        ] {
+            rc["schedule"] = schedule;
+            let p = plan_in_memory(
+                "sweep.run.json",
+                &serde_json::to_vec(&rc).unwrap(),
+                &serde_json::to_vec(&model).unwrap(),
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .unwrap();
+            assert!(p.documents["phys"].jacobian.is_none());
+            let st = &p.structures["phys"];
+            assert_eq!(st.linear_in_u, linear);
+            assert_eq!(st.column, Some(("lev".into(), 3, 3, vec![])));
+            assert!(!st.bands.is_empty());
+            assert!(st.bands.iter().all(|en| {
+                en.v == "Column.x" && en.band.coef == earthsci_ast::Expr::Integer(0)
+            }));
+            let dofs = p.dofs();
+            let x = dofs.dofs_of("Column.x").unwrap();
+            let points = numeric::pattern(&dofs, &st.bands, &st.operators).unwrap();
+            for row in x.clone() {
+                for col in x.start..=row {
+                    assert!(points.contains_key(&(row, col)), "missing ({row}, {col})");
+                }
+            }
+        }
+    }
 }
 
 #[test]

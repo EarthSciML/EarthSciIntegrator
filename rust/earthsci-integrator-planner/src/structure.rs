@@ -54,8 +54,9 @@ pub struct Structure {
     pub class: String,
     pub linear_in_u: bool,
     pub depends_on_t: bool,
-    /// The band list, in EarthSciASTDiff's order; band `k` (1-based) is the
-    /// field `J_k` of the Jacobian document.
+    /// The band list, in EarthSciASTDiff's order. Full Jacobians map band
+    /// `k` (1-based) to field `J_k`. Operators without a Jacobian document
+    /// carry placeholder coefficients for structural use.
     pub bands: Vec<JacEntry>,
     /// Executable subset for a split solve, in the full list's order.
     pub split_bands: Option<Vec<JacEntry>>,
@@ -77,11 +78,7 @@ pub struct Structure {
 
 /// One band as `serialize_band` writes it, without `coef` (§5.4).
 pub fn band_json(en: &JacEntry) -> Value {
-    let mut b = earthsci_astdiff::serialize_band(en);
-    if let Some(m) = b.as_object_mut() {
-        m.remove("coef");
-    }
-    b
+    earthsci_astdiff::serialize_structure_band(&en.clone().into())
 }
 
 /// Whether any of `names` is `t`.
@@ -191,6 +188,14 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
         }
         _ => n.to_string(),
     }
+}
+
+/// Whether an expression reads no state or state-dependent observed.
+/// A named intermediate counts as its observed.
+pub(crate) fn state_independent(expr: &Expr, state_dependent: &BTreeSet<String>) -> bool {
+    earthsci_ast::free_variables(expr)
+        .iter()
+        .all(|n| !state_dependent.contains(&intermediate_observed(n)))
 }
 
 /// Let EarthSciASTDiff lay out the cells and walk the ordinary bands. A
@@ -311,15 +316,9 @@ fn structure_from(
         (class, None)
     };
     let class = class.to_string();
-
-    // linear_in_u: no coefficient reads a state, or an observed whose
-    // definition reads one, transitively (`state_dependent`).
-    // A named intermediate counts as the observed it stands for.
-    let linear_in_u = bands.iter().all(|en| {
-        earthsci_ast::free_variables(&en.band.coef)
-            .iter()
-            .all(|n| !state_dependent.contains(&intermediate_observed(n)))
-    });
+    let linear_in_u = bands
+        .iter()
+        .all(|en| state_independent(&en.band.coef, state_dependent));
 
     // depends_on_t: `t` in a state equation of the document (the operator's
     // terms) or in the definition of an observed it keeps.

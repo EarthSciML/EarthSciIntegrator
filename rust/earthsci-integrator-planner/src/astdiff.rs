@@ -10,7 +10,7 @@ use crate::locality::{BandEntry, BandFailure, BandSource, BandSourceError, RowId
 use crate::model::ModelInfo;
 use crate::terms::Term;
 use earthsci_ast::{Expr, ExpressionNode, FlattenedSystem};
-use earthsci_astdiff::{BandError, JacEntry, RIdx, StructureEntry, SysView, Wrt};
+use earthsci_astdiff::{Band, BandError, JacEntry, RIdx, StructureEntry, SysView, Wrt};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -78,10 +78,90 @@ pub fn time_bands(sv: &SysView) -> Result<Vec<JacEntry>, BandError> {
 }
 
 /// The state Jacobian's structure-only entries of the view `sv`
-/// (`jacobian_structure_view`, `wrt = states`; esm-jacobian-spec §2.1):
-/// the pattern pass 2 reads (§5.2.2), without coefficients.
+/// (`jacobian_structure_view`, `wrt = states`; esm-jacobian-spec §2.1).
 pub fn structure(sv: &SysView) -> Result<Vec<StructureEntry>, BandError> {
     earthsci_astdiff::jacobian_structure_view(sv, Wrt::States, None)
+}
+
+/// A structure-only entry for the classifiers that take a `JacEntry`.
+pub(crate) fn pattern_entry(en: StructureEntry) -> JacEntry {
+    JacEntry {
+        u: en.u,
+        v: en.v,
+        band: Band {
+            rows: en.band.rows,
+            ridx: en.band.ridx,
+            cidx: en.band.cidx,
+            contracted: en.band.contracted,
+            guard: en.band.guard,
+            join: en.band.join,
+            coef: Expr::Integer(0),
+        },
+    }
+}
+
+/// Linearity from local derivatives, before composing recurrence transfers.
+/// A path through a recurrence can depend on the state if any coefficient
+/// on it (including the recurrence's own lag coefficient) does. This is
+/// conservative across regions and cancellations.
+pub(crate) fn pattern_linearity(
+    sv: &SysView,
+    held: &BTreeSet<String>,
+    state_dependent: &BTreeSet<String>,
+) -> Result<bool, BandError> {
+    let ext = earthsci_astdiff::extended_bands(sv, Wrt::States, None, None)?;
+    let mut recurrence_rows: HashMap<&str, Vec<&JacEntry>> = ext
+        .recurrences
+        .iter()
+        .map(|r| (r.name.as_str(), Vec::new()))
+        .collect();
+    for en in &ext.rec_rows {
+        recurrence_rows
+            .get_mut(en.u.as_str())
+            .expect("recurrence row")
+            .push(en);
+    }
+    let linear = |en: &JacEntry| {
+        // Composition can substitute index expressions into a coefficient
+        // or fold a guard into it.
+        let band = &en.band;
+        std::iter::once(&band.coef)
+            .chain(&band.cidx)
+            .chain(&band.guard)
+            .all(|expr| crate::structure::state_independent(expr, state_dependent))
+    };
+    let mut memo = HashMap::new();
+    Ok(ext.rows.iter().all(|en| {
+        recurrence_linearity(&en.v, &recurrence_rows, held, &linear, &mut memo)
+            .is_none_or(|inner| inner && linear(en))
+    }))
+}
+
+/// `None` means this column has no path to an unheld state. The extended
+/// system rejects cycles between distinct recurrences. The self bands
+/// describe the transfer and matter only when a path reaches a state.
+fn recurrence_linearity<'a>(
+    column: &'a str,
+    recurrence_rows: &HashMap<&'a str, Vec<&'a JacEntry>>,
+    held: &BTreeSet<String>,
+    linear: &impl Fn(&JacEntry) -> bool,
+    memo: &mut HashMap<&'a str, Option<bool>>,
+) -> Option<bool> {
+    let Some(rows) = recurrence_rows.get(column) else {
+        return (!held.contains(column)).then_some(true);
+    };
+    if let Some(&result) = memo.get(column) {
+        return result;
+    }
+    let paths = rows.iter().filter(|en| en.v != column).filter_map(|en| {
+        recurrence_linearity(&en.v, recurrence_rows, held, linear, memo)
+            .map(|inner| inner && linear(en))
+    });
+    let result = paths.reduce(|a, b| a && b).map(|paths_linear| {
+        paths_linear && rows.iter().filter(|en| en.v == column).all(|en| linear(en))
+    });
+    memo.insert(column, result);
+    result
 }
 
 fn row_idx(ridx: &[RIdx]) -> Vec<RowIdx> {

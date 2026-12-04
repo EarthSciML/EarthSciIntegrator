@@ -43,8 +43,7 @@ pub struct Options {
 pub struct Documents {
     /// `<op>.rhs.esm`'s bytes.
     pub rhs: Vec<u8>,
-    /// `<op>.jacobian.esm`'s bytes; `None` for an operator the schedule runs
-    /// only frozen (D151).
+    /// The Jacobian document's bytes, when the schedule requires one.
     pub jacobian: Option<Vec<u8>>,
     pub jacobian_kind: &'static str,
     /// `<op>.time_derivative.esm`'s bytes, when §6.7 emits one.
@@ -641,10 +640,10 @@ fn plan_read(
     let mut rhs_docs = BTreeMap::new();
     let mut held_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
-    let mut rhs_flats = BTreeMap::new();
+    let mut rhs_sum = sumcheck::RhsSum::new(&info);
     let mut jac_docs = BTreeMap::new();
     let mut structures = BTreeMap::new();
-    let state_dependent = info.state_dependent();
+    let model_state_dependent = info.state_dependent();
     for (name, op) in &ops {
         if op.is_algebraic() {
             continue;
@@ -669,11 +668,38 @@ fn plan_read(
         let sv = view
             .sysview()
             .map_err(|e| band_model_failed(astdiff::astdiff_message(e)))?;
-        let band_list = match astdiff::bands(&sv) {
-            Ok(mut b) => {
-                b.retain(|e| !held_set.contains(&e.v));
-                b
+        let usage = rc
+            .at("/schedule")
+            .and_then(|n| schedule::jacobian_use(n, name));
+        let frozen = frozen_only.contains(name);
+        let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
+        let held_dependent;
+        let state_dependent = if held_set.is_empty() {
+            &model_state_dependent
+        } else {
+            held_dependent = oinfo.state_dependent();
+            &held_dependent
+        };
+        let read_bands = || {
+            if frozen || usage.is_some_and(|u| u.rhs_only(false)) {
+                let pattern = astdiff::structure(&sv)?
+                    .into_iter()
+                    .filter(|en| !held_set.contains(&en.v))
+                    .map(astdiff::pattern_entry)
+                    .collect::<Vec<_>>();
+                // A structural self-coupling can cancel. In that case the
+                // exact bands decide whether an implicit split needs a solve.
+                if frozen || usage.is_some_and(|u| u.rhs_only(pattern.iter().any(own_column))) {
+                    let linear = astdiff::pattern_linearity(&sv, &held_set, state_dependent)?;
+                    return Ok((pattern, Some(linear)));
+                }
             }
+            let mut entries = astdiff::bands(&sv)?;
+            entries.retain(|en| !held_set.contains(&en.v));
+            Ok((entries, None))
+        };
+        let (band_list, pattern_linearity) = match read_bands() {
+            Ok(b) => b,
             Err(e) => {
                 // Pass 2 read the terms' structure only, which takes no
                 // derivative; a term whose derivative fails is reported
@@ -699,15 +725,16 @@ fn plan_read(
         // `structure::structure` reads for its block decision. A wider one
         // means the two modes disagree. The column bandwidth and the
         // footprint read the terms' structure-only bands themselves (§5.4).
-        let full: Vec<BandEntry> = band_list.iter().map(astdiff::band_entry).collect();
-        let full = locality::classify(&full, &info.array_shapes, &info.index_sets, &axes);
-        if locality::operator_locality([&op.locality, &full], &axes) != op.locality {
-            return Err(internal(format!(
-                "operator {name}: its full band list implies locality {full:?}, wider than {:?} from its terms' structure-only entries (spec/plan.md §5.2.2: the full mode's points are a subset of the structure-only mode's)",
-                op.locality
-            )));
+        if pattern_linearity.is_none() {
+            let full: Vec<BandEntry> = band_list.iter().map(astdiff::band_entry).collect();
+            let full = locality::classify(&full, &info.array_shapes, &info.index_sets, &axes);
+            if locality::operator_locality([&op.locality, &full], &axes) != op.locality {
+                return Err(internal(format!(
+                    "operator {name}: its full band list implies locality {full:?}, wider than {:?} from its terms' structure-only entries (spec/plan.md §5.2.2: the full mode's points are a subset of the structure-only mode's)",
+                    op.locality
+                )));
+            }
         }
-        let held_dependent;
         let mut st = structure::structure(
             oinfo,
             &axes,
@@ -717,20 +744,14 @@ fn plan_read(
             &sv,
             band_list,
             view.flat.operators(),
-            if held_set.is_empty() {
-                &state_dependent
-            } else {
-                held_dependent = oinfo.state_dependent();
-                &held_dependent
-            },
+            state_dependent,
         )?;
+        if let Some(linear) = pattern_linearity {
+            st.linear_in_u = linear;
+        }
         trace(&format!("operator {name}: bands and structure"));
-        let usage = rc
-            .at("/schedule")
-            .and_then(|n| schedule::jacobian_use(n, name));
-        let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
         let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
-        if !frozen_only.contains(name) && !rhs_only {
+        if !frozen && !rhs_only {
             if usage == Some(schedule::JacobianUse::ImplicitSplit)
                 && st.bands.iter().any(|b| !own_column(b))
             {
@@ -741,6 +762,12 @@ fn plan_read(
                 derived::jacobian_document(&sv, st.jacobian_bands())?,
             );
             trace(&format!("operator {name}: jacobian document"));
+        } else {
+            // An implicit split whose self-coupling canceled may have used
+            // exact bands to decide. Keep its pattern without the coefficients.
+            for en in &mut st.bands {
+                en.band.coef = earthsci_ast::Expr::Integer(0);
+            }
         }
         if let Some(h) = held.get(name) {
             held_docs.insert(name.clone(), held_values_document(&info, name, h));
@@ -760,10 +787,15 @@ fn plan_read(
             }
         }
         rhs_docs.insert(name.clone(), doc);
-        // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
-        rhs_flats.insert(name.clone(), view.flat);
+        // Compare while the flattened document is available. Defer a
+        // refusal to pass 8 to preserve the order in §4.
+        rhs_sum = rhs_sum.and_then(|mut sum| {
+            sum.add(name, &view.flat, &held)?;
+            Ok(sum)
+        });
         structures.insert(name.clone(), st);
     }
+    let rhs_sum = rhs_sum.and_then(sumcheck::RhsSum::finish);
 
     // §7.1–§7.6 checks.
     if rc.at("/schedule").and_then(Value::as_str) == Some("auto")
@@ -878,7 +910,7 @@ fn plan_read(
             &sv,
             band_list,
             view.flat.operators(),
-            &state_dependent,
+            &model_state_dependent,
         )?;
         jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
         // §6.5: the frozen documents.
@@ -1317,11 +1349,8 @@ fn plan_read(
     // Pass 8: validation. `rhs_sum` is structural: it builds and evaluates
     // nothing (§8.1, D91).
     let mut report = Map::new();
-    let views: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
-        rhs_flats.iter().map(|(o, f)| (o.as_str(), f)).collect();
     trace("rhs_sum");
-    let summands = sumcheck::rhs_sum(&info, &views, &held)
-        .map_err(|m| refuse(codes::VALIDATION_RHS_SUM_FAILED, "/model", m))?;
+    let summands = rhs_sum.map_err(|m| refuse(codes::VALIDATION_RHS_SUM_FAILED, "/model", m))?;
     report.insert("rhs_sum".into(), json!({"summands": summands}));
     planned
         .validation
