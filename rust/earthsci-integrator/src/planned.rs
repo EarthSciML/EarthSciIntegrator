@@ -2587,8 +2587,6 @@ fn initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64
         .collect()
 }
 
-/// The sizes of a derived document's index sets (spec/plan.md §6.1: every
-/// one an interval).
 /// Add the program's data slots to the timeline, checking their planned shapes.
 fn register_forcing_slots(
     prog: &RhsProgram,
@@ -2622,6 +2620,8 @@ fn register_forcing_slots(
     Ok(())
 }
 
+/// The sizes of a derived document's index sets (spec/plan.md §6.1: every
+/// one an interval).
 fn index_set_sizes(src: PlanFiles<'_>, rel: &str) -> Result<BTreeMap<String, usize>, String> {
     let doc = src.json(rel)?;
     Ok(doc["index_sets"]
