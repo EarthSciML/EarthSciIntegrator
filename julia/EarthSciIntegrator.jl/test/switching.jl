@@ -220,10 +220,14 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             e["args"][3] = Dict{String, Any}("op" => "-", "args" => Any[e["args"][3], Dict{String, Any}("op" => "*", "args" => Any[2, kx])])
             doc["models"]["M"]["variables"]["k"] = Dict{String, Any}("type" => "parameter", "units" => "1/s", "default" => 1.0e-4)
             out = _switch_plan(case, "Rodas4", rc -> (rc["model_json"] = doc))
-            pp = SW.plan_problem(out)
+            pp = SW.plan_problem(out; threads = 2)
             N = pp.prob.N
             js = SW.layout_dofs(pp, ["M.x"])
             op = only(values(Dict(pp.prob.operators)))
+            expected_threads = applicable(SW.EarthSciAST.rhs_workspace, op.rhs.prog, 2) ? min(2, Threads.nthreads()) : 1
+            @test op.sw.rhs.d.threads == op.rhs.threads == expected_threads
+            @test op.sw.jac.d.threads == op.sw.time.d.threads == 1
+            @test op.sw.g.threads == 1
             k, c = 1.0e-4, (0.0, 0.0, 1.0e-4, 0.0)
             # x = 0, below every threshold: g < 0.
             u = zeros(N)

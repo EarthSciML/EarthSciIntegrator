@@ -36,6 +36,31 @@
 # with h/2 and h/6 formed as `h / 2` and `h / 6` (OrdinaryDiffEq's `dto2`,
 # `dto6`). The adjoint's transposed solves are (M⁻ᵀb)·σ.
 
+struct BlockRosenbrockWorkspace
+    jacobian::Vector{Float64}
+    iteration_matrix::Vector{Float64}
+    permutation::Vector{Int}
+    inverse_pivots::Vector{Float64}
+    ft::Vector{Float64}
+    f0::Vector{Float64}
+    f1::Vector{Float64}
+    stage::Vector{Float64}
+    k1::Vector{Float64}
+    k2::Vector{Float64}
+    error::Vector{Float64}
+end
+
+# A forward block solve owns its workspace until the leaf returns. Tangent
+# and adjoint stage reconstruction uses independent arrays of its scalar type.
+stage_buffer(::Nothing, field, ::Type{T}, n) where {T} = Vector{T}(undef, n)
+stage_buffer(ws::BlockRosenbrockWorkspace, field, ::Type{Float64}, n) = resize!(getproperty(ws, field), n)
+# Without Float64 scratch, multiplication may promote the solve's element type.
+scale_stage(x, σ, ::Nothing) = x .* σ
+scale_stage(x, σ, ::BlockRosenbrockWorkspace) = (x .*= σ)
+stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
+stage_solve!(F::BlockLU, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
+
+
 """A Rosenbrock method: the transformed form or Rosenbrock23's ode23s form."""
 struct RosenbrockMethod <: AbstractMethod
     tab::Tableau
@@ -51,14 +76,17 @@ struct RosenbrockMethod <: AbstractMethod
     c32::Float64
     reuse_f::Vector{Bool}        # stage i reuses stage i-1's f value
     uses_ft::Bool                # some dᵢ ≠ 0
+    workspaces::ForwardWorkspacePool{BlockRosenbrockWorkspace}
 end
 
-function RosenbrockMethod(tab::Tableau)
+new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 8)...)
+
+function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockRosenbrockWorkspace}())
     if tab.form === :rosenbrock23
         d = something(tab.d)::Float64
         return RosenbrockMethod(
             tab, :rosenbrock23, 2, zeros(0, 0), zeros(0, 0), Float64[], Float64[],
-            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0
+            [0.0, 0.5], [d], d, something(tab.c32), [false, false], d != 0, workspaces
         )
     end
     A, C, b, c = something(tab.A), something(tab.C), something(tab.b), something(tab.c)
@@ -68,7 +96,7 @@ function RosenbrockMethod(tab::Tableau)
     reuse = [i > 2 && c[i] == c[i - 1] && all(j -> A[i, j] == A[i - 1, j], 1:(i - 1)) for i in 1:s]
     return RosenbrockMethod(
         tab, :transformed, s, A, C, b, bt, c, d, something(tab.gamma), NaN, reuse,
-        any(!iszero, d)
+        any(!iszero, d), workspaces
     )
 end
 
@@ -82,10 +110,10 @@ end
 end
 
 """The context a Rosenbrock step needs: the leaf's operators, linear solver, and whether f_t is formed."""
-struct RosenbrockContext{O}
+struct RosenbrockContext{O, S <: Structure}
     ops::O
     ls::LinsolveSpec
-    structure::Structure
+    structure::S
     depends_on_t::Bool
     check_stages::Vector{Int}    # DOFs whose stage values must be ≥ 0 (domain.check_stages), else empty
     mass::Union{Nothing, BitVector} # an index-1 DAE's algebraic rows (spec/methods.md §14.2), else nothing
@@ -101,17 +129,29 @@ forms_ft(m::RosenbrockMethod, ctx::RosenbrockContext) = m.uses_ft && ctx.depends
 J(uₙ) and f_t(uₙ) at `(u, p, t)` and the factors of Ŵ (spec/methods.md §4.2).
 `ft` is `nothing` when it is not formed.
 """
-function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h)
+function rosenbrock_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
     N = length(u)
-    J = jacobian_storage(ctx.ls, ctx.structure, T, N)
+    J = if workspace === nothing
+        jacobian_storage(ctx.ls, ctx.structure, T, N)
+    else
+        s = ctx.structure::BlockDiagonalStructure
+        # Operators add their entries into J. Clear even after a rejected or singular step.
+        BlockJacobian(s.ncells, s.n, fill!(resize!(workspace.jacobian, s.ncells * s.n^2), zero(T)))
+    end
     jac!(ctx.ops, J, u, p, t)
     ft = nothing
     if forms_ft(m, ctx)
-        ft = zeros(T, N)
+        ft = fill!(stage_buffer(workspace, :ft, T, N), zero(T))
         ft!(ctx.ops, ft, u, p, t)
     end
-    F = factor_W(J, m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma), ctx.ls; mass = ctx.mass)
+    α = m.form === :rosenbrock23 ? inv(h * m.d[1]) : inv(h * m.gamma)
+    F = if workspace === nothing
+        factor_W(J, α, ctx.ls; mass = ctx.mass)
+    else
+        W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
+        lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots)
+    end
     return J, ft, F
 end
 
@@ -126,30 +166,42 @@ number of f evaluations, and whether W was singular or a stage state violated
 `domain.check_stages`. For Rosenbrock23 `k1` is a valid stored f(uₙ) (first
 same as last, evaluated at `tk1`) or `nothing`.
 """
-function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t)
+function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1 = nothing; tk1 = t, workspace = nothing)
     T = promote_type(eltype(u), eltype(p))
-    J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h)
+    J, ft, F = rosenbrock_linearization(m, ctx, u, p, t, h, workspace)
     N = length(u)
     nf = 0
     if !issuccess_lu(F)
         return (; singular = true, violation = false, nf, J, ft, F, U = nothing, fv = nothing, k = nothing, u1 = nothing)
     end
-    feval(x, τ) = (out = zeros(T, N); rhs!(ctx.ops, out, x, p, τ); out)
     violation = false
     if m.form === :rosenbrock23
         dtγ = h * m.d[1]
         σ = inv(dtγ)
-        f0 = k1 === nothing ? (nf += 1; feval(u, tk1)) : k1
-        r1 = copy(f0)
+        f0 = if k1 === nothing
+            out = fill!(stage_buffer(workspace, :f0, T, N), zero(T))
+            rhs!(ctx.ops, out, u, p, tk1)
+            nf += 1
+            out
+        else
+            k1
+        end
+        r1 = workspace === nothing ? copy(f0) : copyto!(stage_buffer(workspace, :k1, T, N), f0)
         ft === nothing || _addto!(r1, dtγ, ft)
-        kk1 = lu_solve(F, r1) .* σ
-        U2 = convert(Vector{T}, copy(u))
+        kk1 = scale_stage(stage_solve!(F, r1, workspace), σ, workspace)
+        U2 = copyto!(stage_buffer(workspace, :stage, T, N), u)
         _addto!(U2, h / 2, kk1)
         violation |= _stage_violation(ctx, u) || _stage_violation(ctx, U2)
-        f1 = feval(U2, t + h / 2)
+        f1 = fill!(stage_buffer(workspace, :f1, T, N), zero(T))
+        rhs!(ctx.ops, f1, U2, p, t + h / 2)
         nf += 1
-        r2 = f1 .- kk1
-        kk2 = lu_solve(F, r2)
+        r2 = if workspace === nothing
+            f1 .- kk1
+        else
+            dest = stage_buffer(workspace, :k2, T, N)
+            @. dest = f1 - kk1
+        end
+        kk2 = stage_solve!(F, r2, workspace)
         @inbounds for j in eachindex(kk2)
             kk2[j] = kk2[j] * σ + kk1[j]
         end
@@ -175,7 +227,8 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
         if m.reuse_f[i]
             fv[i] = fv[i - 1]
         else
-            fv[i] = feval(Ui, t + m.c[i] * h)
+            fv[i] = zeros(T, N)
+            rhs!(ctx.ops, fv[i], Ui, p, t + m.c[i] * h)
             nf += 1
         end
         r = copy(fv[i])
@@ -199,6 +252,27 @@ function rosenbrock_stages(m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t,
     return (; singular = false, violation, nf, J, ft, F, U, fv, k, u1)
 end
 
+# Dispatch on the stage data before doing the per-element error arithmetic.
+function rosenbrock23_error_norm(m, st, f2, u, h, tol, workspace)
+    kk1, kk2 = st.k
+    f0, f1 = st.fv
+    c32 = m.c32
+    r3 = stage_buffer(workspace, :error, eltype(f2), length(f2))
+    @inbounds for j in eachindex(r3)
+        r3[j] = (f2[j] - c32 * (kk2[j] - f1[j])) - 2 * (kk1[j] - f0[j])
+    end
+    # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
+    # second order when f depends on t (spec/methods.md §4.3, D62).
+    st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
+    kk3 = scale_stage(stage_solve!(st.F, r3, workspace), inv(h * m.d[1]), workspace)
+    dto6 = h / 6
+    e = workspace === nothing ? similar(f2) : kk3
+    @inbounds for j in eachindex(e)
+        e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
+    end
+    return estimate_norm(e, u, st.u1, tol)
+end
+
 """
     rosenbrock_step(m, ctx, u, p, t, h, k1, adaptive, tol; tk1, estimate = adaptive) -> StepResult
 
@@ -207,9 +281,9 @@ and the unchanged state; the caller distinguishes it by `singular`.
 """
 function rosenbrock_step(
         m::RosenbrockMethod, ctx::RosenbrockContext, u, p, t, h, k1, adaptive::Bool, tol; tk1 = t,
-        ψ = nothing, estimate::Bool = adaptive
+        ψ = nothing, estimate::Bool = adaptive, workspace = nothing
     )
-    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1)
+    st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace)
     if st.singular
         return StepResult(u, 2.0, nothing, st.nf, true, false)
     end
@@ -224,25 +298,7 @@ function rosenbrock_step(
         rhs!(ctx.ops, f2, u1, p, t + h)
         nf += 1
         fsal = f2
-        if estimate
-            kk1, kk2 = st.k
-            f0, f1 = st.fv
-            c32 = m.c32
-            r3 = similar(f2)
-            @inbounds for j in eachindex(r3)
-                r3[j] = (f2[j] - c32 * (kk2[j] - f1[j])) - 2 * (kk1[j] - f0[j])
-            end
-            # h d f_t keeps the estimate third order; OrdinaryDiffEq adds h f_t, which makes it
-            # second order when f depends on t (spec/methods.md §4.3, D62).
-            st.ft === nothing || _addto!(r3, h * m.d[1], st.ft)
-            kk3 = lu_solve(st.F, r3) .* inv(h * m.d[1])
-            dto6 = h / 6
-            e = similar(f2)
-            @inbounds for j in eachindex(e)
-                e[j] = dto6 * ((kk1[j] - 2 * kk2[j]) + kk3[j])
-            end
-            E = estimate_norm(e, u, u1, tol)
-        end
+        estimate && (E = rosenbrock23_error_norm(m, st, f2, u, h, tol, workspace))
     elseif estimate
         m.tab.error_estimate === :embedded ||
             throw(ConfigError("method $(m.tab.name) has no error estimate; give the leaf a dt (D52)"))

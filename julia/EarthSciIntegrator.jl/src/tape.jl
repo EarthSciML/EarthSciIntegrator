@@ -229,3 +229,31 @@ end
 Checkpoint(index, t, u, controllers, units, p) = Checkpoint(index, t, u, controllers, units, p, Dict{String, Vector{Any}}())
 Checkpoint(index, t, u, controllers, units) = Checkpoint(index, t, u, controllers, units, nothing)
 Checkpoint(index, t, u, controllers) = Checkpoint(index, t, u, controllers, Dict{String, Any}())
+
+"""Indexed process-local checkpoints in a temporary file; only offsets stay in memory."""
+struct FileCheckpoints <: AbstractVector{Checkpoint}
+    path::String
+    offsets::Vector{Int64}
+end
+Base.size(c::FileCheckpoints) = (length(c.offsets),)
+Base.IndexStyle(::Type{FileCheckpoints}) = IndexLinear()
+function Base.getindex(c::FileCheckpoints, i::Int)
+    pos = c.offsets[i]
+    return open(c.path, "r") do io
+        seek(io, pos)
+        deserialize(io)::Checkpoint
+    end
+end
+
+save_checkpoint!(checkpoints, ::Nothing, cp) = push!(checkpoints, cp)
+function save_checkpoint!(checkpoints::FileCheckpoints, io::IO, cp)
+    # Serialize first so a single write reports how much of the record reached the stream.
+    buffer = IOBuffer()
+    serialize(buffer, cp)
+    record = take!(buffer)
+    pos = position(io)
+    written = write(io, record)
+    written == length(record) || error("short write to checkpoint file $(checkpoints.path): wrote $written of $(length(record)) bytes")
+    flush(io)
+    return push!(checkpoints.offsets, pos)
+end

@@ -51,7 +51,7 @@ function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
 end
 
 """A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""
-struct LaneWork{W}
+mutable struct LaneWork{W}
     ws::W
     u::Vector{Float64}
     aux::Vector{Float64}
@@ -59,12 +59,16 @@ struct LaneWork{W}
     P::Vector{Float64}
     cells::Matrix{Int32}
     ts::Vector{Float64}
+    # The last single-time batch evaluated by this workspace (§7).
+    inputs::Union{Nothing, EarthSciAST.LaneInputs}
+    input_epoch::Union{Nothing, UInt64}
+    input_cells::Vector{Int}
 end
 
 function LaneWork(lp, nu::Int, na::Int, np::Int, L::Int)
     return LaneWork(
         EarthSciAST.rhs_workspace(lp), zeros(nu * L), zeros(na * L), zeros(nu * L), zeros(np),
-        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L)
+        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L), nothing, nothing, Int[]
     )
 end
 
@@ -212,9 +216,27 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             w.P[j] = p[d.pidx[j]]
         end
         fs = with_array_inputs(d.array_inputs, lane_forcing(d, F, t), p)
-        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), fs, w.cells, nb)
+        epoch = EarthSciAST.forcing_epoch(fs)
+        inputs = w.inputs
+        if isnothing(inputs)
+            inputs = w.inputs = EarthSciAST.lane_inputs(d.lp, L)
+        end
+        batch = @view cells[(at + 1):(at + nb)]
+        if w.input_epoch != epoch || w.input_cells != batch
+            w.input_epoch = nothing
+            EarthSciAST.gather_lane_inputs!(inputs, d.lp, w.P, Float64(t), fs, w.cells, nb)
+            copyto!(resize!(w.input_cells, nb), batch)
+            w.input_epoch = epoch
+        else
+            # LaneInputs uses this set to prime any reads outside its slices.
+            inputs.fs[] = fs
+        end
+        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
         return g(w.du, L)
     finally
+        # Reuse the slices without keeping full forcing buffers alive in the pool.
+        inputs = w.inputs
+        inputs === nothing || (inputs.fs[] = nothing)
         _release(d, w)
     end
 end
@@ -1044,7 +1066,8 @@ function scoped_forward(
     # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
     nnmask = falses(n * nc)
     nnmask[leaf.nonnegative] .= true
-    results = Any[nothing for _ in units]
+    # Each executor writes its own slot. The merge runs after every executor joins.
+    results = Vector{Union{UnitFailure, Tuple{LeafOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
     # Under `cell` with lane programs, each executor runs a lane pool of
@@ -1088,7 +1111,8 @@ function scoped_forward(
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
             # step attempt adds, in attempt order (§6.2).
-            cr = ul.tol === nothing ? nothing : ul.tol.cells
+            # Unit leaves have heterogeneous operator types, but a cell signal always has this layout.
+            cr = (ul.tol === nothing ? nothing : ul.tol.cells)::Union{Nothing, CellRatios}
             if cr !== nothing
                 for (kk, c) in enumerate(cells)
                     cr.acc[kk] = s.signal[c]

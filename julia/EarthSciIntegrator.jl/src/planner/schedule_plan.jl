@@ -483,7 +483,8 @@ function check_schedule(ctx, root::SNode)
             "unsupported_map_adjoint", nptr(n),
             "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)"
         )
-        n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit arrives at M7")
+        # D175: only the Rust runtime runs split_explicit so far.
+        n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit runs only in the Rust runtime so far (D175, spec/methods.md §17)")
         # §0.1, D97: column lane pools are specified but not yet implemented
         # (spec/partitioning.md §2.5).
         if n.kind == "leaf"

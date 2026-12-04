@@ -6,6 +6,14 @@
 # EarthSciIO's; the conversion of a sample to a slot's buffer is EarthSciAST's
 # `forcing_from_sample`.
 
+# Only declared providers built by forcing_runtime opt into record reuse.
+# Keep one converted buffer per provider, including when replay seeks backward.
+mutable struct ProviderInterval
+    anchors::Vector{Float64}
+    index::Int
+    buffer::Vector{Float64}
+end
+
 """
     ForcingRuntime
 
@@ -30,9 +38,25 @@ mutable struct ForcingRuntime
     epochs::Vector{Float64}
     const_bufs::Dict{String, Vector{Float64}}
     cache::Dict{Int, Dict{String, Vector{Float64}}}
+    intervals::Dict{String, ProviderInterval}
     order::Vector{Int}
     lock::ReentrantLock
     report::Vector{Tuple{Float64, String}}   # what was read: (model time sampled at, parameter)
+end
+
+ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, order, lock, report) =
+    ForcingRuntime(names, shapes, providers, discrete, records, epochs, const_bufs, cache, Dict{String, ProviderInterval}(), order, lock, report)
+
+# Called under F.lock. Publish the new interval only after a successful read.
+function discrete_buffer(F, n, t)
+    interval = get(F.intervals, n, nothing)
+    interval === nothing && return sample_buffer(F, n, t)
+    i = searchsortedlast(interval.anchors, t)
+    if interval.index != i
+        interval.buffer = sample_buffer(F, n, t)
+        interval.index = i
+    end
+    return interval.buffer
 end
 
 """The starts of the forcing epochs other than the first: the refresh times no step may cross (§8.4.3)."""
@@ -50,7 +74,7 @@ function epoch_buffers(F::ForcingRuntime, k::Int)
         b === nothing || return b
         b = Dict{String, Vector{Float64}}()
         for n in F.names
-            b[n] = n in F.discrete ? sample_buffer(F, n, F.epochs[k]) : F.const_bufs[n]
+            b[n] = n in F.discrete ? discrete_buffer(F, n, F.epochs[k]) : F.const_bufs[n]
         end
         F.cache[k] = b
         push!(F.order, k)
@@ -261,14 +285,17 @@ function forcing_runtime(
     discrete = Set{String}(n for n in readers if !isempty(EarthSciAST.provider_refresh_times(providers[n])))
     t0, tf = tspan
     epochs = Float64[t0]
-    for n in discrete, τ in EarthSciAST.provider_refresh_times(providers[n])
-        t0 < τ <= tf && push!(epochs, Float64(τ))
+    intervals = Dict{String, ProviderInterval}()
+    for n in discrete
+        anchors = sort!(unique!(collect(Float64, EarthSciAST.provider_refresh_times(providers[n]))))
+        intervals[n] = ProviderInterval(anchors, -1, Float64[])
+        append!(epochs, (t for t in anchors if t0 < t <= tf))
     end
     sort!(unique!(epochs))
     records = Dict{String, Int}(n => Int(pf[n]["records_per_sample"]) for n in readers)
     F = ForcingRuntime(
         sort(readers), Dict(n => shapes[n] for n in readers), providers, discrete, records, epochs,
-        Dict{String, Vector{Float64}}(), Dict{Int, Dict{String, Vector{Float64}}}(), Int[], ReentrantLock(), Tuple{Float64, String}[]
+        Dict{String, Vector{Float64}}(), Dict{Int, Dict{String, Vector{Float64}}}(), intervals, Int[], ReentrantLock(), Tuple{Float64, String}[]
     )
     for n in readers
         n in discrete || (F.const_bufs[n] = sample_buffer(F, n, t0))

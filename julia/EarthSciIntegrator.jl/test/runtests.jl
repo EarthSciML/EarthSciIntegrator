@@ -403,6 +403,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("oracle.jl")
     include("conformance.jl")
     include("rosenbrock.jl")
+    include("forward_workspaces.jl")
     include("extra.jl")
     include("leaf_state.jl")
     include("frozen_runtime.jl")

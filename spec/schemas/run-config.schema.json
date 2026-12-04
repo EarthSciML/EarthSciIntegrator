@@ -403,7 +403,22 @@
                 }
               }
             },
-            "frozen": {"$ref": "#/$defs/frozenList"}
+            "frozen": {"$ref": "#/$defs/frozenList"},
+            "hold": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "lag": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "carry": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            }
           }
         }
       }

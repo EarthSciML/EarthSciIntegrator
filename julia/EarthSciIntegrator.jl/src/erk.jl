@@ -11,6 +11,31 @@
 """A method family's step. Families implemented later (SDIRK, IMEX, θ) add subtypes."""
 abstract type AbstractMethod end
 
+# Shared by compatible methods in a run. Concurrent shard invocations lease
+# separate workspaces, which have no numerical state to checkpoint or replay.
+struct ForwardWorkspacePool{W}
+    available::Vector{W}
+    lock::ReentrantLock
+end
+ForwardWorkspacePool{W}() where {W} = ForwardWorkspacePool(W[], ReentrantLock())
+
+function with_workspace(f, method)
+    pool = method.workspaces
+    spare = lock(() -> isempty(pool.available) ? nothing : pop!(pool.available), pool.lock)
+    workspace = spare === nothing ? new_workspace(method) : spare
+    try
+        return f(workspace)
+    finally
+        lock(() -> push!(pool.available, workspace), pool.lock)
+    end
+end
+
+struct ShuOsherWorkspace
+    stages::Vector{Vector{Float64}}
+    derivatives::Vector{Vector{Float64}}
+    error::Vector{Float64}
+end
+
 """Explicit Runge–Kutta in Butcher form (`A`, `b`, `c`)."""
 struct ButcherERK <: AbstractMethod
     tab::Tableau
@@ -33,7 +58,10 @@ struct ShuOsherERK <: AbstractMethod
     beta::Matrix{Float64}
     c::Vector{Float64}       # c[j+1]: time fraction of f(u⁽ʲ⁾)
     needs_f::Vector{Bool}    # needs_f[j+1]: some βᵢⱼ ≠ 0 (including the embedded pair)
+    workspaces::ForwardWorkspacePool{ShuOsherWorkspace}
 end
+
+new_workspace(m::ShuOsherERK) = ShuOsherWorkspace([Float64[] for _ in 1:(m.s - 1)], [Float64[] for _ in 1:m.s], Float64[])
 
 function ButcherERK(tab::Tableau)
     A, b, c = something(tab.A), something(tab.b), something(tab.c)
@@ -46,7 +74,7 @@ function ButcherERK(tab::Tableau)
     return ButcherERK(tab, s, A, b, c, collect(active), last_end)
 end
 
-function ShuOsherERK(tab::Tableau)
+function ShuOsherERK(tab::Tableau, pools = nothing)
     α, β, c = something(tab.alpha), something(tab.beta), something(tab.c)
     s = size(α, 1)
     needs = [any(i -> β[i, j + 1] != 0, (j + 1):s) for j in 0:(s - 1)]
@@ -55,7 +83,9 @@ function ShuOsherERK(tab::Tableau)
             bt != 0 && (needs[j] = true)
         end
     end
-    return ShuOsherERK(tab, s, α, β, c, needs)
+    workspaces = pools === nothing ? ForwardWorkspacePool{ShuOsherWorkspace}() :
+        get!(() -> ForwardWorkspacePool{ShuOsherWorkspace}(), pools, s)
+    return ShuOsherERK(tab, s, α, β, c, needs, workspaces)
 end
 
 """
@@ -66,12 +96,14 @@ is the leaf's θ for the θ-method, `linearized` IMEX Euler's
 `implicit_solve: "linearized"`. A family or form without an implementation is
 refused with an [`UnsupportedError`](@ref).
 """
-function method_for(tab::Tableau; theta::Float64 = NaN, linearized::Bool = false)
+function method_for(tab::Tableau; theta::Float64 = NaN, linearized::Bool = false, workspace_pools = nothing)
     if tab.family === :explicit_rk
         tab.form === :butcher && return ButcherERK(tab)
-        tab.form === :shu_osher && return ShuOsherERK(tab)
+        tab.form === :shu_osher && return ShuOsherERK(tab, workspace_pools === nothing ? nothing : workspace_pools.shu_osher)
     elseif tab.family === :rosenbrock
-        tab.form in (:rosenbrock_transformed, :rosenbrock23) && return RosenbrockMethod(tab)
+        if tab.form in (:rosenbrock_transformed, :rosenbrock23)
+            return workspace_pools === nothing ? RosenbrockMethod(tab) : RosenbrockMethod(tab, workspace_pools.rosenbrock)
+        end
     elseif tab.family === :sdirk
         tab.form === :sdirk && return SDIRKMethod(tab)
     elseif tab.family === :theta
@@ -376,7 +408,7 @@ end
 
 `us[j+1] = u⁽ʲ⁾` for `j = 0..s` and `F[j+1] = f(u⁽ʲ⁾, t + c_j h)` where needed.
 """
-function shu_osher_stages(m::ShuOsherERK, f!, u, t, h)
+function shu_osher_stages(m::ShuOsherERK, f!, u, t, h, workspace = nothing)
     s = m.s
     us = Vector{typeof(u)}(undef, s + 1)
     F = Vector{Union{Nothing, typeof(u)}}(nothing, s)
@@ -385,12 +417,14 @@ function shu_osher_stages(m::ShuOsherERK, f!, u, t, h)
     for i in 1:s
         j_need = i - 1
         if m.needs_f[j_need + 1] && F[j_need + 1] === nothing
-            Fj = similar(u)
+            Fj = workspace === nothing ? similar(u) : resize!(workspace.derivatives[i], length(u))
             f!(Fj, us[j_need + 1], t + m.c[j_need + 1] * h)
             F[j_need + 1] = Fj
             nf += 1
         end
-        us[i + 1] = shu_osher_combine(u, us, F, @view(m.alpha[i, 1:i]), @view(m.beta[i, 1:i]), h)
+        # The step result escapes, including when locating a switch or saving an endpoint.
+        dest = workspace === nothing || i == s ? similar(u) : resize!(workspace.stages[i], length(u))
+        us[i + 1] = shu_osher_combine!(dest, us, F, @view(m.alpha[i, 1:i]), @view(m.beta[i, 1:i]), h)
     end
     return us, F, nf
 end
@@ -400,43 +434,43 @@ end
 before the β term for each `j`, zero coefficients skipped, starting from the
 first non-skipped term: `((α₀u⁽⁰⁾ + (hβ₀)F⁽⁰⁾) + α₁u⁽¹⁾) + …`.
 """
-function shu_osher_combine(u, us, F, α, β, h)
-    T = eltype(u)
-    acc = nothing
-    function add!(coef, x)
-        ct = convert(T, coef)
-        return if acc === nothing
-            acc = similar(u)
-            @inbounds for k in eachindex(acc)
-                acc[k] = ct * x[k]
+function shu_osher_combine!(dest, us, F, α, β, h)
+    function addterm!(started, coef, x)
+        ct = convert(eltype(dest), coef)
+        if started
+            @inbounds for k in eachindex(dest)
+                dest[k] = dest[k] + ct * x[k]
             end
         else
-            @inbounds for k in eachindex(acc)
-                acc[k] = acc[k] + ct * x[k]
+            @inbounds for k in eachindex(dest)
+                dest[k] = ct * x[k]
             end
         end
+        return true
     end
+    started = false
     for j in eachindex(α)
         a = α[j]
         b = j <= length(β) ? β[j] : 0.0
-        a != 0 && add!(a, us[j])
-        b != 0 && add!(h * b, F[j])
+        a != 0 && (started = addterm!(started, a, us[j]))
+        b != 0 && (started = addterm!(started, h * b, F[j]))
     end
-    return acc === nothing ? zero(u) : acc
+    started || fill!(dest, zero(eltype(dest)))
+    return dest
 end
 
-function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing, estimate::Bool = adaptive)
-    us, F, nf = shu_osher_stages(m, f!, u, t, h)
+function erk_step(m::ShuOsherERK, f!, u, t, h, k1, adaptive::Bool, tol; tk1 = t, ψ = nothing, estimate::Bool = adaptive, workspace = nothing)
+    us, F, nf = shu_osher_stages(m, f!, u, t, h, workspace)
     unew = us[m.s + 1]
     E = NaN
     if estimate
         m.tab.error_estimate === :shu_osher_embedded ||
             throw(ConfigError("method $(m.tab.name) has no error estimate; give the leaf a dt (D52)"))
-        ũ = shu_osher_combine(u, us, F, something(m.tab.embedded_alpha), something(m.tab.embedded_beta), h)
+        e = workspace === nothing ? similar(u) : resize!(workspace.error, length(u))
+        shu_osher_combine!(e, us, F, something(m.tab.embedded_alpha), something(m.tab.embedded_beta), h)
         σ = something(m.tab.embedded_scale)
-        e = similar(u)
         @inbounds for k in eachindex(e)
-            e[k] = σ * (ũ[k] - unew[k])
+            e[k] = σ * (e[k] - unew[k])
         end
         E = estimate_norm(e, u, unew, tol)
     end

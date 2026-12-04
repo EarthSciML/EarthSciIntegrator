@@ -5,7 +5,7 @@
 //! implicit method (SDIRK/ESDIRK, the θ-method, IMEX Euler). All share the
 //! step loop below (landing on stops, control, domain, return codes).
 
-use crate::forcing::{StepHolds, StepScope, StepSpan};
+use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -185,6 +185,7 @@ pub struct LeafSpec<T: Scalar> {
     pub structure: Structure,
     /// The banded solver's full layout, including staggered and frozen-only DOFs.
     pub column_layout: Option<Arc<ColumnLayout>>,
+    pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
     pub alg: String,
     pub method: LeafMethod,
     pub dt_mode: DtMode,
@@ -540,12 +541,15 @@ impl<T: Scalar> LeafSpec<T> {
             w: RefCell::new(Some(w)),
             step: Cell::new(None),
             frozen: RefCell::new(Vec::new()),
+            stage_constant: None,
             holds: self
                 .ops
                 .iter()
                 .chain(&self.frozen)
                 .any(|o| o.holds())
-                .then(StepHolds::default),
+                // Inside a split_explicit stage (D176) the held inputs are
+                // the ones the node evaluated at the stage's predictor.
+                .then(|| StageHoldScope::current().unwrap_or_default()),
         }
     }
 
@@ -1012,11 +1016,23 @@ impl<T: Scalar> LeafSpec<T> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke(self, plan, u, persist, call);
         }
+        self.invoke_global(u, persist, call, None)
+    }
+
+    /// Invokes a global leaf, optionally adding its split-explicit stage's
+    /// slow tendency to each RHS evaluation (D175).
+    pub(crate) fn invoke_global(
+        &self,
+        u: &mut [T],
+        persist: &mut LeafPersist,
+        call: &LeafCall<'_>,
+        stage_constant: Option<&[T]>,
+    ) -> Result<LeafOutcome<T>, Error> {
         if !self.is_partial() {
             let bg: &[T] = &[];
             let mut w = self.take_work(u.len())?;
             w.m.reset_nf();
-            let out = self.invoke_with(&mut w, u, bg, persist, call);
+            let out = self.invoke_with(&mut w, u, bg, persist, call, stage_constant);
             self.put_work(w);
             return out;
         }
@@ -1024,7 +1040,7 @@ impl<T: Scalar> LeafSpec<T> {
         let mut x = self.gather(u);
         let mut w = self.take_work(x.len())?;
         w.m.reset_nf();
-        let out = self.invoke_with(&mut w, &mut x, u, persist, call);
+        let out = self.invoke_with(&mut w, &mut x, u, persist, call, stage_constant);
         self.put_work(w);
         let mut out = out?;
         for (_, s) in &mut out.stop_states {
@@ -1066,6 +1082,13 @@ impl<T: Scalar> LeafSpec<T> {
                                 .workspace(n, self.structure, *ls)
                                 .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
                         };
+                        if let (
+                            Some(pattern),
+                            earthsci_integrator_solvers::linalg::LinearSolver::Block(lu),
+                        ) = (&self.block_reduction, &mut w.lu)
+                        {
+                            lu.set_reduction(pattern.clone());
+                        }
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),
@@ -1091,9 +1114,11 @@ impl<T: Scalar> LeafSpec<T> {
         background: &[T],
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
+        stage_constant: Option<&[T]>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal } = lw;
-        let b = self.bound(background);
+        let mut b = self.bound(background);
+        b.stage_constant = stage_constant;
         // The held frozen tendencies, carried across invocations (D145).
         // A step attempt's firings stay pending until the step is accepted.
         let held = RefCell::new(HeldFrozen {
@@ -1183,7 +1208,10 @@ impl<T: Scalar> LeafSpec<T> {
             b.freeze(u, pb, t, h, &held);
             // A frozen sum or held input can change at the step boundary.
             let reuse = cache.filter(|&(_, hb)| {
-                (!leaf_bound || hb == h) && self.frozen.is_empty() && b.holds.is_none()
+                (!leaf_bound || hb == h)
+                    && self.frozen.is_empty()
+                    && b.holds.is_none()
+                    && b.stage_constant.is_none()
             });
             let mut f = |o: &mut [T], uu: &[T], tt: f64| match sw {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
@@ -1659,6 +1687,8 @@ pub struct Bound<'a, T: Scalar> {
     /// The frozen operators' sum at the current step's start, over the
     /// leaf's DOFs ([`freeze`](Bound::freeze)); empty when the leaf has none.
     frozen: RefCell<Vec<T>>,
+    /// The model-space slow tendency of this invocation's split RK stage.
+    stage_constant: Option<&'a [T]>,
     /// Held inputs belong to this invocation, including its rejected steps.
     holds: Option<StepHolds>,
 }
@@ -1758,11 +1788,11 @@ impl<T: Scalar> Bound<'_, T> {
     pub fn freeze(&self, u: &[T], p: &[f64], t: f64, h: f64, held: &RefCell<HeldFrozen>) {
         let leaf = self.leaf;
         // §5.4.1 (D165): the held inputs of the leaf's operators, and of
-        // its frozen ones, at the step's start state.
-        for op in leaf.ops.iter().chain(leaf.frozen.iter()) {
-            if op.holds() {
-                self.model(u, &[], |uu, _| op.hold(uu, p, t));
-            }
+        // its frozen ones, at the step's start state; inside a
+        // split_explicit stage, those the node took at the stage's
+        // predictor instead (D176).
+        if StageHoldScope::current().is_none() {
+            self.hold_inputs(u, p, t);
         }
         if leaf.frozen.is_empty() {
             return;
@@ -1799,6 +1829,23 @@ impl<T: Scalar> Bound<'_, T> {
             }
         }
         *self.frozen.borrow_mut() = c;
+    }
+
+    /// Evaluates the held inputs (spec/plan.md §5.4.1, D165) of the leaf's
+    /// operators, and of its frozen ones, at the leaf state `u`, into the
+    /// invocation's held values. Call it after [`set_step`](Bound::set_step).
+    pub fn hold_inputs(&self, u: &[T], p: &[f64], t: f64) {
+        for op in self.leaf.ops.iter().chain(self.leaf.frozen.iter()) {
+            if op.holds() {
+                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+            }
+        }
+    }
+
+    /// The frozen operators' sum over the leaf's DOFs, or an empty vector
+    /// when the leaf has none.
+    pub fn frozen_sum(&self) -> Vec<T> {
+        self.frozen.borrow().clone()
     }
 
     /// The step of the calls on the calling thread, for the duration of one
@@ -1947,6 +1994,11 @@ impl<T: Scalar> Bound<'_, T> {
             let c = self.frozen.borrow();
             for (o, &x) in out.iter_mut().zip(c.iter()) {
                 *o += x;
+            }
+            if let Some(slow) = self.stage_constant {
+                for (o, &j) in out.iter_mut().zip(&self.dofs) {
+                    *o += slow[j];
+                }
             }
         }
     }

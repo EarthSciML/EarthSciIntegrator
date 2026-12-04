@@ -17,7 +17,8 @@
 
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
-    plan_forcing, DataOptions, ForcingTimeline, ModelData, PlanForcing, StepScope,
+    plan_forcing, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
+    StepScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
@@ -322,6 +323,22 @@ pub(crate) struct HeldState {
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
     initial: Vec<Vec<f64>>,
+    /// A `split_explicit` fast operator's lagged observeds (D177).
+    lag: Option<LagState>,
+}
+
+/// The lagged observeds of a held operator (D177): its lagged-values
+/// document, which computes them with the operator's other held observeds
+/// as states, set to their held values.
+struct LagState {
+    doc: Document,
+    /// Each lagged or carried observed's index among the held names, its
+    /// block in the lagged-values document's program, and whether it is
+    /// carried (`carry`) rather than lagged (`lag`).
+    lagged: Vec<(usize, (usize, usize), bool)>,
+    /// Each other held observed's index among the held names and its
+    /// program offset in the lagged-values document.
+    rest: Vec<(usize, usize)>,
 }
 
 impl HeldState {
@@ -346,11 +363,88 @@ impl HeldState {
             values,
             slots,
             initial: Vec::new(),
+            lag: None,
         };
         state.initial = state
             .sample(u, p, t)
             .map_err(|e| format!("at the initial state: {e}"))?;
         Ok(state)
+    }
+
+    /// Adds the lagged-values document `doc` of the held observeds
+    /// `lagged` then `carried` (D177).
+    fn with_lag(
+        mut self,
+        lagged: &[String],
+        carried: &[String],
+        doc: Document,
+    ) -> Result<HeldState, String> {
+        let mut lag = Vec::new();
+        let mut rest = Vec::new();
+        let all: Vec<&String> = lagged.iter().chain(carried).collect();
+        for (i, o) in self.names.iter().enumerate() {
+            match all.iter().position(|l| *l == o) {
+                Some(k) => {
+                    let x = earthsci_integrator_planner::algebraic::frozen_state(k + 1);
+                    let slot = doc
+                        .prog
+                        .block_range(&x)
+                        .ok_or_else(|| format!("its lagged-values document has no {x}"))?;
+                    lag.push((i, slot, k >= lagged.len()));
+                }
+                None => {
+                    let len = self.slots[i].1;
+                    match doc.prog.block_range(o) {
+                        Some((off, n)) if n == len => rest.push((i, off)),
+                        Some((_, n)) => {
+                            return Err(format!(
+                                "its lagged-values document's held state {o} has {n} elements, the held value {len}"
+                            ))
+                        }
+                        // A held observed the lagged ones do not read.
+                        None => {}
+                    }
+                }
+            }
+        }
+        if lag.len() != all.len() {
+            return Err(format!(
+                "it lags or carries {}, which are not all among its held observeds",
+                all.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        self.lag = Some(LagState {
+            doc,
+            lagged: lag,
+            rest,
+        });
+        Ok(self)
+    }
+
+    /// Evaluates the lagged observeds at `(u, p, t)` with the other held
+    /// observeds at `held` (D177), in the order of `LagState::lagged`.
+    fn sample_lagged<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        held: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let l = self.lag.as_ref().expect("a lagged held state");
+        let extra: Vec<(usize, &[f64])> = l
+            .rest
+            .iter()
+            .map(|&(i, off)| (off, held[i].as_slice()))
+            .collect();
+        l.doc.eval_extra(u, p, t, &extra, |du| {
+            l.lagged
+                .iter()
+                .map(|&(_, (off, len), _)| du[off..off + len].to_vec())
+                .collect()
+        })
     }
 
     /// Evaluates the held observeds at `(u, p, t)`.
@@ -438,6 +532,25 @@ impl Document {
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         self.eval_with(u, p, t, self.timeline.at(t), g)
+    }
+
+    /// [`Document::eval`] with the program states `extra` set as given:
+    /// the lagged-values document's held states (D177).
+    fn eval_extra<T: Scalar, R>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let pv = |i: usize| match self.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = self.prog.forcing_set(self.timeline.at(t))?;
+        self.prog
+            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
     }
 
     /// [`Document::eval`] with the forcing `forcing`.
@@ -596,6 +709,10 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// Canonical columns read, including bands without an executable field.
+    reads: Vec<usize>,
+    /// The derivative program only covers columns of the written variables.
+    split_jacobian: bool,
     /// Its locality class (spec/plan.md §5.2).
     class: String,
     /// A column operator's vertical axis (`structure.column.axis`) and,
@@ -824,12 +941,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.points.iter().map(|&(_, r, c)| (r, c)).collect()
     }
     fn reads(&self) -> Option<Vec<usize>> {
-        // The columns of the Jacobian's band points: the DOFs the right-hand
-        // side depends on.
-        let mut r: Vec<usize> = self.points.iter().map(|&(_, _, c)| c).collect();
-        r.sort_unstable();
-        r.dedup();
-        Some(r)
+        Some(self.reads.clone())
     }
     fn switches(&self) -> Vec<usize> {
         self.switching
@@ -871,13 +983,16 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
         self.rhs.timeline.refresh_times().to_vec()
     }
+    fn provides_jac_over(&self, dofs: &[usize]) -> bool {
+        self.jacobian.is_some() && (!self.split_jacobian || dofs == self.writes)
+    }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator
         // that does not depend on t, §8.3, D102); vjp_p and the
         // second-order calls wait for U7 and U8.
         match call {
             Call::Rhs => true,
-            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some(),
+            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some() && !self.split_jacobian,
             Call::Ft => !self.depends_on_t || self.time.is_some(),
             _ => false,
         }
@@ -894,6 +1009,83 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn unlocated_switching(&self) -> bool {
         self.unlocated
+    }
+    fn lags(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.lag.is_some())
+    }
+    fn carries(&self) -> bool {
+        self.held
+            .as_ref()
+            .and_then(|h| h.lag.as_ref())
+            .is_some_and(|l| l.lagged.iter().any(|e| e.2))
+    }
+    fn lag(&self, u: &[T], p: &[f64], t: f64, first: bool) {
+        let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) else {
+            return;
+        };
+        let Some(l) = &h.lag else { return };
+        let id = Arc::as_ptr(h) as usize;
+        let Some(cur) = holds.get(id) else {
+            self.record(
+                "lagged-values",
+                "its held inputs were not held at the stage's predictor before its lagged ones (D177)".into(),
+            );
+            return;
+        };
+        let now: HeldValues = match h.sample_lagged(u, p, t, &cur) {
+            Ok(v) => v.into(),
+            Err(e) => {
+                self.record("lagged-values", e);
+                holds.set(id, None);
+                return;
+            }
+        };
+        let take = if first {
+            now.clone()
+        } else {
+            holds.last(id).unwrap_or_else(|| now.clone())
+        };
+        // The carried ones from the end of the step's last substep, 0 at
+        // its first.
+        let carried = CarryScope::current().and_then(|c| c.get(id));
+        let mut next: Vec<Vec<f64>> = cur.to_vec();
+        for (j, &(i, (_, len), is_carried)) in l.lagged.iter().enumerate() {
+            next[i] = if is_carried {
+                carried
+                    .as_ref()
+                    .map_or_else(|| vec![0.0; len], |c| c[j].clone())
+            } else {
+                take[j].clone()
+            };
+        }
+        holds.set(id, Some(next.into()));
+        holds.set_last(id, now);
+    }
+    fn carry(&self, u: &[T], p: &[f64], t: f64) {
+        let (Some(h), Some(holds), Some(store)) =
+            (&self.held, StepScope::holds(), CarryScope::current())
+        else {
+            return;
+        };
+        let Some(l) = &h.lag else { return };
+        if !l.lagged.iter().any(|e| e.2) {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        let Some(cur) = holds.get(id) else {
+            self.record(
+                "lagged-values",
+                "its held inputs were not held at the stage's predictor before its carried ones (D177)".into(),
+            );
+            return;
+        };
+        match h.sample_lagged(u, p, t, &cur) {
+            Ok(v) => store.set(id, Some(v.into())),
+            Err(e) => {
+                self.record("lagged-values", e);
+                store.set(id, None);
+            }
+        }
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
@@ -1099,7 +1291,9 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     continue;
                 }
                 let role = match k.as_str() {
-                    "leaf" | "coupled" | "split_explicit" => Some(Role::Term),
+                    // A split_explicit node's body holds its slow and fast
+                    // operators (D175).
+                    "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     _ => None,
@@ -1248,9 +1442,26 @@ fn load_plan_from<T: Scalar>(
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no {kind} document")))
         };
         let rhs_path = path_of(first)?;
-        // Only a frozen-only operator can omit its Jacobian. Older plans
-        // may still list a Jacobian for such an operator (D151).
-        let jac_path = if *role == Role::Frozen {
+        let usage = earthsci_integrator_planner::schedule::jacobian_use(&plan["schedule"], name);
+        let rhs_only = usage.is_some_and(|u| {
+            u.rhs_only(entry["structure"]["bands"].as_array().is_none_or(|bs| {
+                bs.iter().any(|b| {
+                    entry["writes"]
+                        .as_array()
+                        .is_none_or(|ws| ws.contains(&b["col"]))
+                })
+            }))
+        });
+        let split_path = docs.get(&(name.clone(), "split_jacobian".to_string()));
+        let jac_path = if let Some(path) = split_path {
+            if usage != Some(earthsci_integrator_planner::schedule::JacobianUse::ImplicitSplit)
+                || rhs_only
+                || docs.contains_key(&(name.clone(), "jacobian".to_string()))
+            {
+                return Err(cfg(format!("operator {name}: split_jacobian requires an exclusively implicit split use and one Jacobian document")));
+            }
+            Some(path.clone())
+        } else if *role == Role::Frozen || rhs_only {
             docs.get(&(name.clone(), "jacobian".to_string())).cloned()
         } else {
             Some(path_of("jacobian")?)
@@ -1767,10 +1978,36 @@ fn load_plan_from<T: Scalar>(
                 .map_err(|e| refuse(name, hp, e))?;
             let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
-            let state = Arc::new(
-                HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
-                    .map_err(|e| refuse(name, hp, e))?,
-            );
+            let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
+                .map_err(|e| refuse(name, hp, e))?;
+            // D177: a split_explicit fast operator's lagged observeds.
+            let names_of = |k: &str| -> Vec<String> {
+                entry[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let lagged = names_of("lagged");
+            let carried = names_of("carried");
+            if !lagged.is_empty() || !carried.is_empty() {
+                let lp = docs
+                    .get(&(name.clone(), "lagged".to_string()))
+                    .ok_or_else(|| {
+                        cfg(format!("operator {name}: the plan has no lagged document"))
+                    })?;
+                let (_, lprog) = src
+                    .build_program(lp, tspan)
+                    .map_err(|e| refuse(name, lp, e))?;
+                let ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, lp, e))?;
+                state = state
+                    .with_lag(&lagged, &carried, ldoc)
+                    .map_err(|e| refuse(name, lp, e))?;
+            }
+            let state = Arc::new(state);
             let offs = state
                 .offsets_in(&rhs.prog)
                 .map_err(|e| refuse(name, rhs_path, e))?;
@@ -1834,6 +2071,7 @@ fn load_plan_from<T: Scalar>(
             time_doc,
             switching,
             &band_ops,
+            docs.contains_key(&(name.clone(), "split_jacobian".to_string())),
             held,
             unlocated.contains(name),
         )?));
@@ -2711,6 +2949,7 @@ fn build_operator(
     time_doc: Option<Document>,
     switching: Option<Switching>,
     band_ops: &OperatorRegistry,
+    split_jacobian: bool,
     held: Option<Arc<HeldState>>,
     unlocated: bool,
 ) -> Result<PlannedOperator, Error> {
@@ -2741,27 +2980,66 @@ fn build_operator(
     rhs_writes.dedup();
     let writes: Vec<usize> = rhs_writes.iter().map(|&(j, _)| j).collect();
 
-    // The band points, scattered once (spec/plan.md §6.2); none without a
-    // Jacobian document (an operator run only frozen, D151).
+    // The reads come from the structural bands, including when the schedule
+    // evaluates only the RHS and the planner omits the derivative program.
     let mut points = Vec::new();
+    let mut read = vec![false; dofs.n];
     let bands = st["bands"]
         .as_array()
         .ok_or_else(|| bad("no bands".into()))?;
+    let mut field_index = 0;
     for (k, b) in bands.iter().enumerate() {
-        let Some(jacobian) = &jacobian else { break };
-        let field = band_field(k + 1);
-        let (base, len) = jacobian
-            .prog
-            .block_range(&field)
-            .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
+        let active = !split_jacobian
+            || entry["writes"]
+                .as_array()
+                .expect("checked above")
+                .contains(&b["col"]);
+        let Some(jacobian) = jacobian.as_ref().filter(|_| active) else {
+            // reads() is a may-read set. A band with no executable field can
+            // conservatively cover its source variable without expanding its
+            // stencil at every grid point.
+            if let Some(cells) = b["col"].as_str().and_then(|v| dofs.dofs_of(v)) {
+                read[cells].fill(true);
+            }
+            continue;
+        };
         let mut with_coef = b.clone();
         with_coef["coef"] = json!(0);
         let en = earthsci_astdiff::parse_band(&with_coef)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
+        field_index += 1;
+        let field = band_field(field_index);
+        let (base, len) = jacobian
+            .prog
+            .block_range(&field)
+            .ok_or_else(|| bad(format!("its Jacobian document has no {field}")))?;
         let scatter = band_scatter(dofs, &en, band_ops, len, &field)
             .map_err(|e| bad(format!("band {}: {e}", k + 1)))?;
-        points.extend(scatter.into_iter().map(|(off, r, c)| (base + off, r, c)));
+        for (off, r, c) in scatter {
+            read[c] = true;
+            points.push((base + off, r, c));
+        }
     }
+    if let Some(jacobian) = jacobian.as_ref().filter(|_| split_jacobian) {
+        let prefix = format!("{JACOBIAN_MODEL}.");
+        let count = jacobian
+            .prog
+            .program()
+            .writes()
+            .iter()
+            .filter(|field| field.starts_with(&prefix))
+            .count();
+        if count != field_index {
+            return Err(bad(format!(
+                "its split_jacobian document has {count} band fields, expected {field_index}"
+            )));
+        }
+    }
+    let reads = read
+        .iter()
+        .enumerate()
+        .filter_map(|(c, &used)| used.then_some(c))
+        .collect();
 
     // The time-derivative document's fields (spec/plan.md §6.7): field
     // `J_k`'s cell `f` adds into its row variable's cell `f`.
@@ -2870,6 +3148,8 @@ fn build_operator(
         linear_in_u,
         writes,
         rhs_writes,
+        split_jacobian,
+        reads,
         rhs,
         jacobian,
         points,

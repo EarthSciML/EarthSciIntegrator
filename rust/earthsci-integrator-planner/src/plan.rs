@@ -46,6 +46,7 @@ pub struct Documents {
     /// `<op>.jacobian.esm`'s bytes; `None` for an operator the schedule runs
     /// only frozen (D151).
     pub jacobian: Option<Vec<u8>>,
+    pub jacobian_kind: &'static str,
     /// `<op>.time_derivative.esm`'s bytes, when §6.7 emits one.
     pub time_derivative: Option<Vec<u8>>,
     /// The first document's kind: `rhs`, or `residual` for an algebraic
@@ -60,7 +61,7 @@ impl Documents {
     pub fn kinds(&self) -> Vec<(&'static str, &Vec<u8>)> {
         let mut out = vec![(self.rhs_kind, &self.rhs)];
         if let Some(j) = &self.jacobian {
-            out.push(("jacobian", j));
+            out.push((self.jacobian_kind, j));
         }
         if let Some(t) = &self.time_derivative {
             out.push(("time_derivative", t));
@@ -76,6 +77,12 @@ pub struct Planned {
     /// Each operator's held observeds (§5.4.1, D165), for those that have
     /// some, in code-point order.
     pub held: BTreeMap<String, Vec<String>>,
+    /// A split_explicit node's fast operator's lagged observeds (D177): its
+    /// held observeds that the node's `lag` names, in code-point order.
+    pub lagged: BTreeMap<String, Vec<String>>,
+    /// Its carried observeds (D177): its held observeds that the node's
+    /// `carry` names, in code-point order.
+    pub carried: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -314,8 +321,8 @@ impl<'a> Numbers<'a> {
             let samples = &self.states.as_ref().expect("set above").1;
             let tspan = self.tspan();
             let jac_prog = Program::new(jacobian, tspan, &self.dofs).map_err(internal)?;
-            let pattern =
-                numeric::pattern(&self.dofs, &st.bands, &st.operators).map_err(internal)?;
+            let pattern = numeric::pattern(&self.dofs, st.jacobian_bands(), &st.operators)
+                .map_err(internal)?;
             let owners = self.dofs.owners();
             let rows = owners
                 .iter()
@@ -350,7 +357,7 @@ impl<'a> Numbers<'a> {
                     numeric::band_jacobian(
                         &jac_prog,
                         &self.dofs,
-                        &st.bands,
+                        st.jacobian_bands(),
                         &st.operators,
                         &s.u,
                         s.t,
@@ -534,12 +541,22 @@ fn plan_read(
     // schedule has no `frozen` entry.)
     let root = schedule::tree(&rc, &info, &ops);
     let frozen_only = schedule::frozen_only(&root);
+    // The operators split_explicit nodes advance (D175).
+    let split_advanced: std::collections::BTreeSet<String> = root
+        .preorder()
+        .into_iter()
+        .flat_map(|n| schedule::split_ops(n).into_iter().map(|(o, _)| o))
+        .collect();
     // §5.4.1 (D165): each operator's held observeds, then, for an operator
     // that has some, its terms' band lists, locality and DOF sets again on
     // the model as it sees it (`ModelInfo::with_held`).
     // Preserve this tree when holds narrow a leaf's locality. Regrouping
     // operators could put an observed back in the leaf that holds it.
-    let held = crate::held::held_inputs(&rc, &info, &ops, &terms, &root)?;
+    let crate::held::HeldInputs {
+        held,
+        lagged,
+        carried,
+    } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {
@@ -595,6 +612,7 @@ fn plan_read(
     // it, and it is written with the other derived documents.
     let mut rhs_docs = BTreeMap::new();
     let mut held_docs: BTreeMap<String, Value> = BTreeMap::new();
+    let mut lagged_docs: BTreeMap<String, Value> = BTreeMap::new();
     let mut rhs_flats = BTreeMap::new();
     let mut jac_docs = BTreeMap::new();
     let mut structures = BTreeMap::new();
@@ -662,7 +680,7 @@ fn plan_read(
             )));
         }
         let held_dependent;
-        let st = structure::structure(
+        let mut st = structure::structure(
             oinfo,
             &axes,
             op,
@@ -679,12 +697,39 @@ fn plan_read(
             },
         )?;
         trace(&format!("operator {name}: bands and structure"));
-        if !frozen_only.contains(name) {
-            jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+        let usage = rc
+            .at("/schedule")
+            .and_then(|n| schedule::jacobian_use(n, name));
+        let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
+        let rhs_only = usage.is_some_and(|u| u.rhs_only(st.bands.iter().any(own_column)));
+        if !frozen_only.contains(name) && !rhs_only {
+            if usage == Some(schedule::JacobianUse::ImplicitSplit)
+                && st.bands.iter().any(|b| !own_column(b))
+            {
+                st.split_bands = Some(st.bands.iter().filter(|b| own_column(b)).cloned().collect());
+            }
+            jac_docs.insert(
+                name.clone(),
+                derived::jacobian_document(&sv, st.jacobian_bands())?,
+            );
             trace(&format!("operator {name}: jacobian document"));
         }
         if let Some(h) = held.get(name) {
             held_docs.insert(name.clone(), held_values_document(&info, name, h));
+            // D177: the lagged observeds' values with the operator's other
+            // held observeds as states, which the runtime sets to their
+            // held values.
+            // Its lagged observeds, then its carried ones.
+            let mut l: Vec<String> = lagged.get(name).cloned().unwrap_or_default();
+            l.extend(carried.get(name).cloned().unwrap_or_default());
+            if !l.is_empty() {
+                let rest: BTreeSet<String> =
+                    h.iter().filter(|o| !l.contains(*o)).cloned().collect();
+                lagged_docs.insert(
+                    name.clone(),
+                    held_values_document(&info.with_held(&rest), name, &l),
+                );
+            }
         }
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
@@ -973,8 +1018,8 @@ fn plan_read(
         if op.is_algebraic() {
             continue; // an algebraic operator has no stiffness (§5.5.2)
         }
-        // The leaf that advances the operator, or for an operator only a
-        // `frozen` entry names, the leaf it is frozen into (D145).
+        // The leaf that advances the operator, or the leaf it is frozen
+        // into if there is no advancing use (D145).
         let frozen_in = |n: &&Node| {
             n.value
                 .get("frozen")
@@ -990,7 +1035,13 @@ fn plan_read(
             .leaves()
             .into_iter()
             .find(|n| matches!(&n.kind, Kind::Leaf { ops, .. } if ops.contains(name)))
-            .or_else(|| root.leaves().into_iter().find(|n| frozen_in(n)));
+            .or_else(|| {
+                if frozen_only.contains(name) {
+                    root.leaves().into_iter().find(frozen_in)
+                } else {
+                    None
+                }
+            });
         let leaf_alg = leaf.and_then(|n| n.value.get("alg").and_then(Value::as_str));
         let rs_term = op.terms.iter().any(|&i| {
             matches!(terms[i].origins.as_slice(),
@@ -1006,6 +1057,13 @@ fn plan_read(
             // D151: an operator run only frozen has no Jacobian, so no
             // Gershgorin bound; its tendency is an explicit constant of each
             // step, and no leaf's strategy reads its stiffness.
+            // D175: a split_explicit node's method is fixed (WRF_RK3 with
+            // its forward–backward substeps), so no strategy reads the
+            // stiffness of an operator only such a node advances.
+            None if leaf.is_none() && split_advanced.contains(name.as_str()) => Stiffness {
+                stiff: false,
+                source: StiffnessSource::SplitExplicit,
+            },
             None if frozen_only.contains(name) => Stiffness {
                 stiff: false,
                 source: StiffnessSource::Frozen,
@@ -1058,6 +1116,8 @@ fn plan_read(
 
     let mut planned = Planned {
         held: held.clone(),
+        lagged: lagged.clone(),
+        carried: carried.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1117,6 +1177,11 @@ fn plan_read(
             name.clone(),
             Documents {
                 rhs: derived::to_bytes(doc),
+                jacobian_kind: if planned.structures[name].split_bands.is_some() {
+                    "split_jacobian"
+                } else {
+                    "jacobian"
+                },
                 jacobian: jac_docs.get(name).map(derived::to_bytes),
                 time_derivative: time_docs.get(name).map(|(d, _)| derived::to_bytes(d)),
                 rhs_kind: if planned.operators[name].is_algebraic() {
@@ -1129,6 +1194,10 @@ fn plan_read(
                     // §6.9 (D165): the held-values document.
                     if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
+                    }
+                    // D177: the lagged-values document.
+                    if let Some(d) = lagged_docs.get(name) {
+                        e.push(("lagged", derived::to_bytes(d)));
                     }
                     e
                 },
@@ -1263,15 +1332,19 @@ fn plan_read(
             };
             // §5.4.1: the held values stay those of the sampled state.
             let extra = numeric::held_extra(&on.rhs_held, hv);
-            let r = validation::band_model(rhs, &at, jb, &on.pattern, &on.rows, &extra).map_err(
-                |m| {
+            let columns = planned.structures[name]
+                .split_bands
+                .as_ref()
+                .map(|_| on.rows.as_slice());
+            let r =
+                validation::band_model_over(rhs, &at, jb, &on.pattern, &on.rows, &extra, columns)
+                    .map_err(|m| {
                     refuse(
                         codes::VALIDATION_BAND_MODEL_FAILED,
                         "/model",
                         format!("operator {name} at t = {}: {m}", s.t),
                     )
-                },
-            )?;
+                })?;
             measured.push(r.to_json());
         }
         planned
@@ -1478,6 +1551,14 @@ impl Planned {
         // §5.4.1 (D165): the held observeds, in order.
         if let Some(h) = self.held.get(name) {
             out.insert("held".into(), json!(h));
+        }
+        // D177: the held observeds it takes a substep late.
+        if let Some(l) = self.lagged.get(name) {
+            out.insert("lagged".into(), json!(l));
+        }
+        // D177: and those it takes from the end of the last substep.
+        if let Some(c) = self.carried.get(name) {
+            out.insert("carried".into(), json!(c));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
@@ -1800,7 +1881,7 @@ impl Planned {
             .map_err(internal)?;
         let names = dofs.element_names();
         let st = &self.structures[op];
-        let (bands, ops) = (&st.bands, &st.operators);
+        let (bands, ops) = (st.jacobian_bands(), &st.operators);
         let mut out: BTreeMap<(String, String), f64> = numeric::pattern(&dofs, bands, ops)
             .map_err(internal)?
             .keys()

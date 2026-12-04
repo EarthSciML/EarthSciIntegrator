@@ -81,6 +81,35 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test mine["Decay.s"] == [1.0, 1.25, 1.5]
     end
 
+    @testset "a forcing epoch refreshes only the providers whose records change" begin
+        doc = toy_doc("data_decay.esm")
+        # Use the same files for the scale, sampling only the even hours.
+        scale = deepcopy(doc["data_sources"]["Rate"])
+        scale["temporal"]["frequency"] = "PT2H"
+        scale["temporal"]["records_per_file"] = 12
+        doc["data_sources"]["Scale"] = scale
+        doc["models"]["Decay"]["variables"]["s"]["update"]["from"]["file_variable"] = "K"
+        dir = plan_data_case("data.decay.mixed_cadences", decay_config(write_toy("data_decay_mixed_cadences.esm", doc)), tspan)
+        F = plan_problem(dir).forcing
+        @test F.epochs == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+        @test F.discrete == Set(["Decay.F_k", "Decay.s"])
+
+        midnight = EarthSciIntegrator.epoch_buffers(F, 3)
+        scale_at_midnight = copy(midnight["Decay.s"])
+        nreads = length(F.report)
+        one_am = EarthSciIntegrator.epoch_buffers(F, 4)
+        @test one_am["Decay.s"] === midnight["Decay.s"]
+        @test one_am["Decay.F_k"] != midnight["Decay.F_k"]
+        @test F.report[(nreads + 1):end] == [(90000.0, "Decay.F_k")]
+
+        # Seek back to the uncached 23:00 epoch. Its scale comes from 22:00,
+        # and the arrays already handed out for midnight retain their values.
+        earlier = EarthSciIntegrator.epoch_buffers(F, 2)
+        @test earlier["Decay.s"] == EarthSciIntegrator.sample_buffer(F, "Decay.s", 79200.0)
+        @test earlier["Decay.s"] != scale_at_midnight
+        @test midnight["Decay.s"] == scale_at_midnight
+    end
+
     @testset "an initial condition that reads data starts from the data (§8.4.5)" begin
         dir = plan_data_case("data.decay_ic", decay_config("data_decay_ic.esm"), tspan)
         run, pp = build_plan_run(dir; saveat, tspan)
@@ -92,6 +121,24 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
             i = findfirst(==(t), Float64.(ref["t"]))
             @test i !== nothing && maximum(abs.(u .- Float64.(ref["u"][i])) ./ [1.0, 1.25, 1.5]) <= 1.0e-6
         end
+    end
+
+    @testset "initial conditions follow assigned fields to their data" begin
+        doc = toy_doc("data_decay_ic.esm")
+        m = doc["models"]["Decay"]
+        m["equations"][end]["rhs"] = "Decay.seed"
+        for (name, input) in (("pressure", "Decay.s"), ("seed", "Decay.pressure"))
+            m["variables"][name] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
+            rhs = Dict(
+                "op" => "faq", "args" => [input], "ranges" => Dict("i" => Dict("from" => "x")),
+                "output_idx" => ["i"], "expr" => Dict("op" => "index", "args" => [input, "i"])
+            )
+            push!(m["equations"], Dict("lhs" => name, "rhs" => rhs))
+        end
+        rc = decay_config(write_toy("data_ic_chain.esm", doc))
+        dir = plan_data_case("data.ic_chain", rc, tspan)
+        run, _ = build_plan_run(dir)
+        @test run.u0 == [1.0, 1.25, 1.5]
     end
 
     @testset "a mapped guess reads data at the start of the run" begin

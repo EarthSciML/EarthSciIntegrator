@@ -20,6 +20,7 @@ pub mod codes {
     pub const UNSUPPORTED_INCREMENT_ADJOINT: &str = "unsupported_increment_adjoint";
     pub const MAP_SHAPE_MISMATCH: &str = "map_shape_mismatch";
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
+    pub const SPLIT_EXPLICIT_INVALID: &str = "split_explicit_invalid";
     pub const UNSUPPORTED_CROSSING_UPDATE: &str = "unsupported_crossing_update";
     pub const UNSUPPORTED_DT_SCOPE: &str = "unsupported_dt_scope";
     pub const UNSUPPORTED_HELD_INPUTS: &str = "unsupported_held_inputs";

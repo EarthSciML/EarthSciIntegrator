@@ -211,21 +211,28 @@ end
 function form_W(J::BlockJacobian, α, mass = nothing)
     nc, n = J.ncells, J.n
     T = promote_type(eltype(J.data), typeof(α))
-    W = Vector{T}(undef, length(J.data))
+    W = BlockJacobian(nc, n, Vector{T}(undef, length(J.data)))
+    return form_W!(W, J, α, mass)
+end
+
+function form_W!(W::BlockJacobian, J::BlockJacobian, α, mass)
+    nc, n = J.ncells, J.n
     @inbounds for i in 0:(n - 1), j in 0:(n - 1)
         base = (i * n + j) * nc
         for c in 1:nc
-            W[base + c] = i == j && (mass === nothing || !mass[i * nc + c]) ? α - J.data[base + c] : -J.data[base + c]
+            W.data[base + c] = i == j && (mass === nothing || !mass[i * nc + c]) ? α - J.data[base + c] : -J.data[base + c]
         end
     end
-    return BlockJacobian{T}(nc, n, W)
+    return W
 end
 
-function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
+lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T} = lu_factor!(W, pivot, Int[], Vector{Base.promote_op(inv, T)}())
+function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector) where {T}
     nc, n = W.ncells, W.n
     a = W.data
     at(i, j) = (i * n + j) * nc          # 0-based (i, j) → offset of lane 0, minus 1
-    perm = Vector{Int}(undef, n * nc)
+    resize!(perm, n * nc)
+    resize!(pinv, nc)
     ok = true
     @inbounds for k in 0:(n - 1)
         if pivot
@@ -254,7 +261,9 @@ function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
             _singular_pivot(a[at(k, k) + c]) && (ok = false)
         end
         ok || return BlockLU{T}(nc, n, a, perm, false)
-        pinv = [inv(a[at(k, k) + c]) for c in 1:nc]
+        for c in 1:nc
+            pinv[c] = inv(a[at(k, k) + c])
+        end
         for i in (k + 1):(n - 1)
             for c in 1:nc
                 a[at(i, k) + c] = a[at(i, k) + c] * pinv[c]
@@ -270,11 +279,13 @@ function lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T}
 end
 
 function lu_solve(F::BlockLU, b::AbstractVector)
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+function lu_solve!(F::BlockLU, x::AbstractVector)
     nc, n, a = F.ncells, F.n, F.F
     at(i, j) = (i * n + j) * nc
-    T = promote_type(eltype(a), eltype(b))
-    x = Vector{T}(undef, length(b))
-    copyto!(x, b)
     @inbounds for k in 0:(n - 1), c in 1:nc
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
