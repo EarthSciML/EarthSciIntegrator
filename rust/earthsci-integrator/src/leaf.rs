@@ -185,6 +185,7 @@ pub struct LeafSpec<T: Scalar> {
     pub structure: Structure,
     /// The banded solver's full layout, including staggered and frozen-only DOFs.
     pub column_layout: Option<Arc<ColumnLayout>>,
+    pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
     pub alg: String,
     pub method: LeafMethod,
     pub dt_mode: DtMode,
@@ -1081,6 +1082,13 @@ impl<T: Scalar> LeafSpec<T> {
                                 .workspace(n, self.structure, *ls)
                                 .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
                         };
+                        if let (
+                            Some(pattern),
+                            earthsci_integrator_solvers::linalg::LinearSolver::Block(lu),
+                        ) = (&self.block_reduction, &mut w.lu)
+                        {
+                            lu.set_reduction(pattern.clone());
+                        }
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),

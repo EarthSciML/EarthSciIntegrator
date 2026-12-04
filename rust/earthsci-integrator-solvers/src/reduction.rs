@@ -1,0 +1,169 @@
+//! Sparse elimination for independent blocks reducible by rows with at most
+//! one remaining off-diagonal. This includes a tridiagonal path, as well as
+//! a path obtained by substituting diagnostic variables into its equations.
+
+use crate::scalar::Scalar;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug)]
+struct Pivot {
+    row: usize,
+    next: Option<usize>,
+    below: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockReduction {
+    order: Vec<Pivot>,
+}
+
+impl BlockReduction {
+    pub(crate) fn size(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Construct from the union of all blocks' possible nonzero positions.
+    /// Shifting by a diagonal leaves this off-diagonal pattern unchanged.
+    pub fn from_pattern(n: usize, edges: impl IntoIterator<Item = (usize, usize)>) -> Option<Self> {
+        if n < 3 {
+            return None;
+        }
+        let mut rows = vec![BTreeSet::new(); n];
+        let mut columns = vec![BTreeSet::new(); n];
+        for (i, j) in edges {
+            if i >= n || j >= n {
+                return None;
+            }
+            if i != j {
+                rows[i].insert(j);
+                columns[j].insert(i);
+            }
+        }
+        let mut ready: BTreeSet<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, cols)| cols.len() <= 1)
+            .map(|(i, cols)| (cols.len(), i))
+            .collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some((_, p)) = ready.pop_first() {
+            let next = rows[p].first().copied();
+            if let Some(q) = next {
+                columns[q].remove(&p);
+            }
+            let below: Vec<_> = std::mem::take(&mut columns[p]).into_iter().collect();
+            for &i in &below {
+                ready.remove(&(rows[i].len(), i));
+                rows[i].remove(&p);
+                if let Some(q) = next.filter(|&q| q != i) {
+                    rows[i].insert(q);
+                    columns[q].insert(i);
+                }
+                if rows[i].len() <= 1 {
+                    ready.insert((rows[i].len(), i));
+                }
+            }
+            order.push(Pivot {
+                row: p,
+                next,
+                below,
+            });
+        }
+        (order.len() == n).then_some(Self { order })
+    }
+
+    /// A = L U, with a unit diagonal in L. Keep the upper entry unscaled
+    /// so its contribution can be subtracted before division in the solve.
+    /// Accept a pivot only when partial pivoting would also use that row.
+    /// The caller can retry the original matrix with pivoted dense LU.
+    pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> bool {
+        let n = self.order.len();
+        let at = |i: usize, j: usize| (i * n + j) * lanes;
+        for pivot in &self.order {
+            let p = pivot.row;
+            let diag = at(p, p);
+            let upper = pivot.next.map(|q| (q, at(p, q)));
+            if a[diag..diag + lanes]
+                .iter()
+                .any(|&d| d == T::zero() || !d.is_finite())
+                || upper.is_some_and(|(_, pq)| a[pq..pq + lanes].iter().any(|v| !v.is_finite()))
+            {
+                return false;
+            }
+            for &i in &pivot.below {
+                let ip = at(i, p);
+                let update = upper.map(|(q, pq)| (at(i, q), pq));
+                for lane in 0..lanes {
+                    let d = a[diag + lane];
+                    let z = a[ip + lane];
+                    if !z.is_finite() || z.to_f64().abs() > d.to_f64().abs() {
+                        return false;
+                    }
+                    let multiplier = z / d;
+                    if z != T::zero() && multiplier == T::zero() {
+                        return false;
+                    }
+                    a[ip + lane] = multiplier;
+                    if let Some((iq, pq)) = update {
+                        let value = a[iq + lane] - multiplier * a[pq + lane];
+                        if !value.is_finite() {
+                            return false;
+                        }
+                        a[iq + lane] = value;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn solve<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
+        let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
+        for pivot in &self.order {
+            let p = pivot.row;
+            for &i in &pivot.below {
+                for c in 0..lanes {
+                    let change = a[at(i, p) + c] * b[p * lanes + c];
+                    b[i * lanes + c] -= change;
+                }
+            }
+        }
+        for pivot in self.order.iter().rev() {
+            let p = pivot.row;
+            if let Some(q) = pivot.next {
+                for c in 0..lanes {
+                    let change = a[at(p, q) + c] * b[q * lanes + c];
+                    b[p * lanes + c] -= change;
+                }
+            }
+            for c in 0..lanes {
+                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+            }
+        }
+    }
+
+    pub(crate) fn solve_t<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
+        let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
+        for pivot in &self.order {
+            let p = pivot.row;
+            for c in 0..lanes {
+                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+            }
+            if let Some(q) = pivot.next {
+                for c in 0..lanes {
+                    let change = a[at(p, q) + c] * b[p * lanes + c];
+                    b[q * lanes + c] -= change;
+                }
+            }
+        }
+        for pivot in self.order.iter().rev() {
+            let p = pivot.row;
+            for &i in &pivot.below {
+                for c in 0..lanes {
+                    let change = a[at(i, p) + c] * b[i * lanes + c];
+                    b[p * lanes + c] -= change;
+                }
+            }
+        }
+    }
+}
