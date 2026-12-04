@@ -224,6 +224,9 @@ pub enum Node {
         limits: Option<Value>,
         /// Its own resolution under limits, a duration or "none" (D142).
         resolution: Option<Value>,
+        /// Under limits, the id of a child of its sequence after whose
+        /// leading solves the limits are evaluated (D178).
+        after: Option<String>,
     },
     /// `every` (spec/run-config.md §4.9), `hold` none.
     Every {
@@ -351,6 +354,8 @@ struct SubNode {
     limits: Option<Value>,
     #[serde(default)]
     resolution: Option<Value>,
+    #[serde(default)]
+    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -457,12 +462,18 @@ impl Node {
                         "subcycle needs exactly one of n and limits".into(),
                     ));
                 }
+                if s.after.is_some() && s.limits.is_none() {
+                    return Err(Error::Config(
+                        "subcycle after needs limits (spec/run-config.md §4.8, D178)".into(),
+                    ));
+                }
                 Ok(Node::Subcycle {
                     id: s.id,
                     child: Box::new(Node::from_value(&s.subcycle)?),
                     n: s.n,
                     limits: s.limits,
                     resolution: s.resolution,
+                    after: s.after,
                 })
             }
             "map" => {

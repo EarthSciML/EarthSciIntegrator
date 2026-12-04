@@ -111,15 +111,17 @@ mutable struct LimitSpec
 end
 
 """
-`step.after` (spec/run-config.md §5, D138): the position of child `id` of
-the root `sequence`, which with every child before it must be a `solve` node.
+`step.after` (spec/run-config.md §5, D138) and a subcycle's `after` (§4.8,
+D178): the position of child `id` of `seq`, the root or the subcycle's child,
+which must be a `sequence`, every child up to it a `solve` node. `what` names
+the key in messages.
 """
-function after_count(root, id::String)
-    root isa SequenceNode || throw(ConfigError("step.after: the schedule root is not a sequence"))
-    j = findfirst(c -> c.id == id, root.children)
-    j === nothing && throw(ConfigError("step.after: $id is not a child of the root sequence"))
-    for c in root.children[1:j]
-        c isa SolveNode || throw(ConfigError("step.after: child $(c.id) of the root sequence, at or before $id, is not a solve node"))
+function after_count(seq, id::String, what::String = "step.after")
+    seq isa SequenceNode || throw(ConfigError("$what: $id needs a sequence"))
+    j = findfirst(c -> c.id == id, seq.children)
+    j === nothing && throw(ConfigError("$what: $id is not a child of the sequence"))
+    for c in seq.children[1:j]
+        c isa SolveNode || throw(ConfigError("$what: child $(c.id) of the sequence, at or before $id, is not a solve node"))
     end
     return j
 end
@@ -128,6 +130,8 @@ end
 function limit_spec(list, prob::ToyProblem, what)
     entries = Any[]
     for l in list
+        # An expression limit (D178) has the limit document of its name.
+        l isa AbstractDict && haskey(l, "name") && (l = String(l["name"]))
         if l isa AbstractString
             haskey(prob.limits, l) ||
                 throw(ConfigError("$what: step limit $l has no limit document; observed limits come from a plan (spec/plan.md §6.8)"))
@@ -541,6 +545,7 @@ function next_path!(ctx::ExecCtx, id::String)
 end
 
 _params(run::Run, ::ForwardMode) = run.pcur === nothing ? run.p : run.pcur
+mode_is_forward(m) = m isa ForwardMode
 _params(run::Run, m::ReplayMode) = m.p
 _params(run::Run, ctx::ExecCtx) = ctx.increment_params === nothing ? _params(run, ctx.mode) : ctx.increment_params
 """The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
@@ -790,6 +795,32 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
     p = _params(run, ctx.mode)
     a, n = ta, 0
     while a != tb
+        if node.after > 0
+            # D178: the leading solves at the substep's start, then the limits
+            # on the state they leave; their records carry the substep's Δ.
+            seq = node.child
+            history = Vector{eltype(u)}[]
+            if mode_is_forward(ctx.mode)
+                n0 = length(ctx.mode.tape.records)
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, a)
+                h, _, isstop = limit_step(run.prob, node.limits, u, _params(run, ctx.mode), a, tb, "remaining")
+                b = isstop ? tb : a + h
+                for i in (n0 + 1):length(ctx.mode.tape.records)
+                    r = ctx.mode.tape.records[i]
+                    r isa SolveRecord && (ctx.mode.tape.records[i] = SolveRecord(r.path, r.t, b - a, r.z, r.iterations, r.recover, r.active))
+                end
+            else
+                # Replay: the substep's end from its first solve's record.
+                s1 = seq.children[1].id
+                key = invocation_path(ctx.k, s1, get(ctx.occ, s1, 0))
+                haskey(ctx.mode.tape, key) || throw(ReplayMismatchError("the tape has no record $key"))
+                b = a + ctx.mode.tape[key].dt
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, b)
+            end
+            u = advance_sequence!(run, ctx, seq, (node.after + 1):length(seq.children), history, u, a, b)
+            a, n = b, n + 1
+            continue
+        end
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
         u = advance!(run, ctx, node.child, u, a, b)

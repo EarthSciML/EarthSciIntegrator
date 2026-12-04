@@ -304,6 +304,7 @@ pub struct CheckContext<'a> {
 pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     check_unsupported(root, cx)?;
     check_step_limits(cx)?;
+    check_expr_limits(root, cx)?;
     rule_2(root, cx)?;
     rule_3(root, cx)?;
     rule_5(root, cx)?;
@@ -1283,6 +1284,37 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
+    // A subcycle's `after` (D178) names a child of its sequence, a solve node
+    // with only solve nodes before it, as step.after does the root's.
+    for n in root.preorder() {
+        let (Kind::Subcycle(child), Some(a)) = (&n.kind, n.value.get("after")) else {
+            continue;
+        };
+        let a = a.as_str().unwrap_or_default();
+        let at = n.key_ptr("after");
+        let kids = if matches!(child.kind, Kind::Sequence(_)) {
+            child.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!("the subcycle's after {a} is not a child of its sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!(
+                    "node {}, at or before the subcycle's after {a} in its sequence, is not a solve node: it would run before its substep's size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
     // step.after names a child of the root sequence, a solve node with only
     // solve nodes before it (D138).
     if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
@@ -1763,8 +1795,9 @@ pub fn write(
             if let Some(Value::Array(limits)) = n.value.get("limits") {
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
-                    if l.is_string() {
-                        // An observed limit as written (§7.1, D132).
+                    if l.is_string() || l.get("expr").is_some() {
+                        // An observed limit, or an expression limit (D178),
+                        // as written (§7.1, D132).
                         list.push(l.clone());
                         continue;
                     }
@@ -1780,6 +1813,10 @@ pub fn write(
                         json!(dur(r, n.key_ptr("resolution"))?)
                     };
                     out.insert("resolution".into(), v);
+                }
+                // Its leading solves (D178), as given.
+                if let Some(a) = n.value.get("after") {
+                    out.insert("after".into(), a.clone());
                 }
             }
         }
@@ -2081,4 +2118,212 @@ mod split_derivative_tests {
         assert_eq!(jacobian_use(&node, "h"), Some(RhsOnly));
         assert_eq!(jacobian_use(&node, "absent"), None);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D178)
+
+/// Every `limits` list of the run config with its pointer: `step.limits`,
+/// then each subcycle's, in tree order.
+fn limit_lists<'a>(root: &'a Node, rc: &'a RunConfig) -> Vec<(&'a Vec<Value>, String)> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(l)) = rc.at("/step/limits") {
+        out.push((l, "/step/limits".to_string()));
+    }
+    for n in root.preorder() {
+        if let (Kind::Subcycle(_), Some(Value::Array(l))) = (&n.kind, n.value.get("limits")) {
+            out.push((l, n.key_ptr("limits")));
+        }
+    }
+    out
+}
+
+/// Every expression limit, `(name, expr)`, in code-point order of name
+/// (§6.8, D178).
+pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
+    let mut out = BTreeMap::new();
+    for (list, _) in limit_lists(root, rc) {
+        for l in list {
+            if let (Some(n), Some(e)) = (l.get("name").and_then(Value::as_str), l.get("expr")) {
+                out.insert(n.to_string(), e.clone());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// §7.1 (D178): each expression limit, `step.limits` then the subcycles' in
+/// tree order, entries in written order: its name is an identifier without
+/// a dot used by no other expression limit (`limit_expr_invalid` at
+/// `name`); its expression's names resolve (`name_unresolved` at `expr`) and
+/// its shape is one ([`expr_shape`]; `limit_expr_invalid` at `expr`).
+fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (list, base) in limit_lists(root, cx.rc) {
+        for (i, l) in list.iter().enumerate() {
+            let Some(e) = l.get("expr") else { continue };
+            let at = ptr(&base, i);
+            let name = l.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !seen.insert(name.to_string()) {
+                return Err(refuse(
+                    codes::LIMIT_EXPR_INVALID,
+                    ptr(&at, "name"),
+                    format!("the expression limit name {name} is used twice"),
+                ));
+            }
+            expr_shape(e, cx.info, &BTreeSet::new(), &mut BTreeSet::new())
+                .map_err(|(code, m)| refuse(code, ptr(&at, "expr"), m))?;
+        }
+    }
+    Ok(())
+}
+
+type ShapeError = (&'static str, String);
+
+/// The shape of an expression limit (D178), and the model names it reads,
+/// into `refs`: a number, `t` and an index name bound by an enclosing `faq`
+/// are scalars; a model name has its variable's shape; `index` is a scalar;
+/// a `faq` is one when it has no output indices (an array-valued `faq` is
+/// refused: its `reduce` gives the minimum over cells); any other operator
+/// has the one shape of its array arguments, which must agree.
+pub fn expr_shape(
+    e: &Value,
+    info: &ModelInfo,
+    bound: &BTreeSet<String>,
+    refs: &mut BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ShapeError> {
+    let name =
+        |s: &str, refs: &mut BTreeSet<String>| -> std::result::Result<Vec<String>, ShapeError> {
+            if bound.contains(s) || s == "t" {
+                return Ok(vec![]);
+            }
+            if !info.is_name(s) {
+                return Err((
+                    codes::NAME_UNRESOLVED,
+                    format!("{s} is not a name of the flattened model"),
+                ));
+            }
+            refs.insert(s.to_string());
+            Ok(info
+                .array_shapes
+                .get(s)
+                .or_else(|| info.undeclared_axes.get(s))
+                .cloned()
+                .unwrap_or_default())
+        };
+    match e {
+        Value::Number(_) => Ok(vec![]),
+        Value::String(s) => name(s, refs),
+        Value::Object(o) => {
+            let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+            let args: Vec<&Value> = o
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            match op {
+                "index" => {
+                    if let Some(Value::String(v)) = args.first() {
+                        name(v, refs)?;
+                    }
+                    for a in args.iter().skip(1) {
+                        expr_shape(a, info, bound, refs)?;
+                    }
+                    Ok(vec![])
+                }
+                "faq" => {
+                    let out_idx = o
+                        .get("output_idx")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if out_idx > 0 {
+                        return Err((
+                            codes::LIMIT_EXPR_INVALID,
+                            "an expression limit's faq has output indices; reduce it over every index (a limit is one value)".into(),
+                        ));
+                    }
+                    let mut b = bound.clone();
+                    if let Some(r) = o.get("ranges").and_then(Value::as_object) {
+                        b.extend(r.keys().cloned());
+                    }
+                    for k in ["expr", "filter"] {
+                        if let Some(x) = o.get(k) {
+                            expr_shape(x, info, &b, refs)?;
+                        }
+                    }
+                    Ok(vec![])
+                }
+                "makearray" => Err((
+                    codes::LIMIT_EXPR_INVALID,
+                    "an expression limit cannot contain makearray".into(),
+                )),
+                _ => {
+                    let mut shape: Vec<String> = vec![];
+                    for a in &args {
+                        let s = expr_shape(a, info, bound, refs)?;
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if shape.is_empty() {
+                            shape = s;
+                        } else if shape != s {
+                            return Err((
+                                codes::LIMIT_EXPR_INVALID,
+                                format!(
+                                    "an expression limit combines arrays of shapes {shape:?} and {s:?}; its arrays must have one shape"
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(shape)
+                }
+            }
+        }
+        _ => Err((
+            codes::LIMIT_EXPR_INVALID,
+            format!("{e} is not an expression"),
+        )),
+    }
+}
+
+/// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D178):
+/// the expression itself when it is a scalar, else the minimum over the
+/// cells of its shape of the expression read cell by cell, each array
+/// name outside a `faq` read at the cell.
+pub fn expr_limit_rhs(e: &Value, info: &ModelInfo) -> Value {
+    let shape = expr_shape(e, info, &BTreeSet::new(), &mut BTreeSet::new()).unwrap_or_default();
+    if shape.is_empty() {
+        return e.clone();
+    }
+    let names: Vec<String> = (1..=shape.len()).map(|k| format!("_l{k}")).collect();
+    fn at_cell(e: &Value, info: &ModelInfo, names: &[String]) -> Value {
+        let is_array =
+            |s: &str| info.array_shapes.contains_key(s) || info.undeclared_axes.contains_key(s);
+        match e {
+            Value::String(s) if is_array(s) => {
+                let mut args = vec![json!(s)];
+                args.extend(names.iter().map(|x| json!(x)));
+                json!({"op": "index", "args": args})
+            }
+            Value::Object(o) => {
+                let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+                if op == "index" || op == "faq" {
+                    return e.clone();
+                }
+                let mut o = o.clone();
+                if let Some(Value::Array(a)) = o.get("args") {
+                    let a: Vec<Value> = a.iter().map(|x| at_cell(x, info, names)).collect();
+                    o.insert("args".into(), Value::Array(a));
+                }
+                Value::Object(o)
+            }
+            _ => e.clone(),
+        }
+    }
+    let ranges: Map<String, Value> = names
+        .iter()
+        .zip(&shape)
+        .map(|(n, s)| (n.clone(), json!({"from": s})))
+        .collect();
+    json!({"op": "faq", "args": [], "output_idx": [], "ranges": ranges, "reduce": "min", "expr": at_cell(e, info, &names)})
 }

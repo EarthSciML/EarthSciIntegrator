@@ -267,3 +267,62 @@ fn subcycle_resolution() {
     assert_eq!(subs(&run), n);
     assert_eq!(n, [3, 4, 5, 6]);
 }
+
+/// An adaptive subcycle sized by an expression limit after its leading solve
+/// (D178) on toy_subcycle_limit (spec/toy-problems.md §1.14): zlim =
+/// 0.1/(z + 0.01), its minimum over the cells, evaluated after the solve of
+/// z + z³ = c on each substep.
+#[test]
+fn subcycle_expression_limit_after_solve() {
+    let z: [f64; 3] = [0.2367329038645632, 0.6823278038280195, 1.0];
+    let subs = |run: &ForwardRun<f64>| -> Vec<usize> {
+        run.tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect()
+    };
+    let solve_dts = |run: &ForwardRun<f64>| -> Vec<f64> {
+        run.tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Solve { dt, .. } => Some(*dt),
+                _ => None,
+            })
+            .collect()
+    };
+    for case in ["after", "scalar"] {
+        let (run, spec) = run_fixture("toy_subcycle_limit", case);
+        // 0.1/1.01 floored to 0.09: eleven substeps, then 0.01.
+        assert_eq!(subs(&run), vec![12], "{case}");
+        let d = solve_dts(&run);
+        assert_eq!(d.len(), 12, "{case}: {d:?}");
+        for (k, dt) in d.iter().enumerate() {
+            let want = if k < 11 { 0.09 } else { 0.01 };
+            assert!((dt - want).abs() < 1e-12, "{case} {k}: {dt}");
+        }
+        let x = &run.outputs.last().unwrap().1;
+        for (i, zi) in z.iter().enumerate() {
+            let want = (1.0 - 0.09 * zi).powi(11) * (1.0 - 0.01 * zi);
+            assert!(
+                (x[i] - want).abs() < 1e-12,
+                "{case} cell {i}: {} {want}",
+                x[i]
+            );
+        }
+        let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+        assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+    }
+    // Without after the first substep sees the warm start z = 0: zlim = 10,
+    // so the maximum 1 s is the whole step.
+    let (run, _) = run_fixture("toy_subcycle_limit", "before");
+    assert_eq!(subs(&run), vec![1]);
+    let x = &run.outputs.last().unwrap().1;
+    for (i, zi) in z.iter().enumerate() {
+        assert!((x[i] - (1.0 - zi)).abs() < 1e-12, "cell {i}: {}", x[i]);
+    }
+}

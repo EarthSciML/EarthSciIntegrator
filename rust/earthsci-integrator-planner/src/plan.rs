@@ -1247,6 +1247,25 @@ fn plan_read(
             derived::to_bytes(&doc),
         ));
     }
+    // §6.8 (D178): each expression limit's document, `D(frozen_1)` its
+    // expression (the minimum over its cells for an array one).
+    for (n, e) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
+        let mut refs = BTreeSet::new();
+        let _ = schedule::expr_shape(&e, &info, &BTreeSet::new(), &mut refs);
+        let refs: BTreeSet<String> = refs.into_iter().filter(|x| info.is_observed(x)).collect();
+        let extra = vec![(
+            crate::algebraic::frozen_state(1),
+            json!({"type": "unknown", "default": 0.0}),
+            schedule::expr_limit_rhs(&e, &info),
+        )];
+        let doc = derived::frozen_residual_document(&info, &n, &extra, &refs);
+        planned.observed_docs.push((
+            Planned::derived_path(&n, "limit"),
+            "limit",
+            n.clone(),
+            derived::to_bytes(&doc),
+        ));
+    }
 
     // Pass 8: validation. `rhs_sum` is structural: it builds and evaluates
     // nothing (§8.1, D91).
