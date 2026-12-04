@@ -357,17 +357,24 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
     /// Its averaged inputs (D178), by qualified observed name, if it is a
     /// `split_explicit` scalar operator that averages some; empty otherwise.
-    fn averaged(&self) -> Vec<String> {
-        Vec::new()
+    fn averaged(&self) -> &[String] {
+        &[]
     }
     /// Evaluates its averaged inputs (D178) at the model state `u`, the end
     /// of a `split_explicit` substep, and adds them to the stage's sums. A
     /// no-op without averaged inputs.
     fn accumulate(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Sets its averaged inputs, for the calls that follow in the current
-    /// step scope, to the stage's sums divided by `m`, the stage's substep
-    /// count (D178). A no-op without averaged inputs.
+    /// Sets the held inputs for the scalar tendency: the stage's averages
+    /// over its `m` substeps (D178) and the step-start values (D181).
     fn average(&self, _m: usize) {}
+    /// Inputs taken at the split step's start, by qualified observed name.
+    fn started(&self) -> &[String] {
+        &[]
+    }
+    /// Evaluates its step-start inputs (D181) at the model state `u`, the
+    /// state the step starts from, and keeps them for the step's stages. A
+    /// no-op without step-start inputs.
+    fn start_step(&self, _u: &[T], _p: &[f64], _t: f64) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.

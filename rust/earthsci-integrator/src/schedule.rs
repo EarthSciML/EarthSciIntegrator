@@ -22,7 +22,7 @@ use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnV
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -1161,25 +1161,7 @@ fn build_leaf<T: Scalar>(
         }
     };
 
-    let mut binds = Vec::new();
-    for (name, kind) in l.bind_dt.iter().flatten() {
-        let i = pb
-            .param_names
-            .iter()
-            .position(|p| p == name)
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "leaf {id}: bind_dt names unknown parameter {name:?}"
-                ))
-            })?;
-        let k = match kind.as_str() {
-            "leaf" => BindKind::Leaf,
-            "node" => BindKind::Node,
-            "macro" => BindKind::Macro,
-            o => return Err(Error::Config(format!("leaf {id}: bind_dt value {o:?}"))),
-        };
-        binds.push((i, k));
-    }
+    let binds = resolve_bind_dt(&pb.param_names, l.bind_dt.as_ref(), &format!("leaf {id}"))?;
     // spec/methods.md §9: the first step evaluates f before there is a step
     // whose size a "leaf" binding could give.
     if dt_mode == DtMode::Adaptive && dt0.is_none() && binds.iter().any(|b| b.1 == BindKind::Leaf) {
@@ -1295,6 +1277,29 @@ fn build_leaf<T: Scalar>(
     })
 }
 
+fn resolve_bind_dt(
+    param_names: &[String],
+    values: Option<&BTreeMap<String, String>>,
+    context: &str,
+) -> Result<Vec<(usize, BindKind)>, Error> {
+    let mut binds = Vec::new();
+    for (name, kind) in values.into_iter().flatten() {
+        let i = param_names.iter().position(|p| p == name).ok_or_else(|| {
+            Error::Config(format!(
+                "{context}: bind_dt names unknown parameter {name:?}"
+            ))
+        })?;
+        let k = match kind.as_str() {
+            "leaf" => BindKind::Leaf,
+            "node" => BindKind::Node,
+            "macro" => BindKind::Macro,
+            o => return Err(Error::Config(format!("{context}: bind_dt value {o:?}"))),
+        };
+        binds.push((i, k));
+    }
+    Ok(binds)
+}
+
 /// Builds a `split_explicit` node (spec/run-config.md §4.11, D175): a
 /// leaf over the slow and frozen operators, for their right-hand side and
 /// frozen sum, and one fixed-step leaf per fast operator.
@@ -1370,13 +1375,16 @@ fn build_split<T: Scalar>(
     }
     // D178: the scalar operators, one leaf evaluated after each stage's
     // substeps at the stage's predictor; they write no fast state.
-    let scalar = if se.scalar.is_empty() {
-        None
-    } else {
-        for name in &se.scalar {
+    // D181: and the last stage's, which replace them on the step's last
+    // stage and write the same states.
+    let build_scalar = |names: &Vec<String>, part: &str| -> Result<Option<LeafSpec<T>>, Error> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        for name in names {
             if se.slow.contains(name) || se.fast.contains(name) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: operator {name:?} is both scalar and {}",
+                    "split_explicit {id}: operator {name:?} is both {part} and {}",
                     if se.slow.contains(name) {
                         "slow"
                     } else {
@@ -1392,34 +1400,71 @@ fn build_split<T: Scalar>(
             })?;
             if let Some(j) = op.writes().iter().find(|j| fast_dofs.contains(*j)) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: scalar operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
+                    "split_explicit {id}: {part} operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
                 )));
             }
         }
-        let v = json!({"leaf": se.scalar, "alg": "ForwardEuler", "dt": "step"});
-        Some(build_leaf(
+        let v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
+        Ok(Some(build_leaf(
             &leaf_node(v)?,
-            &format!("{id}.scalar"),
+            &format!("{id}.{part}"),
             pb,
             needs,
-        )?)
+        )?))
     };
-    // D178: `average` is exactly what the scalar operators average (the
-    // planner turns each entry into a scalar operator's averaged inputs).
-    let averaged: std::collections::BTreeSet<String> = scalar
-        .iter()
-        .flat_map(|l| &l.ops)
-        .flat_map(|op| op.averaged())
-        .collect();
-    if let Some(o) = se.average.iter().find(|o| !averaged.contains(*o)) {
-        return Err(Error::Config(format!(
-            "split_explicit {id}: average names {o:?}, which no scalar operator of the node averages; a scalar operator averages the average entries its terms read (spec/run-config.md §4.11)"
-        )));
+    let scalar = build_scalar(&se.scalar, "scalar")?;
+    let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
+    if let Some(last) = &scalar_last {
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        if last.dofs != sc_dofs {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
+            )));
+        }
     }
-    if let Some(o) = averaged.iter().find(|o| !se.average.contains(*o)) {
-        return Err(Error::Config(format!(
-            "split_explicit {id}: a scalar operator averages {o:?}, which the node's average does not name (spec/run-config.md §4.11)"
-        )));
+    let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
+    for (key, expected, actual) in [
+        (
+            "average",
+            &se.average,
+            scalar_ops
+                .clone()
+                .flat_map(|op| op.averaged())
+                .collect::<BTreeSet<_>>(),
+        ),
+        (
+            "step_start",
+            &se.step_start,
+            scalar_ops.clone().flat_map(|op| op.started()).collect(),
+        ),
+    ] {
+        if let Some(o) = expected.iter().find(|o| !actual.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: {key} names {o:?}, which no scalar operator reads with that sampling policy (spec/run-config.md §4.11)"
+            )));
+        }
+        if let Some(o) = actual.iter().find(|o| !expected.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: a scalar operator has held input {o:?}, which {key} does not name (spec/run-config.md §4.11)"
+            )));
+        }
+    }
+    let context = format!("split_explicit {id}");
+    let defaults = resolve_bind_dt(&pb.param_names, se.bind_dt.as_ref(), &context)?;
+    for name in se.scalar_bind_dt.keys() {
+        if !se.scalar.contains(name) && !se.scalar_last.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: scalar_bind_dt names {name:?}, which is not a scalar operator"
+            )));
+        }
+    }
+    let mut scalar_binds = BTreeMap::new();
+    for name in se.scalar.iter().chain(&se.scalar_last) {
+        let own = resolve_bind_dt(&pb.param_names, se.scalar_bind_dt.get(name), &context)?;
+        let binds: BTreeMap<_, _> = defaults.iter().copied().chain(own).collect();
+        if !binds.is_empty() {
+            scalar_binds.insert(name.clone(), binds.into_iter().collect());
+        }
     }
     let mut slow_only: Vec<usize> = slow
         .dofs
@@ -1438,6 +1483,8 @@ fn build_split<T: Scalar>(
         slow,
         fast,
         scalar,
+        scalar_last,
+        scalar_binds,
         slow_only,
         substeps: se.substeps,
         holds_any,

@@ -87,6 +87,9 @@ pub struct Planned {
     /// its held observeds, which the node's `average` names, in code-point
     /// order.
     pub averaged: BTreeMap<String, Vec<String>>,
+    /// Its observeds taken at the step's start state (D181): its held
+    /// observeds that the node's `step_start` names, in code-point order.
+    pub step_start: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -575,6 +578,7 @@ fn plan_read(
         lagged,
         carried,
         averaged,
+        step_start,
     } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
@@ -1148,6 +1152,7 @@ fn plan_read(
         lagged: lagged.clone(),
         carried: carried.clone(),
         averaged: averaged.clone(),
+        step_start: step_start.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1229,6 +1234,13 @@ fn plan_read(
                     // D177: the lagged-values document.
                     if let Some(d) = lagged_docs.get(name) {
                         e.push(("lagged", derived::to_bytes(d)));
+                    }
+                    // Different sample times need separate evaluation cones.
+                    if let (Some(avg), Some(start)) = (averaged.get(name), step_start.get(name)) {
+                        for (kind, obs) in [("averaged", avg), ("step_start", start)] {
+                            let doc = held_values_document(&info, name, obs);
+                            e.push((kind, derived::to_bytes(&doc)));
+                        }
                     }
                     e
                 },
@@ -1614,6 +1626,10 @@ impl Planned {
         // substeps.
         if let Some(a) = self.averaged.get(name) {
             out.insert("averaged".into(), json!(a));
+        }
+        // D181: and those it takes at the step's start state.
+        if let Some(a) = self.step_start.get(name) {
+            out.insert("step_start".into(), json!(a));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());

@@ -388,6 +388,7 @@
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
             "scalar": {"$ref": "#/$defs/operatorRefs"},
+            "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -425,6 +426,18 @@
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
+            },
+            "step_start": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "bind_dt": {"description": "Default bindings for all scalar operators.", "$ref": "#/$defs/bindDt"},
+            "scalar_bind_dt": {
+              "description": "Operator-specific scalar bindings written by the planner. These override the node's defaults for that operator.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
             }
           }
         }
