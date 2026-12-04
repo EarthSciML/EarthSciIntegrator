@@ -607,6 +607,8 @@ pub(crate) fn band_model_with(
 
             if !full_resolved && vb != 0.0 {
                 let mut previous = [None; 3];
+                let mut previous_side: [Option<(f64, f64, f64)>; 2] = [None; 2];
+                let mut previous_extrapolation = [None; 2];
                 for divisor in RESIDUAL_ROW_STEP_DIVISORS {
                     let probe = (u[c] + h / divisor) - u[c];
                     if probe <= step[c] {
@@ -614,6 +616,8 @@ pub(crate) fn band_model_with(
                     }
                     let Some((p, m)) = single_column_pair(probe) else {
                         previous = [None; 3];
+                        previous_side = [None; 2];
+                        previous_extrapolation = [None; 2];
                         continue;
                     };
                     let diffs = [
@@ -621,9 +625,27 @@ pub(crate) fn band_model_with(
                         ((p - f0[r]) / probe, p, f0[r]),
                         ((f0[r] - m) / probe, f0[r], m),
                     ];
-                    for ((value, a, b), prior) in diffs.into_iter().zip(&mut previous) {
+                    for (side, ((value, a, b), prior)) in
+                        diffs.into_iter().zip(&mut previous).enumerate()
+                    {
                         let floor = 4.0 * EPS * floor_scale(r, a, b) / probe;
-                        if let Some(ratio) = agree(prior, value, floor) {
+                        let direct = agree(prior, value, floor);
+                        let extrapolated = if side > 0 {
+                            // Cancel the leading one-sided truncation error
+                            // using two estimates in the same direction.
+                            let old = previous_side[side - 1].replace((probe, value, floor));
+                            if let Some((old_step, old_value, old_floor)) = old {
+                                let fraction = probe / old_step;
+                                let slope = (value - fraction * old_value) / (1.0 - fraction);
+                                let error = (floor + fraction * old_floor) / (1.0 - fraction);
+                                agree(&mut previous_extrapolation[side - 1], slope, error)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ratio) = direct.or(extrapolated) {
                             check_other_columns(&mut report)?;
                             report.record_fallback(ratio);
                             report.accepted_by_residual_row_steps += 1;
@@ -1131,6 +1153,19 @@ mod tests {
         let missing = |v: &[f64]| vec![f(v)[0] + 1e-7 * (v[2] - 1.0), v[1], 0.0];
         let err = check(missing, &u, &jb).unwrap_err();
         assert!(err.contains("the bands omit"), "{err}");
+    }
+
+    #[test]
+    fn one_sided_residual_extrapolation_removes_curvature_error() {
+        let u = [1e-19, 1.0];
+        let f = |v: &[f64]| {
+            let x = v[0].max(0.0);
+            vec![v[1] + 2.0 * x + 1e8 * x * x, v[1]]
+        };
+        let jb = sparse(&[((0, 0), 2.0), ((0, 1), 1.0), ((1, 1), 1.0)]);
+        let r = check(f, &u, &jb).expect("extrapolation resolves the local slope");
+        assert_eq!(r.accepted_by_residual_row_steps, 1, "{r:?}");
+        assert!(r.worst_entry < 0.1, "{r:?}");
     }
 
     #[test]
