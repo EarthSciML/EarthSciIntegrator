@@ -690,6 +690,11 @@ pub struct PlannedOperator {
     /// Every model state's first canonical DOF and extents, in canonical
     /// order (§8.2).
     pub(crate) states: Vec<(usize, Vec<usize>)>,
+    /// Every model state's index sets, in the order of `states`.
+    shapes: Vec<Vec<String>>,
+    /// Pointwise with `structure.block`: `None` for a `block_diagonal`
+    /// block, the block's `cell_axes` for a `cell_block` one (D179).
+    cell_axes: Option<Option<Vec<String>>>,
     depends_on_t: bool,
     linear_in_u: bool,
     /// Canonical DOFs written, ascending.
@@ -936,6 +941,57 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             ncols: hext.iter().product(),
             vars,
         })
+    }
+    fn cell_axes(&self) -> Option<Option<Vec<String>>> {
+        self.cell_axes.clone()
+    }
+    fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
+        // §8.3, D179: every state variable at `dofs` whole and holding each
+        // cell axis at one dimension, with the same extents along them.
+        let mut cells = Vec::with_capacity(dofs.len());
+        let mut cext: Option<Vec<usize>> = None;
+        for ((start, ext), shape) in self.states.iter().zip(&self.shapes) {
+            let len: usize = ext.iter().product();
+            let lo = dofs.partition_point(|&j| j < *start);
+            let hi = dofs.partition_point(|&j| j < start + len);
+            if hi == lo {
+                continue;
+            }
+            if hi - lo != len || shape.len() != ext.len() {
+                return None;
+            }
+            let mut at = Vec::with_capacity(axes.len());
+            for a in axes {
+                let mut d = (0..shape.len()).filter(|&i| shape[i] == *a);
+                let first = d.next()?;
+                if d.next().is_some() {
+                    return None;
+                }
+                at.push(first);
+            }
+            let e: Vec<usize> = at.iter().map(|&d| ext[d]).collect();
+            match &cext {
+                None => cext = Some(e),
+                Some(c) if *c == e => {}
+                _ => return None,
+            }
+            // Element f (column-major over `ext`) lies in the cell its
+            // indices along the cell axes give, column-major over them.
+            for f in 0..len {
+                let (mut rest, mut idx) = (f, vec![0; ext.len()]);
+                for (i, &n) in ext.iter().enumerate() {
+                    idx[i] = rest % n;
+                    rest /= n;
+                }
+                let (mut cell, mut stride) = (0, 1);
+                for &d in &at {
+                    cell += idx[d] * stride;
+                    stride *= ext[d];
+                }
+                cells.push(cell);
+            }
+        }
+        (cells.len() == dofs.len()).then_some(cells)
     }
     fn band_entries(&self) -> Vec<(usize, usize)> {
         self.points.iter().map(|&(_, r, c)| (r, c)).collect()
@@ -3144,6 +3200,20 @@ fn build_operator(
         structure,
         blockable,
         states: dofs.states.values().cloned().collect(),
+        shapes: dofs
+            .states
+            .keys()
+            .map(|x| shapes.get(x).cloned().unwrap_or_default())
+            .collect(),
+        cell_axes: (entry["locality"]["class"].as_str() == Some("pointwise")
+            && st.get("block").is_some())
+        .then(|| {
+            st["block"]["cell_axes"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+        }),
         depends_on_t,
         linear_in_u,
         writes,

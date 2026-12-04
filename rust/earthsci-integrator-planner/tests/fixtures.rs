@@ -112,6 +112,12 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
     ("toy_column_staggered", "linearized"),
+    ("cell_block_leaf", "linearized"),
+    ("cell_block_leaf", "linearized_dense"),
+    ("cell_block_leaf", "rodas4"),
+    ("cell_block_leaf", "rodas4_dense"),
+    ("cell_block_leaf", "trbdf2_nopivot"),
+    ("cell_block_leaf", "trbdf2_dense"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -870,7 +876,8 @@ fn hand_bands_agree() {
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
-    // `toy_column_staggered`'s face set (D153).
+    // `toy_column_staggered`'s face set (D153), and none for
+    // `cell_block_leaf`'s sums over bins (D179).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -879,6 +886,7 @@ fn hand_bands_agree() {
                 | "argument_bands"
                 | "toy_column_imex"
                 | "toy_column_staggered"
+                | "cell_block_leaf"
         )
     }) {
         let ours = planned(fixture, case);
@@ -1489,6 +1497,30 @@ fn toy_column_staggered() {
             "phys writes",
         );
     }
+}
+
+/// A pointwise leaf over states of mixed shapes whose operator has a
+/// `cell_block` structure has `cell_block` storage (D179): an omitted
+/// `linsolve` resolves to `block_lu` by the table's pointwise row, and its
+/// `dt_scope` stays `global`, since it has no lanes.
+#[test]
+fn cell_block_leaf() {
+    let p = planned("cell_block_leaf", "rodas4");
+    let o = p.operator_json("cond");
+    same(&o["locality"], &json!({"class": "pointwise"}), "locality");
+    assert_eq!(o["structure"]["class"], "cell_block");
+    same(
+        &o["structure"]["block"]["cell_axes"],
+        &json!(["lev"]),
+        "cell axes",
+    );
+    let leaf = &p.resolved_schedule;
+    same(
+        &leaf["linsolve"],
+        &json!({"block_lu": {"pivot": true, "refine": 0}}),
+        "linsolve",
+    );
+    same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");
 }
 
 #[test]

@@ -138,6 +138,19 @@ pub struct StructureFacts {
     /// Each operator's `structure.block.vars`, or `None` when it has no
     /// `structure.block`.
     pub block_vars: BTreeMap<String, Option<Vec<String>>>,
+    /// Each operator's `structure.block.cell_axes` (a `cell_block` block,
+    /// D179), or `None` when it has none.
+    pub cell_axes: BTreeMap<String, Option<Vec<String>>>,
+}
+
+/// A block's `cell_axes` (a `cell_block` block, D179), `None` for a
+/// `block_diagonal` one.
+fn block_cell_axes(b: &crate::structure::Block) -> Option<Vec<String>> {
+    b.json.get("cell_axes")?.as_array().map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    })
 }
 
 /// The numbers passes 5 and 8 evaluate, built on first use.
@@ -747,9 +760,15 @@ fn plan_read(
             "the model has algebraic equations; the \"auto\" schedule has no solve node or DAE (name one, spec/run-config.md §4.3, §4.10)",
         ));
     }
+    // Rule 19's block_diagonal storage: blocks of class block_diagonal,
+    // which name no cell axes (D179).
     let blocks: BTreeSet<String> = structures
         .iter()
-        .filter(|(_, st)| st.block.is_some())
+        .filter(|(_, st)| {
+            st.block
+                .as_ref()
+                .is_some_and(|b| block_cell_axes(b).is_none())
+        })
         .map(|(n, _)| n.clone())
         .collect();
     schedule::check(
@@ -1110,6 +1129,9 @@ fn plan_read(
         facts
             .block_vars
             .insert(name.clone(), st.block.as_ref().map(|b| b.vars.clone()));
+        facts
+            .cell_axes
+            .insert(name.clone(), st.block.as_ref().and_then(block_cell_axes));
     }
     trace("inputs");
     let inputs = settings::inputs(&rc, &info);
@@ -1605,6 +1627,35 @@ impl Planned {
             }
             Some(union.len())
         });
+        // D179: the cell axes the operators' cell blocks name, and whether
+        // every leaf state holds each of them at one dimension, with the
+        // same extents.
+        let named: BTreeSet<&Vec<String>> = names
+            .iter()
+            .filter_map(|o| {
+                facts
+                    .and_then(|f| f.cell_axes.get(o))
+                    .and_then(Option::as_ref)
+            })
+            .collect();
+        let blocks_diagonal = named.is_empty();
+        let cell_block_shapes = facts.is_some()
+            && named.len() == 1
+            && named.first().is_some_and(|axes| {
+                let exts: BTreeSet<Option<Vec<i64>>> = states
+                    .iter()
+                    .map(|s| {
+                        let sh = &self.model.shapes[s];
+                        axes.iter()
+                            .map(|a| {
+                                (sh.iter().filter(|x| *x == a).count() == 1)
+                                    .then(|| self.model.index_sets[a])
+                            })
+                            .collect()
+                    })
+                    .collect();
+                exts.len() == 1 && !exts.contains(&None)
+            });
         LeafFacts {
             class: schedule::leaf_class(n, &self.operators),
             stiff: stiffs.map(|v| v.into_iter().any(|s| s)),
@@ -1613,6 +1664,8 @@ impl Planned {
             reltol: schedule::reltol(n),
             dt_given: n.dt_given(),
             uniform_shapes,
+            blocks_diagonal,
+            cell_block_shapes,
             block_vars,
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),

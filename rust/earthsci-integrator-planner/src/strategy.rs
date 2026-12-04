@@ -130,6 +130,15 @@ pub struct LeafFacts {
     /// Whether the leaf's state variables are all arrays of one shape or all
     /// scalars (spec/operator-interface.md §8.3).
     pub uniform_shapes: bool,
+    /// Whether no operator's `structure.block` names cell axes (all are of
+    /// class `block_diagonal`), as `block_diagonal` storage needs (D179).
+    pub blocks_diagonal: bool,
+    /// Whether the operators' `cell_block` blocks name one set of cell
+    /// axes and every state of the leaf holds each of them at one
+    /// dimension with the same extents, as `cell_block` storage needs
+    /// (spec/operator-interface.md §8.3, D179); false while the structure
+    /// is not known.
+    pub cell_block_shapes: bool,
     /// The size of the union of its operators' `structure.block` variables
     /// when every operator has `structure.block`, `Some(None)` when one has
     /// none; `None` when structure is not known.
@@ -206,27 +215,31 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
     let unavailable = |m: &str| refuse(codes::AUTO_STRATEGY_UNAVAILABLE, pointer, m.to_string());
     match facts.class {
         Class::Pointwise => {
-            // Storage is block_diagonal only when the leaf's states are all
-            // arrays of one shape or all scalars and every operator has
-            // `structure.block`; the first condition needs no structure.
+            // Storage is block_diagonal when the leaf's states are all
+            // arrays of one shape or all scalars and every operator has a
+            // block_diagonal `structure.block`, and cell_block (D179) when
+            // every operator has `structure.block` and every state holds the
+            // cell axes its cell blocks name.
             let not_block = || {
                 unavailable(
-                    "the leaf's Jacobian storage is not block_diagonal, which block_lu and sparse_block_lu need",
+                    "the leaf's Jacobian storage is neither block_diagonal nor cell_block, which block_lu and sparse_block_lu need",
                 )
             };
-            if !facts.uniform_shapes {
+            if !facts.uniform_shapes && !facts.cell_block_shapes {
                 return Err(not_block());
             }
             let block = facts
                 .block_vars
                 .ok_or_else(|| not_known("the block size of a pointwise leaf"))?;
+            let storage =
+                (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
             match block {
-                Some(n) => Ok(if n <= 16 {
+                Some(n) if storage => Ok(if n <= 16 {
                     json!({"block_lu": {"pivot": true, "refine": 0}})
                 } else {
                     json!({"sparse_block_lu": {"refine": 0}})
                 }),
-                None => Err(not_block()),
+                _ => Err(not_block()),
             }
         }
         Class::Column => Ok(json!({"banded": {}})),
@@ -243,7 +256,7 @@ pub fn block_storage(facts: &LeafFacts) -> bool {
     !facts.coupled
         && block_diagonal_storage(
             facts.class,
-            facts.uniform_shapes,
+            facts.uniform_shapes && facts.blocks_diagonal,
             matches!(facts.block_vars, Some(Some(_))),
         )
 }
@@ -378,6 +391,8 @@ mod tests {
             reltol: 1e-3,
             dt_given: false,
             uniform_shapes: true,
+            blocks_diagonal: true,
+            cell_block_shapes: false,
             block_vars: Some(Some(3)),
             depends_on_t: false,
             coupled: false,
