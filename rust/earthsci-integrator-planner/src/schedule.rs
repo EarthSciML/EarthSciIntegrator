@@ -830,7 +830,34 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             }
         }
     }
+    // D181: the last-stage scalar operators replace the scalar ones on the
+    // step's last stage, so they write exactly the states those write.
+    let writes_of = |part: &str| -> BTreeSet<String> {
+        ops.iter()
+            .filter(|(_, p)| in_part(p, &ptr(&at, part)))
+            .filter_map(|(o, _)| cx.ops.get(o))
+            .flat_map(|op| op.writes.iter().cloned())
+            .collect()
+    };
+    let last_ptr = ptr(&at, "scalar_last");
+    if ops.iter().any(|(_, p)| in_part(p, &last_ptr)) {
+        let (sc, last) = (writes_of("scalar"), writes_of("scalar_last"));
+        if sc != last {
+            let odd: Vec<&String> = sc.symmetric_difference(&last).collect();
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                last_ptr,
+                format!("the scalar_last operators write {last:?} and the scalar operators {sc:?} (differing in {odd:?}); the last-stage operators replace the scalar ones on the step's last stage, so they write the same states"),
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Whether the pointer `p` is the part `part_ptr` itself or one of its
+/// entries (`.../scalar` is not a part of `.../scalar_last`).
+fn in_part(p: &str, part_ptr: &str) -> bool {
+    p == part_ptr || p.starts_with(&format!("{part_ptr}/"))
 }
 
 /// Strongest derivative requirement of all advancing uses of a named operator.
@@ -867,7 +894,10 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return (names(b.get("slow")) || names(b.get("scalar"))).then_some(RhsOnly);
+        return (names(b.get("slow"))
+            || names(b.get("scalar"))
+            || names(b.get("scalar_last")))
+        .then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
@@ -896,7 +926,7 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
         return out;
     };
     let body = n.key_ptr("split_explicit");
-    for part in ["slow", "fast", "scalar"] {
+    for part in ["slow", "fast", "scalar", "scalar_last"] {
         let at = ptr(&body, part);
         match b.get(part) {
             Some(Value::String(s)) => out.push((s.clone(), at)),
@@ -1858,14 +1888,15 @@ pub fn write(
             let at = n.key_ptr("split_explicit");
             let b = &n.value["split_explicit"];
             let mut body = Map::new();
-            for part in ["slow", "fast", "scalar"] {
+            for part in ["slow", "fast", "scalar", "scalar_last"] {
                 let names: Vec<Value> = split_ops(n)
                     .into_iter()
-                    .filter(|(_, p)| p.starts_with(&ptr(&at, part)))
+                    .filter(|(_, p)| in_part(p, &ptr(&at, part)))
                     .map(|(o, _)| json!(o))
                     .collect();
-                // D178: `scalar` only when the node has scalar operators.
-                if part != "scalar" || !names.is_empty() {
+                // D178, D181: `scalar` and `scalar_last` only when the node
+                // has such operators.
+                if !part.starts_with("scalar") || !names.is_empty() {
                     body.insert(part.into(), Value::Array(names));
                 }
             }
@@ -1925,6 +1956,27 @@ pub fn write(
             // `averaged`).
             if let Some(a) = b.get("average") {
                 body.insert("average".into(), a.clone());
+            }
+            // D181: and those they take at the step's start state (their
+            // plan entries list them as `step_start`).
+            if let Some(a) = b.get("step_start") {
+                body.insert("step_start".into(), a.clone());
+            }
+            // D181: the scalar and last-stage operators' bind_dt, set to the
+            // stage's Δ_k (the macro step for "macro") when they are
+            // evaluated.
+            let mut binds = Map::new();
+            for (o, p) in split_ops(n) {
+                if in_part(&p, &ptr(&at, "scalar")) || in_part(&p, &ptr(&at, "scalar_last")) {
+                    if let Some(Value::Object(m)) = ops.get(&o).and_then(|op| op.bind_dt.as_ref()) {
+                        for (k, v) in m {
+                            binds.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            if !binds.is_empty() {
+                body.insert("bind_dt".into(), Value::Object(binds));
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }

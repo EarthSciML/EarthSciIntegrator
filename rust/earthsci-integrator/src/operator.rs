@@ -329,6 +329,15 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// step scope, to the stage's sums divided by `m`, the stage's substep
     /// count (D178). A no-op without averaged inputs.
     fn average(&self, _m: usize) {}
+    /// Whether it is a `split_explicit` scalar operator with inputs taken at
+    /// the step's start state (D181).
+    fn starts(&self) -> bool {
+        false
+    }
+    /// Evaluates its step-start inputs (D181) at the model state `u`, the
+    /// state the step starts from, and keeps them for the step's stages. A
+    /// no-op without step-start inputs.
+    fn start_step(&self, _u: &[T], _p: &[f64], _t: f64) {}
     /// Whether its right-hand side has switching surfaces that are not
     /// located (an operator with held inputs, spec/plan.md §5.4.1): an
     /// adaptive leaf that advances it is refused.

@@ -1332,18 +1332,26 @@ fn build_split<T: Scalar>(
     }
     // D178: the scalar operators, one leaf evaluated after each stage's
     // substeps at the stage's predictor; they write no fast state.
-    let scalar = if se.scalar.is_empty() {
-        None
-    } else {
-        for name in &se.scalar {
+    // D181: and the last stage's, which replace them on the step's last
+    // stage and write the same states.
+    let build_scalar = |names: &Vec<String>, part: &str| -> Result<Option<LeafSpec<T>>, Error> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        for name in names {
             if se.slow.contains(name) || se.fast.contains(name) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: operator {name:?} is both scalar and {}",
+                    "split_explicit {id}: operator {name:?} is both {part} and {}",
                     if se.slow.contains(name) {
                         "slow"
                     } else {
                         "fast"
                     }
+                )));
+            }
+            if part == "scalar_last" && se.scalar.contains(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: operator {name:?} is both scalar and scalar_last"
                 )));
             }
             let op = pb.operator(name).ok_or_else(|| {
@@ -1354,18 +1362,32 @@ fn build_split<T: Scalar>(
             })?;
             if let Some(j) = op.writes().iter().find(|j| fast_dofs.contains(*j)) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: scalar operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
+                    "split_explicit {id}: {part} operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
                 )));
             }
         }
-        let v = json!({"leaf": se.scalar, "alg": "ForwardEuler", "dt": "step"});
-        Some(build_leaf(
+        let mut v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
+        // D181: their bind_dt, which the node sets to the stage's Δ_k.
+        if let Some(b) = &se.bind_dt {
+            v["bind_dt"] = json!(b);
+        }
+        Ok(Some(build_leaf(
             &leaf_node(v)?,
-            &format!("{id}.scalar"),
+            &format!("{id}.{part}"),
             pb,
             needs,
-        )?)
+        )?))
     };
+    let scalar = build_scalar(&se.scalar, "scalar")?;
+    let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
+    if let Some(last) = &scalar_last {
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        if last.dofs != sc_dofs {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
+            )));
+        }
+    }
     let mut slow_only: Vec<usize> = slow
         .dofs
         .iter()
@@ -1383,6 +1405,7 @@ fn build_split<T: Scalar>(
         slow,
         fast,
         scalar,
+        scalar_last,
         slow_only,
         substeps: se.substeps,
         holds_any,

@@ -18,7 +18,7 @@
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
-    PlanForcing, StepScope,
+    PlanForcing, StartScope, StepScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
@@ -326,8 +326,12 @@ pub(crate) struct HeldState {
     /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
     /// A `split_explicit` scalar operator's held observeds are all averaged
-    /// over the stage's substeps (D178).
+    /// over the stage's substeps (D178) or taken at the step's start state
+    /// (D181): whether this is such an operator.
     averaged: bool,
+    /// Per held observed, whether it is taken at the step's start state
+    /// (D181) rather than averaged (D178); empty for other operators.
+    step_start: Vec<bool>,
 }
 
 /// The lagged observeds of a held operator (D177): its lagged-values
@@ -368,6 +372,7 @@ impl HeldState {
             initial: Vec::new(),
             lag: None,
             averaged: false,
+            step_start: Vec::new(),
         };
         state.initial = state
             .sample(u, p, t)
@@ -1144,12 +1149,47 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             return;
         };
         let mf = m as f64;
-        let mean: Vec<Vec<f64>> = sum
+        let mut mean: Vec<Vec<f64>> = sum
             .iter()
             .map(|v| v.iter().map(|x| x / mf).collect())
             .collect();
-        holds.set(id, Some(mean.into()));
         sums.set(id, None);
+        // D181: the step-start inputs, as the step's start kept them.
+        if h.step_start.iter().any(|&s| s) {
+            let Some(start) = StartScope::current().and_then(|c| c.get(id)) else {
+                self.record(
+                    "step-start-values",
+                    "its step-start inputs were not taken at the start of the step (D181)".into(),
+                );
+                holds.set(id, None);
+                return;
+            };
+            for (i, _) in h.step_start.iter().enumerate().filter(|(_, &s)| s) {
+                mean[i] = start[i].clone();
+            }
+        }
+        holds.set(id, Some(mean.into()));
+    }
+    fn starts(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|h| h.step_start.iter().any(|&s| s))
+    }
+    fn start_step(&self, u: &[T], p: &[f64], t: f64) {
+        let (Some(h), Some(store)) = (&self.held, StartScope::current()) else {
+            return;
+        };
+        if !h.step_start.iter().any(|&s| s) {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        match h.sample(u, p, t) {
+            Ok(v) => store.set(id, Some(v.into())),
+            Err(e) => {
+                self.record("step-start-values", e);
+                store.set(id, None);
+            }
+        }
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
@@ -1356,8 +1396,11 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                 }
                 let role = match k.as_str() {
                     // A split_explicit node's body holds its slow and fast
-                    // operators (D175), and its scalar ones (D178).
-                    "leaf" | "coupled" | "slow" | "fast" | "scalar" => Some(Role::Term),
+                    // operators (D175), its scalar ones (D178) and its
+                    // last stage's (D181).
+                    "leaf" | "coupled" | "slow" | "fast" | "scalar" | "scalar_last" => {
+                        Some(Role::Term)
+                    }
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     _ => None,
@@ -2058,15 +2101,24 @@ fn load_plan_from<T: Scalar>(
             let carried = names_of("carried");
             // D178: a split_explicit scalar operator's averaged observeds,
             // which are all of its held ones.
+            // D181: or taken at the step's start state; the two together
+            // are all of its held ones.
             let averaged = names_of("averaged");
-            if !averaged.is_empty() {
-                if averaged != state.names {
+            let started = names_of("step_start");
+            if !averaged.is_empty() || !started.is_empty() {
+                let flags: Vec<bool> = state.names.iter().map(|o| started.contains(o)).collect();
+                let mut both: Vec<&String> = averaged.iter().chain(&started).collect();
+                both.sort();
+                let mut held_sorted: Vec<&String> = state.names.iter().collect();
+                held_sorted.sort();
+                if both != held_sorted {
                     return Err(cfg(format!(
-                        "operator {name}: its averaged observeds {averaged:?} are not its held ones {:?} (D178)",
+                        "operator {name}: its averaged observeds {averaged:?} and step-start ones {started:?} are not its held ones {:?} (D178, D181)",
                         state.names
                     )));
                 }
                 state.averaged = true;
+                state.step_start = flags;
             }
             if !lagged.is_empty() || !carried.is_empty() {
                 let lp = docs

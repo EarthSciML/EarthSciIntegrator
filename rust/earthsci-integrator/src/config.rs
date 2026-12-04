@@ -277,6 +277,15 @@ pub struct SplitExplicitNode {
     pub scalar: Vec<String>,
     /// The observeds `average` names (D178).
     pub average: Vec<String>,
+    /// The scalar operators evaluated in place of `scalar` on the step's
+    /// last stage (D181).
+    pub scalar_last: Vec<String>,
+    /// The observeds `step_start` names (D181).
+    pub step_start: Vec<String>,
+    /// The scalar and last-stage operators' `bind_dt` (D181), which the
+    /// planner gathers from their operator entries: set to the stage's
+    /// `Δ_k` when they are evaluated.
+    pub bind_dt: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -322,6 +331,17 @@ struct SplitBody {
     /// averaged inputs; the runtime reads those from the plan.
     #[serde(default)]
     average: Vec<String>,
+    /// The operators evaluated in place of the scalar ones on the step's
+    /// last stage (D181).
+    #[serde(default)]
+    scalar_last: Option<OperatorRefs>,
+    /// The observeds the scalar operators take at the step's start state
+    /// (D181). The planner turns them into the operators' held inputs.
+    #[serde(default)]
+    step_start: Vec<String>,
+    /// The scalar operators' `bind_dt`, gathered by the planner (D181).
+    #[serde(default)]
+    bind_dt: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -541,6 +561,9 @@ impl Node {
                     carry: b.carry,
                     scalar: b.scalar.map(|s| s.names()).unwrap_or_default(),
                     average: b.average,
+                    scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
+                    step_start: b.step_start,
+                    bind_dt: b.bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

@@ -2005,3 +2005,245 @@ fn planned_scalar_refusals() {
         }
     }
 }
+
+/// D181's model: [`planned_scalar_case`] with a fast-decaying tracer and a
+/// last-stage operator `TL` that limits the tracer's tendency so the last
+/// stage's update `c^n + Δ R` keeps at least `α c^n`:
+/// `R = max(−k2 |ū| c*, −α c^n / Δ)`, with `c^n` the observed `T.cn = c` at
+/// the step's start state (`step_start`) and `Δ` the parameter `TL.dt`
+/// bound to the stage's `Δ_k` (`bind_dt: "node"`, the full step on the
+/// last stage). This is the shape of WRF's positive-definite limiter
+/// (`advect_scalar_pd`): fluxes scaled so the last stage's update from the
+/// step's start stays non-negative.
+fn planned_pd_case(dir: &std::path::Path, k2: f64) -> std::path::PathBuf {
+    let input = planned_scalar_case(dir, json!(["Fu.uf"]));
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    let decay = json!({"op": "*", "args": [-k2, {"op": "*", "args": [
+        {"op": "abs", "args": ["Fu.uf"]}, "cl"]}]});
+    model["models"]["T"] = json!({
+        "variables": {
+            "c": {"type": "unknown", "default": 1.5},
+            "cn": {"type": "unknown"}
+        },
+        "equations": [
+            {"lhs": {"op": "D", "args": ["c"], "wrt": "t"},
+             "rhs": {"op": "*", "args": [-k2, {"op": "*", "args": [
+                 {"op": "abs", "args": ["Fu.uf"]}, "c"]}]}},
+            {"lhs": "cn", "rhs": "c"}
+        ]
+    });
+    // TL's own `c` is T's (operator_compose), so its term is authored by
+    // TL and the run config can select it apart from T's.
+    model["models"]["TL"] = json!({
+        "variables": {
+            "cl": {"type": "unknown", "default": 1.5},
+            "dt": {"type": "parameter", "default": 1.0},
+            "alpha": {"type": "parameter", "default": 0.5}
+        },
+        "equations": [
+            {"lhs": {"op": "D", "args": ["cl"], "wrt": "t"},
+             "rhs": {"op": "max", "args": [decay,
+                 {"op": "/", "args": [{"op": "*", "args": [{"op": "-", "args": ["alpha"]}, "T.cn"]}, "dt"]}]}}
+        ]
+    });
+    model["coupling"] = json!([{"type": "operator_compose", "systems": ["T", "TL"],
+        "translate": {"T.c": "TL.cl"}}]);
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    config["operators"]["scl"] = json!({"select": {"components": "TL"}, "bind_dt": {"TL.dt": "node"}});
+    config["schedule"]["split_explicit"]["scalar_last"] = json!("scl");
+    config["schedule"]["split_explicit"]["step_start"] = json!(["T.cn"]);
+    std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+    input
+}
+
+/// What the last stage of [`pd_scheme`] reads for `c^n`.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    /// D181: the step's start state.
+    StepStart,
+    /// The stage's predictor (what a scalar operator reads without
+    /// `step_start`).
+    Predictor,
+}
+
+/// [`scalar_scheme`]'s scheme with the tracer's last stage limited as in
+/// [`planned_pd_case`]; also returns how many steps the limiter bound.
+fn pd_scheme(k2: f64, start: Start, last_dt: f64) -> ([f64; 4], usize) {
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let alpha = 0.5;
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let (mut u, mut p, mut q, mut tr) = (1.0f64, 0.5f64, 2.0f64, 1.5f64);
+    let mut fired = 0;
+    for _ in 0..steps {
+        let (un, pn, qn, tn) = (u, p, q, tr);
+        let (mut us, mut ps, mut qs, mut ts) = (un, pn, qn, tn);
+        let dts = dt / ns as f64;
+        for (stage, (dk, mk, tau)) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = -k * qs + g * ps;
+            let cs = cc(qs, ps);
+            let (mut uu, mut pp) = (un, pn);
+            let mut sum = 0.0;
+            for _ in 0..mk {
+                let pe = cs * pp;
+                uu += tau * (-w * pe);
+                pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
+                sum += uu;
+            }
+            let flux = (sum / mk as f64).abs();
+            let mut rt = -k2 * flux * ts;
+            if stage == 2 {
+                let c0 = match start {
+                    Start::StepStart => tn,
+                    Start::Predictor => ts,
+                };
+                let floor = -alpha * c0 / (dk * last_dt);
+                if floor > rt {
+                    fired += 1;
+                    rt = floor;
+                }
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * r;
+            ts = tn + dk * rt;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+        tr = ts;
+    }
+    ([u, p, q, tr], fired)
+}
+
+/// D181, planned end to end: on the step's last stage the `scalar_last`
+/// operator replaces the scalar one, reads `T.cn` at the step's start state
+/// (`step_start`) and `TL.dt` bound to the stage's Δ_k, the full step. The
+/// run matches the scheme written out on the scalars, with the limiter
+/// binding on some steps; reading `c` at the predictor, or a dt of the
+/// substep, are different schemes.
+#[test]
+fn planned_scalar_last_step_start() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_pd");
+    let k2 = 12.0;
+    let input = planned_pd_case(&dir, k2);
+    let (pj, got) = run_planned(&input);
+    assert_eq!(pj["operators"]["scl"]["step_start"], json!(["T.cn"]), "{}", pj["operators"]);
+    assert_eq!(pj["operators"]["scl"]["averaged"], json!(["Fu.uf"]), "{}", pj["operators"]);
+    assert_eq!(pj["operators"]["scl"]["held"], json!(["Fu.uf", "T.cn"]), "{}", pj["operators"]);
+    assert!(pj["operators"]["sc"].get("step_start").is_none_or(|h| h.is_null()));
+    assert_eq!(pj["schedule"]["split_explicit"]["scalar_last"], json!(["scl"]), "{}", pj["schedule"]);
+    assert_eq!(pj["schedule"]["split_explicit"]["step_start"], json!(["T.cn"]), "{}", pj["schedule"]);
+    let (want, fired) = pd_scheme(k2, Start::StepStart, 1.0);
+    let worst = worst_of4(&got, want);
+    let (pred, _) = pd_scheme(k2, Start::Predictor, 1.0);
+    let (sub, _) = pd_scheme(k2, Start::StepStart, 0.25);
+    let (d_pred, d_sub) = ((pred[3] - want[3]).abs(), (sub[3] - want[3]).abs());
+
+    eprintln!("planned scalar_last: max rel diff {worst:e}; limiter bound on {fired} of 6 steps; c at the predictor moves c by {d_pred:e}, the substep's dt by {d_sub:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(fired >= 2, "{fired}");
+    assert!(d_pred > 1e-6, "{d_pred:e}");
+    assert!(d_sub > 1e-6, "{d_sub:e}");
+    // Without the limiter the tracer ends elsewhere.
+    let unlimited = pd_scheme_unlimited(k2);
+    assert!((unlimited - want[3]).abs() > 1e-3, "{unlimited:e}");
+}
+
+/// [`pd_scheme`]'s tracer at the end without the last stage's limiter.
+fn pd_scheme_unlimited(k2: f64) -> f64 {
+    let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let cc = |q: f64, p: f64| c * (1.0 + a * q + b * p * p);
+    let (mut u, mut p, mut q, mut tr) = (1.0f64, 0.5f64, 2.0f64, 1.5f64);
+    for _ in 0..steps {
+        let (un, pn, qn, tn) = (u, p, q, tr);
+        let (mut us, mut ps, mut qs, mut ts) = (un, pn, qn, tn);
+        let dts = dt / ns as f64;
+        for (dk, mk, tau) in [(dt / 3.0, 1, dt / 3.0), (0.5 * dt, ns / 2, dts), (dt, ns, dts)] {
+            let r = -k * qs + g * ps;
+            let cs = cc(qs, ps);
+            let (mut uu, mut pp) = (un, pn);
+            let mut sum = 0.0;
+            for _ in 0..mk {
+                let pe = cs * pp;
+                uu += tau * (-w * pe);
+                pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
+                sum += uu;
+            }
+            let rt = -k2 * (sum / mk as f64).abs() * ts;
+            us = uu;
+            ps = pp;
+            qs = qn + dk * r;
+            ts = tn + dk * rt;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+        tr = ts;
+    }
+    tr
+}
+
+/// D181: `step_start` names an observed a scalar operator reads, not a
+/// state, nor one `average` names; `scalar_last` operators are not also
+/// scalar ones, and write the scalar operators' states.
+#[test]
+fn planned_scalar_last_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (tag, ptr) in [
+        ("state", "/schedule/split_explicit/step_start/0"),
+        ("averaged", "/schedule/split_explicit/step_start/0"),
+        ("unread", "/schedule/split_explicit/step_start/1"),
+        ("both", "/schedule/split_explicit/scalar_last"),
+        ("writes", "/schedule/split_explicit/scalar_last"),
+    ] {
+        let dir = base.join(format!("split_pd_refuse_{tag}"));
+        let input = planned_pd_case(&dir, 12.0);
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        let node = &mut config["schedule"]["split_explicit"];
+        match tag {
+            "state" => node["step_start"] = json!(["T.c"]),
+            "averaged" => node["step_start"] = json!(["Fu.uf"]),
+            "unread" => node["step_start"] = json!(["T.cn", "Fp.cc"]),
+            "both" => node["scalar_last"] = json!(["scl", "sc"]),
+            _ => {
+                // The last-stage operator also writes a state of its own.
+                let model_path = dir.join("model.esm");
+                let mut model: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+                model["models"]["TL"]["variables"]["e"] = json!({"type": "unknown", "default": 1.0});
+                model["models"]["TL"]["equations"].as_array_mut().unwrap().push(
+                    json!({"lhs": {"op": "D", "args": ["e"], "wrt": "t"},
+                        "rhs": {"op": "*", "args": [-0.1, "e"]}}),
+                );
+                std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+            }
+        }
+        std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+        match plan(&input, &Options::default(), &AstDiffBands) {
+            Ok(_) => panic!("{tag}: planned"),
+            Err(e) => {
+                let s = format!("{e:?}");
+                assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
+                assert!(s.contains(ptr), "{tag}: {s}");
+            }
+        }
+    }
+}

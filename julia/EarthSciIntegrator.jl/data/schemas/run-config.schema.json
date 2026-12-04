@@ -387,6 +387,7 @@
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
             "scalar": {"$ref": "#/$defs/operatorRefs"},
+            "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -424,7 +425,13 @@
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
-            }
+            },
+            "step_start": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "bind_dt": {"$ref": "#/$defs/bindDt"}
           }
         }
       }
