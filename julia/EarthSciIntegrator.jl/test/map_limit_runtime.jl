@@ -143,4 +143,39 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         end
         @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
     end
+    @testset "a subcycle sized by an expression limit after its solve (D178)" begin
+        # toy_subcycle_limit (spec/toy-problems.md §1.14): zlim = 0.1/(z + 0.01),
+        # its minimum over the cells, after the solve of z + z³ = c.
+        z = [0.2367329038645632, 0.6823278038280195, 1.0]
+        function _run(case)
+            out = mktempdir()
+            ML.write_plan(ML.plan(joinpath(PFIX, "toy_subcycle_limit", "$case.run.json")), out)
+            run, pp = ML.build_plan_run(out)
+            ML.forward!(run)
+            return run, pp
+        end
+        for case in ("after", "scalar")
+            run, pp = _run(case)
+            @test run.retcode == "Success"
+            @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [12]
+            sd = [r.dt for r in run.tape.records if r isa ML.SolveRecord]
+            @test length(sd) == 12 && all(abs.(sd[1:11] .- 0.09) .< 1.0e-12) && abs(sd[12] - 0.01) < 1.0e-12
+            x = run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]
+            @test all(abs.(x .- (1 .- 0.09 .* z) .^ 11 .* (1 .- 0.01 .* z)) .< 1.0e-12)
+            ur, _, _ = ML.replay(run)
+            @test ur == run.u
+        end
+        run, pp = _run("before")
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
+        @test all(abs.(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])] .- (1 .- z)) .< 1.0e-12)
+        for (dir, code, at) in (("subcycle-after-not-solve", "step_after_invalid", "/schedule/after"), ("limit-expr-array-faq", "limit_expr_invalid", "/schedule/limits/0/expr"))
+            e = try
+                ML.plan(joinpath(CONF, "plans", "refusals", dir, "run.json"))
+                nothing
+            catch x
+                x
+            end
+            @test e isa ML.PlannerRefusal && (e.code, e.at) == (code, at)
+        end
+    end
 end

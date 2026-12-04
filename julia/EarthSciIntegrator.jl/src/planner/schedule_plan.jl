@@ -332,7 +332,7 @@ function node_durations(n::SNode)
     n.kind == "every" && haskey(spec, "phase") && spec["phase"] != 0 && push!(out, (spec["phase"], nptr(n, "phase")))
     if n.kind == "subcycle"
         for (i, l) in enumerate(get(spec, "limits", Any[]))
-            l isa AbstractDict && push!(out, (l["max"], nptr(n, "limits", i - 1, "max")))
+            l isa AbstractDict && haskey(l, "max") && push!(out, (l["max"], nptr(n, "limits", i - 1, "max")))
         end
     end
     if is_leaflike(n)
@@ -370,7 +370,7 @@ function check_names(ctx, nodes)
     step = get(config, "step", Dict{String, Any}())
     haskey(step, "dt") && plan_duration(m, step["dt"], "/step/dt")
     for (i, l) in enumerate(get(step, "limits", Any[]))
-        l isa AbstractDict && plan_duration(m, l["max"], jptr("/step/limits", i - 1, "max"))
+        l isa AbstractDict && haskey(l, "max") && plan_duration(m, l["max"], jptr("/step/limits", i - 1, "max"))
     end
     haskey(step, "hit_multiples") && plan_duration(m, step["hit_multiples"], "/step/hit_multiples")
     haskey(step, "resolution") && plan_duration(m, step["resolution"], "/step/resolution")
@@ -508,6 +508,22 @@ function check_schedule(ctx, root::SNode)
         l isa AbstractString && observed_limit(l, jptr("/step/limits", i - 1))
     end
     sort!(ctx.limits)
+    # §7.1 (D178): the expression limits, step.limits then the subcycles' in
+    # tree order, entries in written order.
+    seen = Set{String}()
+    lists = Any[(get(step, "limits", Any[]), "/step/limits")]
+    for n in nodes
+        n.kind == "subcycle" && haskey(n.spec, "limits") && push!(lists, (n.spec["limits"], nptr(n, "limits")))
+    end
+    for (list, base) in lists, (i, l) in enumerate(list)
+        (l isa AbstractDict && haskey(l, "expr")) || continue
+        at = jptr(base, i - 1)
+        name = String(get(l, "name", ""))
+        name in seen && refuse("limit_expr_invalid", jptr(at, "name"), "the expression limit name $name is used twice")
+        push!(seen, name)
+        r = expr_limit_shape(m, l["expr"], Set{String}(), Set{String}())
+        r isa Tuple && refuse(r[1], jptr(at, "expr"), r[2])
+    end
     # Rule 2: names.
     check_names(ctx, nodes)
     # Rule 3: operator names, per node its leaf list, frozen entries, then imex
@@ -609,6 +625,20 @@ function check_schedule(ctx, root::SNode)
             "step_control_missing", "/step",
             "step has neither dt nor limits, and the schedule root is not a single adaptive leaf or coupled node"
         )
+    end
+    # Rule 12 (D178): a subcycle's after names a child of its sequence, a
+    # solve node with only solve nodes before it.
+    for n in nodes
+        (n.kind == "subcycle" && haskey(n.spec, "after")) || continue
+        a, at, c1 = String(n.spec["after"]), nptr(n, "after"), n.children[1]
+        j = c1.kind == "sequence" ? findfirst(c -> c.id == a, c1.children) : nothing
+        j === nothing && refuse("step_after_invalid", at, "the subcycle's after $a is not a child of its sequence")
+        for c in c1.children[1:j]
+            c.kind == "solve" || refuse(
+                "step_after_invalid", at,
+                "node $(c.id), at or before the subcycle's after $a in its sequence, is not a solve node: it would run before its substep's size is known"
+            )
+        end
     end
     # Rule 12: step.after names a child of the root sequence, a solve node
     # with only solve nodes before it (D138).
@@ -824,7 +854,7 @@ function reference_steps(ctx, root::SNode)
     m = ctx.model
     step = get(ctx.config, "step", Dict{String, Any}())
     t0, tf = ctx.time
-    maxes(ls, base) = [plan_duration(m, l["max"], jptr(base, i - 1, "max")) for (i, l) in enumerate(ls) if l isa AbstractDict]
+    maxes(ls, base) = [plan_duration(m, l["max"], jptr(base, i - 1, "max")) for (i, l) in enumerate(ls) if l isa AbstractDict && haskey(l, "max")]
     Δroot = if haskey(step, "dt")
         plan_duration(m, step["dt"], "/step/dt")
     elseif haskey(step, "limits") && !isempty(maxes(step["limits"], "/step/limits"))
@@ -1145,10 +1175,12 @@ function resolve_tree(ctx, n::SNode, stiff)
             out["n"] = n.spec["n"]
         else
             out["limits"] = Any[
-                l isa AbstractString ? String(l) :
+                l isa AbstractString ? String(l) : haskey(l, "expr") ? l :
                     Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
                     for (i, l) in enumerate(n.spec["limits"])
             ]
+            # Its leading solves (D178), as given.
+            haskey(n.spec, "after") && (out["after"] = n.spec["after"])
             # Its own resolution (D142): seconds, or "none".
             if haskey(n.spec, "resolution")
                 r = n.spec["resolution"]
@@ -1192,4 +1224,118 @@ function check_forcing_refresh(ctx, step::AbstractDict)
         )
     end
     return nothing
+end
+
+
+# ---------------------------------------------------------------------------
+# Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D178)
+
+"""
+    expr_limits(config) -> Vector{Tuple{String, Any}}
+
+Every expression limit `(name, expr)` of the run config, `step.limits` and
+every subcycle's, in code-point order of name (§6.8, D178).
+"""
+function expr_limits(config)
+    out = Dict{String, Any}()
+    add(list) = for l in list
+        l isa AbstractDict && haskey(l, "expr") && (out[String(l["name"])] = l["expr"])
+    end
+    add(get(get(config, "step", Dict{String, Any}()), "limits", Any[]))
+    function walk(x)
+        if x isa AbstractDict
+            haskey(x, "subcycle") && haskey(x, "limits") && add(x["limits"])
+            foreach(walk, values(x))
+        elseif x isa AbstractVector
+            foreach(walk, x)
+        end
+    end
+    walk(get(config, "schedule", nothing))
+    return Tuple{String, Any}[(k, out[k]) for k in sort!(collect(keys(out)))]
+end
+
+"""
+    expr_limit_shape(m, e, bound, refs) -> Vector{String} or (code, message)
+
+The shape of an expression limit (D178), the model names it reads added to
+`refs`: a number, `t` and an index name bound by an enclosing `faq` are
+scalars; a model name has its variable's shape; `index` is a scalar; a `faq`
+is one when it has no output indices (an array-valued `faq` is refused); any
+other operator has the one shape of its array arguments, which must agree.
+"""
+function expr_limit_shape(m::PlanModel, e, bound::Set{String}, refs::Set{String})
+    function name(s)
+        (s in bound || s == "t") && return String[]
+        name_kind(m, s) === nothing && return ("name_unresolved", "$s is not a name of the flattened model")
+        push!(refs, s)
+        return get(m.shapes, s, String[])
+    end
+    e isa Number && return String[]
+    e isa AbstractString && return name(String(e))
+    e isa AbstractDict || return ("limit_expr_invalid", "$(JSON.json(e)) is not an expression")
+    op = String(get(e, "op", ""))
+    args = get(e, "args", Any[])
+    if op == "index"
+        if !isempty(args) && args[1] isa AbstractString
+            r = name(String(args[1]))
+            r isa Tuple && return r
+        end
+        for a in args[2:end]
+            r = expr_limit_shape(m, a, bound, refs)
+            r isa Tuple && return r
+        end
+        return String[]
+    elseif op == "faq"
+        isempty(get(e, "output_idx", Any[])) || return (
+            "limit_expr_invalid",
+            "an expression limit's faq has output indices; reduce it over every index (a limit is one value)",
+        )
+        b = union(bound, Set{String}(String.(collect(keys(get(e, "ranges", Dict{String, Any}()))))))
+        for k in ("expr", "filter")
+            haskey(e, k) || continue
+            r = expr_limit_shape(m, e[k], b, refs)
+            r isa Tuple && return r
+        end
+        return String[]
+    elseif op == "makearray"
+        return ("limit_expr_invalid", "an expression limit cannot contain makearray")
+    end
+    shape = String[]
+    for a in args
+        s = expr_limit_shape(m, a, bound, refs)
+        s isa Tuple && return s
+        isempty(s) && continue
+        if isempty(shape)
+            shape = s
+        elseif shape != s
+            return ("limit_expr_invalid", "an expression limit combines arrays of shapes $(repr(shape)) and $(repr(s)); its arrays must have one shape")
+        end
+    end
+    return shape
+end
+
+"""
+`D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D178): the
+expression when it is a scalar, else the minimum over the cells of its shape
+of the expression read cell by cell, each array name outside a `faq` read at
+the cell.
+"""
+function expr_limit_rhs(m::PlanModel, e)
+    shape = expr_limit_shape(m, e, Set{String}(), Set{String}())
+    (shape isa Tuple || isempty(shape)) && return e
+    names = ["_l$k" for k in eachindex(shape)]
+    function at_cell(x)
+        x isa AbstractString && haskey(m.shapes, x) && return Dict{String, Any}("op" => "index", "args" => Any[String(x), names...])
+        x isa AbstractDict || return x
+        op = get(x, "op", "")
+        (op == "index" || op == "faq") && return x
+        y = Dict{String, Any}(k => v for (k, v) in x)
+        haskey(y, "args") && (y["args"] = Any[at_cell(a) for a in y["args"]])
+        return y
+    end
+    return Dict{String, Any}(
+        "op" => "faq", "args" => Any[], "output_idx" => Any[], "reduce" => "min",
+        "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
+        "expr" => at_cell(e)
+    )
 end

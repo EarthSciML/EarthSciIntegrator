@@ -148,6 +148,7 @@ mutable struct AdaptiveSubcycleNode <: Node
     child::Node
     limits::Any                      # a LimitSpec (interpreter.jl)
     resolution::Any                  # its own resolution (D142): seconds, :none, or nothing for step.resolution
+    after::Int                       # D178: leading solves of its sequence run before the limits; 0 for none
 end
 
 """
@@ -358,9 +359,13 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
             r = get(spec, "resolution", nothing)
             res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
-            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools), limit_spec(spec["limits"], prob, "subcycle $id"), res)
+            child = build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools)
+            # D178: its leading solves, as step.after's (D138).
+            after = haskey(spec, "after") ? after_count(child, String(spec["after"]), "subcycle $id: after") : 0
+            return AdaptiveSubcycleNode(id, child, limit_spec(spec["limits"], prob, "subcycle $id"), res, after)
         end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
+        haskey(spec, "after") && throw(ConfigError("subcycle $id: after needs limits (spec/run-config.md §4.8, D178)"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))

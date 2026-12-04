@@ -56,6 +56,10 @@ pub enum SNode {
         id: String,
         child: Box<SNode>,
         limits: usize,
+        /// The number of leading children of its sequence run at each
+        /// substep's start before the limits are evaluated (D178); 0 for
+        /// none.
+        after: usize,
     },
     /// `every` (spec/run-config.md §4.9): the child fires on the
     /// invocation that contains some `phase + k·period`, over the time since
@@ -273,7 +277,11 @@ impl LimitSpec {
     ) -> Result<Self, Error> {
         let mut entries = Vec::new();
         for l in v.as_array().into_iter().flatten() {
-            match (l.as_str(), l.get("max")) {
+            // An expression limit (D178) has the limit document of its name.
+            let named = l
+                .as_str()
+                .or_else(|| l.get("name").and_then(|n| n.as_str()));
+            match (named, l.get("max")) {
                 (Some(name), _) => {
                     let f = pb.limits.get(name).ok_or_else(|| {
                         Error::Config(format!(
@@ -361,24 +369,22 @@ impl LimitSpec {
     }
 }
 
-/// `step.after` (spec/run-config.md §5, D138): the position (1-based) of
-/// child `id` of the root `sequence`, which with every child before it must
-/// be a `solve` node.
-fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
-    let SNode::Sequence { children, .. } = root else {
-        return Err(Error::Config(
-            "step.after: the schedule root is not a sequence".into(),
-        ));
+/// `step.after` (spec/run-config.md §5, D138) and a subcycle's `after`
+/// (§4.8, D178): the position (1-based) of child `id` of `seq`, the root or
+/// the subcycle's child, which must be a `sequence`, every child up to it a
+/// `solve` node. `what` names the key in messages.
+fn after_count(seq: &SNode, id: &str, what: &str) -> Result<usize, Error> {
+    let SNode::Sequence { children, .. } = seq else {
+        return Err(Error::Config(format!("{what}: {id} needs a sequence")));
     };
-    let j = children.iter().position(|c| c.id() == id).ok_or_else(|| {
-        Error::Config(format!(
-            "step.after: {id} is not a child of the root sequence"
-        ))
-    })?;
+    let j = children
+        .iter()
+        .position(|c| c.id() == id)
+        .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
         if !matches!(c, SNode::Solve { .. }) {
             return Err(Error::Config(format!(
-                "step.after: child {} of the root sequence, at or before {id}, is not a solve node",
+                "{what}: child {} of the sequence, at or before {id}, is not a solve node",
                 c.id()
             )));
         }
@@ -593,6 +599,7 @@ impl<T: Scalar> Schedule<T> {
                 n,
                 limits,
                 resolution,
+                after,
             } => {
                 if let Some(l) = limits {
                     // spec/run-config.md §4.8 (D132): adaptive substeps.
@@ -615,10 +622,16 @@ impl<T: Scalar> Schedule<T> {
                         needs,
                         false,
                     )?);
+                    // D178: its leading solves, as step.after's (D138).
+                    let after = match after {
+                        Some(a) => after_count(&child, a, &format!("subcycle {id}: after"))?,
+                        None => 0,
+                    };
                     return Ok(SNode::AdaptiveSubcycle {
                         id,
                         child,
                         limits: self.limits.len() - 1,
+                        after,
                     });
                 }
                 let n = n.ok_or_else(|| Error::Config("subcycle needs n".into()))?;
@@ -2537,11 +2550,59 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     self.every_last.insert(id.clone(), t1);
                 }
             }
-            SNode::AdaptiveSubcycle { id, child, limits } => {
+            SNode::AdaptiveSubcycle {
+                id,
+                child,
+                limits,
+                after,
+            } => {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
                 while a != t1 {
+                    if *after > 0 {
+                        // D178: the leading solves at the substep's start,
+                        // then the limits on the state they leave; their
+                        // records carry the substep's Δ.
+                        let SNode::Sequence {
+                            children,
+                            increments,
+                            ..
+                        } = child.as_ref()
+                        else {
+                            unreachable!("a subcycle's after needs a sequence child");
+                        };
+                        let mut history = Vec::new();
+                        let r0 = self.tape_out.len();
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            0..*after,
+                            &mut history,
+                            u,
+                            a,
+                            a,
+                        )?;
+                        let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
+                        let b = if isstop { t1 } else { a + h };
+                        for r in &mut self.tape_out[r0..] {
+                            if let TapeRecord::Solve { dt, .. } = r {
+                                *dt = b - a;
+                            }
+                        }
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            *after..children.len(),
+                            &mut history,
+                            u,
+                            a,
+                            b,
+                        )?;
+                        a = b;
+                        n += 1;
+                        continue;
+                    }
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
@@ -2784,7 +2845,7 @@ impl<T: Scalar> RunSpec<T> {
             l.resolution = resolution;
         }
         match (&step.after, &mut limits) {
-            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a)?,
+            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a, "step.after")?,
             (Some(_), None) => {
                 return Err(Error::Config(
                     "step.after needs step.limits (spec/run-config.md §5)".into(),

@@ -107,6 +107,10 @@
     "code": "forcing_without_scale",
     "at": "/model"
   },
+  "limit-expr-array-faq": {
+    "code": "limit_expr_invalid",
+    "at": "/schedule/limits/0/expr"
+  },
   "map-adjoint": {
     "code": "unsupported_map_adjoint",
     "at": "/schedule/sequence/1"
@@ -242,6 +246,10 @@
   "step-limit-not-observed": {
     "code": "name_wrong_kind",
     "at": "/step/limits/0"
+  },
+  "subcycle-after-not-solve": {
+    "code": "step_after_invalid",
+    "at": "/schedule/after"
   },
   "term-selected-twice": {
     "code": "term_selected_twice",
