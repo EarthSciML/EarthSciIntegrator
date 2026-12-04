@@ -219,22 +219,25 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
             // arrays of one shape or all scalars and every operator has a
             // block_diagonal `structure.block`, and cell_block (D179) when
             // every operator has `structure.block` and every state holds the
-            // cell axes its cell blocks name.
+            // cell axes its cell blocks name. Both need the structure, so a
+            // leaf whose structure is not known yet is not refused here.
+            let block = facts
+                .block_vars
+                .ok_or_else(|| not_known("the block size of a pointwise leaf"))?;
             let not_block = || {
                 unavailable(
                     "the leaf's Jacobian storage is neither block_diagonal nor cell_block, which block_lu and sparse_block_lu need",
                 )
             };
-            if !facts.uniform_shapes && !facts.cell_block_shapes {
-                return Err(not_block());
-            }
-            let block = facts
-                .block_vars
-                .ok_or_else(|| not_known("the block size of a pointwise leaf"))?;
-            let storage =
-                (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
             match block {
-                Some(n) if storage => Ok(if n <= 16 {
+                // cell_block storage takes block_lu whatever the size of its
+                // cell blocks: sparse_block_lu's elimination plan is one
+                // operator's, while a cell block holds every unknown of the
+                // leaf in that cell, in leaf order (D179).
+                Some(_) if facts.cell_block_shapes => {
+                    Ok(json!({"block_lu": {"pivot": true, "refine": 0}}))
+                }
+                Some(n) if facts.uniform_shapes && facts.blocks_diagonal => Ok(if n <= 16 {
                     json!({"block_lu": {"pivot": true, "refine": 0}})
                 } else {
                     json!({"sparse_block_lu": {"refine": 0}})
@@ -539,6 +542,32 @@ mod tests {
             code(resolve_leaf(&auto, &f, "/schedule")),
             codes::AUTO_STRATEGY_UNAVAILABLE
         );
+        // D179: cell_block storage takes block_lu whatever its block size,
+        // and global dt_scope.
+        let cell = LeafFacts {
+            uniform_shapes: false,
+            blocks_diagonal: false,
+            cell_block_shapes: true,
+            block_vars: Some(Some(20)),
+            ..facts(Class::Pointwise, true)
+        };
+        let r = resolve_leaf(&auto, &cell, "/schedule").unwrap();
+        assert_eq!(
+            r.linsolve,
+            Some(json!({"block_lu": {"pivot": true, "refine": 0}}))
+        );
+        assert_eq!(r.dt_scope, "global");
+        // A leaf of mixed shapes whose structure is not known yet is not
+        // refused: its storage may be cell_block.
+        let unknown = LeafFacts {
+            cell_block_shapes: false,
+            block_vars: None,
+            ..cell
+        };
+        assert!(matches!(
+            resolve_leaf(&auto, &unknown, "/s"),
+            Err(PlanError::NotYetImplemented(_))
+        ));
         let r = resolve_leaf(&auto, &facts(Class::Pointwise, false), "/s").unwrap();
         assert_eq!(
             (r.alg.as_str(), r.dt_scope.as_str(), r.linsolve),

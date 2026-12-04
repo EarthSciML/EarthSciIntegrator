@@ -158,7 +158,7 @@ function leaf_forward(
         return held ? with_held_inputs(integrate) : integrate()
     end
     m = leaf.method
-    if m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind === :block_lu && structure(leaf.ops) isa BlockDiagonalStructure && eltype(p) === Float64)
+    if m isa ShuOsherERK || (m isa RosenbrockMethod && leaf.linsolve.kind === :block_lu && structure(leaf.ops) isa Union{BlockDiagonalStructure, CellBlockStructure} && eltype(p) === Float64)
         return with_workspace(advance, m)
     end
     return advance(nothing)

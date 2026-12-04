@@ -1191,8 +1191,6 @@ pub struct CellBlockLu<T> {
     /// Row interchanges: row `k` of block `b` was swapped with its row
     /// `piv[start_b + k] ≥ k`.
     piv: Vec<usize>,
-    /// The largest block, for a solve's gather buffer.
-    mmax: usize,
     ok: bool,
 }
 
@@ -1200,13 +1198,11 @@ impl<T: Scalar> CellBlockLu<T> {
     /// An empty factorization over `layout`; `pivot` is `block_lu.pivot`.
     pub fn new(layout: Arc<CellBlockLayout>, pivot: bool) -> Self {
         let piv = layout.blocks().iter().flat_map(|b| 0..b.len()).collect();
-        let mmax = layout.blocks().iter().map(Vec::len).max().unwrap_or(0);
         CellBlockLu {
             lu: vec![T::zero(); layout.storage_len()],
             layout,
             pivot,
             piv,
-            mmax,
             ok: false,
         }
     }
@@ -1262,74 +1258,61 @@ impl<T: Scalar> CellBlockLu<T> {
         true
     }
 
-    /// Solves `A x = b` in place, `b` in leaf order.
+    /// Solves `A x = b` in place, `b` in leaf order. Each block is solved
+    /// where its entries of `b` lie, through the block's leaf indices, so a
+    /// solve allocates nothing.
     pub fn solve(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let lay = &self.layout;
-        let mut x = vec![T::zero(); self.mmax];
         for (k, blk) in lay.blocks().iter().enumerate() {
             let n = blk.len();
             let m = &self.lu[lay.offset[k]..lay.offset[k] + n * n];
             let piv = &self.piv[lay.start[k]..lay.start[k] + n];
-            let x = &mut x[..n];
-            for (xi, &d) in x.iter_mut().zip(blk) {
-                *xi = b[d];
-            }
             for (k, &p) in piv.iter().enumerate() {
-                x.swap(k, p);
+                b.swap(blk[k], blk[p]);
             }
             for j in 0..n {
-                let xj = x[j];
+                let xj = b[blk[j]];
                 for i in j + 1..n {
-                    x[i] -= m[j * n + i] * xj;
+                    b[blk[i]] -= m[j * n + i] * xj;
                 }
             }
             for j in (0..n).rev() {
-                let xj = x[j] / m[j * n + j];
-                x[j] = xj;
+                let xj = b[blk[j]] / m[j * n + j];
+                b[blk[j]] = xj;
                 for i in 0..j {
-                    x[i] -= m[j * n + i] * xj;
+                    b[blk[i]] -= m[j * n + i] * xj;
                 }
-            }
-            for (xi, &d) in x.iter().zip(blk) {
-                b[d] = *xi;
             }
         }
     }
 
-    /// Solves `Aᵀ x = b` in place, `b` in leaf order.
+    /// Solves `Aᵀ x = b` in place, `b` in leaf order, as [`Self::solve`]
+    /// does, allocating nothing.
     pub fn solve_t(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let lay = &self.layout;
-        let mut x = vec![T::zero(); self.mmax];
         for (k, blk) in lay.blocks().iter().enumerate() {
             let n = blk.len();
             let m = &self.lu[lay.offset[k]..lay.offset[k] + n * n];
             let piv = &self.piv[lay.start[k]..lay.start[k] + n];
-            let x = &mut x[..n];
-            for (xi, &d) in x.iter_mut().zip(blk) {
-                *xi = b[d];
-            }
             // Uᵀ z = b: column j of Uᵀ is row j of U.
             for j in 0..n {
-                let zj = x[j] / m[j * n + j];
-                x[j] = zj;
+                let zj = b[blk[j]] / m[j * n + j];
+                b[blk[j]] = zj;
                 for i in j + 1..n {
-                    x[i] -= m[i * n + j] * zj;
+                    b[blk[i]] -= m[i * n + j] * zj;
                 }
             }
             // Lᵀ y = z.
             for j in (0..n).rev() {
-                let yj = x[j];
+                let yj = b[blk[j]];
                 for i in 0..j {
-                    x[i] -= m[i * n + j] * yj;
+                    b[blk[i]] -= m[i * n + j] * yj;
                 }
             }
             for k in (0..n).rev() {
-                x.swap(k, piv[k]);
-            }
-            for (xi, &d) in x.iter().zip(blk) {
-                b[d] = *xi;
+                b.swap(blk[k], blk[piv[k]]);
             }
         }
     }

@@ -118,6 +118,8 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "rodas4_dense"),
     ("cell_block_leaf", "trbdf2_nopivot"),
     ("cell_block_leaf", "trbdf2_dense"),
+    ("cell_block_wide", "rodas4"),
+    ("cell_block_wide", "rodas4_dense"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -877,7 +879,7 @@ fn hand_bands_agree() {
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s sums over bins (D179).
+    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -887,6 +889,7 @@ fn hand_bands_agree() {
                 | "toy_column_imex"
                 | "toy_column_staggered"
                 | "cell_block_leaf"
+                | "cell_block_wide"
         )
     }) {
         let ours = planned(fixture, case);
@@ -1514,6 +1517,25 @@ fn cell_block_leaf() {
         &json!(["lev"]),
         "cell axes",
     );
+    let leaf = &p.resolved_schedule;
+    same(
+        &leaf["linsolve"],
+        &json!({"block_lu": {"pivot": true, "refine": 0}}),
+        "linsolve",
+    );
+    same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");
+}
+
+/// A `cell_block` leaf takes `block_lu` whatever its block size (D179): with
+/// 17 block variables (18 unknowns per cell block), more than the 16 above
+/// which a `block_diagonal` leaf takes `sparse_block_lu`, an omitted
+/// `linsolve` still resolves to `block_lu`.
+#[test]
+fn cell_block_wide() {
+    let p = planned("cell_block_wide", "rodas4");
+    let block = &p.operator_json("cond")["structure"]["block"];
+    assert_eq!(block["vars"].as_array().unwrap().len(), 17);
+    assert_eq!(block["elements"].as_array().unwrap().len(), 18);
     let leaf = &p.resolved_schedule;
     same(
         &leaf["linsolve"],

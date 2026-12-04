@@ -922,16 +922,21 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
 end
 
 """
-    leaf_block_size(ctx, n, at) -> Int
+    leaf_pointwise_linsolve(ctx, n, at) -> Dict
 
-The number of variables in the union of the leaf's operators' `structure.block`
-variables (§5.5.3), when the leaf's Jacobian storage is `block_diagonal` or
-`cell_block` (D179): every operator has `structure.block`, and the leaf's
-state variables (the states its operators write, §5.5.3) are all arrays of
-one shape or all scalars, or each holds the cell axes the operators' cell
-blocks name. Otherwise `auto_strategy_unavailable`.
+The pointwise stiff row's `linsolve` (§5.5.3), when the leaf's Jacobian
+storage is `block_diagonal` or `cell_block` (D179): every operator has
+`structure.block`, and the leaf's state variables (the states its operators
+write, §5.5.3) are all arrays of one shape or all scalars, or each holds the
+cell axes the operators' cell blocks name. Otherwise
+`auto_strategy_unavailable`. `cell_block` storage takes `block_lu` whatever
+the size of its cell blocks: `sparse_block_lu`'s elimination plan is one
+operator's, while a cell block holds every unknown of the leaf in that cell,
+in leaf order. `block_diagonal` storage takes `block_lu` for a block of at
+most 16 variables (the union of the operators' `structure.block` variables),
+else `sparse_block_lu`.
 """
-function leaf_block_size(ctx, n::SNode, at)
+function leaf_pointwise_linsolve(ctx, n::SNode, at)
     vars = Set{String}()
     for o in leaf_ops(n)
         s = ctx.ops[o].structure
@@ -942,11 +947,13 @@ function leaf_block_size(ctx, n::SNode, at)
         )
         union!(vars, String.(s["block"]["vars"]))
     end
-    block_storage_kind(ctx, n) === nothing && refuse(
+    kind = block_storage_kind(ctx, n)
+    kind === nothing && refuse(
         "auto_strategy_unavailable", at,
         "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, nor all over its operators' cell axes, so it has no block_diagonal or cell_block storage for block_lu"
     )
-    return length(vars)
+    kind === :cell_block && return Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0))
+    return _pointwise_linsolve(length(vars))
 end
 
 _pointwise_linsolve(size::Int) = size <= 16 ? Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0)) :
@@ -995,9 +1002,10 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 # time-derivative documents (§6.7, D102).
                 alg = reltol >= 1.0e-3 ? "Rosenbrock23" : "Rodas4"
                 jac === nothing && (jac = "symbolic")
-                # The row needs block_diagonal storage even when linsolve is given.
-                bsize = leaf_block_size(ctx, n, at)
-                ls === nothing && (ls = _pointwise_linsolve(bsize))
+                # The row needs block_diagonal or cell_block storage even
+                # when linsolve is given.
+                row = leaf_pointwise_linsolve(ctx, n, at)
+                ls === nothing && (ls = row)
             else
                 alg = "Tsit5"
             end
@@ -1042,7 +1050,7 @@ function resolve_leaf(ctx, n::SNode, stiff)
     if formsJ
         jac === nothing && (jac = "symbolic")
         if ls === nothing
-            ls = cls === :pointwise ? _pointwise_linsolve(leaf_block_size(ctx, n, at)) :
+            ls = cls === :pointwise ? leaf_pointwise_linsolve(ctx, n, at) :
                 cls === :column ? Dict{String, Any}("banded" => Dict{String, Any}()) :
                 refuse(
                     "auto_strategy_unavailable", at,

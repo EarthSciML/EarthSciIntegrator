@@ -70,6 +70,7 @@ The script rewrites `plan.json`, `derived/` and `validation/` of each `<case>.go
 | `cross_component_term` | a `couple` term that reads two other components' variables, which provenance alone cannot place (D65), selected by provenance label and by owner |
 | `held_inputs` | held inputs (D165): a boundary layer that reads radiation's heating holds it at the start of its leaf's step when the leaf does not advance radiation (cases `split`, `frozen`), and not when it does (`together`); the plan entry's `held`, the held-values document, the documents with the held observed as a zero-right-hand-side state |
 | `cell_block_leaf` | a pointwise leaf over states of mixed shapes (a gas over `lev`, particle masses over `lev` × `bin`) whose operator's structure is `cell_block`: its storage is `cell_block`, an omitted `linsolve` resolves to `block_lu` and `dt_scope` to `global`; the block and dense solves of the same leaf (D179) |
+| `cell_block_wide` | `cell_block_leaf` with 16 gases over `lev`: a `cell_block` leaf of 17 block variables (18 unknowns per cell block), more than the 16 above which a `block_diagonal` leaf takes `sparse_block_lu`, whose omitted `linsolve` still resolves to `block_lu`; the block and dense solves of the same leaf (D179) |
 | `toy_robertson`, `toy_photostationary_cells`, `toy_advection_reaction` | the toy problems' `.esm` versions under their M2 cases' run configs |
 
 ## Refusal fixtures: `plans/refusals/`

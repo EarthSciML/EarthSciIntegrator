@@ -146,7 +146,7 @@ A `solve` node's `"method": {"picard": {"freeze": ["ssa.nuH"]}}` makes pass 4 tr
 
 | Operator structure | Default leaf |
 |---|---|
-| pointwise; stiff (from `reaction_systems`, `solver.stiffness: high`, or the Gershgorin bound × Δ ≫ 1) | Rosenbrock (`Rodas4`, or `Rosenbrock23` at loose tolerance); batched block LU (sparse-unrolled if n > 16); per-cell dt on lane pools (D17) |
+| pointwise; stiff (from `reaction_systems`, `solver.stiffness: high`, or the Gershgorin bound × Δ ≫ 1) | Rosenbrock (`Rodas4`, or `Rosenbrock23` at loose tolerance); batched block LU (sparse-unrolled if n > 16; a leaf of mixed shapes over shared cell axes factors its cell blocks dense, whatever their size, with a global dt, D179); per-cell dt on lane pools (D17) |
 | pointwise; non-stiff | SSPRK43 / Tsit5 |
 | column; Gershgorin × Δ ≫ 1 | SDIRK / ESDIRK with batched banded or block-tridiagonal solves |
 | stencil | SSPRK43; step limit = the Gershgorin bound (CFL-like); global dt per leaf |

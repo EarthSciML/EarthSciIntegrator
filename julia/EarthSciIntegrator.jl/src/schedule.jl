@@ -389,7 +389,7 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
 end
 
 """
-    bind_leaf(ops, prob, id; nown, jac_indices) -> nothing or (ops′, LeafState)
+    bind_leaf(ops, prob, id; nown, jac_indices, block_lu = false) -> nothing or (ops′, LeafState)
 
 A leaf's operators bound to the leaf's own state, the union of their
 `writes` (spec/operator-interface.md §1, §8.2): planned operators by
@@ -398,8 +398,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_lu = false)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_lu)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -840,7 +840,12 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
     # included (D145), unless that is the whole state (`bind_leaf` returns
     # nothing).
-    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices)
+    # Only a block_lu solve of W needs a planned leaf's cell_block storage
+    # (D179), which reads the states' shapes and the band points.
+    ls = get(spec, "linsolve", nothing)
+    block_lu = tab.family !== :explicit_rk && !isempty(jac_indices) &&
+        (ls == "block_lu" || (ls isa AbstractDict && length(ls) == 1 && only(keys(ls)) == "block_lu"))
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_lu)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
     frozen_ops = ops[(nleaf + 1):end]
