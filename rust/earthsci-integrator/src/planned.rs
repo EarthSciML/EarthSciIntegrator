@@ -161,6 +161,8 @@ struct SwitchingPrograms {
     /// Its sites: plan-wide index, first slot (spec/methods.md §16.3) and
     /// cells, by index.
     ks: Vec<(usize, usize, usize)>,
+    /// Per site, the side its first comparison takes where `g = 0`.
+    zero: Vec<i8>,
     /// The switching document.
     g: RhsProgram,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -663,6 +665,9 @@ pub(crate) struct Switching {
     /// of g_K, cells)`.
     g: Document,
     sites: Vec<(usize, usize, usize)>,
+    /// Per site, the side its first comparison takes where `g = 0`, as
+    /// written (spec/methods.md §16.3, D180).
+    zero: Vec<i8>,
     /// The plan's number of parameters: a longer `p` carries shifts.
     n_params: usize,
     /// The right-hand-side, Jacobian and time-derivative documents with
@@ -950,6 +955,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 s.sites
                     .iter()
                     .flat_map(|&(slot, _, n)| slot..slot + n)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn switch_zero_sides(&self) -> Vec<(usize, i8)> {
+        self.switching
+            .as_ref()
+            .map(|s| {
+                s.sites
+                    .iter()
+                    .zip(&s.zero)
+                    .flat_map(|(&(slot, _, n), &z)| (slot..slot + n).map(move |k| (k, z)))
                     .collect()
             })
             .unwrap_or_default()
@@ -1877,6 +1894,7 @@ fn load_plan_from<T: Scalar>(
                     .iter()
                     .map(|(k, s)| (*k, sites[*k].1, s.cells()))
                     .collect(),
+                zero: mine.iter().map(|(k, _)| sites[*k].0.zero).collect(),
                 g,
                 rhs,
                 jac,
@@ -1938,6 +1956,7 @@ fn load_plan_from<T: Scalar>(
                 Some(Switching {
                     g,
                     sites,
+                    zero: sp.zero,
                     n_params: m.params.len(),
                     rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
                     jac: match (&b.jac_prog, jac_path) {

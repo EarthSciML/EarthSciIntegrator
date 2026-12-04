@@ -373,3 +373,98 @@ fn coupled_sliding_is_refused() {
     let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(msg.contains("coupled"), "{msg}");
 }
+
+/// The end values of `M.c`, `M.d`, `M.e` and `M.f` of the `zero_side`
+/// plan fixture's case `case` (issue #136, D180), its method replaced by
+/// `alg` when given, and its replay's outcome.
+fn zero_side(case: &str, alg: Option<&str>) -> (Vec<f64>, Outcome) {
+    let src = conformance().join("plans/fixtures/zero_side");
+    let mut rc: Value = serde_json::from_str(
+        &std::fs::read_to_string(src.join(format!("{case}.run.json"))).unwrap(),
+    )
+    .unwrap();
+    rc["model"] = src.join("model.esm").to_str().unwrap().into();
+    if let Some(alg) = alg {
+        rc["schedule"]["alg"] = alg.into();
+        if alg != "Tsit5" {
+            rc["schedule"]["jacobian"] = "symbolic".into();
+            rc["schedule"]["linsolve"] = "dense_lu".into();
+        }
+    }
+    let tag = alg.unwrap_or("");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("switching")
+        .join(format!("zero_side__{case}{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rcp = dir.join("run.json");
+    std::fs::write(&rcp, serde_json::to_string(&rc).unwrap()).unwrap();
+    let out = dir.join("plan");
+    plan(&rcp, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap_or_else(|e| panic!("zero_side/{case}{tag}: plan: {e}"));
+    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("zero_side/{case}{tag}: load: {e}"));
+    let js: Vec<usize> = ["M.c", "M.d", "M.e", "M.f"]
+        .iter()
+        .map(|v| lp.state_dofs[*v][0])
+        .collect();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("zero_side/{case}{tag}: run spec: {e}"));
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let fwd = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("zero_side/{case}{tag}: forward: {e}"));
+    let end = &fwd.outputs.last().unwrap().1;
+    let xs = js.iter().map(|&j| end[j]).collect();
+    (xs, check_replay(&spec, &fwd, &u0, &p))
+}
+
+/// Issue #136 (D180): a comparison exactly at 0 starts on the side it
+/// takes there as written. `s > 0` and its flipped form `0 < s` are false
+/// at `s = 0` and `q >= 0` true, as a fixed-step leaf, which locates no
+/// surfaces, evaluates them; `s >= 0` is a cell of the site of `s > 0` and
+/// takes that site's side.
+#[test]
+fn zero_starts_on_the_side_as_written() {
+    let close = |x: &[f64], want: [f64; 4]| x.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-12);
+    let (x, _) = zero_side("forward_euler", None);
+    assert!(close(&x, [1.0, 2.0, 1.0, 2.0]), "ForwardEuler: {x:?}");
+    for alg in ["Tsit5", "TRBDF2", "Kvaerno4", "Rodas4", "BackwardEuler"] {
+        let (x, rep) = zero_side("tsit5", Some(alg));
+        assert!(close(&x, [1.0, 2.0, 1.0, 1.0]), "{alg}: {x:?}");
+        assert!(matches!(rep, Outcome::Pass(_)), "{alg}: replay {rep:?}");
+    }
+}
+
+/// A site's zero side is its first comparison's (D180): `0 < M.s` and
+/// `M.s >= 0` are cells of the site of `M.s > 0`.
+#[test]
+fn zero_side_of_a_site_is_its_first_comparisons() {
+    use earthsci_integrator::switching::{discover, zero_side};
+    let eq = |x: &str, op: &str, a: Value, b: Value| {
+        json!({"lhs": {"op": "D", "args": [x], "wrt": "t"},
+               "rhs": {"op": "ifelse", "args": [{"op": op, "args": [a, b]}, 1.0, 0.0]}})
+    };
+    let var = json!({"type": "unknown", "default": 0.0});
+    let vars: serde_json::Map<String, Value> = ["s", "q", "c", "d", "e", "f", "h"]
+        .iter()
+        .map(|v| (v.to_string(), var.clone()))
+        .collect();
+    // `M.s` and `M.q` are states that stay 0.
+    let still = |x: &str| json!({"lhs": {"op": "D", "args": [x], "wrt": "t"}, "rhs": 0.0});
+    let doc = json!({"models": {"M": {"variables": vars, "equations": [
+        still("M.s"),
+        still("M.q"),
+        eq("M.c", ">", json!("M.s"), json!(0.0)),
+        eq("M.d", ">=", json!("M.q"), json!(0.0)),
+        eq("M.e", "<", json!(0.0), json!("M.s")),
+        eq("M.f", ">=", json!("M.s"), json!(0.0)),
+        eq("M.h", "<=", json!("M.h"), json!(1.0)),
+    ]}}});
+    let found: Vec<(Value, i8)> = discover(&doc).into_iter().map(|s| (s.a, s.zero)).collect();
+    assert_eq!(
+        found,
+        vec![(json!("M.s"), -1), (json!("M.q"), 1), (json!("M.h"), -1)]
+    );
+    assert_eq!([">", "<=", ">=", "<"].map(zero_side), [-1, -1, 1, 1]);
+}

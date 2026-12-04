@@ -112,6 +112,8 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
     ("toy_column_staggered", "linearized"),
+    ("zero_side", "tsit5"),
+    ("zero_side", "forward_euler"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.

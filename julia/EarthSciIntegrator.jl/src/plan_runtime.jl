@@ -467,6 +467,7 @@ they have any; and the forcing sets each last evaluated with.
 """
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
+    zero::Vector{Int8}
     nparams::Int
     g::PlanDocument
     rhs::Union{Nothing, ShiftedDoc}
@@ -521,6 +522,8 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
 end
 
 switches(op::PlannedOperator) = op.sw === nothing ? Int[] : Int[k for (slot, _, n) in op.sw.sites for k in slot:(slot + n - 1)]
+switch_zero_sides(op::PlannedOperator) = op.sw === nothing ? Pair{Int, Int8}[] :
+    Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(op.sw.sites, op.sw.zero) for k in slot:(slot + n - 1)]
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op.sw
     sw === nothing && return out
@@ -711,6 +714,7 @@ function with_full_state(f, o::LeafOperator, x)
 end
 
 switches(o::LeafOperator) = switches(o.op)
+switch_zero_sides(o::LeafOperator) = switch_zero_sides(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
 
 holds(o::LeafOperator) = holds(o.op)
@@ -1173,7 +1177,7 @@ function plan_problem(
         sjac = j === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
         return SwitchingDocs(
-            gsites, length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
+            gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
         )
     end
     ops = Dict{String, AbstractOperator}()
