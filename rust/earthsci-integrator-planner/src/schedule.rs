@@ -790,6 +790,46 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             }
         }
     }
+    // D178: a scalar operator is neither slow nor fast and writes no state a
+    // fast operator writes (it updates its states once per stage, after the
+    // substeps, as WRF's rk_update_scalar does).
+    let fast: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    for (o, p) in ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "scalar")))
+    {
+        if slow.contains(o.as_str()) || fast.contains(o.as_str()) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p.clone(),
+                format!(
+                    "{o} is both scalar and {}; a scalar operator is evaluated once per stage, after the substeps (spec/run-config.md §4.11)",
+                    if slow.contains(o.as_str()) {
+                        "slow"
+                    } else {
+                        "fast"
+                    }
+                ),
+            ));
+        }
+        if let Some(op) = cx.ops.get(o) {
+            if let Some(st) = op
+                .writes
+                .iter()
+                .find(|st| written.contains_key(st.as_str()))
+            {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    p.clone(),
+                    format!("scalar operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -827,7 +867,7 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return names(b.get("slow")).then_some(RhsOnly);
+        return (names(b.get("slow")) || names(b.get("scalar"))).then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
@@ -848,14 +888,15 @@ impl JacobianUse {
 }
 
 /// The operators a `split_explicit` node advances (D175), with their
-/// pointers: `slow`, then `fast`, each a name or a list in written order.
+/// pointers: `slow`, then `fast`, then `scalar` (D178), each a name or a
+/// list in written order.
 pub fn split_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
         return out;
     };
     let body = n.key_ptr("split_explicit");
-    for part in ["slow", "fast"] {
+    for part in ["slow", "fast", "scalar"] {
         let at = ptr(&body, part);
         match b.get(part) {
             Some(Value::String(s)) => out.push((s.clone(), at)),
@@ -1857,13 +1898,16 @@ pub fn write(
             let at = n.key_ptr("split_explicit");
             let b = &n.value["split_explicit"];
             let mut body = Map::new();
-            for part in ["slow", "fast"] {
+            for part in ["slow", "fast", "scalar"] {
                 let names: Vec<Value> = split_ops(n)
                     .into_iter()
                     .filter(|(_, p)| p.starts_with(&ptr(&at, part)))
                     .map(|(o, _)| json!(o))
                     .collect();
-                body.insert(part.into(), Value::Array(names));
+                // D178: `scalar` only when the node has scalar operators.
+                if part != "scalar" || !names.is_empty() {
+                    body.insert(part.into(), Value::Array(names));
+                }
             }
             body.insert("alg".into(), b["alg"].clone());
             body.insert("substeps".into(), b["substeps"].clone());
@@ -1915,6 +1959,12 @@ pub fn write(
             }
             if let Some(c) = b.get("carry") {
                 body.insert("carry".into(), c.clone());
+            }
+            // D178: the observeds the scalar operators take at their mean
+            // over the stage's substeps (their plan entries list them as
+            // `averaged`).
+            if let Some(a) = b.get("average") {
+                body.insert("average".into(), a.clone());
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }

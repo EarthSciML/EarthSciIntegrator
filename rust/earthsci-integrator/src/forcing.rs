@@ -54,6 +54,38 @@ thread_local! {
     /// kept from its last substep (D177), for the duration of the step
     /// ([`CarryScope`]); `None` outside one.
     static CARRIED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The sums of the averaged inputs an enclosing `split_explicit` node's
+    /// stage has accumulated over its substeps so far (D178), for the
+    /// duration of the stage ([`AverageScope`]); `None` outside one.
+    static AVERAGED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+/// Marks the calling thread as running the substeps of a `split_explicit`
+/// stage whose scalar operators average some of their inputs (D178), until
+/// it is dropped: the scalar operators add their averaged inputs' values at
+/// the end of each substep here, and the node divides the sums by the
+/// stage's substep count once the substeps are done.
+pub(crate) struct AverageScope {
+    prev: Option<StepHolds>,
+}
+
+impl AverageScope {
+    pub(crate) fn enter() -> AverageScope {
+        AverageScope {
+            prev: AVERAGED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The stage's sums so far, if the thread is inside a stage.
+    pub(crate) fn current() -> Option<StepHolds> {
+        AVERAGED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for AverageScope {
+    fn drop(&mut self) {
+        AVERAGED.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 /// Marks the calling thread as running a `split_explicit` step (D177)
