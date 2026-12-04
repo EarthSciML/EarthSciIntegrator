@@ -43,7 +43,7 @@ pub enum StiffnessSource {
     /// An operator the schedule runs only frozen (D151): no Jacobian, so no
     /// Gershgorin bound.
     Frozen,
-    /// An operator a `split_explicit` node advances (D173): the node's
+    /// An operator a `split_explicit` node advances (D175): the node's
     /// method is fixed, so nothing reads its stiffness.
     SplitExplicit,
 }

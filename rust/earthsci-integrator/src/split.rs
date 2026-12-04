@@ -1,5 +1,5 @@
 //! The `split_explicit` node (spec/run-config.md §4.11, spec/methods.md §17,
-//! D173): WRF's time-split RK3 (Wicker and Skamarock 2002; Klemp, Skamarock
+//! D175): WRF's time-split RK3 (Wicker and Skamarock 2002; Klemp, Skamarock
 //! and Dudhia 2007), as `solve_em` takes it.
 //!
 //! A step of size Δ from `y^n` runs three stages. Stage `k` evaluates the
@@ -25,7 +25,7 @@
 //! `y^{n+1}`.
 //!
 //! A fast operator's held inputs (spec/plan.md §5.4.1; for a planned model
-//! the observeds the node's `hold` names, D174) are evaluated once per
+//! the observeds the node's `hold` names, D176) are evaluated once per
 //! stage, at the stage's predictor `y*`, as WRF's `small_step_prep` and
 //! `calc_coef_w` take the acoustic coefficients there, and are constants of
 //! every substep of the stage.
@@ -50,7 +50,7 @@ pub struct SplitSpec<T: Scalar> {
     /// `ns`, even.
     pub substeps: usize,
     /// Whether some fast operator has held inputs, which the node holds at
-    /// each stage's predictor (D174).
+    /// each stage's predictor (D176).
     pub holds_any: bool,
 }
 
@@ -162,7 +162,7 @@ impl<T: Scalar> SplitSpec<T> {
                 }
             }
             // The fast operators' held inputs at the stage's predictor y*,
-            // once per stage (D174): the substeps' leaves read these and
+            // once per stage (D176): the substeps' leaves read these and
             // take none of their own.
             let _stage = self.holds_any.then(|| {
                 let holds = StepHolds::default();
@@ -182,7 +182,7 @@ impl<T: Scalar> SplitSpec<T> {
                 } else {
                     t0 + (s + 1) as f64 * tau
                 };
-                // D175: the lagged inputs, at this substep's start state
+                // D177: the lagged inputs, at this substep's start state
                 // for the next substep, and from the last substep's start
                 // for this one (this one's own in the stage's first).
                 let span = StepSpan {
@@ -218,7 +218,7 @@ impl<T: Scalar> SplitSpec<T> {
                         )));
                     }
                 }
-                // D175: the carried inputs at the substep's end state, for
+                // D177: the carried inputs at the substep's end state, for
                 // the step's next substep.
                 if !carried.is_empty() {
                     let _step = StepScope::enter(Some(span), holds.as_ref());

@@ -77,10 +77,10 @@ pub struct Planned {
     /// Each operator's held observeds (§5.4.1, D165), for those that have
     /// some, in code-point order.
     pub held: BTreeMap<String, Vec<String>>,
-    /// A split_explicit node's fast operator's lagged observeds (D175): its
+    /// A split_explicit node's fast operator's lagged observeds (D177): its
     /// held observeds that the node's `lag` names, in code-point order.
     pub lagged: BTreeMap<String, Vec<String>>,
-    /// Its carried observeds (D175): its held observeds that the node's
+    /// Its carried observeds (D177): its held observeds that the node's
     /// `carry` names, in code-point order.
     pub carried: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
@@ -541,7 +541,7 @@ fn plan_read(
     // schedule has no `frozen` entry.)
     let root = schedule::tree(&rc, &info, &ops);
     let frozen_only = schedule::frozen_only(&root);
-    // The operators split_explicit nodes advance (D173).
+    // The operators split_explicit nodes advance (D175).
     let split_advanced: std::collections::BTreeSet<String> = root
         .preorder()
         .into_iter()
@@ -716,7 +716,7 @@ fn plan_read(
         }
         if let Some(h) = held.get(name) {
             held_docs.insert(name.clone(), held_values_document(&info, name, h));
-            // D175: the lagged observeds' values with the operator's other
+            // D177: the lagged observeds' values with the operator's other
             // held observeds as states, which the runtime sets to their
             // held values.
             // Its lagged observeds, then its carried ones.
@@ -1057,7 +1057,7 @@ fn plan_read(
             // D151: an operator run only frozen has no Jacobian, so no
             // Gershgorin bound; its tendency is an explicit constant of each
             // step, and no leaf's strategy reads its stiffness.
-            // D173: a split_explicit node's method is fixed (WRF_RK3 with
+            // D175: a split_explicit node's method is fixed (WRF_RK3 with
             // its forward–backward substeps), so no strategy reads the
             // stiffness of an operator only such a node advances.
             None if leaf.is_none() && split_advanced.contains(name.as_str()) => Stiffness {
@@ -1195,7 +1195,7 @@ fn plan_read(
                     if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
                     }
-                    // D175: the lagged-values document.
+                    // D177: the lagged-values document.
                     if let Some(d) = lagged_docs.get(name) {
                         e.push(("lagged", derived::to_bytes(d)));
                     }
@@ -1552,11 +1552,11 @@ impl Planned {
         if let Some(h) = self.held.get(name) {
             out.insert("held".into(), json!(h));
         }
-        // D175: the held observeds it takes a substep late.
+        // D177: the held observeds it takes a substep late.
         if let Some(l) = self.lagged.get(name) {
             out.insert("lagged".into(), json!(l));
         }
-        // D175: and those it takes from the end of the last substep.
+        // D177: and those it takes from the end of the last substep.
         if let Some(c) = self.carried.get(name) {
             out.insert("carried".into(), json!(c));
         }

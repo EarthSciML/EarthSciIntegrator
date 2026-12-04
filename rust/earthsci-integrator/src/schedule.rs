@@ -71,7 +71,7 @@ pub enum SNode {
         id: String,
         idx: usize,
     },
-    /// A `split_explicit` node (spec/run-config.md §4.11, D173): the spec
+    /// A `split_explicit` node (spec/run-config.md §4.11, D175): the spec
     /// is `Schedule::splits[idx]`.
     SplitExplicit {
         id: String,
@@ -394,7 +394,7 @@ pub struct Schedule<T: Scalar> {
     pub solves: Vec<SolveSpec<T>>,
     /// The adaptive subcycles' limits (D132).
     pub limits: Vec<LimitSpec>,
-    /// The `split_explicit` nodes (D173).
+    /// The `split_explicit` nodes (D175).
     pub splits: Vec<crate::split::SplitSpec<T>>,
 }
 
@@ -1257,7 +1257,7 @@ fn build_leaf<T: Scalar>(
     })
 }
 
-/// Builds a `split_explicit` node (spec/run-config.md §4.11, D173): a
+/// Builds a `split_explicit` node (spec/run-config.md §4.11, D175): a
 /// leaf over the slow and frozen operators, for their right-hand side and
 /// frozen sum, and one fixed-step leaf per fast operator.
 fn build_split<T: Scalar>(
@@ -1336,7 +1336,7 @@ fn build_split<T: Scalar>(
         .copied()
         .filter(|j| !fast_dofs.contains(j))
         .collect();
-    // D174: the fast operators' held inputs are taken at each stage's
+    // D176: the fast operators' held inputs are taken at each stage's
     // predictor.
     let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
     Ok(crate::split::SplitSpec {

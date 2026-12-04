@@ -1,4 +1,4 @@
-//! `split_explicit` (spec/run-config.md §4.11, spec/methods.md §17, D173):
+//! `split_explicit` (spec/run-config.md §4.11, spec/methods.md §17, D175):
 //! WRF's time-split RK3 with forward–backward acoustic substeps, on a
 //! linear compressible Boussinesq x–z slice with a passive tracer.
 //!
@@ -910,7 +910,7 @@ fn planned_model_matches_the_hand_written_scheme() {
 }
 
 /// The vertical acoustic operator with a state-dependent sound speed whose
-/// square is a held input (D174): `p_t = −c²(q, b)(∂u/∂x + ∂w/∂z)` with
+/// square is a held input (D176): `p_t = −c²(q, b)(∂u/∂x + ∂w/∂z)` with
 /// `c² = cs²(1 + α q + β b)`, `q` the slow-only tracer and `b` a fast state.
 /// `hold` keeps `c²` at the state it is given and counts its calls; every
 /// right-hand side reads the kept values, so the operator is linear in its
@@ -1058,7 +1058,7 @@ impl<T: Scalar> Operator<T> for HeldAcoustic {
 }
 
 /// WRF's scheme with the acoustic coefficient `c²` taken at `at`: the
-/// stage's predictor (`small_step_prep`, D174), or, for the comparison that
+/// stage's predictor (`small_step_prep`, D176), or, for the comparison that
 /// shows the hold matters, each substep's start.
 #[derive(Clone, Copy, PartialEq)]
 enum C2At {
@@ -1140,7 +1140,7 @@ fn hand_step_held(
     ys
 }
 
-/// D174: a fast operator's held inputs are taken once per RK stage, at the
+/// D176: a fast operator's held inputs are taken once per RK stage, at the
 /// stage's predictor, and are constants of the stage's substeps, as WRF
 /// takes its acoustic coefficients in `small_step_prep`/`calc_coef_w`.
 #[test]
@@ -1223,7 +1223,7 @@ fn planned_hold_case(dir: &std::path::Path, hold: serde_json::Value) -> std::pat
     input
 }
 
-/// D174, planned end to end: `hold: ["Fp.cc"]` makes the damping a held
+/// D176, planned end to end: `hold: ["Fp.cc"]` makes the damping a held
 /// input of `fp`, taken at each stage's predictor; the run matches the
 /// scheme written out on the scalars with `cc` at `y*`.
 #[test]
@@ -1274,7 +1274,7 @@ fn planned_hold() {
                 for _ in 0..mk {
                     uu += tau * (-w * pp);
                     // At each substep's start, with q at y^n as the substeps
-                    // see it: what the node did before D174.
+                    // see it: what the node did before D176.
                     let ck = if at_predictor { cs } else { cc(qn, pp) };
                     pp = (pp + tau * (w * uu - (1.0 - th) * ck * pp)) / (1.0 + th * tau * ck);
                 }
@@ -1312,7 +1312,7 @@ fn planned_hold() {
     assert!((p_sub - p).abs() > 1e-6);
 }
 
-/// D174: `hold` names observeds a fast operator reads.
+/// D176: `hold` names observeds a fast operator reads.
 #[test]
 fn planned_hold_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -1437,7 +1437,7 @@ fn run_planned_lag(
 /// How the scalar scheme of [`planned_lag`] takes `pm1`.
 #[derive(Clone, Copy, PartialEq)]
 enum Pm1 {
-    /// D175: `pe` at the previous substep's start, with `cc` held at the
+    /// D177: `pe` at the previous substep's start, with `cc` held at the
     /// stage's predictor; at the stage's first substep, its own start.
     Lagged,
     /// As without `lag`: `pe` at the substep's own start (no damping).
@@ -1449,7 +1449,7 @@ enum Pm1 {
 /// How the scalar scheme of [`planned_lag`] takes `rc`.
 #[derive(Clone, Copy, PartialEq)]
 enum Rc {
-    /// D175's `carry`: `w u` at the end of the step's previous substep,
+    /// D177's `carry`: `w u` at the end of the step's previous substep,
     /// across stages; 0 at the step's first substep.
     Carried,
     /// `w u` at the end of the previous substep of the stage only, 0 at each
@@ -1533,7 +1533,7 @@ fn worst_of(got: &[(String, f64)], want: (f64, f64, f64)) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// D175, planned end to end: `lag: ["Fp.pm1"]` hands `fu` the damping
+/// D177, planned end to end: `lag: ["Fp.pm1"]` hands `fu` the damping
 /// pressure of the previous substep, computed with `cc` at the stage's
 /// predictor, and its own substep's at a stage's first substep (WRF's
 /// `calc_p_rho` with `step == 0`). The run matches the scheme written out
@@ -1598,7 +1598,7 @@ fn planned_lag() {
     assert!(w <= 1e-12, "{w:e}");
 }
 
-/// D175, planned end to end: `carry: ["Fp.rc"]` hands `fu` the value `rc`
+/// D177, planned end to end: `carry: ["Fp.rc"]` hands `fu` the value `rc`
 /// had at the end of the step's previous substep, across the step's stages,
 /// and 0 at the step's first substep, as WRF's `advance_uv` reads `mudf`;
 /// together with `lag`. The run matches the scheme written out on the
@@ -1697,7 +1697,7 @@ fn planned_lag_policies_belong_to_each_split_node() {
     assert_eq!(planned.carried["second_fast"], ["Fp.pm1"]);
 }
 
-/// D175: `lag` and `carry` name observeds a fast operator reads, and each
+/// D177: `lag` and `carry` name observeds a fast operator reads, and each
 /// observed is held, lagged or carried, not two of these.
 #[test]
 fn planned_lag_refusals() {

@@ -514,7 +514,7 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)",
                 ))
             }
-            // D173: the forward runs in the Rust runtime; its adjoint
+            // D175: the forward runs in the Rust runtime; its adjoint
             // (spec/adjoint.md §5.9) is not implemented.
             Kind::SplitExplicit if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
@@ -725,7 +725,7 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
 /// The operator names a node's `frozen` list holds, with their pointers.
 pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    // A split_explicit node's frozen list is inside its body (D173).
+    // A split_explicit node's frozen list is inside its body (D175).
     let (list, base) = match (&n.kind, n.value.get("split_explicit")) {
         (Kind::SplitExplicit, Some(b)) => {
             (b.get("frozen"), ptr(&n.key_ptr("split_explicit"), "frozen"))
@@ -749,7 +749,7 @@ pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
     out
 }
 
-/// A `split_explicit` node's own rules (spec/run-config.md §4.11, D173):
+/// A `split_explicit` node's own rules (spec/run-config.md §4.11, D175):
 /// `substeps` even, no operator both slow and fast, and no state written by
 /// two fast operators.
 fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
@@ -847,7 +847,7 @@ impl JacobianUse {
     }
 }
 
-/// The operators a `split_explicit` node advances (D173), with their
+/// The operators a `split_explicit` node advances (D175), with their
 /// pointers: `slow`, then `fast`, each a name or a list in written order.
 pub fn split_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -1811,7 +1811,7 @@ pub fn write(
                 out.insert("bind_dt".into(), b.clone());
             }
         }
-        // D173: the body as written, its operator references as lists,
+        // D175: the body as written, its operator references as lists,
         // `fast_alg` with its defaults, and frozen durations in seconds.
         Kind::SplitExplicit => {
             let at = n.key_ptr("split_explicit");
@@ -1863,12 +1863,12 @@ pub fn write(
                 }
                 body.insert("frozen".into(), Value::Array(list));
             }
-            // D174: the observeds the fast operators hold at each stage's
+            // D176: the observeds the fast operators hold at each stage's
             // predictor (the operators' plan entries list them as `held`).
             if let Some(h) = b.get("hold") {
                 body.insert("hold".into(), h.clone());
             }
-            // D175: the observeds they take a substep late (the operators'
+            // D177: the observeds they take a substep late (the operators'
             // plan entries list them as `lagged`).
             if let Some(l) = b.get("lag") {
                 body.insert("lag".into(), l.clone());

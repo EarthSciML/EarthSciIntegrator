@@ -547,7 +547,7 @@ impl<T: Scalar> LeafSpec<T> {
                 .iter()
                 .chain(&self.frozen)
                 .any(|o| o.holds())
-                // Inside a split_explicit stage (D174) the held inputs are
+                // Inside a split_explicit stage (D176) the held inputs are
                 // the ones the node evaluated at the stage's predictor.
                 .then(|| StageHoldScope::current().unwrap_or_default()),
         }
@@ -1020,7 +1020,7 @@ impl<T: Scalar> LeafSpec<T> {
     }
 
     /// Invokes a global leaf, optionally adding its split-explicit stage's
-    /// slow tendency to each RHS evaluation (D173).
+    /// slow tendency to each RHS evaluation (D175).
     pub(crate) fn invoke_global(
         &self,
         u: &mut [T],
@@ -1790,7 +1790,7 @@ impl<T: Scalar> Bound<'_, T> {
         // §5.4.1 (D165): the held inputs of the leaf's operators, and of
         // its frozen ones, at the step's start state; inside a
         // split_explicit stage, those the node took at the stage's
-        // predictor instead (D174).
+        // predictor instead (D176).
         if StageHoldScope::current().is_none() {
             self.hold_inputs(u, p, t);
         }

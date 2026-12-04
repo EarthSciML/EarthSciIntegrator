@@ -292,11 +292,11 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Whether any held input is lagged or carried into a substep (D175).
+    /// Whether any held input is lagged or carried into a substep (D177).
     fn lags(&self) -> bool {
         false
     }
-    /// Whether any held input needs sampling at the end of a substep (D175).
+    /// Whether any held input needs sampling at the end of a substep (D177).
     fn carries(&self) -> bool {
         false
     }
@@ -304,14 +304,14 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// `split_explicit` substep, with its other held inputs at their held
     /// values; sets each lagged input, for the substep's calls, to its
     /// value at the start of the previous substep of the stage, or, when
-    /// `first`, at `u` (spec/methods.md §17, D175). A no-op without lagged
+    /// `first`, at `u` (spec/methods.md §17, D177). A no-op without lagged
     /// inputs. Call it after [`hold`](Operator::hold) has held the stage's.
     ///
-    /// Its carried inputs (D175) it sets, for the substep's calls, to the
+    /// Its carried inputs (D177) it sets, for the substep's calls, to the
     /// values [`carry`](Operator::carry) kept at the end of the step's
     /// previous substep, or to 0 at the step's first substep.
     fn lag(&self, _u: &[T], _p: &[f64], _t: f64, _first: bool) {}
-    /// Evaluates its carried inputs (D175) at the model state `u`, the end
+    /// Evaluates its carried inputs (D177) at the model state `u`, the end
     /// of a `split_explicit` substep, with its other held inputs at their
     /// held values, and keeps them for the step's next substep. A no-op
     /// without carried inputs.

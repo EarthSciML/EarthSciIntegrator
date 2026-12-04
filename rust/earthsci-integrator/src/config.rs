@@ -245,11 +245,11 @@ pub enum Node {
         spec: Value,
         uses_increment: Option<Vec<IncrementBinding>>,
     },
-    /// A `split_explicit` node (spec/run-config.md §4.11, D173).
+    /// A `split_explicit` node (spec/run-config.md §4.11, D175).
     SplitExplicit(Box<SplitExplicitNode>),
 }
 
-/// A `split_explicit` node (spec/run-config.md §4.11, D173): WRF's RK3 on
+/// A `split_explicit` node (spec/run-config.md §4.11, D175): WRF's RK3 on
 /// `slow`, with `fast` advanced by forward–backward substeps inside each
 /// stage.
 #[derive(Debug, Clone)]
@@ -266,11 +266,11 @@ pub struct SplitExplicitNode {
     /// The off-centring: θ = (1 + epssm)/2.
     pub epssm: f64,
     pub frozen: Option<Value>,
-    /// The observeds `hold` names (D174).
+    /// The observeds `hold` names (D176).
     pub hold: Vec<String>,
-    /// The observeds `lag` names (D175).
+    /// The observeds `lag` names (D177).
     pub lag: Vec<String>,
-    /// The observeds `carry` names (D175).
+    /// The observeds `carry` names (D177).
     pub carry: Vec<String>,
 }
 
@@ -294,17 +294,17 @@ struct SplitBody {
     #[serde(default)]
     frozen: Option<Value>,
     /// The observeds the fast operators hold at each stage's predictor
-    /// (D174). The planner turns them into the operators' held inputs; the
+    /// (D176). The planner turns them into the operators' held inputs; the
     /// runtime reads those from the plan.
     #[serde(default)]
     hold: Vec<String>,
-    /// The observeds the fast operators take a substep late (D175). The
+    /// The observeds the fast operators take a substep late (D177). The
     /// planner turns them into the operators' lagged inputs; the runtime
     /// reads those from the plan.
     #[serde(default)]
     lag: Vec<String>,
     /// The observeds the fast operators take from the end of the step's
-    /// previous substep (D175).
+    /// previous substep (D177).
     #[serde(default)]
     carry: Vec<String>,
 }

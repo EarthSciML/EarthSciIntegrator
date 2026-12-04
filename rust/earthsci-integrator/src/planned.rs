@@ -323,11 +323,11 @@ pub(crate) struct HeldState {
     /// Each held observed's block in the held-values document's program.
     slots: Vec<(usize, usize)>,
     initial: Vec<Vec<f64>>,
-    /// A `split_explicit` fast operator's lagged observeds (D175).
+    /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
 }
 
-/// The lagged observeds of a held operator (D175): its lagged-values
+/// The lagged observeds of a held operator (D177): its lagged-values
 /// document, which computes them with the operator's other held observeds
 /// as states, set to their held values.
 struct LagState {
@@ -372,7 +372,7 @@ impl HeldState {
     }
 
     /// Adds the lagged-values document `doc` of the held observeds
-    /// `lagged` then `carried` (D175).
+    /// `lagged` then `carried` (D177).
     fn with_lag(
         mut self,
         lagged: &[String],
@@ -425,7 +425,7 @@ impl HeldState {
     }
 
     /// Evaluates the lagged observeds at `(u, p, t)` with the other held
-    /// observeds at `held` (D175), in the order of `LagState::lagged`.
+    /// observeds at `held` (D177), in the order of `LagState::lagged`.
     fn sample_lagged<T: Scalar>(
         &self,
         u: &[T],
@@ -535,7 +535,7 @@ impl Document {
     }
 
     /// [`Document::eval`] with the program states `extra` set as given:
-    /// the lagged-values document's held states (D175).
+    /// the lagged-values document's held states (D177).
     fn eval_extra<T: Scalar, R>(
         &self,
         u: &[T],
@@ -1028,7 +1028,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let Some(cur) = holds.get(id) else {
             self.record(
                 "lagged-values",
-                "its held inputs were not held at the stage's predictor before its lagged ones (D175)".into(),
+                "its held inputs were not held at the stage's predictor before its lagged ones (D177)".into(),
             );
             return;
         };
@@ -1075,7 +1075,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         let Some(cur) = holds.get(id) else {
             self.record(
                 "lagged-values",
-                "its held inputs were not held at the stage's predictor before its carried ones (D175)".into(),
+                "its held inputs were not held at the stage's predictor before its carried ones (D177)".into(),
             );
             return;
         };
@@ -1292,7 +1292,7 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                 }
                 let role = match k.as_str() {
                     // A split_explicit node's body holds its slow and fast
-                    // operators (D173).
+                    // operators (D175).
                     "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
@@ -1980,7 +1980,7 @@ fn load_plan_from<T: Scalar>(
                 .map_err(|e| refuse(name, hp, e))?;
             let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, hp, e))?;
-            // D175: a split_explicit fast operator's lagged observeds.
+            // D177: a split_explicit fast operator's lagged observeds.
             let names_of = |k: &str| -> Vec<String> {
                 entry[k]
                     .as_array()

@@ -505,7 +505,7 @@ The forward is Wicker–Skamarock RK3 on the slow operators, with forward–back
 - the per-substep adjoints of the forward–backward scheme, whose vertically implicit part with `epssm` off-centring is a θ-type step (§4.5);
 - the `frozen` tendencies (§5.6).
 
-The exact forward arithmetic is spec/methods.md §17 (D173). Its adjoint is not implemented: a run config with `adjoint` and a `split_explicit` node is refused (`unsupported_split_explicit`).
+The exact forward arithmetic is spec/methods.md §17 (D175). Its adjoint is not implemented: a run config with `adjoint` and a `split_explicit` node is refused (`unsupported_split_explicit`).
 
 ### 5.10 `coupled`
 

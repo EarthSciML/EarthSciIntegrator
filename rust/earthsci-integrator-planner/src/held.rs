@@ -95,7 +95,7 @@ fn held_of(
 
 /// The observeds of `named` that operator `op`'s terms read, directly or
 /// through observed definitions, not followed past a named one: a
-/// `split_explicit` node's `hold` (D174). Code-point order.
+/// `split_explicit` node's `hold` (D176). Code-point order.
 fn named_of(
     info: &ModelInfo,
     defs: &BTreeMap<String, Vec<&earthsci_ast::Expr>>,
@@ -127,7 +127,7 @@ fn named_of(
 
 /// The observeds of `named` that the definitions of `from` read, directly
 /// or through observed definitions, not followed past a named one: the
-/// `hold` entries a `lag` entry's value is computed from (D175).
+/// `hold` entries a `lag` entry's value is computed from (D177).
 fn named_from(
     info: &ModelInfo,
     defs: &BTreeMap<String, Vec<&earthsci_ast::Expr>>,
@@ -156,17 +156,17 @@ fn named_from(
     held
 }
 
-/// A `split_explicit` node's `hold` list (D174), with each entry's pointer.
+/// A `split_explicit` node's `hold` list (D176), with each entry's pointer.
 fn split_hold(n: &Node) -> Vec<(String, String)> {
     split_list(n, "hold")
 }
 
-/// A `split_explicit` node's `lag` list (D175), with each entry's pointer.
+/// A `split_explicit` node's `lag` list (D177), with each entry's pointer.
 fn split_lag(n: &Node) -> Vec<(String, String)> {
     split_list(n, "lag")
 }
 
-/// A `split_explicit` node's `carry` list (D175), with each entry's pointer.
+/// A `split_explicit` node's `carry` list (D177), with each entry's pointer.
 fn split_carry(n: &Node) -> Vec<(String, String)> {
     split_list(n, "carry")
 }
@@ -248,7 +248,7 @@ pub fn held_inputs(
     Ok(held_input_policies(rc, info, ops, terms, root)?.held)
 }
 
-/// Held inputs with their lagged and carried subsets (D175).
+/// Held inputs with their lagged and carried subsets (D177).
 /// An operator advanced by two nodes with different policies, or an
 /// `ic` equation reading a held observed, is `unsupported_held_inputs`.
 pub(crate) fn held_input_policies(
@@ -286,10 +286,10 @@ pub(crate) fn held_input_policies(
                     ));
                 }
             }
-            // D174: a split_explicit node's fast operators hold the
+            // D176: a split_explicit node's fast operators hold the
             // observeds its `hold` names, at each stage's predictor; it
             // holds nothing by the ownership rule.
-            // D175: and the observeds its `lag` names, at the start of the
+            // D177: and the observeds its `lag` names, at the start of the
             // previous substep, with whatever `hold` entries their values
             // are computed from.
             Kind::SplitExplicit => {
