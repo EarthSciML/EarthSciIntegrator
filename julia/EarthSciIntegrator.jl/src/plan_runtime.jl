@@ -418,6 +418,10 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # because it has them.
     held::Union{Nothing, HeldInputs}
     unlocated::Bool
+    # Pointwise with `structure.block` (D179): its block's cell axes (none
+    # for a `block_diagonal` block) and every state's index sets, read from
+    # the right-hand-side document; else `nothing`.
+    cellblock::Union{Nothing, Tuple{Vector{String}, Dict{String, Vector{String}}}}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -810,6 +814,7 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
+    st isa DenseStructure && (st = cell_block_structure(ops[jac_indices], L, loc, vars, length(leaf.dofs)))
     bg = copy(prob.u0)
     bound = map(ops) do o
         project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
@@ -817,6 +822,59 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+The `cell_block` storage (spec/operator-interface.md §4, §8.3, D179) of a
+leaf of `n` DOFs whose state variables are `vars` (`loc` the leaf index of
+each model DOF, 0 outside the leaf), or `DenseStructure()` when it has none.
+Every operator of `jac_ops`, those whose Jacobian the method forms, is
+pointwise with `structure.block`; those of `cell_block` class name the same
+cell axes, and there is at least one; every state variable of the leaf is
+whole and holds each cell axis at exactly one dimension, with the same
+extents. One block per cell, in column-major order of the cell axes, holding
+the leaf's DOFs in that cell in leaf order. A band point of `jac_ops` that
+joins two cells gives `DenseStructure()`.
+"""
+function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
+    (isempty(jac_ops) || any(o -> !(o isa PlannedOperator) || o.cellblock === nothing, jac_ops)) && return DenseStructure()
+    named = unique([first(o.cellblock) for o in jac_ops if !isempty(first(o.cellblock))])
+    length(named) == 1 || return DenseStructure()
+    axes = only(named)
+    shapes = last(first(jac_ops).cellblock)
+    cell = zeros(Int, n)
+    cext = nothing
+    for x in vars
+        o0, ext = L.offset[x], L.extents[x]
+        r = (o0 + 1):(o0 + prod(ext; init = 1))
+        all(d -> loc[d] > 0, r) || return DenseStructure()
+        sh = shapes[x]
+        at = Int[]
+        for a in axes
+            ds = findall(==(a), sh)
+            length(ds) == 1 || return DenseStructure()
+            push!(at, only(ds))
+        end
+        e = ext[at]
+        cext === nothing && (cext = e)
+        cext == e || return DenseStructure()
+        for (f, c) in enumerate(cells(ext))
+            cell[loc[o0 + f]] = 1 + sum((c[at[i]] - 1) * prod(ext[at[1:(i - 1)]]; init = 1) for i in eachindex(at); init = 0)
+        end
+    end
+    any(==(0), cell) && return DenseStructure()
+    blocks = [Int[] for _ in 1:maximum(cell)]
+    for (d, c) in enumerate(cell)
+        push!(blocks[c], d)
+    end
+    filter!(!isempty, blocks)
+    s = cell_block_layout(n, blocks)
+    s isa CellBlockStructure || return DenseStructure()
+    for o in jac_ops, (_, r, c) in o.points
+        (loc[r] > 0 && loc[c] > 0) || continue
+        first(s.of[loc[r]]) == first(s.of[loc[c]]) || return DenseStructure()
+    end
+    return s
 end
 
 """
@@ -1199,8 +1257,10 @@ function plan_problem(
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
         end
         # A column operator's index-set names, for the `column` storage of a
-        # banded leaf (spec/operator-interface.md §8.3, D131).
-        dj = haskey(plan["operators"][n]["structure"], "column") ?
+        # banded leaf (spec/operator-interface.md §8.3, D131), and a block
+        # operator's, for the `cell_block` storage of a block_lu leaf (D179).
+        stn = plan["operators"][n]["structure"]
+        dj = haskey(stn, "column") || (haskey(stn, "block") && plan["operators"][n]["locality"]["class"] == "pointwise") ?
             JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
         if haskey(deferred, n)
             path, src = deferred[n]
@@ -1496,7 +1556,7 @@ end
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.held, op.unlocated
+    op.class, op.column, op.sw, op.held, op.unlocated, op.cellblock
 )
 
 """
@@ -1595,6 +1655,11 @@ function planned_operator(
         end
         column = (axis, dims)
     end
+    cellblock = nothing
+    if entry["locality"]["class"] == "pointwise" && haskey(st, "block") && docjson !== nothing
+        shapes = Dict{String, Vector{String}}(x => String.(declared_shape(docjson, x, name)) for x in keys(L.offset))
+        cellblock = (String.(get(st["block"], "cell_axes", Any[])), shapes)
+    end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.
     bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
@@ -1628,7 +1693,7 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        held, unlocated
+        held, unlocated, cellblock
     )
 end
 

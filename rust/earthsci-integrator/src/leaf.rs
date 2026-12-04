@@ -15,7 +15,7 @@ use earthsci_integrator_solvers::implicit::{
     Implicit, ImplicitForm, ImplicitOutcome, ImplicitWork, NewtonMode, Part,
 };
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
-use earthsci_integrator_solvers::linalg::{ColumnLayout, LinsolveKind};
+use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, LinsolveKind};
 use earthsci_integrator_solvers::norm::{error_norm, Tolerances};
 use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rosenbrock};
 use earthsci_integrator_solvers::scalar::eps_f64;
@@ -185,6 +185,8 @@ pub struct LeafSpec<T: Scalar> {
     pub structure: Structure,
     /// The banded solver's full layout, including staggered and frozen-only DOFs.
     pub column_layout: Option<Arc<ColumnLayout>>,
+    /// `block_lu` on `cell_block` storage (D179): the leaf's cell blocks.
+    pub cell_layout: Option<Arc<CellBlockLayout>>,
     pub block_reduction: Option<Arc<earthsci_integrator_solvers::reduction::BlockReduction>>,
     pub alg: String,
     pub method: LeafMethod,
@@ -1113,9 +1115,12 @@ impl<T: Scalar> LeafSpec<T> {
                 m: match &self.method {
                     LeafMethod::Erk(m) => MethodWork::Erk(m.workspace(n)),
                     LeafMethod::Ros(m, ls) => MethodWork::Ros(Box::new({
-                        let mut w = match &self.column_layout {
-                            Some(layout) => m.banded_workspace(layout.clone()),
-                            None => m
+                        let mut w = match (&self.column_layout, &self.cell_layout, ls) {
+                            (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
+                                m.cell_block_workspace(layout.clone(), *pivot)
+                            }
+                            _ => m
                                 .workspace(n, self.structure, *ls)
                                 .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
                         };
@@ -1123,9 +1128,12 @@ impl<T: Scalar> LeafSpec<T> {
                         w
                     })),
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
-                        let mut w = match &self.column_layout {
-                            Some(layout) => m.banded_workspace(layout.clone()),
-                            None => m
+                        let mut w = match (&self.column_layout, &self.cell_layout, ls) {
+                            (Some(layout), _, _) => m.banded_workspace(layout.clone()),
+                            (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
+                                m.cell_block_workspace(layout.clone(), *pivot)
+                            }
+                            _ => m
                                 .workspace(n, self.structure, *ls)
                                 .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
                         };

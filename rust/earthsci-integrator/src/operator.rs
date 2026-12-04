@@ -88,6 +88,20 @@ pub fn add_restricted<T: crate::Scalar>(
                 put(a, a);
             }
         }
+        MatrixStorage::CellBlock { layout, .. } => {
+            // Only the cell blocks' entries (D179).
+            let layout = layout.clone();
+            for blk in layout.blocks() {
+                for &b in blk {
+                    for &a in blk {
+                        let v = m.get(d[a], d[b]);
+                        if v != T::zero() {
+                            out.add(a, b, v);
+                        }
+                    }
+                }
+            }
+        }
         MatrixStorage::BlockDiagonal { ncells, n, .. } => {
             let (nc, n) = (*ncells, *n);
             for i in 0..n {
@@ -217,6 +231,23 @@ pub trait Operator<T: Scalar>: Send + Sync {
             })
             .collect();
         Some(ColumnVariables { axis, ncols, vars })
+    }
+    /// Whether the operator is pointwise with a `structure.block` (§8.3,
+    /// D179): `None` when it is not, `Some(None)` for a `block_diagonal`
+    /// block, `Some(Some(axes))` for a `cell_block` block over the cell
+    /// axes `axes`.
+    fn cell_axes(&self) -> Option<Option<Vec<String>>> {
+        None
+    }
+    /// The cell of each index of a leaf's state vector, the model state at
+    /// `dofs` (ascending), over the cell axes `axes` (§8.3, D179): its
+    /// position in column-major order of the axes' extents. `None` when a
+    /// state variable of the leaf is not whole, does not hold each axis at
+    /// exactly one dimension, or holds them with other extents than the
+    /// others, or when the operator cannot tell.
+    fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
+        let _ = (dofs, axes);
+        None
     }
     /// The `(row, column)` model DOFs of the entries `jac` may add, when the
     /// operator knows them (a plan's band points, §8.3).

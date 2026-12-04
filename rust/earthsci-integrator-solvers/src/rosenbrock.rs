@@ -38,7 +38,10 @@
 // Index loops mirror the elimination and stage formulas.
 #![allow(clippy::needless_range_loop)]
 
-use crate::linalg::{BandedLu, ColumnLayout, LinearSolver, LinsolveKind, MatrixStorage, Structure};
+use crate::linalg::{
+    BandedLu, CellBlockLayout, CellBlockLu, ColumnLayout, LinearSolver, LinsolveKind,
+    MatrixStorage, Structure,
+};
 use crate::scalar::Scalar;
 use crate::tableau::{DCoefficients, ErrorEstimate, Family, Form, Tableau};
 use crate::{NormFn, RhsFn};
@@ -216,6 +219,19 @@ impl Rosenbrock {
             layout.n(),
             MatrixStorage::banded(layout.clone()),
             LinearSolver::Banded(BandedLu::with_layout(layout)),
+        )
+    }
+
+    /// A workspace for `block_lu` on `cell_block` storage (D179).
+    pub fn cell_block_workspace<T: Scalar>(
+        &self,
+        layout: Arc<CellBlockLayout>,
+        pivot: bool,
+    ) -> RosWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::cell_block(layout.clone()),
+            LinearSolver::CellBlock(CellBlockLu::new(layout, pivot)),
         )
     }
 

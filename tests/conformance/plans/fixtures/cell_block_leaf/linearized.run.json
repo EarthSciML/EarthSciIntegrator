@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "BackwardEuler as one linearly implicit step (D166) with block_lu on the leaf's cell_block storage (D179): one 3 x 3 block per level.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev"
+  },
+  "operators": {
+    "cond": {
+      "select": {
+        "components": "Cond"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "cond",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "linsolve": "block_lu"
+  }
+}
