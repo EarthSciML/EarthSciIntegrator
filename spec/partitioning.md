@@ -91,7 +91,7 @@ The same holds for forcing: a lane's call takes the forcing set its own step sel
 
 ### 3.4 Linear algebra per lane
 
-`block_lu` and `sparse_block_lu` already factor and solve every lane of the `block_diagonal` storage with the same instructions (spec/methods.md §4.2; spec/operator-interface.md §4), with no pivot choice or operation shared between lanes. Under `cell` each lane factors its own $W = I/(h_\ell \gamma) - J_\ell$ with its own $h_\ell$. A singular $W$ in one lane rejects that lane's step only.
+`block_lu` and `sparse_block_lu` factor and solve every lane independently (spec/methods.md §4.2, spec/operator-interface.md §4). Under `cell` each lane factors its own $W = I/(h_\ell \gamma) - J_\ell$ with its own $h_\ell$. A singular $W$ in one lane rejects that lane's step only.
 
 ## 4. Executors (D99)
 

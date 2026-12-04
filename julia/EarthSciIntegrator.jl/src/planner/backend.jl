@@ -988,6 +988,17 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         b.observed_docs[path] = d
         derived[path] = Dict{String, Any}("kind" => kind, "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
     end
+    # §6.8 (D182): each expression limit's document, `D(frozen_1)` its
+    # expression (the minimum over its cells for an array one).
+    for (o, e) in expr_limits(ctx.config)
+        refs = Set{String}()
+        expr_limit_shape(m, e, Set{String}(), refs)
+        extra = Any[(frozen_state(1), Dict{String, Any}("type" => "unknown", "default" => 0.0), expr_limit_rhs(m, e))]
+        d = DerivedDocument(_rhs_document(m, o, Term[], false; extra, extra_refs = sort!(collect(refs))))
+        path = "derived/$o.limit.esm"
+        b.observed_docs[path] = d
+        derived[path] = Dict{String, Any}("kind" => "limit", "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+    end
     # §8.1, in the order validation lists the checks; the first failure refuses.
     # `rhs_sum` is structural: it builds and evaluates nothing (D91).
     b.report["rhs_sum"] = Dict{String, Any}(

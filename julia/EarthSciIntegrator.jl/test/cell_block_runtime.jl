@@ -49,26 +49,37 @@ const CB = EarthSciIntegrator
     @test !CB.issuccess_lu(CB.lu_factor(CB.form_W(J, 0.0), true))
 end
 
-"""
-Plan `case` of fixture `fixture` and return the plan directory; `edit`
-changes the run config first.
-"""
-function _cell_block_plan(fixture, case; edit = identity)
-    dir = mktempdir()
-    fx = joinpath(PFIX, fixture)
-    cp(joinpath(fx, "model.esm"), joinpath(dir, "model.esm"))
-    rc = edit(JSON.parsefile(joinpath(fx, "$case.run.json")))
-    write(joinpath(dir, "$case.run.json"), JSON.json(rc))
-    out = mktempdir()
-    CB.write_plan(CB.plan(joinpath(dir, "$case.run.json")), out)
-    return out
+"""Run `f` on the fixture's plan directory after applying optional input changes."""
+function _with_cell_block_plan(f, case; fixture = "cell_block_leaf", bins = nothing, solver = nothing, macro_dt = nothing, configure! = (model, config) -> nothing)
+    return mktempdir() do dir
+        fx = joinpath(PFIX, fixture)
+        model = JSON.parsefile(joinpath(fx, "model.esm"))
+        if bins !== nothing
+            model["index_sets"]["bin"]["size"] = bins
+            vars = model["models"]["Cond"]["variables"]
+            vars["k"]["default"] = fill(5.0, bins)
+            vars["K"]["default"] = fill(1.0, bins)
+        end
+        config = JSON.parsefile(joinpath(fx, "$case.run.json"))
+        solver === nothing || (config["schedule"]["linsolve"] = solver)
+        configure!(model, config)
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        macro_dt === nothing || (config["step"] = Dict("dt" => macro_dt))
+        input = joinpath(dir, "case.run.json")
+        write(input, JSON.json(config))
+        out = joinpath(dir, "plan")
+        CB.write_plan(CB.plan(input), out)
+        f(out)
+    end
 end
 
-"""Plan `case` of fixture `fixture`, run it, and return the run."""
-function _cell_block_run(fixture, case)
-    run, _ = CB.build_plan_run(_cell_block_plan(fixture, case))
-    CB.forward!(run)
-    return run
+"""Plan and run a fixture, optionally replacing its model or solver."""
+function _cell_block_run(case; kwargs...)
+    return _with_cell_block_plan(case; kwargs...) do out
+        run, _ = CB.build_plan_run(out)
+        CB.forward!(run)
+        run
+    end
 end
 
 """Every `LeafNode` reachable from `x` through its fields."""
@@ -90,23 +101,23 @@ end
 # 3 × 3 block per level (r[l, 1], r[l, 2] and g[l] in leaf order: Cond.g's
 # DOFs 1–3 come before Cond.r's 4–9). cell_block_wide: 16 gases over lev
 # (DOFs 1–48) and Cond.r (49–54), one 18 × 18 block per level, its linsolve
-# omitted: 17 block variables still resolve to block_lu (D179). Against the
+# omitted: 18 unknowns resolve to sparse_block_lu. Against the
 # same leaf with dense_lu, to roundoff, with the same steps.
 const _CB_WIDE = [[[l + 3 * g for g in 0:15]; [48 + l, 51 + l]] for l in 1:3]
-@testset "$fixture $case" for (fixture, case, ref, blocks) in (
-        ("cell_block_leaf", "linearized", "linearized_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]]),
-        ("cell_block_leaf", "rodas4", "rodas4_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]]),
-        ("cell_block_leaf", "trbdf2_nopivot", "trbdf2_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]]),
-        ("cell_block_wide", "rodas4", "rodas4_dense", _CB_WIDE),
+@testset "$fixture $case" for (fixture, case, ref, blocks, kind) in (
+        ("cell_block_leaf", "linearized", "linearized_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]], :block_lu),
+        ("cell_block_leaf", "rodas4", "rodas4_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]], :block_lu),
+        ("cell_block_leaf", "trbdf2_nopivot", "trbdf2_dense", [[1, 4, 7], [2, 5, 8], [3, 6, 9]], :block_lu),
+        ("cell_block_wide", "rodas4", "rodas4_dense", _CB_WIDE, :sparse_block_lu),
     )
-    run = _cell_block_run(fixture, case)
+    run = _cell_block_run(case; fixture)
     @test run.retcode == "Success"
     leaf = only(_cb_leaves(run.root))
-    @test leaf.linsolve.kind === :block_lu
+    @test leaf.linsolve.kind === kind
     st = CB.structure(leaf.ops)
     @test st isa CB.CellBlockStructure
     @test st.blocks == blocks
-    dense = _cell_block_run(fixture, ref)
+    dense = _cell_block_run(ref; fixture)
     @test dense.retcode == "Success"
     dleaf = only(_cb_leaves(dense.root))
     @test dleaf.linsolve.kind === :dense_lu
@@ -120,45 +131,149 @@ const _CB_WIDE = [[[l + 3 * g for g in 0:15]; [48 + l, 51 + l]] for l in 1:3]
     @test u != run.outputs[1][2]
 end
 
-# Binding a leaf reads the states' shapes and resolves a deferred Jacobian's
-# band points only for block_lu (D179), and a band point that joins two cells
-# refuses the leaf with the operator and the two cell blocks named.
+@testset "sparse block LU with pivoting, fill and a mass mask" begin
+    s = CB.cell_block_layout(5, [[1, 3, 5], [2, 4]])
+    J = CB.SparseBlockJacobian{Float64}(s, 5)
+    dense = CB.DenseJacobian{Float64}(5)
+    entries = ((3, 1, 2.0), (3, 5, -3.0), (5, 1, 1.0), (5, 3, -1.0), (1, 3, 2.0), (1, 5, 1.0), (2, 4, 0.5))
+    for (i, j, v) in entries
+        CB.addentry!(J, i, j, v)
+        CB.addentry!(dense, i, j, v)
+    end
+    @test_throws ArgumentError CB.addentry!(J, 1, 2, 1.0)
+    mass = [true, false, false, false, false]
+    F = CB.lu_factor(CB.form_W(J, 0.5, mass), true)
+    @test CB.issuccess_lu(F)
+    @test F.perm[1] == 3
+    W = CB.form_W(dense, 0.5, mass)
+    b = [5.0, 4.0, 3.0, 2.0, 1.0]
+    @test W * CB.lu_solve(F, b) ≈ b
+    @test transpose(W) * CB.lu_solve_transpose(F, b) ≈ b
+    @test !CB.issuccess_lu(CB.lu_factor(CB.form_W(J, 0.0), true))
+end
+
+@testset "sparse block LU with a subnormal pivot" begin
+    for s in (1.0e-310, Float32(1.0e-40))
+        T = typeof(s)
+        W = CB.SparseBlockJacobian{T}(CB.BlockDiagonalStructure(1, 2), 2)
+        CB.addentry!(W, 1, 1, 2s)
+        CB.addentry!(W, 2, 1, s)
+        CB.addentry!(W, 2, 2, one(T))
+        F = CB.lu_factor(W, true)
+        @test CB.issuccess_lu(F)
+        b = T[2s, 1]
+        @test CB.lu_solve(F, b) == T[1, 1]
+        @test CB.lu_solve_transpose(F, b) == T[0.5, 1]
+    end
+end
+
+@testset "sparse leaf uses scalar unknowns for auto selection" begin
+    for (bins, kind) in ((15, :block_lu), (16, :sparse_block_lu))
+        run = _cell_block_run("rodas4"; bins)
+        @test run.retcode == "Success"
+        leaf = only(_cb_leaves(run.root))
+        @test leaf.linsolve.kind === kind
+        @test length(first(CB.structure(leaf.ops).blocks)) == bins + 1
+        if bins == 16
+            dense = _cell_block_run("rodas4"; bins, solver = "dense_lu")
+            @test dense.retcode == "Success"
+            @test run.outputs[end][2] ≈ dense.outputs[end][2] rtol = 1.0e-12
+        end
+    end
+end
+
+@testset "frozen-only states participate in cell block selection" begin
+    function add_frozen!(model, config, shape)
+        model["models"]["Frozen"] = Dict(
+            "variables" => Dict("q" => Dict("type" => "unknown", "shape" => shape, "default" => 0.1)),
+            "equations" => [Dict("lhs" => Dict("op" => "D", "args" => ["q"], "wrt" => "t"), "rhs" => "q")],
+        )
+        config["operators"]["extra"] = Dict("select" => Dict("components" => "Frozen"))
+        config["schedule"]["frozen"] = ["extra"]
+    end
+    run = _cell_block_run("rodas4"; bins = 15, configure! = (m, c) -> add_frozen!(m, c, ["lev"]))
+    @test run.retcode == "Success"
+    leaf = only(_cb_leaves(run.root))
+    @test leaf.linsolve.kind === :sparse_block_lu
+    @test length(first(CB.structure(leaf.ops).blocks)) == 17
+    @test_throws r"auto_strategy_unavailable" _cell_block_run("rodas4"; bins = 16, configure! = (m, c) -> add_frozen!(m, c, String[]))
+end
+
+@testset "explicit mixed-shape leaf keeps its Jacobian deferred" begin
+    function make_explicit!(_, config)
+        config["schedule"]["alg"] = "RK4"
+        config["schedule"]["dt"] = 0.001
+        config["schedule"]["control"]["dt_scope"] = "global"
+    end
+    run = _cell_block_run("rodas4"; macro_dt = 0.01, configure! = make_explicit!)
+    @test run.retcode == "Success"
+    handle = getfield(run.prob.operators["cond"], :jac)
+    @test handle isa CB.DeferredBuild
+    @test handle.value === nothing
+end
+
+@testset "sparse leaf with linearized BackwardEuler" begin
+    run = _cell_block_run("linearized"; solver = Dict("sparse_block_lu" => Dict("refine" => 0)))
+    ref = _cell_block_run("linearized_dense")
+    @test run.retcode == ref.retcode == "Success"
+    @test run.outputs[end][2] ≈ ref.outputs[end][2] rtol = 1.0e-12
+end
+
+@testset "sparse leaf with cell-scoped steps" begin
+    run = _cell_block_run("named"; fixture = "pointwise_chemistry", solver = "sparse_block_lu", macro_dt = 600)
+    ref = _cell_block_run("named"; fixture = "pointwise_chemistry", macro_dt = 600)
+    @test run.retcode == ref.retcode == "Success"
+    leaf = only(_cb_leaves(run.root))
+    @test leaf.linsolve.kind === :sparse_block_lu
+    @test leaf.scope !== nothing
+    @test run.outputs[end][2] ≈ ref.outputs[end][2] rtol = 1.0e-12
+end
+
+# A block solver's cell_block storage needs the states' shapes and the
+# Jacobian's band points. A band point joining two cells is refused with
+# the operator and both blocks named.
 @testset "cell_block binding" begin
     # An explicit leaf's Jacobian is built on first use (deferred); binding
     # the leaf neither builds it nor reads the states' shapes.
-    explicit = _cell_block_plan(
-        "cell_block_leaf", "rodas4_dense";
-        edit = rc -> (rc["schedule"]["alg"] = "Tsit5"; delete!(rc["schedule"], "linsolve"); rc)
-    )
-    run, _ = CB.build_plan_run(explicit)
-    eop = only(only(_cb_leaves(run.root)).ops.ops).op
-    @test getfield(eop, :points) isa CB.DeferredPoints
-    @test getfield(eop, :points).data.value === nothing
-    @test last(eop.cellblock).shapes === nothing
-    pp = CB.plan_problem(_cell_block_plan("cell_block_leaf", "rodas4_dense"))
-    op = pp.prob.operators["cond"]
-    ops, _ = CB.bind_planned_leaf(CB.AbstractOperator[op], pp.prob, "root"; block_lu = false)
-    @test !(CB.structure(only(ops)) isa CB.CellBlockStructure)
-    @test last(op.cellblock).shapes === nothing
-    ops, leaf = CB.bind_planned_leaf(CB.AbstractOperator[op], pp.prob, "root"; block_lu = true)
-    @test CB.structure(only(ops)) isa CB.CellBlockStructure
-    @test last(op.cellblock).shapes !== nothing
-    # g[1] (model DOF 1, cell 1) read by g[2]'s row (model DOF 2, cell 2).
-    names = fieldnames(typeof(op))
-    fields = Any[getfield(op, f) for f in names]
-    fields[findfirst(==(:points), names)] = [collect(op.points); (1, 2, 1)]
-    bad = CB.PlannedOperator(fields...)
-    L = op.layout
-    vars = sort!(collect(keys(L.offset)))
-    why = CB.cell_block_structure([bad], L, leaf.loc, vars, length(leaf.dofs))
-    @test why == "operator cond: entry (2, 1) couples cell blocks 2 and 1"
-    err = try
-        CB.bind_planned_leaf(CB.AbstractOperator[bad], pp.prob, "root"; block_lu = true)
-        nothing
-    catch e
-        e
+    function make_explicit!(_, config)
+        config["schedule"]["alg"] = "Tsit5"
+        delete!(config["schedule"], "linsolve")
     end
-    @test err isa CB.ConfigError
-    @test occursin("leaf root: block_lu needs block_diagonal or cell_block storage", err.msg)
-    @test occursin("operator cond: entry (2, 1) couples cell blocks 2 and 1", err.msg)
+    _with_cell_block_plan("rodas4_dense"; configure! = make_explicit!) do explicit
+        run, _ = CB.build_plan_run(explicit)
+        eop = only(only(_cb_leaves(run.root)).ops.ops).op
+        @test getfield(eop, :points) isa CB.DeferredPoints
+        @test getfield(eop, :points).data.value === nothing
+        @test last(eop.cellblock).shapes === nothing
+    end
+    _with_cell_block_plan("rodas4_dense") do plan
+        pp = CB.plan_problem(plan)
+        op = pp.prob.operators["cond"]
+        ops, _ = CB.bind_planned_leaf(CB.AbstractOperator[op], pp.prob, "root")
+        @test !(CB.structure(only(ops)) isa CB.CellBlockStructure)
+        @test last(op.cellblock).shapes === nothing
+        ops, leaf = CB.bind_planned_leaf(CB.AbstractOperator[op], pp.prob, "root"; block_solver = "block_lu")
+        @test CB.structure(only(ops)) isa CB.CellBlockStructure
+        @test last(op.cellblock).shapes !== nothing
+        # g[1] (model DOF 1, cell 1) read by g[2]'s row (model DOF 2, cell 2).
+        names = fieldnames(typeof(op))
+        fields = Any[getfield(op, f) for f in names]
+        fields[findfirst(==(:points), names)] = [collect(op.points); (1, 2, 1)]
+        bad = CB.PlannedOperator(fields...)
+        L = op.layout
+        vars = sort!(collect(keys(L.offset)))
+        why = CB.cell_block_structure([bad], L, leaf.loc, vars, length(leaf.dofs))
+        @test why == "operator cond: entry (2, 1) couples cell blocks 2 and 1"
+        for solver in ("block_lu", "sparse_block_lu")
+            err = try
+                CB.bind_planned_leaf(CB.AbstractOperator[bad], pp.prob, "root"; block_solver = solver)
+                nothing
+            catch e
+                e
+            end
+            @test err isa CB.ConfigError
+            @test occursin("leaf root: $solver needs block_diagonal or cell_block storage", err.msg)
+            @test occursin("operator cond: entry (2, 1) couples cell blocks 2 and 1", err.msg)
+        end
+    end
 end

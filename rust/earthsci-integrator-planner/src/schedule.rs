@@ -304,6 +304,7 @@ pub struct CheckContext<'a> {
 pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     check_unsupported(root, cx)?;
     check_step_limits(cx)?;
+    check_expr_limits(root, cx)?;
     rule_2(root, cx)?;
     rule_3(root, cx)?;
     rule_5(root, cx)?;
@@ -314,7 +315,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_8(root)?;
     rule_9(root, cx)?;
     rule_12(root, cx)?;
-    forcing_refresh_hit(cx)?;
+    forcing_refresh_hit(root, cx)?;
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
@@ -671,6 +672,17 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
         node_durations(n, info)?;
         bind_dt_keys(n.value.get("bind_dt"), &n.key_ptr("bind_dt"), info)?;
+        if let Some(split) = n.value.get("split_explicit") {
+            let at = n.key_ptr("split_explicit");
+            bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
+            if split.get("scalar_bind_dt").is_some() {
+                return Err(refuse(
+                    codes::RUN_CONFIG_INVALID,
+                    ptr(&at, "scalar_bind_dt"),
+                    "use an operator's bind_dt to set its own bindings; scalar_bind_dt is written by the planner",
+                ));
+            }
+        }
         let control = n.key_ptr("control");
         if let Some(Value::Object(abstol)) = n.value.get("control").and_then(|c| c.get("abstol")) {
             let keys: BTreeSet<&String> = abstol.keys().collect();
@@ -798,22 +810,26 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
         .map(|(o, _)| o.as_str())
         .collect();
-    for (o, p) in ops
-        .iter()
-        .filter(|(_, p)| p.starts_with(&ptr(&at, "scalar")))
-    {
+    let scalar_ptr = ptr(&at, "scalar");
+    let last_ptr = ptr(&at, "scalar_last");
+    for (o, p) in &ops {
+        let part = if in_part(p, &scalar_ptr) {
+            "scalar"
+        } else if in_part(p, &last_ptr) {
+            "scalar_last"
+        } else {
+            continue;
+        };
         if slow.contains(o.as_str()) || fast.contains(o.as_str()) {
+            let other = if slow.contains(o.as_str()) {
+                "slow"
+            } else {
+                "fast"
+            };
             return Err(refuse(
                 codes::SPLIT_EXPLICIT_INVALID,
                 p.clone(),
-                format!(
-                    "{o} is both scalar and {}; a scalar operator is evaluated once per stage, after the substeps (spec/run-config.md §4.11)",
-                    if slow.contains(o.as_str()) {
-                        "slow"
-                    } else {
-                        "fast"
-                    }
-                ),
+                format!("{o} is both {part} and {other} (spec/run-config.md §4.11)"),
             ));
         }
         if let Some(op) = cx.ops.get(o) {
@@ -825,12 +841,38 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
                 return Err(refuse(
                     codes::SPLIT_EXPLICIT_INVALID,
                     p.clone(),
-                    format!("scalar operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
+                    format!("{part} operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
                 ));
             }
         }
     }
+    // D181: the last-stage scalar operators replace the scalar ones on the
+    // step's last stage, so they write exactly the states those write.
+    let writes_of = |part: &str| -> BTreeSet<String> {
+        ops.iter()
+            .filter(|(_, p)| in_part(p, &ptr(&at, part)))
+            .filter_map(|(o, _)| cx.ops.get(o))
+            .flat_map(|op| op.writes.iter().cloned())
+            .collect()
+    };
+    if ops.iter().any(|(_, p)| in_part(p, &last_ptr)) {
+        let (sc, last) = (writes_of("scalar"), writes_of("scalar_last"));
+        if sc != last {
+            let odd: Vec<&String> = sc.symmetric_difference(&last).collect();
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                last_ptr,
+                format!("the scalar_last operators write {last:?} and the scalar operators {sc:?} (differing in {odd:?}); the last-stage operators replace the scalar ones on the step's last stage, so they write the same states"),
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Whether the pointer `p` is the part `part_ptr` itself or one of its
+/// entries (`.../scalar` is not a part of `.../scalar_last`).
+pub(crate) fn in_part(p: &str, part_ptr: &str) -> bool {
+    p == part_ptr || p.starts_with(&format!("{part_ptr}/"))
 }
 
 /// Strongest derivative requirement of all advancing uses of a named operator.
@@ -867,7 +909,8 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return (names(b.get("slow")) || names(b.get("scalar"))).then_some(RhsOnly);
+        return (names(b.get("slow")) || names(b.get("scalar")) || names(b.get("scalar_last")))
+            .then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
@@ -896,7 +939,7 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
         return out;
     };
     let body = n.key_ptr("split_explicit");
-    for part in ["slow", "fast", "scalar"] {
+    for part in ["slow", "fast", "scalar", "scalar_last"] {
         let at = ptr(&body, part);
         match b.get(part) {
             Some(Value::String(s)) => out.push((s.clone(), at)),
@@ -1036,7 +1079,19 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
             }
             advanced.insert(op);
         }
-        for (op, at) in split_ops(n) {
+        // D181: `scalar_last` may list the node's scalar operators again.
+        let scalar_at = ptr(&n.key_ptr("split_explicit"), "scalar");
+        let last_at = ptr(&n.key_ptr("split_explicit"), "scalar_last");
+        let split = split_ops(n);
+        let scalar: BTreeSet<&str> = split
+            .iter()
+            .filter(|(_, p)| in_part(p, &scalar_at))
+            .map(|(o, _)| o.as_str())
+            .collect();
+        for (op, at) in split.iter().cloned() {
+            if in_part(&at, &last_at) && scalar.contains(op.as_str()) {
+                continue;
+            }
             if first.insert(op.clone(), n.id().to_string()).is_some() {
                 return Err(refuse(
                     codes::OPERATOR_ADVANCED_TWICE,
@@ -1364,6 +1419,37 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
+    // A subcycle's `after` (D182) names a child of its sequence, a solve node
+    // with only solve nodes before it, as step.after does the root's.
+    for n in root.preorder() {
+        let (Kind::Subcycle(child), Some(a)) = (&n.kind, n.value.get("after")) else {
+            continue;
+        };
+        let a = a.as_str().unwrap_or_default();
+        let at = n.key_ptr("after");
+        let kids = if matches!(child.kind, Kind::Sequence(_)) {
+            child.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!("the subcycle's after {a} is not a child of its sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!(
+                    "node {}, at or before the subcycle's after {a} in its sequence, is not a solve node: it would run before its substep's size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
     // step.after names a child of the root sequence, a solve node with only
     // solve nodes before it (D138).
     if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
@@ -1406,13 +1492,24 @@ fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
 /// spec/plan.md §7.3 (rule 17, D87): when some operator reads a data-fed
 /// parameter of `discrete` cadence, `step.hit` names `forcing_refresh`, so
 /// no step crosses a forcing epoch. Checked after rule 12.
-fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
-    let discrete = cx.ops.values().flat_map(|o| &o.forcing).find(|p| {
+fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
+    let is_discrete = |p: &String| {
         cx.info
             .data_fed
-            .get(*p)
+            .get(p)
             .is_some_and(|d| d.cadence == "discrete")
-    });
+    };
+    let discrete = cx
+        .ops
+        .values()
+        .flat_map(|o| &o.forcing)
+        .find(|p| is_discrete(p))
+        .cloned()
+        .or_else(|| {
+            limit_forcing(root, cx.rc, cx.info)
+                .into_iter()
+                .find(is_discrete)
+        });
     let Some(p) = discrete else {
         return Ok(());
     };
@@ -1427,7 +1524,7 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
         codes::FORCING_REFRESH_NOT_HIT,
         if hit.is_some() { "/step/hit" } else { "/step" },
         format!(
-            "an operator reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
+            "an operator or step limit reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
         ),
     ))
 }
@@ -1844,8 +1941,9 @@ pub fn write(
             if let Some(Value::Array(limits)) = n.value.get("limits") {
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
-                    if l.is_string() {
-                        // An observed limit as written (§7.1, D132).
+                    if l.is_string() || l.get("expr").is_some() {
+                        // An observed limit, or an expression limit (D182),
+                        // as written (§7.1, D132).
                         list.push(l.clone());
                         continue;
                     }
@@ -1861,6 +1959,10 @@ pub fn write(
                         json!(dur(r, n.key_ptr("resolution"))?)
                     };
                     out.insert("resolution".into(), v);
+                }
+                // Its leading solves (D182), as given.
+                if let Some(a) = n.value.get("after") {
+                    out.insert("after".into(), a.clone());
                 }
             }
         }
@@ -1898,14 +2000,15 @@ pub fn write(
             let at = n.key_ptr("split_explicit");
             let b = &n.value["split_explicit"];
             let mut body = Map::new();
-            for part in ["slow", "fast", "scalar"] {
+            for part in ["slow", "fast", "scalar", "scalar_last"] {
                 let names: Vec<Value> = split_ops(n)
                     .into_iter()
-                    .filter(|(_, p)| p.starts_with(&ptr(&at, part)))
+                    .filter(|(_, p)| in_part(p, &ptr(&at, part)))
                     .map(|(o, _)| json!(o))
                     .collect();
-                // D178: `scalar` only when the node has scalar operators.
-                if part != "scalar" || !names.is_empty() {
+                // D178, D181: `scalar` and `scalar_last` only when the node
+                // has such operators.
+                if !part.starts_with("scalar") || !names.is_empty() {
                     body.insert(part.into(), Value::Array(names));
                 }
             }
@@ -1965,6 +2068,25 @@ pub fn write(
             // `averaged`).
             if let Some(a) = b.get("average") {
                 body.insert("average".into(), a.clone());
+            }
+            // D181: and those they take at the step's start state (their
+            // plan entries list them as `step_start`).
+            if let Some(a) = b.get("step_start") {
+                body.insert("step_start".into(), a.clone());
+            }
+            if let Some(bind) = b.get("bind_dt") {
+                body.insert("bind_dt".into(), bind.clone());
+            }
+            // Keep each scalar operator's parameters on that operator (D181).
+            let scalar_at = ptr(&at, "scalar");
+            let last_at = ptr(&at, "scalar_last");
+            let binds: Map<String, Value> = split_ops(n)
+                .into_iter()
+                .filter(|(_, p)| in_part(p, &scalar_at) || in_part(p, &last_at))
+                .filter_map(|(o, _)| Some((o.clone(), ops.get(&o)?.bind_dt.clone()?)))
+                .collect();
+            if !binds.is_empty() {
+                body.insert("scalar_bind_dt".into(), Value::Object(binds));
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }
@@ -2171,4 +2293,237 @@ mod split_derivative_tests {
         assert_eq!(jacobian_use(&node, "h"), Some(RhsOnly));
         assert_eq!(jacobian_use(&node, "absent"), None);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
+
+/// Every `limits` list of the run config with its pointer: `step.limits`,
+/// then each subcycle's, in tree order.
+fn limit_lists<'a>(root: &'a Node, rc: &'a RunConfig) -> Vec<(&'a Vec<Value>, String)> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(l)) = rc.at("/step/limits") {
+        out.push((l, "/step/limits".to_string()));
+    }
+    for n in root.preorder() {
+        if let (Kind::Subcycle(_), Some(Value::Array(l))) = (&n.kind, n.value.get("limits")) {
+            out.push((l, n.key_ptr("limits")));
+        }
+    }
+    out
+}
+
+/// Data-fed parameters used by observed or expression step limits.
+pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut refs: BTreeSet<String> = observed_limits(root, rc).into_iter().collect();
+    for (_, expr) in expr_limits(root, rc) {
+        let mut expression_refs = BTreeSet::new();
+        if expr_shape(&expr, info, &BTreeSet::new(), &mut expression_refs).is_ok() {
+            refs.extend(expression_refs);
+        }
+    }
+    crate::derived::forcing_of(info, &refs)
+}
+
+/// Every expression limit, `(name, expr)`, in code-point order of name
+/// (§6.8, D182).
+pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
+    let mut out = BTreeMap::new();
+    for (list, _) in limit_lists(root, rc) {
+        for l in list {
+            if let (Some(n), Some(e)) = (l.get("name").and_then(Value::as_str), l.get("expr")) {
+                out.insert(n.to_string(), e.clone());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// §7.1 (D182): each expression limit, `step.limits` then the subcycles' in
+/// tree order, entries in written order: its name is an identifier without
+/// a dot used by no other expression limit (`limit_expr_invalid` at
+/// `name`); its expression's names resolve (`name_unresolved` at `expr`) and
+/// its shape is one ([`expr_shape`]; `limit_expr_invalid` at `expr`).
+fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (list, base) in limit_lists(root, cx.rc) {
+        for (i, l) in list.iter().enumerate() {
+            let Some(e) = l.get("expr") else { continue };
+            let at = ptr(&base, i);
+            let name = l.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !seen.insert(name.to_string()) {
+                return Err(refuse(
+                    codes::LIMIT_EXPR_INVALID,
+                    ptr(&at, "name"),
+                    format!("the expression limit name {name} is used twice"),
+                ));
+            }
+            expr_shape(e, cx.info, &BTreeSet::new(), &mut BTreeSet::new())
+                .map_err(|(code, m)| refuse(code, ptr(&at, "expr"), m))?;
+        }
+    }
+    Ok(())
+}
+
+type ShapeError = (&'static str, String);
+
+/// The shape of an expression limit (D182), and the model names it reads,
+/// into `refs`: a number, `t` and an index name bound by an enclosing `faq`
+/// are scalars; a model name has its variable's shape; `index` is a scalar;
+/// a `faq` is one when it has no output indices (an array-valued `faq` is
+/// refused: its `reduce` gives the minimum over cells); any other operator
+/// has the one shape of its array arguments, which must agree.
+pub fn expr_shape(
+    e: &Value,
+    info: &ModelInfo,
+    bound: &BTreeSet<String>,
+    refs: &mut BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ShapeError> {
+    let name =
+        |s: &str, refs: &mut BTreeSet<String>| -> std::result::Result<Vec<String>, ShapeError> {
+            if bound.contains(s) || s == "t" {
+                return Ok(vec![]);
+            }
+            if !info.is_name(s) {
+                return Err((
+                    codes::NAME_UNRESOLVED,
+                    format!("{s} is not a name of the flattened model"),
+                ));
+            }
+            refs.insert(s.to_string());
+            Ok(info
+                .array_shapes
+                .get(s)
+                .or_else(|| info.undeclared_axes.get(s))
+                .cloned()
+                .unwrap_or_default())
+        };
+    match e {
+        Value::Number(_) => Ok(vec![]),
+        Value::String(s) => name(s, refs),
+        Value::Object(o) => {
+            let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+            let args = o
+                .get("args")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            match op {
+                "index" => {
+                    if let Some(Value::String(v)) = args.first() {
+                        name(v, refs)?;
+                    }
+                    for a in args.iter().skip(1) {
+                        expr_shape(a, info, bound, refs)?;
+                    }
+                    Ok(vec![])
+                }
+                "faq" => {
+                    let out_idx = o
+                        .get("output_idx")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if out_idx > 0 {
+                        return Err((
+                            codes::LIMIT_EXPR_INVALID,
+                            "an expression limit's faq has output indices; reduce it over every index (a limit is one value)".into(),
+                        ));
+                    }
+                    let mut b = bound.clone();
+                    if let Some(r) = o.get("ranges").and_then(Value::as_object) {
+                        b.extend(r.keys().cloned());
+                    }
+                    for k in ["expr", "filter"] {
+                        if let Some(x) = o.get(k) {
+                            expr_shape(x, info, &b, refs)?;
+                        }
+                    }
+                    Ok(vec![])
+                }
+                "makearray" => Err((
+                    codes::LIMIT_EXPR_INVALID,
+                    "an expression limit cannot contain makearray".into(),
+                )),
+                _ => {
+                    let mut shape: Vec<String> = vec![];
+                    let bindings = o
+                        .get("bindings")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(Map::values);
+                    for a in args.iter().chain(bindings) {
+                        let s = expr_shape(a, info, bound, refs)?;
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if shape.is_empty() {
+                            shape = s;
+                        } else if shape != s {
+                            return Err((
+                                codes::LIMIT_EXPR_INVALID,
+                                format!(
+                                    "an expression limit combines arrays of shapes {shape:?} and {s:?}; its arrays must have one shape"
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(shape)
+                }
+            }
+        }
+        _ => Err((
+            codes::LIMIT_EXPR_INVALID,
+            format!("{e} is not an expression"),
+        )),
+    }
+}
+
+/// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182):
+/// the expression itself when it is a scalar, else the minimum over the
+/// cells of its shape of the expression read cell by cell, each array
+/// name outside a `faq` read at the cell.
+pub fn expr_limit_rhs(e: &Value, info: &ModelInfo) -> Value {
+    let shape = expr_shape(e, info, &BTreeSet::new(), &mut BTreeSet::new()).unwrap_or_default();
+    if shape.is_empty() {
+        return e.clone();
+    }
+    let names: Vec<String> = (1..=shape.len()).map(|k| format!("_l{k}")).collect();
+    fn at_cell(e: &Value, info: &ModelInfo, names: &[String]) -> Value {
+        let is_array =
+            |s: &str| info.array_shapes.contains_key(s) || info.undeclared_axes.contains_key(s);
+        match e {
+            Value::String(s) if is_array(s) => {
+                let mut args = vec![json!(s)];
+                args.extend(names.iter().map(|x| json!(x)));
+                json!({"op": "index", "args": args})
+            }
+            Value::Object(o) => {
+                let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+                if op == "index" || op == "faq" {
+                    return e.clone();
+                }
+                let mut o = o.clone();
+                if let Some(Value::Array(a)) = o.get("args") {
+                    let a: Vec<Value> = a.iter().map(|x| at_cell(x, info, names)).collect();
+                    o.insert("args".into(), Value::Array(a));
+                }
+                if let Some(Value::Object(bindings)) = o.get_mut("bindings") {
+                    for arg in bindings.values_mut() {
+                        *arg = at_cell(arg, info, names);
+                    }
+                }
+                Value::Object(o)
+            }
+            _ => e.clone(),
+        }
+    }
+    let ranges: Map<String, Value> = names
+        .iter()
+        .zip(&shape)
+        .map(|(n, s)| (n.clone(), json!({"from": s})))
+        .collect();
+    json!({"op": "faq", "args": [], "output_idx": [], "ranges": ranges, "reduce": "min", "expr": at_cell(e, info, &names)})
 }

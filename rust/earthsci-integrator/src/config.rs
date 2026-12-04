@@ -224,6 +224,9 @@ pub enum Node {
         limits: Option<Value>,
         /// Its own resolution under limits, a duration or "none" (D142).
         resolution: Option<Value>,
+        /// Under limits, the id of a child of its sequence after whose
+        /// leading solves the limits are evaluated (D182).
+        after: Option<String>,
     },
     /// `every` (spec/run-config.md §4.9), `hold` none.
     Every {
@@ -278,6 +281,15 @@ pub struct SplitExplicitNode {
     /// The observeds `average` names (D178). The runtime checks that they
     /// are exactly the scalar operators' averaged inputs.
     pub average: Vec<String>,
+    /// The scalar operators evaluated in place of `scalar` on the step's
+    /// last stage (D181).
+    pub scalar_last: Vec<String>,
+    /// The observeds `step_start` names (D181).
+    pub step_start: Vec<String>,
+    /// Default scalar bindings, overridden by each operator's own bindings.
+    pub bind_dt: Option<BTreeMap<String, String>>,
+    /// The individual bindings from the planned scalar operators.
+    pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +336,20 @@ struct SplitBody {
     /// that they are these.
     #[serde(default)]
     average: Vec<String>,
+    /// The operators evaluated in place of the scalar ones on the step's
+    /// last stage (D181).
+    #[serde(default)]
+    scalar_last: Option<OperatorRefs>,
+    /// The observeds the scalar operators take at the step's start state
+    /// (D181). The planner turns them into the operators' held inputs.
+    #[serde(default)]
+    step_start: Vec<String>,
+    /// Default scalar bindings.
+    #[serde(default)]
+    bind_dt: Option<BTreeMap<String, String>>,
+    /// The individual bindings from the planned scalar operators.
+    #[serde(default)]
+    scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -368,6 +394,8 @@ struct SubNode {
     limits: Option<Value>,
     #[serde(default)]
     resolution: Option<Value>,
+    #[serde(default)]
+    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -474,12 +502,18 @@ impl Node {
                         "subcycle needs exactly one of n and limits".into(),
                     ));
                 }
+                if s.after.is_some() && s.limits.is_none() {
+                    return Err(Error::Config(
+                        "subcycle after needs limits (spec/run-config.md §4.8, D182)".into(),
+                    ));
+                }
                 Ok(Node::Subcycle {
                     id: s.id,
                     child: Box::new(Node::from_value(&s.subcycle)?),
                     n: s.n,
                     limits: s.limits,
                     resolution: s.resolution,
+                    after: s.after,
                 })
             }
             "map" => {
@@ -543,6 +577,10 @@ impl Node {
                     carry: b.carry,
                     scalar: b.scalar.map(|s| s.names()).unwrap_or_default(),
                     average: b.average,
+                    scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
+                    step_start: b.step_start,
+                    bind_dt: b.bind_dt,
+                    scalar_bind_dt: b.scalar_bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

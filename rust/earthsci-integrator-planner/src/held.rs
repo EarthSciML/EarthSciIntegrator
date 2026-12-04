@@ -177,6 +177,12 @@ fn split_average(n: &Node) -> Vec<(String, String)> {
     split_list(n, "average")
 }
 
+/// A `split_explicit` node's `step_start` list (D181), with each entry's
+/// pointer.
+fn split_step_start(n: &Node) -> Vec<(String, String)> {
+    split_list(n, "step_start")
+}
+
 fn split_list(n: &Node, key: &str) -> Vec<(String, String)> {
     let Some(list) = n
         .value
@@ -234,6 +240,7 @@ struct HoldPolicy {
     lagged: BTreeSet<String>,
     carried: BTreeSet<String>,
     averaged: BTreeSet<String>,
+    step_start: BTreeSet<String>,
 }
 
 /// The resolved held observeds and their sampling policies, by operator.
@@ -245,6 +252,9 @@ pub(crate) struct HeldInputs {
     /// A `split_explicit` node's scalar operator's averaged observeds
     /// (D178): every one of its held observeds.
     pub averaged: BTreeMap<String, Vec<String>>,
+    /// A `split_explicit` node's scalar operator's observeds taken at the
+    /// step's start state (D181).
+    pub step_start: BTreeMap<String, Vec<String>>,
 }
 
 /// Every term operator's held observeds (§5.4.1, D165).
@@ -275,6 +285,7 @@ pub(crate) fn held_input_policies(
             || !split_lag(n).is_empty()
             || !split_carry(n).is_empty()
             || !split_average(n).is_empty()
+            || !split_step_start(n).is_empty()
     });
     if owners.pairs.is_empty() && !has_split_hold {
         return Ok(HeldInputs::default());
@@ -310,11 +321,13 @@ pub(crate) fn held_input_policies(
                 let lag = split_lag(n);
                 let carry = split_carry(n);
                 let average = split_average(n);
+                let step_start = split_step_start(n);
                 for (key, list) in [
                     ("hold", &hold),
                     ("lag", &lag),
                     ("carry", &carry),
                     ("average", &average),
+                    ("step_start", &step_start),
                 ] {
                     for (o, at) in list {
                         if !info.is_observed(o) {
@@ -331,6 +344,8 @@ pub(crate) fn held_input_policies(
                 let carry_only: BTreeSet<String> = carry.iter().map(|(o, _)| o.clone()).collect();
                 let average_set: BTreeSet<String> =
                     average.iter().map(|(o, _)| o.clone()).collect();
+                let start_set: BTreeSet<String> =
+                    step_start.iter().map(|(o, _)| o.clone()).collect();
                 for (key, list, other, other_key) in [
                     ("lag", &lag, &hold_set, "hold"),
                     ("carry", &carry, &hold_set, "hold"),
@@ -338,12 +353,16 @@ pub(crate) fn held_input_policies(
                     ("average", &average, &hold_set, "hold"),
                     ("average", &average, &lag_only, "lag"),
                     ("average", &average, &carry_only, "carry"),
+                    ("step_start", &step_start, &hold_set, "hold"),
+                    ("step_start", &step_start, &lag_only, "lag"),
+                    ("step_start", &step_start, &carry_only, "carry"),
+                    ("step_start", &step_start, &average_set, "average"),
                 ] {
                     if let Some((o, at)) = list.iter().find(|(o, _)| other.contains(o)) {
                         return Err(refuse(
                             codes::SPLIT_EXPLICIT_INVALID,
                             at,
-                            format!("{key} names {o}, which {other_key} also names; an observed is held at the stage's predictor, lagged a substep, carried from the last substep or averaged over the stage's substeps, one of the four (spec/run-config.md §4.11)"),
+                            format!("{key} names {o}, which {other_key} also names; an observed is held at the stage's predictor, lagged a substep, carried from the last substep, averaged over the stage's substeps or taken at the step's start, one of the five (spec/run-config.md §4.11)"),
                         ));
                     }
                 }
@@ -374,8 +393,14 @@ pub(crate) fn held_input_policies(
                 let at = n.key_ptr("split_explicit");
                 let fast_at = ptr(&at, "fast");
                 let scalar_at = ptr(&at, "scalar");
+                let last_at = ptr(&at, "scalar_last");
                 let mut used = BTreeSet::new();
                 let mut averaged_used = BTreeSet::new();
+                let mut start_used = BTreeSet::new();
+                // The observeds a scalar operator holds: `average`'s (D178)
+                // and `step_start`'s (D181).
+                let scalar_named: BTreeSet<String> =
+                    average_set.union(&start_set).cloned().collect();
                 // An operator named in two parts of the node (slow and fast,
                 // or scalar and either) keeps its first part's policy here;
                 // check_split (schedule.rs) refuses it.
@@ -399,10 +424,18 @@ pub(crate) fn held_input_policies(
                     // D178: a scalar operator reads the `average` entries
                     // at their mean over the stage's substeps; it holds
                     // nothing else (it is evaluated at the predictor).
-                    if path.starts_with(&scalar_at) && !average_set.is_empty() {
-                        policy.held = named_of(info, &defs, op, terms, &average_set);
-                        policy.averaged = policy.held.clone();
-                        averaged_used.extend(policy.held.iter().cloned());
+                    // D181: and the `step_start` entries at the step's start
+                    // state. (`scalar_last` operators are scalar operators
+                    // too: their pointers start with `scalar`.)
+                    if (crate::schedule::in_part(&path, &scalar_at)
+                        || crate::schedule::in_part(&path, &last_at))
+                        && !scalar_named.is_empty()
+                    {
+                        policy.held = named_of(info, &defs, op, terms, &scalar_named);
+                        policy.averaged = policy.held.intersection(&average_set).cloned().collect();
+                        policy.step_start = policy.held.intersection(&start_set).cloned().collect();
+                        averaged_used.extend(policy.averaged.iter().cloned());
+                        start_used.extend(policy.step_start.iter().cloned());
                     }
                     if pushed.insert(key) {
                         policies.push((key, policy));
@@ -413,6 +446,13 @@ pub(crate) fn held_input_policies(
                         codes::SPLIT_EXPLICIT_INVALID,
                         at,
                         format!("average names {o}, which no scalar operator of the node reads (spec/run-config.md §4.11)"),
+                    ));
+                }
+                if let Some((o, at)) = step_start.iter().find(|(o, _)| !start_used.contains(o)) {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        at,
+                        format!("step_start names {o}, which no scalar operator of the node reads (spec/run-config.md §4.11)"),
                     ));
                 }
                 for (key, list) in [("hold", &hold), ("lag", &lag), ("carry", &carry)] {
@@ -468,6 +508,7 @@ pub(crate) fn held_input_policies(
             (policy.lagged, &mut resolved.lagged),
             (policy.carried, &mut resolved.carried),
             (policy.averaged, &mut resolved.averaged),
+            (policy.step_start, &mut resolved.step_start),
         ] {
             if !names.is_empty() {
                 by_operator.insert(name.clone(), names.into_iter().collect());

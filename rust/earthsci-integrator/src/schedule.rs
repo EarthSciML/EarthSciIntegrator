@@ -22,7 +22,7 @@ use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnV
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -56,6 +56,10 @@ pub enum SNode {
         id: String,
         child: Box<SNode>,
         limits: usize,
+        /// The number of leading children of its sequence run at each
+        /// substep's start before the limits are evaluated (D182); 0 for
+        /// none.
+        after: usize,
     },
     /// `every` (spec/run-config.md §4.9): the child fires on the
     /// invocation that contains some `phase + k·period`, over the time since
@@ -273,7 +277,11 @@ impl LimitSpec {
     ) -> Result<Self, Error> {
         let mut entries = Vec::new();
         for l in v.as_array().into_iter().flatten() {
-            match (l.as_str(), l.get("max")) {
+            // An expression limit (D182) has the limit document of its name.
+            let named = l
+                .as_str()
+                .or_else(|| l.get("name").and_then(|n| n.as_str()));
+            match (named, l.get("max")) {
                 (Some(name), _) => {
                     let f = pb.limits.get(name).ok_or_else(|| {
                         Error::Config(format!(
@@ -361,24 +369,22 @@ impl LimitSpec {
     }
 }
 
-/// `step.after` (spec/run-config.md §5, D138): the position (1-based) of
-/// child `id` of the root `sequence`, which with every child before it must
-/// be a `solve` node.
-fn after_count(root: &SNode, id: &str) -> Result<usize, Error> {
-    let SNode::Sequence { children, .. } = root else {
-        return Err(Error::Config(
-            "step.after: the schedule root is not a sequence".into(),
-        ));
+/// `step.after` (spec/run-config.md §5, D138) and a subcycle's `after`
+/// (§4.8, D182): the position (1-based) of child `id` of `seq`, the root or
+/// the subcycle's child, which must be a `sequence`, every child up to it a
+/// `solve` node. `what` names the key in messages.
+fn after_count(seq: &SNode, id: &str, what: &str) -> Result<usize, Error> {
+    let SNode::Sequence { children, .. } = seq else {
+        return Err(Error::Config(format!("{what}: {id} needs a sequence")));
     };
-    let j = children.iter().position(|c| c.id() == id).ok_or_else(|| {
-        Error::Config(format!(
-            "step.after: {id} is not a child of the root sequence"
-        ))
-    })?;
+    let j = children
+        .iter()
+        .position(|c| c.id() == id)
+        .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
         if !matches!(c, SNode::Solve { .. }) {
             return Err(Error::Config(format!(
-                "step.after: child {} of the root sequence, at or before {id}, is not a solve node",
+                "{what}: child {} of the sequence, at or before {id}, is not a solve node",
                 c.id()
             )));
         }
@@ -593,6 +599,7 @@ impl<T: Scalar> Schedule<T> {
                 n,
                 limits,
                 resolution,
+                after,
             } => {
                 if let Some(l) = limits {
                     // spec/run-config.md §4.8 (D132): adaptive substeps.
@@ -615,10 +622,16 @@ impl<T: Scalar> Schedule<T> {
                         needs,
                         false,
                     )?);
+                    // D182: its leading solves, as step.after's (D138).
+                    let after = match after {
+                        Some(a) => after_count(&child, a, &format!("subcycle {id}: after"))?,
+                        None => 0,
+                    };
                     return Ok(SNode::AdaptiveSubcycle {
                         id,
                         child,
                         limits: self.limits.len() - 1,
+                        after,
                     });
                 }
                 let n = n.ok_or_else(|| Error::Config("subcycle needs n".into()))?;
@@ -944,8 +957,7 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
-            // block_lu asked of a leaf whose storage is not block_diagonal
-            // factors its cell blocks (D179) when it has them.
+            // A block solver can also factor mixed-shape cell blocks (D179).
             let asks_block = l.linsolve.as_ref().is_some_and(|v| v != "auto")
                 && matches!(
                     linsolve(
@@ -953,7 +965,7 @@ fn build_leaf<T: Scalar>(
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
                         id
                     ),
-                    Ok(LinsolveKind::BlockLu { .. })
+                    Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
             let mut cell_err = None;
             if asks_block && !matches!(structure, Structure::BlockDiagonal { .. }) {
@@ -970,11 +982,11 @@ fn build_leaf<T: Scalar>(
                 )?
             } else {
                 linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
-                    // block_lu asked of a leaf an operator kept dense: say why.
+                    // A block solver was requested for a dense leaf.
                     match (&block_err, &cell_err) {
                         (Some(b), _) if asks_block => Error::Config(b.clone()),
                         (None, Some(c)) if asks_block => Error::Config(format!(
-                            "leaf {id}: block_lu needs block_diagonal or cell_block storage \
+                            "leaf {id}: the requested block solver needs block_diagonal or cell_block storage \
                              (operator-interface.md §8.3): {c}"
                         )),
                         _ => e,
@@ -1149,25 +1161,7 @@ fn build_leaf<T: Scalar>(
         }
     };
 
-    let mut binds = Vec::new();
-    for (name, kind) in l.bind_dt.iter().flatten() {
-        let i = pb
-            .param_names
-            .iter()
-            .position(|p| p == name)
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "leaf {id}: bind_dt names unknown parameter {name:?}"
-                ))
-            })?;
-        let k = match kind.as_str() {
-            "leaf" => BindKind::Leaf,
-            "node" => BindKind::Node,
-            "macro" => BindKind::Macro,
-            o => return Err(Error::Config(format!("leaf {id}: bind_dt value {o:?}"))),
-        };
-        binds.push((i, k));
-    }
+    let binds = resolve_bind_dt(&pb.param_names, l.bind_dt.as_ref(), &format!("leaf {id}"))?;
     // spec/methods.md §9: the first step evaluates f before there is a step
     // whose size a "leaf" binding could give.
     if dt_mode == DtMode::Adaptive && dt0.is_none() && binds.iter().any(|b| b.1 == BindKind::Leaf) {
@@ -1283,6 +1277,29 @@ fn build_leaf<T: Scalar>(
     })
 }
 
+fn resolve_bind_dt(
+    param_names: &[String],
+    values: Option<&BTreeMap<String, String>>,
+    context: &str,
+) -> Result<Vec<(usize, BindKind)>, Error> {
+    let mut binds = Vec::new();
+    for (name, kind) in values.into_iter().flatten() {
+        let i = param_names.iter().position(|p| p == name).ok_or_else(|| {
+            Error::Config(format!(
+                "{context}: bind_dt names unknown parameter {name:?}"
+            ))
+        })?;
+        let k = match kind.as_str() {
+            "leaf" => BindKind::Leaf,
+            "node" => BindKind::Node,
+            "macro" => BindKind::Macro,
+            o => return Err(Error::Config(format!("{context}: bind_dt value {o:?}"))),
+        };
+        binds.push((i, k));
+    }
+    Ok(binds)
+}
+
 /// Builds a `split_explicit` node (spec/run-config.md §4.11, D175): a
 /// leaf over the slow and frozen operators, for their right-hand side and
 /// frozen sum, and one fixed-step leaf per fast operator.
@@ -1358,13 +1375,16 @@ fn build_split<T: Scalar>(
     }
     // D178: the scalar operators, one leaf evaluated after each stage's
     // substeps at the stage's predictor; they write no fast state.
-    let scalar = if se.scalar.is_empty() {
-        None
-    } else {
-        for name in &se.scalar {
+    // D181: and the last stage's, which replace them on the step's last
+    // stage and write the same states.
+    let build_scalar = |names: &Vec<String>, part: &str| -> Result<Option<LeafSpec<T>>, Error> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        for name in names {
             if se.slow.contains(name) || se.fast.contains(name) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: operator {name:?} is both scalar and {}",
+                    "split_explicit {id}: operator {name:?} is both {part} and {}",
                     if se.slow.contains(name) {
                         "slow"
                     } else {
@@ -1380,34 +1400,75 @@ fn build_split<T: Scalar>(
             })?;
             if let Some(j) = op.writes().iter().find(|j| fast_dofs.contains(*j)) {
                 return Err(Error::Config(format!(
-                    "split_explicit {id}: scalar operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
+                    "split_explicit {id}: {part} operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
                 )));
             }
         }
-        let v = json!({"leaf": se.scalar, "alg": "ForwardEuler", "dt": "step"});
-        Some(build_leaf(
+        let v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
+        Ok(Some(build_leaf(
             &leaf_node(v)?,
-            &format!("{id}.scalar"),
+            &format!("{id}.{part}"),
             pb,
             needs,
-        )?)
+        )?))
     };
-    // D178: `average` is exactly what the scalar operators average (the
-    // planner turns each entry into a scalar operator's averaged inputs).
-    let averaged: std::collections::BTreeSet<String> = scalar
-        .iter()
-        .flat_map(|l| &l.ops)
-        .flat_map(|op| op.averaged())
-        .collect();
-    if let Some(o) = se.average.iter().find(|o| !averaged.contains(*o)) {
-        return Err(Error::Config(format!(
-            "split_explicit {id}: average names {o:?}, which no scalar operator of the node averages; a scalar operator averages the average entries its terms read (spec/run-config.md §4.11)"
-        )));
+    let scalar = build_scalar(&se.scalar, "scalar")?;
+    let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
+    if let Some(last) = &scalar_last {
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        if last.dofs != sc_dofs {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
+            )));
+        }
     }
-    if let Some(o) = averaged.iter().find(|o| !se.average.contains(*o)) {
-        return Err(Error::Config(format!(
-            "split_explicit {id}: a scalar operator averages {o:?}, which the node's average does not name (spec/run-config.md §4.11)"
-        )));
+    let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
+    for (key, verb, when, expected, actual) in [
+        (
+            "average",
+            "averages",
+            "",
+            &se.average,
+            scalar_ops
+                .clone()
+                .flat_map(|op| op.averaged())
+                .collect::<BTreeSet<_>>(),
+        ),
+        (
+            "step_start",
+            "samples",
+            " at the step's start",
+            &se.step_start,
+            scalar_ops.clone().flat_map(|op| op.started()).collect(),
+        ),
+    ] {
+        if let Some(o) = expected.iter().find(|o| !actual.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: {key} names {o:?}, which no scalar operator of the node {verb}{when} (spec/run-config.md §4.11)"
+            )));
+        }
+        if let Some(o) = actual.iter().find(|o| !expected.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: a scalar operator {verb} {o:?}{when}, which the node's {key} does not name (spec/run-config.md §4.11)"
+            )));
+        }
+    }
+    let context = format!("split_explicit {id}");
+    let defaults = resolve_bind_dt(&pb.param_names, se.bind_dt.as_ref(), &context)?;
+    for name in se.scalar_bind_dt.keys() {
+        if !se.scalar.contains(name) && !se.scalar_last.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: scalar_bind_dt names {name:?}, which is not a scalar operator"
+            )));
+        }
+    }
+    let mut scalar_binds = BTreeMap::new();
+    for name in se.scalar.iter().chain(&se.scalar_last) {
+        let own = resolve_bind_dt(&pb.param_names, se.scalar_bind_dt.get(name), &context)?;
+        let binds: BTreeMap<_, _> = defaults.iter().copied().chain(own).collect();
+        if !binds.is_empty() {
+            scalar_binds.insert(name.clone(), binds.into_iter().collect());
+        }
     }
     let mut slow_only: Vec<usize> = slow
         .dofs
@@ -1426,6 +1487,8 @@ fn build_split<T: Scalar>(
         slow,
         fast,
         scalar,
+        scalar_last,
+        scalar_binds,
         slow_only,
         substeps: se.substeps,
         holds_any,
@@ -1873,8 +1936,7 @@ fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Optio
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
-/// accepted on either structure (the leaf then stores its Jacobian dense). Without a planner
-/// (M2) the Rust implementation offers only these two direct solvers.
+/// accepted on either structure (the leaf then stores its Jacobian dense).
 fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
@@ -1888,10 +1950,11 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
             "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                 )))
             }
         },
@@ -1931,6 +1994,27 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "sparse_block_lu" => {
+                    let Value::Object(opts) = opts else {
+                        return Err(Error::Config(format!("leaf {id}: sparse_block_lu options {opts}")));
+                    };
+                    for (key, val) in opts {
+                        match (key.as_str(), val.as_u64()) {
+                            ("refine", Some(0)) => {}
+                            ("refine", Some(_)) => {
+                                return Err(Error::Unimplemented(format!(
+                                    "leaf {id}: sparse_block_lu.refine needs low-precision factors (M5)"
+                                )))
+                            }
+                            _ => {
+                                return Err(Error::Config(format!(
+                                    "leaf {id}: sparse_block_lu.{key} = {val} (refine takes a non-negative integer)"
+                                )))
+                            }
+                        }
+                    }
+                    Some(LinsolveKind::SparseBlockLu)
+                }
                 "banded" => match opts {
                     Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
                     _ => {
@@ -1941,7 +2025,7 @@ fn linsolve(
                 },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, banded)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                     )))
                 }
             }
@@ -1956,6 +2040,9 @@ fn linsolve(
     match (kind, block) {
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
+        ))),
+        (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
+            "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         _ => Ok(kind),
     }
@@ -2091,16 +2178,20 @@ pub struct MacroOut<T> {
     pub p: Option<Vec<f64>>,
 }
 
+fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("{macro_index}/{id}")
+    } else {
+        format!("{macro_index}/{id}#{occurrence}")
+    }
+}
+
 impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn path(&mut self, id: &str) -> String {
-        let o = self.occ.entry(id.to_string()).or_insert(0);
-        let p = if *o == 0 {
-            format!("{}/{}", self.macro_index, id)
-        } else {
-            format!("{}/{}#{}", self.macro_index, id, o)
-        };
-        *o += 1;
-        p
+        let occurrence = self.occ.entry(id.to_string()).or_insert(0);
+        let path = invocation_path(self.macro_index, id, *occurrence);
+        *occurrence += 1;
+        path
     }
 
     fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
@@ -2572,11 +2663,99 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     self.every_last.insert(id.clone(), t1);
                 }
             }
-            SNode::AdaptiveSubcycle { id, child, limits } => {
+            SNode::AdaptiveSubcycle {
+                id,
+                child,
+                limits,
+                after,
+            } => {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
+                let replay_count = if *after > 0 {
+                    match self.recorded(&path)? {
+                        Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
+                        None => None,
+                        Some(_) => {
+                            return Err(Error::Run(format!(
+                                "replay: {path} is not a subcycle record"
+                            )))
+                        }
+                    }
+                } else {
+                    None
+                };
                 while a != t1 {
+                    if *after > 0 {
+                        let SNode::Sequence {
+                            children,
+                            increments,
+                            ..
+                        } = child.as_ref()
+                        else {
+                            unreachable!("a subcycle's after needs a sequence child");
+                        };
+                        let mut history = Vec::new();
+                        let r0 = self.tape_out.len();
+                        let recorded_end = match replay_count {
+                            Some(count) if n >= count => {
+                                return Err(Error::Run(format!(
+                                    "replay: subcycle {path} ended early"
+                                )));
+                            }
+                            Some(count) if n + 1 == count => Some(t1),
+                            Some(_) => {
+                                // The next leading solve carries the exact boundary,
+                                // including when t + dt would round to another value.
+                                let id = children[0].id();
+                                let next = invocation_path(
+                                    self.macro_index,
+                                    id,
+                                    self.occ.get(id).copied().unwrap_or(0) + 1,
+                                );
+                                match self.recorded(&next)? {
+                                    Some(TapeRecord::Solve { t, .. }) if a < *t && *t < t1 => Some(*t),
+                                    _ => return Err(Error::Run(format!("replay: {next} is not a solve at the next substep boundary"))),
+                                }
+                            }
+                            None => None,
+                        };
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            0..*after,
+                            &mut history,
+                            u,
+                            a,
+                            recorded_end.unwrap_or(a),
+                        )?;
+                        let b = if let Some(b) = recorded_end {
+                            b
+                        } else {
+                            // Run the leading solves before the limits and stamp
+                            // their elapsed time once the substep is known.
+                            let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
+                            let b = if isstop { t1 } else { a + h };
+                            for r in &mut self.tape_out[r0..] {
+                                if let TapeRecord::Solve { dt, .. } = r {
+                                    *dt = b - a;
+                                }
+                            }
+                            b
+                        };
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            *after..children.len(),
+                            &mut history,
+                            u,
+                            a,
+                            b,
+                        )?;
+                        a = b;
+                        n += 1;
+                        continue;
+                    }
                     let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                     let b = if isstop { t1 } else { a + h };
                     self.exec(child, u, a, b, false)?;
@@ -2819,7 +2998,7 @@ impl<T: Scalar> RunSpec<T> {
             l.resolution = resolution;
         }
         match (&step.after, &mut limits) {
-            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a)?,
+            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a, "step.after")?,
             (Some(_), None) => {
                 return Err(Error::Config(
                     "step.after needs step.limits (spec/run-config.md §5)".into(),
@@ -3016,6 +3195,12 @@ impl<T: Scalar> RunSpec<T> {
                     .operators
                     .iter()
                     .flat_map(|o| o.forcing_refresh_times()),
+            )
+            .chain(
+                problem
+                    .limits
+                    .values()
+                    .flat_map(|l| l.forcing_refresh_times().iter().copied()),
             )
             .filter(|&x| x > tspan.0 && x <= tspan.1)
             .collect();

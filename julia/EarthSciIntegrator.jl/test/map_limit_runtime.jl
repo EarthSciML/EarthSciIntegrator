@@ -143,4 +143,60 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         end
         @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
     end
+    @testset "a subcycle sized by an expression limit after its solve (D182)" begin
+        # toy_subcycle_limit (spec/toy-problems.md §1.14): zlim = 0.1/(z + 0.01),
+        # its minimum over the cells, after the solve of z + z³ = c.
+        z = [0.2367329038645632, 0.6823278038280195, 1.0]
+        function _run(case; edit = nothing)
+            fixture = joinpath(PFIX, "toy_subcycle_limit")
+            rc = joinpath(fixture, "$case.run.json")
+            out = mktempdir()
+            if edit !== nothing
+                config = JSON.parsefile(rc)
+                config["model"] = joinpath(fixture, config["model"])
+                edit(config)
+                rc = joinpath(out, "edited.run.json")
+                write(rc, JSON.json(config))
+            end
+            ML.write_plan(ML.plan(rc), joinpath(out, "plan"))
+            run, pp = ML.build_plan_run(joinpath(out, "plan"))
+            ML.forward!(run)
+            return run, pp
+        end
+        for case in ("after", "scalar")
+            run, pp = _run(case)
+            @test run.retcode == "Success"
+            @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [12]
+            sd = [r.dt for r in run.tape.records if r isa ML.SolveRecord]
+            @test length(sd) == 12 && all(abs.(sd[1:11] .- 0.09) .< 1.0e-12) && abs(sd[12] - 0.01) < 1.0e-12
+            x = run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]
+            @test all(abs.(x .- (1 .- 0.09 .* z) .^ 11 .* (1 .- 0.01 .* z)) .< 1.0e-12)
+            ur, _, _ = ML.replay(run)
+            @test ur == run.u
+        end
+        run, pp = _run(
+            "after"; edit = rc -> begin
+                rc["time"] = Dict("start" => -1.0, "end" => 0.2)
+                rc["step"]["dt"] = 2.0
+                rc["schedule"]["limits"] = [Dict("max" => 2.0)]
+            end
+        )
+        @test run.retcode == "Success"
+        @test run.bounds == [-1.0, 0.2]
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+        run, pp = _run("before")
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
+        @test all(abs.(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])] .- (1 .- z)) .< 1.0e-12)
+        for (dir, code, at) in (("subcycle-after-not-solve", "step_after_invalid", "/schedule/after"), ("limit-expr-array-faq", "limit_expr_invalid", "/schedule/limits/0/expr"))
+            e = try
+                ML.plan(joinpath(CONF, "plans", "refusals", dir, "run.json"))
+                nothing
+            catch x
+                x
+            end
+            @test e isa ML.PlannerRefusal && (e.code, e.at) == (code, at)
+        end
+    end
 end

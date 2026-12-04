@@ -6,7 +6,7 @@ D179: `cell_block_leaf`'s condensation, a gas `Cond.g01` over `lev` (3) onto par
 
 ## rodas4
 
-The leaf `cond`, `Rodas4`, `linsolve` omitted: the leaf's storage is `cell_block`, so it resolves by the pointwise row of §5.5.3 to `{"block_lu": {"pivot": true, "refine": 0}}` although the block has 17 variables, more than the 16 above which a `block_diagonal` leaf takes `sparse_block_lu`; `control` `reltol` 1e-6, `abstol` 1e-9, `controller` `PI`, `dt_scope` `global` (a `cell_block` leaf has no lanes).
+The leaf `cond` uses `Rodas4`. With `linsolve` omitted, the pointwise row of §5.5.3 selects `{"sparse_block_lu": {"refine": 0}}` because each cell block has 18 scalar unknowns. Its `control` has `reltol` 1e-6, `abstol` 1e-9, `controller` `PI`, and `dt_scope` `global` (a `cell_block` leaf has no lanes).
 
 ## rodas4_dense
 

@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "Rodas4 with linsolve omitted on a leaf of 17 block variables: the leaf's storage is cell_block, so the table's pointwise row gives block_lu whatever the block size (spec/plan.md \u00a75.5.3, D179), not sparse_block_lu; dt_scope stays global.",
+  "description": "Rodas4 with linsolve omitted on a leaf with 18 scalar unknowns per cell block. The pointwise row selects sparse_block_lu (spec/plan.md \u00a75.5.3). The dt_scope stays global.",
   "model": "model.esm",
   "axes": {
     "horizontal": [],

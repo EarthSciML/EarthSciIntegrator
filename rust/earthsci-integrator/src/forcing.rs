@@ -58,6 +58,37 @@ thread_local! {
     /// stage has accumulated over its substeps so far (D178), for the
     /// duration of the stage ([`AverageScope`]); `None` outside one.
     static AVERAGED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The step-start inputs an enclosing `split_explicit` node's scalar
+    /// operators took at the step's start state (D181), for the duration of
+    /// the step ([`StartScope`]); `None` outside one.
+    static STARTED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+}
+
+/// Marks the calling thread as running a `split_explicit` step whose scalar
+/// operators take some inputs at the step's start state (D181), until it is
+/// dropped: the operators keep those values here when the step starts and
+/// read them in every stage.
+pub(crate) struct StartScope {
+    prev: Option<StepHolds>,
+}
+
+impl StartScope {
+    pub(crate) fn enter() -> StartScope {
+        StartScope {
+            prev: STARTED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The step's step-start values, if the thread is inside a step.
+    pub(crate) fn current() -> Option<StepHolds> {
+        STARTED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for StartScope {
+    fn drop(&mut self) {
+        STARTED.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 /// Marks the calling thread as running the substeps of a `split_explicit`

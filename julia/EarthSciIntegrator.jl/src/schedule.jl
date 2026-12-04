@@ -148,6 +148,7 @@ mutable struct AdaptiveSubcycleNode <: Node
     child::Node
     limits::Any                      # a LimitSpec (interpreter.jl)
     resolution::Any                  # its own resolution (D142): seconds, :none, or nothing for step.resolution
+    after::Int                       # D182: leading solves of its sequence run before the limits; 0 for none
 end
 
 """
@@ -358,9 +359,13 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
             r = get(spec, "resolution", nothing)
             res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
-            return AdaptiveSubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools), limit_spec(spec["limits"], prob, "subcycle $id"), res)
+            child = build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools)
+            # D182: its leading solves, as step.after's (D138).
+            after = haskey(spec, "after") ? after_count(child, String(spec["after"]), "subcycle $id: after") : 0
+            return AdaptiveSubcycleNode(id, child, limit_spec(spec["limits"], prob, "subcycle $id"), res, after)
         end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
+        haskey(spec, "after") && throw(ConfigError("subcycle $id: after needs limits (spec/run-config.md §4.8, D182)"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))
@@ -389,7 +394,7 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
 end
 
 """
-    bind_leaf(ops, prob, id; nown, jac_indices, block_lu = false) -> nothing or (ops′, LeafState)
+    bind_leaf(ops, prob, id; nown, jac_indices, block_solver = nothing) -> nothing or (ops′, LeafState)
 
 A leaf's operators bound to the leaf's own state, the union of their
 `writes` (spec/operator-interface.md §1, §8.2): planned operators by
@@ -398,8 +403,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_lu = false)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_lu)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -829,7 +834,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     end
     jac_indices = if impl !== nothing
         findall(in(impl), names)
-    elseif tab.family === :theta && iszero(theta)
+    elseif tab.family === :explicit_rk || (tab.family === :theta && iszero(theta))
         Int[]
     else
         eachindex(names)
@@ -840,12 +845,11 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
     # included (D145), unless that is the whole state (`bind_leaf` returns
     # nothing).
-    # Only a block_lu solve of W needs a planned leaf's cell_block storage
-    # (D179), which reads the states' shapes and the band points.
+    # A block solver needs a planned leaf's cell partition (D179).
     ls = get(spec, "linsolve", nothing)
-    block_lu = tab.family !== :explicit_rk && !isempty(jac_indices) &&
-        (ls == "block_lu" || (ls isa AbstractDict && length(ls) == 1 && only(keys(ls)) == "block_lu"))
-    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_lu)
+    kind = ls isa AbstractDict && length(ls) == 1 ? only(keys(ls)) : ls
+    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu") ? kind : nothing
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
     frozen_ops = ops[(nleaf + 1):end]

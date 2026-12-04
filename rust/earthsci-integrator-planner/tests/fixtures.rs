@@ -65,6 +65,9 @@ const CASES: &[(&str, &str)] = &[
     ("toy_column_imex", "stored"),
     ("toy_solve_limit", "after"),
     ("toy_solve_limit", "before"),
+    ("toy_subcycle_limit", "after"),
+    ("toy_subcycle_limit", "before"),
+    ("toy_subcycle_limit", "scalar"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("box_state_scale", "state_scale"),
@@ -120,6 +123,8 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "trbdf2_dense"),
     ("cell_block_wide", "rodas4"),
     ("cell_block_wide", "rodas4_dense"),
+    ("zero_side", "tsit5"),
+    ("zero_side", "forward_euler"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -1526,10 +1531,8 @@ fn cell_block_leaf() {
     same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");
 }
 
-/// A `cell_block` leaf takes `block_lu` whatever its block size (D179): with
-/// 17 block variables (18 unknowns per cell block), more than the 16 above
-/// which a `block_diagonal` leaf takes `sparse_block_lu`, an omitted
-/// `linsolve` still resolves to `block_lu`.
+/// The 18 scalar unknowns per cell block exceed the automatic threshold,
+/// so this leaf takes `sparse_block_lu` and keeps a global step size.
 #[test]
 fn cell_block_wide() {
     let p = planned("cell_block_wide", "rodas4");
@@ -1539,7 +1542,7 @@ fn cell_block_wide() {
     let leaf = &p.resolved_schedule;
     same(
         &leaf["linsolve"],
-        &json!({"block_lu": {"pivot": true, "refine": 0}}),
+        &json!({"sparse_block_lu": {"refine": 0}}),
         "linsolve",
     );
     same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");

@@ -114,6 +114,14 @@ Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solv
 - Schedule `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`.
 - Case `after` (`step.after: "z_solve"`): every macro step sees the solved $z$, $\mathrm{lim} = 0.14444$, floored to 0.14: seven steps of 0.14 (reason `Box.lim`), then 0.02 (`tstop`); $x(1) = (1 - 0.14 z)^7 (1 - 0.02 z)$. Case `before` (the default): the first step sees the warm start $z = 0$, $\mathrm{lim} = 10$, so one step of 1 (`max`); $x(1) = 1 - z$.
 
+### 1.14 `subcycle_limit` (D182)
+
+An adaptive `subcycle` sized by an expression limit after its leading solve (spec/run-config.md §3.4, §4.8). Fixture `toy_subcycle_limit`.
+
+- Index set `cell` (3). Algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = (0.25, 1, 2)$, so $z = (0.2367329038645632, 0.6823278038280195, 1)$; state $x$, $x(0) = 1$, $x' = -z x$; observed $k = z + 0.01$. On $[0, 1]$ with `step.dt` 1.
+- Schedule: `subcycle` over `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`, `limits` `[{"name": "zlim", "expr": 0.1/Box.k}, {"max": 1}]`, `resolution` 0.01.
+- Case `after` (`after: "z_solve"`): every substep sees the solved $z$; `zlim` is the minimum over the cells, $0.1/1.01 = 0.0990$, floored to 0.09: eleven substeps of 0.09, then 0.01 (`remaining`); $x_i(1) = (1 - 0.09 z_i)^{11} (1 - 0.01 z_i)$, and each solve record carries its substep's 0.09 or 0.01. Case `before` (no `after`): the first substep sees the warm start $z = 0$, so $k = 0.01$, `zlim` 10, and one substep of 1 (`max`); $x_i(1) = 1 - z_i$. Case `scalar`: as `after` with the limit written as `0.1` over the `faq` maximum of $k$, a scalar expression.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

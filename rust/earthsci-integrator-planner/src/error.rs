@@ -53,6 +53,7 @@ pub mod codes {
     pub const WRT_BOUND_PARAMETER: &str = "wrt_bound_parameter";
     pub const STEP_CONTROL_MISSING: &str = "step_control_missing";
     pub const STEP_AFTER_INVALID: &str = "step_after_invalid";
+    pub const LIMIT_EXPR_INVALID: &str = "limit_expr_invalid";
     pub const ADAPTIVE_WITHOUT_ERROR_ESTIMATE: &str = "adaptive_without_error_estimate";
     pub const TIME_INTERVAL_MISSING: &str = "time_interval_missing";
     pub const TIME_INTERVAL_EMPTY: &str = "time_interval_empty";

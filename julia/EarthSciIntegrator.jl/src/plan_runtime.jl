@@ -369,11 +369,10 @@ end
 """
     StateShapes(load)
 
-Every model state's index sets, by name, read by `load()` from a derived
-document on first use ([`state_shapes`](@ref)) and kept: only a `block_lu`
-leaf's `cell_block` storage needs them (spec/operator-interface.md §8.3,
-D179), so a plan whose leaves do not reads no document for them. One is
-shared by every operator of a plan.
+Every model state's index sets, by name. Operators share one cache per
+plan. A leaf with a block solver reads the shapes from a derived document
+on first use ([`state_shapes`](@ref)) when it needs `cell_block` storage
+(spec/operator-interface.md §8.3, D179).
 """
 mutable struct StateShapes
     const load::Function
@@ -444,7 +443,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     unlocated::Bool
     # Pointwise with `structure.block` (D179): its block's cell axes (none
     # for a `block_diagonal` block) and every state's index sets, read from
-    # a derived document only when a `block_lu` leaf needs them; else
+    # a derived document only when a leaf needs `cell_block` storage; else
     # `nothing`.
     cellblock::Union{Nothing, Tuple{Vector{String}, StateShapes}}
 end
@@ -496,6 +495,7 @@ they have any; and the forcing sets each last evaluated with.
 """
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
+    zero::Vector{Int8}
     nparams::Int
     g::PlanDocument
     rhs::Union{Nothing, ShiftedDoc}
@@ -550,6 +550,8 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
 end
 
 switches(op::PlannedOperator) = op.sw === nothing ? Int[] : Int[k for (slot, _, n) in op.sw.sites for k in slot:(slot + n - 1)]
+switch_zero_sides(op::PlannedOperator) = op.sw === nothing ? Pair{Int, Int8}[] :
+    Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(op.sw.sites, op.sw.zero) for k in slot:(slot + n - 1)]
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op.sw
     sw === nothing && return out
@@ -740,6 +742,7 @@ function with_full_state(f, o::LeafOperator, x)
 end
 
 switches(o::LeafOperator) = switches(o.op)
+switch_zero_sides(o::LeafOperator) = switch_zero_sides(o.op)
 switching!(o::LeafOperator, out, x, p, t) = with_full_state(u -> switching!(o.op, out, u, p, t), o, x)
 
 holds(o::LeafOperator) = holds(o.op)
@@ -814,7 +817,7 @@ forcing_epochs(o::LeafOperator) = forcing_epochs(o.op)
 binds_to_leaf(::PlannedOperator) = true
 
 """
-    bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_lu = false) -> (ops′, LeafState)
+    bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing) -> (ops′, LeafState)
 
 The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
@@ -825,12 +828,11 @@ pointwise with `structure.block` and the leaf's state variables are all
 arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
-`dense` (§8.3). A leaf whose method forms a Jacobian solved by `block_lu`
-(`block_lu`) and whose storage is not `block_diagonal` has `cell_block`
-storage ([`cell_block_structure`](@ref), D179), or is refused with the
-reason it has none.
+`dense` (§8.3). When `block_solver` names `block_lu` or `sparse_block_lu`,
+the leaf needs `block_diagonal` or `cell_block` storage
+([`cell_block_structure`](@ref), D179).
 """
-function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_lu = false)
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
@@ -842,10 +844,10 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
-    if block_lu && !(st isa BlockDiagonalStructure)
+    if block_solver !== nothing && !(st isa BlockDiagonalStructure)
         cb = cell_block_structure(ops[jac_indices], L, loc, vars, length(leaf.dofs))
         cb isa CellBlockStructure || throw(
-            ConfigError("leaf $id: block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3): $cb")
+            ConfigError("leaf $id: $block_solver needs block_diagonal or cell_block storage (operator-interface.md §8.3): $cb")
         )
         st = cb
     end
@@ -873,8 +875,8 @@ cell in leaf order. A band point of `jac_ops` that joins two cells is an
 error of the implementation, and is named with the operator and the two
 cell blocks.
 
-Only a leaf whose `linsolve` is `block_lu` asks for it, so the states'
-shapes are read, and a deferred Jacobian's band points resolved, only then.
+A leaf reads the states' shapes and resolves deferred Jacobian band points
+for this storage when its solver is `block_lu` or `sparse_block_lu`.
 """
 function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
     isempty(jac_ops) && return "the method forms no operator's Jacobian"
@@ -1190,22 +1192,32 @@ function plan_problem(
             throw(ConfigError("the model at $mpath does not match the plan's hash (the plan is stale)"))
         mfile = EarthSciAST.load_path(mpath)
         mflat = EarthSciAST.flatten(mfile)
-        readers = sort!(unique!(String[x for n in names for x in get(plan["operators"][n], "forcing", Any[])]))
-        # Every program's forcing slots must be data-fed parameters some
-        # operator's forcing lists, of their planned shapes (§8.4.1), checked
-        # before any data is read.
+        operator_readers = Set{String}(x for n in names for x in get(plan["operators"][n], "forcing", Any[]))
+        readers = copy(operator_readers)
+        # Every forcing slot has its planned shape. The limit documents also
+        # contribute their own readers, even if no term operator reads them.
         shapes = forcing_shapes(mflat, plan["forcing"])
-        for n in names, d in alldocs(n), s in EarthSciAST.forcing_slots(d.prog)
-            s.kind === :array_parameter && continue
-            (s.name in readers && haskey(shapes, s.name)) || throw(
-                ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which no operator's forcing in the plan lists")
-            )
-            collect(Int, s.shape) == shapes[s.name] || throw(
-                ConfigError("operator '$n': $(basename(d.path))'s forcing slot $(s.name) has shape $(s.shape), the plan's $(shapes[s.name])")
-            )
+        function check_slots(n, d, is_limit)
+            for s in EarthSciAST.forcing_slots(d.prog)
+                s.kind === :array_parameter && continue
+                ((is_limit || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
+                    ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which has no matching forcing entry in the plan")
+                )
+                collect(Int, s.shape) == shapes[s.name] || throw(
+                    ConfigError("operator '$n': $(basename(d.path))'s forcing slot $(s.name) has shape $(s.shape), the plan's $(shapes[s.name])")
+                )
+                push!(readers, String(s.name))
+            end
+            return nothing
+        end
+        for n in names, d in alldocs(n)
+            check_slots(n, d, false)
+        end
+        for ((n, kind), d) in observed
+            kind == "limit" && check_slots(n, d, true)
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
-        F = forcing_runtime(mfile, plan, tspan, readers; cache_root = root, url_overrides, flat = mflat)
+        F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
     end
     # The switching surfaces (spec/methods.md §16.1, §16.2): the comparison
     # sites of each term operator's right-hand-side document, operators in
@@ -1279,15 +1291,15 @@ function plan_problem(
         sjac = j === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
         return SwitchingDocs(
-            gsites, length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
+            gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
         )
     end
     ops = Dict{String, AbstractOperator}()
     u0 = nothing
-    # Every state's index sets, for the `cell_block` storage of a block_lu
+    # Every state's index sets, for the `cell_block` storage of a block solver
     # leaf (spec/operator-interface.md §8.3, D179): read from the first
     # pointwise block operator's derived document (each declares every
-    # state, §6.1), and only when a block_lu leaf asks.
+    # state, §6.1), when the leaf needs that storage.
     shapes = StateShapes() do
         m = first(n for n in names if haskey(plan["operators"][n]["structure"], "block"))
         dm = JSON.parsefile(joinpath(dir, "derived/$m.$(first_kind(m)).esm"))
@@ -1378,7 +1390,13 @@ function plan_problem(
         else
             length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
                 throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
-            limits[n] = ev
+            feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
+            if feeds
+                F === nothing && throw(ConfigError("step limit '$n' reads forcing absent from the plan"))
+                limits[n] = PlannedLimit(ev, F, EpochSetRef())
+            else
+                limits[n] = ev
+            end
         end
     end
     variables = Pair{String, Vector{Int}}[
@@ -1712,7 +1730,7 @@ function planned_operator(
     end
     cellblock = nothing
     if entry["locality"]["class"] == "pointwise" && haskey(st, "block") && shapes !== nothing
-        cellblock = (String.(get(st["block"], "cell_axes", Any[])), shapes)
+        cellblock = (collect(String, get(st["block"], "cell_axes", ())), shapes)
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.

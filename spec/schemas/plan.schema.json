@@ -210,7 +210,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged"
+        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged", "averaged", "step_start"
       ]
     },
     "mapOperatorPlan": {
@@ -282,7 +282,13 @@
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
         },
         "averaged": {
-          "description": "The held observeds of a split_explicit node's scalar operator, which the node's average names, in code-point order (spec/plan.md §5.4.1, D178): equal to held, taken at their mean over the RK stage's substeps of their value at the end of each substep, while the operator is evaluated once per stage at the stage's predictor, after the substeps. Present only when non-empty.",
+          "description": "The held observeds of a split_explicit node's scalar operator that the node's average names, in code-point order (spec/plan.md §5.4.1, D178): taken at their mean over the RK stage's substeps of their value at the end of each substep, while the operator is evaluated once per stage at the stage's predictor, after the substeps. With step_start, every held observed of the operator. Present only when non-empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+        },
+        "step_start": {
+          "description": "The held observeds of a split_explicit node's scalar or scalar_last operator that the node's step_start names, in code-point order (spec/plan.md §5.4.1, D181): taken at their value at the step's start state, the state every stage restarts from, and held over the step. Present only when non-empty.",
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}

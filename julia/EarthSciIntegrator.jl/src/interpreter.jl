@@ -114,15 +114,17 @@ mutable struct LimitSpec
 end
 
 """
-`step.after` (spec/run-config.md §5, D138): the position of child `id` of
-the root `sequence`, which with every child before it must be a `solve` node.
+`step.after` (spec/run-config.md §5, D138) and a subcycle's `after` (§4.8,
+D182): the position of child `id` of `seq`, the root or the subcycle's child,
+which must be a `sequence`, every child up to it a `solve` node. `what` names
+the key in messages.
 """
-function after_count(root, id::String)
-    root isa SequenceNode || throw(ConfigError("step.after: the schedule root is not a sequence"))
-    j = findfirst(c -> c.id == id, root.children)
-    j === nothing && throw(ConfigError("step.after: $id is not a child of the root sequence"))
-    for c in root.children[1:j]
-        c isa SolveNode || throw(ConfigError("step.after: child $(c.id) of the root sequence, at or before $id, is not a solve node"))
+function after_count(seq, id::String, what::String = "step.after")
+    seq isa SequenceNode || throw(ConfigError("$what: $id needs a sequence"))
+    j = findfirst(c -> c.id == id, seq.children)
+    j === nothing && throw(ConfigError("$what: $id is not a child of the sequence"))
+    for c in seq.children[1:j]
+        c isa SolveNode || throw(ConfigError("$what: child $(c.id) of the sequence, at or before $id, is not a solve node"))
     end
     return j
 end
@@ -131,6 +133,8 @@ end
 function limit_spec(list, prob::ToyProblem, what)
     entries = Any[]
     for l in list
+        # An expression limit (D182) has the limit document of its name.
+        l isa AbstractDict && haskey(l, "name") && (l = String(l["name"]))
         if l isa AbstractString
             haskey(prob.limits, l) ||
                 throw(ConfigError("$what: step limit $l has no limit document; observed limits come from a plan (spec/plan.md §6.8)"))
@@ -281,15 +285,19 @@ function build_run(
         (t0 <= τ <= tf) || throw(ConfigError("output time $τ outside [$t0, $tf]"))
     end
     filter!(!=(t0), outs)
-    # The forcing epochs of the data the schedule's operators read
+    # The forcing epochs of data the schedule's operators and step limits read
     # (spec/operator-interface.md §8.4.3) are tstops, however the run is
     # built: no step crosses one. They need forcing_refresh in step.hit, as
     # the planner requires (spec/plan.md §7.3). They and the caller's tstops
     # are tstops like the output times, and are not reported.
-    epochs = sort!(unique!(reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])))
+    epochs = reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])
+    for l in values(prob.limits)
+        append!(epochs, forcing_epochs(l))
+    end
+    sort!(unique!(epochs))
     filter!(x -> t0 < x <= tf, epochs)
     isempty(epochs) || "forcing_refresh" in hit || throw(
-        ConfigError("an operator of the schedule reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
+        ConfigError("an operator or step limit reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
     )
     stops = sort!(unique!(vcat(outs, epochs, Float64[Float64(x) for x in tstops if t0 < x <= tf])))
     # `hit_multiples` (spec/run-config.md §5): every multiple k·m of it from
@@ -812,17 +820,53 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
     path = next_path!(ctx, node.id)
     p = _params(run, ctx.mode)
     a, n = ta, 0
+    mode = ctx.mode
+    recorded = mode isa ReplayMode && node.after > 0 ? tape_record(mode.tape, path, SubcycleRecord, ta, tb) : nothing
     while a != tb
+        if node.after > 0
+            # D182: the leading solves at the substep's start, then the limits
+            # on the state they leave; their records carry the substep's Δ.
+            seq = node.child
+            history = Vector{eltype(u)}[]
+            if mode isa ForwardMode
+                n0 = length(ctx.mode.tape.records)
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, a)
+                h, _, isstop = limit_step(run.prob, node.limits, u, _params(run, ctx.mode), a, tb, "remaining")
+                b = isstop ? tb : a + h
+                for i in (n0 + 1):length(ctx.mode.tape.records)
+                    r = ctx.mode.tape.records[i]
+                    r isa SolveRecord && (ctx.mode.tape.records[i] = SolveRecord(r.path, r.t, b - a, r.z, r.iterations, r.recover, r.active))
+                end
+            else
+                n < recorded.n || throw(ReplayMismatchError("subcycle $path ended early on the tape"))
+                if n + 1 == recorded.n
+                    b = tb
+                else
+                    # The next leading solve carries the exact boundary. Adding
+                    # the current solve's dt can lose it to floating-point rounding.
+                    s1 = seq.children[1].id
+                    next = invocation_path(ctx.k, s1, get(ctx.occ, s1, 0) + 1)
+                    haskey(mode.tape, next) || throw(ReplayMismatchError("the tape has no record $next"))
+                    r = mode.tape[next]
+                    (r isa SolveRecord && a < r.t < tb) ||
+                        throw(ReplayMismatchError("the tape record $next is not a solve at the next substep boundary"))
+                    b = r.t
+                end
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, b)
+            end
+            u = advance_sequence!(run, ctx, seq, (node.after + 1):length(seq.children), history, u, a, b)
+            a, n = b, n + 1
+            continue
+        end
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
         u = advance!(run, ctx, node.child, u, a, b)
         a, n = b, n + 1
     end
-    mode = ctx.mode
     if mode isa ForwardMode
         push!(mode.tape, SubcycleRecord(path, ta, tb - ta, n))
     else
-        rec = tape_record(mode.tape, path, SubcycleRecord, ta, tb)
+        rec = recorded === nothing ? tape_record(mode.tape, path, SubcycleRecord, ta, tb) : recorded
         rec.n == n || throw(ReplayMismatchError("subcycle $path: tape has $(rec.n) substeps, the replay $n"))
     end
     return u

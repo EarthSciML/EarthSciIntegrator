@@ -287,7 +287,7 @@ impl Implicit {
         linsolve: LinsolveKind,
     ) -> Result<ImplicitWork<T>, String> {
         let lu = LinearSolver::new(linsolve, structure, n)?;
-        Ok(self.workspace_with_matrices(n, MatrixStorage::zeros(structure, n), lu))
+        Ok(self.workspace_with_matrices(n, MatrixStorage::for_solver(structure, n, linsolve), lu))
     }
 
     /// A workspace for a banded solve with a possibly mixed column layout.
@@ -309,6 +309,18 @@ impl Implicit {
             layout.n(),
             MatrixStorage::cell_block(layout.clone()),
             LinearSolver::CellBlock(CellBlockLu::new(layout, pivot)),
+        )
+    }
+
+    /// A workspace for `sparse_block_lu` on mixed-shape cell blocks.
+    pub fn sparse_block_workspace<T: Scalar>(
+        &self,
+        layout: Arc<CellBlockLayout>,
+    ) -> ImplicitWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::sparse_cell_block(layout),
+            LinearSolver::SparseBlock(crate::linalg::SparseBlockLu::new()),
         )
     }
 

@@ -108,6 +108,8 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         found = SW.discover(rhs)
         # `M.x_c > M.x` is the surface of `M.x < M.x_c`; `M.a` is a parameter.
         @test length(found) == 1 && found[1].a == "M.x" && found[1].b == "M.x_c"
+        # `M.x < M.x_c` is true where g = 0 is not: its zero side is +1 (D180).
+        @test found[1].zero == 1
         sh = SW.with_shifts(rhs, [1 => found[1]])
         e = sh["models"]["M"]["equations"][1]["rhs"]
         @test e["args"][1]["args"][2] == Dict("op" => "+", "args" => Any["M.x_c", "SwitchingEval.shift_1"])
@@ -116,6 +118,85 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         g = SW.switching_document(rhs, [1 => found[1]])
         @test g["models"]["M"]["equations"][1]["rhs"] == 0.0
         @test g["models"]["SwitchingEval"]["equations"][1]["rhs"] == Dict("op" => "-", "args" => Any["M.x", "M.x_c"])
+    end
+
+    @testset "the zero side of a site is its first comparison's (D180)" begin
+        cmp(op, a, b) = Dict{String, Any}("op" => op, "args" => Any[a, b])
+        eq(x, c) = Dict{String, Any}(
+            "lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"),
+            "rhs" => Dict{String, Any}("op" => "ifelse", "args" => Any[c, 1.0, 0.0]),
+        )
+        var = Dict{String, Any}("type" => "unknown", "default" => 0.0)
+        still(x) = Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => 0.0)
+        rhs = Dict{String, Any}(
+            "models" => Dict{String, Any}(
+                "M" => Dict{String, Any}(
+                    "variables" => Dict{String, Any}(v => var for v in ("s", "q", "c", "d", "e", "f", "h")),
+                    "equations" => Any[
+                        # `M.s` and `M.q` are states that stay 0.
+                        still("M.s"), still("M.q"),
+                        eq("M.c", cmp(">", "M.s", 0.0)), eq("M.d", cmp(">=", "M.q", 0.0)),
+                        eq("M.e", cmp("<", 0.0, "M.s")), eq("M.f", cmp(">=", "M.s", 0.0)),
+                        eq("M.h", cmp("<=", "M.h", 1.0)),
+                    ],
+                )
+            )
+        )
+        found = SW.discover(rhs)
+        # `0 < M.s` and `M.s >= 0` are cells of the site of `M.s > 0`.
+        @test [(s.a, s.zero) for s in found] == [("M.s", -1), ("M.q", 1), ("M.h", -1)]
+        @test [SW.zero_side(op) for op in (">", "<=", ">=", "<")] == [-1, -1, 1, 1]
+    end
+
+    @testset "a comparison exactly at 0 starts on its side as written (issue #136, D180)" begin
+        fix = joinpath(CONF, "plans", "fixtures", "zero_side")
+        function ends(case, alg = nothing)
+            rc = JSON.parsefile(joinpath(fix, "$case.run.json"))
+            rc["model"] = joinpath(fix, "model.esm")
+            if alg !== nothing
+                rc["schedule"]["alg"] = alg
+                alg == "Tsit5" || (rc["schedule"]["jacobian"] = "symbolic"; rc["schedule"]["linsolve"] = "dense_lu")
+            end
+            dir = mktempdir()
+            rcp = joinpath(dir, "run.json")
+            write(rcp, JSON.json(rc))
+            out = joinpath(dir, "plan")
+            SW.write_plan(SW.plan(rcp), out)
+            run, pp = SW.build_plan_run(out)
+            SW.forward!(run)
+            _, routs, _ = SW.replay(run)
+            x = run.outputs[end][2][SW.layout_dofs(pp, ["M.c", "M.d", "M.e", "M.f"])]
+            return x, _bitwise(routs, run.outputs)
+        end
+        # A fixed-step leaf locates no surfaces: every comparison as written.
+        x, _ = ends("forward_euler")
+        @test x ≈ [1.0, 2.0, 1.0, 2.0] atol = 1.0e-12
+        # `M.s >= 0` is a cell of the site of `M.s > 0`, held on its side.
+        for alg in ("Tsit5", "TRBDF2", "Kvaerno4", "Rodas4", "BackwardEuler")
+            x, same = ends("tsit5", alg)
+            @test x ≈ [1.0, 2.0, 1.0, 1.0] atol = 1.0e-12
+            @test same
+        end
+    end
+
+    @testset "the outgoing modes settle before checking startup sliding" begin
+        out = _switch_plan(
+            "slide", "Rodas4", rc -> begin
+                rc["model"] = joinpath(CONF, "toys", "switch_zero_start.esm")
+                rc["operators"]["f"] = Dict("select" => Dict("components" => "F"))
+                rc["schedule"]["frozen"] = ["f"]
+                rc["step"]["dt"] = 1
+            end
+        )
+        run, pp = SW.build_plan_run(out)
+        SW.forward!(run)
+        _, routs, _ = SW.replay(run)
+        names = ["M.x", "M.y", "M.c", "M.n", "F.d"]
+        u = run.outputs[end][2][SW.layout_dofs(pp, names)]
+        # The outgoing y mode makes x cross rather than slide. The active
+        # comparison of s wins over the frozen one. NaN keeps its old side.
+        @test u ≈ [2.0, 2.0, 0.0, 2.0, 2.0] atol = 1.0e-12
+        @test _bitwise(routs, run.outputs)
     end
 
     @testset "issue #81 slides" begin

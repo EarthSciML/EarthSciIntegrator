@@ -29,12 +29,25 @@
 //! stage, at the stage's predictor `y*`, as WRF's `small_step_prep` and
 //! `calc_coef_w` take the acoustic coefficients there, and are constants of
 //! every substep of the stage.
+//!
+//! The scalar operators (D178) are evaluated once per stage after its
+//! substeps, at the stage's predictor, with their averaged inputs at their
+//! mean over the substeps; on the step's last stage the `scalar_last`
+//! operators take their place (D181), as WRF's `rk_scalar_tend` calls
+//! `advect_scalar_pd` instead of `advect_scalar` when `rk_step == rk_order`.
+//! A scalar operator's step-start inputs (D181) are taken once, at `y^n`.
+//! A scalar operator's `bind_dt` parameters are set to the stage's `Δ_k`
+//! (`leaf`, `node`) or to the macro step (`macro`).
 
-use crate::forcing::{AverageScope, CarryScope, StageHoldScope, StepHolds, StepScope, StepSpan};
-use crate::leaf::{HeldFrozen, LeafCall, LeafSpec};
+use crate::forcing::{
+    AverageScope, CarryScope, StageHoldScope, StartScope, StepHolds, StepScope, StepSpan,
+};
+use crate::leaf::{BindKind, HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A built `split_explicit` node.
 pub struct SplitSpec<T: Scalar> {
@@ -48,6 +61,11 @@ pub struct SplitSpec<T: Scalar> {
     /// substeps, at the stage's predictor, with their averaged inputs at
     /// their mean over the substeps; only their right-hand side is used.
     pub scalar: Option<LeafSpec<T>>,
+    /// The scalar operators evaluated in place of `scalar` on the step's
+    /// last stage (D181): they write the same states.
+    pub scalar_last: Option<LeafSpec<T>>,
+    /// Parameter bindings for each scalar operator.
+    pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// The model DOFs that the slow, frozen or scalar operators write and
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
@@ -81,6 +99,20 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 }
 
 impl<T: Scalar> SplitSpec<T> {
+    fn scalar_params<'a>(&self, name: &str, cx: &StepCtx<'a>, dt: f64) -> Cow<'a, [f64]> {
+        let Some(binds) = self.scalar_binds.get(name) else {
+            return Cow::Borrowed(cx.p);
+        };
+        let mut params = cx.p.to_vec();
+        for &(i, kind) in binds {
+            params[i] = match kind {
+                BindKind::Leaf | BindKind::Node => dt,
+                BindKind::Macro => cx.macro_dt,
+            };
+        }
+        Cow::Owned(params)
+    }
+
     /// Advances the model state `u` over `[t0, t1]` by one step; returns
     /// the right-hand-side calls it made.
     pub fn step(
@@ -131,18 +163,54 @@ impl<T: Scalar> SplitSpec<T> {
         let lagged: Vec<_> = fast_ops.clone().filter(|op| op.lags()).collect();
         let carried: Vec<_> = fast_ops.clone().filter(|op| op.carries()).collect();
         let _carry = (!carried.is_empty()).then(CarryScope::enter);
-        // D178: the scalar operators whose averaged inputs the substeps
-        // sample.
-        let averaging: Vec<_> = self
+        // D181: the scalar operators' inputs taken at the step's start
+        // state y^n, once, for every stage.
+        let scalar_ops = self
             .scalar
             .iter()
-            .flat_map(|leaf| &leaf.ops)
-            .filter(|op| !op.averaged().is_empty())
+            .chain(&self.scalar_last)
+            .flat_map(|leaf| &leaf.ops);
+        let mut sampled = BTreeSet::new();
+        let starting: Vec<_> = scalar_ops
+            .filter(|op| !op.started().is_empty() && sampled.insert(op.name()))
             .collect();
+        let _start = (!starting.is_empty()).then(|| {
+            let scope = StartScope::enter();
+            let _step = StepScope::enter(
+                Some(StepSpan {
+                    start: t0,
+                    h: delta,
+                }),
+                None,
+            );
+            for op in &starting {
+                let p = self.scalar_params(op.name(), cx, delta);
+                op.start_step(&yn, &p, t0);
+            }
+            scope
+        });
         let mut ystar = yn.clone();
         let mut r = vec![T::zero(); n];
-        for (dk, mk, tau, ck) in stages(delta, self.substeps) {
+        let all_stages = stages(delta, self.substeps);
+        for (k, (dk, mk, tau, ck)) in all_stages.into_iter().enumerate() {
             let tk = t0 + ck;
+            // D181: the last stage's scalar operators replace the others.
+            let stage_scalar = if k + 1 == all_stages.len() && self.scalar_last.is_some() {
+                self.scalar_last.as_ref()
+            } else {
+                self.scalar.as_ref()
+            };
+            let scalar_params: Vec<_> = stage_scalar
+                .iter()
+                .flat_map(|leaf| &leaf.ops)
+                .map(|op| self.scalar_params(op.name(), cx, dk))
+                .collect();
+            let averaging: Vec<_> = stage_scalar
+                .iter()
+                .flat_map(|leaf| &leaf.ops)
+                .zip(&scalar_params)
+                .filter(|(op, _)| !op.averaged().is_empty())
+                .collect();
             // R = slow(y*) + frozen, over the model state.
             {
                 let b = self.slow.bound(&ystar);
@@ -251,8 +319,8 @@ impl<T: Scalar> SplitSpec<T> {
                         z[j] = ystar[j];
                     }
                     let _step = StepScope::enter(Some(span), None);
-                    for op in &averaging {
-                        op.accumulate(&z, cx.p, tb);
+                    for (op, p) in &averaging {
+                        op.accumulate(&z, p, tb);
                     }
                 }
             }
@@ -260,11 +328,11 @@ impl<T: Scalar> SplitSpec<T> {
             // substeps, at the stage's predictor y*, with their averaged
             // inputs at their mean over the substeps (WRF's rk_scalar_tend
             // with the time-averaged mass fluxes ru_m, rv_m, ww_m).
-            if let Some(sc) = &self.scalar {
+            if let Some(sc) = stage_scalar {
                 let avg = StepHolds::default();
-                if !averaging.is_empty() {
+                {
                     let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&avg));
-                    for op in &averaging {
+                    for op in &sc.ops {
                         op.average(mk);
                     }
                 }
@@ -273,7 +341,7 @@ impl<T: Scalar> SplitSpec<T> {
                 b.set_step(tk, dk);
                 let x = sc.gather(&ystar);
                 let mut rs = vec![T::zero(); x.len()];
-                b.rhs(&mut rs, &x, cx.p, tk);
+                b.scalar_rhs(&mut rs, &x, scalar_params.iter().map(Cow::as_ref), tk);
                 calls += 1;
                 for (i, &j) in sc.dofs.iter().enumerate() {
                     r[j] += rs[i];

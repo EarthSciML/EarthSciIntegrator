@@ -33,6 +33,11 @@ pub type Observed = BTreeMap<String, Vec<f64>>;
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
+    /// The forcing refresh boundaries when used as a step-limit evaluator.
+    fn forcing_refresh_times(&self) -> &[f64] {
+        &[]
+    }
+
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
     /// Whether the frozen Jacobian document is loaded (a `picard` node).

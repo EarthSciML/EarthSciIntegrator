@@ -1,0 +1,321 @@
+//! Sparse Jacobian storage and pivoted LU for independent leaf blocks.
+
+use crate::linalg::CellBlockLayout;
+use crate::Scalar;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Blocks {
+    Uniform(usize),
+    Mixed(Arc<CellBlockLayout>),
+}
+
+/// Sparse columns with an entry slot for every diagonal and assembled band point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseBlockMatrix<T> {
+    blocks: Blocks,
+    columns: Vec<HashMap<usize, usize>>,
+    pub(crate) data: Vec<T>,
+}
+
+impl<T: Scalar> SparseBlockMatrix<T> {
+    pub(crate) fn uniform(ncells: usize, n: usize) -> Self {
+        Self::new(Blocks::Uniform(ncells), ncells * n)
+    }
+
+    pub(crate) fn mixed(layout: Arc<CellBlockLayout>) -> Self {
+        let n = layout.n();
+        Self::new(Blocks::Mixed(layout), n)
+    }
+
+    fn new(blocks: Blocks, n: usize) -> Self {
+        Self {
+            blocks,
+            columns: (0..n).map(|i| HashMap::from([(i, i)])).collect(),
+            data: vec![T::zero(); n],
+        }
+    }
+
+    pub(crate) fn add(&mut self, row: usize, col: usize, value: T) {
+        let same_block = match &self.blocks {
+            Blocks::Uniform(ncells) => row % ncells == col % ncells,
+            Blocks::Mixed(layout) => layout.same_block(row, col),
+        };
+        assert!(
+            same_block,
+            "sparse Jacobian entry ({row}, {col}) crosses cell blocks"
+        );
+        let slot = *self.columns[col].entry(row).or_insert_with(|| {
+            self.data.push(T::zero());
+            self.data.len() - 1
+        });
+        self.data[slot] += value;
+    }
+
+    /// Accumulate the restriction of another matrix to the independent blocks.
+    pub fn add_block_entries(&mut self, entry: impl Fn(usize, usize) -> T) {
+        let blocks = self.blocks.clone();
+        let n = self.columns.len();
+        let mut put = |r, c| {
+            let value = entry(r, c);
+            if value != T::zero() {
+                self.add(r, c, value);
+            }
+        };
+        match blocks {
+            Blocks::Uniform(ncells) => {
+                for c in 0..n {
+                    for r in (c % ncells..n).step_by(ncells) {
+                        put(r, c);
+                    }
+                }
+            }
+            Blocks::Mixed(layout) => {
+                for block in layout.blocks() {
+                    for &c in block {
+                        for &r in block {
+                            put(r, c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, row: usize, col: usize) -> T {
+        self.columns[col]
+            .get(&row)
+            .map_or(T::zero(), |&i| self.data[i])
+    }
+
+    pub(crate) fn shift(&mut self, jac: &Self, sigma: T, mass: Option<&[bool]>) {
+        assert_eq!(self.blocks, jac.blocks);
+        self.columns.clone_from(&jac.columns);
+        self.data.resize(jac.data.len(), T::zero());
+        for (i, (a, &j)) in self.data.iter_mut().zip(&jac.data).enumerate() {
+            *a = if i < jac.columns.len() && !mass.is_some_and(|m| m[i]) {
+                sigma - j
+            } else {
+                -j
+            };
+        }
+    }
+}
+
+/// Sparse factors of `P W = L U`. Rows pivot within their original cell block.
+#[derive(Debug, Clone)]
+pub struct SparseBlockLu<T> {
+    perm: Vec<usize>,
+    diag: Vec<T>,
+    lower: Vec<Vec<(usize, T)>>,
+    upper: Vec<Vec<(usize, T)>>,
+}
+
+impl<T: Scalar> SparseBlockLu<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            perm: Vec::new(),
+            diag: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        }
+    }
+
+    pub(crate) fn factor(&mut self, matrix: &SparseBlockMatrix<T>) -> bool {
+        let n = matrix.columns.len();
+        let mut columns: Vec<HashMap<usize, T>> = matrix
+            .columns
+            .iter()
+            .map(|col| col.iter().map(|(&r, &i)| (r, matrix.data[i])).collect())
+            .collect();
+        let mut row_columns = vec![Vec::new(); n];
+        for (j, col) in columns.iter().enumerate() {
+            for &i in col.keys() {
+                row_columns[i].push(j);
+            }
+        }
+        self.perm.clear();
+        self.perm.extend(0..n);
+        let mut position = self.perm.clone();
+        self.diag.resize(n, T::zero());
+        self.lower.resize_with(n, Vec::new);
+        self.upper.resize_with(n, Vec::new);
+
+        for k in 0..n {
+            // Active columns use physical row indices. Remove each pivot row
+            // from the trailing columns so the next search sees only live rows.
+            let mut col = std::mem::take(&mut columns[k]);
+            let (mut pivot, mut best) = (self.perm[k], 0.0);
+            for (&i, &value) in &col {
+                let magnitude = value.to_f64().abs();
+                if !magnitude.is_finite() {
+                    return false;
+                }
+                if magnitude > best || (magnitude == best && position[i] < position[pivot]) {
+                    (pivot, best) = (i, magnitude);
+                }
+            }
+            if best == 0.0 {
+                return false;
+            }
+            let displaced = self.perm[k];
+            self.perm.swap(k, position[pivot]);
+            position.swap(pivot, displaced);
+            let diagonal = col.remove(&pivot).expect("nonzero pivot");
+            self.diag[k] = diagonal;
+            let inverse = T::from_f64(1.0) / diagonal;
+            let use_inverse = inverse.is_finite();
+
+            let upper = &mut self.upper[k];
+            upper.clear();
+            for &j in &row_columns[pivot] {
+                if j > k {
+                    upper.push((j, columns[j].remove(&pivot).expect("row entry")));
+                }
+            }
+            upper.sort_unstable_by_key(|&(j, _)| j);
+
+            let lower = &mut self.lower[k];
+            lower.clear();
+            for (i, value) in col {
+                let multiple = if use_inverse {
+                    value * inverse
+                } else {
+                    value / diagonal
+                };
+                lower.push((i, multiple));
+                for &(j, entry) in upper.iter() {
+                    let a = columns[j].entry(i).or_insert_with(|| {
+                        row_columns[i].push(j);
+                        T::zero()
+                    });
+                    *a -= multiple * entry;
+                }
+            }
+        }
+
+        // Triangular solves work in the final pivoted row order.
+        for col in &mut self.lower {
+            for (i, _) in col.iter_mut() {
+                *i = position[*i];
+            }
+            col.sort_unstable_by_key(|&(i, _)| i);
+        }
+        true
+    }
+
+    pub(crate) fn solve(&self, b: &mut [T]) {
+        let mut x: Vec<T> = self.perm.iter().map(|&i| b[i]).collect();
+        for (k, col) in self.lower.iter().enumerate() {
+            let y = x[k];
+            for &(i, l) in col {
+                x[i] -= l * y;
+            }
+        }
+        for (k, row) in self.upper.iter().enumerate().rev() {
+            let mut y = x[k];
+            for &(j, u) in row.iter().rev() {
+                y -= u * x[j];
+            }
+            x[k] = y / self.diag[k];
+        }
+        b.copy_from_slice(&x);
+    }
+
+    pub(crate) fn solve_t(&self, b: &mut [T]) {
+        for (k, row) in self.upper.iter().enumerate() {
+            b[k] = b[k] / self.diag[k];
+            let y = b[k];
+            for &(j, u) in row {
+                b[j] -= u * y;
+            }
+        }
+        for (k, col) in self.lower.iter().enumerate().rev() {
+            let mut y = b[k];
+            for &(i, l) in col.iter().rev() {
+                y -= l * b[i];
+            }
+            b[k] = y;
+        }
+        let x = b.to_vec();
+        for (&i, &value) in self.perm.iter().zip(&x) {
+            b[i] = value;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::{LinearSolver, MatrixStorage, Structure};
+
+    #[test]
+    fn subnormal_pivot_keeps_elimination_finite() {
+        fn check<T: Scalar>(s: T) {
+            let one = T::from_f64(1.0);
+            let mut matrix = SparseBlockMatrix::uniform(1, 2);
+            matrix.add(0, 0, s + s);
+            matrix.add(1, 0, s);
+            matrix.add(1, 1, one);
+
+            let mut lu = SparseBlockLu::new();
+            assert!(lu.factor(&matrix));
+            let mut x = [s + s, one];
+            let mut xt = x;
+            lu.solve(&mut x);
+            lu.solve_t(&mut xt);
+            assert_eq!(x, [one, one]);
+            assert_eq!(xt, [T::from_f64(0.5), one]);
+        }
+
+        check(1e-310_f64);
+        check(1e-40_f32);
+    }
+
+    #[test]
+    fn sparse_pivot_fill_mass_and_transpose() {
+        let layout = Arc::new(CellBlockLayout::new(5, vec![vec![0, 2, 4], vec![1, 3]]).unwrap());
+        let mut jac = MatrixStorage::sparse_cell_block(layout);
+        let mut dense = MatrixStorage::zeros(Structure::Dense, 5);
+        for (i, j, value) in [
+            (2, 0, 2.0),
+            (2, 4, -3.0),
+            (4, 0, 1.0),
+            (4, 2, -1.0),
+            (0, 2, 2.0),
+            (0, 4, 1.0),
+            (1, 3, 0.5),
+        ] {
+            jac.add(i, j, value);
+            dense.add(i, j, value);
+        }
+        assert_eq!(jac.data().len(), 12);
+        let mut w = jac.clone();
+        let mass = [true, false, false, false, false];
+        w.shifted_negation_masked(&jac, 0.5, Some(&mass));
+        let mut wd = dense.clone();
+        wd.shifted_negation_masked(&dense, 0.5, Some(&mass));
+        let mut lu = LinearSolver::SparseBlock(SparseBlockLu::new());
+        assert!(lu.factor(&w));
+        let b = [5.0, 4.0, 3.0, 2.0, 1.0];
+        let mut x = b;
+        let mut xt = b;
+        lu.solve(&mut x);
+        lu.solve_t(&mut xt);
+        for (i, &rhs) in b.iter().enumerate() {
+            let y: f64 = (0..5).map(|j| wd.get(i, j) * x[j]).sum();
+            let yt: f64 = (0..5).map(|j| wd.get(j, i) * xt[j]).sum();
+            assert!((y - rhs).abs() < 1e-12);
+            assert!((yt - rhs).abs() < 1e-12);
+        }
+        jac.clear();
+        w.shifted_negation(&jac, 0.0);
+        assert!(!lu.factor(&w));
+        w.shifted_negation(&jac, 1.0);
+        assert!(lu.factor(&w));
+        let mut identity = b;
+        lu.solve(&mut identity);
+        assert_eq!(identity, b);
+    }
+}

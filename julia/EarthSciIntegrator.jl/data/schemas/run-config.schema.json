@@ -335,10 +335,11 @@
         "subcycle": {"$ref": "#/$defs/node"},
         "n": {"type": "integer", "minimum": 1},
         "limits": {"$ref": "#/$defs/limits"},
-        "resolution": {"description": "With limits: the substeps' resolution, a duration or \"none\"; default step.resolution (spec/run-config.md §4.8, D142).", "anyOf": [{"$ref": "#/$defs/duration"}, {"const": "none"}]}
+        "resolution": {"description": "With limits: the substeps' resolution, a duration or \"none\"; default step.resolution (spec/run-config.md §4.8, D142).", "anyOf": [{"$ref": "#/$defs/duration"}, {"const": "none"}]},
+        "after": {"description": "With limits: the id of a child of the subcycle's sequence, a solve node with only solve nodes before it; each substep runs them first and evaluates the limits on the state they leave (spec/run-config.md §4.8, D182).", "$ref": "#/$defs/identifier"}
       },
       "oneOf": [{"required": ["n"]}, {"required": ["limits"]}],
-      "dependentRequired": {"resolution": ["limits"]}
+      "dependentRequired": {"resolution": ["limits"], "after": ["limits"]}
     },
     "everyNode": {
       "type": "object",
@@ -387,6 +388,7 @@
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
             "scalar": {"$ref": "#/$defs/operatorRefs"},
+            "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -424,6 +426,18 @@
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
+            },
+            "step_start": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "bind_dt": {"description": "Default bindings for all scalar operators.", "$ref": "#/$defs/bindDt"},
+            "scalar_bind_dt": {
+              "description": "Operator-specific scalar bindings written by the planner. These override the node's defaults for that operator.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
             }
           }
         }
@@ -701,7 +715,7 @@
     },
 
     "limits": {
-      "description": "Step limits: the qualified name of an observed giving a maximum step in seconds, or a fixed maximum.",
+      "description": "Step limits: the qualified name of an observed giving a maximum step in seconds, a fixed maximum, or an expression limit (D182).",
       "type": "array",
       "minItems": 1,
       "items": {
@@ -710,6 +724,14 @@
           {
             "type": "object", "required": ["max"], "additionalProperties": false,
             "properties": {"max": {"$ref": "#/$defs/duration"}}
+          },
+          {
+            "description": "An expression limit (spec/run-config.md §3.4, D182): an expression over the flattened model's qualified names, its value in seconds, the minimum over its cells when it reads arrays outside a faq.",
+            "type": "object", "required": ["name", "expr"], "additionalProperties": false,
+            "properties": {
+              "name": {"description": "The limit's name: its limit document is derived/<name>.limit.esm and a step it sizes records it as its reason.", "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "not": {"const": "auto"}},
+              "expr": {"description": "An esm expression (a number, a qualified name, or an operator node)."}
+            }
           }
         ]
       }

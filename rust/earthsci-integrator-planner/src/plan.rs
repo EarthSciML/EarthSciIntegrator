@@ -87,6 +87,9 @@ pub struct Planned {
     /// its held observeds, which the node's `average` names, in code-point
     /// order.
     pub averaged: BTreeMap<String, Vec<String>>,
+    /// Its observeds taken at the step's start state (D181): its held
+    /// observeds that the node's `step_start` names, in code-point order.
+    pub step_start: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -488,6 +491,11 @@ fn plan_read(
     // are the ones pass 3 finds. The derived documents, probes included,
     // declare data-fed parameters by it (§6.3).
     info.set_used(terms.iter().map(|t| &t.names));
+    if !info.data_fed.is_empty() {
+        let root = schedule::tree(&rc, &info, &BTreeMap::new());
+        let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
+        info.used.extend(limit_forcing);
+    }
     // EarthSciAST has no data providers on wasm32, so there a model with
     // data-fed parameters cannot be planned (D149): refused here, with its
     // code, before any document is built.
@@ -575,6 +583,7 @@ fn plan_read(
         lagged,
         carried,
         averaged,
+        step_start,
     } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
@@ -1148,6 +1157,7 @@ fn plan_read(
         lagged: lagged.clone(),
         carried: carried.clone(),
         averaged: averaged.clone(),
+        step_start: step_start.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1230,6 +1240,13 @@ fn plan_read(
                     if let Some(d) = lagged_docs.get(name) {
                         e.push(("lagged", derived::to_bytes(d)));
                     }
+                    // Different sample times need separate evaluation cones.
+                    if let (Some(avg), Some(start)) = (averaged.get(name), step_start.get(name)) {
+                        for (kind, obs) in [("averaged", avg), ("step_start", start)] {
+                            let doc = held_values_document(&info, name, obs);
+                            e.push((kind, derived::to_bytes(&doc)));
+                        }
+                    }
                     e
                 },
             },
@@ -1275,6 +1292,24 @@ fn plan_read(
             Planned::derived_path(&o, kind),
             kind,
             o.clone(),
+            derived::to_bytes(&doc),
+        ));
+    }
+    // §6.8 (D182): each expression limit's document, `D(frozen_1)` its
+    // expression (the minimum over its cells for an array one).
+    for (n, e) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
+        let mut refs = BTreeSet::new();
+        let _ = schedule::expr_shape(&e, &info, &BTreeSet::new(), &mut refs);
+        let extra = vec![(
+            crate::algebraic::frozen_state(1),
+            json!({"type": "unknown", "default": 0.0}),
+            schedule::expr_limit_rhs(&e, &info),
+        )];
+        let doc = derived::frozen_residual_document(&info, &n, &extra, &refs);
+        planned.observed_docs.push((
+            Planned::derived_path(&n, "limit"),
+            "limit",
+            n.clone(),
             derived::to_bytes(&doc),
         ));
     }
@@ -1596,6 +1631,10 @@ impl Planned {
         if let Some(a) = self.averaged.get(name) {
             out.insert("averaged".into(), json!(a));
         }
+        // D181: and those it takes at the step's start state.
+        if let Some(a) = self.step_start.get(name) {
+            out.insert("step_start".into(), json!(a));
+        }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
         out.insert("stiffness".into(), self.stiffness[name].to_json());
@@ -1628,19 +1667,15 @@ impl Planned {
             .map(|(o, _)| self.stiffness_of(o, facts).map(|s| (o.clone(), s)))
             .collect::<Option<Vec<_>>>()
             .map(|v| v.into_iter().filter(|(_, s)| *s).map(|(o, _)| o).collect());
-        let states = settings::leaf_states(n, &self.operators);
+        // The iteration matrix also has diagonal entries for frozen-only states.
+        let mut states = settings::leaf_states(n, &self.operators);
+        for (op, _) in schedule::frozen_ops(n) {
+            states.extend(self.operators[&op].writes.iter().cloned());
+        }
+        states.sort_unstable();
+        states.dedup();
         let shapes: BTreeSet<&Vec<String>> = states.iter().map(|s| &self.model.shapes[s]).collect();
         let uniform_shapes = shapes.len() <= 1;
-        let block_vars = facts.map(|f| {
-            let mut union = BTreeSet::new();
-            for o in &names {
-                match f.block_vars.get(o) {
-                    Some(Some(vars)) => union.extend(vars.iter().cloned()),
-                    _ => return None,
-                }
-            }
-            Some(union.len())
-        });
         // D179: the cell axes the operators' cell blocks name, and whether
         // every leaf state holds each of them at one dimension, with the
         // same extents.
@@ -1670,6 +1705,28 @@ impl Planned {
                     .collect();
                 exts.len() == 1 && !exts.contains(&None)
             });
+        let block_size = facts.map(|f| {
+            if !names
+                .iter()
+                .all(|o| f.block_vars.get(o).is_some_and(Option::is_some))
+            {
+                return None;
+            }
+            if cell_block_shapes {
+                let axes = named.first().expect("one set of cell axes");
+                Some(states.iter().fold(0usize, |size, s| {
+                    let elements = self.model.shapes[s]
+                        .iter()
+                        .filter(|a| !axes.contains(a))
+                        .fold(1usize, |n, a| {
+                            n.saturating_mul(self.model.index_sets[a] as usize)
+                        });
+                    size.saturating_add(elements)
+                }))
+            } else {
+                Some(states.len())
+            }
+        });
         LeafFacts {
             class: schedule::leaf_class(n, &self.operators),
             stiff: stiffs.map(|v| v.into_iter().any(|s| s)),
@@ -1680,7 +1737,7 @@ impl Planned {
             uniform_shapes,
             blocks_diagonal,
             cell_block_shapes,
-            block_vars,
+            block_size,
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
