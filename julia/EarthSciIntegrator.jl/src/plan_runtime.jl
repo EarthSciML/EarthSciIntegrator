@@ -1658,7 +1658,7 @@ function planned_operator(
     cellblock = nothing
     if entry["locality"]["class"] == "pointwise" && haskey(st, "block") && docjson !== nothing
         shapes = Dict{String, Vector{String}}(x => String.(declared_shape(docjson, x, name)) for x in keys(L.offset))
-        cellblock = (String.(get(st["block"], "cell_axes", Any[])), shapes)
+        cellblock = (collect(String, get(st["block"], "cell_axes", ())), shapes)
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.

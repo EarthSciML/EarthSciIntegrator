@@ -829,7 +829,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     end
     jac_indices = if impl !== nothing
         findall(in(impl), names)
-    elseif tab.family === :theta && iszero(theta)
+    elseif tab.family === :explicit_rk || (tab.family === :theta && iszero(theta))
         Int[]
     else
         eachindex(names)

@@ -30,11 +30,7 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn run_config(
-    case: &str,
-    model: &Value,
-    config: &Value,
-) -> (ForwardRun<f64>, Option<Vec<Vec<usize>>>, Value) {
+fn write_inputs(case: &str, model: &Value, config: &Value) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("cell_block_runtime")
         .join(case);
@@ -42,9 +38,18 @@ fn run_config(
     std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
     let input = dir.join("case.run.json");
     std::fs::write(&input, config.to_string()).unwrap();
+    input
+}
+
+fn run_config(
+    case: &str,
+    model: &Value,
+    config: &Value,
+) -> (ForwardRun<f64>, Option<Vec<Vec<usize>>>, Value) {
+    let input = write_inputs(case, model, config);
     let planned = plan(&input, &Options::default(), &AstDiffBands)
         .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
-    let out = dir.join("plan");
+    let out = input.with_file_name("plan");
     planned.write(&out).unwrap();
     let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
     let linsolve = lp.run_config.schedule["linsolve"].clone();
@@ -121,6 +126,35 @@ fn sparse_leaf_uses_scalar_unknowns_for_auto_selection() {
             assert_close(&run, &reference);
         }
     }
+}
+
+#[test]
+fn frozen_only_states_participate_in_cell_block_selection() {
+    let fx = fixture("cell_block_leaf");
+    let mut model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("rodas4.run.json"));
+    model["index_sets"]["bin"]["size"] = json!(15);
+    model["models"]["Cond"]["variables"]["k"]["default"] = json!(vec![5.0; 15]);
+    model["models"]["Cond"]["variables"]["K"]["default"] = json!(vec![1.0; 15]);
+    model["models"]["Frozen"] = json!({
+        "variables": {"q": {"type": "unknown", "shape": ["lev"], "default": 0.1}},
+        "equations": [{"lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": "q"}]
+    });
+    config["operators"]["extra"] = json!({"select": {"components": "Frozen"}});
+    config["schedule"]["frozen"] = json!(["extra"]);
+
+    let (_, blocks, chosen) = run_config("frozen-shared-axis", &model, &config);
+    assert_eq!(chosen, json!({"sparse_block_lu": {"refine": 0}}));
+    assert_eq!(blocks.unwrap()[0].len(), 17);
+
+    model["models"]["Frozen"]["variables"]["q"]["shape"] = json!([]);
+    let input = write_inputs("frozen-missing-axis", &model, &config);
+    let result = plan(&input, &Options::default(), &AstDiffBands);
+    assert!(matches!(
+        result,
+        Err(earthsci_integrator_planner::PlanError::Refused(refusal))
+            if refusal.code == "auto_strategy_unavailable"
+    ));
 }
 
 #[test]
