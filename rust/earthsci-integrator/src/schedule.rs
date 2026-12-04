@@ -1946,16 +1946,20 @@ pub struct MacroOut<T> {
     pub p: Option<Vec<f64>>,
 }
 
+fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("{macro_index}/{id}")
+    } else {
+        format!("{macro_index}/{id}#{occurrence}")
+    }
+}
+
 impl<'a, T: Scalar> Exec<'a, T> {
     fn path(&mut self, id: &str) -> String {
-        let o = self.occ.entry(id.to_string()).or_insert(0);
-        let p = if *o == 0 {
-            format!("{}/{}", self.macro_index, id)
-        } else {
-            format!("{}/{}#{}", self.macro_index, id, o)
-        };
-        *o += 1;
-        p
+        let occurrence = self.occ.entry(id.to_string()).or_insert(0);
+        let path = invocation_path(self.macro_index, id, *occurrence);
+        *occurrence += 1;
+        path
     }
 
     fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
@@ -2431,11 +2435,21 @@ impl<'a, T: Scalar> Exec<'a, T> {
                 let path = self.path(id);
                 let spec = &self.sched.limits[*limits];
                 let (mut a, mut n) = (t0, 0usize);
+                let replay_count = if *after > 0 {
+                    match self.recorded(&path)? {
+                        Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
+                        None => None,
+                        Some(_) => {
+                            return Err(Error::Run(format!(
+                                "replay: {path} is not a subcycle record"
+                            )))
+                        }
+                    }
+                } else {
+                    None
+                };
                 while a != t1 {
                     if *after > 0 {
-                        // D178: the leading solves at the substep's start,
-                        // then the limits on the state they leave; their
-                        // records carry the substep's Δ.
                         let SNode::Sequence {
                             children,
                             increments,
@@ -2446,6 +2460,29 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         };
                         let mut history = Vec::new();
                         let r0 = self.tape_out.len();
+                        let recorded_end = match replay_count {
+                            Some(count) if n >= count => {
+                                return Err(Error::Run(format!(
+                                    "replay: subcycle {path} ended early"
+                                )));
+                            }
+                            Some(count) if n + 1 == count => Some(t1),
+                            Some(_) => {
+                                // The next leading solve carries the exact boundary,
+                                // including when t + dt would round to another value.
+                                let id = children[0].id();
+                                let next = invocation_path(
+                                    self.macro_index,
+                                    id,
+                                    self.occ.get(id).copied().unwrap_or(0) + 1,
+                                );
+                                match self.recorded(&next)? {
+                                    Some(TapeRecord::Solve { t, .. }) if a < *t && *t < t1 => Some(*t),
+                                    _ => return Err(Error::Run(format!("replay: {next} is not a solve at the next substep boundary"))),
+                                }
+                            }
+                            None => None,
+                        };
                         self.exec_sequence(
                             children,
                             increments.as_ref(),
@@ -2453,15 +2490,22 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             &mut history,
                             u,
                             a,
-                            a,
+                            recorded_end.unwrap_or(a),
                         )?;
-                        let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
-                        let b = if isstop { t1 } else { a + h };
-                        for r in &mut self.tape_out[r0..] {
-                            if let TapeRecord::Solve { dt, .. } = r {
-                                *dt = b - a;
+                        let b = if let Some(b) = recorded_end {
+                            b
+                        } else {
+                            // Run the leading solves before the limits and stamp
+                            // their elapsed time once the substep is known.
+                            let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
+                            let b = if isstop { t1 } else { a + h };
+                            for r in &mut self.tape_out[r0..] {
+                                if let TapeRecord::Solve { dt, .. } = r {
+                                    *dt = b - a;
+                                }
                             }
-                        }
+                            b
+                        };
                         self.exec_sequence(
                             children,
                             increments.as_ref(),
@@ -2895,6 +2939,12 @@ impl<T: Scalar> RunSpec<T> {
                     .operators
                     .iter()
                     .flat_map(|o| o.forcing_refresh_times()),
+            )
+            .chain(
+                problem
+                    .limits
+                    .values()
+                    .flat_map(|l| l.forcing_refresh_times().iter().copied()),
             )
             .filter(|&x| x > tspan.0 && x <= tspan.1)
             .collect();

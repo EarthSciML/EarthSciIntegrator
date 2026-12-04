@@ -1522,34 +1522,8 @@ fn load_plan_from<T: Scalar>(
             progs.push((tp, path));
         }
         for (prog, path) in progs {
-            for slot in prog.forcing_slots() {
-                if slot.kind == SlotKind::ArrayParameter {
-                    continue;
-                }
-                let Some(f) = forcing.get(&slot.name) else {
-                    return Err(refuse(
-                        name,
-                        path,
-                        format!(
-                            "its forcing slot {} is not in the plan's forcing",
-                            slot.name
-                        ),
-                    ));
-                };
-                let want: Option<Vec<usize>> =
-                    f.shape.iter().map(|x| sizes.get(x).copied()).collect();
-                if want.as_ref() != Some(&slot.shape) {
-                    return Err(refuse(
-                        name,
-                        path,
-                        format!(
-                            "its forcing slot {} has the shape {:?}, the plan's forcing {:?}",
-                            slot.name, slot.shape, f.shape
-                        ),
-                    ));
-                }
-                slots.insert(slot.name.clone(), slot.clone());
-            }
+            register_forcing_slots(prog, &sizes, &forcing, &mut slots)
+                .map_err(|e| refuse(name, path, e))?;
         }
         match &model {
             None => {
@@ -1608,6 +1582,25 @@ fn load_plan_from<T: Scalar>(
             time_path,
             time_prog,
         });
+    }
+    let mut limit_programs = BTreeMap::new();
+    for ((name, kind), path) in &docs {
+        if kind != "limit" {
+            continue;
+        }
+        let (_, prog) = src
+            .build_program(path, tspan)
+            .map_err(|e| refuse(name, path, e))?;
+        if prog
+            .forcing_slots()
+            .iter()
+            .any(|slot| slot.kind != SlotKind::ArrayParameter)
+        {
+            let sizes = index_set_sizes(src, path).map_err(|e| refuse(name, path, e))?;
+            register_forcing_slots(&prog, &sizes, &forcing, &mut slots)
+                .map_err(|e| refuse(name, path, e))?;
+        }
+        limit_programs.insert(path.as_str(), prog);
     }
     let mut m = model.expect("at least one operator");
 
@@ -1751,7 +1744,7 @@ fn load_plan_from<T: Scalar>(
             let jp = docs.get(&(b.name.clone(), "frozen_jacobian".to_string()));
             let f = PlannedFrozen::load(
                 src, tspan, &b.name, entry, &m.dofs, &m.params, &forcing, &timeline, &info.dofs,
-                rp, jp,
+                rp, jp, None,
             )?;
             info.frozen = Some(crate::algebraic::Frozen(Arc::new(f)));
         }
@@ -2128,6 +2121,7 @@ fn load_plan_from<T: Scalar>(
             &[],
             path,
             None,
+            limit_programs.remove(path.as_str()),
         )?;
         if kind == "map" {
             let mut tdofs = Vec::new();
@@ -2287,6 +2281,39 @@ fn initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
+/// Add the program's data slots to the timeline, checking their planned shapes.
+fn register_forcing_slots(
+    prog: &RhsProgram,
+    sizes: &BTreeMap<String, usize>,
+    forcing: &BTreeMap<String, PlanForcing>,
+    slots: &mut BTreeMap<String, earthsci_ast::ForcingSlot>,
+) -> Result<(), String> {
+    for slot in prog.forcing_slots() {
+        if slot.kind == SlotKind::ArrayParameter {
+            continue;
+        }
+        let planned = forcing.get(&slot.name).ok_or_else(|| {
+            format!(
+                "its forcing slot {} is not in the plan's forcing",
+                slot.name
+            )
+        })?;
+        let want: Option<Vec<usize>> = planned
+            .shape
+            .iter()
+            .map(|x| sizes.get(x).copied())
+            .collect();
+        if want.as_ref() != Some(&slot.shape) {
+            return Err(format!(
+                "its forcing slot {} has the shape {:?}, the plan's forcing {:?}",
+                slot.name, slot.shape, planned.shape
+            ));
+        }
+        slots.insert(slot.name.clone(), slot.clone());
+    }
+    Ok(())
+}
+
 fn index_set_sizes(src: PlanFiles<'_>, rel: &str) -> Result<BTreeMap<String, usize>, String> {
     let doc = src.json(rel)?;
     Ok(doc["index_sets"]
@@ -2360,10 +2387,16 @@ impl PlannedFrozen {
         zdofs: &[usize],
         rpath: &str,
         jpath: Option<&String>,
+        residual: Option<RhsProgram>,
     ) -> Result<PlannedFrozen, Error> {
-        let (_, rprog) = src
-            .build_program(rpath, tspan)
-            .map_err(|e| refuse(name, rpath, e))?;
+        let rprog = match residual {
+            Some(program) => program,
+            None => {
+                src.build_program(rpath, tspan)
+                    .map_err(|e| refuse(name, rpath, e))?
+                    .1
+            }
+        };
         let lf = program_dofs(&rprog, |_| false);
         let mut tolf = vec![0usize; dofs.n];
         for (st, (start, ext)) in &dofs.states {
@@ -2592,6 +2625,21 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
 }
 
 impl crate::algebraic::FrozenEval for PlannedFrozen {
+    fn forcing_refresh_times(&self) -> &[f64] {
+        if self
+            .resid
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .any(|s| s.kind != SlotKind::ArrayParameter)
+        {
+            self.resid.timeline.refresh_times()
+        } else {
+            &[]
+        }
+    }
+
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         let uf = self.state(x);
         self.resid.eval(&uf, p, t, |du| {

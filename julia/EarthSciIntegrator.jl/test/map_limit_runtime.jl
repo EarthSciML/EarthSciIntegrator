@@ -147,10 +147,19 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         # toy_subcycle_limit (spec/toy-problems.md §1.14): zlim = 0.1/(z + 0.01),
         # its minimum over the cells, after the solve of z + z³ = c.
         z = [0.2367329038645632, 0.6823278038280195, 1.0]
-        function _run(case)
+        function _run(case; edit = nothing)
+            fixture = joinpath(PFIX, "toy_subcycle_limit")
+            rc = joinpath(fixture, "$case.run.json")
             out = mktempdir()
-            ML.write_plan(ML.plan(joinpath(PFIX, "toy_subcycle_limit", "$case.run.json")), out)
-            run, pp = ML.build_plan_run(out)
+            if edit !== nothing
+                config = JSON.parsefile(rc)
+                config["model"] = joinpath(fixture, config["model"])
+                edit(config)
+                rc = joinpath(out, "edited.run.json")
+                write(rc, JSON.json(config))
+            end
+            ML.write_plan(ML.plan(rc), joinpath(out, "plan"))
+            run, pp = ML.build_plan_run(joinpath(out, "plan"))
             ML.forward!(run)
             return run, pp
         end
@@ -165,6 +174,18 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
             ur, _, _ = ML.replay(run)
             @test ur == run.u
         end
+        run, pp = _run(
+            "after"; edit = rc -> begin
+                rc["time"] = Dict("start" => -1.0, "end" => 0.2)
+                rc["step"]["dt"] = 2.0
+                rc["schedule"]["limits"] = [Dict("max" => 2.0)]
+            end
+        )
+        @test run.retcode == "Success"
+        @test run.bounds == [-1.0, 0.2]
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
         run, pp = _run("before")
         @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
         @test all(abs.(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])] .- (1 .- z)) .< 1.0e-12)

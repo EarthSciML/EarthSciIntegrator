@@ -317,6 +317,53 @@ fn subcycle_expression_limit_after_solve() {
         let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
         assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
     }
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/toy_subcycle_limit");
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("map_limit_runtime/perturbed_after");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fx.join("after.run.json")).unwrap()).unwrap();
+    let model = fx.join(rc["model"].as_str().unwrap());
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model).unwrap()).unwrap();
+    let component = &mut doc["models"]["Box"];
+    component["operators"] = serde_json::json!({"limit_identity": {"params": ["v"], "body": "v"}});
+    component["variables"]["cap"] = serde_json::json!({"type": "unknown"});
+    component["equations"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "lhs": "cap", "rhs": {"op": "+", "args": ["x", 0.0]}
+        }));
+    let model = work.join("cap.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    rc["model"] = serde_json::json!(model);
+    rc["schedule"]["limits"] = serde_json::json!([{"name": "cap", "expr": {
+        "op": "apply_operator", "args": [], "name": "limit_identity", "bindings": {"v": "Box.cap"}
+    }}]);
+    let rcp = work.join("after.run.json");
+    std::fs::write(&rcp, rc.to_string()).unwrap();
+    let out = work.join("plan");
+    plan(&rcp, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let lp = load_plan::<f64>(&out).unwrap();
+    let x = lp.state_dofs["Box.x"].clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert_eq!(subs(&run), vec![1]);
+    let mut perturbed = spec.u0();
+    for i in &x {
+        // Re-evaluating the limit would halve the first substep.
+        perturbed[*i] = 0.5;
+    }
+    let replay = spec
+        .replay_frozen(&perturbed, &spec.problem.p, &run.tape)
+        .unwrap();
+    for (&i, z) in x.iter().zip(z) {
+        assert!((replay.outputs.last().unwrap().1[i] - 0.5 * (1.0 - z)).abs() < 1e-12);
+    }
+
     // Without after the first substep sees the warm start z = 0: zlim = 10,
     // so the maximum 1 s is the whole step.
     let (run, _) = run_fixture("toy_subcycle_limit", "before");

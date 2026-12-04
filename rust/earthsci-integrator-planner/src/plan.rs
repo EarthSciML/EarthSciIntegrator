@@ -470,6 +470,11 @@ fn plan_read(
     // are the ones pass 3 finds. The derived documents, probes included,
     // declare data-fed parameters by it (§6.3).
     info.set_used(terms.iter().map(|t| &t.names));
+    if !info.data_fed.is_empty() {
+        let root = schedule::tree(&rc, &info, &BTreeMap::new());
+        let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
+        info.used.extend(limit_forcing);
+    }
     // EarthSciAST has no data providers on wasm32, so there a model with
     // data-fed parameters cannot be planned (D149): refused here, with its
     // code, before any document is built.
@@ -1252,7 +1257,6 @@ fn plan_read(
     for (n, e) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
         let mut refs = BTreeSet::new();
         let _ = schedule::expr_shape(&e, &info, &BTreeSet::new(), &mut refs);
-        let refs: BTreeSet<String> = refs.into_iter().filter(|x| info.is_observed(x)).collect();
         let extra = vec![(
             crate::algebraic::frozen_state(1),
             json!({"type": "unknown", "default": 0.0}),

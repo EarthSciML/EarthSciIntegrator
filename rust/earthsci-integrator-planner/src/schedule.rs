@@ -315,7 +315,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_8(root)?;
     rule_9(root, cx)?;
     rule_12(root, cx)?;
-    forcing_refresh_hit(cx)?;
+    forcing_refresh_hit(root, cx)?;
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
@@ -1357,13 +1357,24 @@ fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
 /// spec/plan.md §7.3 (rule 17, D87): when some operator reads a data-fed
 /// parameter of `discrete` cadence, `step.hit` names `forcing_refresh`, so
 /// no step crosses a forcing epoch. Checked after rule 12.
-fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
-    let discrete = cx.ops.values().flat_map(|o| &o.forcing).find(|p| {
+fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
+    let is_discrete = |p: &String| {
         cx.info
             .data_fed
-            .get(*p)
+            .get(p)
             .is_some_and(|d| d.cadence == "discrete")
-    });
+    };
+    let discrete = cx
+        .ops
+        .values()
+        .flat_map(|o| &o.forcing)
+        .find(|p| is_discrete(p))
+        .cloned()
+        .or_else(|| {
+            limit_forcing(root, cx.rc, cx.info)
+                .into_iter()
+                .find(is_discrete)
+        });
     let Some(p) = discrete else {
         return Ok(());
     };
@@ -1378,7 +1389,7 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
         codes::FORCING_REFRESH_NOT_HIT,
         if hit.is_some() { "/step/hit" } else { "/step" },
         format!(
-            "an operator reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
+            "an operator or step limit reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
         ),
     ))
 }
@@ -2138,6 +2149,21 @@ fn limit_lists<'a>(root: &'a Node, rc: &'a RunConfig) -> Vec<(&'a Vec<Value>, St
     out
 }
 
+/// Data-fed parameters used by observed or expression step limits.
+pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut refs: BTreeSet<String> = observed_limits(root, rc).into_iter().collect();
+    for (_, expr) in expr_limits(root, rc) {
+        let mut expression_refs = BTreeSet::new();
+        if expr_shape(&expr, info, &BTreeSet::new(), &mut expression_refs).is_ok() {
+            refs.extend(expression_refs);
+        }
+    }
+    crate::derived::forcing_of(info, &refs)
+}
+
 /// Every expression limit, `(name, expr)`, in code-point order of name
 /// (§6.8, D178).
 pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
@@ -2216,10 +2242,10 @@ pub fn expr_shape(
         Value::String(s) => name(s, refs),
         Value::Object(o) => {
             let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
-            let args: Vec<&Value> = o
+            let args = o
                 .get("args")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().collect())
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             match op {
                 "index" => {
@@ -2259,7 +2285,12 @@ pub fn expr_shape(
                 )),
                 _ => {
                     let mut shape: Vec<String> = vec![];
-                    for a in &args {
+                    let bindings = o
+                        .get("bindings")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(Map::values);
+                    for a in args.iter().chain(bindings) {
                         let s = expr_shape(a, info, bound, refs)?;
                         if s.is_empty() {
                             continue;
@@ -2314,6 +2345,11 @@ pub fn expr_limit_rhs(e: &Value, info: &ModelInfo) -> Value {
                 if let Some(Value::Array(a)) = o.get("args") {
                     let a: Vec<Value> = a.iter().map(|x| at_cell(x, info, names)).collect();
                     o.insert("args".into(), Value::Array(a));
+                }
+                if let Some(Value::Object(bindings)) = o.get_mut("bindings") {
+                    for arg in bindings.values_mut() {
+                        *arg = at_cell(arg, info, names);
+                    }
                 }
                 Value::Object(o)
             }
