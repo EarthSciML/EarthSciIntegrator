@@ -275,11 +275,11 @@ mod tests {
         let mut xt = b;
         lu.solve(&mut x);
         lu.solve_t(&mut xt);
-        for i in 0..5 {
+        for (i, &rhs) in b.iter().enumerate() {
             let y: f64 = (0..5).map(|j| wd.get(i, j) * x[j]).sum();
             let yt: f64 = (0..5).map(|j| wd.get(j, i) * xt[j]).sum();
-            assert!((y - b[i]).abs() < 1e-12);
-            assert!((yt - b[i]).abs() < 1e-12);
+            assert!((y - rhs).abs() < 1e-12);
+            assert!((yt - rhs).abs() < 1e-12);
         }
         jac.clear();
         w.shifted_negation(&jac, 0.0);
