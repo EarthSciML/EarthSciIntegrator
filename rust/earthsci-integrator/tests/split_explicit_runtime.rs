@@ -716,6 +716,12 @@ fn refusals() {
     let mut v = node(4, "implicit", 0.1, false);
     v["split_explicit"]["alg"] = json!("RK3");
     assert!(try_run(v).contains("WRF_RK3"));
+    // D178: an `average` entry that no scalar operator averages (here,
+    // without a plan, none does) is refused, not ignored.
+    let mut v = node(4, "implicit", 0.1, false);
+    v["split_explicit"]["average"] = json!(["Dyn.ru_m"]);
+    let e = try_run(v);
+    assert!(e.contains("no scalar operator of the node averages"), "{e}");
 }
 
 #[test]
@@ -1772,6 +1778,15 @@ fn planned_lag_refusals() {
 /// `c_t = −k2 |Fu.uf| c`, with `Fu.uf = u` an observed. `T` is the node's
 /// scalar operator `sc`; `average` names `Fu.uf` (or what the caller gives).
 fn planned_scalar_case(dir: &std::path::Path, average: serde_json::Value) -> std::path::PathBuf {
+    planned_scalar_case_with(dir, average, json!("u"))
+}
+
+/// [`planned_scalar_case`] with `Fu.uf = uf`.
+fn planned_scalar_case_with(
+    dir: &std::path::Path,
+    average: serde_json::Value,
+    uf: serde_json::Value,
+) -> std::path::PathBuf {
     let input = planned_lag_case(
         dir,
         json!(["Fp.cc"]),
@@ -1786,7 +1801,7 @@ fn planned_scalar_case(dir: &std::path::Path, average: serde_json::Value) -> std
     model["models"]["Fu"]["equations"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"lhs": "uf", "rhs": "u"}));
+        .push(json!({"lhs": "uf", "rhs": uf}));
     model["models"]["T"] = json!({
         "variables": {"c": {"type": "unknown", "default": 1.5}},
         "equations": [{"lhs": {"op": "D", "args": ["c"], "wrt": "t"},
@@ -1815,12 +1830,16 @@ enum Flux {
     Predictor,
     /// The mean of `|u|` over the substep ends (the per-substep flux summed).
     MeanAbs,
+    /// [`Flux::SubstepMean`] with the flux sampled at the substep's end
+    /// state as it stands, its `c` still the step's start `c^n`.
+    StepStart,
 }
 
 /// The scheme of [`planned_scalar`] on the scalars: the undamped
 /// oscillator of [`lag_scheme`] with `c` advanced once per stage from the
-/// step's start, `c = c^n + dk (−k2 |ū| c*)`, at the stage predictor `c*`.
-fn scalar_scheme(f: Flux) -> [f64; 4] {
+/// step's start, `c = c^n + dk (−k2 |ū| c*)`, at the stage predictor `c*`,
+/// with the flux `uf = u (1 + kc c)`.
+fn scalar_scheme(f: Flux, kc: f64) -> [f64; 4] {
     let (w, c, k, g, a, b) = (3.0, 0.7, 0.4, 0.25, 0.3, 0.6);
     let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
     let k2 = 0.9;
@@ -1839,18 +1858,20 @@ fn scalar_scheme(f: Flux) -> [f64; 4] {
             let r = -k * qs + g * ps;
             let cs = cc(qs, ps);
             let (mut uu, mut pp) = (un, pn);
-            let (mut sum, mut sum_abs) = (0.0, 0.0);
+            let (mut sum, mut sum_abs, mut sum_n) = (0.0, 0.0, 0.0);
             for _ in 0..mk {
                 let pe = cs * pp;
                 uu += tau * (-w * pe);
                 pp = (pp + tau * (w * uu - (1.0 - th) * cs * pp)) / (1.0 + th * tau * cs);
-                sum += uu;
-                sum_abs += uu.abs();
+                sum += uu * (1.0 + kc * ts);
+                sum_abs += (uu * (1.0 + kc * ts)).abs();
+                sum_n += uu * (1.0 + kc * tn);
             }
             let flux = match f {
                 Flux::SubstepMean => (sum / mk as f64).abs(),
-                Flux::Predictor => us.abs(),
+                Flux::Predictor => (us * (1.0 + kc * ts)).abs(),
                 Flux::MeanAbs => sum_abs / mk as f64,
+                Flux::StepStart => (sum_n / mk as f64).abs(),
             };
             let rt = -k2 * flux * ts;
             us = uu;
@@ -1930,10 +1951,10 @@ fn planned_scalar_average() {
         "{}",
         pj["schedule"]
     );
-    let want = scalar_scheme(Flux::SubstepMean);
+    let want = scalar_scheme(Flux::SubstepMean, 0.0);
     let worst = worst_of4(&got, want);
-    let pred = scalar_scheme(Flux::Predictor);
-    let mabs = scalar_scheme(Flux::MeanAbs);
+    let pred = scalar_scheme(Flux::Predictor, 0.0);
+    let mabs = scalar_scheme(Flux::MeanAbs, 0.0);
     let (d_pred, d_abs) = ((pred[3] - want[3]).abs(), (mabs[3] - want[3]).abs());
     eprintln!("planned scalar: max rel diff {worst:e}; u at the predictor moves c by {d_pred:e}, the per-substep |u| by {d_abs:e}");
     assert!(worst <= 1e-12, "{worst:e}");
@@ -1944,56 +1965,127 @@ fn planned_scalar_average() {
     assert!((want[0] - undamped.0).abs() <= 1e-15);
 }
 
+/// D178: an averaged observed that reads a state no fast operator writes
+/// (here the tracer itself, `Fu.uf = u (1 + kc c)`) is sampled with that
+/// state at the stage's predictor, not at the step's start, where the
+/// substeps leave it: WRF's moist scalars stand at the predictor through
+/// the acoustic loop.
+#[test]
+fn planned_scalar_average_reads_the_predictor() {
+    let kc = 0.4;
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_scalar_predictor");
+    let uf = json!({"op": "*", "args": ["u",
+        {"op": "+", "args": [1.0, {"op": "*", "args": [kc, "T.c"]}]}]});
+    let input = planned_scalar_case_with(&dir, json!(["Fu.uf"]), uf);
+    let (pj, got) = run_planned(&input);
+    assert_eq!(
+        pj["operators"]["sc"]["averaged"],
+        json!(["Fu.uf"]),
+        "{}",
+        pj["operators"]
+    );
+    let want = scalar_scheme(Flux::SubstepMean, kc);
+    let worst = worst_of4(&got, want);
+    let stale = scalar_scheme(Flux::StepStart, kc);
+    let d_stale = (stale[3] - want[3]).abs();
+    eprintln!("planned scalar at the predictor: max rel diff {worst:e}; c at the step's start moves c by {d_stale:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_stale > 1e-6, "{d_stale:e}");
+}
+
 /// D178: `average` names an observed a scalar operator reads, not a state,
-/// nor one already held; a scalar operator is not also slow or fast.
+/// nor one already held, nor one whose definition reads a held one; a
+/// scalar operator is not also slow or fast, and writes no fast state.
 #[test]
 fn planned_scalar_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};
     let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for (tag, average, edit, ptr) in [
+    let null = serde_json::Value::Null;
+    // `Fu.uf = u Fp.pe`, `Fp.pe = Fp.cc p`: it reads the held `Fp.cc`.
+    let via_hold = json!({"op": "*", "args": ["u", "Fp.pe"]});
+    for (tag, average, uf, edit, ptr, msg) in [
         (
             "state",
             json!(["Fu.u"]),
+            json!("u"),
             "",
             "/schedule/split_explicit/average/0",
+            "not an observed",
         ),
         (
             "held",
             json!(["Fp.cc"]),
+            json!("u"),
             "",
             "/schedule/split_explicit/average/0",
+            "which hold also names",
+        ),
+        (
+            "reads_hold",
+            json!(["Fu.uf"]),
+            via_hold,
+            "",
+            "/schedule/split_explicit/average/0",
+            "whose definition reads Fp.cc, which hold names",
         ),
         (
             "unread",
             json!(["Fu.uf", "S.qq"]),
+            json!("u"),
             "",
             "/schedule/split_explicit/average/1",
+            "no scalar operator",
         ),
         (
             "slow",
-            serde_json::Value::Null,
+            null.clone(),
+            json!("u"),
             "slow",
             "/schedule/split_explicit/scalar",
+            "s is both scalar and slow",
         ),
         (
             "fast",
-            serde_json::Value::Null,
+            null.clone(),
+            json!("u"),
             "fast",
             "/schedule/split_explicit/scalar",
+            "fu is both scalar and fast",
+        ),
+        (
+            "writes_fast",
+            null.clone(),
+            json!("u"),
+            "writes_fast",
+            "/schedule/split_explicit/scalar",
+            "scalar operator sc writes Fu.u, which fast operator fu writes",
         ),
     ] {
         let dir = base.join(format!("split_scalar_refuse_{tag}"));
-        let input = planned_scalar_case(&dir, average);
-        if !edit.is_empty() {
-            let mut config: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
-            let node = &mut config["schedule"]["split_explicit"];
-            match edit {
-                "slow" => node["scalar"] = json!("s"),
-                _ => node["scalar"] = json!("fu"),
+        let input = planned_scalar_case_with(&dir, average, uf);
+        match edit {
+            "" => {}
+            "slow" | "fast" => {
+                let mut config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+                config["schedule"]["split_explicit"]["scalar"] =
+                    json!(if edit == "slow" { "s" } else { "fu" });
+                std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
             }
-            std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+            _ => {
+                // A coupling term of `T` on `Fu.u`: its owner is `T`, so the
+                // scalar operator `sc` writes `Fu.u`.
+                let model_path = dir.join("model.esm");
+                let mut model: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+                model["coupling"] = json!([{"type": "couple", "systems": ["T", "Fu"],
+                    "connector": {"equations": [{"from": "T.c", "to": "Fu.u",
+                        "transform": "additive",
+                        "expression": {"op": "*", "args": [-0.01, "T.c"]}}]}}]);
+                std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+            }
         }
         match plan(&input, &Options::default(), &AstDiffBands) {
             Ok(_) => panic!("{tag}: planned"),
@@ -2001,6 +2093,7 @@ fn planned_scalar_refusals() {
                 let s = format!("{e:?}");
                 assert!(s.contains("split_explicit_invalid"), "{tag}: {s}");
                 assert!(s.contains(ptr), "{tag}: {s}");
+                assert!(s.contains(msg), "{tag}: {s}");
             }
         }
     }

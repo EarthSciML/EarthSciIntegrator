@@ -1091,8 +1091,12 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn averages(&self) -> bool {
-        self.held.as_ref().is_some_and(|h| h.averaged)
+    fn averaged(&self) -> Vec<String> {
+        self.held
+            .as_ref()
+            .filter(|h| h.averaged)
+            .map(|h| h.names.clone())
+            .unwrap_or_default()
     }
     fn accumulate(&self, u: &[T], p: &[f64], t: f64) {
         let (Some(h), Some(sums)) = (&self.held, AverageScope::current()) else {

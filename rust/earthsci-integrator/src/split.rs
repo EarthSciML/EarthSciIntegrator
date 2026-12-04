@@ -137,7 +137,7 @@ impl<T: Scalar> SplitSpec<T> {
             .scalar
             .iter()
             .flat_map(|leaf| &leaf.ops)
-            .filter(|op| op.averages())
+            .filter(|op| !op.averaged().is_empty())
             .collect();
         let mut ystar = yn.clone();
         let mut r = vec![T::zero(); n];
@@ -239,11 +239,20 @@ impl<T: Scalar> SplitSpec<T> {
                         op.carry(&y, cx.p, tb);
                     }
                 }
-                // D178: the averaged inputs at the substep's end state.
+                // D178: the averaged inputs at the substep's end: the fast
+                // states as the substep left them, every other state at the
+                // stage's predictor (the slow-only and scalar states of `y`
+                // are still y^n; they are updated after the substeps). The
+                // planner refuses an averaged observed that reads a held,
+                // lagged or carried one, so nothing is held here.
                 if !averaging.is_empty() {
+                    let mut z = y.clone();
+                    for &j in &self.slow_only {
+                        z[j] = ystar[j];
+                    }
                     let _step = StepScope::enter(Some(span), None);
                     for op in &averaging {
-                        op.accumulate(&y, cx.p, tb);
+                        op.accumulate(&z, cx.p, tb);
                     }
                 }
             }

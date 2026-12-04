@@ -347,6 +347,26 @@ pub(crate) fn held_input_policies(
                         ));
                     }
                 }
+                // D178: an averaged observed is sampled at the end of each
+                // substep with nothing held, so its definition reads no
+                // `hold`, `lag` or `carry` entry (it would read that entry's
+                // current value, not the one the fast operators took).
+                for (o, at) in &average {
+                    let from = BTreeSet::from([o.clone()]);
+                    for (key, set) in [
+                        ("hold", &hold_set),
+                        ("lag", &lag_only),
+                        ("carry", &carry_only),
+                    ] {
+                        if let Some(r) = named_from(info, &defs, &from, set).first() {
+                            return Err(refuse(
+                                codes::SPLIT_EXPLICIT_INVALID,
+                                at,
+                                format!("average names {o}, whose definition reads {r}, which {key} names; an averaged observed is sampled at the end of each substep with nothing held (spec/run-config.md §4.11)"),
+                            ));
+                        }
+                    }
+                }
                 // The observeds a fast operator takes from an earlier
                 // substep: `lag`'s and `carry`'s.
                 let lag_set: BTreeSet<String> = lag_only.union(&carry_only).cloned().collect();
@@ -356,27 +376,11 @@ pub(crate) fn held_input_policies(
                 let scalar_at = ptr(&at, "scalar");
                 let mut used = BTreeSet::new();
                 let mut averaged_used = BTreeSet::new();
-                // D178: a scalar operator is neither slow nor fast (refused
-                // here, before two policies of one operator would be).
-                let split = crate::schedule::split_ops(n);
-                for (name, path) in split.iter().filter(|(_, p)| p.starts_with(&scalar_at)) {
-                    if let Some((_, other)) = split
-                        .iter()
-                        .find(|(o, p)| o == name && !p.starts_with(&scalar_at))
-                    {
-                        let part = if other.starts_with(&fast_at) {
-                            "fast"
-                        } else {
-                            "slow"
-                        };
-                        return Err(refuse(
-                            codes::SPLIT_EXPLICIT_INVALID,
-                            path,
-                            format!("{name} is both scalar and {part}; a scalar operator is evaluated once per stage after the substeps (spec/run-config.md §4.11)"),
-                        ));
-                    }
-                }
-                for (name, path) in split {
+                // An operator named in two parts of the node (slow and fast,
+                // or scalar and either) keeps its first part's policy here;
+                // check_split (schedule.rs) refuses it.
+                let mut pushed = BTreeSet::new();
+                for (name, path) in crate::schedule::split_ops(n) {
                     let Some((key, op)) = ops.get_key_value(&name) else {
                         continue;
                     };
@@ -400,7 +404,9 @@ pub(crate) fn held_input_policies(
                         policy.averaged = policy.held.clone();
                         averaged_used.extend(policy.held.iter().cloned());
                     }
-                    policies.push((key, policy));
+                    if pushed.insert(key) {
+                        policies.push((key, policy));
+                    }
                 }
                 if let Some((o, at)) = average.iter().find(|(o, _)| !averaged_used.contains(o)) {
                     return Err(refuse(

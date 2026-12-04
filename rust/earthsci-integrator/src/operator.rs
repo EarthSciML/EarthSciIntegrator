@@ -316,10 +316,10 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// held values, and keeps them for the step's next substep. A no-op
     /// without carried inputs.
     fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
-    /// Whether it is a `split_explicit` scalar operator with averaged inputs
-    /// (D178).
-    fn averages(&self) -> bool {
-        false
+    /// Its averaged inputs (D178), by qualified observed name, if it is a
+    /// `split_explicit` scalar operator that averages some; empty otherwise.
+    fn averaged(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Evaluates its averaged inputs (D178) at the model state `u`, the end
     /// of a `split_explicit` substep, and adds them to the stage's sums. A

@@ -275,7 +275,8 @@ pub struct SplitExplicitNode {
     /// The scalar operators (D178): evaluated once per stage, after the
     /// substeps, at the stage's predictor.
     pub scalar: Vec<String>,
-    /// The observeds `average` names (D178).
+    /// The observeds `average` names (D178). The runtime checks that they
+    /// are exactly the scalar operators' averaged inputs.
     pub average: Vec<String>,
 }
 
@@ -319,7 +320,8 @@ struct SplitBody {
     scalar: Option<OperatorRefs>,
     /// The observeds the scalar operators take at their mean over the
     /// stage's substeps (D178). The planner turns them into the operators'
-    /// averaged inputs; the runtime reads those from the plan.
+    /// averaged inputs; the runtime reads those from the plan and checks
+    /// that they are these.
     #[serde(default)]
     average: Vec<String>,
 }

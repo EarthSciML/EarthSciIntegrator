@@ -1366,6 +1366,23 @@ fn build_split<T: Scalar>(
             needs,
         )?)
     };
+    // D178: `average` is exactly what the scalar operators average (the
+    // planner turns each entry into a scalar operator's averaged inputs).
+    let averaged: std::collections::BTreeSet<String> = scalar
+        .iter()
+        .flat_map(|l| &l.ops)
+        .flat_map(|op| op.averaged())
+        .collect();
+    if let Some(o) = se.average.iter().find(|o| !averaged.contains(*o)) {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: average names {o:?}, which no scalar operator of the node averages; a scalar operator averages the average entries its terms read (spec/run-config.md §4.11)"
+        )));
+    }
+    if let Some(o) = averaged.iter().find(|o| !se.average.contains(*o)) {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: a scalar operator averages {o:?}, which the node's average does not name (spec/run-config.md §4.11)"
+        )));
+    }
     let mut slow_only: Vec<usize> = slow
         .dofs
         .iter()

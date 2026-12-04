@@ -807,7 +807,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
                 codes::SPLIT_EXPLICIT_INVALID,
                 p.clone(),
                 format!(
-                    "{o} is both scalar and {}",
+                    "{o} is both scalar and {}; a scalar operator is evaluated once per stage, after the substeps (spec/run-config.md §4.11)",
                     if slow.contains(o.as_str()) {
                         "slow"
                     } else {
