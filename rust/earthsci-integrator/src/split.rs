@@ -30,7 +30,7 @@
 //! `calc_coef_w` take the acoustic coefficients there, and are constants of
 //! every substep of the stage.
 
-use crate::forcing::{CarryScope, StageHoldScope, StepHolds, StepScope, StepSpan};
+use crate::forcing::{AverageScope, CarryScope, StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::leaf::{HeldFrozen, LeafCall, LeafSpec};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
@@ -44,8 +44,12 @@ pub struct SplitSpec<T: Scalar> {
     pub slow: LeafSpec<T>,
     /// One leaf per fast operator, in the order a substep advances them.
     pub fast: Vec<LeafSpec<T>>,
-    /// The model DOFs that the slow or frozen operators write and no fast
-    /// operator does, ascending.
+    /// The scalar operators (D178): evaluated once per stage after its
+    /// substeps, at the stage's predictor, with their averaged inputs at
+    /// their mean over the substeps; only their right-hand side is used.
+    pub scalar: Option<LeafSpec<T>>,
+    /// The model DOFs that the slow, frozen or scalar operators write and
+    /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
     /// `ns`, even.
     pub substeps: usize,
@@ -127,6 +131,14 @@ impl<T: Scalar> SplitSpec<T> {
         let lagged: Vec<_> = fast_ops.clone().filter(|op| op.lags()).collect();
         let carried: Vec<_> = fast_ops.clone().filter(|op| op.carries()).collect();
         let _carry = (!carried.is_empty()).then(CarryScope::enter);
+        // D178: the scalar operators whose averaged inputs the substeps
+        // sample.
+        let averaging: Vec<_> = self
+            .scalar
+            .iter()
+            .flat_map(|leaf| &leaf.ops)
+            .filter(|op| op.averages())
+            .collect();
         let mut ystar = yn.clone();
         let mut r = vec![T::zero(); n];
         for (dk, mk, tau, ck) in stages(delta, self.substeps) {
@@ -174,6 +186,7 @@ impl<T: Scalar> SplitSpec<T> {
                 scope
             });
             let holds = StageHoldScope::current();
+            let _average = (!averaging.is_empty()).then(AverageScope::enter);
             let mut y = yn.clone();
             for s in 0..mk {
                 let ta = t0 + s as f64 * tau;
@@ -224,6 +237,50 @@ impl<T: Scalar> SplitSpec<T> {
                     let _step = StepScope::enter(Some(span), holds.as_ref());
                     for op in &carried {
                         op.carry(&y, cx.p, tb);
+                    }
+                }
+                // D178: the averaged inputs at the substep's end state.
+                if !averaging.is_empty() {
+                    let _step = StepScope::enter(Some(span), None);
+                    for op in &averaging {
+                        op.accumulate(&y, cx.p, tb);
+                    }
+                }
+            }
+            // D178: the scalar operators, once per stage after its
+            // substeps, at the stage's predictor y*, with their averaged
+            // inputs at their mean over the substeps (WRF's rk_scalar_tend
+            // with the time-averaged mass fluxes ru_m, rv_m, ww_m).
+            if let Some(sc) = &self.scalar {
+                let avg = StepHolds::default();
+                if !averaging.is_empty() {
+                    let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&avg));
+                    for op in &averaging {
+                        op.average(mk);
+                    }
+                }
+                let _scope = StageHoldScope::enter(avg);
+                let b = sc.bound(&ystar);
+                b.set_step(tk, dk);
+                let x = sc.gather(&ystar);
+                let mut rs = vec![T::zero(); x.len()];
+                b.rhs(&mut rs, &x, cx.p, tk);
+                calls += 1;
+                for (i, &j) in sc.dofs.iter().enumerate() {
+                    r[j] += rs[i];
+                    if !r[j].is_finite() {
+                        let faults: String = sc
+                            .ops
+                            .iter()
+                            .filter_map(|op| {
+                                op.fault()
+                                    .map(|msg| format!("; operator {}: {msg}", op.name()))
+                            })
+                            .collect();
+                        return Err(Error::Run(format!(
+                            "split_explicit {}: nonfinite scalar tendency at DOF {j} in the stage from t = {tk}{faults}",
+                            self.id
+                        )));
                     }
                 }
             }

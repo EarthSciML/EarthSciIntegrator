@@ -272,6 +272,11 @@ pub struct SplitExplicitNode {
     pub lag: Vec<String>,
     /// The observeds `carry` names (D177).
     pub carry: Vec<String>,
+    /// The scalar operators (D178): evaluated once per stage, after the
+    /// substeps, at the stage's predictor.
+    pub scalar: Vec<String>,
+    /// The observeds `average` names (D178).
+    pub average: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +312,16 @@ struct SplitBody {
     /// previous substep (D177).
     #[serde(default)]
     carry: Vec<String>,
+    /// The operators evaluated once per stage after the substeps, at the
+    /// stage's predictor, with the `average` observeds at their substep
+    /// mean (D178).
+    #[serde(default)]
+    scalar: Option<OperatorRefs>,
+    /// The observeds the scalar operators take at their mean over the
+    /// stage's substeps (D178). The planner turns them into the operators'
+    /// averaged inputs; the runtime reads those from the plan.
+    #[serde(default)]
+    average: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -524,6 +539,8 @@ impl Node {
                     hold: b.hold,
                     lag: b.lag,
                     carry: b.carry,
+                    scalar: b.scalar.map(|s| s.names()).unwrap_or_default(),
+                    average: b.average,
                 })))
             }
             other => Err(Error::Unimplemented(format!(

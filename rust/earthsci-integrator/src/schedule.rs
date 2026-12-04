@@ -1330,12 +1330,51 @@ fn build_split<T: Scalar>(
         )?);
         fast_dofs.extend(writes);
     }
-    let slow_only = slow
+    // D178: the scalar operators, one leaf evaluated after each stage's
+    // substeps at the stage's predictor; they write no fast state.
+    let scalar = if se.scalar.is_empty() {
+        None
+    } else {
+        for name in &se.scalar {
+            if se.slow.contains(name) || se.fast.contains(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: operator {name:?} is both scalar and {}",
+                    if se.slow.contains(name) {
+                        "slow"
+                    } else {
+                        "fast"
+                    }
+                )));
+            }
+            let op = pb.operator(name).ok_or_else(|| {
+                Error::Config(format!(
+                    "split_explicit {id}: no operator named {name:?} in {}",
+                    pb.name
+                ))
+            })?;
+            if let Some(j) = op.writes().iter().find(|j| fast_dofs.contains(*j)) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: scalar operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
+                )));
+            }
+        }
+        let v = json!({"leaf": se.scalar, "alg": "ForwardEuler", "dt": "step"});
+        Some(build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.scalar"),
+            pb,
+            needs,
+        )?)
+    };
+    let mut slow_only: Vec<usize> = slow
         .dofs
         .iter()
+        .chain(scalar.iter().flat_map(|l| l.dofs.iter()))
         .copied()
         .filter(|j| !fast_dofs.contains(j))
         .collect();
+    slow_only.sort_unstable();
+    slow_only.dedup();
     // D176: the fast operators' held inputs are taken at each stage's
     // predictor.
     let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
@@ -1343,6 +1382,7 @@ fn build_split<T: Scalar>(
         id: id.to_string(),
         slow,
         fast,
+        scalar,
         slow_only,
         substeps: se.substeps,
         holds_any,
