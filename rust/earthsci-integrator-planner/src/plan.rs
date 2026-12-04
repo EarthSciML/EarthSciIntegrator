@@ -83,6 +83,10 @@ pub struct Planned {
     /// Its carried observeds (D177): its held observeds that the node's
     /// `carry` names, in code-point order.
     pub carried: BTreeMap<String, Vec<String>>,
+    /// A split_explicit node's scalar operator's averaged observeds (D178):
+    /// its held observeds, which the node's `average` names, in code-point
+    /// order.
+    pub averaged: BTreeMap<String, Vec<String>>,
     /// A picard operator's frozen Jacobian band list (§6.5), by operator.
     pub frozen_bands: BTreeMap<String, Vec<Value>>,
     /// An algebraic operator's parameter products' inputs and outputs
@@ -108,6 +112,7 @@ pub struct Planned {
     pub schedule: Node,
     /// §7.3.
     pub step: Value,
+    pub output: Option<crate::output::Output>,
     /// §7.4.
     pub partition: Value,
     /// §7.5.
@@ -569,6 +574,7 @@ fn plan_read(
         held,
         lagged,
         carried,
+        averaged,
     } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
@@ -1136,10 +1142,12 @@ fn plan_read(
     trace("inputs");
     let inputs = settings::inputs(&rc, &info);
 
+    let output = crate::output::resolve(&rc, &info, interval)?;
     let mut planned = Planned {
         held: held.clone(),
         lagged: lagged.clone(),
         carried: carried.clone(),
+        averaged: averaged.clone(),
         frozen_bands: std::mem::take(&mut frozen_bands),
         products: std::mem::take(&mut products),
         run_config: rc,
@@ -1154,6 +1162,7 @@ fn plan_read(
         structures,
         schedule: root,
         step,
+        output,
         partition,
         precision,
         checkpoint_schedule,
@@ -1581,6 +1590,11 @@ impl Planned {
         // D177: and those it takes from the end of the last substep.
         if let Some(c) = self.carried.get(name) {
             out.insert("carried".into(), json!(c));
+        }
+        // D178: the held observeds it takes at their mean over the stage's
+        // substeps.
+        if let Some(a) = self.averaged.get(name) {
+            out.insert("averaged".into(), json!(a));
         }
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
@@ -2066,6 +2080,9 @@ impl Planned {
         }
         out.insert("schedule".into(), self.resolved_schedule.clone());
         out.insert("step".into(), self.step.clone());
+        if let Some(output) = &self.output {
+            out.insert("output".into(), json!(output));
+        }
         out.insert("partition".into(), self.partition.clone());
         out.insert("precision".into(), self.precision.clone());
         if let Some(c) = &self.checkpoint_schedule {

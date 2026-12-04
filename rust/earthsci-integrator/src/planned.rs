@@ -17,8 +17,8 @@
 
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
-    plan_forcing, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData, PlanForcing,
-    StepScope,
+    plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
+    PlanForcing, StepScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
@@ -325,6 +325,9 @@ pub(crate) struct HeldState {
     initial: Vec<Vec<f64>>,
     /// A `split_explicit` fast operator's lagged observeds (D177).
     lag: Option<LagState>,
+    /// A `split_explicit` scalar operator's held observeds are all averaged
+    /// over the stage's substeps (D178).
+    averaged: bool,
 }
 
 /// The lagged observeds of a held operator (D177): its lagged-values
@@ -364,6 +367,7 @@ impl HeldState {
             slots,
             initial: Vec::new(),
             lag: None,
+            averaged: false,
         };
         state.initial = state
             .sample(u, p, t)
@@ -1143,6 +1147,70 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
+    fn averaged(&self) -> Vec<String> {
+        self.held
+            .as_ref()
+            .filter(|h| h.averaged)
+            .map(|h| h.names.clone())
+            .unwrap_or_default()
+    }
+    fn accumulate(&self, u: &[T], p: &[f64], t: f64) {
+        let (Some(h), Some(sums)) = (&self.held, AverageScope::current()) else {
+            return;
+        };
+        if !h.averaged {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        match h.sample(u, p, t) {
+            Ok(v) => {
+                let next: Vec<Vec<f64>> = match sums.get(id) {
+                    Some(prev) => prev
+                        .iter()
+                        .zip(v)
+                        .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x + y).collect())
+                        .collect(),
+                    None => v,
+                };
+                sums.set(id, Some(next.into()));
+            }
+            Err(e) => {
+                self.record("averaged-values", e);
+                let nan: Vec<Vec<f64>> = h
+                    .slots
+                    .iter()
+                    .map(|&(_, len)| vec![f64::NAN; len])
+                    .collect();
+                sums.set(id, Some(nan.into()));
+            }
+        }
+    }
+    fn average(&self, m: usize) {
+        let (Some(h), Some(sums), Some(holds)) =
+            (&self.held, AverageScope::current(), StepScope::holds())
+        else {
+            return;
+        };
+        if !h.averaged {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        let Some(sum) = sums.get(id) else {
+            self.record(
+                "averaged-values",
+                "its averaged inputs were not sampled at the end of any substep of the stage (D178)".into(),
+            );
+            holds.set(id, None);
+            return;
+        };
+        let mf = m as f64;
+        let mean: Vec<Vec<f64>> = sum
+            .iter()
+            .map(|v| v.iter().map(|x| x / mf).collect())
+            .collect();
+        holds.set(id, Some(mean.into()));
+        sums.set(id, None);
+    }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
             let current = match h.sample(u, p, t) {
@@ -1348,8 +1416,8 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                 }
                 let role = match k.as_str() {
                     // A split_explicit node's body holds its slow and fast
-                    // operators (D175).
-                    "leaf" | "coupled" | "slow" | "fast" => Some(Role::Term),
+                    // operators (D175), and its scalar ones (D178).
+                    "leaf" | "coupled" | "slow" | "fast" | "scalar" => Some(Role::Term),
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     _ => None,
@@ -1412,6 +1480,20 @@ fn load_plan_from<T: Scalar>(
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
     };
+    let output: Option<earthsci_integrator_planner::output::Output> = plan
+        .get("output")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan output: {e}"))))
+        .transpose()?;
+    if output.is_some() && !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require the native zarr-output feature".into(),
+        ));
+    }
+    if output.is_some() && matches!(src, PlanFiles::Memory(..)) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require loading from the filesystem".into(),
+        ));
+    }
     let schedule = Node::from_value(&plan["schedule"])?;
     let mut increment_params = BTreeSet::new();
     schedule.increment_parameters(&mut increment_params);
@@ -1452,6 +1534,7 @@ fn load_plan_from<T: Scalar>(
         u0: Vec<f64>,
         /// Each state's index sets (empty for a scalar).
         shapes: BTreeMap<String, Vec<String>>,
+        sizes: BTreeMap<String, usize>,
         /// The number of cells of the states' one shape, when they share
         /// one (§8.3).
         ncells: Option<usize>,
@@ -1643,6 +1726,7 @@ fn load_plan_from<T: Scalar>(
                     p,
                     u0,
                     shapes,
+                    sizes,
                     ncells,
                 });
             }
@@ -2048,6 +2132,18 @@ fn load_plan_from<T: Scalar>(
             };
             let lagged = names_of("lagged");
             let carried = names_of("carried");
+            // D178: a split_explicit scalar operator's averaged observeds,
+            // which are all of its held ones.
+            let averaged = names_of("averaged");
+            if !averaged.is_empty() {
+                if averaged != state.names {
+                    return Err(cfg(format!(
+                        "operator {name}: its averaged observeds {averaged:?} are not its held ones {:?} (D178)",
+                        state.names
+                    )));
+                }
+                state.averaged = true;
+            }
             if !lagged.is_empty() || !carried.is_empty() {
                 let lp = docs
                     .get(&(name.clone(), "lagged".to_string()))
@@ -2246,6 +2342,9 @@ fn load_plan_from<T: Scalar>(
             limits.insert(o.clone(), Arc::new(f));
         }
     }
+    if let Some(output) = &output {
+        crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
+    }
     let by_cell = m.shapes.values().all(|s| s.len() == 1 && s[0] == "cell");
     let problem = ToyProblem {
         name: plan["inputs"]["model"]["path"]
@@ -2279,6 +2378,12 @@ fn load_plan_from<T: Scalar>(
     });
     if !plan["step"].is_null() {
         rc["step"] = plan["step"].clone();
+    }
+    if let Some(output) = output {
+        if let Some(adjoint) = output.adjoint {
+            rc["adjoint"] = adjoint;
+        }
+        rc["output"] = plan["output"].clone();
     }
     let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {

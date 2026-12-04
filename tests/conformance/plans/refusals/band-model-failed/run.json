@@ -4,5 +4,6 @@
   "step": {
     "dt": 0.1
   },
-  "schedule": "auto"
+  "operators": {"rhs": {"select": {"components": ["K"]}}},
+  "schedule": {"leaf": "rhs", "alg": "Rosenbrock23"}
 }

@@ -386,6 +386,7 @@
           "properties": {
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
+            "scalar": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -415,6 +416,11 @@
               "uniqueItems": true
             },
             "carry": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "average": {
               "type": "array",
               "items": {"type": "string"},
               "uniqueItems": true
@@ -855,12 +861,15 @@
             "additionalProperties": false,
             "properties": {
               "path": {"type": "string", "minLength": 1},
+              "format": {"const": "zarr", "default": "zarr"},
+              "group": {"type": "string", "minLength": 1},
               "variables": {"type": "array", "items": {"$ref": "#/$defs/qualifiedName"}, "minItems": 1, "uniqueItems": true},
               "saveat": {"$ref": "#/$defs/duration"}
             }
           }
         },
         "saveat": {"$ref": "#/$defs/duration"},
+        "stream_only": {"type": "boolean", "default": false},
         "accumulators": {
           "description": "Time-integrated diagnostics the planner adds as states (D26): name ← observed to integrate.",
           "type": "object",

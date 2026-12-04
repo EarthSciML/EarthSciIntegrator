@@ -790,6 +790,46 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             }
         }
     }
+    // D178: a scalar operator is neither slow nor fast and writes no state a
+    // fast operator writes (it updates its states once per stage, after the
+    // substeps, as WRF's rk_update_scalar does).
+    let fast: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    for (o, p) in ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "scalar")))
+    {
+        if slow.contains(o.as_str()) || fast.contains(o.as_str()) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p.clone(),
+                format!(
+                    "{o} is both scalar and {}; a scalar operator is evaluated once per stage, after the substeps (spec/run-config.md §4.11)",
+                    if slow.contains(o.as_str()) {
+                        "slow"
+                    } else {
+                        "fast"
+                    }
+                ),
+            ));
+        }
+        if let Some(op) = cx.ops.get(o) {
+            if let Some(st) = op
+                .writes
+                .iter()
+                .find(|st| written.contains_key(st.as_str()))
+            {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    p.clone(),
+                    format!("scalar operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -827,7 +867,7 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        return names(b.get("slow")).then_some(RhsOnly);
+        return (names(b.get("slow")) || names(b.get("scalar"))).then_some(RhsOnly);
     }
     if let Some(children) = node
         .get("sequence")
@@ -848,14 +888,15 @@ impl JacobianUse {
 }
 
 /// The operators a `split_explicit` node advances (D175), with their
-/// pointers: `slow`, then `fast`, each a name or a list in written order.
+/// pointers: `slow`, then `fast`, then `scalar` (D178), each a name or a
+/// list in written order.
 pub fn split_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
         return out;
     };
     let body = n.key_ptr("split_explicit");
-    for part in ["slow", "fast"] {
+    for part in ["slow", "fast", "scalar"] {
         let at = ptr(&body, part);
         match b.get(part) {
             Some(Value::String(s)) => out.push((s.clone(), at)),
@@ -1176,7 +1217,7 @@ fn eps(x: f64) -> f64 {
 }
 
 /// `λ(a, b)` of spec/plan.md §7.3: `|a − b| ≤ 100 ε(max(|a|, |b|))`.
-fn lands(a: f64, b: f64) -> bool {
+pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * eps(a.abs().max(b.abs()))
 }
 
@@ -1209,10 +1250,10 @@ fn on_fixed_boundary(tau: f64, t0: f64, tf: f64, dt: f64) -> bool {
 /// excluded; the others are kept when they lie in `(t0, tf]` (D83, the
 /// "Fixed boundaries" landing rule of spec/run-config.md §5). So `m` 0.1 on
 /// `[0, 0.3]` gives 0.1, 0.2 and 0.3, not 0.30000000000000004.
-fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
+pub(crate) fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
     // One candidate either side of the quotients, filtered by the products.
     let first = (iv.start / m).floor() as i64;
-    let last = (iv.end / m).floor() as i64 + 1;
+    let last = ((iv.end / m).floor() as i64).saturating_add(1);
     (first..=last).filter_map(move |j| {
         let t = j as f64 * m;
         if lands(t, iv.end) {
@@ -1244,6 +1285,19 @@ fn root_lands_itself(root: &Node) -> bool {
 /// SPEC FINDING (§7.3): "the adjoint's key" for an observation time off the
 /// step is read as `/adjoint/functional/over`.
 fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
+    let sinks = cx.rc.at("/output/sinks").and_then(Value::as_array);
+    if let Some(sinks) = sinks {
+        let configured = sinks.iter().any(|s| s.get("saveat").is_some())
+            || (!sinks.is_empty() && cx.rc.at("/output/saveat").is_some());
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if configured && !hit.is_some_and(|h| h.iter().any(|v| v == "output")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "configured sink times require output in step.hit",
+            ));
+        }
+    }
     let Some(dt) = cx.rc.at("/step/dt") else {
         return Ok(());
     };
@@ -1273,6 +1327,33 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
                     "/adjoint/functional/over",
                     format!("the observation time {tau} s is not t0 plus a multiple of step.dt = {dt} s"),
                 ));
+            }
+        }
+    }
+    if let Some(sinks) = sinks.filter(|s| !s.is_empty()) {
+        let cadence = cx
+            .rc
+            .at("/output/saveat")
+            .map(|v| duration(v, "/output/saveat", cx.info))
+            .transpose()?;
+        let check = |d, at: &str| {
+            if let Some(t) = multiples(d, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+            {
+                return Err(refuse(
+                    codes::TSTOP_OFF_FIXED_STEP,
+                    at,
+                    format!("output time {t} s is off the fixed step {dt} s"),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(d) = cadence {
+            check(d, "/output/saveat")?;
+        }
+        for (i, sink) in sinks.iter().enumerate() {
+            if let Some(v) = sink.get("saveat") {
+                let at = format!("/output/sinks/{i}/saveat");
+                check(duration(v, &at, cx.info)?, &at)?;
             }
         }
     }
@@ -1817,13 +1898,16 @@ pub fn write(
             let at = n.key_ptr("split_explicit");
             let b = &n.value["split_explicit"];
             let mut body = Map::new();
-            for part in ["slow", "fast"] {
+            for part in ["slow", "fast", "scalar"] {
                 let names: Vec<Value> = split_ops(n)
                     .into_iter()
                     .filter(|(_, p)| p.starts_with(&ptr(&at, part)))
                     .map(|(o, _)| json!(o))
                     .collect();
-                body.insert(part.into(), Value::Array(names));
+                // D178: `scalar` only when the node has scalar operators.
+                if part != "scalar" || !names.is_empty() {
+                    body.insert(part.into(), Value::Array(names));
+                }
             }
             body.insert("alg".into(), b["alg"].clone());
             body.insert("substeps".into(), b["substeps"].clone());
@@ -1875,6 +1959,12 @@ pub fn write(
             }
             if let Some(c) = b.get("carry") {
                 body.insert("carry".into(), c.clone());
+            }
+            // D178: the observeds the scalar operators take at their mean
+            // over the stage's substeps (their plan entries list them as
+            // `averaged`).
+            if let Some(a) = b.get("average") {
+                body.insert("average".into(), a.clone());
             }
             out.insert("split_explicit".into(), Value::Object(body));
         }

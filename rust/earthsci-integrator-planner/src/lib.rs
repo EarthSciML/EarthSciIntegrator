@@ -38,6 +38,7 @@ pub mod model;
 pub mod numeric;
 pub mod operator_refs;
 pub mod operators;
+pub mod output;
 pub mod plan;
 pub mod runconfig;
 pub mod schedule;

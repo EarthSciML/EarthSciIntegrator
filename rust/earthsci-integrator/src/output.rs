@@ -1,0 +1,427 @@
+//! Planned output sampling and the optional native filesystem adapter.
+
+use crate::{Error, Scalar};
+use earthsci_integrator_planner::output::{check_destinations, node_name, valid_group, Output};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn lands(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 100.0 * earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()))
+}
+
+/// Assign each sink record to an existing stop when it lands within tolerance.
+pub(crate) fn merge_stops(
+    stops: &mut Vec<f64>,
+    output: &mut Output,
+    allow_interior: bool,
+) -> Result<(), Error> {
+    for sink in &mut output.sinks {
+        let mut previous = None;
+        for time in &mut sink.times {
+            let i = stops.partition_point(|&t| t < *time);
+            let nearby = &stops[i.saturating_sub(1)..(i + 1).min(stops.len())];
+            if let Some(&stop) = nearby
+                .iter()
+                .filter(|&&t| lands(t, *time))
+                .min_by(|&&a, &&b| (a - *time).abs().total_cmp(&(b - *time).abs()))
+            {
+                *time = stop;
+            } else if allow_interior {
+                stops.insert(i, *time);
+            } else {
+                return Err(Error::Config(format!(
+                    "sink {} group {:?}: t={time} cannot land on a fixed macro-step boundary",
+                    sink.path.display(),
+                    sink.group
+                )));
+            }
+            if previous.is_some_and(|p| p >= *time) {
+                return Err(Error::Config(format!(
+                    "sink {} group {:?}: successive records share a stop at t={time}",
+                    sink.path.display(),
+                    sink.group
+                )));
+            }
+            previous = Some(*time);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate(
+    output: &Output,
+    tspan: (f64, f64),
+    shapes: &BTreeMap<String, Vec<String>>,
+    lengths: &BTreeMap<String, usize>,
+) -> Result<(), Error> {
+    let bad = |msg: &str| Error::Config(format!("plan output: {msg}"));
+    let valid_times = |times: &[f64]| {
+        times.iter().all(|t| *t > tspan.0 && *t <= tspan.1) && times.windows(2).all(|w| w[0] < w[1])
+    };
+    if output.sinks.is_empty() || !valid_times(&output.times) {
+        return Err(bad("expected sinks and ascending in-window output times"));
+    }
+    for s in &output.sinks {
+        if !s.path.is_absolute()
+            || !valid_group(&s.group)
+            || !valid_times(&s.times)
+            || s.variables.is_empty()
+        {
+            return Err(bad(
+                "expected an absolute local path, a valid group, times and variables",
+            ));
+        }
+        if s.times.windows(2).any(|w| lands(w[0], w[1])) {
+            return Err(bad(
+                "successive sink times fall within the same landing tolerance",
+            ));
+        }
+        let mut nodes = BTreeSet::from(["time".to_string()]);
+        for (name, axis) in &s.axes {
+            if lengths.get(name) != Some(&axis.length)
+                || axis.length == 0
+                || axis.node != node_name(name)
+                || !nodes.insert(axis.node.clone())
+                || axis.values.as_ref().is_some_and(|v| v.len() != axis.length)
+            {
+                return Err(bad(&format!("invalid coordinate axis {name:?}")));
+            }
+        }
+        for (name, var) in &s.variables {
+            if shapes.get(name) != Some(&var.axes)
+                || var.axes.iter().any(|a| !s.axes.contains_key(a))
+                || var.node != node_name(name)
+                || !nodes.insert(var.node.clone())
+            {
+                return Err(bad(&format!("invalid Zarr state layout for {name:?}")));
+            }
+        }
+    }
+    check_destinations(&output.sinks).map_err(|e| bad(&e))
+}
+
+#[cfg(all(feature = "zarr-output", not(target_arch = "wasm32")))]
+mod filesystem {
+    use super::*;
+    use earthsci_integrator_planner::output::Sink;
+    use earthsciio::{
+        RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar, TimeMode, TypedArray,
+        WriteCoord, ZarrGroupStore, ZarrStreamWriter,
+    };
+    use ndarray::{ArrayViewD, IxDyn, ShapeBuilder};
+    use serde_json::{json, Map, Value};
+    use std::fs;
+    use std::ops::Range;
+    use std::sync::Arc;
+    use zarrs::filesystem::FilesystemStore;
+
+    enum Writer {
+        Root(ZarrStreamWriter<FilesystemStore>),
+        Group(ZarrStreamWriter<ZarrGroupStore<FilesystemStore>>),
+    }
+
+    impl Writer {
+        fn append(&mut self, t: f64, arrays: &RecordArrays<'_>) -> earthsciio::Result<()> {
+            match self {
+                Self::Root(w) => {
+                    w.write_record(t, arrays)?;
+                    w.flush()?;
+                }
+                Self::Group(w) => {
+                    w.write_record(t, arrays)?;
+                    w.flush()?;
+                }
+            }
+            Ok(())
+        }
+
+        fn close(self) -> earthsciio::Result<()> {
+            match self {
+                Self::Root(w) => {
+                    w.close(&[])?;
+                }
+                Self::Group(w) => {
+                    w.close(&[])?;
+                }
+            }
+            Ok(())
+        }
+    }
+    const CLAIM: &str = ".earthsci-integrator-writer";
+
+    struct Field {
+        node: String,
+        dofs: Range<usize>,
+        shape: Vec<usize>,
+    }
+
+    struct Stream<'a> {
+        sink: &'a Sink,
+        writer: Writer,
+        fields: Vec<Field>,
+        committed: usize,
+    }
+
+    pub(crate) struct Streams<'a> {
+        active: Vec<Stream<'a>>,
+    }
+
+    fn attrs(key: &str, name: &str) -> Map<String, Value> {
+        Map::from_iter([(key.to_string(), json!(name))])
+    }
+
+    fn schema(s: &Sink, time_units: &str) -> StreamSchema {
+        let time = "time".to_string();
+        let dims: Vec<_> = std::iter::once((time.clone(), 0))
+            .chain(s.axes.values().map(|a| (a.node.clone(), a.length)))
+            .collect();
+        let chunks: BTreeMap<_, _> = dims
+            .iter()
+            .map(|(n, l)| (n.clone(), (*l).clamp(1, 64)))
+            .collect();
+        let coords = std::iter::once(WriteCoord {
+            name: time.clone(),
+            values: vec![],
+            attrs: attrs("units", time_units),
+        })
+        .chain(s.axes.iter().filter_map(|(name, a)| {
+            let values = a.values.clone()?;
+            let mut attrs = a.attrs.clone();
+            attrs.insert("model_axis".into(), json!(name));
+            Some(WriteCoord {
+                name: a.node.clone(),
+                values,
+                attrs,
+            })
+        }))
+        .collect();
+        let vars = s
+            .variables
+            .iter()
+            .map(|(name, v)| {
+                let mut attrs = attrs("model_variable", name);
+                if let Some(units) = &v.units {
+                    attrs.insert("units".into(), json!(units));
+                }
+                StreamVar {
+                    name: v.node.clone(),
+                    dims: std::iter::once(time.clone())
+                        .chain(v.axes.iter().map(|a| s.axes[a].node.clone()))
+                        .collect(),
+                    dtype: StreamDType::F64,
+                    attrs,
+                }
+            })
+            .collect();
+        StreamSchema {
+            dims,
+            time_dim: time,
+            chunk_shape: chunks.clone(),
+            shard_shape: chunks,
+            coords,
+            vars,
+            statics: vec![],
+            time_mode: TimeMode::Append,
+            group_attrs: Map::new(),
+            profile: "diagnostic".to_string(),
+        }
+    }
+
+    fn describe(s: &Sink) -> String {
+        format!("{} group {:?}", s.path.display(), s.group)
+    }
+
+    fn failure(s: &Sink, time: f64, err: impl std::fmt::Display, prefix: &str) -> Error {
+        Error::Run(format!(
+            "Zarr output {} at t={time}: {err}; committed records [{prefix}]",
+            describe(s)
+        ))
+    }
+
+    fn preflight(s: &Sink) -> std::io::Result<()> {
+        let dest = s.destination();
+        for parent in dest.ancestors().take_while(|p| p.starts_with(&s.path)) {
+            let meta = parent.join("zarr.json");
+            match fs::read(&meta) {
+                Ok(bytes) => {
+                    let value: Value = serde_json::from_slice(&bytes)?;
+                    if value["node_type"] != "group" || value["zarr_format"] != 3 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("{} is not a Zarr v3 group", meta.display()),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for name in s.nodes().filter(|&n| n != "zarr.json").chain([CLAIM]) {
+            match fs::symlink_metadata(dest.join(name)) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("existing output stream or node {name:?}"),
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    impl<'a> Streams<'a> {
+        pub(crate) fn open(
+            output: Option<&'a Output>,
+            names: &[String],
+            time: f64,
+        ) -> Result<Self, Error> {
+            let mut active = vec![];
+            let Some(output) = output else {
+                return Ok(Self { active });
+            };
+            check_destinations(&output.sinks).map_err(Error::Config)?;
+            for s in &output.sinks {
+                preflight(s).map_err(|e| failure(s, time, e, ""))?;
+            }
+            for s in &output.sinks {
+                let dest = s.destination();
+                let open = || -> Result<Writer, Box<dyn std::error::Error>> {
+                    fs::create_dir_all(&dest)?;
+                    // Claim the stream before creating any writer metadata, including
+                    // the root group, whose writer can otherwise reopen it.
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(dest.join(CLAIM))?;
+                    let store = Arc::new(FilesystemStore::new(&s.path)?);
+                    let base = dest.to_string_lossy();
+                    let schema = schema(s, &output.time_units);
+                    if s.group.is_empty() {
+                        Ok(Writer::Root(ZarrStreamWriter::create(
+                            store,
+                            &base,
+                            schema,
+                            Role::Single,
+                            Region::default(),
+                        )?))
+                    } else {
+                        let group = ZarrGroupStore::create(store, &s.group)?;
+                        Ok(Writer::Group(ZarrStreamWriter::create(
+                            group,
+                            &base,
+                            schema,
+                            Role::Single,
+                            Region::default(),
+                        )?))
+                    }
+                };
+                let writer = open().map_err(|e| failure(s, time, e, ""))?;
+                let fields = s
+                    .variables
+                    .iter()
+                    .map(|(name, v)| {
+                        let start = names.partition_point(|n| n < name);
+                        let end = names.partition_point(|n| n <= name);
+                        Field {
+                            node: v.node.clone(),
+                            dofs: start..end,
+                            shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
+                        }
+                    })
+                    .collect();
+                active.push(Stream {
+                    sink: s,
+                    writer,
+                    fields,
+                    committed: 0,
+                });
+            }
+            Ok(Self { active })
+        }
+
+        fn prefix(&self) -> String {
+            self.active
+                .iter()
+                .map(|s| format!("{}: {}", describe(s.sink), s.committed))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        pub(crate) fn sample<T: Scalar>(&mut self, time: f64, u: &[T]) -> Result<(), Error> {
+            for i in 0..self.active.len() {
+                let s = &mut self.active[i];
+                if s.committed > 0
+                    && !s
+                        .sink
+                        .times
+                        .get(s.committed - 1)
+                        .is_some_and(|&t| time == t)
+                {
+                    continue;
+                }
+                let fields: Vec<Vec<f64>> = s
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let data: Vec<_> = u[f.dofs.clone()].iter().map(|&x| x.to_f64()).collect();
+                        ArrayViewD::from_shape(IxDyn(&f.shape).f(), &data)
+                            .expect("validated stream layout")
+                            .as_standard_layout()
+                            .iter()
+                            .copied()
+                            .collect()
+                    })
+                    .collect();
+                let arrays: RecordArrays<'_> = s
+                    .fields
+                    .iter()
+                    .zip(&fields)
+                    .map(|(field, data)| (field.node.clone(), TypedArray::F64(data)))
+                    .collect();
+                match s.writer.append(time, &arrays) {
+                    Ok(_) => s.committed += 1,
+                    Err(e) => return Err(failure(s.sink, time, e, &self.prefix())),
+                }
+            }
+            Ok(())
+        }
+
+        pub(crate) fn close(self, time: f64) -> Result<(), Error> {
+            let prefix = self.prefix();
+            for s in self.active {
+                if s.committed != s.sink.times.len() + 1 {
+                    return Err(failure(s.sink, time, "missed a scheduled record", &prefix));
+                }
+                s.writer
+                    .close()
+                    .map_err(|e| failure(s.sink, time, e, &prefix))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(feature = "zarr-output", not(target_arch = "wasm32")))]
+pub(crate) use filesystem::Streams;
+
+#[cfg(not(all(feature = "zarr-output", not(target_arch = "wasm32"))))]
+pub(crate) struct Streams;
+
+#[cfg(not(all(feature = "zarr-output", not(target_arch = "wasm32"))))]
+impl Streams {
+    pub(crate) fn open(output: Option<&Output>, _: &[String], _: f64) -> Result<Self, Error> {
+        if output.is_some() {
+            return Err(Error::Unimplemented(
+                "planned Zarr sinks require the native zarr-output feature".into(),
+            ));
+        }
+        Ok(Self)
+    }
+    pub(crate) fn sample<T: Scalar>(&mut self, _: f64, _: &[T]) -> Result<(), Error> {
+        Ok(())
+    }
+    pub(crate) fn close(self, _: f64) -> Result<(), Error> {
+        Ok(())
+    }
+}

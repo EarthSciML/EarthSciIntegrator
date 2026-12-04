@@ -676,12 +676,12 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "earthsci-ast"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc7756c5b70edb6cf968711643febf08e59e50ab805111aa45c7482abe9c36a1"
+checksum = "34b4e6fba0878bf49a695f632c2d93aaa145341df02c3ce355714d6e49e90132"
 dependencies = [
  "diffsol",
- "earthsciio 0.4.0",
+ "earthsciio",
  "faer",
  "getrandom 0.3.4",
  "indexmap",
@@ -704,9 +704,9 @@ dependencies = [
 
 [[package]]
 name = "earthsci-astdiff"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2aca956603809f0fdd5c4e5ed5073888515afc71ae26da00f00875a5a6329b0"
+checksum = "88353addf2a65626dbaabb790ea083662def0b58e22f5035d10bebfa80935837"
 dependencies = [
  "earthsci-ast",
  "indexmap",
@@ -722,11 +722,13 @@ dependencies = [
  "earthsci-astdiff",
  "earthsci-integrator-planner",
  "earthsci-integrator-solvers",
- "earthsciio 0.5.0",
+ "earthsciio",
  "ndarray",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
+ "zarrs",
 ]
 
 [[package]]
@@ -743,6 +745,7 @@ dependencies = [
  "indexmap",
  "jsonschema",
  "ndarray",
+ "serde",
  "serde_json",
  "sha2",
  "toml",
@@ -758,31 +761,6 @@ dependencies = [
 
 [[package]]
 name = "earthsciio"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea95cdf4074bd568d2757366c4851fd567f5f7e52066d289526bf46d8678625"
-dependencies = [
- "arrow-array",
- "arrow-schema",
- "csv",
- "fs2",
- "netcdf-reader 0.12.1",
- "parquet",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "shapefile",
- "tempfile",
- "tiff",
- "time",
- "zarrs",
- "zip",
- "zstd 0.14.3",
-]
-
-[[package]]
-name = "earthsciio"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2726749b654408fc4e998f919ca07498bc441667207f756ace7b9fcb4278dec5"
@@ -791,7 +769,7 @@ dependencies = [
  "arrow-schema",
  "csv",
  "fs2",
- "netcdf-reader 0.13.0",
+ "netcdf-reader",
  "parquet",
  "reqwest",
  "serde",
@@ -1508,38 +1486,10 @@ dependencies = [
 
 [[package]]
 name = "hdf5-core"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3d4ad873a5db535c052705e1b34070391157f4acc0ca50fcdc9c5923780112"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "hdf5-core"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8677f7e6cdd34853d824de6d4394395aff5f4d00e388e75b7366e08fefe91236"
 dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "hdf5-reader"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ac773e9e47f3765399b71525783c203c53844c83d52a73f3f313d0a040e413"
-dependencies = [
- "flate2",
- "hdf5-core 0.12.1",
- "libc",
- "lru 0.16.4",
- "lz4_flex 0.11.6",
- "memmap2",
- "ndarray",
- "parking_lot",
- "rayon",
- "smallvec",
  "thiserror 2.0.21",
 ]
 
@@ -1550,7 +1500,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a34ef20fa8f104da38fbc79438b31d18c790e5f65d7200021987f974d69e7462"
 dependencies = [
  "flate2",
- "hdf5-core 0.13.0",
+ "hdf5-core",
  "libc",
  "lru 0.19.2",
  "lz4_flex 0.14.0",
@@ -2062,15 +2012,6 @@ dependencies = [
 
 [[package]]
 name = "lz4_flex"
-version = "0.11.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "373f5eceeeab7925e0c1098212f2fbc4d416adec9d35051a6ab251e824c1854a"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
-name = "lz4_flex"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90071f8077f8e40adfc4b7fe9cd495ce316263f19e75c2211eeff3fdf475a3d9"
@@ -2331,15 +2272,6 @@ dependencies = [
 
 [[package]]
 name = "netcdf-core"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cad5b445e41178e133347ba40e701848971da4fada54d15bd5005c8f58a9558"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "netcdf-core"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0c8352e5715be57c27c37152188eed61fd9402c869b71a23d981e8e19685638"
@@ -2349,27 +2281,14 @@ dependencies = [
 
 [[package]]
 name = "netcdf-reader"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f1a196246124ca06303e9d11ed268f499852277899e52fb47cc74e08fdd11b"
-dependencies = [
- "hdf5-reader 0.12.1",
- "memmap2",
- "ndarray",
- "netcdf-core 0.12.1",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "netcdf-reader"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "511aa141b4ac02fc0c40ffe3282f296eaba60a73696f9b66abbe1f26bddc8e0d"
 dependencies = [
- "hdf5-reader 0.13.0",
+ "hdf5-reader",
  "memmap2",
  "ndarray",
- "netcdf-core 0.13.0",
+ "netcdf-core",
  "thiserror 2.0.21",
 ]
 

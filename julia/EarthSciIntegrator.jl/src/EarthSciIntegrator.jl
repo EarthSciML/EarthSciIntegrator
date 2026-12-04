@@ -40,6 +40,7 @@ import ForwardDiff
 # EarthSciAST's providers from an esm document (`providers_from_document`, its
 # EarthSciIO extension) are what a plan that reads data runs on
 # (spec/operator-interface.md §8.4.2).
+import Blosc
 import EarthSciIO
 # DiffEqCallbacks and SciMLBase are loaded so that EarthSciAST's data-refresh
 # extension (EarthSciASTDataRefreshExt) is active in every session: building a
@@ -101,6 +102,7 @@ include("schedule.jl")
 include("switching.jl")
 include("tape.jl")
 include("leaf.jl")
+include("output.jl")
 include("interpreter.jl")
 include("adjoint.jl")
 include("results.jl")
@@ -124,6 +126,7 @@ include("planner/evaluate.jl")
 include("planner/backend.jl")
 include("planner/sumcheck.jl")
 include("planner/time.jl")
+include("planner/output.jl")
 include("planner/schedule_plan.jl")
 include("planner/held.jl")
 include("planner/settings.jl")

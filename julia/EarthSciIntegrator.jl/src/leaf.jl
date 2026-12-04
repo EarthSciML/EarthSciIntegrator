@@ -150,11 +150,11 @@ sorted, ending with `tb` (spec/methods.md §10). `p` already has the `node` and
 """
 function leaf_forward(
         leaf::LeafNode, cs::ControllerState, u0::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}
+        path::String, Δmacro::Float64, stops::Vector{Float64}; sample = nothing
     )
     held = any(holds, leaf.ops.ops)
     function advance(workspace)
-        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace)
+        integrate() = _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample)
         return held ? with_held_inputs(integrate) : integrate()
     end
     m = leaf.method
@@ -164,7 +164,7 @@ function leaf_forward(
     return advance(nothing)
 end
 
-function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace)
+function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, workspace, sample)
     tab = leaf.tab
     adaptive = is_adaptive(leaf)
     cc = tab.controller
@@ -235,7 +235,9 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     while true
         # Record states at interior stops already reached.
         while istop < length(stops) && stops[istop] <= t
-            stops[istop] == t && push!(interior, (t, copy(u)))
+            if stops[istop] == t
+                sample === nothing ? push!(interior, (t, copy(u))) : sample(t, u)
+            end
             istop += 1
         end
         t >= tb && break
