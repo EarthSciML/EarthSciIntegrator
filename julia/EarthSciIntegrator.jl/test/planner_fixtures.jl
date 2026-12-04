@@ -611,6 +611,20 @@ const PLAN_FILES = String[]
             Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
     end
 
+    # D179: a cell_block leaf takes block_lu whatever its block size. With 17
+    # block variables (18 unknowns per cell block), more than the 16 above
+    # which a block_diagonal leaf takes sparse_block_lu, an omitted linsolve
+    # still resolves to block_lu.
+    @testset "a cell_block leaf of 17 block variables takes block_lu" begin
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "cell_block_wide", "rodas4.run.json"))
+        p = JSON.parse(EarthSciIntegrator.plan_json(d))
+        block = p["operators"]["cond"]["structure"]["block"]
+        @test length(block["vars"]) == 17
+        @test length(block["elements"]) == 18
+        @test p["schedule"]["linsolve"] == Dict("block_lu" => Dict("pivot" => true, "refine" => 0))
+        @test p["schedule"]["control"]["dt_scope"] == "global"
+    end
+
     # D152: a state the run config's `sampling_scale` names is sampled around
     # its scale; every other state keeps the default rule.
     @testset "sampling_scale" begin

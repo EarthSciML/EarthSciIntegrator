@@ -1,0 +1,27 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Rodas4 with linsolve omitted on a leaf of 17 block variables: the leaf's storage is cell_block, so the table's pointwise row gives block_lu whatever the block size (spec/plan.md \u00a75.5.3, D179), not sparse_block_lu; dt_scope stays global.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev"
+  },
+  "operators": {
+    "cond": {
+      "select": {
+        "components": "Cond"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "cond",
+    "alg": "Rodas4",
+    "control": {
+      "reltol": 1e-06,
+      "abstol": 1e-09
+    }
+  }
+}

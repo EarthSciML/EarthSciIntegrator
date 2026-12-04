@@ -1,0 +1,1081 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "cell_block_wide",
+    "description": "D179: cell_block_leaf's condensation (a gas g01 over lev onto particle masses r over lev x bin) with g01 converted along a chain of 15 more gases g02..g16 over lev at rate c. The leaf has 17 block variables and 18 unknowns per level, one 18 x 18 cell block per level; its states have mixed shapes, so its storage is cell_block and an omitted linsolve resolves to block_lu whatever the block size."
+  },
+  "index_sets": {
+    "lev": {
+      "kind": "interval",
+      "size": 3
+    },
+    "bin": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Cond": {
+      "variables": {
+        "r": {
+          "type": "unknown",
+          "shape": [
+            "lev",
+            "bin"
+          ],
+          "default": 0.1,
+          "description": "particle mass"
+        },
+        "g01": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 1.0,
+          "description": "gas 1"
+        },
+        "g02": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 2"
+        },
+        "g03": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 3"
+        },
+        "g04": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 4"
+        },
+        "g05": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 5"
+        },
+        "g06": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 6"
+        },
+        "g07": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 7"
+        },
+        "g08": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 8"
+        },
+        "g09": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 9"
+        },
+        "g10": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 10"
+        },
+        "g11": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 11"
+        },
+        "g12": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 12"
+        },
+        "g13": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 13"
+        },
+        "g14": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 14"
+        },
+        "g15": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 15"
+        },
+        "g16": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 0.0,
+          "description": "gas 16"
+        },
+        "k": {
+          "type": "parameter",
+          "shape": [
+            "bin"
+          ],
+          "default": [
+            5.0,
+            50.0
+          ],
+          "description": "condensation rate"
+        },
+        "K": {
+          "type": "parameter",
+          "shape": [
+            "bin"
+          ],
+          "default": [
+            1.0,
+            2.0
+          ],
+          "description": "equilibrium ratio"
+        },
+        "s": {
+          "type": "parameter",
+          "shape": [
+            "lev"
+          ],
+          "default": [
+            0.1,
+            0.5,
+            1.0
+          ],
+          "description": "gas source"
+        },
+        "c": {
+          "type": "parameter",
+          "default": 20.0,
+          "description": "conversion rate along the gas chain"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "r"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l",
+              "b"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              },
+              "b": {
+                "from": "bin"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "k",
+                    "b"
+                  ]
+                },
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g01",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "/",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "r",
+                            "l",
+                            "b"
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "K",
+                            "b"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "+",
+                  "args": [
+                    1,
+                    {
+                      "op": "index",
+                      "args": [
+                        "r",
+                        "l",
+                        "b"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g01"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "s",
+                    "l"
+                  ]
+                },
+                {
+                  "op": "faq",
+                  "args": [],
+                  "output_idx": [],
+                  "ranges": {
+                    "b": {
+                      "from": "bin"
+                    }
+                  },
+                  "expr": {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "index",
+                        "args": [
+                          "k",
+                          "b"
+                        ]
+                      },
+                      {
+                        "op": "-",
+                        "args": [
+                          {
+                            "op": "index",
+                            "args": [
+                              "g01",
+                              "l"
+                            ]
+                          },
+                          {
+                            "op": "/",
+                            "args": [
+                              {
+                                "op": "index",
+                                "args": [
+                                  "r",
+                                  "l",
+                                  "b"
+                                ]
+                              },
+                              {
+                                "op": "index",
+                                "args": [
+                                  "K",
+                                  "b"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "+",
+                        "args": [
+                          1,
+                          {
+                            "op": "index",
+                            "args": [
+                              "r",
+                              "l",
+                              "b"
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g02"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g01",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g02",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g03"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g02",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g03",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g04"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g03",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g04",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g05"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g04",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g05",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g06"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g05",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g06",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g07"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g06",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g07",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g08"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g07",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g08",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g09"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g08",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g09",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g10"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g09",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g10",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g11"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g10",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g11",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g12"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g11",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g12",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g13"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g12",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g13",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g14"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g13",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g14",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g15"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g14",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g15",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g16"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                "c",
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g15",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "g16",
+                        "l"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 10
+    }
+  }
+}

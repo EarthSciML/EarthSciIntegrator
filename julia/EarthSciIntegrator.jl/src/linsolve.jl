@@ -59,8 +59,8 @@ function parse_linsolve(x, s::Structure, id)
         isempty(opts) || throw(ConfigError("leaf $id: dense_lu takes no options"))
         return LinsolveSpec(:dense_lu, true)
     elseif kind == "block_lu"
-        s isa BlockDiagonalStructure ||
-            throw(ConfigError("leaf $id: linsolve block_lu needs a block_diagonal leaf (operator-interface.md §2); its operators' structure is dense"))
+        s isa Union{BlockDiagonalStructure, CellBlockStructure} ||
+            throw(ConfigError("leaf $id: linsolve block_lu needs a block_diagonal or cell_block leaf (operator-interface.md §4, §8.3); its operators' structure is dense"))
         for k in keys(opts)
             k in ("pivot", "refine") || throw(UnsupportedError("leaf $id: block_lu option '$k' is not implemented in this stage"))
         end
@@ -84,7 +84,7 @@ end
 
 """The Jacobian storage the leaf's linear solver owns (operator-interface.md §4)."""
 jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
-    ls.kind === :block_lu ? BlockJacobian{T}(s.ncells, s.n) :
+    ls.kind === :block_lu ? (s isa CellBlockStructure ? CellBlockJacobian{T}(s) : BlockJacobian{T}(s.ncells, s.n)) :
     ls.kind === :banded ? BandedJacobian{T}(s) : DenseJacobian{T}(N)
 
 _singular_pivot(x) = (v = primal(x); iszero(v) || isnan(v))
@@ -509,7 +509,142 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
     return x
 end
 
-issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU}) = F.ok
+# ---------------------------------------------------------------------------
+# Cell blocks (`block_lu` on `cell_block` storage, D179): `dense_lu`'s
+# arithmetic on each cell block's matrix in turn, with partial pivoting unless
+# `pivot` is false (spec/methods.md §4.2). The blocks' matrices lie in one
+# vector (`CellBlockStructure`); the factorization is done in place on it, and
+# the solves work on each block's entries of the right-hand side where they
+# lie, through the block's leaf DOFs, so neither gathers nor allocates per
+# block. With a forward workspace (rosenbrock.jl) the Jacobian, W and the row
+# exchanges reuse its vectors.
+
+"""Per-block LU factors of a `cell_block` W, in place in `F` (laid out as the storage); `perm[start[k] + i]` the row of block `k` swapped with its row `i`."""
+struct CellBlockLU{T}
+    s::CellBlockStructure
+    F::Vector{T}
+    perm::Vector{Int}
+    ok::Bool
+end
+
+function form_W(J::CellBlockJacobian, α, mass = nothing)
+    T = promote_type(eltype(J.data), typeof(α))
+    return form_W!(CellBlockJacobian{T}(J.s, Vector{T}(undef, length(J.data))), J, α, mass)
+end
+
+function form_W!(W::CellBlockJacobian, J::CellBlockJacobian, α, mass)
+    s = J.s
+    @inbounds for (k, b) in enumerate(s.blocks)
+        n, o = length(b), s.offset[k]
+        for j in 1:n, i in 1:n
+            A = J.data[o + (j - 1) * n + i]
+            W.data[o + (j - 1) * n + i] = i == j && (mass === nothing || !mass[b[i]]) ? α - A : -A
+        end
+    end
+    return W
+end
+
+lu_factor(W::CellBlockJacobian, pivot::Bool) = lu_factor!(W, pivot, Int[])
+function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) where {T}
+    s, a = W.s, W.data
+    resize!(perm, length(s.of))
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for k in 1:n
+            perm[p0 + k] = k
+        end
+        for k in 1:n
+            if pivot
+                p = k
+                best = abs(primal(a[at(k, k)]))
+                for i in (k + 1):n
+                    v = abs(primal(a[at(i, k)]))
+                    if v > best
+                        best, p = v, i
+                    end
+                end
+                perm[p0 + k] = p
+                if p != k
+                    for j in 1:n
+                        a[at(k, j)], a[at(p, j)] = a[at(p, j)], a[at(k, j)]
+                    end
+                end
+            end
+            piv = a[at(k, k)]
+            _singular_pivot(piv) && return CellBlockLU{T}(s, a, perm, false)
+            pinv = inv(piv)
+            for i in (k + 1):n
+                a[at(i, k)] = a[at(i, k)] * pinv
+            end
+            for j in (k + 1):n
+                akj = a[at(k, j)]
+                for i in (k + 1):n
+                    a[at(i, j)] = a[at(i, j)] - a[at(i, k)] * akj
+                end
+            end
+        end
+    end
+    return CellBlockLU{T}(s, a, perm, true)
+end
+
+function lu_solve(F::CellBlockLU, b::AbstractVector)
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+"""`W⁻¹ x` in place: `dense_lu`'s solve on each block's entries of `x`."""
+function lu_solve!(F::CellBlockLU, x::AbstractVector)
+    s, a = F.s, F.F
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for k in 1:n
+            p = F.perm[p0 + k]
+            p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
+        end
+        for j in 1:n, i in (j + 1):n
+            x[b[i]] = x[b[i]] - a[at(i, j)] * x[b[j]]
+        end
+        for j in n:-1:1
+            x[b[j]] = x[b[j]] / a[at(j, j)]
+            for i in 1:(j - 1)
+                x[b[i]] = x[b[i]] - a[at(i, j)] * x[b[j]]
+            end
+        end
+    end
+    return x
+end
+
+function lu_solve_transpose(F::CellBlockLU, b::AbstractVector)
+    T = promote_type(eltype(F.F), eltype(b))
+    return lu_solve_transpose!(F, copyto!(Vector{T}(undef, length(b)), b))
+end
+
+"""`W⁻ᵀ x` in place: `dense_lu`'s transposed solve on each block's entries of `x`."""
+function lu_solve_transpose!(F::CellBlockLU, x::AbstractVector)
+    s, a = F.s, F.F
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o, p0 = length(b), s.offset[blk], s.start[blk]
+        at(i, j) = o + (j - 1) * n + i
+        for j in 1:n
+            x[b[j]] = x[b[j]] / a[at(j, j)]
+            for i in (j + 1):n
+                x[b[i]] = x[b[i]] - a[at(j, i)] * x[b[j]]
+            end
+        end
+        for j in n:-1:2, i in 1:(j - 1)
+            x[b[i]] = x[b[i]] - a[at(j, i)] * x[b[j]]
+        end
+        for k in n:-1:1
+            p = F.perm[p0 + k]
+            p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
+        end
+    end
+    return x
+end
+
+issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU, CellBlockLU}) = F.ok
 
 """
     factor_W(J, α, ls) -> factors
@@ -517,4 +652,4 @@ issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU}) = F.ok
 Form `W = α I - J` from the Jacobian storage and factor it with the leaf's
 linear solver. Check `issuccess_lu` before solving.
 """
-factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)
+factor_W(J::Union{DenseJacobian, BlockJacobian, BandedJacobian, CellBlockJacobian}, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)

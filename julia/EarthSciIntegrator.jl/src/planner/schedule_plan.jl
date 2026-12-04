@@ -674,25 +674,62 @@ function leaf_class(ctx, n::SNode)
 end
 
 """
-Whether a leaf's Jacobian storage is `block_diagonal`
-(spec/operator-interface.md §8.3): a pointwise `leaf` (not `coupled`) whose
-operators all have `structure.block` and whose states are all of one shape.
+The `structure.block` of each of a leaf's operators, or `nothing` when one
+has none (only a test backend gives no structure; such an operator has no
+block, as one without `structure.block`).
 """
-function block_storage(ctx, n::SNode)
-    n.kind == "leaf" || return false
-    leaf_class(ctx, n) === :pointwise || return false
-    names = leaf_ops(n)
-    for o in names
+function leaf_blocks(ctx, n::SNode)
+    blocks = Any[]
+    for o in leaf_ops(n)
         op = get(ctx.ops, o, nothing)
-        op === nothing && return false
+        op === nothing && return nothing
         s = op.structure
-        # Only a test backend gives no structure; such an operator has no
-        # block, as one without `structure.block`.
-        (s === nothing || !haskey(s, "block")) && return false
+        (s === nothing || !haskey(s, "block")) && return nothing
+        push!(blocks, s["block"])
     end
-    written = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in names); init = String[])))
-    return length(unique([get(ctx.model.shapes, s, String[]) for s in written])) <= 1
+    return blocks
 end
+
+"""The leaf's state variables, the states its operators write, in code-point order."""
+leaf_written(ctx, n::SNode) = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n)); init = String[])))
+
+"""
+    block_storage_kind(ctx, n) -> Symbol or nothing
+
+The block storage a leaf's operators and states allow (spec/operator-interface.md
+§8.3), whatever its class and kind: `:block_diagonal` when every operator has
+a `structure.block` of class `block_diagonal` (one that names no cell axes)
+and the leaf's states are all of one shape; else `:cell_block` (D179) when
+every operator has a `structure.block`, those of class `cell_block` all name
+the same cell axes (and there is at least one), and each of the leaf's
+states holds every cell axis at exactly one dimension, with the same extents
+along them; else `nothing`.
+"""
+function block_storage_kind(ctx, n::SNode)
+    blocks = leaf_blocks(ctx, n)
+    blocks === nothing && return nothing
+    written = leaf_written(ctx, n)
+    named = unique([String.(b["cell_axes"]) for b in blocks if haskey(b, "cell_axes")])
+    if isempty(named)
+        return length(unique([get(ctx.model.shapes, s, String[]) for s in written])) <= 1 ? :block_diagonal : nothing
+    end
+    length(named) == 1 || return nothing
+    axes = only(named)
+    exts = Set{Vector{Int}}()
+    for x in written
+        sh = get(ctx.model.shapes, x, String[])
+        all(a -> count(==(a), sh) == 1, axes) || return nothing
+        push!(exts, [ctx.model.sizes[a] for a in axes])
+    end
+    return length(exts) <= 1 ? :cell_block : nothing
+end
+
+"""
+Whether a leaf's Jacobian storage is `block_diagonal`
+(spec/operator-interface.md §8.3): a pointwise `leaf` (not `coupled`) of
+[`block_storage_kind`](@ref) `:block_diagonal`.
+"""
+block_storage(ctx, n::SNode) = n.kind == "leaf" && leaf_class(ctx, n) === :pointwise && block_storage_kind(ctx, n) === :block_diagonal
 
 """Whether a leaf has a `bind_dt: "leaf"` parameter, its own or an operator's."""
 binds_leaf_step(ctx, n::SNode) = any(b -> b[2] == "leaf", leaf_bindings(n, ctx.ops))
@@ -891,31 +928,38 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
 end
 
 """
-    leaf_block_size(ctx, n, at) -> Int
+    leaf_pointwise_linsolve(ctx, n, at) -> Dict
 
-The number of variables in the union of the leaf's operators' `structure.block`
-variables (§5.5.3), when the leaf's Jacobian storage is `block_diagonal`:
-every operator has `structure.block`, and the leaf's state variables (the
-states its operators write, §5.5.3) are all arrays of one shape or all scalars. Otherwise `auto_strategy_unavailable`.
+The pointwise stiff row's `linsolve` (§5.5.3), when the leaf's Jacobian
+storage is `block_diagonal` or `cell_block` (D179): every operator has
+`structure.block`, and the leaf's state variables (the states its operators
+write, §5.5.3) are all arrays of one shape or all scalars, or each holds the
+cell axes the operators' cell blocks name. Otherwise
+`auto_strategy_unavailable`. `cell_block` storage takes `block_lu` whatever
+the size of its cell blocks: `sparse_block_lu`'s elimination plan is one
+operator's, while a cell block holds every unknown of the leaf in that cell,
+in leaf order. `block_diagonal` storage takes `block_lu` for a block of at
+most 16 variables (the union of the operators' `structure.block` variables),
+else `sparse_block_lu`.
 """
-function leaf_block_size(ctx, n::SNode, at)
+function leaf_pointwise_linsolve(ctx, n::SNode, at)
     vars = Set{String}()
     for o in leaf_ops(n)
         s = ctx.ops[o].structure
         s === nothing && throw(PlannerStageError("the block size of leaf $(n.id) needs operator $o's structure (EarthSciASTDiff)"))
         haskey(s, "block") || refuse(
             "auto_strategy_unavailable", at,
-            "operator $o has no structure.block, so leaf $(n.id) has no block_diagonal storage for block_lu"
+            "operator $o has no structure.block, so leaf $(n.id) has no block_diagonal or cell_block storage for block_lu"
         )
         union!(vars, String.(s["block"]["vars"]))
     end
-    written = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n)); init = String[])))
-    shapes = unique([get(ctx.model.shapes, s, String[]) for s in written])
-    length(shapes) == 1 || refuse(
+    kind = block_storage_kind(ctx, n)
+    kind === nothing && refuse(
         "auto_strategy_unavailable", at,
-        "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, so it has no block_diagonal storage for block_lu"
+        "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, nor all over its operators' cell axes, so it has no block_diagonal or cell_block storage for block_lu"
     )
-    return length(vars)
+    kind === :cell_block && return Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0))
+    return _pointwise_linsolve(length(vars))
 end
 
 _pointwise_linsolve(size::Int) = size <= 16 ? Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0)) :
@@ -964,9 +1008,10 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 # time-derivative documents (§6.7, D102).
                 alg = reltol >= 1.0e-3 ? "Rosenbrock23" : "Rodas4"
                 jac === nothing && (jac = "symbolic")
-                # The row needs block_diagonal storage even when linsolve is given.
-                bsize = leaf_block_size(ctx, n, at)
-                ls === nothing && (ls = _pointwise_linsolve(bsize))
+                # The row needs block_diagonal or cell_block storage even
+                # when linsolve is given.
+                row = leaf_pointwise_linsolve(ctx, n, at)
+                ls === nothing && (ls = row)
             else
                 alg = "Tsit5"
             end
@@ -1011,7 +1056,7 @@ function resolve_leaf(ctx, n::SNode, stiff)
     if formsJ
         jac === nothing && (jac = "symbolic")
         if ls === nothing
-            ls = cls === :pointwise ? _pointwise_linsolve(leaf_block_size(ctx, n, at)) :
+            ls = cls === :pointwise ? leaf_pointwise_linsolve(ctx, n, at) :
                 cls === :column ? Dict{String, Any}("banded" => Dict{String, Any}()) :
                 refuse(
                     "auto_strategy_unavailable", at,

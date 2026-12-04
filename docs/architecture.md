@@ -146,7 +146,7 @@ A `solve` node's `"method": {"picard": {"freeze": ["ssa.nuH"]}}` makes pass 4 tr
 
 | Operator structure | Default leaf |
 |---|---|
-| pointwise; stiff (from `reaction_systems`, `solver.stiffness: high`, or the Gershgorin bound × Δ ≫ 1) | Rosenbrock (`Rodas4`, or `Rosenbrock23` at loose tolerance); batched block LU (sparse-unrolled if n > 16); per-cell dt on lane pools (D17) |
+| pointwise; stiff (from `reaction_systems`, `solver.stiffness: high`, or the Gershgorin bound × Δ ≫ 1) | Rosenbrock (`Rodas4`, or `Rosenbrock23` at loose tolerance); batched block LU (sparse-unrolled if n > 16; a leaf of mixed shapes over shared cell axes factors its cell blocks dense, whatever their size, with a global dt, D179); per-cell dt on lane pools (D17) |
 | pointwise; non-stiff | SSPRK43 / Tsit5 |
 | column; Gershgorin × Δ ≫ 1 | SDIRK / ESDIRK with batched banded or block-tridiagonal solves |
 | stencil | SSPRK43; step limit = the Gershgorin bound (CFL-like); global dt per leaf |
@@ -310,7 +310,7 @@ W is kept structured and never assembled dense:
 
 | `linsolve` | Structure | Implementation |
 |---|---|---|
-| `block_lu` | per-cell n×n | Lane-SoA batched LU. Each LU operation is vectorized across all lanes of a shard. Pivoting is optional (reseact uses none). Starts from reseact's `blocksolve` algorithm (`rx_traced_integrator.jl:110-135`: SoA, dense, no pivot, untyped), typed over U10's `LaneBlocks` layout; EarthSciMLBase's `BlockDiagonal` LU (`blockdiagonal.jl:180-217`: AoS `(n,n,ncells)`, generic `T`, optional pivoting, GPU-tested) is the oracle. |
+| `block_lu` | per-cell n×n | Lane-SoA batched LU. Each LU operation is vectorized across all lanes of a shard. Pivoting is optional (reseact uses none). Starts from reseact's `blocksolve` algorithm (`rx_traced_integrator.jl:110-135`: SoA, dense, no pivot, untyped), typed over U10's `LaneBlocks` layout; EarthSciMLBase's `BlockDiagonal` LU (`blockdiagonal.jl:180-217`: AoS `(n,n,ncells)`, generic `T`, optional pivoting, GPU-tested) is the oracle. On a leaf whose states have mixed shapes over shared cell axes (`cell_block` storage, D179) it factors each cell block with `dense_lu`'s arithmetic, block after block. |
 | `sparse_block_lu` | per-cell sparse n×n | KPP-style unrolled elimination from EarthSciASTDiff's Markowitz plan (`factorization.jl:87-134` gives the ordering and fill pattern; nothing anywhere executes it). It executes as a short op tape over lanes in both languages (a generated function in Julia). New in both languages. |
 | `banded` / `block_tridiagonal` | per column | Batched Thomas / block-Thomas across the columns of a shard. |
 | `krylov` | global sparse | GMRES(m) and BiCGStab, distributed (D12). Julia: Krylov.jl (`gmres`, `fgmres`, `bicgstab`, with `M=`/`N=` `ldiv` preconditioners). Rust: faer's `bicgstab` with its `Precond` traits, plus an in-house GMRES(m). Preconditioners, in-house in both: block-Jacobi ILU(0); ASM (overlap 1, LU subdomains); column-block-Jacobi for 3-D implicit operators. |
