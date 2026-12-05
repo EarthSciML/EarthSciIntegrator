@@ -3126,6 +3126,46 @@ fn planned_frozen_first_refusals() {
     }
 }
 
+#[test]
+fn planned_frozen_first_refuses_an_operator_with_held_inputs_elsewhere() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_frozen_first_held");
+    let input = planned_frozen_first_case(&dir, "frozen_first");
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let split = rc["schedule"].take();
+    let leaf = json!({"leaf": "rel", "alg": "ForwardEuler", "dt": "step"});
+    rc["schedule"] = json!({"sequence": [&split, &leaf]});
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(&input, &Options::default(), &AstDiffBands).unwrap();
+
+    // The relaxation operator now reads B.f, owned by b and held in the
+    // regular leaf. The split node cannot reuse that held version of rel.
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["models"]["R"]["equations"][1]["rhs"]["args"][1] = json!("B.f");
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    for (split_index, sequence) in [[&split, &leaf], [&leaf, &split]].into_iter().enumerate() {
+        rc["schedule"]["sequence"] = json!(sequence);
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+        let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+            panic!("frozen_first cannot reuse an operator with held inputs");
+        };
+        let err = e.to_string();
+        let at = format!("/schedule/sequence/{split_index}/split_explicit/frozen_first/0");
+        assert!(
+            err.contains("split_explicit_invalid")
+                && err.contains(&at)
+                && err.contains("frozen_first operator rel has held inputs in another node"),
+            "{err}"
+        );
+    }
+}
+
 /// D186: the runtime refuses the same overlaps when handed a plan that
 /// bypasses the planner.
 #[test]

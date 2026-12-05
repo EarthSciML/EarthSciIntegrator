@@ -297,6 +297,8 @@ pub struct CheckContext<'a> {
     pub blocks: &'a BTreeSet<String>,
     /// The map operators' plan entries (§5.1.5, D132).
     pub maps: &'a BTreeMap<String, Value>,
+    /// The operators with held inputs anywhere in the schedule (§5.4.1).
+    pub held: &'a BTreeMap<String, Vec<String>>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
@@ -906,23 +908,34 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             ));
         }
         let other = if slow.contains(o.as_str()) {
-            "slow"
+            Some("slow")
         } else if fast.contains(o.as_str()) {
-            "fast"
+            Some("fast")
         } else if scalars.contains(o.as_str()) {
-            "scalar"
+            Some("scalar")
         } else if finishing.contains(o.as_str()) {
-            "finish_last"
+            Some("finish_last")
         } else if frozen.contains(&o) {
-            "frozen"
+            Some("frozen")
         } else {
-            continue;
+            None
         };
-        return Err(refuse(
-            codes::SPLIT_EXPLICIT_INVALID,
-            p,
-            format!("{o} is both frozen_first and {other} (spec/run-config.md §4.11)"),
-        ));
+        if let Some(other) = other {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("{o} is both frozen_first and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        // Each plan has one set of sampling policies per operator, even
+        // when an operator is used by more than one node.
+        if cx.held.contains_key(&o) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("frozen_first operator {o} has held inputs in another node (spec/run-config.md §4.11)"),
+            ));
+        }
     }
     for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
         if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
