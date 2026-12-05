@@ -969,16 +969,20 @@ impl PlannedOperator {
         }
     }
 
-    pub(crate) fn jac_over_column<T: Scalar>(
+    pub(crate) fn jac_column<T: Scalar>(
         &self,
         column: (&Arc<ColumnLayout>, &mut [T]),
-        dofs: &[usize],
+        leaf_dofs: Option<&[usize]>,
         u: &[T],
         p: &[f64],
         t: f64,
         cache: &mut Option<ColumnPoints>,
     ) {
-        let scatter = JacScatter::column(column.0, column.1, cache, || self.leaf_points(dofs));
+        let (layout, data) = column;
+        let scatter = match leaf_dofs {
+            Some(dofs) => JacScatter::column(layout, data, cache, || self.leaf_points(dofs)),
+            None => JacScatter::column(layout, data, cache, || self.points.iter().copied()),
+        };
         self.assemble(u, p, t, scatter);
     }
 

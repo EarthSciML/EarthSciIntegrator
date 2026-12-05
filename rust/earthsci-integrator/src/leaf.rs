@@ -2047,15 +2047,15 @@ impl<T: Scalar> Bound<'_, T> {
         self.in_model(u, xs, None, |uu, xm, _| g(uu, xm))
     }
 
-    /// `out = Σ_{k ∈ part} J_k(u)` in the leaf's matrix storage: the
-    /// operators' `jac` itself when the leaf advances the whole state, and
-    /// otherwise their `jac_over` its DOFs, which fills the leaf's storage
-    /// directly.
+    /// `out = Σ_{k ∈ part} J_k(u)` in the leaf's matrix storage. Planned
+    /// operators can cache column offsets. The fallback calls `jac` for
+    /// the whole state or `jac_over` for the leaf's DOFs.
     fn lift_jac(&self, part: Part, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let _scope = self.scope();
         out.clear();
         let leaf = self.leaf;
-        if !leaf.is_partial() {
+        let partial = leaf.is_partial();
+        if !partial && !matches!(out, MatrixStorage::Banded { .. }) {
             for op in leaf.part_ops(part) {
                 op.jac(out, u, p, t);
             }
@@ -2063,26 +2063,30 @@ impl<T: Scalar> Bound<'_, T> {
         }
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
-        put(&mut w.state, &leaf.dofs, u);
+        let model_u = if partial {
+            put(&mut w.state, &leaf.dofs, u);
+            w.state.as_slice()
+        } else {
+            u
+        };
+        let dofs = partial.then_some(leaf.dofs.as_slice());
         for (k, (op, sc)) in leaf.ops.iter().zip(&mut w.jac).enumerate() {
-            if leaf.in_part(k, part) {
-                if let MatrixStorage::Banded { layout, data } = out {
-                    if let Some(planned) = op
-                        .as_any()
-                        .and_then(|op| op.downcast_ref::<PlannedOperator>())
-                    {
-                        planned.jac_over_column(
-                            (layout, data),
-                            &leaf.dofs,
-                            &w.state,
-                            p,
-                            t,
-                            &mut sc.column,
-                        );
-                        continue;
-                    }
+            if !leaf.in_part(k, part) {
+                continue;
+            }
+            if let MatrixStorage::Banded { layout, data } = out {
+                if let Some(planned) = op
+                    .as_any()
+                    .and_then(|op| op.downcast_ref::<PlannedOperator>())
+                {
+                    planned.jac_column((layout, data), dofs, model_u, p, t, &mut sc.column);
+                    continue;
                 }
-                op.jac_over(out, &leaf.dofs, &w.state, p, t, &mut sc.indexed);
+            }
+            if let Some(dofs) = dofs {
+                op.jac_over(out, dofs, model_u, p, t, &mut sc.indexed);
+            } else {
+                op.jac(out, model_u, p, t);
             }
         }
     }
@@ -2312,5 +2316,40 @@ pub fn stop_rule(t: f64, h: f64, ts: f64) -> (f64, bool) {
         (h, false)
     } else {
         (h.min(d), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planned::load_plan;
+    use crate::schedule::RunSpec;
+    use std::path::Path;
+
+    #[test]
+    fn full_state_banded_jacobian_caches_column_offsets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_column_staggered/trbdf2.golden");
+        let plan = load_plan::<f64>(&dir).unwrap();
+        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let leaf = &spec.schedule.leaves[0];
+        assert!(!leaf.is_partial());
+        let layout = leaf.column_layout.as_ref().unwrap();
+        let u = spec.u0();
+        let p = &spec.problem.p;
+        let t = spec.tspan.0;
+
+        let bound = leaf.bound(&u);
+        bound.set_step(t, spec.macro_dt);
+        let mut cached = MatrixStorage::banded(layout.clone());
+        bound.jac(&mut cached, &u, p, t);
+        assert!(bound.w.borrow().as_ref().unwrap().jac[0].column.is_some());
+
+        let _scope = bound.scope();
+        let mut indexed = MatrixStorage::banded(layout.clone());
+        for op in &leaf.ops {
+            op.jac(&mut indexed, &u, p, t);
+        }
+        assert_eq!(cached.data(), indexed.data());
     }
 }
