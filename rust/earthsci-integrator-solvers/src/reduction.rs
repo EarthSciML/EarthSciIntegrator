@@ -27,6 +27,7 @@
 //! pivoted dense LU. A solve with weaker pivots also retries with dense LU
 //! if its substitutions overflow.
 
+use crate::linalg::lost_division;
 use crate::scalar::Scalar;
 use std::collections::{BTreeSet, HashMap};
 
@@ -374,13 +375,17 @@ impl BlockReduction {
         }
     }
 
-    pub(crate) fn solve_t<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
+    pub(crate) fn solve_t<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) -> bool {
+        let mut exact = true;
         let at = |i: usize, j: usize| self.slots[&(i * self.size() + j)] * lanes;
         for pivot in &self.order {
             let p = pivot.row;
             let diag = at(p, p);
             for c in 0..lanes {
-                b[p * lanes + c] = b[p * lanes + c] / a[diag + c];
+                let entry = b[p * lanes + c];
+                let result = entry / a[diag + c];
+                exact &= !lost_division(entry, result);
+                b[p * lanes + c] = result;
             }
             for &q in &pivot.next {
                 let pq = at(p, q);
@@ -400,6 +405,7 @@ impl BlockReduction {
                 }
             }
         }
+        exact
     }
 }
 

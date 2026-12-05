@@ -573,6 +573,11 @@ fn plan_read(
         let root = schedule::tree(&rc, &info, &BTreeMap::new());
         let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
         info.used.extend(limit_forcing);
+        // D193: and those a map operator's source observeds read, which no
+        // term reads when the map is their only reader (an initial state
+        // taken from the input file).
+        let map_forcing = schedule::map_forcing(&rc, &info);
+        info.used.extend(map_forcing);
     }
     // EarthSciAST has no data providers on wasm32, so there a model with
     // data-fed parameters cannot be planned (D149): refused here, with its
@@ -700,7 +705,8 @@ fn plan_read(
         let op = ops.get_mut(name).expect("held operators are operators");
         op.locality = locality::operator_locality(locs.iter(), &axes);
         let (_, reads) = operators::dof_sets(&hinfo, op.terms.iter().map(|&i| &terms[i]));
-        op.forcing = hinfo.forcing_among(&reads);
+        // Keep forcing from the original model: the held-values document
+        // still reads data through the definitions omitted from these reads.
         op.reads = reads;
         let mut all = vec![Vec::new(); terms.len()];
         for (&i, b) in op.terms.iter().zip(tb) {
@@ -907,6 +913,7 @@ fn plan_read(
             interval,
             blocks: &blocks,
             maps: &maps,
+            held: &held,
         },
     )?;
     // §5.9: each solving node's pairing, in tree order, then each algebraic

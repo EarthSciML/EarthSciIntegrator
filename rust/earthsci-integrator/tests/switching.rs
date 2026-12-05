@@ -80,7 +80,7 @@ fn run_with(
     .unwrap_or_else(|e| panic!("{case}/{alg}: run spec: {e}"));
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
     let fwd = spec
-        .forward(&u0, &p)
+        .forward_with_history(&u0, &p)
         .unwrap_or_else(|e| panic!("{case}/{alg}: forward: {e}"));
     let xs: Vec<(f64, Vec<f64>)> = fwd
         .outputs

@@ -139,6 +139,7 @@ include("planner/cache.jl")
 # plan's derived documents, run by the schedule interpreter above.
 include("forcing_runtime.jl")
 include("plan_runtime.jl")
+include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
 

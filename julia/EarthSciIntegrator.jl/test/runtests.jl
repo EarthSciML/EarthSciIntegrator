@@ -215,7 +215,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 ]
             ), "step" => Dict("dt" => 0.5)
         )
-        run = forward!(build_run(cfg; tspan = (0, 4)))
+        run = forward!(build_run(cfg; tspan = (0, 4)); history = true)
         lines = split(strip(EarthSciIntegrator.tape_string(run.tape)), '\n')
         @test length(lines) == 3 * 8
         @test JSON.parse(lines[1])["path"] == "0/root.0"
@@ -232,7 +232,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 ]
             ), "step" => Dict("dt" => 0.05)
         )
-        run = forward!(build_run(cfg; tspan = (0, 0.1)))
+        run = forward!(build_run(cfg; tspan = (0, 0.1)); history = true)
         paths = [r.path for r in run.tape.records]
         @test paths[1:9] == [
             "0/root.0.subcycle", "0/root.0.subcycle#1", "0/root.0", "0/root.1",
@@ -258,7 +258,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         )
         # A non-leaf root with an output at 0.3: accepted, the state reported at 0.3
         # exactly, and t_f not added to the list.
-        run = forward!(build_run(smap; tspan = (0, 1), saveat = [0.3]))
+        run = forward!(build_run(smap; tspan = (0, 1), saveat = [0.3]); history = true)
         @test run.retcode == "Success"
         @test run.output_times == [0.3]
         @test first.(run.outputs) == [0.0, 0.3]
@@ -311,7 +311,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "schedule" => Dict("sequence" => [Dict("leaf" => "source", "alg" => "RK4", "dt" => "step"), Dict("map" => "decay")]),
             "step" => Dict("dt" => 0.5)
         )
-        run = forward!(build_run(cfg; tspan = (0, 2), prob))
+        run = forward!(build_run(cfg; tspan = (0, 2), prob); history = true)
         @test run.retcode == "Success"
         @test run.u[2] === 7.0 && all(o -> o[2][2] === 7.0, run.outputs)
         @test replay(run)[1] == run.u
@@ -342,6 +342,51 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             ["root", "transport", "root.0.0", "root.0.0.subcycle", "root.0.1", "chem"]
     end
 
+    @testset "replay of history-free runs" begin
+        @testset "failed limited run" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+                "schedule" => Dict(
+                    "leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step",
+                    "domain" => Dict("nonnegative" => "all", "on_violation" => "reject")
+                ),
+                "step" => Dict("limits" => [Dict("max" => 0.25)])
+            )
+            run = forward!(build_run(cfg; tspan = (0, 1), p = [1.0, -1.0], u0 = [0.02]))
+            @test run.retcode == "DomainViolation"
+            @test run.accepted == 1
+            @test_throws ReplayMismatchError replay(run)
+
+            zero_span = forward!(build_run(cfg; tspan = (0, 0)))
+            @test zero_span.retcode == "Success"
+            @test replay(zero_span) == (zero_span.u0, zero_span.outputs[2:end], nothing)
+        end
+        @testset "external tape with an every node" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:source_decay_map",
+                "schedule" => Dict(
+                    "sequence" => [
+                        Dict("leaf" => "source", "alg" => "ForwardEuler", "dt" => "step"),
+                        Dict("every" => Dict("map" => "decay"), "period" => 1),
+                    ]
+                ),
+                "step" => Dict("dt" => 0.5)
+            )
+            recorded = forward!(build_run(cfg; tspan = (0, 2)); history = true)
+            run = forward!(build_run(cfg; tspan = (0, 2)))
+            @test isempty(run.every_at) && !isempty(run.every_last)
+            every_last = run.every_last
+            expected = (run.u, run.outputs[2:end], nothing)
+            @test replay(run; tape = recorded.tape) == expected
+            @test run.every_last === every_last
+
+            incomplete = deepcopy(recorded.tape)
+            delete!(incomplete.index, "macro:1")
+            @test_throws ReplayMismatchError replay(run; tape = incomplete)
+            @test run.every_last === every_last
+        end
+    end
+
     @testset "replay refuses a tape that does not fit the run" begin
         Mismatch = EarthSciIntegrator.ReplayMismatchError
         MacroRecord = EarthSciIntegrator.MacroRecord
@@ -352,7 +397,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 "domain" => Dict("nonnegative" => ["A"], "on_violation" => "clip")
             ), "step" => Dict("dt" => 0.05)
         )
-        run = forward!(build_run(clipcfg; tspan = (0, 0.1)))
+        run = forward!(build_run(clipcfg; tspan = (0, 0.1)); history = true)
         @test run.retcode == "Success"
         @test replay(run)[1] == run.u
         fresh() = read_tape(tape_string(run.tape))
@@ -371,7 +416,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = t)
         # Clips on a leaf that does not clip.
         noclip = deepcopy(clipcfg); delete!(noclip["schedule"], "domain")
-        r2 = forward!(build_run(noclip; tspan = (0, 0.1)))
+        r2 = forward!(build_run(noclip; tspan = (0, 0.1)); history = true)
         t = read_tape(tape_string(r2.tape)); push!(rec1(t).clips, 2 => [0])
         @test_throws Mismatch replay(r2; tape = t)
         # Macro steps: t and dt must be the run's boundaries, bitwise; the record must
@@ -395,7 +440,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = t)
         # A tape from a run with another step.dt.
         other = deepcopy(clipcfg); other["step"]["dt"] = 0.1
-        r3 = forward!(build_run(other; tspan = (0, 0.1)))
+        r3 = forward!(build_run(other; tspan = (0, 0.1)); history = true)
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
@@ -408,6 +453,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("leaf_state.jl")
     include("frozen_runtime.jl")
     include("held_runtime.jl")
+    include("split_explicit.jl")
     include("map_parameter_runtime.jl")
     include("step_increment_runtime.jl")
     include("implicit.jl")

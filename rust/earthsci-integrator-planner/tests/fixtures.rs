@@ -15,7 +15,7 @@ mod common;
 use common::{band_values_file, compare_band_values, conformance, HandBands};
 use earthsci_integrator_planner::astdiff::{AstDiffBands, FlatView};
 use earthsci_integrator_planner::numeric::{self, Dofs};
-use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned, Validate};
+use earthsci_integrator_planner::{jcs, plan, validation, Options, PlanError, Planned, Validate};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -68,6 +68,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_subcycle_limit", "after"),
     ("toy_subcycle_limit", "before"),
     ("toy_subcycle_limit", "scalar"),
+    ("toy_freeze_relax", "frozen"),
+    ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("box_state_scale", "state_scale"),
@@ -114,6 +116,7 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "together"),
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
+    ("held_lifted_observed", "split"),
     ("toy_column_staggered", "linearized"),
     ("cell_block_leaf", "linearized"),
     ("cell_block_leaf", "linearized_dense"),
@@ -123,6 +126,11 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "trbdf2_dense"),
     ("cell_block_wide", "rodas4"),
     ("cell_block_wide", "rodas4_dense"),
+    ("toy_column_mixed", "mixed"),
+    ("toy_column_mixed", "linearized"),
+    ("toy_column_mixed", "bordered"),
+    ("toy_column_mixed", "auto"),
+    ("toy_column_mixed", "single"),
     ("zero_side", "tsit5"),
     ("zero_side", "forward_euler"),
 ];
@@ -213,6 +221,103 @@ fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
     };
     plan(&run_config(fixture, case), &options, &AstDiffBands)
         .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+}
+
+fn plan_observed_shape_variant(
+    fixture: &str,
+    case: &str,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> Result<Planned, PlanError> {
+    let config_path = run_config(fixture, case);
+    let read = |path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut config = read(config_path.clone());
+    let mut model = read(
+        config_path
+            .parent()
+            .unwrap()
+            .join(config["model"].as_str().unwrap()),
+    );
+    edit(&mut model, &mut config);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("observed_shape_variants")
+        .join(fixture);
+    std::fs::create_dir_all(&dir).unwrap();
+    config["model"] = json!("model.esm");
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let path = dir.join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    plan(&path, &Options::default(), &AstDiffBands)
+}
+
+#[test]
+fn held_and_mapped_broadcast_observed_uses_named_axes() {
+    let p = plan_observed_shape_variant("held_lifted_observed", "split", |model, config| {
+        let eq = model["models"]["Mtc"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|eq| eq["lhs"] == "kg")
+            .unwrap();
+        eq["rhs"]["op"] = json!("broadcast");
+        eq["rhs"]["fn"] = json!("*");
+        config["operators"]["map_kg"] = json!({"map": {"Host.a": "Mtc.kg"}});
+        config["schedule"]["sequence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"map": "map_kg"}));
+    })
+    .unwrap();
+    let files = p.files().unwrap();
+    let read = |path| serde_json::from_slice::<Value>(&files[path]).unwrap();
+    let rhs = read("derived/transfer.rhs.esm");
+    let held = read("derived/transfer.held.esm");
+    let mapped = read("derived/map_kg.map.esm");
+    assert_eq!(
+        rhs["models"]["Mtc"]["variables"]["kg"]["shape"],
+        json!(["x", "y"])
+    );
+    for doc in [held, mapped] {
+        assert_eq!(
+            doc["models"]["FrozenEval"]["variables"]["frozen_1"]["shape"],
+            json!(["x", "y"])
+        );
+    }
+}
+
+#[test]
+fn l1_by_uses_inferred_axes_of_the_frozen_observed() {
+    let p = plan_observed_shape_variant("toy_picard_roots", "l1_by_face", |model, _| {
+        model["models"]["Picard"]["variables"]["nu"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shape");
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["method"]["converged"]["norm"],
+        json!({"l1_by": "face", "stride": 2, "count": 2})
+    );
+}
+
+#[test]
+fn relax_rejects_an_inferred_shape_that_differs_from_the_unknown() {
+    let result = plan_observed_shape_variant("box_relax_group", "grouped", |model, config| {
+        let salt = &mut model["models"]["Salt"];
+        salt["variables"]["cell_measure"] = json!({"type": "unknown"});
+        salt["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": "cell_measure",
+            "rhs": {
+                "op": "faq", "args": [], "output_idx": ["i"],
+                "ranges": {"i": {"from": "cell"}}, "expr": 1.0
+            }
+        }));
+        config["schedule"]["method"]["relax"]["measure"]["Salt.E"] = json!("Salt.cell_measure");
+    });
+    let Err(PlanError::Refused(refusal)) = result else {
+        panic!("expected a shape refusal");
+    };
+    assert_eq!(refusal.code, "solve_relax_invalid");
+    assert_eq!(refusal.pointer, "/schedule/method/relax/measure/Salt.E");
 }
 
 fn canon(v: &Value) -> String {
@@ -888,8 +993,10 @@ fn hand_bands_agree() {
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
-    // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179).
+    // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
+    // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums
+    // over bins (D179), and none for `held_lifted_observed`'s sum over
+    // sections (D187).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -898,8 +1005,10 @@ fn hand_bands_agree() {
                 | "argument_bands"
                 | "toy_column_imex"
                 | "toy_column_staggered"
+                | "toy_column_mixed"
                 | "cell_block_leaf"
                 | "cell_block_wide"
+                | "held_lifted_observed"
         )
     }) {
         let ours = planned(fixture, case);
@@ -1500,7 +1609,7 @@ fn toy_column_staggered() {
         same(&o["locality"], &json!({"class": "column"}), "locality");
         same(
             &o["structure"]["column"],
-            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1}),
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1, "other": ["soil"]}),
             "column",
         );
         same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
@@ -1510,6 +1619,36 @@ fn toy_column_staggered() {
             "phys writes",
         );
     }
+}
+
+/// A column operator lists the model's other axes (D191), which a banded
+/// leaf's columns keep inside a level or in a border; with no horizontal
+/// axis, `x` is one. A stiff leaf of column operators resolves an omitted
+/// `linsolve` to `banded` whatever its states' shapes.
+#[test]
+fn toy_column_mixed() {
+    for (case, other) in [
+        ("mixed", json!(["bin", "comp", "soil"])),
+        ("bordered", json!(["bin", "comp", "soil"])),
+        ("single", json!(["bin", "comp", "soil", "x"])),
+    ] {
+        let p = planned("toy_column_mixed", case);
+        for (name, kl) in [("mix", 1), ("land", 0)] {
+            let o = p.operator_json(name);
+            same(&o["locality"], &json!({"class": "column"}), "locality");
+            same(
+                &o["structure"]["column"],
+                &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": kl, "ku": kl, "other": other}),
+                "column",
+            );
+        }
+    }
+    let p = planned("toy_column_mixed", "auto");
+    same(
+        &p.resolved_schedule["linsolve"],
+        &json!({"banded": {}}),
+        "linsolve",
+    );
 }
 
 /// A pointwise leaf over states of mixed shapes whose operator has a

@@ -25,6 +25,7 @@ mutable struct PlanContext
     # some, and the model as each such operator sees it ([`with_held`](@ref)).
     held::Dict{String, Vector{String}}
     held_models::Dict{String, PlanModel}
+    split_samples::Dict{String, Dict{String, Vector{String}}}
 end
 
 """The model as operator `name` sees it: with its held observeds as states (§5.4.1), or the model itself."""
@@ -43,7 +44,7 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     time = resolve_time(m, inp.config; tspan)
     return PlanContext(
         inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
-        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}()
+        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}()
     )
 end
 
@@ -84,7 +85,6 @@ backend), is a [`PlannerStageError`](@ref). Write the result with
 """
 function plan(config_path::AbstractString; tspan = nothing, validate::Union{Nothing, AbstractString} = nothing, backend::PlanBackend = DiffBackend())
     validate === nothing || (validate = check_validate(validate))
-    backend isa DiffBackend && validate !== nothing && (backend.validate = validate)
     inp = read_inputs(config_path)                       # §4 steps 1–5
     check_scope(inp.flat, inp.file)                      # step 6
     check_reserved_names(inp.file)                       # step 7
@@ -95,6 +95,7 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     ctx.terms = build_terms(m; inline = String[String(x) for x in get(config, "inline", String[])])  # D144
     mark_used_forcing!(m, ctx.terms)                     # §4.1
     union!(m.used_forcing, limit_forcing(m, config))
+    union!(m.used_forcing, map_forcing(m, config))        # D193
     term_localities!(ctx, ctx.terms)
     ctx.maps = map_operators(m, config)                  # §5.1.5, before selection's refusals
     ctx.ops = select_operators(m, ctx.terms, config)
@@ -147,7 +148,11 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     end
     # §6: derived documents (§6.7's time-derivative documents for the
     # operators Rosenbrock leaves advance), then §8 validation.
-    derived = derived_and_validation(backend, ctx, schedule)
+    derived = if backend isa DiffBackend && validate !== nothing
+        derived_and_validation(backend, ctx, schedule; validate)
+    else
+        derived_and_validation(backend, ctx, schedule)
+    end
     return PlanDraft(ctx, stiff, schedule, step, output, partition, precision, derived)
 end
 
@@ -244,6 +249,11 @@ function check_reserved_names(file::EarthSciAST.EsmFile)
     return
 end
 
+function operator_forcing_reads(m, op, held)
+    names = held === nothing ? op.reads : union(op.reads, observed_closure(m, held))
+    return forcing_among(m, names)
+end
+
 """The plan's object for an operator (§3, §5)."""
 function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     op.structure === nothing && throw(PlannerStageError("operator $(op.name)'s structure (§5.4) needs EarthSciASTDiff"))
@@ -272,7 +282,7 @@ function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     )
     # §5.4.1 (D165): the held observeds, in order.
     held === nothing || (d["held"] = Any[held...])
-    f = forcing_among(m, op.reads)
+    f = operator_forcing_reads(m, op, held)
     isempty(f) || (d["forcing"] = f)               # §5.3
     return d
 end
@@ -314,6 +324,9 @@ function plan_dict(d::PlanDraft)
         "derived" => derived,
         "validation" => validation
     )
+    for (name, samples) in ctx.split_samples
+        merge!(out["operators"][name], samples)
+    end
     # §6.5: a picard operator's frozen Jacobian band list.
     if ctx.backend isa DiffBackend
         for (n, fb) in ctx.backend.frozen_bands

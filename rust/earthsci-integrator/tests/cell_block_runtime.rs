@@ -60,7 +60,7 @@ fn run_config(
         .as_ref()
         .map(|l| l.blocks().to_vec());
     let run = spec
-        .forward(&spec.u0(), &spec.problem.p)
+        .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
     (run, blocks, linsolve)
 }

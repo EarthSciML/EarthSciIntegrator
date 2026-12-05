@@ -78,11 +78,15 @@ using LinearAlgebra: I
             @test lu_solve(F, b) ≈ W \ b rtol = 1.0e-12
             @test lu_solve_transpose(F, b) ≈ W' \ b rtol = 1.0e-12
         end
-        # Julia's generic_lufact! with RowMaximum gives the same factors bitwise
-        # (LAPACK's blocked getrf, which `lu` calls for Float64, does not).
+        # Julia's generic_lufact! with RowMaximum on the row-equilibrated
+        # matrix (D194) gives the same factors bitwise (LAPACK's blocked
+        # getrf, which `lu` calls for Float64, does not). The row scales are
+        # powers of two that put each row's largest magnitude in [1, 2).
         W = form_W(DenseJacobian(copy(A)), α)
         F = lu_factor(copy(W), true)
-        G = LinearAlgebra.generic_lufact!(copy(W), LinearAlgebra.RowMaximum())
+        @test all(i -> 1 <= maximum(abs, F.rs[i] .* W[i, :]) < 2, 1:N)
+        @test all(r -> r == exp2(round(log2(r))), F.rs)
+        G = LinearAlgebra.generic_lufact!(F.rs .* W, LinearAlgebra.RowMaximum())
         @test F.F == G.factors
         @test F.perm == G.ipiv
         # A zero pivot makes W singular.
@@ -93,6 +97,119 @@ using LinearAlgebra: I
         Wd = ForwardDiff.Dual.(W, 1.0)
         Fd = lu_factor(Wd, true)
         @test ForwardDiff.value.(lu_solve(Fd, ones(N))) ≈ W \ ones(N)
+    end
+
+    @testset "row equilibration (D194): the badly scaled ASTEM step" begin
+        # One level of EqWeFiC's ASTEM leaf with the mass-transfer coefficient
+        # frozen (D189), at the first linearized step (h = 35.6 s): nitrate of
+        # sections 7 and 8 and chloride of section 8 (about 1e-11), then gaseous
+        # HCl, HNO3 and NH3 (about 1e11). W = I/h - J. Unscaled partial pivoting
+        # takes the gas rows' 1e17 entries as the particle columns' pivots and
+        # loses the solution (a residual of about 4e4 in units of the states'
+        # scales, against a right-hand side of 8). The Rust counterpart is
+        # linalg.rs's row_equilibration_solves_the_badly_scaled_astem_step.
+        E = EarthSciIntegrator
+        h = 35.61938432419775
+        Jm = [
+            -0.043504948594975744 0.0 0.0 -4.097332095657873e-26 1.883882040953221e-26 5.830476610950344e-26
+            0.0 -0.0005799325060119857 0.010323678719465457 -1.3444688696596941e-26 1.3352625158270894e-26 1.894608057426792e-26
+            0.0 7.53674845026795e-5 -0.021089915436578652 2.7465727613909696e-26 -1.7352946407616464e-27 2.9513159436413845e-27
+            0.0 -1730036948392662.0 4.841123885786668e17 -0.0011994909576799407 3.983314375788523e-8 -6.774653104812624e-8
+            9.98642438498204e17 1.33121686307444e16 -2.369768043323153e17 1.2491483294050415e-6 -0.0009167710685150423 -1.7732689360594185e-6
+            9.986424384982036e17 1.1582131682351736e16 2.471355842463515e17 -8.554908259887874e-7 -6.99111384137172e-7 -0.0017519955492881667
+        ]
+        f = [4.212418649395754e-15, -3.146819609047049e-15, -8.200739134587435e-16, -8759106.81600366, -131191973.67393093, 21305482.176278774]
+        # W⁻¹ f to 20 digits (50-digit arithmetic on the Float64 W).
+        xref = [5.8413838693782008791e-14, -1.1737458360901347317e-13, -1.6824798455466321204e-14, -299489308.66332410118, -4523168434.9678915062, 716196958.29397421162]
+        σ = 1 / h
+        W = [i == j ? σ - Jm[i, j] : -Jm[i, j] for i in 1:6, j in 1:6]
+        # Componentwise backward error |W x - b| <= tol (|W| |x| + |b|).
+        backward(A, x, b) = maximum(abs.(A * x .- b) ./ (abs.(A) * abs.(x) .+ abs.(b)))
+        function check(name, J, lanes, at)
+            for i in 1:6, j in 1:6
+                (Jm[i, j] != 0 || i == j) || continue
+                for c in 1:lanes
+                    E.addentry!(J, at(i, c), at(j, c), Jm[i, j])
+                end
+            end
+            F = E.factor_W(J, σ, LinsolveSpec(name, true))
+            @test issuccess_lu(F)
+            b = zeros(6 * lanes)
+            for i in 1:6, c in 1:lanes
+                b[at(i, c)] = f[i]
+            end
+            x, xt = lu_solve(F, b), lu_solve_transpose(F, b)
+            for c in 1:lanes
+                xc, xtc = [x[at(i, c)] for i in 1:6], [xt[at(i, c)] for i in 1:6]
+                @test backward(W, xc, f) < 1.0e-13
+                @test backward(transpose(W), xtc, f) < 1.0e-13
+                @test maximum(abs.(xc .- xref) ./ abs.(xref)) < 1.0e-12
+            end
+        end
+        check(:dense_lu, DenseJacobian{Float64}(6), 1, (i, c) -> i)
+        check(:block_lu, BlockJacobian{Float64}(2, 6), 2, (i, c) -> (i - 1) * 2 + c)
+        check(:block_lu, E.CellBlockJacobian{Float64}(E.cell_block_layout(6, [collect(1:6)])), 1, (i, c) -> i)
+        check(:sparse_block_lu, E.SparseBlockJacobian{Float64}(E.BlockDiagonalStructure(1, 6), 6), 1, (i, c) -> i)
+        check(:banded, E.BandedJacobian{Float64}(E.ColumnStructure(1, 6, 1, 1, 5, 5)), 1, (i, c) -> i)
+        # The scales are powers of two putting each row's largest magnitude
+        # in [1, 2), unless the row's smallest nonzero magnitude would leave
+        # the normal range; a zero or non-finite row keeps 1; the scale is a
+        # normal number of the type.
+        @test E._row_scale(Float64, (1.999, 1.999)) == 1.0
+        @test E._row_scale(Float64, (2.0, 2.0)) == 0.5
+        @test E._row_scale(Float64, (9.986424384982036e17, 9.986424384982036e17)) == exp2(-59)
+        @test E._row_scale(Float64, (1.0e-300, 1.0e-300)) == exp2(997)
+        @test E._row_scale(Float64, (5.0e-324, 5.0e-324)) == exp2(1023)
+        @test E._row_scale(Float64, (floatmax(Float64), floatmax(Float64))) == exp2(-1022)
+        @test all(m -> E._row_scale(Float64, (m, m)) == 1.0, (0.0, Inf, NaN))
+        @test E._row_scale(Float32, (1.0e-40, 1.0e-40)) === exp2(127.0f0)
+        @test E._row_scale(Float32, (3.0e38, 3.0e38)) === exp2(-126.0f0)
+        # The smallest nonzero entry stays normal, and the largest finite.
+        @test E._row_scale(Float64, (exp2(300), exp2(-780))) == exp2(-242)
+        @test E._row_scale(Float64, (exp2(1023), 5.0e-324)) == 1.0
+    end
+
+    @testset "equilibration retries when factors or substitutions leave range" begin
+        E = EarthSciIntegrator
+        function check(A, b, expected; transpose = false)
+            cols = E.ColumnStructure(1, 2, 1, 1, 1, 1)
+            cells = E.cell_block_layout(2, [[1, 2]])
+            structures = (
+                (DenseJacobian{Float64}(2), true),
+                (BlockJacobian{Float64}(1, 2), true),
+                (BlockJacobian{Float64}(1, 2), false),
+                (E.CellBlockJacobian{Float64}(cells), true),
+                (E.BandedJacobian{Float64}(cols), true),
+                (E.SparseBlockJacobian{Float64}(E.BlockDiagonalStructure(1, 2), 2), true),
+            )
+            for (W, pivot) in structures
+                for j in 1:2, i in 1:2
+                    E.addentry!(W, i, j, A[i, j])
+                end
+                F = lu_factor(W isa DenseJacobian ? W.A : W, pivot)
+                @test issuccess_lu(F)
+                x = transpose ? lu_solve_transpose(F, b) : lu_solve(F, b)
+                @test all(isapprox.(x, expected; rtol = 1.0e-15))
+            end
+        end
+        p(e) = ldexp(1.0, e)
+        tiny = nextfloat(0.0)
+        m = p(1022)
+        check([m (1 - p(-53)); m 1.0], [m, m], [1.0, 0.0])
+        check([2.0 tiny; floatmin(Float64) 1.0], [p(100), 0.0], [p(99), -p(-923)])
+        a = 1.5 * p(-1023)
+        check([a 0.0; 0.0 1.0], [2.0, 0.0], [2 / a, 0.0])
+        check([1.0 p(1000); 0.0 1.0], [p(-100), 0.0], [p(-100), 0.0])
+        check([p(1023) 1.0; p(1023) 2.0], [0.0, 4.0], [-4.0, 4.0]; transpose = true)
+        a = 1.5 * p(-1000)
+        check([a a; a -a], [0.0, tiny], [p(-74) / 3, -p(-74) / 3]; transpose = true)
+        min = floatmin(Float64)
+        check([1.5 1.5; a -a], [min, min + tiny], [min / 1.5, -p(-74) / 3]; transpose = true)
+        d(x, dx = 0.0) = ForwardDiff.Dual{Nothing}(x, dx)
+        W = [d(p(1000)) d(0.0, p(-100)); d(0.0) d(1.0)]
+        F = lu_factor(W, true)
+        @test issuccess_lu(F)
+        @test ForwardDiff.partials(lu_solve(F, [d(0.0), d(p(100))])[1], 1) == -p(-1000)
     end
 
     @testset "block LU over the lane-innermost layout" begin
@@ -181,7 +298,7 @@ using LinearAlgebra: I
         @test run.retcode == "Unstable"
         # Adaptive: the step is rejected and the controller shrinks it.
         cfg = base("Rodas4"; control = Dict("dt0" => h, "reltol" => 1.0e-3))
-        run = forward!(build_run(cfg; tspan = (0, 0.5), p))
+        run = forward!(build_run(cfg; tspan = (0, 0.5), p); history = true)
         @test run.rejected >= 1
         @test first(r for r in run.tape.records if r isa LeafRecord).steps[1][2] < h
     end

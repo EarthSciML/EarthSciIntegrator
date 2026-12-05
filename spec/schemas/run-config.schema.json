@@ -287,6 +287,7 @@
         "imex": {"$ref": "#/$defs/imex"},
         "domain": {"$ref": "#/$defs/domain"},
         "frozen": {"$ref": "#/$defs/frozenList"},
+        "freeze": {"description": "Observeds held at the start of the node's step, constants of its operators' Jacobians: held inputs (D165) whoever owns them (spec/run-config.md §4.2, D189).", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/qualifiedName"}},
         "uses_increment": {"$ref": "#/$defs/usesIncrement"},
         "bind_dt": {"$ref": "#/$defs/bindDt"}
       }
@@ -390,6 +391,22 @@
             "scalar": {"$ref": "#/$defs/operatorRefs"},
             "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "finish_last": {"$ref": "#/$defs/operatorRefs"},
+            "stage_map": {"$ref": "#/$defs/operatorRefs"},
+            "frozen_first": {"$ref": "#/$defs/operatorRefs"},
+            "implicit_after": {
+              "description": "Operators applied by backward Euler inside every substep, right after the fast operator they follow, with that operator's reform states formed again from its step at the state they leave (D185).",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["op", "after"],
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"$ref": "#/$defs/operatorName"},
+                  "after": {"$ref": "#/$defs/operatorName"},
+                  "reform": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+                }
+              }
+            },
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -442,6 +459,18 @@
             },
             "finish_bind_dt": {
               "description": "Operator-specific finish_last bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "stage_map_bind_dt": {
+              "description": "Map-specific stage_map bindings written by the planner (D184).",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "implicit_after_bind_dt": {
+              "description": "Operator-specific implicit_after bindings written by the planner.",
               "type": "object",
               "propertyNames": {"$ref": "#/$defs/operatorName"},
               "additionalProperties": {"$ref": "#/$defs/bindDt"}

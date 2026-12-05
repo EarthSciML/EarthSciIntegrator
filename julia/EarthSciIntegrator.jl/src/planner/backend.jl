@@ -78,7 +78,7 @@ EarthSciASTDiff refusal is `band_model_failed` at `/model`, naming `what`.
 """
 function document_bands(flat::EarthSciAST.FlattenedSystem, what::AbstractString; coefficients::Bool = true)
     try
-        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(flat); wrt = :states, coefficients)
+        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(diff_flat(flat)); wrt = :states, coefficients)
     catch e
         e isa PlannerRefusal && rethrow()
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate $what: " * sprint(showerror, e))
@@ -510,7 +510,7 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     end
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
-        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(d.flat),
+        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(diff_flat(d.flat)),
         nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a
@@ -564,7 +564,7 @@ end
 
 """The held states of operator `op`'s documents (§5.4.1), each with its extents, in order: the `probes` its builds keep the slots of."""
 held_probes(ctx, op::PlanOperator) = Pair{String, Vector{Int}}[
-    o => Int[ctx.model.sizes[X] for X in get(ctx.model.shapes, o, String[])] for o in get(ctx.held, op.name, String[])
+    o => Int[ctx.model.sizes[X] for X in observed_shape(ctx.model, o)] for o in get(ctx.held, op.name, String[])
 ]
 
 """
@@ -900,6 +900,15 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator; frozen_only::
         # hold beside it (D153).
         fs = sort!([f for (f, c) in axes.faces if c == axes.vertical])
         isempty(fs) || (s["column"]["faces"] = Any[fs...])
+        # The other axes of the model's states (D191): a banded leaf's columns
+        # keep their elements inside a level, or in a border.
+        os = sort!(
+            [
+                X for X in keys(m.sizes) if axis_role(axes, X) === :other && !haskey(axes.faces, X) &&
+                    any(x -> X in get(m.shapes, x, String[]), m.states)
+            ]
+        )
+        isempty(os) || (s["column"]["other"] = Any[os...])
     elseif loc === :stencil
         s["stencil"] = Dict{String, Any}("footprint" => stencil_footprint(pattern(), m, axes))
     end
@@ -969,18 +978,22 @@ function rosenbrock_time_operators(ctx, schedule)
     return out
 end
 
-function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
+function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
-    # D151: an operator the schedule runs only frozen gets no Jacobian
-    # document and no band numbers; nothing reads them.
-    fonly = schedule === nothing ? Set{String}() : frozen_only(build_snode(schedule, "root", "/schedule", false))
+    # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
+    rhs_only = Set{String}()
+    if schedule !== nothing
+        root = build_snode(schedule, "root", "/schedule", false)
+        split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
+        union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
+    end
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
         docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
-        o in fonly || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
+        o in rhs_only || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
@@ -989,6 +1002,15 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # §6.9 (D165): the held-values document.
         hd = held_document!(b, ctx, op)
         hd === nothing || push!(docs, ("held", hd))
+        samples = get(ctx.split_samples, o, Dict())
+        prior = vcat(get(samples, "lagged", String[]), get(samples, "carried", String[]))
+        if !isempty(prior)
+            other = setdiff(ctx.held[o], prior)
+            # Keep the predictor-held states in scope when sampling a prior substep.
+            d = observed_document(with_held(m, other), o, prior)
+            b.observed_docs["derived/$o.lagged.esm"] = d
+            push!(docs, ("lagged", d))
+        end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
         for (kind, d) in docs
@@ -1041,8 +1063,8 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # D188: the numerical checks of the bands run only with
         # `validate = "full"`, and the plan's `validation` lists neither
         # (their results are in the report), so the plan is the same.
-        b.validate == "full" || continue
-        o in fonly || band_model_check!(b, ctx, op)
+        validate == "full" || continue
+        o in rhs_only || band_model_check!(b, ctx, op)
         # `time_band_model` (§8.1, D107): made here because Julia
         # differentiates exactly in t; a planner that cannot skips it.
         o in timed && time_band_model_check!(b, ctx, op)

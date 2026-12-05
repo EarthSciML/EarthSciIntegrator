@@ -42,7 +42,7 @@ end
         end
         @test output == expected["plan_output"]
         run, _ = EarthSciIntegrator.build_plan_run(plan_dir)
-        EarthSciIntegrator.forward!(run)
+        EarthSciIntegrator.forward!(run; history = true)
         @test run.retcode == "Success"
         @test first.(run.outputs) == [0.0, 0.3]
         @test run.bounds == [0.0, 0.2, 0.3]

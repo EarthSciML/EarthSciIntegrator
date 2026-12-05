@@ -1,9 +1,13 @@
 //! The tape, checkpoints and the JSON Lines form (spec/tape.md).
 
-use crate::Scalar;
+use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::ControllerState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// A leaf's return code (spec/methods.md §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,7 +432,7 @@ pub struct ShardRecord {
 }
 
 /// A leaf's persistent state (spec/methods.md §8.6), part of checkpoints.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeafPersist {
     /// The proposed next step; `None` before the leaf's first step.
     pub proposal: Option<f64>,
@@ -509,7 +513,7 @@ impl LeafPersist {
 }
 
 /// A checkpoint at a macro-step boundary (spec/tape.md §4).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint<T> {
     /// Index of the macro step that starts here.
     pub macro_index: usize,
@@ -555,6 +559,61 @@ impl<T: Scalar> Checkpoint<T> {
                 .every
                 .iter()
                 .all(|(id, t)| o.every.get(id).is_some_and(|s| s.to_bits() == t.to_bits()))
+    }
+}
+
+/// Run-local scratch storage with one (time, byte offset) entry per boundary.
+#[derive(Debug, Clone)]
+pub(crate) struct FileCheckpoints {
+    file: Arc<Mutex<File>>,
+    pub(crate) boundaries: Vec<(f64, u64)>,
+}
+
+impl FileCheckpoints {
+    pub(crate) fn open(dir: &Path) -> Result<Self, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = tempfile::tempfile_in(dir).map_err(|e| {
+                Error::Run(format!(
+                    "cannot create checkpoints in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            Ok(Self {
+                file: Arc::new(Mutex::new(file)),
+                boundaries: Vec::new(),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::Unimplemented(format!(
+            "disk checkpoints are unavailable on wasm32 ({})",
+            dir.display()
+        )))
+    }
+
+    pub(crate) fn push<T: Scalar>(&mut self, cp: &Checkpoint<T>) -> Result<(), Error> {
+        let error = |e: &dyn std::fmt::Display| {
+            Error::Run(format!("writing checkpoint {}: {e}", cp.macro_index))
+        };
+        let mut file = self.file.lock().map_err(|e| error(&e))?;
+        let offset = file.stream_position().map_err(|e| error(&e))?;
+        let mut writer = BufWriter::new(&mut *file);
+        rmp_serde::encode::write(&mut writer, cp).map_err(|e| error(&e))?;
+        writer.flush().map_err(|e| error(&e))?;
+        self.boundaries.push((cp.t, offset));
+        Ok(())
+    }
+
+    pub(crate) fn read<T: Scalar>(&self, index: usize) -> Result<Checkpoint<T>, Error> {
+        let error =
+            |e: &dyn std::fmt::Display| Error::Run(format!("reading checkpoint {index}: {e}"));
+        let &(_, offset) = self
+            .boundaries
+            .get(index)
+            .ok_or_else(|| error(&"index out of bounds"))?;
+        let mut file = self.file.lock().map_err(|e| error(&e))?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| error(&e))?;
+        rmp_serde::from_read(BufReader::new(&mut *file)).map_err(|e| error(&e))
     }
 }
 

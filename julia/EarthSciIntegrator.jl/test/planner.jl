@@ -143,6 +143,18 @@ end
         @test !isempty(raised) && issubset(raised, codes)
     end
 
+    @testset "validation override lasts one planning call" begin
+        run = joinpath(CONF, "plans", "refusals", "validation-band-nonfinite", "run.json")
+        failure = ("validation_band_model_failed", "/model")
+        backend = EarthSciIntegrator.DiffBackend()
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "full")) == failure
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) === nothing
+
+        backend = EarthSciIntegrator.DiffBackend(; validate = "full")
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "structural")) === nothing
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) == failure
+    end
+
     @testset "cross_component_term by-label: the whole plan" begin
         # Structure, derived documents and validation are taken from the
         # hand-written plan, and every other byte must match it.

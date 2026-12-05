@@ -12,6 +12,71 @@ import EarthSciAST, EarthSciASTDiff
 
 @isdefined(REPO) || include("paths.jl")
 
+function with_observed_shape_variant(f, edit, fixture, case)
+    source = joinpath(PFIX, fixture)
+    config = JSON.parsefile(joinpath(source, "$case.run.json"))
+    model = JSON.parsefile(normpath(joinpath(source, config["model"])))
+    edit(model, config)
+    return mktempdir() do dir
+        config["model"] = "model.esm"
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "run.json")
+        write(path, JSON.json(config))
+        f(path, dir)
+    end
+end
+
+@testset "observed shapes inferred from their definitions" begin
+    function broadcast_coefficient(model, config)
+        eq = only(e for e in model["models"]["Mtc"]["equations"] if e["lhs"] == "kg")
+        eq["rhs"]["op"] = "broadcast"
+        eq["rhs"]["fn"] = "*"
+        config["operators"]["map_kg"] = Dict("map" => Dict("Host.a" => "Mtc.kg"))
+        push!(config["schedule"]["sequence"], Dict("map" => "map_kg"))
+        return nothing
+    end
+    with_observed_shape_variant(broadcast_coefficient, "held_lifted_observed", "split") do path, dir
+        write_plan(EarthSciIntegrator.plan(path), dir)
+        rhs = JSON.parsefile(joinpath(dir, "derived", "transfer.rhs.esm"))
+        @test rhs["models"]["Mtc"]["variables"]["kg"]["shape"] == ["x", "y"]
+        for name in ("transfer.held.esm", "map_kg.map.esm")
+            doc = JSON.parsefile(joinpath(dir, "derived", name))
+            @test doc["models"]["FrozenEval"]["variables"]["frozen_1"]["shape"] == ["x", "y"]
+        end
+    end
+
+    remove_nu_shape(model, _) = delete!(model["models"]["Picard"]["variables"]["nu"], "shape")
+    with_observed_shape_variant(remove_nu_shape, "toy_picard_roots", "l1_by_face") do path, dir
+        write_plan(EarthSciIntegrator.plan(path), dir)
+        p = JSON.parsefile(joinpath(dir, "plan.json"))
+        @test p["schedule"]["method"]["converged"]["norm"] == Dict("l1_by" => "face", "stride" => 2, "count" => 2)
+    end
+
+    function use_cell_measure(model, config)
+        salt = model["models"]["Salt"]
+        salt["variables"]["cell_measure"] = Dict("type" => "unknown")
+        push!(
+            salt["equations"], Dict(
+                "lhs" => "cell_measure", "rhs" => Dict(
+                    "op" => "faq", "args" => [], "output_idx" => ["i"],
+                    "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => 1.0
+                )
+            )
+        )
+        config["schedule"]["method"]["relax"]["measure"]["Salt.E"] = "Salt.cell_measure"
+        return nothing
+    end
+    with_observed_shape_variant(use_cell_measure, "box_relax_group", "grouped") do path, _
+        err = try
+            EarthSciIntegrator.plan(path)
+            nothing
+        catch e
+            e
+        end
+        @test err isa PlannerRefusal && (err.code, err.at) == ("solve_relax_invalid", "/schedule/method/relax/measure/Salt.E")
+    end
+end
+
 """
 Whether plan files validate against spec/schemas/plan.schema.json, by
 Python's jsonschema (which resolves its reference into the run-config
@@ -83,6 +148,9 @@ function golden_bandvalues_mismatch(d, o, want)
                 F[n][i] = Float64(s["forcing"][e])
             end
         end
+        # §5.4.1: a held operator's held states take their values at this
+        # sample, as the planner set them when it wrote the golden.
+        EarthSciIntegrator.hold!(b, ctx, ctx.ops[o], u, Float64(s["t"]), F)
         JB = EarthSciIntegrator.band_jacobian(B, b.ops[o].points, u, Float64(s["t"]), F)
         G = Dict((L.names[r], L.names[c]) => v for ((r, c), v) in JB)
         W = Dict{Tuple{String, String}, Float64}()
@@ -289,6 +357,62 @@ const PLAN_FILES = String[]
             Tuple{String, Int, Int}[], call("in_table", Dict("k" => "i"))
         )
         @test EarthSciIntegrator.band_points(L, [guarded]; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 1)]
+        # A column index or guard is evaluated once per value of the names it
+        # reads; every point still gets what evaluating it there gives.
+        function one_by_one(b, ops)
+            out = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+            ccells = EarthSciIntegrator.box_cells([(lo, hi) for (_, lo, hi) in b.contracted])
+            for cell in EarthSciIntegrator.box_cells(b.rows), cc in ccells
+                bind = Dict{String, Float64}(r => cell[d] for (d, r) in enumerate(b.row_idx) if r isa String)
+                for (j, (n, _, _)) in enumerate(b.contracted)
+                    bind[n] = cc[j]
+                end
+                ev(x) = EarthSciIntegrator.eval_value(EarthSciIntegrator.index_expr(x), bind, ops)
+                b.guard === nothing || ev(b.guard) != 0 || continue
+                push!(out, (cell, cc, Int[Int(round(ev(x))) for x in b.col_idx]))
+            end
+            return out
+        end
+        ops["shift"] = Dict("params" => ["k"], "body" => op("+", "k", 1))
+        memo_bands = [
+            # A fixed row index, an offset and a column index that reads two
+            # names, under a guard that reads one.
+            BandEntry(
+                "a", "a", [(1, 5), (2, 2), (1, 3)], Union{String, Int}["k", 2, "c"],
+                Any[op("+", op("*", op("-", "k", 1), 3), "c"), op("+", "k", -1), 4], Tuple{String, Int, Int}[], op(">=", "k", 2)
+            ),
+            # A contracted name, and a name bound by two row dimensions (the
+            # last binding wins).
+            BandEntry("a", "a", [(1, 3), (2, 4)], Union{String, Int}["i", "i"], Any["j", op("+", "i", 0)], [("j", 1, 2)]),
+            # A reference, read as reading every name.
+            BandEntry("a", "a", [(1, 4), (1, 2)], Union{String, Int}["i", "m"], Any[call("shift", Dict("k" => "i")), "m"]),
+        ]
+        for b in memo_bands
+            walked = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+            EarthSciIntegrator.walk_band_points(b, ops) do cell, cc, col
+                push!(walked, (collect(cell), collect(cc), col))
+                return true
+            end
+            @test !isempty(walked) && walked == one_by_one(b, ops)
+        end
+        large = BandEntry(
+            "a", "b", [(1, 512)], Union{String, Int}["i"],
+            Any[op("+", "i", "j"), call("lookup", Dict("k" => op("-", "j", 1)))],
+            [("j", 1, 512), ("k", 1, 2)], op(">=", "j", 2)
+        )
+        binding = EarthSciIntegrator.BandBinding(large)
+        budget = EarthSciIntegrator.BAND_CACHE_SLOTS
+        @test isempty(EarthSciIntegrator.BandIndexValues(large.col_idx[1], binding, budget).values)
+        @test length(EarthSciIntegrator.BandIndexValues(large.guard, binding, budget).values) == 512
+        # The lookup would fail at j = 1 if the guard were applied late,
+        # and at j = 4 if the walk continued after the visitor stopped.
+        walked = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+        complete = EarthSciIntegrator.walk_band_points(large, ops) do cell, cc, col
+            push!(walked, (cell, cc, col))
+            return length(walked) < 2
+        end
+        @test !complete
+        @test walked == [([1], [2, 1], [3, 2]), ([1], [3, 1], [4, 1])]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
@@ -676,7 +800,7 @@ const PLAN_FILES = String[]
         a.entries = EarthSciASTDiff.JacEntry[]
         a.points = NTuple{4, Int}[]
         err = try
-            EarthSciIntegrator.derived_and_validation(b, ctx); nothing
+            EarthSciIntegrator.derived_and_validation(b, ctx; validate = "full"); nothing
         catch e
             e
         end
