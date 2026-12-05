@@ -30,6 +30,12 @@
 #   undone in order k = N..1.
 # - No fused multiply-adds. Generic over the element type, so `Dual` numbers
 #   pass through for the frozen-tape tangent; pivots are chosen on primal values.
+# - Row equilibration (D193): before the factorization, each row of W is
+#   scaled by `_row_scale` of the row's largest primal magnitude, a power of
+#   two that puts the scaled row's largest magnitude in [1, 2), so
+#   `D W = L U` with the pivots chosen on `D W`. A solve scales `b` by `D`
+#   first; a transposed solve scales its result by `D` last. The scales are
+#   powers of two, so the scaling is exact.
 
 """Which linear solver a leaf uses for W, and its options."""
 struct LinsolveSpec
@@ -98,13 +104,53 @@ jacobian_storage(ls::LinsolveSpec, s::Structure, ::Type{T}, N) where {T} =
 
 _singular_pivot(x) = (v = primal(x); iszero(v) || isnan(v))
 
+# Row equilibration (D193, spec/methods.md §4.2).
+"""The floating-point type under an element type (`Float64` for a `Dual` of `Float64`)."""
+_scale_float(::Type{T}) where {T} = typeof(primal(zero(T)))
+
+"""
+    _row_scale(R, (mx, mn)) -> R
+
+The scale of a row whose largest magnitude is `mx` and smallest nonzero one
+`mn`: `2^s` with `s = -exponent(mx)`, so the scaled row's largest magnitude
+lies in [1, 2); `s` is raised so that `mn` stays a normal `R`, lowered so
+that `mx` does not overflow, then clamped so that the scale itself is a
+normal `R`, so the scaling is exact. A zero or non-finite row keeps 1
+(linalg.rs's `row_scale`).
+"""
+function _row_scale(::Type{R}, r::Tuple{Float64, Float64}) where {R}
+    mx, mn = r
+    (mx > 0 && isfinite(mx)) || return one(R)
+    lo, hi = R === Float32 ? (-126, 127) : (-1022, 1023)
+    emax, emin = exponent(mx), exponent(mn)
+    s = clamp(min(max(-emax, lo - emin), hi - emax), lo, hi)
+    return R(ldexp(1.0, s))
+end
+
+"""`(max, smallest nonzero)` of a row's primal magnitudes with `v` taken in; a NaN changes neither."""
+function _keeprange(r::Tuple{Float64, Float64}, v)
+    a = Float64(abs(primal(v)))
+    mx, mn = r
+    return (a > mx ? a : mx, (a > 0 && a < mn) ? a : mn)
+end
+const _NOROW = (0.0, Inf)
+
+"""`x[i] ← x[i] · rs[i]` for the first `length(rs)` entries."""
+function _scale_rows!(x::AbstractVector, rs::AbstractVector)
+    @inbounds for i in eachindex(rs)
+        x[i] = x[i] * rs[i]
+    end
+    return x
+end
+
 # ---------------------------------------------------------------------------
 # Dense
 
 """LU factors of a dense W with row swaps `perm` (row k was swapped with row perm[k])."""
-struct DenseLU{T}
+struct DenseLU{T, R}
     F::Matrix{T}
     perm::Vector{Int}
+    rs::Vector{R}   # the row scales (D193)
     ok::Bool
 end
 
@@ -125,6 +171,15 @@ end
 function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
     N = size(W, 1)
     perm = collect(1:N)
+    R = _scale_float(T)
+    amax = fill(_NOROW, N)
+    @inbounds for j in 1:N, i in 1:N
+        amax[i] = _keeprange(amax[i], W[i, j])
+    end
+    rs = R[_row_scale(R, x) for x in amax]
+    @inbounds for j in 1:N, i in 1:N
+        W[i, j] = W[i, j] * rs[i]
+    end
     @inbounds for k in 1:N
         if pivot
             p = k
@@ -143,7 +198,7 @@ function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
             end
         end
         piv = W[k, k]
-        _singular_pivot(piv) && return DenseLU{T}(W, perm, false)
+        _singular_pivot(piv) && return DenseLU(W, perm, rs, false)
         pinv = inv(piv)
         for i in (k + 1):N
             W[i, k] = W[i, k] * pinv
@@ -155,7 +210,7 @@ function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
             end
         end
     end
-    return DenseLU{T}(W, perm, true)
+    return DenseLU(W, perm, rs, true)
 end
 
 """`W⁻¹ b` (`solve_W`)."""
@@ -165,6 +220,7 @@ function lu_solve(F::DenseLU, b::AbstractVector)
     T = promote_type(eltype(A), eltype(b))
     x = Vector{T}(undef, N)
     copyto!(x, b)
+    _scale_rows!(x, F.rs)
     @inbounds for k in 1:N
         p = F.perm[k]
         p != k && ((x[k], x[p]) = (x[p], x[k]))
@@ -201,7 +257,7 @@ function lu_solve_transpose(F::DenseLU, b::AbstractVector)
         p = F.perm[k]
         p != k && ((x[k], x[p]) = (x[p], x[k]))
     end
-    return x
+    return _scale_rows!(x, F.rs)
 end
 
 # ---------------------------------------------------------------------------
@@ -209,11 +265,12 @@ end
 # 0-based offset (i*n + j)*ncells + c; DOF i of cell c is at i*ncells + c.
 
 """Batched LU factors of a block-diagonal W, `perm[k*ncells + c + 1]` the row swapped with row k in cell c."""
-struct BlockLU{T}
+struct BlockLU{T, R}
     ncells::Int
     n::Int
     F::Vector{T}
     perm::Vector{Int}
+    rs::Vector{R}   # the row scales (D193), DOF i of cell c at i*ncells + c
     ok::Bool
 end
 
@@ -243,6 +300,15 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
     resize!(perm, n * nc)
     resize!(pinv, nc)
     ok = true
+    R = _scale_float(T)
+    amax = fill(_NOROW, n * nc)
+    @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
+        amax[i * nc + c] = _keeprange(amax[i * nc + c], a[at(i, j) + c])
+    end
+    rs = R[_row_scale(R, x) for x in amax]
+    @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
+        a[at(i, j) + c] = a[at(i, j) + c] * rs[i * nc + c]
+    end
     @inbounds for k in 0:(n - 1)
         if pivot
             for c in 1:nc
@@ -269,7 +335,7 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
         for c in 1:nc
             _singular_pivot(a[at(k, k) + c]) && (ok = false)
         end
-        ok || return BlockLU{T}(nc, n, a, perm, false)
+        ok || return BlockLU(nc, n, a, perm, rs, false)
         for c in 1:nc
             pinv[c] = inv(a[at(k, k) + c])
         end
@@ -284,7 +350,7 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
             end
         end
     end
-    return BlockLU{T}(nc, n, a, perm, true)
+    return BlockLU(nc, n, a, perm, rs, true)
 end
 
 function lu_solve(F::BlockLU, b::AbstractVector)
@@ -295,6 +361,7 @@ end
 function lu_solve!(F::BlockLU, x::AbstractVector)
     nc, n, a = F.ncells, F.n, F.F
     at(i, j) = (i * n + j) * nc
+    _scale_rows!(x, F.rs)
     @inbounds for k in 0:(n - 1), c in 1:nc
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
@@ -334,7 +401,7 @@ function lu_solve_transpose(F::BlockLU, b::AbstractVector)
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
     end
-    return x
+    return _scale_rows!(x, F.rs)
 end
 
 # ---------------------------------------------------------------------------
@@ -357,12 +424,13 @@ end
 # each coupling's B_rc y_r from c's entry, then divides by D.
 
 """Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based)."""
-struct BandedLU{T}
+struct BandedLU{T, R}
     s::ColumnStructure
     m::Int
     ld::Int
     F::Vector{T}
     perm::Vector{Int}
+    rs::Vector{R}   # the row scales (D193), in leaf order
     ok::Bool
 end
 
@@ -393,6 +461,24 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
     kl, ku = s.kl, s.ku
     a = W.data
     perm = Vector{Int}(undef, m * s.ncols)
+    # Row equilibration (D193): each stored entry, with its leaf row.
+    R = _scale_float(T)
+    nb, nd = _nband(s), length(s.decoupled)
+    function each(f)
+        @inbounds for col in 0:(s.ncols - 1), c in 0:(m - 1), r in max(0, c - ku):min(c + kl, m - 1)
+            f(_band_at(W, col, r, c) + 1, column_dof(s, col, r) + 1)
+        end
+        @inbounds for (k, d) in enumerate(s.decoupled)
+            f(nb + k, d + 1)
+        end
+        @inbounds for (j, (r, _)) in enumerate(s.couplings)
+            f(nb + nd + j, r + 1)
+        end
+    end
+    amax = fill(_NOROW, length(s.slot))
+    each((o, d) -> (amax[d] = _keeprange(amax[d], a[o])))
+    rs = R[_row_scale(R, x) for x in amax]
+    each((o, d) -> (a[o] = a[o] * rs[d]))
     @inbounds for col in 0:(s.ncols - 1)
         at(r, c) = _band_at(W, col, r, c) + 1
         for k in 0:(m - 1)
@@ -414,7 +500,7 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
                 end
             end
             piv = a[at(k, k)]
-            _singular_pivot(piv) && return BandedLU{T}(s, m, ld, a, perm, false)
+            _singular_pivot(piv) && return BandedLU(s, m, ld, a, perm, rs, false)
             pinv = inv(piv)
             for i in (k + 1):rmax
                 a[at(i, k)] = a[at(i, k)] * pinv
@@ -427,11 +513,10 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
             end
         end
     end
-    nb = _nband(s)
     for k in eachindex(s.decoupled)
-        _singular_pivot(a[nb + k]) && return BandedLU{T}(s, m, ld, a, perm, false)
+        _singular_pivot(a[nb + k]) && return BandedLU(s, m, ld, a, perm, rs, false)
     end
-    return BandedLU{T}(s, m, ld, a, perm, true)
+    return BandedLU(s, m, ld, a, perm, rs, true)
 end
 
 function lu_solve(F::BandedLU, b::AbstractVector)
@@ -442,7 +527,7 @@ function lu_solve(F::BandedLU, b::AbstractVector)
     y = Vector{T}(undef, m)
     nb, nd = _nband(s), length(s.decoupled)
     # The decoupled DOFs, then the couplings, into a copy of b.
-    bb = copyto!(similar(x), b)
+    bb = _scale_rows!(copyto!(similar(x), b), F.rs)
     @inbounds for (k, d) in enumerate(s.decoupled)
         bb[d + 1] = bb[d + 1] / a[nb + k]
         x[d + 1] = bb[d + 1]
@@ -515,7 +600,7 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
     @inbounds for (k, d) in enumerate(s.decoupled)
         x[d + 1] = x[d + 1] / a[nb + k]
     end
-    return x
+    return _scale_rows!(x, F.rs)
 end
 
 # ---------------------------------------------------------------------------
@@ -529,10 +614,11 @@ end
 # exchanges reuse its vectors.
 
 """Per-block LU factors of a `cell_block` W, in place in `F` (laid out as the storage); `perm[start[k] + i]` the row of block `k` swapped with its row `i`."""
-struct CellBlockLU{T}
+struct CellBlockLU{T, R}
     s::CellBlockStructure
     F::Vector{T}
     perm::Vector{Int}
+    rs::Vector{R}   # the row scales (D193), in leaf order
     ok::Bool
 end
 
@@ -557,6 +643,22 @@ lu_factor(W::CellBlockJacobian, pivot::Bool) = lu_factor!(W, pivot, Int[])
 function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) where {T}
     s, a = W.s, W.data
     resize!(perm, length(s.of))
+    # Row equilibration (D193), block by block.
+    R = _scale_float(T)
+    rs = ones(R, length(s.of))
+    @inbounds for (blk, b) in enumerate(s.blocks)
+        n, o = length(b), s.offset[blk]
+        for i in 1:n
+            m = _NOROW
+            for j in 1:n
+                m = _keeprange(m, a[o + (j - 1) * n + i])
+            end
+            rs[b[i]] = _row_scale(R, m)
+        end
+        for j in 1:n, i in 1:n
+            a[o + (j - 1) * n + i] = a[o + (j - 1) * n + i] * rs[b[i]]
+        end
+    end
     @inbounds for (blk, b) in enumerate(s.blocks)
         n, o, p0 = length(b), s.offset[blk], s.start[blk]
         at(i, j) = o + (j - 1) * n + i
@@ -581,7 +683,7 @@ function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) whe
                 end
             end
             piv = a[at(k, k)]
-            _singular_pivot(piv) && return CellBlockLU{T}(s, a, perm, false)
+            _singular_pivot(piv) && return CellBlockLU(s, a, perm, rs, false)
             pinv = inv(piv)
             for i in (k + 1):n
                 a[at(i, k)] = a[at(i, k)] * pinv
@@ -594,7 +696,7 @@ function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) whe
             end
         end
     end
-    return CellBlockLU{T}(s, a, perm, true)
+    return CellBlockLU(s, a, perm, rs, true)
 end
 
 function lu_solve(F::CellBlockLU, b::AbstractVector)
@@ -605,6 +707,9 @@ end
 """`W⁻¹ x` in place: `dense_lu`'s solve on each block's entries of `x`."""
 function lu_solve!(F::CellBlockLU, x::AbstractVector)
     s, a = F.s, F.F
+    for d in eachindex(F.rs)
+        x[d] = x[d] * F.rs[d]
+    end
     @inbounds for (blk, b) in enumerate(s.blocks)
         n, o, p0 = length(b), s.offset[blk], s.start[blk]
         at(i, j) = o + (j - 1) * n + i
@@ -650,7 +755,7 @@ function lu_solve_transpose!(F::CellBlockLU, x::AbstractVector)
             p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
         end
     end
-    return x
+    return _scale_rows!(x, F.rs)
 end
 
 issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU, CellBlockLU}) = F.ok

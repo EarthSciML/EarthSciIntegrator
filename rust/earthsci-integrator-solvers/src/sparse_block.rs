@@ -193,6 +193,8 @@ impl<T: Scalar> SparseBlockMatrix<T> {
 /// Sparse factors of `P W = L U`. Rows pivot within their original cell block.
 #[derive(Debug, Clone)]
 pub struct SparseBlockLu<T> {
+    /// The row scales (D193), in leaf order.
+    rs: Vec<T>,
     perm: Vec<usize>,
     diag: Vec<T>,
     lower: Vec<Vec<(usize, T)>>,
@@ -202,6 +204,7 @@ pub struct SparseBlockLu<T> {
 impl<T: Scalar> SparseBlockLu<T> {
     pub(crate) fn new() -> Self {
         Self {
+            rs: Vec::new(),
             perm: Vec::new(),
             diag: Vec::new(),
             lower: Vec::new(),
@@ -215,10 +218,25 @@ impl<T: Scalar> SparseBlockLu<T> {
             "sparse_block_lu needs assembled columns"
         );
         let n = matrix.columns.len();
+        // Row equilibration (D193, crate::linalg).
+        let mut amax = vec![crate::linalg::RowRange::default(); n];
+        for col in &matrix.columns {
+            for (&r, &i) in col {
+                amax[r].add(matrix.data[i]);
+            }
+        }
+        self.rs.clear();
+        self.rs
+            .extend(amax.iter().map(|&x| crate::linalg::row_scale::<T>(x)));
+        let rs = &self.rs;
         let mut columns: Vec<HashMap<usize, T>> = matrix
             .columns
             .iter()
-            .map(|col| col.iter().map(|(&r, &i)| (r, matrix.data[i])).collect())
+            .map(|col| {
+                col.iter()
+                    .map(|(&r, &i)| (r, matrix.data[i] * rs[r]))
+                    .collect()
+            })
             .collect();
         let mut row_columns = vec![Vec::new(); n];
         for (j, col) in columns.iter().enumerate() {
@@ -297,7 +315,7 @@ impl<T: Scalar> SparseBlockLu<T> {
     }
 
     pub(crate) fn solve(&self, b: &mut [T]) {
-        let mut x: Vec<T> = self.perm.iter().map(|&i| b[i]).collect();
+        let mut x: Vec<T> = self.perm.iter().map(|&i| b[i] * self.rs[i]).collect();
         for (k, col) in self.lower.iter().enumerate() {
             let y = x[k];
             for &(i, l) in col {
@@ -331,7 +349,7 @@ impl<T: Scalar> SparseBlockLu<T> {
         }
         let x = b.to_vec();
         for (&i, &value) in self.perm.iter().zip(&x) {
-            b[i] = value;
+            b[i] = value * self.rs[i];
         }
     }
 }
