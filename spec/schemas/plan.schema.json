@@ -107,7 +107,7 @@
       }
     },
     "validation": {
-      "description": "Pass 8's checks (spec/plan.md §8). Only outcomes are recorded, never measured errors, which differ between implementations. rhs_sum is one check over the whole model and names no operator; band_model and non_empty name theirs. Since D187 planners list rhs_sum and non_empty only; band_model, which runs only under the planner option validate: \"full\", is reported in plan.report.json, and the enum keeps it for earlier plans.",
+      "description": "Pass 8's checks (spec/plan.md §8). Only outcomes are recorded, never measured errors, which differ between implementations. rhs_sum is one check over the whole model and names no operator; band_model and non_empty name theirs. Since D188 planners list rhs_sum and non_empty only; band_model, which runs only under the planner option validate: \"full\", is reported in plan.report.json, and the enum keeps it for earlier plans.",
       "type": "array",
       "items": {
         "type": "object",

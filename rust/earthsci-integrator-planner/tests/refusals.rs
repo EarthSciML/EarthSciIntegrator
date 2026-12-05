@@ -38,7 +38,7 @@ fn refusal_fixtures() {
     let mut passed = 0;
     for (name, want) in expected.as_object().unwrap() {
         let path = dir.join(name).join("run.json");
-        // `validate` (D187): a refusal of a check that runs only under
+        // `validate` (D188): a refusal of a check that runs only under
         // `validate: "full"` is planned without it.
         let validate = want.get("validate").map_or(Validate::Structural, |v| {
             Validate::parse(v.as_str().unwrap()).unwrap()

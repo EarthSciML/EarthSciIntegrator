@@ -75,7 +75,7 @@ resolve strategies, then derive the documents and validate them.
 `tspan` is the caller's run interval (§7.2), a pair of numbers or of RFC
 3339 UTC timestamps. `validate = "full"` adds the numerical checks of the
 bands against ForwardDiff, `band_model` and `time_band_model`, to the
-structural ones (§8.1, D187); their outcome goes to `plan.report.json`.
+structural ones (§8.1, D188); their outcome goes to `plan.report.json`.
 `validate = "structural"` is the default ([`DiffBackend`](@ref)'s own
 `validate` when not given). A refusal is a [`PlannerRefusal`](@ref); a part of the
 plan that needs EarthSciASTDiff, with a backend that cannot give it (a test

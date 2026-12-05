@@ -121,7 +121,7 @@ end
             want = expected[name]
             @test want["code"] in codes
             # With EarthSciASTDiff (the default backend): every refusal is decided.
-            # `validate` (D187): a refusal of a check that runs only with
+            # `validate` (D188): a refusal of a check that runs only with
             # `validate = "full"` is planned without it.
             run = joinpath(dir, name, "run.json")
             validate = get(want, "validate", "structural")

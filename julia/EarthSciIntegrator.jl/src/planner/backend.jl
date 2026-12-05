@@ -161,7 +161,7 @@ mutable struct DiffBackend <: PlanBackend
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
     # The map and limit documents (spec/plan.md §6.8, D132), by derived path.
     observed_docs::Dict{String, Any}
-    # Which of pass 8's checks run (spec/plan.md §8.1, D187): "structural",
+    # Which of pass 8's checks run (spec/plan.md §8.1, D188): "structural",
     # or "full", which adds `band_model` and `time_band_model`.
     validate::String
 end
@@ -175,7 +175,7 @@ DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
 """
     check_validate(v) -> String
 
-The `validate` option (spec/plan.md §8.1, D187): `"structural"`, the
+The `validate` option (spec/plan.md §8.1, D188): `"structural"`, the
 default, or `"full"`; anything else is an `ArgumentError`.
 """
 function check_validate(v::AbstractString)
@@ -1029,7 +1029,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # failure.
         non_empty_check(b, ctx, op)
         push!(validation, Dict{String, Any}("check" => "non_empty", "operator" => o, "passed" => true))
-        # D187: the numerical checks of the bands run only with
+        # D188: the numerical checks of the bands run only with
         # `validate = "full"`, and the plan's `validation` lists neither
         # (their results are in the report), so the plan is the same.
         b.validate == "full" || continue

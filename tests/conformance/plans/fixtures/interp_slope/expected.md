@@ -14,6 +14,6 @@ One operator `chemistry` selected by component (`Chem`), advanced by `Tsit5`.
 
 **Derived documents (§6).** In `derived/chemistry.rhs.esm` both `linear` applications are expanded into core operators (`index`, `ifelse`, a `faq` count of the knots at or below the query, `min`, `max`), and the `const` tables are written `[100,300,700]`, `[0,1,2]`, `[2,4]` and `[1,2]` (§2.2). In `derived/chemistry.jacobian.esm` (§6.2) the band field `J_1` is `-(k * (S + L))`, where S is the derivative of the first expansion, `ifelse(z <= axis[1], 0, ifelse(z >= axis[3], 0, (table[k+1] - table[k]) / (axis[k+1] - axis[k])))` with `k` the active segment, and L the second expansion as in the right-hand-side document; repeated subtrees (the segment indices) are shared as `JacobianEval.Jcse<n>` observeds (D90). Every `const` table keeps the integer form. The band values equal those of the `fn` form (the template reproduces `interp.linear` bit for bit, and its derivative is the active segment's slope).
 
-**Validation (§8; no `band_model` entry, D187).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": "chemistry", "passed": true}]`.
+**Validation (§8; no `band_model` entry, D188).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": "chemistry", "passed": true}]`.
 
 **Settings.** `time` `{"start": 0, "end": 3600}`; the root is the leaf `chemistry`, `Tsit5` with the default control.

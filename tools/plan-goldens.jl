@@ -65,7 +65,7 @@ function main(args)
         print("$fixture/$case: ")
         t = @elapsed begin
             d = try
-                # The band-value files need the numerical checks (D187).
+                # The band-value files need the numerical checks (D188).
                 plan(joinpath(FIXTURES, fixture, f); validate = "full")
             catch e
                 e isa PlannerRefusal || rethrow()

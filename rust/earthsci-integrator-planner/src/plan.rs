@@ -36,11 +36,11 @@ pub struct Options {
     /// The caller's run interval, in the run config's `time` form
     /// (spec/run-config.md §1.1); it overrides every other source.
     pub time: Option<Value>,
-    /// Which of pass 8's checks run (spec/plan.md §8.1, D187).
+    /// Which of pass 8's checks run (spec/plan.md §8.1, D188).
     pub validate: Validate,
 }
 
-/// Which of pass 8's checks the planner runs (spec/plan.md §8.1, D187).
+/// Which of pass 8's checks the planner runs (spec/plan.md §8.1, D188).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Validate {
     /// The structural checks, `rhs_sum` and `non_empty`: production
@@ -1413,7 +1413,7 @@ fn plan_read(
         planned
             .validation
             .push(json!({"check": "non_empty", "operator": name, "passed": true}));
-        // D187: `band_model` runs only under `validate: "full"`, and the
+        // D188: `band_model` runs only under `validate: "full"`, and the
         // plan's `validation` never lists it. D151: an operator run only
         // frozen has no Jacobian to check.
         let Some(jac_doc) = jac_docs

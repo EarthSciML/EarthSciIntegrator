@@ -231,7 +231,7 @@ fn f64s() -> Value {
 }
 
 /// `validation` for operators `ops` (already in code-point order): the
-/// structural checks only, whatever `validate` is (D187).
+/// structural checks only, whatever `validate` is (D188).
 fn validation(ops: &[&str]) -> Value {
     let mut v = vec![json!({"check": "rhs_sum", "passed": true})];
     for op in ops {
@@ -322,7 +322,7 @@ fn every_case_is_listed() {
 }
 
 /// Every case plans, passing the numerical check of its bands under
-/// `validate: "full"` (D187); its plan validates; its derived documents load
+/// `validate: "full"` (D188); its plan validates; its derived documents load
 /// and flatten with EarthSciAST; and the plan equals its golden.
 #[test]
 fn every_case() {
@@ -1932,7 +1932,7 @@ fn toy_photostationary_cells() {
     );
 }
 
-/// D187: production planning makes the structural checks only. Under
+/// D188: production planning makes the structural checks only. Under
 /// `validate: "full"` the numerical check of the bands runs too; its
 /// outcome goes to the report and the plan is the same.
 #[test]

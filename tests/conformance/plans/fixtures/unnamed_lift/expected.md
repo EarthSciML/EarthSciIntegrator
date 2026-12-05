@@ -33,6 +33,6 @@ The model: `pointwise_chemistry`'s, without the parameter `Dep.cellw` and withou
 
 **Derived documents (§6).** Both carry `index_sets` `{"_liftdim1_4": {"kind": "interval", "size": 4}}` and no `domain`. `derived/default_pointwise.rhs.esm` declares models `Chem` (unknowns `NO`, `NO2`, `O3`, shape `["_liftdim1_4"]`, defaults 5.5, 10.5, 40.5; parameters `j`, `k`) and `Dep` (parameter `kd`). Each species equation is `D(Chem.X) = faq{output_idx ["i"], ranges {"i": {"from": "_liftdim1_4"}}, expr: (t1 + t2) + t3}` (§6.1.2). No `ic` equations. `derived/default_pointwise.jacobian.esm` (EarthSciASTDiff's evaluation document, §6.2: `esm` `1.1.0`, `metadata.name` `JacobianEval`) zeroes the species equations and adds model `JacobianEval` with `J_1 … J_9`, each of shape `["_liftdim1_4"]`.
 
-**Validation (§8; no `band_model` entry, D187).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": "default_pointwise", "passed": true}]`.
+**Validation (§8; no `band_model` entry, D188).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": "default_pointwise", "passed": true}]`.
 
 **Time.** `{"start": 0, "end": 3600}` from `solver.time_span`.

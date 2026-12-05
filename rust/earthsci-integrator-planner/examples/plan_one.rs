@@ -6,7 +6,7 @@
 //! ```
 //!
 //! `--validate full` adds the numerical check of the bands (spec/plan.md
-//! §8.1, D187).
+//! §8.1, D188).
 
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, Validate};

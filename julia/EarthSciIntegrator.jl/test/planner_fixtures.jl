@@ -300,7 +300,7 @@ const PLAN_FILES = String[]
 
     @testset "fixture $fixture/$case" for (fixture, case) in fixture_cases()
         key = "$fixture/$case"
-        # `validate = "full"` (D187): the band-value files need ForwardDiff's
+        # `validate = "full"` (D188): the band-value files need ForwardDiff's
         # values, which only the numerical checks compute.
         d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
         dir = mktempdir()
@@ -434,7 +434,7 @@ const PLAN_FILES = String[]
             end
         end
         # §8: the validation entries, the structural checks only whatever
-        # `validate` is (D187), and the band-value files (§8.2).
+        # `validate` is (D188), and the band-value files (§8.2).
         @test p["validation"] == vcat(
             Any[Dict("check" => "rhs_sum", "passed" => true)],
             Any[Dict("check" => "non_empty", "operator" => o, "passed" => true) for o in ops]
@@ -638,7 +638,7 @@ const PLAN_FILES = String[]
         @test without_rc(d) == without_rc(d0)
     end
 
-    # D187: production planning runs the structural checks only. The
+    # D188: production planning runs the structural checks only. The
     # numerical checks of the bands run with `validate = "full"`, which
     # changes the report and not the plan.
     @testset "validate" begin
