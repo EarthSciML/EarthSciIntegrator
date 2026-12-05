@@ -292,6 +292,9 @@ pub struct SplitExplicitNode {
     /// The map operators applied to each stage's result, in order, after
     /// its scalar update and finishing operators (D184).
     pub stage_map: Vec<String>,
+    /// The operators applied by backward Euler inside a fast operator's
+    /// substep, after its step (D185).
+    pub implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
@@ -300,6 +303,24 @@ pub struct SplitExplicitNode {
     pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
     /// The individual bindings from the planned stage maps (D184).
     pub stage_map_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned implicit_after operators.
+    pub implicit_after_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One `implicit_after` entry of a `split_explicit` node (D185): the
+/// operator `op` takes one backward-Euler step of the substep over the
+/// states it writes, right after the fast operator `after` has taken its
+/// step, and then the `reform` states of `after` are formed again from
+/// `after`'s step at the state that left (WRF's `damp_opt = 3`: the
+/// implicit Rayleigh damping of W'' after the vertically implicit solve,
+/// and φ'' back-substituted from the damped W'').
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitAfter {
+    pub op: String,
+    pub after: String,
+    #[serde(default)]
+    pub reform: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -361,6 +382,10 @@ struct SplitBody {
     /// The map operators applied to each stage's result (D184).
     #[serde(default)]
     stage_map: Option<OperatorRefs>,
+    /// The operators applied by backward Euler inside a fast operator's
+    /// substep, after its step (D185).
+    #[serde(default)]
+    implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings.
     #[serde(default)]
     bind_dt: Option<BTreeMap<String, String>>,
@@ -373,6 +398,9 @@ struct SplitBody {
     /// The individual bindings from the planned stage maps (D184).
     #[serde(default)]
     stage_map_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned implicit_after operators.
+    #[serde(default)]
+    implicit_after_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -604,10 +632,12 @@ impl Node {
                     step_start: b.step_start,
                     finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
                     stage_map: b.stage_map.map(|s| s.names()).unwrap_or_default(),
+                    implicit_after: b.implicit_after,
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
                     finish_bind_dt: b.finish_bind_dt,
                     stage_map_bind_dt: b.stage_map_bind_dt,
+                    implicit_after_bind_dt: b.implicit_after_bind_dt,
                 })))
             }
             other => Err(Error::Unimplemented(format!(
