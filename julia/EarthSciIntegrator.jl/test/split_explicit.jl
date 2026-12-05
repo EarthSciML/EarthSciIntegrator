@@ -86,14 +86,12 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
     end
 
     mktempdir() do dir
-        write(
-            joinpath(dir, "model.esm"), JSON.json(
-                Dict(
-                    "esm" => "1.3.0", "metadata" => Dict("name" => "split-oscillator"),
-                    "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => steps * dt))
-                )
-            )
+        model = Dict{String, Any}(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "split-oscillator"),
+            "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => steps * dt))
         )
+        model_path = joinpath(dir, "model.esm")
+        write(model_path, JSON.json(model))
         input = joinpath(dir, "split.run.json")
         for mode in ("implicit", "explicit")
             body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => mode, "epssm" => epssm))
