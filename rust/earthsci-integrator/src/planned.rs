@@ -33,7 +33,9 @@ use earthsci_ast::{
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
-use earthsci_integrator_solvers::linalg::{ColumnAxis, ColumnLayout, ColumnVar};
+use earthsci_integrator_solvers::linalg::{
+    ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
+};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -273,6 +275,7 @@ pub(crate) struct ColumnPoints {
 /// A column layout is immutable, so its offsets can be resolved once.
 enum JacScatter<'a, T> {
     Column(&'a mut [T], &'a [(usize, usize)]),
+    Reduced(PreparedScatter<'a, T>),
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
 }
 
@@ -312,6 +315,11 @@ impl<'a, T: Scalar> JacScatter<'a, T> {
                     data[offset] += value(k);
                 }
             }
+            Self::Reduced(scatter) => scatter.for_each_run(|source, dst| {
+                for (out, k) in dst.iter_mut().zip(source..) {
+                    *out += value(k);
+                }
+            }),
             Self::Indexed(matrix, points) => {
                 for &(k, r, c) in points.iter() {
                     matrix.add(r, c, value(k));
@@ -1105,6 +1113,28 @@ impl PlannedOperator {
             None => JacScatter::column(layout, data, cache, || self.points.iter().copied()),
         };
         self.assemble(u, p, t, scatter);
+    }
+
+    /// Assemble into certified block-reduction slots. With unsupported points or
+    /// layouts, use the ordinary indexed path and its value-dependent checks.
+    pub(crate) fn jac_reduced<T: Scalar>(
+        &self,
+        matrix: &mut SparseBlockMatrix<T>,
+        leaf_dofs: Option<&[usize]>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut ReducedScatter,
+    ) -> bool {
+        let scatter = match leaf_dofs {
+            Some(dofs) => matrix.prepare_scatter(cache, || self.leaf_points(dofs)),
+            None => matrix.prepare_scatter(cache, || self.points.iter().copied()),
+        };
+        let Some(scatter) = scatter else {
+            return false;
+        };
+        self.assemble(u, p, t, JacScatter::Reduced(scatter));
+        true
     }
 
     /// The shifted documents when `p` carries shifts (spec/methods.md §16.2).
