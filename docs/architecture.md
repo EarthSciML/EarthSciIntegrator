@@ -138,6 +138,8 @@ The planner and the runtime are separate on purpose:
 
 The same `.esm`, run config and planner spec version must produce byte-identical `plan.json` and derived documents in Julia and Rust. These are golden-gated, like EarthSciASTDiff's byte-identical goldens.
 
+The same determinism within one planner is what the plan cache relies on (spec/plan.md §11, D194): a plan directory kept under a key that hashes the run config, every model document its refs reach, the caller's options and the planner's build is written again when the key comes back, instead of planning. The cache lives where the caller says (`ESI_PLAN_CACHE` or the planners' `cache` option), and entries are immutable and renamed into place, so Slurm jobs can share one.
+
 ### 3.4 Picard is a frozen-observed Jacobian
 
 A `solve` node's `"method": {"picard": {"freeze": ["ssa.nuH"]}}` makes pass 4 treat those observeds as constants when differentiating the residual for the iteration. This is the only place freezing is written (D51). This gives PISM's Picard operator (frozen effective viscosity) as an ordinary band model, so no model-specific Picard code is needed. The adjoint still needs the full, unfrozen residual Jacobian, because the converged solution satisfies the full residual; the planner emits both band models (spec/adjoint.md §4.6, spec/plan.md §1).

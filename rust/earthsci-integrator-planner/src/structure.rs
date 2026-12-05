@@ -93,7 +93,10 @@ fn reads_t(names: impl IntoIterator<Item = String>) -> bool {
 /// footprint read the operator's terms' lists, the pattern its locality and
 /// radius read, so they agree with the radius even when a coupling cancels
 /// in the full mode (§5.4). `state_dependent` is
-/// [`ModelInfo::state_dependent`], computed once per model.
+/// [`ModelInfo::state_dependent`], computed once per model. `frozen_only`:
+/// the schedule runs the operator only frozen (D151), so nothing factors
+/// its Jacobian; its `class` is read without the cell axes and it has no
+/// `block` (§5.4, D194).
 #[allow(clippy::too_many_arguments)]
 pub fn structure(
     info: &ModelInfo,
@@ -105,6 +108,7 @@ pub fn structure(
     bands: Vec<JacEntry>,
     operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
+    frozen_only: bool,
 ) -> Result<Structure> {
     let mut names = BTreeSet::new();
     let mut in_terms = false;
@@ -126,6 +130,7 @@ pub fn structure(
         operators,
         state_dependent,
         &op.writes,
+        frozen_only,
     )
 }
 
@@ -165,6 +170,7 @@ pub fn algebraic_structure(
         operators,
         state_dependent,
         &op.writes,
+        false,
     )
 }
 
@@ -287,6 +293,7 @@ fn structure_from(
     operators: OperatorRegistry,
     state_dependent: &BTreeSet<String>,
     writes: &[String],
+    frozen_only: bool,
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
@@ -294,26 +301,31 @@ fn structure_from(
     let mut cax: Vec<String> = axes.horizontal.clone();
     cax.extend(axes.vertical.iter().cloned());
     let cell_axes = (!cax.is_empty()).then_some(cax.as_slice());
-    let (class, custom_blocks) = if bands.iter().any(band_has_references) {
-        let class = earthsci_astdiff::detect_structure(&bands, &ctx);
-        let blocks = match cell_axes {
-            Some(axes) if !matches!(class, "empty" | "block_diagonal") => {
+    // EarthSciASTDiff's `detect_structure_with` and `plan_factorization_with`
+    // each lay out the cells (`cell_blocks`), which evaluates every band
+    // point. They are laid out once here and both the class and the
+    // factorization plan read them (§5.4).
+    let base = earthsci_astdiff::detect_structure(&bands, &ctx);
+    let custom_blocks = match cell_axes {
+        // D194: an operator run only frozen has no Jacobian to factor, so
+        // its cells are never laid out.
+        _ if frozen_only => None,
+        Some(axes) if !matches!(base, "empty" | "block_diagonal") => {
+            if bands.iter().any(band_has_references) {
                 cell_blocks_with_operators(&bands, sv, &ctx, axes, &operators)?
-            }
-            _ => None,
-        };
-        (
-            if blocks.is_some() {
-                "cell_block"
             } else {
-                class
-            },
-            blocks,
-        )
+                earthsci_astdiff::cell_blocks(&bands, sv, &ctx, axes)
+                    .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?
+            }
+        }
+        _ => None,
+    };
+    // `detect_structure_with` with no column axis: the base class, or
+    // `cell_block` when the cells hold every coupling.
+    let class = if custom_blocks.is_some() {
+        "cell_block"
     } else {
-        let class = earthsci_astdiff::detect_structure_with(&bands, sv, &ctx, None, cell_axes)
-            .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?;
-        (class, None)
+        base
     };
     let class = class.to_string();
     let linear_in_u = bands

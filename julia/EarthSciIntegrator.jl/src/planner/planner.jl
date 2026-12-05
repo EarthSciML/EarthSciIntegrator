@@ -123,8 +123,9 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
         ctx.held_models[o] = with_held(m, ctx.held[o])
         with_op_model(() -> held_terms!(ctx, ctx.ops[o], Set(ctx.held[o])), ctx, o)
     end
+    fonly = frozen_only(root)                          # D151, D194
     for o in opnames                                   # pass 4
-        ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o]), ctx, o)
+        ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o]; frozen_only = o in fonly), ctx, o)
     end
     check_schedule(ctx, root)
     # §5.9: the pairing of each solving node, the algebraic operators' passes

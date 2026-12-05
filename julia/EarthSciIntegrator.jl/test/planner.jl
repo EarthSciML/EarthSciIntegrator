@@ -25,7 +25,7 @@ HandBackend(; bands = Dict{Tuple{String, Int, Int}, Vector{BandEntry}}(), struct
     HandBackend(bands, structures, derived)
 EarthSciIntegrator.term_bands(b::HandBackend, ctx, t) =
     get(b.bands, (t.variable, t.contribution, t.summand), EarthSciIntegrator.term_bands(PendingBackend(), ctx, t))
-EarthSciIntegrator.operator_structure(b::HandBackend, ctx, op) = get(b.structures, op.name, nothing)
+EarthSciIntegrator.operator_structure(b::HandBackend, ctx, op; frozen_only::Bool = false) = get(b.structures, op.name, nothing)
 EarthSciIntegrator.gershgorin_bound(::HandBackend, ctx, op) = nothing
 EarthSciIntegrator.derived_and_validation(b::HandBackend, ctx, schedule = nothing) = b.derived
 
