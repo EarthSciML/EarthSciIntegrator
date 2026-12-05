@@ -46,6 +46,9 @@ pub struct BlockReduction {
     /// diagonal) first, followed by the fill needed only by the factors.
     positions: Vec<usize>,
     entry_count: usize,
+    /// Original entries form one run per row: diagonal first, then sorted
+    /// off-diagonals. The last offset is the end of the original entries.
+    entry_rows: Vec<usize>,
     slots: HashMap<usize, usize>,
 }
 
@@ -107,13 +110,18 @@ impl BlockReduction {
         if row >= n || col >= n {
             return None;
         }
-        self.slots
-            .get(&(row * n + col))
-            .copied()
-            .filter(|&slot| slot < self.entry_count)
+        let first = self.entry_rows[row];
+        if row == col {
+            return Some(first);
+        }
+        let start = first + 1;
+        self.positions[start..self.entry_rows[row + 1]]
+            .binary_search(&(row * n + col))
+            .ok()
+            .map(|offset| start + offset)
     }
 
-    fn new(n: usize, order: Vec<Pivot>, mut positions: Vec<usize>) -> Self {
+    fn new(n: usize, order: Vec<Pivot>, mut positions: Vec<usize>, entry_rows: Vec<usize>) -> Self {
         let entry_count = positions.len();
         let mut fill = BTreeSet::new();
         for p in &order {
@@ -134,6 +142,7 @@ impl BlockReduction {
             order,
             positions,
             entry_count,
+            entry_rows,
             slots,
         }
     }
@@ -156,18 +165,21 @@ impl BlockReduction {
                 columns[j].insert(i);
             }
         }
-        let entries = (0..n)
-            .flat_map(|i| {
-                let row = &rows[i];
-                std::iter::once(i * n + i).chain(row.iter().map(move |&j| i * n + j))
-            })
-            .collect();
+        let mut entries = Vec::new();
+        let mut entry_rows = Vec::with_capacity(n + 1);
+        for (i, row) in rows.iter().enumerate() {
+            entry_rows.push(entries.len());
+            entries.push(i * n + i);
+            entries.extend(row.iter().map(|&j| i * n + j));
+        }
+        entry_rows.push(entries.len());
         if rows.iter().any(|row| row.len() <= 1) {
             if let Some(order) = Self::path_order(n, rows.clone(), columns.clone()) {
-                return Some(Self::new(n, order, entries));
+                return Some(Self::new(n, order, entries, entry_rows));
             }
         }
-        Self::markowitz_order(n, rows, columns).map(|order| Self::new(n, order, entries))
+        Self::markowitz_order(n, rows, columns)
+            .map(|order| Self::new(n, order, entries, entry_rows))
     }
 
     /// The order of rows with at most one remaining off-diagonal, or `None`
@@ -406,6 +418,22 @@ impl BlockReduction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_slots_exclude_elimination_fill_and_missing_entries() {
+        let n = 8;
+        let edges = (0..n).flat_map(|i| [(i, (i + 1) % n), (i, (i + n - 1) % n)]);
+        let pattern = BlockReduction::from_pattern(n, edges).unwrap();
+        assert!(pattern.positions().len() > pattern.entries().len());
+        for i in 0..n {
+            for j in 0..n {
+                let slot = pattern.entries().iter().position(|&p| p == i * n + j);
+                assert_eq!(pattern.entry_slot(i, j), slot);
+            }
+        }
+        assert_eq!(pattern.entry_slot(n, 0), None);
+        assert_eq!(pattern.entry_slot(0, n), None);
+    }
 
     #[test]
     fn markowitz_budget_accepts_a_large_sparse_ring() {
