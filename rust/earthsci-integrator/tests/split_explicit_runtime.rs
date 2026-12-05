@@ -2737,6 +2737,18 @@ fn planned_after_case(
     gamma: f64,
     after: serde_json::Value,
 ) -> std::path::PathBuf {
+    planned_after_case_held(dir, gamma, after, false)
+}
+
+/// [`planned_after_case`], with `held`: `Dm` reads `S.q` through the
+/// observed `S.qh`, which the node holds (D176), so the damping's target is
+/// the stage predictor's `q`.
+fn planned_after_case_held(
+    dir: &std::path::Path,
+    gamma: f64,
+    after: serde_json::Value,
+    held: bool,
+) -> std::path::PathBuf {
     let (a, b, c, g, k, e, beta) = AFTER;
     let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
     let _ = std::fs::remove_dir_all(dir);
@@ -2760,14 +2772,18 @@ fn planned_after_case(
                 {"lhs":"fw","rhs":add(mul(json!(-c), json!("W.ph")), mul(json!(b), json!("Fu.u")))},
                 {"lhs":"fph","rhs":mul(json!(g), json!("W.w"))}]},
             "Dm":{"variables":{"f":obs()},"equations":[
-                {"lhs":"f","rhs":mul(json!(-gamma), add(json!("W.w"), mul(json!(beta), json!("S.q"))))}]},
-            "S":{"variables":{"q":var(2.0)},"equations":[
-                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("q")), mul(json!(e), json!("W.w")))}]}
+                {"lhs":"f","rhs":mul(json!(-gamma), add(json!("W.w"), mul(json!(beta), json!(if held { "S.qh" } else { "S.q" }))))}]},
+            "S":{"variables":{"q":var(2.0),"qh":obs()},"equations":[
+                {"lhs":dx("q"),"rhs":add(mul(json!(-k), json!("q")), mul(json!(e), json!("W.w")))},
+                {"lhs":"qh","rhs":json!("q")}]}
         }
     });
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     let mut body = json!({"slow":["s"],"fast":["fu","fwp"],"alg":"WRF_RK3","substeps":ns,
         "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":epssm}}});
+    if held {
+        body["hold"] = json!(["S.qh"]);
+    }
     if after.is_null() {
         // The damping as a slow operator, for comparison.
         body["slow"] = json!(["s", "damp"]);
@@ -2799,6 +2815,12 @@ enum Damp {
 
 /// The scheme written out on the scalars: `[u, w, ph, q]` after the run.
 fn after_scheme(gamma: f64, how: Damp) -> [f64; 4] {
+    after_scheme_held(gamma, how, false)
+}
+
+/// [`after_scheme`]; with `held` the damping's target reads `q` at the
+/// stage's predictor instead of `y^n`'s.
+fn after_scheme_held(gamma: f64, how: Damp, held: bool) -> [f64; 4] {
     let (a, b, c, g, k, e, beta) = AFTER;
     let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
     let th = 0.5 * (1.0 + epssm);
@@ -2815,6 +2837,7 @@ fn after_scheme(gamma: f64, how: Damp) -> [f64; 4] {
             (dt, ns, dts),
         ] {
             let rq = -k * qs + e * ws;
+            let qd = if held { qs } else { qn };
             let (mut uu, mut ww, mut pp) = (un, wn, phn);
             for _ in 0..mk {
                 uu += tau * (-a * ww);
@@ -2829,14 +2852,14 @@ fn after_scheme(gamma: f64, how: Damp) -> [f64; 4] {
                         * (-c * (p0 + tau * g * (1.0 - th) * w0) * th - c * (1.0 - th) * p0
                             + b * uu
                             - (1.0 - th) * gm * w0
-                            - gm * beta * qn);
+                            - gm * beta * qd);
                 let lhs = 1.0 + tau * th * gm + tau * tau * th * th * c * g;
                 let w1 = rhs / lhs;
                 let p1 = p0 + tau * g * (th * w1 + (1.0 - th) * w0);
                 ww = w1;
                 pp = p1;
                 if how != Damp::InTheta {
-                    ww = (w1 - tau * gamma * beta * qn) / (1.0 + tau * gamma);
+                    ww = (w1 - tau * gamma * beta * qd) / (1.0 + tau * gamma);
                     if how == Damp::AfterReform {
                         pp = p0 + tau * g * (th * ww + (1.0 - th) * w0);
                     }
@@ -2898,6 +2921,25 @@ fn planned_implicit_after() {
         assert!(d_keep > 1e-6, "{tag}: {d_keep:e}");
         assert!(d_theta > 1e-6, "{tag}: {d_theta:e}");
     }
+}
+
+/// D184 with a held input in the backward-Euler operator: the held value
+/// is the stage predictor's, evaluated once per stage like the fast
+/// operators' (D176).
+#[test]
+fn planned_implicit_after_held() {
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_implicit_after_held");
+    let entry = json!([{"op": "damp", "after": "fwp", "reform": ["W.ph"]}]);
+    let input = planned_after_case_held(&dir, 3.0, entry, true);
+    let (_, got) = run_planned(&input);
+    let want = after_scheme_held(3.0, Damp::AfterReform, true);
+    let worst = worst_after(&got, want);
+    let unheld = after_scheme(3.0, Damp::AfterReform);
+    let d = (unheld[1] - want[1]).abs();
+    eprintln!("planned implicit_after with a held input: max rel diff {worst:e}; y^n's q instead moves w by {d:e}");
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d > 1e-6, "{d:e}");
 }
 
 /// D184 without `reform`: only the damped states change after the step.

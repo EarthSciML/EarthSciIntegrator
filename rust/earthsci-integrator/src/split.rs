@@ -269,7 +269,13 @@ impl<T: Scalar> SplitSpec<T> {
             b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, held);
             b.frozen_sum()
         };
-        let fast_ops = self.fast.iter().flat_map(|leaf| &leaf.ops);
+        // D184: an implicit_after operator's inputs are held, lagged and
+        // carried as the fast operators' are.
+        let fast_ops = self
+            .fast
+            .iter()
+            .chain(self.implicit_after.iter().map(|e| &e.leaf))
+            .flat_map(|leaf| &leaf.ops);
         let lagged: Vec<_> = fast_ops.clone().filter(|op| op.lags()).collect();
         let carried: Vec<_> = fast_ops.clone().filter(|op| op.carries()).collect();
         let _carry = (!carried.is_empty()).then(CarryScope::enter);
