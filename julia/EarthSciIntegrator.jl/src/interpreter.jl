@@ -294,6 +294,8 @@ function build_run(
     for n in nodes
         if n isa SplitNode
             append!(epochs, split_forcing_epochs(n))
+        elseif n isa MapNode
+            append!(epochs, forcing_epochs(n.op))
         end
     end
     for l in values(prob.limits)

@@ -1229,8 +1229,8 @@ function plan_problem(
         mflat = EarthSciAST.flatten(mfile)
         operator_readers = Set{String}(x for n in names for x in get(plan["operators"][n], "forcing", Any[]))
         readers = copy(operator_readers)
-        # Every forcing slot has its planned shape. The limit and held-values
-        # documents also contribute readers when the RHS does not read them.
+        # Every forcing slot has its planned shape. Maps, limits and sampling
+        # documents can contribute forcing readers of their own.
         shapes = forcing_shapes(mflat, plan["forcing"])
         function check_slots(n, d, auxiliary)
             for s in EarthSciAST.forcing_slots(d.prog)
@@ -1248,8 +1248,8 @@ function plan_problem(
         for n in names, d in alldocs(n)
             check_slots(n, d, false)
         end
-        for ((n, kind), d) in observed
-            kind in ("limit", "held", "lagged") && check_slots(n, d, true)
+        for ((n, _), d) in observed
+            check_slots(n, d, true)
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
@@ -1416,6 +1416,7 @@ function plan_problem(
     for ((n, kind), d) in observed
         kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
+        feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
         if kind == "map"
             entry = plan["operators"][n]
             targets = String.(entry["writes"])
@@ -1432,11 +1433,11 @@ function plan_problem(
                 length(ds) == length(fd) ||
                     throw(ConfigError("map operator '$n': target $x has $(length(ds)) elements, its source $(length(fd))"))
             end
-            maps[n] = PlannedMap(n, ev, tdofs, ptargets)
+            feeds && F === nothing && throw(ConfigError("map operator '$n' reads forcing absent from the plan"))
+            maps[n] = PlannedMap(n, ev, tdofs, ptargets, feeds ? F : nothing, EpochSetRef())
         else
             length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
                 throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
-            feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
             if feeds
                 F === nothing && throw(ConfigError("step limit '$n' reads forcing absent from the plan"))
                 limits[n] = PlannedLimit(ev, F, EpochSetRef())
@@ -1606,12 +1607,21 @@ struct PlannedMap <: AbstractMapOperator
     F::Any                           # FrozenDocs (algebraic_runtime.jl)
     targets::Vector{Vector{Int}}     # per target, its state DOFs (empty for a parameter target)
     params::Vector{Tuple{Int, Int}}  # D146: (target position, parameter index) of each parameter target
+    forcing::Union{Nothing, ForcingRuntime}
+    cache::EpochSetRef
 end
-PlannedMap(name, F, targets) = PlannedMap(name, F, targets, Tuple{Int, Int}[])
+PlannedMap(name, F, targets, params = Tuple{Int, Int}[]) = PlannedMap(name, F, targets, params, nothing, EpochSetRef())
+forcing_epochs(op::PlannedMap) = op.forcing === nothing ? Float64[] : discrete_epochs(op.forcing)
+
+function frozen_values(op::PlannedMap, u, p, t)
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
+    return frozen_values(op.F, u, p, t, fs)
+end
+
 param_writes(op::PlannedMap) = Int[i for (_, i) in op.params]
 function apply_params!(op::PlannedMap, pout, u, p, t, Δ)
     isempty(op.params) && return pout
-    vals = frozen_values(op.F, u, p, t)
+    vals = frozen_values(op, u, p, t)
     for (k, i) in op.params
         pout[i] = only(vals[k])
     end
@@ -1622,7 +1632,7 @@ mask_length(::PlannedMap, N) = 0
 function apply!(op::PlannedMap, out, mask, u, p, t, Δ)
     eltype(u) === Float64 && eltype(p) === Float64 ||
         throw(UnsupportedError("map $(op.name): a planned map is evaluated in Float64 only"))
-    for (ds, v) in zip(op.targets, frozen_values(op.F, u, p, t))
+    for (ds, v) in zip(op.targets, frozen_values(op, u, p, t))
         isempty(ds) || (out[ds] .= v)     # a parameter target writes no state (D146)
     end
     return out

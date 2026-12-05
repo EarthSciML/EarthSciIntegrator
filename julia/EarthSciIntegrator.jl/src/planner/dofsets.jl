@@ -63,6 +63,16 @@ function mark_used_forcing!(m::PlanModel, terms)
     return m
 end
 
+"""Data-fed parameters read by map sources, directly or through observeds (D193)."""
+function map_forcing(m::PlanModel, config)
+    isempty(m.forcing) && return String[]
+    sources = Set{String}()
+    for op in values(get(config, "operators", Dict{String, Any}()))
+        haskey(op, "map") && union!(sources, values(op["map"]))
+    end
+    return forcing_among(m, observed_closure(m, sources))
+end
+
 """The used data-fed parameters (§4.1), in code-point order: the plan's `forcing` (§3) and the canonical forcing order's names (§5.5.1)."""
 used_forcing(m::PlanModel) = sort!(collect(m.used_forcing))
 

@@ -1794,7 +1794,8 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
             limit_forcing(root, cx.rc, cx.info)
                 .into_iter()
                 .find(is_discrete)
-        });
+        })
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
     let Some(p) = discrete else {
         return Ok(());
     };
@@ -2659,6 +2660,22 @@ pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<
         }
     }
     crate::derived::forcing_of(info, &refs)
+}
+
+/// Data-fed parameters read by map sources, directly or through observeds (D193).
+pub(crate) fn map_forcing(rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let sources = rc
+        .at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|ops| ops.values())
+        .filter_map(|op| op.get("map").and_then(Value::as_object))
+        .flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_string))
+        .collect();
+    crate::derived::forcing_of(info, &sources)
 }
 
 /// Every expression limit, `(name, expr)`, in code-point order of name
