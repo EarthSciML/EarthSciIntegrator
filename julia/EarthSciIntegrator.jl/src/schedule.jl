@@ -355,6 +355,9 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
         return kind == "sequence" ? SequenceNode(id, kids, sequence_increments(spec[kind], kids, prob)) : StrangNode(id, kids)
     elseif kind == "subcycle"
+        # D196: one substep sequence per group, or substeps by step doubling.
+        (haskey(spec, "group") || haskey(spec, "tolerance")) &&
+            return build_grouped_subcycle(spec, prob, id, path, workspace_pools)
         if haskey(spec, "limits")
             haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
             r = get(spec, "resolution", nothing)

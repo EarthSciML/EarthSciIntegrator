@@ -1,0 +1,464 @@
+# Subcycles with `group` or `tolerance` (spec/run-config.md §4.8,
+# spec/methods.md §18, D196): one substep sequence per group, the child
+# restricted to the group, its substeps under the limits at the group or by
+# step doubling.
+
+"""The expression limits of every subcycle with `group` in a resolved schedule: each holds one value per group (D196)."""
+function grouped_limit_names(schedule)
+    out = Set{String}()
+    function walk(x)
+        if x isa AbstractDict
+            if haskey(x, "subcycle") && haskey(x, "group")
+                for l in get(x, "limits", Any[])
+                    l isa AbstractDict && haskey(l, "name") && push!(out, String(l["name"]))
+                end
+            end
+            foreach(walk, values(x))
+        elseif x isa AbstractVector
+            foreach(walk, x)
+        end
+        return nothing
+    end
+    walk(schedule)
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# The child at a group (spec/methods.md §18.1)
+
+"""
+    restrict_operator(op, keep)
+
+A planned operator that writes only its DOFs in `keep` (a model-sized mask):
+its documents, caches and band points are the operator's own, so it
+evaluates as the operator does, and a leaf or solve bound to it advances
+only the group's elements. Another operator is returned as it is.
+"""
+function restrict_operator(op::PlannedOperator, keep::BitVector)
+    w = Int[d for d in op.writes if keep[d]]
+    # Its own band cache: at the group's cells its Jacobian document's
+    # values are the group's only (spec/methods.md §18.5).
+    field(f) = f === :writes ? w : f === :cache ? BandCache() : getfield(op, f)
+    return PlannedOperator((field(f) for f in fieldnames(PlannedOperator))...)
+end
+restrict_operator(op, keep) = op
+
+"""
+    restrict_info(info, keep) -> AlgebraicInfo
+
+A solve's unknowns restricted to the DOFs in `keep` (D196): the group's
+elements of its unknowns, in their order, with their bounds, their element
+within each variable, the blocks among them and the frozen Jacobian's points
+among them.
+"""
+function restrict_info(info::AlgebraicInfo, keep::BitVector)
+    sel = findall(d -> keep[d], info.dofs)
+    pos = zeros(Int, length(info.dofs))
+    pos[sel] = 1:length(sel)
+    blocks = info.blocks === nothing ? nothing :
+        filter!(!isempty, [Int[pos[i] for i in b if pos[i] > 0] for b in info.blocks])
+    F = info.frozen
+    if F isa FrozenDocs && !isempty(F.points)
+        pts = NTuple{3, Int}[(s, pos[r], pos[c]) for (s, r, c) in F.points if pos[r] > 0 && pos[c] > 0]
+        F = FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts)
+    end
+    return AlgebraicInfo(
+        info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
+        info.vjp, info.fvjp, element_offsets(info)[sel]
+    )
+end
+
+"""A map operator restricted to a group (D196): it assigns the group's elements of its targets (`keep`, model DOFs) and leaves the others as they are."""
+struct GroupMap{M <: AbstractMapOperator} <: AbstractMapOperator
+    op::M
+    keep::Vector{Int}
+end
+opname(g::GroupMap) = opname(g.op)
+mask_length(g::GroupMap, N) = mask_length(g.op, N)
+param_writes(::GroupMap) = Int[]
+forcing_epochs(g::GroupMap) = forcing_epochs(g.op)
+function apply!(g::GroupMap, out, mask, u, p, t, Δ)
+    full = copy(out)
+    apply!(g.op, full, mask, u, p, t, Δ)
+    out[g.keep] = full[g.keep]
+    return out
+end
+
+"""
+A limit at group `γ` of `n` (spec/run-config.md §3.4, D196): a grouped array
+limit's document holds the value at each group, in group order, and the
+group reads its own; a scalar limit is every group's.
+"""
+struct GroupLimit
+    inner::Any
+    γ::Int
+    n::Int
+end
+function frozen_values(g::GroupLimit, u, p, t)
+    v = frozen_values(g.inner, u, p, t)
+    x = only(v)
+    length(x) == 1 && return v
+    length(x) == g.n || error("limit document holds $(length(x)) values for $(g.n) groups")
+    return [Float64[x[g.γ]]]
+end
+forcing_epochs(g::GroupLimit) = forcing_epochs(g.inner)
+
+"""
+    restrict_problem(prob, keep, γ, n) -> ToyProblem
+
+The problem as the child at group `γ` of `n` sees it (spec/methods.md
+§18.1): its planned operators write the group's DOFs `keep`, its solves'
+unknowns are the group's, its maps assign the group's targets and its
+limits take their values at the group.
+"""
+function restrict_problem(prob::ToyProblem, keep::BitVector, γ::Int, n::Int)
+    ops = Dict{String, AbstractOperator}(k => restrict_operator(o, keep) for (k, o) in prob.operators)
+    alg = Dict{String, Any}(k => restrict_info(i, keep) for (k, i) in prob.algebraic)
+    kept = findall(keep)
+    maps = Dict{String, AbstractMapOperator}(k => GroupMap(m, kept) for (k, m) in prob.maps)
+    lims = Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits)
+    return ToyProblem(
+        prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan, ops, maps, prob.variables,
+        prob.invariants, prob.exact, prob.stiff, alg, lims
+    )
+end
+
+"""The model's canonical layout, from its planned operators: a grouped subcycle runs on a plan."""
+function problem_layout(prob::ToyProblem, id)
+    for o in values(prob.operators)
+        o isa PlannedOperator && return o.layout
+    end
+    throw(UnsupportedError("subcycle $id: group runs on a plan's operators (D196)"))
+end
+
+"""
+    group_dofs(L, dims) -> (Vector{Vector{Int}}, sizes)
+
+Each group's model DOFs, and the group sets' extents, groups in column-major order of the group sets
+(spec/methods.md §18.1): of each variable of `dims` (the plan's `group_dims`),
+the elements whose indices at the group positions are the group's.
+"""
+function group_dofs(L::DofLayout, dims::AbstractDict, id)
+    sizes = nothing
+    out = Vector{Vector{Int}}()
+    for x in sort!(String.(collect(keys(dims))))
+        haskey(L.offset, x) || throw(ConfigError("subcycle $id: group_dims names $x, which is not a state of the model"))
+        ext, pos = L.extents[x], Int.(dims[x])
+        all(p -> 1 <= p <= length(ext), pos) || throw(ConfigError("subcycle $id: group_dims of $x lies outside its shape"))
+        s = ext[pos]
+        sizes === nothing && (sizes = s; out = [Int[] for _ in 1:prod(s; init = 1)])
+        s == sizes || throw(ConfigError("subcycle $id: the group sets have extents $s in $x and $sizes elsewhere"))
+        for (f, c) in enumerate(cells(ext))
+            g = 1
+            stride = 1
+            for (i, p) in enumerate(pos)
+                g += (c[p] - 1) * stride
+                stride *= s[i]
+            end
+            push!(out[g], L.offset[x] + f)
+        end
+    end
+    sizes === nothing && throw(ConfigError("subcycle $id: group needs group_dims (the planner writes it)"))
+    return [sort!(d) for d in out], sizes
+end
+
+"""
+    GroupedSubcycleNode
+
+An adaptive `subcycle` with `group` or `tolerance` (spec/run-config.md §4.8,
+spec/methods.md §18, D196): per group, its child restricted to the group,
+its limits at the group, the error elements (the group's elements of the
+states its leaves write) and its leaves' controllers, which are the group's
+own; `after`, `resolution` as an adaptive subcycle's; `tol` the
+`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`.
+"""
+mutable struct GroupedSubcycleNode <: Node
+    id::String
+    children::Vector{Node}
+    probs::Vector{ToyProblem}
+    limits::Vector{LimitSpec}
+    resolution::Any
+    after::Int
+    tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    errdofs::Vector{Vector{Int}}
+    controllers::Vector{Dict{String, ControllerState}}
+    cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
+end
+# The groups' children have the same ids; the tree lists the first group's.
+children(n::GroupedSubcycleNode) = Node[n.children[1]]
+nodekind(::GroupedSubcycleNode) = "subcycle"
+
+const _GROUP_CHILD_NODES = Union{SequenceNode, StrangNode, LeafNode, SolveNode, MapNode, SubcycleNode}
+
+"""The model DOFs the leaves of `n` write (the error elements of spec/methods.md §18.3), ascending."""
+function _leaf_dofs(n::Node, N, acc = Set{Int}())
+    n isa _GROUP_CHILD_NODES || throw(ConfigError("node $(n.id): a $(nodekind(n)) node is not allowed in a subcycle with group or tolerance (D196)"))
+    if n isa LeafNode
+        union!(acc, n.state === nothing ? (1:N) : n.state.dofs)
+    end
+    foreach(c -> _leaf_dofs(c, N, acc), children(n))
+    return acc
+end
+
+"""
+    build_grouped_subcycle(spec, prob, id, path, pools) -> GroupedSubcycleNode
+
+A subcycle with `group` or `tolerance` (D196): its child built once per
+group from the problem restricted to the group ([`restrict_problem`](@ref)),
+or once over the whole model without `group`.
+"""
+function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String, path::String, pools)
+    haskey(spec, "n") && throw(ConfigError("subcycle node $id: n with group or tolerance"))
+    r = get(spec, "resolution", nothing)
+    res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
+    keeps, gcells = nothing, Any[nothing]
+    if haskey(spec, "group")
+        haskey(spec, "group_dims") || throw(ConfigError("subcycle $id: group needs group_dims (the planner writes it)"))
+        L = problem_layout(prob, id)
+        G, sizes = group_dofs(L, spec["group_dims"], id)
+        keeps = [(m = falses(prob.N); m[g] .= true; m) for g in G]
+        gcells = Any[nothing for _ in G]
+        if isdefined(EarthSciAST, :cell_program)
+            cps = CellPrograms(String.(spec["group"]))
+            gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
+        end
+    end
+    ng = keeps === nothing ? 1 : length(keeps)
+    probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng) for γ in 1:ng]
+    kids = Node[build_node(spec["subcycle"], probs[γ], "$path.subcycle", pools) for γ in 1:ng]
+    after = haskey(spec, "after") ? after_count(kids[1], String(spec["after"]), "subcycle $id: after") : 0
+    lims = LimitSpec[limit_spec(get(spec, "limits", Any[]), probs[γ], "subcycle $id") for γ in 1:ng]
+    errdofs = Vector{Int}[]
+    for (γ, k) in enumerate(kids)
+        d = sort!(collect(_leaf_dofs(k, prob.N)))
+        keeps === nothing || all(i -> keeps[γ][i], d) ||
+            throw(ConfigError("subcycle $id: a leaf of its child writes outside group $γ; group runs on a plan's operators (D196)"))
+        push!(errdofs, d)
+    end
+    tol = nothing
+    if haskey(spec, "tolerance")
+        t = spec["tolerance"]
+        reltol = Float64(get(t, "reltol", 1.0e-3))
+        at = get(t, "abstol", 1.0e-6)
+        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, prob.N)
+        if at isa AbstractDict
+            for (name, v) in at
+                abstol[variable_dofs(prob, name)] .= Float64(v)
+            end
+        end
+        any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
+        tol = (reltol, abstol)
+    end
+    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, errdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+end
+
+# ---------------------------------------------------------------------------
+# Evaluation at the group's cells (spec/methods.md §18.5)
+
+"""
+The cell programs over a subcycle's group sets, by program (`nothing` for a
+program that has none), shared by its groups, with a pool of workspaces each.
+"""
+struct CellPrograms
+    sets::Vector{String}
+    progs::IdDict{Any, Any}
+    lock::ReentrantLock
+end
+CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), ReentrantLock())
+
+"""One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
+struct GroupCells
+    programs::CellPrograms
+    cells::Matrix{Int32}
+end
+
+"""
+    group_cell_program(prog) -> Union{Nothing, Tuple}
+
+Inside a group's run ([`GroupedSubcycleNode`](@ref)), the cell program of
+`prog` over the group sets with the group's cell, or `nothing`: outside a
+group, or for a program with no cell program over the sets (a rule that
+reads another cell along a set, a state the program writes that lacks a set),
+which is then evaluated over the whole domain, to the same values at the
+group's elements.
+"""
+function group_cell_program(prog)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    cps = gc.programs
+    entry = lock(cps.lock) do
+        get!(cps.progs, prog) do
+            try
+                (EarthSciAST.cell_program(prog, cps.sets), Any[])
+            catch err
+                err isa EarthSciAST.EarthSciASTError || rethrow()
+                nothing
+            end
+        end
+    end
+    entry === nothing && return nothing
+    return (entry..., cps.lock, gc.cells)
+end
+
+"""The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
+function group_cells_rhs!(gc, du, U, aux, P, t, set)
+    cp, pool, lk, cells = gc
+    cw = lock(() -> isempty(pool) ? EarthSciAST.rhs_workspace(cp) : pop!(pool), lk)
+    try
+        EarthSciAST.rhs!(du, cp, cw, U, aux, P, t, set, cells)
+    finally
+        lock(() -> push!(pool, cw), lk)
+    end
+    return du
+end
+
+"""Each group's cell (its index on each group set, the first fastest) of groups of `sizes`."""
+function group_cells(sizes::Vector{Int})
+    out = Matrix{Int32}[]
+    for c in cells(sizes)
+        push!(out, reshape(Int32[c...], :, 1))
+    end
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# Running the groups (spec/methods.md §18.2–§18.4)
+
+"""Remove the tape's records after the first `n`."""
+function truncate_tape!(tape::Tape, n::Int)
+    for i in (n + 1):length(tape.records)
+        r = tape.records[i]
+        delete!(tape.index, r isa MacroRecord ? "macro:" * r.path : r.path)
+    end
+    resize!(tape.records, n)
+    return tape
+end
+
+"""The leading nodes' records since record `n0` with the substep's Δ (D182)."""
+function _solve_dt!(tape::Tape, n0::Int, n1::Int, dt::Float64)
+    for i in (n0 + 1):n1
+        tape.records[i] = stamp_dt(tape.records[i], dt)
+    end
+    return tape
+end
+
+"""One substep of the child after its leading solves: the rest of its sequence (with `after`) or the child, over `[a, b]`."""
+function _rest(run, ctx, node::GroupedSubcycleNode, child, history, u, a, b)
+    node.after > 0 || return advance!(run, ctx, child, u, a, b)
+    return advance_sequence!(run, ctx, child, (node.after + 1):length(child.children), copy(history), u, a, b)
+end
+
+"""The leading solves at `a` (with `after`), their sequence history."""
+function _lead(run, ctx, node::GroupedSubcycleNode, child, u, a)
+    history = Vector{eltype(u)}[]
+    node.after > 0 && (u = advance_sequence!(run, ctx, child, 1:node.after, history, u, a, a))
+    return u, history
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Float64, tb::Float64)
+    path = next_path!(ctx, node.id)
+    mode = ctx.mode
+    mode isa ForwardMode || throw(
+        UnsupportedError("subcycle $(node.id): replaying a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint, D196)")
+    )
+    counts = Int[]
+    for γ in eachindex(node.children)
+        gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample)
+        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb) : _group_tolerance!(run, gctx, node, γ, u, ta, tb)
+        # The group's documents are evaluated at its cells (§18.5).
+        u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
+        push!(counts, n)
+    end
+    push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
+    return u
+end
+
+"""Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+    child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
+    a, n = ta, 0
+    while a != tb
+        n0 = length(tape.records)
+        u, history = _lead(run, ctx, node, child, u, a)
+        h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
+        b = isstop ? tb : a + h
+        _solve_dt!(tape, n0, length(tape.records), b - a)
+        u = _rest(run, ctx, node, child, history, u, a, b)
+        a, n = b, n + 1
+    end
+    return u, n
+end
+
+const _GROUP_GAMMA = 0.9
+const _GROUP_QMIN = 0.2
+const _GROUP_QMAX = 10.0
+
+"""
+Group `γ`'s substeps by step doubling (spec/methods.md §18.3): from `a`, the
+pair of one substep over `[a, b]` and two over its halves, accepted when the
+scaled RMS of their difference over the error elements is at most 1. The
+single substep runs on a scratch tape, and a rejected pair's records are
+removed; the leaves' controllers and the occurrence counters are put back to
+their state before whatever is discarded.
+"""
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+    child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
+    reltol, abstol = node.tol
+    tol = Tolerances(reltol, abstol, node.errdofs[γ])
+    ctrls = node.controllers[γ]
+    a, n, hhat = ta, 0, NaN
+    snapshot() = Dict{String, ControllerState}(k => copy(v) for (k, v) in ctrls)
+    restore!(s) = (empty!(ctrls); merge!(ctrls, s); nothing)
+    while a != tb
+        n0 = length(tape.records)
+        y, history = _lead(run, ctx, node, child, u, a)
+        nlead = length(tape.records)
+        p = _params(run, ctx.mode)
+        Lv = first(limit_value(prob, L, y, p, a))
+        h = isnan(hhat) ? min(Lv, tb - a) : min(hhat, Lv, tb - a)
+        while true
+            h, isstop = stop_rule(a, h, tb)
+            b = isstop ? tb : a + h
+            !isstop && a + h == a &&
+                throw(RunFailure("DtLessThanMin", "subcycle $(node.id): the step-doubling substep h = $h does not advance t = $a"))
+            m = a + (b - a) / 2
+            # A map with parameter targets changes the run's parameters (D146).
+            saved, occ, pcur = snapshot(), copy(ctx.occ), run.pcur === nothing ? nothing : copy(run.pcur)
+            restore_p!() = (run.pcur = pcur === nothing ? nothing : copy(pcur); nothing)
+            # y₁, one substep over [a, b], off the tape.
+            scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing)
+            y1 = _rest(run, scratch, node, child, history, y, a, b)
+            restore!(saved)
+            restore_p!()
+            # y₂, two substeps over [a, m] and [m, b], on the tape.
+            ym = _rest(run, ctx, node, child, history, y, a, m)
+            nm = length(tape.records)
+            ym, hist2 = _lead(run, ctx, node, child, ym, m)
+            nlead2 = length(tape.records)
+            y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
+            E = error_norm(y2 .- y1, y, y2, tol)
+            if isfinite(E) && E <= 1
+                _solve_dt!(tape, n0, nlead, b - a)
+                _solve_dt!(tape, nm, nlead2, b - m)
+                q = E == 0 ? 1 / _GROUP_QMAX : clamp(sqrt(E) / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                hhat = (b - a) / q
+                u, a, n = y2, b, n + 2
+                break
+            end
+            # Rejected: nothing of the pair remains.
+            truncate_tape!(tape, nlead)
+            empty!(ctx.occ)
+            merge!(ctx.occ, occ)
+            restore!(saved)
+            restore_p!()
+            if isfinite(E)
+                q = clamp(sqrt(E) / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                hhat = (b - a) / q
+            else
+                hhat = (b - a) * _GROUP_QMIN
+            end
+            h = min(hhat, Lv, tb - a)
+        end
+    end
+    return u, n
+end

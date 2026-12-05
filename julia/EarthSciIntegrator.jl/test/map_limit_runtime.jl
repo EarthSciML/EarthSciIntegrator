@@ -192,10 +192,31 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
         ur, _, _ = ML.replay(run)
         @test ur == run.u
+        # A map among the leading nodes (D196): seed sets x ← k = z + 0.01
+        # after the solve, and the limit 0.1/x reads what the map leaves.
+        run, pp = _run("after_map")
+        @test run.retcode == "Success"
+        l = 0.1 / (1.0 + 0.01)
+        a, dts = 0.0, Float64[]
+        while a != 1.0
+            h, isstop = ML.stop_rule(a, l <= 1.0 - a ? l : 1.0 - a, 1.0)
+            b = isstop ? 1.0 : a + h
+            push!(dts, b - a)
+            a = b
+        end
+        @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [length(dts)]
+        leafdt = [r.dt for r in run.tape.records if r isa ML.LeafRecord]
+        @test length(leafdt) == length(dts) && all(abs.(leafdt .- dts) .< 1.0e-12)
+        # The map's records carry the substep it leads.
+        @test [r.dt for r in run.tape.records if r isa ML.MapRecord] == leafdt
+        x = run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]
+        @test all(abs.(x .- (z .+ 0.01) .* (1 .- dts[end] .* z)) .< 1.0e-12)
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
         run, pp = _run("before")
         @test [r.n for r in run.tape.records if r isa ML.SubcycleRecord] == [1]
         @test all(abs.(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])] .- (1 .- z)) .< 1.0e-12)
-        for (dir, code, at) in (("subcycle-after-not-solve", "step_after_invalid", "/schedule/after"), ("limit-expr-array-faq", "limit_expr_invalid", "/schedule/limits/0/expr"))
+        for (dir, code, at) in (("subcycle-after-not-solve", "step_after_invalid", "/schedule/after"), ("subcycle-after-map-bind-dt", "step_after_invalid", "/schedule/after"), ("limit-expr-array-faq", "limit_expr_invalid", "/schedule/limits/0/expr"))
             e = try
                 ML.plan(joinpath(CONF, "plans", "refusals", dir, "run.json"))
                 nothing

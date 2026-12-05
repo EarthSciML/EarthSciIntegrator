@@ -26,6 +26,11 @@ mutable struct PlanContext
     held::Dict{String, Vector{String}}
     held_models::Dict{String, PlanModel}
     split_samples::Dict{String, Dict{String, Vector{String}}}
+    # D196: each operator's terms as pass 2 gave them on the model as written
+    # (no observed held), which the coupling test of a grouped subcycle reads;
+    # and the paths of the leaves inside a subcycle with group or tolerance.
+    pass2_terms::Dict{String, Vector{Term}}
+    grouped_leaves::Set{String}
 end
 
 """The model as operator `name` sees it: with its held observeds as states (§5.4.1), or the model itself."""
@@ -44,7 +49,8 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     time = resolve_time(m, inp.config; tspan)
     return PlanContext(
         inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
-        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}()
+        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}(),
+        Dict{String, Vector{Term}}(), Set{String}()
     )
 end
 
@@ -120,6 +126,10 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     # Preserve this tree when holds narrow a leaf's locality. Regrouping
     # operators could put an observed back in the leaf that holds it.
     ctx.held = held_inputs(ctx, root)
+    for o in opnames
+        ctx.pass2_terms[o] = ctx.ops[o].terms
+    end
+    ctx.grouped_leaves = grouped_leaves(root)
     for o in sort!(collect(keys(ctx.held)))
         ctx.held_models[o] = with_held(m, ctx.held[o])
         with_op_model(() -> held_terms!(ctx, ctx.ops[o], Set(ctx.held[o])), ctx, o)
