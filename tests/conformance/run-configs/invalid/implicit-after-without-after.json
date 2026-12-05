@@ -1,0 +1,6 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "m.esm",
+  "schedule": {"split_explicit": {"slow": "s", "fast": ["f"], "alg": "WRF_RK3", "substeps": 4,
+                                  "implicit_after": [{"op": "g", "reform": ["M.x"]}]}}
+}
