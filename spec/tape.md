@@ -23,7 +23,7 @@ Invocation order within a macro step is the execution order. Paths and order are
 | Node | Recorded per invocation |
 |---|---|
 | `leaf`, `coupled` | `t`, `Δ`; for a `coupled` node with algebraic operators, the unknowns its consistent initialization converged to and the iterations it took (spec/methods.md §14.4); the accepted steps as a list of `(t_n, h_n)`; counts of accepted and rejected steps; the return code. Under `dt_scope: cell` per-cell counts and codes instead of steps, and under `shard` per-shard steps and compositions (spec/partitioning.md §11). For SDIRK and IMEX leaves, nothing about Newton iterations: the adjoint differentiates the converged stages (spec/adjoint.md §4.3). |
-| `subcycle` | the number of substeps and, under `limits`, each substep's size and the limit that set it. |
+| `subcycle` | the number of substeps and, under `limits`, each substep's size and the limit that set it. With `group` or `tolerance` (D196), also `groups`, the number of substeps each group took, in group order (spec/methods.md §18.4; one entry without `group`); the number of substeps is their sum. The records of the nodes inside are those of each group's kept substeps, group by group; a rejected substep pair's, and the single substep a pair is compared with, are not on the tape. |
 | `every` | whether it fired, and Δₑ when it did (spec/run-config.md §4.9). |
 | `map` | the mask of discrete decisions the map recorded (operator-interface.md §7). |
 | `solve` | the converged unknowns and the `recover` actions taken (M4b); with a bounded unknown, the active set (below). |

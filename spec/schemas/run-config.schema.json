@@ -337,10 +337,32 @@
         "n": {"type": "integer", "minimum": 1},
         "limits": {"$ref": "#/$defs/limits"},
         "resolution": {"description": "With limits: the substeps' resolution, a duration or \"none\"; default step.resolution (spec/run-config.md §4.8, D142).", "anyOf": [{"$ref": "#/$defs/duration"}, {"const": "none"}]},
-        "after": {"description": "With limits: the id of a child of the subcycle's sequence, a solve node with only solve nodes before it; each substep runs them first and evaluates the limits on the state they leave (spec/run-config.md §4.8, D182).", "$ref": "#/$defs/identifier"}
+        "after": {"description": "With limits: the id of a child of the subcycle's sequence, a solve node with only solve nodes before it; each substep runs them first and evaluates the limits on the state they leave (spec/run-config.md §4.8, D182).", "$ref": "#/$defs/identifier"},
+        "group": {"description": "Index sets held by every state the child writes: each group (a cell of the sets) runs its own substep sequence, its limits taken at the group (spec/run-config.md §4.8, D196).", "type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "group_dims": {"description": "Written by the planner (spec/plan.md §7.1, D196): each variable the child writes to the 1-based positions of the group's index sets in its shape.", "type": "object", "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}},
+        "tolerance": {
+          "description": "Substeps sized by step doubling against these tolerances, on the states the child's leaves write; limits, when given, cap each substep (spec/run-config.md §4.8, spec/methods.md §18.3, D196).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reltol": {"$ref": "#/$defs/positiveNumber"},
+            "abstol": {
+              "oneOf": [
+                {"$ref": "#/$defs/positiveNumber"},
+                {
+                  "type": "object", "minProperties": 1,
+                  "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+                  "additionalProperties": {"$ref": "#/$defs/positiveNumber"}
+                }
+              ]
+            }
+          }
+        }
       },
-      "oneOf": [{"required": ["n"]}, {"required": ["limits"]}],
-      "dependentRequired": {"resolution": ["limits"], "after": ["limits"]}
+      "if": {"required": ["n"]},
+      "then": {"not": {"anyOf": [{"required": ["limits"]}, {"required": ["tolerance"]}, {"required": ["group"]}]}},
+      "else": {"anyOf": [{"required": ["limits"]}, {"required": ["tolerance"]}]},
+      "dependentRequired": {"resolution": ["limits"], "after": ["limits"], "group_dims": ["group"]}
     },
     "everyNode": {
       "type": "object",

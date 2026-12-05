@@ -1,0 +1,331 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "subcycle_groups",
+  "description": "spec/toy-problems.md \u00a71.16: two cells of different stiffness, algebraic z with z + z^3 = c (c = 0.25, 2), x' = -k x with the observed k = s z (s = 1, 40), and two states that read the first cell's x: w' = m (x_1 - w) and v' = -0.1 x1 v with the observed x1 = x_1. An adaptive subcycle over the solve and the decay leaf runs one substep sequence per cell (group, D196)."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "z": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0,
+     "description": "algebraic unknown"
+    },
+    "c": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.25,
+      2.0
+     ]
+    },
+    "s": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      1.0,
+      40.0
+     ]
+    },
+    "m": {
+     "type": "parameter",
+     "default": 0.5
+    },
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "w": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0
+    },
+    "v": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "k": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "the observed decay rate s z"
+    },
+    "x1": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "the observed x at the first cell, at every cell"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "+",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "z",
+            "i"
+           ]
+          },
+          {
+           "op": "^",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "z",
+              "i"
+             ]
+            },
+            3
+           ]
+          }
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "c",
+          "i"
+         ]
+        }
+       ]
+      }
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "k",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "x",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "k",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        {
+         "op": "index",
+         "args": [
+          "s",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "z",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "w"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        "m",
+        {
+         "op": "-",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            1
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "w",
+            "i"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "x1",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "index",
+       "args": [
+        "x",
+        1
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "v"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -0.1,
+        {
+         "op": "index",
+         "args": [
+          "x1",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "v",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 1
+  }
+ }
+}
