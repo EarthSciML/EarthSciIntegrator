@@ -145,10 +145,14 @@ fn expand(r: &str, vars: &mut BTreeMap<String, Value>) -> String {
 
 /// The files a load of the model at `root` can read (spec/plan.md §11.1):
 /// each file's canonical path and SHA-256, and the environment variables
-/// the refs name (null when unset); or why there is no key.
-fn scan(
-    root: &Path,
-) -> std::result::Result<(BTreeMap<PathBuf, String>, BTreeMap<String, Value>), String> {
+/// the refs name (null when unset).
+struct Scan {
+    files: BTreeMap<PathBuf, String>,
+    vars: BTreeMap<String, Value>,
+}
+
+/// [`Scan`] of the model at `root`, or why there is no key.
+fn scan(root: &Path) -> std::result::Result<Scan, String> {
     let canon =
         |p: &Path| fs::canonicalize(p).map_err(|e| format!("cannot resolve {}: {e}", p.display()));
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
@@ -211,7 +215,7 @@ fn scan(
             }
         }
     }
-    Ok((files, vars))
+    Ok(Scan { files, vars })
 }
 
 /// The manifest of spec/plan.md §11.1 for the run config `rc` planned with
@@ -224,7 +228,7 @@ pub fn manifest(rc: &RunConfig, options: &crate::Options) -> std::result::Result
     }
     let rc_path = fs::canonicalize(&rc.path)
         .map_err(|e| format!("cannot resolve {}: {e}", rc.path.display()))?;
-    let (files, mut vars) = scan(&rc.dir().join(model))?;
+    let Scan { files, mut vars } = scan(&rc.dir().join(model))?;
     for (k, v) in std::env::vars() {
         if planner_variable(&k) {
             vars.insert(k, Value::String(v));
@@ -390,7 +394,7 @@ mod tests {
         )
         .unwrap();
         fs::write(lib.join("c.esm"), "not json").unwrap();
-        let (files, vars) = scan(&dir.join("root.esm")).unwrap();
+        let Scan { files, vars } = scan(&dir.join("root.esm")).unwrap();
         let names: Vec<String> = files
             .keys()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -400,14 +404,15 @@ mod tests {
         // A changed file changes its hash.
         let before = files.clone();
         fs::write(lib.join("c.esm"), "not json either").unwrap();
-        assert_ne!(scan(&dir.join("root.esm")).unwrap().0, before);
+        assert_ne!(scan(&dir.join("root.esm")).unwrap().files, before);
         // A ref the scan cannot resolve, and a URL, give no key.
         fs::write(lib.join("b.esm"), r#"{"ref": "missing.esm"}"#).unwrap();
         assert!(scan(&dir.join("root.esm"))
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("names no file"));
         fs::write(lib.join("b.esm"), r#"{"ref": "https://example.org/x.esm"}"#).unwrap();
-        assert!(scan(&dir.join("root.esm")).unwrap_err().contains("URL"));
+        assert!(scan(&dir.join("root.esm")).err().unwrap().contains("URL"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
