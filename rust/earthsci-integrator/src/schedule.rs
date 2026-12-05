@@ -3339,6 +3339,20 @@ impl<T: Scalar> RunSpec<T> {
                     .values()
                     .flat_map(|l| l.forcing_refresh_times().iter().copied()),
             )
+            .chain(
+                schedule
+                    .maps
+                    .iter()
+                    .map(|m| &m.op)
+                    .chain(
+                        schedule
+                            .splits
+                            .iter()
+                            .flat_map(|s| &s.stage_maps)
+                            .map(|m| &m.op),
+                    )
+                    .flat_map(|op| op.forcing_refresh_times().iter().copied()),
+            )
             .filter(|&x| x > tspan.0 && x <= tspan.1)
             .collect();
         extra.sort_by(f64::total_cmp);

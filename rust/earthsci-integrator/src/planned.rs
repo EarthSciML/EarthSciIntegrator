@@ -1839,7 +1839,7 @@ fn load_plan_from<T: Scalar>(
     }
     // The map and limit documents' programs, built before the forcing
     // timeline so that a data-fed parameter only they read (a map's source,
-    // spec/plan.md §4.1, D189) has its slot, and so its records.
+    // spec/plan.md §4.1, D193) has its slot, and so its records.
     let mut limit_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
         if kind != "limit" && kind != "map" {
@@ -2848,6 +2848,10 @@ struct PlannedMap {
 impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn forcing_refresh_times(&self) -> &[f64] {
+        use crate::algebraic::FrozenEval;
+        self.frozen.forcing_refresh_times()
     }
     fn writes(&self) -> Vec<usize> {
         let mut w: Vec<usize> = self.targets.iter().flatten().copied().collect();

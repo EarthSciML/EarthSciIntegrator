@@ -123,6 +123,44 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         end
     end
 
+    @testset "a map source alone reads discrete data (D193)" begin
+        doc = decay_step_doc()
+        m = doc["models"]["Decay"]
+        # Keep the leaf independent of both data-fed parameters. The map
+        # replaces z at each step start; its leaf tendency is zero.
+        m["equations"][1]["rhs"]["values"][1]["expr"] =
+            Dict("op" => "*", "args" => [-1.0e-4, Dict("op" => "index", "args" => ["Decay.u", "i"])])
+        m["variables"]["from_file"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
+        m["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"], "default" => 0.0)
+        push!(m["equations"], Dict("lhs" => "from_file", "rhs" => "Decay.F_k"))
+        push!(m["equations"], Dict(
+            "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
+            "rhs" => Dict("op" => "*", "args" => [0.0, "Decay.z"])
+        ))
+        rc = decay_config(write_toy("data_map_source.esm", doc))
+        rc["operators"]["set_z"] = Dict("map" => Dict("Decay.z" => "Decay.from_file"))
+        rc["schedule"] = Dict("sequence" => [Dict("map" => "set_z"), rc["schedule"]])
+        rc["step"] = Dict("limits" => [Dict("max" => 7200)], "hit" => ["forcing_refresh"])
+        dir = plan_data_case("data.map_source", rc, tspan)
+        run, pp = build_plan_run(dir)
+        @test collect(keys(pp.plan["forcing"])) == ["Decay.F_k"]
+        @test pp.forcing.names == ["Decay.F_k"]
+        forward!(run)
+        @test run.retcode == "Success"
+        @test run.bounds == [79200.0; saveat]
+        z = EarthSciIntegrator.layout_dofs(pp, ["Decay.z"])
+        @test run.u[z] == [1.0e-4 * (1 + i / 2 + 1 / 4) for i in 0:2]
+        @test first(EarthSciIntegrator.replay(run)) == run.u
+        empty!(rc["step"]["hit"])
+        err = try
+            plan_data_case("data.map_source.no_refresh", rc, tspan)
+            nothing
+        catch e
+            e
+        end
+        @test err isa EarthSciIntegrator.PlannerRefusal && err.code == "forcing_refresh_not_hit"
+    end
+
     @testset "initial conditions follow assigned fields to their data" begin
         doc = toy_doc("data_decay_ic.esm")
         m = doc["models"]["Decay"]

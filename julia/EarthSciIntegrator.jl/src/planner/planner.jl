@@ -89,6 +89,7 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     ctx.terms = build_terms(m; inline = String[String(x) for x in get(config, "inline", String[])])  # D144
     mark_used_forcing!(m, ctx.terms)                     # §4.1
     union!(m.used_forcing, limit_forcing(m, config))
+    union!(m.used_forcing, map_forcing(m, config))        # D193
     term_localities!(ctx, ctx.terms)
     ctx.maps = map_operators(m, config)                  # §5.1.5, before selection's refusals
     ctx.ops = select_operators(m, ctx.terms, config)

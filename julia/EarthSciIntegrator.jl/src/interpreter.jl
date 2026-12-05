@@ -291,6 +291,9 @@ function build_run(
     # the planner requires (spec/plan.md §7.3). They and the caller's tstops
     # are tstops like the output times, and are not reported.
     epochs = reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])
+    for n in nodes
+        n isa MapNode && append!(epochs, forcing_epochs(n.op))
+    end
     for l in values(prob.limits)
         append!(epochs, forcing_epochs(l))
     end

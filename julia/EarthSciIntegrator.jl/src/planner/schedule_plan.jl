@@ -1227,11 +1227,11 @@ function check_forcing_refresh(ctx, step::AbstractDict)
                 "a step must not cross a forcing epoch (spec/plan.md §7.3)"
         )
     end
-    for n in limit_forcing(m, ctx.config)
+    for (kind, readers) in (("step limit", limit_forcing(m, ctx.config)), ("map operator", map_forcing(m, ctx.config))), n in readers
         m.forcing[n].cadence == "discrete" || continue
         refuse(
             "forcing_refresh_not_hit", hit === nothing ? "/step" : "/step/hit",
-            "a step limit reads the time-varying data-fed parameter $n, so step.hit must name forcing_refresh"
+            "a $kind reads the time-varying data-fed parameter $n, so step.hit must name forcing_refresh"
         )
     end
     return nothing
