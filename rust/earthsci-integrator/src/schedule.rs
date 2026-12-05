@@ -1473,6 +1473,56 @@ fn build_split<T: Scalar>(
             )));
         }
     }
+    // D186: the first stage's frozen operators, evaluated once at y^n and
+    // added to the first stage's slow tendency only (WRF's relax_bdy_dry
+    // on mu_tend, called on rk_step == 1); they may write fast states.
+    let frozen_first = if se.frozen_first.is_empty() {
+        None
+    } else {
+        let mut seen = BTreeSet::new();
+        for name in &se.frozen_first {
+            if pb.algebraic.contains_key(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first operator {name:?} is algebraic"
+                )));
+            }
+            let part = if se.slow.contains(name) {
+                "slow"
+            } else if se.fast.contains(name) {
+                "fast"
+            } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+                "scalar"
+            } else if se.finish_last.contains(name) {
+                "finish_last"
+            } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+                "frozen"
+            } else if se.implicit_after.iter().any(|entry| &entry.op == name) {
+                "implicit_after"
+            } else if !seen.insert(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first names {name:?} twice"
+                )));
+            } else {
+                continue;
+            };
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both frozen_first and {part}"
+            )));
+        }
+        let v = json!({"leaf": se.frozen_first, "alg": "ForwardEuler", "dt": "step"});
+        let leaf = build_leaf(&leaf_node(v)?, &format!("{id}.frozen_first"), pb, needs)?;
+        if let Some(op) = leaf
+            .ops
+            .iter()
+            .find(|op| !op.averaged().is_empty() || !op.started().is_empty() || op.holds())
+        {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: frozen_first operator {:?} has held inputs; it is evaluated at the step's start state and holds nothing",
+                op.name()
+            )));
+        }
+        Some(leaf)
+    };
     let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
     for (key, verb, when, expected, actual) in [
         (
@@ -1653,6 +1703,7 @@ fn build_split<T: Scalar>(
         .dofs
         .iter()
         .chain(scalar.iter().flat_map(|l| l.dofs.iter()))
+        .chain(frozen_first.iter().flat_map(|l| l.dofs.iter()))
         .copied()
         .filter(|j| !fast_dofs.contains(j))
         .collect();
@@ -1671,6 +1722,7 @@ fn build_split<T: Scalar>(
         scalar,
         scalar_last,
         finish_last,
+        frozen_first,
         implicit_after,
         scalar_binds,
         finish_binds,

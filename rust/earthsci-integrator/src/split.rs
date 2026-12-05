@@ -45,6 +45,12 @@
 //! previous step's diabatic heating back out of θ there, with the column
 //! mass of the last stage's start.
 //!
+//! The `frozen_first` operators (D186) are evaluated once at `y^n`, as the
+//! frozen ones are, and their tendency is added to the first stage's slow
+//! tendency only, fast states included: WRF's `relax_bdy_dry` writes the
+//! column mass's lateral-boundary relaxation into `mu_tend` on
+//! `rk_step == 1` only, and `rk_tendency` zeroes `mu_tend` in every stage.
+//!
 //! The `stage_map` maps (D184) are applied, in order, to every stage's
 //! result, after its scalar update and finishing operators, at the stage's
 //! end time `t^n + Δ_k`: WRF's `bound_tke` clips the TKE into
@@ -94,6 +100,9 @@ pub struct SplitSpec<T: Scalar> {
     /// scalar update (D183), as WRF's `small_step_finish` removes the
     /// previous step's diabatic heating on `rk_step == rk_order`.
     pub finish_last: Option<LeafSpec<T>>,
+    /// The operators evaluated once at `y^n` whose tendency is added to the
+    /// first stage's slow tendency only (D186).
+    pub frozen_first: Option<LeafSpec<T>>,
     /// Parameter bindings for each scalar operator.
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// Parameter bindings for each finishing operator.
@@ -102,7 +111,7 @@ pub struct SplitSpec<T: Scalar> {
     /// update and finishing operators (D184), as WRF's `bound_tke` clips
     /// the TKE after every `rk_update_scalar`.
     pub stage_maps: Vec<StageMap<T>>,
-    /// The model DOFs that the slow, frozen or scalar operators write and
+    /// The model DOFs that the slow, frozen, frozen_first or scalar operators write and
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
     /// The operators applied by backward Euler after a fast operator's
@@ -304,6 +313,20 @@ impl<T: Scalar> SplitSpec<T> {
             b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, held);
             b.frozen_sum()
         };
+        // D186: the first stage's frozen tendency, once at y^n, over the
+        // model state.
+        let first = match &self.frozen_first {
+            None => None,
+            Some(ff) => {
+                let b = ff.bound(&yn);
+                b.set_step(t0, delta);
+                let x = ff.gather(&yn);
+                let mut rs = vec![T::zero(); x.len()];
+                b.rhs(&mut rs, &x, cx.p, t0);
+                calls += 1;
+                Some(rs)
+            }
+        };
         // D185: an implicit_after operator's inputs are held, lagged and
         // carried as the fast operators' are.
         let fast_ops = self
@@ -387,6 +410,18 @@ impl<T: Scalar> SplitSpec<T> {
                             .collect();
                         return Err(Error::Run(format!(
                             "split_explicit {}: nonfinite slow tendency at DOF {j} in the stage from t = {tk}{faults}",
+                            self.id
+                        )));
+                    }
+                }
+            }
+            // D186: the first stage adds the frozen_first tendency.
+            if let (0, Some(ff), Some(rs)) = (k, &self.frozen_first, &first) {
+                for (i, &j) in ff.dofs.iter().enumerate() {
+                    r[j] += rs[i];
+                    if !r[j].is_finite() {
+                        return Err(Error::Run(format!(
+                            "split_explicit {}: nonfinite frozen_first tendency at DOF {j} at t = {t0}",
                             self.id
                         )));
                     }
