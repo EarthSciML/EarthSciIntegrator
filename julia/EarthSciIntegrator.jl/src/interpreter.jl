@@ -1191,7 +1191,10 @@ time, in order; `q` is the integrated functional of a functional over time
 (`nothing` otherwise).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
-    isempty(tape.records) && length(run.bounds) > 1 && throw(ReplayMismatchError("replay requires a recorded tape"))
+    K = length(run.bounds) - 1
+    if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
+        throw(ReplayMismatchError("replay requires a recorded tape"))
+    end
     T = promote_type(eltype(u0), eltype(p))
     u = convert(Vector{T}, copy(u0))
     pp = convert(Vector{T}, copy(p))
@@ -1201,13 +1204,15 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         times = sort!(unique!(vcat(times, run.planned_output.times)))
     end
     visit = (t, x) -> (t in times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
-    K = length(run.bounds) - 1
     haskey(tape, "macro:$K") && throw(ReplayMismatchError("the tape has more than the run's $K macro steps"))
     timefun = run.functional !== nothing && run.functional.over === :time
     qacc = timefun ? Ref{Any}(zero(T)) : nothing
     frozen = split_frozen_operators(run)
     finish = isempty(frozen) ? nothing : frozen_checkpoint(run)
     restore_frozen!(run, Dict(), frozen)
+    # An external tape can replay a run that kept no per-macro firing state.
+    every_last = run.every_last
+    run.every_last = Dict{String, Float64}()
     try
         for k in 0:(K - 1)
             u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
@@ -1215,6 +1220,7 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
             tb in times && push!(outputs, (tb, copy(u)))
         end
     finally
+        run.every_last = every_last
         finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)

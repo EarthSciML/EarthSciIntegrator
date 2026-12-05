@@ -342,6 +342,51 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             ["root", "transport", "root.0.0", "root.0.0.subcycle", "root.0.1", "chem"]
     end
 
+    @testset "replay of history-free runs" begin
+        @testset "failed limited run" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+                "schedule" => Dict(
+                    "leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step",
+                    "domain" => Dict("nonnegative" => "all", "on_violation" => "reject")
+                ),
+                "step" => Dict("limits" => [Dict("max" => 0.25)])
+            )
+            run = forward!(build_run(cfg; tspan = (0, 1), p = [1.0, -1.0], u0 = [0.02]))
+            @test run.retcode == "DomainViolation"
+            @test run.accepted == 1
+            @test_throws ReplayMismatchError replay(run)
+
+            zero_span = forward!(build_run(cfg; tspan = (0, 0)))
+            @test zero_span.retcode == "Success"
+            @test replay(zero_span) == (zero_span.u0, zero_span.outputs[2:end], nothing)
+        end
+        @testset "external tape with an every node" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:source_decay_map",
+                "schedule" => Dict(
+                    "sequence" => [
+                        Dict("leaf" => "source", "alg" => "ForwardEuler", "dt" => "step"),
+                        Dict("every" => Dict("map" => "decay"), "period" => 1),
+                    ]
+                ),
+                "step" => Dict("dt" => 0.5)
+            )
+            recorded = forward!(build_run(cfg; tspan = (0, 2)); history = true)
+            run = forward!(build_run(cfg; tspan = (0, 2)))
+            @test isempty(run.every_at) && !isempty(run.every_last)
+            every_last = run.every_last
+            expected = (run.u, run.outputs[2:end], nothing)
+            @test replay(run; tape = recorded.tape) == expected
+            @test run.every_last === every_last
+
+            incomplete = deepcopy(recorded.tape)
+            delete!(incomplete.index, "macro:1")
+            @test_throws ReplayMismatchError replay(run; tape = incomplete)
+            @test run.every_last === every_last
+        end
+    end
+
     @testset "replay refuses a tape that does not fit the run" begin
         Mismatch = EarthSciIntegrator.ReplayMismatchError
         MacroRecord = EarthSciIntegrator.MacroRecord
