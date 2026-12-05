@@ -79,6 +79,7 @@ fn ix(v: &str) -> Value {
 fn planned(
     name: &str,
     doc: &Value,
+    operators: Value,
     schedule: Value,
     step_dt: f64,
     tspan: (f64, f64),
@@ -89,7 +90,7 @@ fn planned(
     std::fs::write(&model, serde_json::to_vec_pretty(doc).unwrap()).unwrap();
     let rc = json!({
         "esm_integrator": "0.1.0", "model": format!("{name}.esm"),
-        "operators": {"emis": {"select": {"components": "Emis"}}},
+        "operators": operators,
         "schedule": schedule,
         "step": {"dt": step_dt, "hit": ["forcing_refresh", "output"]},
     });
@@ -99,6 +100,7 @@ fn planned(
     let _ = std::fs::remove_dir_all(&plan_dir);
     let options = Options {
         time: Some(json!({"start": tspan.0, "end": tspan.1})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
@@ -156,6 +158,7 @@ fn adjoint_takes_the_forward_steps_forcing() {
         let (lp, _, pj) = planned(
             &format!("monthly_decay_{alg}"),
             &decay_doc(),
+            json!({"emis": {"select": {"components": "Emis"}}}),
             schedule,
             50.0 * DAY,
             tspan,
@@ -242,6 +245,7 @@ fn provider_clock_without_a_time_origin() {
     let (lp, _, pj) = planned(
         "no_origin",
         &doc,
+        json!({"emis": {"select": {"components": "Emis"}}}),
         json!({"leaf": "emis", "alg": "Tsit5", "control": ctl}),
         50.0 * DAY,
         tspan,
@@ -293,6 +297,7 @@ fn every_run_of_a_plan_hits_the_refresh_times() {
     let (lp, _, pj) = planned(
         "monthly_decay_hits",
         &decay_doc(),
+        json!({"emis": {"select": {"components": "Emis"}}}),
         json!({"leaf": "emis", "alg": "Tsit5", "control": ctl}),
         50.0 * DAY,
         tspan,
@@ -317,4 +322,46 @@ fn every_run_of_a_plan_hits_the_refresh_times() {
     for (&gi, &ci) in g.u0.iter().zip(fwd.final_state()) {
         assert!((gi - ci).abs() < 1e-12 * ci.abs().max(1.0), "{gi} vs {ci}");
     }
+}
+
+#[test]
+fn stage_map_uses_left_forcing_at_refresh_boundary() {
+    let mut doc = decay_doc();
+    let emis = &mut doc["models"]["Emis"];
+    emis["variables"]["record"] = json!({"type": "unknown", "units": "1", "shape": ["x"]});
+    emis["variables"]["seconds"] = json!({"type": "parameter", "units": "s", "default": 1.0});
+    emis["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "record", "rhs": over_cells(json!({"op": "*", "args": ["seconds", ix("Emis.E")]}))
+    }));
+    doc["models"]["Fast"] = json!({
+        "variables": {"x": {"type": "unknown", "default": 0.0}},
+        "equations": [{"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": 1.0}]
+    });
+    let tspan = (30.0 * DAY, 31.0 * DAY);
+    let (lp, _, _) = planned(
+        "monthly_stage_map",
+        &doc,
+        json!({
+            "emis": {"select": {"components": "Emis"}},
+            "fast": {"select": {"components": "Fast"}},
+            "record": {"map": {"Emis.c": "Emis.record"}}
+        }),
+        json!({"split_explicit": {"slow": "emis", "fast": "fast", "alg": "WRF_RK3",
+                                  "substeps": 2, "stage_map": "record"}}),
+        DAY,
+        tspan,
+    );
+    assert_eq!(lp.timeline.refresh_times(), [tspan.1]);
+    let left = lp.timeline.epoch(0).bufs()["Emis.E"].to_vec();
+    assert_ne!(left.as_slice(), &*lp.timeline.epoch(1).bufs()["Emis.E"]);
+    let run = RunSpec::with_problem(lp.problem, &lp.run_config, tspan, None).unwrap();
+    let result = run.forward(&run.u0(), &run.problem.p).unwrap();
+    let mapped: Vec<_> = run
+        .problem
+        .variables
+        .iter()
+        .zip(result.final_state())
+        .filter_map(|(name, &value)| (name == "Emis.c").then_some(value))
+        .collect();
+    assert_eq!(mapped, left);
 }

@@ -699,3 +699,46 @@ fn bound_programs_read_the_sampled_forcing() {
         assert_ne!(a, b, "{op}: {:?}", bound.forcing_slot_names());
     }
 }
+
+/// §4.1: a data-fed parameter read only through a map operator's source
+/// observed is used (WRF's initial column mass from the input file, a map
+/// `{Host.mu: In.mu}` run before the dynamics): the plan's forcing carries
+/// it, so the runtime can fill the map document's forcing slot.
+#[test]
+fn map_source_forcing_in_the_plan() {
+    let (mut m, mut r) = inputs();
+    // A used data-fed parameter needs a default (forcing_without_scale).
+    m["models"]["Met"]["variables"]["Q"]["default"] = json!(0.5);
+    m["models"]["Met"]["variables"]["qo"] = json!({"type": "unknown"});
+    m["models"]["Met"]["variables"]["q0"] = json!({"type": "parameter", "default": 0.0});
+    m["models"]["Met"]["equations"] =
+        json!([{"lhs": "qo", "rhs": {"op": "index", "args": ["Q", 2]}}]);
+    r["operators"]["init_kz"] = json!({"map": {"Met.q0": "Met.qo"}});
+    let seq = r["schedule"]["sequence"].as_array_mut().unwrap();
+    seq.insert(0, json!({"map": "init_kz"}));
+    let p = plan_of("map_source", &m, &r).unwrap_or_else(|e| panic!("{e}"));
+    let plan = p.plan_json();
+    assert_eq!(
+        plan["forcing"]["Met.Q"],
+        json!({"shape": ["x"], "source": "Scale", "file_variable": "Q",
+               "cadence": "const", "records_per_sample": 1}),
+        "{}",
+        plan["forcing"]
+    );
+    // The map's document declares Q as data-fed (§6.3), which the runtime
+    // checks against the plan's forcing.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("forcing")
+        .join("map_source_out");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    p.write(&dir).unwrap();
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("derived/init_kz.map.esm")).unwrap())
+            .unwrap();
+    assert_eq!(
+        doc["models"]["Met"]["variables"]["Q"]["update"]["source"], "Scale",
+        "{}",
+        doc["models"]["Met"]
+    );
+}

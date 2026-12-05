@@ -106,6 +106,13 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 - Variant `picard_stiff.esm` (D139): $c_i = 2.5 i$, roots $(1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2)$, where plain Picard diverges (its rate $2z^2/(1+z^2)$ exceeds 1 at every root); case `underrelax_frozen` recovers with $\nu$ under-relaxed by 0.5.
 - Variant `picard_faces.esm` (D137): the same over `cell` × `face` (2 × 2), $c = ((0.25, 0.5), (0.75, 1.0))$ (rows by cell), so the same four roots; case `l1_by_face` converges on the relative change of $\nu$ under `norm: {"l1_by": "face"}` (`stride` 2, `count` 2).
 
+### 1.15 `freeze_relax` (D189)
+
+A leaf's `freeze` (spec/run-config.md §4.2). Fixture `toy_freeze_relax`.
+
+- States $a$ (a particle's dissolved amount, $a(0) = 1$) and $g$ (the gas, $g(0) = 3$); $a' = k(g - h a)$, $g' = -a'$, with $k = 0.5$ and the observed effective Henry's constant $h = H_0(1 + c\,a)$, $H_0 = 2$, $c = 0.3$. One `BackwardEuler` leaf with `implicit_solve` `linearized`, `dt` `step`, `step.dt` 1 on $[0, 2]$.
+- Case `frozen` (`freeze: ["Box.heff"]`): each step is backward Euler of the linear relaxation with $h$ at the step's start, $x = 1 + k\,h(a_n)$, $g_{n+1} = (T - a_n/x)/(1 + k/x)$, $a_{n+1} = (a_n + k\,g_{n+1})/x$, $T = a_n + g_n$ (MOSAIC's `ASTEM_semi_volatiles` with one section); case `unfrozen`: the linearized step with the full Jacobian, which differs.
+
 ### 1.13 `solve_limit` (M4b)
 
 Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solve_limit`.

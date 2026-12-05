@@ -379,6 +379,8 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
         P = parse_duration(spec["period"], prob, "every $id: period")
         φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
         return EveryNode(id, build_node(spec["every"], prob, "$path.every", workspace_pools), P, φ)
+    elseif kind == "split_explicit"
+        return build_split(spec[kind], prob, id, workspace_pools)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"
@@ -729,7 +731,7 @@ end
 commit_frozen!(s::OperatorSum) = (foreach(op -> op isa FrozenTendency && commit_frozen!(op), s.ops); nothing)
 has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
 
-function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_pools = ForwardWorkspacePools())
+function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_pools = ForwardWorkspacePools(); split = false)
     for k in keys(spec)
         k in _LEAF_KEYS || throw(ConfigError("unknown key '$k' on leaf $id"))
     end
@@ -760,7 +762,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
                 push!(
                     fevery, (
                         parse_duration(e["period"], prob, "leaf $id: frozen period"),
-                        haskey(e, "phase") ? parse_duration(e["phase"], prob, "leaf $id: frozen phase") : 0.0,
+                        get(e, "phase", 0) == 0 ? 0.0 : parse_duration(e["phase"], prob, "leaf $id: frozen phase"),
                     )
                 )
                 e = e["every"]
@@ -877,7 +879,10 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     isolve == "linearized" && tab.name == "BackwardEuler" && (method = IMEXEulerMethod(tab, true))
     implicit = method isa ImplicitMethod
     opsum = OperatorSum(ops)
-    for op in ops, call in (:rhs, :jvp_u, :vjp_u)
+    # Split stages have no adjoint and the fast implicit stages form their
+    # Jacobian directly. Explicit split operators may provide only their RHS.
+    required_calls = split ? (:rhs,) : (:rhs, :jvp_u, :vjp_u)
+    for op in ops, call in required_calls
         provides(op, call) || throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide $call"))
     end
     # D145: the frozen sum joins the leaf's sum (and an IMEX leaf's explicit
@@ -906,7 +911,9 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
         # At M1 the toy operators' hand-derived `jac` is the symbolic Jacobian.
         jacobian in ("auto", "symbolic") ||
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
-        linsolve = parse_linsolve(get(spec, "linsolve", nothing), structure(opsum), id)
+        st = structure(opsum)
+        auto_banded = split && ls === nothing && st isa ColumnStructure
+        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id)
         # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
         # sum (operator-interface.md §3, D145).
         jac_ops = ops[jac_indices]

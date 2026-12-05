@@ -195,7 +195,7 @@ impl<T: Scalar> SparseBlockMatrix<T> {
 /// Sparse factors of `P W = L U`. Rows pivot within their original cell block.
 #[derive(Debug, Clone)]
 pub struct SparseBlockLu<T> {
-    /// The row scales (D193), in leaf order.
+    /// The row scales (D194), in leaf order.
     rs: Vec<T>,
     original: Option<SparseBlockMatrix<T>>,
     solve_buffer: SolveBuffer<T>,
@@ -244,7 +244,7 @@ impl<T: Scalar> SparseBlockLu<T> {
             "sparse_block_lu needs assembled columns"
         );
         let n = matrix.columns.len();
-        // Row equilibration (D193, crate::linalg).
+        // Row equilibration (D194, crate::linalg).
         self.rs.clear();
         self.rs.resize(n, T::from_f64(1.0));
         if equilibrate {

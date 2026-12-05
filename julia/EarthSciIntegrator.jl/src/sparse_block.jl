@@ -34,7 +34,7 @@ end
 
 """Sparse factors of `P W = L U`. Rows pivot within their original cell block."""
 struct SparseBlockLU{T, R}
-    rs::Vector{R}   # the row scales (D193, linsolve.jl), in leaf order
+    rs::Vector{R}   # the row scales (D194, linsolve.jl), in leaf order
     perm::Vector{Int}
     diag::Vector{T}
     lower::Vector{Vector{Tuple{Int, T}}}
@@ -49,7 +49,7 @@ _finite_factors(F::SparseBlockLU) = all(_finite_solve_value, F.diag)
 function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = true) where {T}
     columns = W.columns
     n = length(columns)
-    # Row equilibration (D193, linsolve.jl).
+    # Row equilibration (D194, linsolve.jl).
     R = _scale_float(T)
     rs = ones(R, n)
     if equilibrate

@@ -26,7 +26,7 @@ fn lagged_parameter_follows_the_map() {
     let dofs = lp.state_dofs.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let p0 = spec.problem.p.clone();
-    let run = spec.forward(&spec.u0(), &p0).unwrap();
+    let run = spec.forward_with_history(&spec.u0(), &p0).unwrap();
     let got = run.outputs.last().unwrap().1[dofs["Box.u"][0]];
     let ik = spec
         .problem

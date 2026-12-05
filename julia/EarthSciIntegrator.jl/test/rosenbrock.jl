@@ -79,7 +79,7 @@ using LinearAlgebra: I
             @test lu_solve_transpose(F, b) ≈ W' \ b rtol = 1.0e-12
         end
         # Julia's generic_lufact! with RowMaximum on the row-equilibrated
-        # matrix (D193) gives the same factors bitwise (LAPACK's blocked
+        # matrix (D194) gives the same factors bitwise (LAPACK's blocked
         # getrf, which `lu` calls for Float64, does not). The row scales are
         # powers of two that put each row's largest magnitude in [1, 2).
         W = form_W(DenseJacobian(copy(A)), α)
@@ -99,7 +99,7 @@ using LinearAlgebra: I
         @test ForwardDiff.value.(lu_solve(Fd, ones(N))) ≈ W \ ones(N)
     end
 
-    @testset "row equilibration (D193): the badly scaled ASTEM step" begin
+    @testset "row equilibration (D194): the badly scaled ASTEM step" begin
         # One level of EqWeFiC's ASTEM leaf with the mass-transfer coefficient
         # frozen (D189), at the first linearized step (h = 35.6 s): nitrate of
         # sections 7 and 8 and chloride of section 8 (about 1e-11), then gaseous
@@ -298,7 +298,7 @@ using LinearAlgebra: I
         @test run.retcode == "Unstable"
         # Adaptive: the step is rejected and the controller shrinks it.
         cfg = base("Rodas4"; control = Dict("dt0" => h, "reltol" => 1.0e-3))
-        run = forward!(build_run(cfg; tspan = (0, 0.5), p))
+        run = forward!(build_run(cfg; tspan = (0, 0.5), p); history = true)
         @test run.rejected >= 1
         @test first(r for r in run.tape.records if r isa LeafRecord).steps[1][2] < h
     end

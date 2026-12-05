@@ -181,7 +181,7 @@ pub fn run_case(case: &Case, paths: &Paths) -> CaseReport {
     };
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = match spec.forward(&u0, &p) {
+    let fwd = match spec.forward_with_history(&u0, &p) {
         Ok(f) => f,
         Err(e) => {
             rep.error = Some(e.to_string());
@@ -550,7 +550,11 @@ fn check_exact_discrete(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, rtol: f64) -
             spec.problem.name
         ));
     }
-    let n = fwd.checkpoints.len() - 1;
+    let n = fwd
+        .checkpoints
+        .last()
+        .expect("a run has checkpoints")
+        .macro_index;
     let exact = source_decay_map_exact(spec.problem.u0[0], &spec.problem.p, spec.macro_dt, n);
     let got = fwd.final_state()[0];
     let e = rel(got, exact);
@@ -640,15 +644,19 @@ pub fn check_fd(
     let scale = |x: f64| if x != 0.0 { x.abs() } else { 1.0 };
     // The size of each state component over the run, for those starting at 0.
     let mut usize_ = vec![0.0f64; nu];
-    for u in fwd
-        .checkpoints
-        .iter()
-        .map(|c| &c.u)
-        .chain(fwd.outputs.iter().map(|o| &o.1))
-    {
+    let mut measure = |u: &[f64]| {
         for (m, x) in usize_.iter_mut().zip(u) {
             *m = m.max(x.abs());
         }
+    };
+    for i in 0..fwd.checkpoint_count() {
+        match fwd.checkpoint(i) {
+            Ok(cp) => measure(&cp.u),
+            Err(e) => return Outcome::Fail(e.to_string()),
+        }
+    }
+    for (_, u) in &fwd.outputs {
+        measure(u);
     }
     let uscale = |j: usize| {
         if u0[j] != 0.0 {
@@ -775,7 +783,14 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             return Outcome::Fail(format!("replay differs at {}", a.path()));
         }
     }
-    for (a, b) in rep.checkpoints.iter().zip(&fwd.checkpoints) {
+    if rep.checkpoint_count() != fwd.checkpoint_count() {
+        return Outcome::Fail("replay produced a different number of checkpoints".into());
+    }
+    for i in 0..fwd.checkpoint_count() {
+        let (a, b) = match (rep.checkpoint(i), fwd.checkpoint(i)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Outcome::Fail(e.to_string()),
+        };
         if a.t.to_bits() != b.t.to_bits() || !same(&a.u, &b.u) {
             return Outcome::Fail(format!(
                 "replayed state differs at macro step {}",
@@ -789,14 +804,17 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
         }
     }
     let index = fwd.tape.index();
-    let nmacro = fwd.checkpoints.len() - 1;
+    let nmacro = fwd.checkpoint_count() - 1;
     for k in 0..nmacro {
-        let cp = &fwd.checkpoints[k];
+        let (cp, expected) = match (fwd.checkpoint(k), fwd.checkpoint(k + 1)) {
+            (Ok(cp), Ok(expected)) => (cp, expected),
+            (Err(e), _) | (_, Err(e)) => return Outcome::Fail(e.to_string()),
+        };
         let (t0, delta) = match index.get(k.to_string().as_str()) {
             Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
             _ => return Outcome::Fail(format!("no macro record {k}")),
         };
-        let t1 = fwd.checkpoints[k + 1].t;
+        let t1 = expected.t;
         let mut u = cp.u.clone();
         let mut persist = cp.leaves.clone();
         let mut every = cp.every.clone();
@@ -830,7 +848,7 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             p: pnext,
             every,
         };
-        if !next.bitwise_eq(&fwd.checkpoints[k + 1]) {
+        if !next.bitwise_eq(&expected) {
             return Outcome::Fail(format!(
                 "controller-on replay of macro step {k} does not reproduce the next checkpoint bitwise"
             ));

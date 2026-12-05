@@ -96,6 +96,7 @@ fn m2_conformance_cases() {
         let _ = std::fs::remove_dir_all(&plan_dir);
         let options = Options {
             time: Some(json!({"start": case.tspan[0], "end": case.tspan[1]})),
+            ..Options::default()
         };
         if let Err(e) = plan(&rc_path, &options, &AstDiffBands).and_then(|p| p.write(&plan_dir)) {
             return fail(format!("planning: {e}"));
