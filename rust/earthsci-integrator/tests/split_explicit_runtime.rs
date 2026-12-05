@@ -2851,6 +2851,53 @@ fn planned_stage_map_against_step_end_map() {
 }
 
 #[test]
+fn planned_stage_map_updates_non_fast_average_input() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_stage_map_average");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = json!({"type": "unknown", "default": 0.0});
+    let d = |name: &str| json!({"op": "D", "args": [name], "wrt": "t"});
+    let model = json!({
+        "esm": "1.3.0", "metadata": {"name": "split-stage-map-average"},
+        "solver": {"time_span": {"start": 0, "end": 1}},
+        "models": {
+            "Fast": {"variables": {"x": state}, "equations": [{"lhs": d("x"), "rhs": 1.0}]},
+            "Slow": {"variables": {"x": state}, "equations": [{"lhs": d("x"), "rhs": 1.0}]},
+            "Scalar": {"variables": {"q": state},
+                       "equations": [{"lhs": d("q"), "rhs": "Separate.current"}]},
+            "Separate": {"variables": {"z": state, "current": {"type": "unknown"},
+                                      "mapped": {"type": "unknown"}}, "equations": [
+                {"lhs": d("z"), "rhs": 1.0},
+                {"lhs": "current", "rhs": "z"},
+                {"lhs": "mapped", "rhs": {"op": "+", "args": ["z", 3.0]}}
+            ]}
+        }
+    });
+    let config = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {
+            "fast": {"select": {"components": "Fast"}},
+            "slow": {"select": {"components": "Slow"}},
+            "scalar": {"select": {"components": "Scalar"}},
+            "separate": {"select": {"components": "Separate"}},
+            "bump": {"map": {"Separate.z": "Separate.mapped"}}
+        },
+        "schedule": {"sequence": [
+            {"split_explicit": {"slow": "slow", "fast": "fast", "scalar": "scalar",
+                "alg": "WRF_RK3", "substeps": 2, "stage_map": "bump", "average": ["Separate.current"]}},
+            {"leaf": "separate", "alg": "ForwardEuler", "dt": "step"}
+        ]}
+    });
+    let input = dir.join("case.run.json");
+    std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
+    std::fs::write(&input, config.to_string()).unwrap();
+    let (_, got) = run_planned(&input);
+    let q = got.iter().find(|(name, _)| name == "Scalar.q").unwrap().1;
+    // The final stage samples the predictor's z = 3, although the fast
+    // substeps start from z = 0 and the split's terms never advance z.
+    assert!((q - 3.0).abs() < 1e-12, "Scalar.q = {q}");
+}
+
+#[test]
 fn planned_stage_map_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;
     use earthsci_integrator_planner::{plan, Options};

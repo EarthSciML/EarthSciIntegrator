@@ -347,14 +347,14 @@ impl<T: Scalar> SplitSpec<T> {
                 }
                 // D178: the averaged inputs at the substep's end: the fast
                 // states as the substep left them, every other state at the
-                // stage's predictor (the slow-only and scalar states of `y`
-                // are still y^n; they are updated after the substeps). The
-                // planner refuses an averaged observed that reads a held,
-                // lagged or carried one, so nothing is held here.
+                // stage's predictor, including states written by a stage map
+                // but not advanced by this node's tendencies. The planner
+                // refuses an averaged observed that reads a held, lagged or
+                // carried one, so nothing is held here.
                 if !averaging.is_empty() {
-                    let mut z = y.clone();
-                    for &j in &self.slow_only {
-                        z[j] = ystar[j];
+                    let mut z = ystar.clone();
+                    for &j in self.fast.iter().flat_map(|f| &f.dofs) {
+                        z[j] = y[j];
                     }
                     let _step = StepScope::enter(Some(span), None);
                     for (op, p) in &averaging {
@@ -449,6 +449,8 @@ impl<T: Scalar> SplitSpec<T> {
                 };
                 let mut out = y.clone();
                 let mut mask = Vec::new();
+                // At a refresh boundary the map takes the stage's left-hand forcing.
+                let _step = StepScope::enter(Some(StepSpan { start: t0, h: dk }), None);
                 sm.op.apply(&mut out, &y, &p, t0 + dk, dk, &mut mask);
                 for j in sm.op.writes() {
                     if !out[j].is_finite() {
