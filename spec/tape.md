@@ -46,7 +46,7 @@ Replay re-executes an invocation with the step sequence taken from the tape inst
 A checkpoint is taken at a macro-step boundary and holds everything needed to resume the forward run bitwise:
 - the full state $u$ of every leaf, in each leaf's element type;
 - per leaf (per shard or cell under `dt_scope: shard` or `cell`), the whole persistent state of spec/methods.md §8.6: the proposed next step, the controller's error history ($E_{\text{old}}$ or the PID history), and whether it has accepted a step (which decides between `qmax_first_step` and `qmax`). The Newton iteration keeps no state across step attempts (spec/methods.md §5.2, D63), so nothing of it is checkpointed;
-- per leaf with frozen `every` entries, each entry's held tendency (spec/run-config.md §4.6, D145);
+- per leaf or split-explicit node with frozen `every` entries, each entry's held tendency (spec/run-config.md §4.6, D145);
 - the parameters, when maps with parameter targets have changed them (spec/run-config.md §3.2, D146);
 - per `every` node, the time of its last firing;
 - per `solve` node, the warm start (M4b);

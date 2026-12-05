@@ -291,6 +291,11 @@ function build_run(
     # the planner requires (spec/plan.md §7.3). They and the caller's tstops
     # are tstops like the output times, and are not reported.
     epochs = reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])
+    for n in nodes
+        if n isa SplitNode
+            append!(epochs, split_forcing_epochs(n))
+        end
+    end
     for l in values(prob.limits)
         append!(epochs, forcing_epochs(l))
     end
@@ -360,6 +365,7 @@ function build_run(
     end
     sort!(unique!(bound))
     if haskey(config, "adjoint")
+        any(n -> n isa SplitNode, nodes) && throw(UnsupportedError("the adjoint of split_explicit is not implemented"))
         has_increments(nodes) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
         adj = config["adjoint"]
         any(n -> n isa EveryNode, nodes) &&
@@ -571,28 +577,39 @@ _params(run::Run, ctx::ExecCtx) = ctx.increment_params === nothing ? _params(run
 """The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
 _pcopy(run::Run) = run.pcur === nothing ? nothing : copy(run.pcur)
 
-"""Each leaf's held frozen tendencies (D145), by leaf id, for a checkpoint."""
-function frozen_checkpoint(run::Run)
-    out = Dict{String, Vector{Any}}()
-    for (id, l) in run.leaves
-        fs = [f for f in l.ops.ops if f isa FrozenTendency]
-        isempty(fs) || (out[id] = Any[copy(f.held) for f in fs])
+"""The frozen tendency operators by owning schedule node."""
+function frozen_operators(run, nodes = allnodes(run.root))
+    result = Dict{String, Vector{FrozenTendency}}()
+    for n in nodes
+        leaf = n isa SplitNode ? n.slow : n
+        leaf isa LeafNode || continue
+        ops = FrozenTendency[f for f in leaf.ops.ops if f isa FrozenTendency]
+        isempty(ops) || (result[n.id] = ops)
     end
-    return out
+    return result
 end
 
-"""Puts back the held frozen tendencies of [`frozen_checkpoint`](@ref)."""
-function restore_frozen!(run::Run, saved)
-    for (id, hs) in saved
-        fs = [f for f in run.leaves[id].ops.ops if f isa FrozenTendency]
-        for (f, h) in zip(fs, hs)
-            copyto!(f.held, h)
-            fill!(f.pending, nothing)
+split_frozen_operators(run) = frozen_operators(run, filter(n -> n isa SplitNode, allnodes(run.root)))
+
+"""Each node's held frozen tendencies (D145), by id, for a checkpoint."""
+frozen_checkpoint(run) = Dict{String, Vector{Any}}(
+    id => Any[copy(f.held) for f in ops] for (id, ops) in frozen_operators(run)
+)
+
+"""Put back the held frozen tendencies saved at a checkpoint."""
+function restore_frozen!(run, saved, operators = frozen_operators(run))
+    for (id, fs) in operators, (k, f) in enumerate(fs)
+        if haskey(saved, id)
+            copyto!(f.held, saved[id][k])
+        else
+            fill!(f.held, nothing)
         end
+        fill!(f.pending, nothing)
     end
     return nothing
 end
 
+"""An integration failure with its run retcode and diagnostic."""
 struct RunFailure <: Exception
     retcode::String
     msg::String
@@ -955,6 +972,7 @@ function _forward!(run::Run, checkpoints, io)
     empty!(run.pending_outputs)
     run.output_reduction = 0.0
     run.pcur = nothing
+    restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
     run.tape = Tape()
     run.checkpoints = checkpoints
@@ -1112,12 +1130,24 @@ Replay macro step `k` from state `u` with parameters `p` (any element types)
 using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
-function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing)
+function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
     isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
+    if split_history
+        frozen = split_frozen_operators(run)
+        if !isempty(frozen)
+            finish = frozen_checkpoint(run)
+            restore_frozen!(run, run.checkpoints[k + 1].frozen, frozen)
+            try
+                return advance!(run, ctx, run.root, u, ta, tb)
+            finally
+                restore_frozen!(run, finish, frozen)
+            end
+        end
+    end
     return advance!(run, ctx, run.root, u, ta, tb)
 end
 
@@ -1143,10 +1173,17 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
     haskey(tape, "macro:$K") && throw(ReplayMismatchError("the tape has more than the run's $K macro steps"))
     timefun = run.functional !== nothing && run.functional.over === :time
     qacc = timefun ? Ref{Any}(zero(T)) : nothing
-    for k in 0:(K - 1)
-        u = replay_macro(run, k, u, pp; tape, visit, qacc)
-        tb = run.bounds[k + 2]
-        tb in times && push!(outputs, (tb, copy(u)))
+    frozen = split_frozen_operators(run)
+    finish = isempty(frozen) ? nothing : frozen_checkpoint(run)
+    restore_frozen!(run, Dict(), frozen)
+    try
+        for k in 0:(K - 1)
+            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
+            tb = run.bounds[k + 2]
+            tb in times && push!(outputs, (tb, copy(u)))
+        end
+    finally
+        finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)
     return u, outputs, (timefun ? qacc[] : nothing)

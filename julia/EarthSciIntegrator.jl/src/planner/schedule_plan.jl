@@ -30,6 +30,23 @@ nptr(n::SNode, toks...) = n.auto ? "/schedule" : jptr(n.ptr, toks...)
 is_leaflike(n::SNode) = n.kind == "leaf" || n.kind == "coupled"
 leaf_ops(n::SNode) = _as_list(n.spec[n.kind])
 
+is_split(n::SNode) = n.kind == "split_explicit"
+
+function split_refs(n::SNode, part)
+    v = get(n.spec["split_explicit"], part, String[])
+    at = nptr(n, "split_explicit", part)
+    return v isa AbstractString ? [(String(v), at)] :
+        [(String(x), jptr(at, i - 1)) for (i, x) in enumerate(v)]
+end
+
+function split_after_refs(n::SNode)
+    at = nptr(n, "split_explicit", "implicit_after")
+    return [(String(e["op"]), jptr(at, i - 1, "op")) for (i, e) in enumerate(split_after(n.spec["split_explicit"]))]
+end
+
+map_refs(n::SNode) = is_split(n) ? split_refs(n, "stage_map") :
+    n.kind == "map" ? [(String(n.spec["map"]), nptr(n, "map"))] : Tuple{String, String}[]
+
 function build_snode(spec::AbstractDict, path::String, ptr::String, auto::Bool)
     kind = only(k for k in _NODE_KINDS if haskey(spec, k))
     kids = SNode[]
@@ -79,6 +96,10 @@ end
 function operator_refs(n::SNode)
     refs = Tuple{String, String}[]
     n.kind == "solve" && return [(String(n.spec["solve"]), nptr(n, "solve"))]
+    if is_split(n)
+        # scalar_last may repeat scalar operators within this invocation.
+        return unique(first, vcat(reduce(vcat, (split_refs(n, part) for part in SPLIT_OPERATOR_PARTS)), split_after_refs(n)))
+    end
     is_leaflike(n) || return refs
     v = n.spec[n.kind]
     if v isa AbstractString
@@ -91,12 +112,33 @@ function operator_refs(n::SNode)
     return refs
 end
 
+"""Operators used exclusively by split nodes and their implicit fast subset."""
+function split_jacobian_uses(root::SNode, self_coupled)
+    split, implicit, ordinary = Set{String}(), Set{String}(), Set{String}()
+    for n in allnodes(root)
+        if is_split(n)
+            union!(split, first.(operator_refs(n)))
+            body = n.spec["split_explicit"]
+            if get(split_fast_algorithm(body), "vertical", "implicit") == "implicit"
+                union!(implicit, (o for (o, _) in split_refs(n, "fast") if self_coupled(o)))
+            end
+            union!(implicit, first.(split_after_refs(n)))
+        else
+            union!(ordinary, first.(operator_refs(n)))
+        end
+    end
+    return setdiff(split, ordinary), implicit
+end
+
+has_own_jacobian_column(writes, structure) = any(b -> b["col"] in writes, structure["bands"])
+
 function frozen_refs(n::SNode)
     refs = Tuple{String, String}[]
-    haskey(n.spec, "frozen") || return refs
-    for (i, f) in enumerate(n.spec["frozen"])
-        f isa AbstractString ? push!(refs, (String(f), nptr(n, "frozen", i - 1))) :
-            push!(refs, (String(f["every"]), nptr(n, "frozen", i - 1, "every")))
+    body = is_split(n) ? n.spec["split_explicit"] : n.spec
+    at = is_split(n) ? nptr(n, "split_explicit", "frozen") : nptr(n, "frozen")
+    for (i, f) in enumerate(get(body, "frozen", Any[]))
+        f isa AbstractString ? push!(refs, (String(f), jptr(at, i - 1))) :
+            push!(refs, (String(f["every"]), jptr(at, i - 1, "every")))
     end
     return refs
 end
@@ -335,12 +377,12 @@ function node_durations(n::SNode)
             l isa AbstractDict && haskey(l, "max") && push!(out, (l["max"], nptr(n, "limits", i - 1, "max")))
         end
     end
-    if is_leaflike(n)
-        for (i, f) in enumerate(get(spec, "frozen", Any[]))
-            f isa AbstractDict || continue
-            push!(out, (f["period"], nptr(n, "frozen", i - 1, "period")))
-            haskey(f, "phase") && f["phase"] != 0 && push!(out, (f["phase"], nptr(n, "frozen", i - 1, "phase")))
-        end
+    body = is_split(n) ? spec["split_explicit"] : spec
+    at = is_split(n) ? nptr(n, "split_explicit", "frozen") : nptr(n, "frozen")
+    for (i, f) in enumerate(get(body, "frozen", Any[]))
+        f isa AbstractDict || continue
+        push!(out, (f["period"], jptr(at, i - 1, "period")))
+        haskey(f, "phase") && f["phase"] != 0 && push!(out, (f["phase"], jptr(at, i - 1, "phase")))
     end
     return out
 end
@@ -383,10 +425,14 @@ function check_names(ctx, nodes)
         for (d, at) in node_durations(n)
             plan_duration(m, d, at)
         end
-        is_leaflike(n) || continue
-        for k in sort!(String.(collect(keys(get(n.spec, "bind_dt", Dict{String, Any}())))))
-            need_kind(m, k, :parameter, nptr(n, "bind_dt", k), "bind_dt key")
+        body = is_split(n) ? n.spec["split_explicit"] : n.spec
+        at = is_split(n) ? nptr(n, "split_explicit", "bind_dt") : nptr(n, "bind_dt")
+        if is_split(n) || is_leaflike(n)
+            for k in sort!(collect(keys(get(body, "bind_dt", Dict()))))
+                need_kind(m, k, :parameter, jptr(at, k), "bind_dt key")
+            end
         end
+        is_leaflike(n) || continue
         abstol = get(get(n.spec, "control", Dict{String, Any}()), "abstol", nothing)
         if abstol isa AbstractDict
             for k in sort!(String.(collect(keys(abstol))))
@@ -486,8 +532,9 @@ function check_schedule(ctx, root::SNode)
             "unsupported_map_adjoint", nptr(n),
             "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)"
         )
-        # D175: only the Rust runtime runs split_explicit so far.
-        n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit runs only in the Rust runtime so far (D175, spec/methods.md §17)")
+        is_split(n) && haskey(config, "adjoint") && refuse(
+            "unsupported_split_explicit", nptr(n), "the adjoint of split_explicit is not implemented (spec/adjoint.md §5.9)"
+        )
         # §0.1, D97: column lane pools are specified but not yet implemented
         # (spec/partitioning.md §2.5).
         if n.kind == "leaf"
@@ -537,13 +584,24 @@ function check_schedule(ctx, root::SNode)
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
     end
-    # Rule 3 for map nodes (§5.1.5, D132): a map operator.
-    for n in nodes
-        n.kind == "map" || continue
-        o = String(n.spec["map"])
+    # Rule 3 for a map node (D132) or a split node's stage map (D184).
+    for n in nodes, (o, at) in map_refs(n)
         haskey(ctx.maps, o) && continue
-        haskey(ops, o) && refuse("operator_kind_mismatch", nptr(n, "map"), "a map node applies a map operator, and $o is not one")
-        refuse("operator_undefined", nptr(n, "map"), "the map node names operator $o, which the run config does not define")
+        haskey(ops, o) && refuse("operator_kind_mismatch", at, "a map operator is required, and $o resolves to a term or algebraic operator")
+        refuse("operator_undefined", at, "the run config does not define map operator $o")
+    end
+    for n in nodes
+        is_split(n) || continue
+        body = n.spec["split_explicit"]
+        for key in ("scalar_bind_dt", "finish_bind_dt", "stage_map_bind_dt", "implicit_after_bind_dt")
+            haskey(body, key) && refuse("run_config_invalid", nptr(n, "split_explicit", key), "$key is written by the planner")
+        end
+        for (o, at) in split_after_refs(n)
+            is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "implicit_after operator $o is algebraic")
+        end
+        check_split_roles(body, o -> ops[o].writes) do msg, keys...
+            refuse("split_explicit_invalid", nptr(n, "split_explicit", keys...), msg)
+        end
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
     # at most one leaf or coupled node (a frozen entry does not count).
@@ -551,7 +609,7 @@ function check_schedule(ctx, root::SNode)
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
     end
-    mapped = Set{String}(String(n.spec["map"]) for n in nodes if n.kind == "map")
+    mapped = Set{String}(o for n in nodes for (o, _) in map_refs(n))
     for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
         haskey(ctx.maps, o) && (
             o in mapped || refuse(
@@ -923,11 +981,16 @@ bound from the backend).
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
     fonly = frozen_only(root)
+    split = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in vcat(operator_refs(n), frozen_refs(n)))
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
         op = ctx.ops[o]
         is_algebraic(op) && continue            # an algebraic operator has no stiffness (§5.5.2)
+        if !haskey(leaf_of, o) && o in split
+            stiff[o] = (:nonstiff, "split_explicit")
+            continue
+        end
         n = leaf_of[o]
         alg = get(n.spec, "alg", "auto")
         stiff[o] = if alg != "auto"
@@ -1169,6 +1232,8 @@ function resolve_tree(ctx, n::SNode, stiff)
     out = Dict{String, Any}("id" => n.id)
     if is_leaflike(n)
         out = resolve_leaf(ctx, n, stiff)
+    elseif is_split(n)
+        out["split_explicit"] = resolve_split(ctx, n)
     elseif n.kind == "solve"
         out = resolve_solve(ctx, n)
     elseif n.kind == "sequence" || n.kind == "strang"
@@ -1368,4 +1433,33 @@ function expr_limit_rhs(m::PlanModel, e)
         "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
         "expr" => at_cell(e)
     )
+end
+
+
+"""Resolve the split node's ordered roles, defaults, durations and per-operator step bindings."""
+function resolve_split(ctx, n::SNode)
+    body = n.spec["split_explicit"]
+    out = Dict{String, Any}(body)
+    for part in SPLIT_OPERATOR_PARTS
+        haskey(body, part) && (out[part] = first.(split_refs(n, part)))
+    end
+    fb = split_fast_algorithm(body)
+    out["fast_alg"] = Dict("forward_backward" => Dict("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1)))
+    if haskey(body, "frozen")
+        out["frozen"] = Any[
+            f isa AbstractString ? f : _frozen_entry(ctx.model, f, nptr(n, "split_explicit", "frozen", i - 1))
+                for (i, f) in enumerate(body["frozen"])
+        ]
+    end
+    for (key, parts) in (("scalar_bind_dt", ("scalar", "scalar_last")), ("finish_bind_dt", ("finish_last",)))
+        binds = Dict(o => ctx.ops[o].bind_dt for part in parts for (o, _) in split_refs(n, part) if ctx.ops[o].bind_dt !== nothing)
+        isempty(binds) || (out[key] = binds)
+    end
+    stage_maps = map_refs(n)
+    isempty(stage_maps) || (out["stage_map"] = first.(stage_maps))
+    stage_binds = Dict(o => ctx.maps[o]["bind_dt"] for (o, _) in stage_maps if haskey(ctx.maps[o], "bind_dt"))
+    isempty(stage_binds) || (out["stage_map_bind_dt"] = stage_binds)
+    after_binds = Dict(o => ctx.ops[o].bind_dt for (o, _) in split_after_refs(n) if ctx.ops[o].bind_dt !== nothing)
+    isempty(after_binds) || (out["implicit_after_bind_dt"] = after_binds)
+    return out
 end

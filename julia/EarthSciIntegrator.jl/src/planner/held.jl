@@ -27,18 +27,35 @@ function held_inputs(ctx, root::SNode)
             push!(pairs, (String(name), String(c)))
         end
     end
-    has_freeze = any(n -> is_leaflike(n) && !isempty(get(n.spec, "freeze", Any[])), allnodes(root))
-    isempty(pairs) && !has_freeze && return Dict{String, Vector{String}}()
     owners(o) = Set{String}(n for (n, c) in pairs if covers(c, component_of(o)))
     found = Dict{String, Tuple{Set{String}, String}}()
     order = String[]
+    function record(name, h, ptr)
+        return if haskey(found, name)
+            prev, at = found[name]
+            prev == h || refuse(
+                "unsupported_held_inputs", ptr,
+                "operator $name is advanced here and at $at with different held observeds ($(_held_list(h)) here, $(_held_list(prev)) there)"
+            )
+        else
+            found[name] = (h, ptr)
+            push!(order, name)
+        end
+    end
     for n in allnodes(root)
+        if is_split(n)
+            for (name, h) in split_held_inputs!(ctx, n)
+                record(name, h, nptr(n))
+            end
+            continue
+        end
         is_leaflike(n) || continue
+        freeze = String.(get(n.spec, "freeze", Any[]))
+        isempty(pairs) && isempty(freeze) && continue
         advanced = Set{String}(String.(leaf_ops(n)))
         ptr = n.auto ? "/schedule" : n.ptr
         # D189: the node's `freeze` entries are observeds, each read by some
         # operator the node advances; each is held, whoever owns it.
-        freeze = String.(get(n.spec, "freeze", Any[]))
         for (i, o) in enumerate(freeze)
             is_observed(m, o) || refuse(
                 "freeze_invalid", nptr(n, "freeze", i - 1),
@@ -73,16 +90,7 @@ function held_inputs(ctx, root::SNode)
                     append!(stack, referenced_names(m, r))
                 end
             end
-            if haskey(found, name)
-                prev, at = found[name]
-                prev == h || refuse(
-                    "unsupported_held_inputs", ptr,
-                    "operator $name is advanced here and at $at with different held observeds ($(_held_list(h)) here, $(_held_list(prev)) there); an operator holds one set (spec/plan.md §5.4.1)"
-                )
-            else
-                found[name] = (h, ptr)
-                push!(order, name)
-            end
+            record(name, h, ptr)
         end
         for (i, o) in enumerate(freeze)
             o in used || refuse(
@@ -117,3 +125,69 @@ function held_inputs(ctx, root::SNode)
 end
 
 _held_list(h) = isempty(h) ? "none" : join(sort!(collect(h)), ", ")
+
+
+"""Follow observed definitions until a named sample is reached."""
+function reachable_samples(m, refs, named)
+    found, seen = Set{String}(), Set{String}()
+    stack = collect(String, refs)
+    while !isempty(stack)
+        name = pop!(stack)
+        name in seen && continue
+        push!(seen, name)
+        if name in named
+            push!(found, name)
+        else
+            for e in get(m.observed_rhs, name, ASTExpr[])
+                append!(stack, referenced_names(m, e))
+            end
+        end
+    end
+    return found
+end
+
+function split_held_inputs!(ctx, n)
+    m = ctx.model
+    named = Dict(k => Set{String}() for k in SPLIT_SAMPLE_KEYS)
+    all_named = Set{String}()
+    invalid(at, msg) = refuse("split_explicit_invalid", at, msg)
+    for key in SPLIT_SAMPLE_KEYS, (o, at) in split_refs(n, key)
+        is_observed(m, o) || invalid(at, "$key names $o, which is not an observed")
+        o in all_named && invalid(at, "more than one split sampling policy names $o")
+        push!(named[key], o)
+        push!(all_named, o)
+    end
+    fast = union(named["hold"], named["lag"], named["carry"])
+    definitions(os) = (r for o in os for e in get(m.observed_rhs, o, ASTExpr[]) for r in referenced_names(m, e))
+    for (o, at) in split_refs(n, "average")
+        isempty(reachable_samples(m, definitions([o]), fast)) ||
+            invalid(at, "average names $o, whose definition reads a hold, lag or carry input")
+    end
+    scalar = union(named["average"], named["step_start"])
+    used = Set{String}()
+    held = Dict{String, Set{String}}()
+    roles = [(part, name) for part in SPLIT_OPERATOR_PARTS for (name, _) in split_refs(n, part)]
+    append!(roles, (("fast", name) for (name, _) in split_after_refs(n)))
+    for (part, name) in roles
+        haskey(ctx.ops, name) && !is_algebraic(ctx.ops[name]) || continue
+        haskey(held, name) && continue
+        op = ctx.ops[name]
+        refs = (r for term in op.terms for r in term.refs)
+        selected = part == "fast" ? fast : part in ("scalar", "scalar_last") ? scalar : Set{String}()
+        h = reachable_samples(m, refs, selected)
+        if part == "fast"
+            earlier = intersect(h, union(named["lag"], named["carry"]))
+            union!(h, reachable_samples(m, definitions(earlier), named["hold"]))
+        end
+        held[name] = h
+        union!(used, h)
+        for (key, field) in zip(SPLIT_SAMPLE_KEYS[2:end], SPLIT_SAMPLE_FIELDS[2:end])
+            samples = sort!(collect(intersect(h, named[key])))
+            isempty(samples) || (get!(ctx.split_samples, name, Dict{String, Vector{String}}())[field] = samples)
+        end
+    end
+    for key in SPLIT_SAMPLE_KEYS, (o, at) in split_refs(n, key)
+        o in used || invalid(at, "$key names $o, which no applicable operator reads")
+    end
+    return held
+end
