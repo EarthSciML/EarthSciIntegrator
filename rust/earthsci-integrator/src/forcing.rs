@@ -22,7 +22,7 @@
 #[cfg(feature = "esio")]
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
-use earthsci_ast::{forcing_from_sample, ForcingSlot};
+use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
 use earthsci_integrator_planner::numeric::Forcing;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -183,6 +183,7 @@ pub(crate) type HeldValues = Rc<[Vec<f64>]>;
 pub(crate) struct StepHolds(
     Rc<RefCell<HashMap<usize, HeldValues>>>,
     Rc<RefCell<HashMap<usize, HeldValues>>>,
+    Rc<RefCell<HashMap<usize, (u64, ForcingSet)>>>,
 );
 
 impl StepHolds {
@@ -199,7 +200,27 @@ impl StepHolds {
         self.1.borrow_mut().insert(id, values);
     }
 
+    /// The native forcing set carrying these held values over this base
+    /// forcing epoch. A fresh sample invalidates the set even at equal time.
+    pub(crate) fn forcing_set(
+        &self,
+        id: usize,
+        epoch: u64,
+        fill: impl FnOnce() -> Result<ForcingSet, String>,
+    ) -> Result<ForcingSet, String> {
+        let mut sets = self.2.borrow_mut();
+        if let Some((e, fs)) = sets.get(&id) {
+            if *e == epoch {
+                return Ok(fs.clone());
+            }
+        }
+        let fs = fill()?;
+        sets.insert(id, (epoch, fs.clone()));
+        Ok(fs)
+    }
+
     pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {
+        self.2.borrow_mut().remove(&id);
         let mut holds = self.0.borrow_mut();
         match values {
             Some(v) => {
