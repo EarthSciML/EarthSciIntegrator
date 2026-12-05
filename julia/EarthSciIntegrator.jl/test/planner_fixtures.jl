@@ -658,7 +658,7 @@ const PLAN_FILES = String[]
     end
 
     @testset "validation refuses" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"); validate = "full")
         b, ctx = d.ctx.backend, d.ctx
         op = ctx.ops["kinetics"]
         # A band list missing a dependence fails band_model (§8.1): drop band 3 (y1 on y3).
@@ -710,7 +710,7 @@ const PLAN_FILES = String[]
         )
         for key in unique(first.(collect(keys(want))))
             fixture, case = split(key, "/")
-            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"))
+            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
             b, ctx = d.ctx.backend, d.ctx
             L = E.layout!(b, ctx)
             for o in sort!(collect(keys(b.ops)))
@@ -725,7 +725,7 @@ const PLAN_FILES = String[]
 
     @testset "band_model on the colouring (§8.2)" begin
         E = EarthSciIntegrator
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"); validate = "full")
         b, ctx = d.ctx.backend, d.ctx
         op = ctx.ops["kinetics"]
         a = b.ops["kinetics"]
