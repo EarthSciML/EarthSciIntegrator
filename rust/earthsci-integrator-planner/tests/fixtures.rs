@@ -114,6 +114,7 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "together"),
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
+    ("held_lifted_observed", "split"),
     ("toy_column_staggered", "linearized"),
     ("cell_block_leaf", "linearized"),
     ("cell_block_leaf", "linearized_dense"),
@@ -884,7 +885,8 @@ fn hand_bands_agree() {
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179).
+    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179),
+    // and none for `held_lifted_observed`'s sum over sections (D187).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -895,6 +897,7 @@ fn hand_bands_agree() {
                 | "toy_column_staggered"
                 | "cell_block_leaf"
                 | "cell_block_wide"
+                | "held_lifted_observed"
         )
     }) {
         let ours = planned(fixture, case);
