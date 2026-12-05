@@ -767,7 +767,8 @@ impl Program {
     /// [`Program::eval_with_set`], with states the DOF order does not hold
     /// set too: each `(offset, values)` writes `values` into the program's
     /// `u` from `offset` (a runtime's input, such as the shifts of
-    /// spec/methods.md §16.2). Every other such state is 0.
+    /// spec/methods.md §16.2). Empty blocks are ignored. Every other such
+    /// state is 0.
     pub fn eval_with_extra<R>(
         &self,
         u: impl Fn(usize) -> f64,
@@ -801,6 +802,9 @@ impl Program {
         let np = s.p.len();
         update_inputs(&mut s.p, (0..np).map(p), &mut same);
         for &(off, xs) in extra {
+            if xs.is_empty() {
+                continue;
+            }
             update_inputs(&mut s.u[off..off + xs.len()], xs.iter().copied(), &mut same);
         }
         s.t = t;
