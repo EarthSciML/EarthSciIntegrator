@@ -1120,11 +1120,12 @@ pub(crate) fn band_has_references(en: &JacEntry) -> bool {
 }
 
 /// The operator registry the column indices and guards of `bands` resolve
-/// against. `load` returns the document the bands were derived from and is
-/// only called when a column index or guard holds an operator reference.
+/// against. `registry` returns that of the flattened document the bands
+/// were derived from and is only called when a column index or guard holds
+/// an operator reference.
 pub fn band_operators(
     bands: &[serde_json::Value],
-    load: impl FnOnce() -> Result<earthsci_ast::EsmFile, String>,
+    registry: impl FnOnce() -> Result<OperatorRegistry, String>,
 ) -> Result<OperatorRegistry, String> {
     use serde_json::Value;
     fn has_reference(v: &Value) -> bool {
@@ -1143,8 +1144,7 @@ pub fn band_operators(
     {
         return Ok(OperatorRegistry::default());
     }
-    let flat = earthsci_ast::flatten(&load()?).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
-    Ok(flat.operators())
+    registry()
 }
 
 /// A visitor of band points: `(row cell, contracted cell, column cell)`.
@@ -1167,6 +1167,114 @@ pub fn band_points(
     .map(|_| ())
 }
 
+/// The index names a band binds at each of its points: its row indices that
+/// are names, then its contracted names, a name bound twice taking its last
+/// binding (as a map filled in that order holds it).
+struct BandBinding {
+    names: Vec<String>,
+    /// Per name: where its value comes from (the row cell's dimension, or
+    /// the contracted cell's after the row's) and the range it takes.
+    from: Vec<(usize, i64, i64)>,
+}
+
+impl BandBinding {
+    fn of(b: &earthsci_astdiff::Band) -> Self {
+        let mut out = BandBinding {
+            names: vec![],
+            from: vec![],
+        };
+        let mut bind = |name: &str, at: usize, lo: i64, hi: i64| {
+            match out.names.iter().position(|n| n == name) {
+                Some(i) => out.from[i] = (at, lo, hi),
+                None => {
+                    out.names.push(name.to_string());
+                    out.from.push((at, lo, hi));
+                }
+            };
+        };
+        for (k, r) in b.ridx.iter().enumerate() {
+            if let RIdx::Name(n) = r {
+                bind(n, k, b.rows[k].0, b.rows[k].1);
+            }
+        }
+        for (k, (n, lo, hi)) in b.contracted.iter().enumerate() {
+            bind(n, b.ridx.len() + k, *lo, *hi);
+        }
+        out
+    }
+
+    /// The value of every name at the point `(cell, cc)`.
+    fn values(&self, cell: &[i64], cc: &[i64], out: &mut [i64]) {
+        for (v, &(at, _, _)) in out.iter_mut().zip(&self.from) {
+            *v = if at < cell.len() {
+                cell[at]
+            } else {
+                cc[at - cell.len()]
+            };
+        }
+    }
+}
+
+/// A column index or guard of a band, evaluated once for each value of the
+/// band's index names it reads. It is a function of those names alone, so a
+/// point whose names it reads take values met before has the value they
+/// gave then, from the same evaluation.
+struct BandIndexValues<'e> {
+    expr: &'e Expr,
+    /// Per name it reads: its position in the binding, its range's low end
+    /// and the stride of its values in `values`.
+    reads: Vec<(usize, i64, usize)>,
+    values: Vec<Option<f64>>,
+}
+
+impl<'e> BandIndexValues<'e> {
+    fn new(expr: &'e Expr, binding: &BandBinding) -> Self {
+        // A reference's body is read through the operator registry, so an
+        // expression holding one is taken to read every name.
+        let free = (!has_reference(expr)).then(|| earthsci_ast::free_variables(expr));
+        let mut reads = Vec::new();
+        let mut len = 1usize;
+        for (i, (name, &(_, lo, hi))) in binding.names.iter().zip(&binding.from).enumerate() {
+            if free.as_ref().is_some_and(|f| !f.contains(name)) {
+                continue;
+            }
+            reads.push((i, lo, len));
+            len = len.saturating_mul(usize::try_from(hi - lo + 1).unwrap_or(0));
+        }
+        BandIndexValues {
+            expr,
+            reads,
+            values: vec![None; len],
+        }
+    }
+
+    /// The value at the point whose names take `vals`.
+    fn at(
+        &mut self,
+        binding: &BandBinding,
+        vals: &[i64],
+        ops: &OperatorRegistry,
+    ) -> Result<f64, String> {
+        let slot: usize = self
+            .reads
+            .iter()
+            .map(|&(i, lo, stride)| (vals[i] - lo) as usize * stride)
+            .sum();
+        if let Some(v) = self.values[slot] {
+            return Ok(v);
+        }
+        let bind: HashMap<String, f64> = binding
+            .names
+            .iter()
+            .zip(vals)
+            .map(|(n, &v)| (n.clone(), v as f64))
+            .collect();
+        let v = eval_band_value(self.expr, &bind, ops)?;
+        self.values[slot] = Some(v);
+        Ok(v)
+    }
+}
+
 /// Visit band points until `f` returns false.
 pub(crate) fn walk_band_points(
     en: &JacEntry,
@@ -1186,35 +1294,36 @@ pub(crate) fn walk_band_points(
     } else {
         cells(&cranges)
     };
+    let binding = BandBinding::of(b);
+    let mut guard = b
+        .guard
+        .as_ref()
+        .filter(|_| check_guard)
+        .map(|g| BandIndexValues::new(g, &binding));
+    let mut cidx: Vec<BandIndexValues> = b
+        .cidx
+        .iter()
+        .map(|c| BandIndexValues::new(c, &binding))
+        .collect();
+    let mut vals = vec![0i64; binding.names.len()];
+    let mut col = vec![0i64; cidx.len()];
     for cell in &rows {
         for cc in &ccells {
-            let mut bind: HashMap<String, f64> = HashMap::new();
-            for (k, r) in b.ridx.iter().enumerate() {
-                if let RIdx::Name(n) = r {
-                    bind.insert(n.clone(), cell[k] as f64);
+            binding.values(cell, cc, &mut vals);
+            if let Some(guard) = guard.as_mut() {
+                let value = guard
+                    .at(&binding, &vals, ops)
+                    .map_err(|e| format!("band guard: {e}"))?;
+                if value == 0.0 {
+                    continue;
                 }
             }
-            for (k, (n, _, _)) in b.contracted.iter().enumerate() {
-                bind.insert(n.clone(), cc[k] as f64);
+            for (c, v) in col.iter_mut().zip(cidx.iter_mut()) {
+                *c = v
+                    .at(&binding, &vals, ops)
+                    .map(|v| v.round() as i64)
+                    .map_err(|e| format!("column index: {e}"))?;
             }
-            if check_guard {
-                if let Some(guard) = &b.guard {
-                    let value = eval_band_value(guard, &bind, ops)
-                        .map_err(|e| format!("band guard: {e}"))?;
-                    if value == 0.0 {
-                        continue;
-                    }
-                }
-            }
-            let col: Vec<i64> = b
-                .cidx
-                .iter()
-                .map(|c| {
-                    eval_band_value(c, &bind, ops)
-                        .map(|v| v.round() as i64)
-                        .map_err(|e| format!("column index: {e}"))
-                })
-                .collect::<Result<_, _>>()?;
             if !f(cell, cc, &col) {
                 return Ok(false);
             }
@@ -1533,6 +1642,97 @@ mod tests {
         // b_n = u_0[n], or 1 where u_0[n] is 0.
         assert_eq!(s[0].u[0], 2.0 * (0.5 + 0.766301757339086));
         assert_eq!(s[0].u[1], 0.5 + 0.12603102042098713);
+    }
+
+    /// A band point: its row cell, contracted cell and column cell.
+    type Point = (Vec<i64>, Vec<i64>, Vec<i64>);
+
+    /// Every point of `en` with each column index and guard evaluated at
+    /// the point itself: what [`walk_band_points`] gives from its values
+    /// evaluated once per value of the names they read.
+    fn points_one_by_one(en: &JacEntry, ops: &OperatorRegistry) -> Result<Vec<Point>, String> {
+        let b = &en.band;
+        let cranges: Vec<(i64, i64)> = b.contracted.iter().map(|(_, lo, hi)| (*lo, *hi)).collect();
+        let rows = if b.rows.is_empty() {
+            vec![vec![]]
+        } else {
+            cells(&b.rows)
+        };
+        let ccells = if cranges.is_empty() {
+            vec![vec![]]
+        } else {
+            cells(&cranges)
+        };
+        let mut out = Vec::new();
+        for cell in &rows {
+            for cc in &ccells {
+                let mut bind: HashMap<String, f64> = HashMap::new();
+                for (k, r) in b.ridx.iter().enumerate() {
+                    if let RIdx::Name(n) = r {
+                        bind.insert(n.clone(), cell[k] as f64);
+                    }
+                }
+                for (k, (n, _, _)) in b.contracted.iter().enumerate() {
+                    bind.insert(n.clone(), cc[k] as f64);
+                }
+                if let Some(guard) = &b.guard {
+                    if eval_band_value(guard, &bind, ops)? == 0.0 {
+                        continue;
+                    }
+                }
+                let col = b
+                    .cidx
+                    .iter()
+                    .map(|c| eval_band_value(c, &bind, ops).map(|v| v.round() as i64))
+                    .collect::<Result<_, _>>()?;
+                out.push((cell.clone(), cc.clone(), col));
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn band_values_once_per_value_of_the_names_read() {
+        let definitions = serde_json::json!({
+            "shift": {"params": ["k"], "body": {"op": "+", "args": ["k", 1]}},
+        });
+        let ops = OperatorRegistry::from_json(definitions.as_object().unwrap());
+        let off = |a: serde_json::Value, b: i64| serde_json::json!({"op": "+", "args": [a, b]});
+        let bands = [
+            // A fixed row index, an offset and a column index that reads two
+            // names, under a guard that reads one.
+            serde_json::json!({
+                "row": "a", "col": "b", "rows": [[1, 5], [2, 2], [1, 3]], "row_idx": ["k", 2, "c"],
+                "col_idx": [{"op": "+", "args": [{"op": "*", "args": [{"op": "-", "args": ["k", 1]}, 3]}, "c"]}, off("k".into(), -1), 4],
+                "where": {"op": ">=", "args": ["k", 2]},
+                "coef": 1
+            }),
+            // A contracted name, and a name bound by two row dimensions (the
+            // last binding wins).
+            serde_json::json!({
+                "row": "a", "col": "b", "rows": [[1, 3], [2, 4]], "row_idx": ["i", "i"],
+                "contracted": [["j", 1, 2]],
+                "col_idx": ["j", off("i".into(), 0)],
+                "coef": 1
+            }),
+            // A reference, read as reading every name.
+            serde_json::json!({
+                "row": "a", "col": "a", "rows": [[1, 4], [1, 2]], "row_idx": ["i", "m"],
+                "col_idx": [{"op": "apply_operator", "args": [], "name": "shift", "bindings": {"k": "i"}}, "m"],
+                "coef": 1
+            }),
+        ];
+        for band in bands {
+            let en = earthsci_astdiff::parse_band(&band).unwrap();
+            let mut walked = Vec::new();
+            walk_band_points(&en, &ops, true, |r, c, col| {
+                walked.push((r.to_vec(), c.to_vec(), col.to_vec()));
+                true
+            })
+            .unwrap();
+            assert!(!walked.is_empty());
+            assert_eq!(walked, points_one_by_one(&en, &ops).unwrap(), "{band}");
+        }
     }
 
     #[test]
