@@ -5,7 +5,7 @@
 
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::conformance::{check_fd, check_invariant, check_replay, Outcome};
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::Error;
 use serde_json::{json, Value};
@@ -961,6 +961,44 @@ fn forward_defaults_to_no_history_except_for_an_adjoint() {
     assert_eq!(c.checkpoints.len(), 11);
     assert!(!c.tape.records.is_empty());
     adj.gradient(&c, &adj.problem.p).unwrap();
+}
+
+#[test]
+fn construct_forward_run_from_memory() {
+    let leaf = json!({"leaf": "decay", "alg": "RK4", "dt": "step"});
+    let r = rc(
+        "toy:forced_decay",
+        leaf,
+        0.25,
+        Some(grad_all("u", "saveat")),
+    );
+    let adj = spec(&r, (0.0, 1.0), Some(&[0.5, 1.0]));
+    let p = &adj.problem.p;
+    let original = adj.forward(&adj.u0(), p).unwrap();
+    let from_memory = |checkpoints| {
+        ForwardRun::from_memory(
+            original.outputs.clone(),
+            original.tape.clone(),
+            checkpoints,
+            original.accepted,
+            original.rejected,
+            original.rhs_calls,
+            original.integral,
+        )
+    };
+    let restored = from_memory(original.checkpoints.clone()).unwrap();
+    assert_eq!(restored.checkpoint_count(), original.checkpoint_count());
+    assert_eq!(restored.final_state(), original.final_state());
+    let expected = adj.gradient(&original, p).unwrap();
+    let restored = adj.gradient(&restored, p).unwrap();
+    assert_eq!(restored.functional, expected.functional);
+    assert_eq!(restored.u0, expected.u0);
+    assert_eq!(restored.p, expected.p);
+
+    assert!(from_memory(Vec::new()).is_err());
+    let mut checkpoints = original.checkpoints;
+    checkpoints.reverse();
+    assert!(from_memory(checkpoints).is_err());
 }
 
 #[test]

@@ -3149,6 +3149,72 @@ pub struct ForwardRun<T> {
     pub integral: f64,
 }
 
+impl<T> ForwardRun<T> {
+    /// Assemble a run from data already held in memory.
+    ///
+    /// Callers migrating from a `ForwardRun` struct literal can pass the same
+    /// fields here. Pass at least one checkpoint, with finite times in
+    /// nondecreasing order. The last checkpoint provides the final state.
+    ///
+    /// ```
+    /// use earthsci_integrator::schedule::ForwardRun;
+    /// use earthsci_integrator::tape::{Checkpoint, Tape};
+    /// use std::collections::HashMap;
+    ///
+    /// let initial = Checkpoint {
+    ///     macro_index: 0,
+    ///     t: 0.0,
+    ///     u: vec![1.0_f64],
+    ///     leaves: Vec::new(),
+    ///     p: Vec::new(),
+    ///     every: HashMap::new(),
+    /// };
+    /// let run = ForwardRun::from_memory(
+    ///     vec![(initial.t, initial.u.clone())],
+    ///     Tape::default(),
+    ///     vec![initial],
+    ///     0,
+    ///     0,
+    ///     0,
+    ///     0.0,
+    /// )?;
+    /// assert_eq!(run.final_state(), &[1.0]);
+    /// # Ok::<(), earthsci_integrator::Error>(())
+    /// ```
+    pub fn from_memory(
+        outputs: Vec<(f64, Vec<T>)>,
+        tape: Tape,
+        checkpoints: Vec<Checkpoint<T>>,
+        accepted: u64,
+        rejected: u64,
+        rhs_calls: u64,
+        integral: f64,
+    ) -> Result<Self, Error> {
+        if checkpoints.is_empty() {
+            return Err(Error::Run(
+                "a forward run needs at least one checkpoint".into(),
+            ));
+        }
+        if checkpoints.iter().any(|cp| !cp.t.is_finite())
+            || checkpoints.windows(2).any(|pair| pair[0].t > pair[1].t)
+        {
+            return Err(Error::Run(
+                "checkpoint times must be finite and nondecreasing".into(),
+            ));
+        }
+        Ok(Self {
+            outputs,
+            tape,
+            checkpoints,
+            disk_checkpoints: None,
+            accepted,
+            rejected,
+            rhs_calls,
+            integral,
+        })
+    }
+}
+
 impl<T: Scalar> ForwardRun<T> {
     /// The end state.
     pub fn final_state(&self) -> &[T] {
