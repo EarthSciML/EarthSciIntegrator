@@ -1533,6 +1533,32 @@ fn build_split<T: Scalar>(
             finish_binds.insert(name.clone(), binds);
         }
     }
+    // D184: the maps applied to each stage's result, after its scalar
+    // update and finishing operators (WRF's bound_tke after every
+    // rk_update_scalar of the TKE).
+    let mut stage_maps = Vec::new();
+    for name in &se.stage_map {
+        let m = pb.map(name).ok_or_else(|| {
+            Error::Config(format!(
+                "split_explicit {id}: stage_map names {name:?}, which is not a map operator of {}",
+                pb.name
+            ))
+        })?;
+        if !m.param_writes().is_empty() {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: stage_map operator {name:?} writes parameters; a stage map writes states only"
+            )));
+        }
+        let binds = resolve_bind_dt(&pb.param_names, se.stage_map_bind_dt.get(name), &context)?;
+        stage_maps.push(crate::split::StageMap { op: m, binds });
+    }
+    for name in se.stage_map_bind_dt.keys() {
+        if !se.stage_map.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: stage_map_bind_dt names {name:?}, which is not a stage_map operator"
+            )));
+        }
+    }
     // D185: the operators applied by backward Euler inside a fast
     // operator's substep, right after its step, and the states of that
     // operator formed again from its step at the state they leave.
@@ -1648,6 +1674,7 @@ fn build_split<T: Scalar>(
         implicit_after,
         scalar_binds,
         finish_binds,
+        stage_maps,
         slow_only,
         substeps: se.substeps,
         holds_any,

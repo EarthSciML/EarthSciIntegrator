@@ -3141,3 +3141,241 @@ fn planned_implicit_after_refusals() {
         );
     }
 }
+
+/// D184: a model whose scalar `q` is drained below zero within a step and
+/// a map `q <- max(q, -e Δ)` applied to every stage's result
+/// (`stage_map`), `Δ` bound to the stage's `Δ_k`: WRF's `bound_tke`, which
+/// clips the TKE after every `rk_update_scalar`. The lower bound depends
+/// on the bound `Δ`, so the run also checks that each stage's `Δ_k` (and
+/// not the step's) reaches the map. The slow operator `b` forces `p` by
+/// `h q`, so the stage predictors' clipped `q` reaches the dynamics.
+fn planned_stage_map_case(dir: &std::path::Path, stage: bool) -> std::path::PathBuf {
+    let (w, c, k, g, s0, e, h) = (3.0, 0.7, 0.4, 0.25, 2.0, 0.1, 5.0);
+    let (dt, steps) = (0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-stage-map"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[{"lhs":dx("u"),"rhs":mul(json!(-w), json!("Fp.p"))}]},
+            "Fp":{"variables":{"p":var(0.5),"pt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":json!("pt")},
+                {"lhs":"pt","rhs":add(json!("A.g"), json!("B.f"))}]},
+            "A":{"variables":{"g":{"type":"unknown"}},"equations":[
+                {"lhs":"g","rhs":sub(mul(json!(w), json!("Fu.u")), mul(json!(c), json!("Fp.p")))}]},
+            "B":{"variables":{"f":{"type":"unknown"}},"equations":[{"lhs":"f","rhs":mul(json!(h), json!("S.q"))}]},
+            "S":{"variables":{"q":var(0.05),"qc":{"type":"unknown"},
+                              "dtb":{"type":"parameter","default":1.0}},"equations":[
+                {"lhs":dx("q"),"rhs":sub(add(mul(json!(-k), json!("q")), mul(json!(g), json!("Fp.p"))), json!(s0))},
+                {"lhs":"qc","rhs":{"op":"max","args":["q", mul(json!(-e), json!("dtb"))]}}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"A"}},
+                     "s":{"select":{"components":"S"}},"b":{"select":{"components":"B"}},
+                     "clip":{"map":{"S.q":"S.qc"},"bind_dt":{"S.dtb":"node"}}},
+        "inline":["Fp"],
+        "step":{"dt":dt}});
+    let body = json!({"slow":["s","b"],"fast":["fu","fp"],"alg":"WRF_RK3","substeps":4,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":0.1}}});
+    if stage {
+        let mut body = body;
+        body["stage_map"] = json!(["clip"]);
+        rc["schedule"] = json!({"split_explicit": body});
+    } else {
+        rc["schedule"] = json!({"sequence": [{"split_explicit": body}, {"map": "clip"}]});
+    }
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// Where [`stage_map_scheme`] clips `q`.
+#[derive(Clone, Copy, PartialEq)]
+enum ClipAt {
+    /// D184: after every stage, at the stage's `Δ_k`.
+    EveryStage,
+    /// Once, after the step, at the step's `Δ` (a map after the node).
+    StepEnd,
+}
+
+fn stage_map_scheme(at: ClipAt) -> (f64, f64, f64) {
+    let (w, c, k, g, s0, e, h) = (3.0, 0.7, 0.4, 0.25, 2.0, 0.1, 5.0);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 0.05f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        for (dk, mk, tau) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ] {
+            let rq = -k * qs + g * ps - s0;
+            let rp = h * qs;
+            let (mut uu, mut pp) = (un, pn);
+            for _ in 0..mk {
+                uu += tau * (-w * pp);
+                pp = (pp + tau * (w * uu - (1.0 - th) * c * pp + rp)) / (1.0 + th * tau * c);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * rq;
+            if at == ClipAt::EveryStage {
+                qs = qs.max(-e * dk);
+            }
+        }
+        if at == ClipAt::StepEnd {
+            qs = qs.max(-e * dt);
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+#[test]
+fn planned_stage_map() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_stage_map");
+    let input = planned_stage_map_case(&dir, true);
+    let (pj, got) = run_planned(&input);
+    let body = &pj["schedule"]["split_explicit"];
+    assert_eq!(body["stage_map"], json!(["clip"]), "{}", pj["schedule"]);
+    assert_eq!(body["stage_map_bind_dt"]["clip"], json!({"S.dtb": "node"}));
+    let want = stage_map_scheme(ClipAt::EveryStage);
+    let worst = worst_of(&got, want);
+    let end = stage_map_scheme(ClipAt::StepEnd);
+    let d_end = (end.1 - want.1).abs().max((end.2 - want.2).abs());
+    eprintln!(
+        "planned stage_map: max rel diff {worst:e}; clipping once per step moves p or q by {d_end:e}"
+    );
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_end > 1e-4, "{d_end:e}");
+}
+
+#[test]
+fn planned_stage_map_runs_after_implicit_after_reform() {
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_stage_map_after_reform");
+    let implicit_after = json!([{"op": "damp", "after": "fwp", "reform": ["W.ph"]}]);
+    let input = planned_after_case(&dir, 3.0, implicit_after.clone());
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    config["operators"]["copy"] = json!({"map": {"W.ph": "S.qh"}});
+    config["schedule"]["split_explicit"]["stage_map"] = json!(["copy"]);
+    std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let (plan, got) = run_planned(&input);
+    let body = &plan["schedule"]["split_explicit"];
+    assert_eq!(body["implicit_after"], implicit_after);
+    assert_eq!(body["stage_map"], json!(["copy"]));
+    let state = |name| got.iter().find(|(key, _)| key == name).unwrap().1;
+    assert_eq!(state("W.ph"), state("S.q"));
+}
+
+/// The same map after the node clips once per step: the scheme's StepEnd.
+#[test]
+fn planned_stage_map_against_step_end_map() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_stage_map_end");
+    let input = planned_stage_map_case(&dir, false);
+    let (_, got) = run_planned(&input);
+    let worst = worst_of(&got, stage_map_scheme(ClipAt::StepEnd));
+    assert!(worst <= 1e-12, "{worst:e}");
+}
+
+#[test]
+fn planned_stage_map_updates_non_fast_average_input() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_stage_map_average");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = json!({"type": "unknown", "default": 0.0});
+    let d = |name: &str| json!({"op": "D", "args": [name], "wrt": "t"});
+    let model = json!({
+        "esm": "1.3.0", "metadata": {"name": "split-stage-map-average"},
+        "solver": {"time_span": {"start": 0, "end": 1}},
+        "models": {
+            "Fast": {"variables": {"x": state}, "equations": [{"lhs": d("x"), "rhs": 1.0}]},
+            "Slow": {"variables": {"x": state}, "equations": [{"lhs": d("x"), "rhs": 1.0}]},
+            "Scalar": {"variables": {"q": state},
+                       "equations": [{"lhs": d("q"), "rhs": "Separate.current"}]},
+            "Separate": {"variables": {"z": state, "current": {"type": "unknown"},
+                                      "mapped": {"type": "unknown"}}, "equations": [
+                {"lhs": d("z"), "rhs": 1.0},
+                {"lhs": "current", "rhs": "z"},
+                {"lhs": "mapped", "rhs": {"op": "+", "args": ["z", 3.0]}}
+            ]}
+        }
+    });
+    let config = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {
+            "fast": {"select": {"components": "Fast"}},
+            "slow": {"select": {"components": "Slow"}},
+            "scalar": {"select": {"components": "Scalar"}},
+            "separate": {"select": {"components": "Separate"}},
+            "bump": {"map": {"Separate.z": "Separate.mapped"}}
+        },
+        "schedule": {"sequence": [
+            {"split_explicit": {"slow": "slow", "fast": "fast", "scalar": "scalar",
+                "alg": "WRF_RK3", "substeps": 2, "stage_map": "bump", "average": ["Separate.current"]}},
+            {"leaf": "separate", "alg": "ForwardEuler", "dt": "step"}
+        ]}
+    });
+    let input = dir.join("case.run.json");
+    std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
+    std::fs::write(&input, config.to_string()).unwrap();
+    let (_, got) = run_planned(&input);
+    let q = got.iter().find(|(name, _)| name == "Scalar.q").unwrap().1;
+    // The final stage samples the predictor's z = 3, although the fast
+    // substeps start from z = 0 and the split's terms never advance z.
+    assert!((q - 3.0).abs() < 1e-12, "Scalar.q = {q}");
+}
+
+#[test]
+fn planned_stage_map_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_stage_map_refusals");
+    let input = planned_stage_map_case(&dir, true);
+    let rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let cases = [
+        (
+            "stage_map",
+            json!(["clip", "s"]),
+            "operator_kind_mismatch",
+            "/split_explicit/stage_map/1",
+        ),
+        (
+            "stage_map",
+            json!(["nope"]),
+            "operator_undefined",
+            "/split_explicit/stage_map/0",
+        ),
+        (
+            "stage_map_bind_dt",
+            json!({"clip": {"S.dtb": "node"}}),
+            "run_config_invalid",
+            "/split_explicit/stage_map_bind_dt",
+        ),
+    ];
+    for (key, value, code, at) in cases {
+        let mut rc = rc.clone();
+        rc["schedule"]["split_explicit"][key] = value;
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+        let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+            panic!("{key} {code} is refused");
+        };
+        let err = e.to_string();
+        assert!(err.contains(code) && err.contains(at), "{err}");
+    }
+}

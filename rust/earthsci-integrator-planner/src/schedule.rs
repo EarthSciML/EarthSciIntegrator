@@ -675,7 +675,12 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(split) = n.value.get("split_explicit") {
             let at = n.key_ptr("split_explicit");
             bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
-            for key in ["scalar_bind_dt", "finish_bind_dt", "implicit_after_bind_dt"] {
+            for key in [
+                "scalar_bind_dt",
+                "finish_bind_dt",
+                "stage_map_bind_dt",
+                "implicit_after_bind_dt",
+            ] {
                 if split.get(key).is_some() {
                     return Err(refuse(
                         codes::RUN_CONFIG_INVALID,
@@ -1104,6 +1109,28 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// The map operators a `split_explicit` node applies to each stage's
+/// result (D184), with their pointers, in written order.
+pub fn stage_map_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "stage_map");
+    match b.get("stage_map") {
+        Some(Value::String(s)) => out.push((s.clone(), at)),
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                if let Some(s) = e.as_str() {
+                    out.push((s.to_string(), ptr(&at, i)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The operator names a node's `imex` parts hold (locality names are not
 /// operator names), with their pointers `<node>/imex/<part>/<i>`
 /// (`<node>/imex/<part>` for a part written as one string): `explicit`, then
@@ -1201,6 +1228,27 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
             )
         });
     }
+    // D184: a split_explicit node's stage maps are map operators.
+    for n in root.preorder() {
+        for (o, at) in stage_map_ops(n) {
+            if cx.maps.contains_key(&o) {
+                continue;
+            }
+            return Err(if cx.ops.contains_key(&o) {
+                refuse(
+                    codes::OPERATOR_KIND_MISMATCH,
+                    at,
+                    format!("a stage_map entry is a map operator, and {o} is not one"),
+                )
+            } else {
+                refuse(
+                    codes::OPERATOR_UNDEFINED,
+                    at,
+                    format!("stage_map names operator {o}, which the run config does not define"),
+                )
+            });
+        }
+    }
     let mut advanced: BTreeSet<String> = BTreeSet::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
     for n in root.preorder() {
@@ -1251,12 +1299,17 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
         }
         advanced.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
     }
-    let mapped: BTreeSet<&str> = root
+    let mut mapped: BTreeSet<String> = root
         .preorder()
         .into_iter()
         .filter(|n| matches!(n.kind, Kind::Map))
         .filter_map(|n| n.value["map"].as_str())
+        .map(str::to_string)
         .collect();
+    // D184: a stage map applies its map operator too.
+    for n in root.preorder() {
+        mapped.extend(stage_map_ops(n).into_iter().map(|(o, _)| o));
+    }
     let mut all: Vec<&String> = cx.ops.keys().chain(cx.maps.keys()).collect();
     all.sort();
     for name in all {
@@ -2251,9 +2304,25 @@ pub fn write(
                     after_binds.insert(o, bind);
                 }
             }
+            // D184: the stage maps, in order, with each map operator's
+            // bind_dt kept on that map.
+            let stage = stage_map_ops(n);
+            let mut stage_binds = Map::new();
+            for (o, _) in &stage {
+                if let Some(b) = maps.get(o).and_then(|e| e.get("bind_dt")) {
+                    stage_binds.insert(o.clone(), b.clone());
+                }
+            }
+            if !stage.is_empty() {
+                body.insert(
+                    "stage_map".into(),
+                    Value::Array(stage.into_iter().map(|(o, _)| json!(o)).collect()),
+                );
+            }
             for (key, binds) in [
                 ("scalar_bind_dt", scalar_binds),
                 ("finish_bind_dt", finish_binds),
+                ("stage_map_bind_dt", stage_binds),
                 ("implicit_after_bind_dt", after_binds),
             ] {
                 if !binds.is_empty() {

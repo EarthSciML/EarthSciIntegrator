@@ -289,6 +289,9 @@ pub struct SplitExplicitNode {
     /// The operators whose increment is added once, after the last
     /// stage's substeps, from the last stage's predictor (D183).
     pub finish_last: Vec<String>,
+    /// The map operators applied to each stage's result, in order, after
+    /// its scalar update and finishing operators (D184).
+    pub stage_map: Vec<String>,
     /// The operators applied by backward Euler inside a fast operator's
     /// substep, after its step (D185).
     pub implicit_after: Vec<ImplicitAfter>,
@@ -298,6 +301,8 @@ pub struct SplitExplicitNode {
     pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
     /// The individual bindings from the planned finishing operators.
     pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned stage maps (D184).
+    pub stage_map_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
     /// The individual bindings from the planned implicit_after operators.
     pub implicit_after_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -374,6 +379,9 @@ struct SplitBody {
     /// increment over the stage added after its substeps (D183).
     #[serde(default)]
     finish_last: Option<OperatorRefs>,
+    /// The map operators applied to each stage's result (D184).
+    #[serde(default)]
+    stage_map: Option<OperatorRefs>,
     /// The operators applied by backward Euler inside a fast operator's
     /// substep, after its step (D185).
     #[serde(default)]
@@ -387,6 +395,9 @@ struct SplitBody {
     /// The individual bindings from the planned finishing operators.
     #[serde(default)]
     finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+    /// The individual bindings from the planned stage maps (D184).
+    #[serde(default)]
+    stage_map_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
     /// The individual bindings from the planned implicit_after operators.
     #[serde(default)]
     implicit_after_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
@@ -620,10 +631,12 @@ impl Node {
                     scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
                     step_start: b.step_start,
                     finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
+                    stage_map: b.stage_map.map(|s| s.names()).unwrap_or_default(),
                     implicit_after: b.implicit_after,
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
                     finish_bind_dt: b.finish_bind_dt,
+                    stage_map_bind_dt: b.stage_map_bind_dt,
                     implicit_after_bind_dt: b.implicit_after_bind_dt,
                 })))
             }
