@@ -133,10 +133,12 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         m["variables"]["from_file"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
         m["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"], "default" => 0.0)
         push!(m["equations"], Dict("lhs" => "from_file", "rhs" => "Decay.F_k"))
-        push!(m["equations"], Dict(
-            "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
-            "rhs" => Dict("op" => "*", "args" => [0.0, "Decay.z"])
-        ))
+        push!(
+            m["equations"], Dict(
+                "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
+                "rhs" => Dict("op" => "*", "args" => [0.0, "Decay.z"])
+            )
+        )
         rc = decay_config(write_toy("data_map_source.esm", doc))
         rc["operators"]["set_z"] = Dict("map" => Dict("Decay.z" => "Decay.from_file"))
         rc["schedule"] = Dict("sequence" => [Dict("map" => "set_z"), rc["schedule"]])
