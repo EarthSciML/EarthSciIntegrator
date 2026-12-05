@@ -960,7 +960,7 @@ function rosenbrock_time_operators(ctx, schedule)
     return out
 end
 
-function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
+function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
@@ -1032,7 +1032,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # D188: the numerical checks of the bands run only with
         # `validate = "full"`, and the plan's `validation` lists neither
         # (their results are in the report), so the plan is the same.
-        b.validate == "full" || continue
+        validate == "full" || continue
         o in fonly || band_model_check!(b, ctx, op)
         # `time_band_model` (§8.1, D107): made here because Julia
         # differentiates exactly in t; a planner that cannot skips it.
