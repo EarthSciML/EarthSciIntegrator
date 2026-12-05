@@ -5,10 +5,11 @@ const SPLIT_SAMPLE_FIELDS = ("held", "lagged", "carried", "averaged", "step_star
 
 split_names(body, part) = _as_list(get(body, part, String[]))
 split_fast_algorithm(body) = get(get(body, "fast_alg", Dict()), "forward_backward", Dict())
+split_after(body) = get(body, "implicit_after", [])
 frozen_name(f) = f isa AbstractString ? String(f) : String(f["every"])
 
 """Check the roles against the named states (planner) or their DOFs (runtime)."""
-function check_split_roles(invalid, body, writes_of)
+function check_split_roles(invalid, body, writes_of; state_dofs = name -> (name,))
     ns = get(body, "substeps", nothing)
     (ns isa Integer && !(ns isa Bool) && ns > 0 && iseven(ns)) ||
         invalid("substeps must be a positive even integer so that ns/2 substeps span Δ/2", "substeps")
@@ -43,7 +44,28 @@ function check_split_roles(invalid, body, writes_of)
     written(part) = Set(d for name in names(part) for d in writes_of(name))
     isempty(names("scalar_last")) || written("scalar_last") == written("scalar") ||
         invalid("scalar_last and scalar must write the same states", "scalar_last")
+    used = Set(name for part in SPLIT_OPERATOR_PARTS for name in names(part))
+    union!(used, frozen_name.(get(body, "frozen", [])))
+    for (i, entry) in enumerate(split_after(body))
+        at = ("implicit_after", i - 1)
+        op, after = entry["op"], entry["after"]
+        after in fast || invalid("implicit_after follows $after, which is not a fast operator", at..., "after")
+        op in used && invalid("implicit_after operator $op already has another role", at..., "op")
+        push!(used, op)
+        own, followed = writes_of(op), writes_of(after)
+        issubset(own, followed) || invalid("$op may write only states of the fast operator $after", at..., "op")
+        for (k, name) in enumerate(get(entry, "reform", String[]))
+            dofs = state_dofs(name)
+            issubset(dofs, followed) || invalid("$after does not write reformed state $name", at..., "reform", k - 1)
+            isdisjoint(dofs, own) || invalid("$op writes reformed state $name", at..., "reform", k - 1)
+        end
+    end
     return nothing
+end
+
+struct SplitImplicitAfter
+    leaf::LeafNode
+    reform::Vector{Int}
 end
 
 struct SplitNode <: Node
@@ -54,6 +76,9 @@ struct SplitNode <: Node
     scalar::Vector{Tuple{AbstractOperator, Bindings}}
     scalar_last::Vector{Tuple{AbstractOperator, Bindings}}
     finish_last::Vector{Tuple{AbstractOperator, Bindings}}
+    stage_maps::Vector{Tuple{AbstractMapOperator, Bindings}}
+    implicit_after::Vector{Vector{SplitImplicitAfter}}
+    reform_fast::Vector{Bool}
     fast_dofs::Vector{Int}
     slow_only::Vector{Int}
 end
@@ -63,7 +88,10 @@ nodekind(::SplitNode) = "split_explicit"
 split_dofs(l::LeafNode, N) = l.state === nothing ? (1:N) : l.state.dofs
 
 function build_split(body, prob, id, pools)
-    keys_allowed = (SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "frozen", "alg", "substeps", "fast_alg", "bind_dt", "scalar_bind_dt", "finish_bind_dt")
+    keys_allowed = (
+        SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "frozen", "alg", "substeps", "fast_alg", "bind_dt",
+        "scalar_bind_dt", "finish_bind_dt", "stage_map", "stage_map_bind_dt", "implicit_after", "implicit_after_bind_dt",
+    )
     for key in keys(body)
         key in keys_allowed || throw(ConfigError("split_explicit $id: unknown key $key"))
     end
@@ -82,7 +110,7 @@ function build_split(body, prob, id, pools)
         throw(ConfigError("split_explicit $id: observed sampling requires planned operators"))
     end
     N = prob.N
-    check_split_roles(body, name -> writes(term(name), N)) do message, keys...
+    check_split_roles(body, name -> writes(term(name), N); state_dofs = name -> variable_dofs(prob, name)) do message, keys...
         throw(ConfigError("split_explicit $id ($(join(keys, '/'))): $message"))
     end
     slow_spec = Dict{String, Any}("leaf" => split_names(body, "slow"), "alg" => "ForwardEuler", "dt" => "step")
@@ -90,7 +118,8 @@ function build_split(body, prob, id, pools)
     slow = build_leaf(slow_spec, prob, "$id.slow", pools; split = true)
     fast = LeafNode[]
     fast_dofs = Int[]
-    for name in split_names(body, "fast")
+    fast_names = split_names(body, "fast")
+    for name in fast_names
         op = term(name)
         w = writes(op, N)
         r = reads(op, N)
@@ -114,12 +143,45 @@ function build_split(body, prob, id, pools)
     scalar = operators("scalar", "scalar_bind_dt", defaults)
     last = operators("scalar_last", "scalar_bind_dt", defaults)
     finish = operators("finish_last", "finish_bind_dt", Dict())
+    map_names = split_names(body, "stage_map")
+    after_names = [e["op"] for e in split_after(body)]
+    for (key, names) in (("stage_map_bind_dt", map_names), ("implicit_after_bind_dt", after_names))
+        for name in keys(get(body, key, Dict()))
+            name in names || throw(ConfigError("split_explicit $id: $key names an operator $name outside its role"))
+        end
+    end
+    maps = Tuple{AbstractMapOperator, Bindings}[]
+    for name in map_names
+        haskey(prob.maps, name) || throw(ConfigError("split_explicit $id: $name is not a map operator"))
+        op = prob.maps[name]
+        isempty(param_writes(op)) || throw(ConfigError("split_explicit $id: stage map $name writes parameters"))
+        binds = get(get(body, "stage_map_bind_dt", Dict()), name, Dict())
+        push!(maps, (op, _bindings(Dict("bind_dt" => binds), prob)))
+    end
+    after = [SplitImplicitAfter[] for _ in fast]
+    for entry in split_after(body)
+        name = entry["op"]
+        spec = Dict{String, Any}("leaf" => name, "alg" => "BackwardEuler", "dt" => "step")
+        spec["bind_dt"] = get(get(body, "implicit_after_bind_dt", Dict()), name, Dict())
+        leaf = build_leaf(spec, prob, "$id.implicit_after.$name", pools; split = true)
+        dofs = sort!(unique!(reduce(vcat, (variable_dofs(prob, v) for v in get(entry, "reform", String[])); init = Int[])))
+        push!(after[findfirst(==(entry["after"]), fast_names)], SplitImplicitAfter(leaf, dofs))
+    end
+    reform_fast = [any(e -> !isempty(e.reform), entries) for entries in after]
     slow_writes = collect(split_dofs(slow, N))
     for (op, _) in scalar
         append!(slow_writes, writes(op, N))
     end
     slow_only = sort!(setdiff(slow_writes, fast_dofs))
-    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, sort!(fast_dofs), slow_only)
+    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, maps, after, reform_fast, sort!(fast_dofs), slow_only)
+end
+
+function split_implicit_result!(label, step, y, dofs, a)
+    step.singular && throw(RunFailure("Singular", "split_explicit $label at t = $a"))
+    step.newton_fail && throw(RunFailure("ConvergenceFailure", "split_explicit $label at t = $a"))
+    all(isfinite, step.u) || throw(RunFailure("Unstable", "split_explicit $label produced a nonfinite state at t = $a"))
+    place!(y, dofs, step.u)
+    return step.nf
 end
 
 """Freeze an additive tendency while preserving the fast leaf's Jacobian structure."""
@@ -133,16 +195,39 @@ function split_fast_step(leaf, y, p, a, h, tendency)
         ops = OperatorSum((ctx.ops.ops..., constant))
         forced = ImplicitContext(ops, nothing, ops, ctx.ls, ctx.structure, ctx.tol)
         step = one_stage_step(bound.method, forced, x, p, a, h)
-        step.singular && throw(RunFailure("Singular", "split_explicit fast operator $(only(leaf.opnames)) at t = $a"))
-        step.newton_fail && throw(RunFailure("ConvergenceFailure", "split_explicit fast operator $(only(leaf.opnames)) at t = $a"))
-        place!(y, dofs, step.u)
-        return step.nf
+        return split_implicit_result!("fast operator $(only(leaf.opnames))", step, y, dofs, a)
     end
     dx = rhs!(bound.ops, tendency[dofs], x, p, a)
     for (i, d) in enumerate(dofs)
         y[d] = x[i] + h * dx[i]
     end
     return 1
+end
+
+function split_after_step!(entry, fast, y, base, r, p, a, b, macro_dt)
+    leaf = with_background(entry.leaf, y)
+    dofs = split_dofs(leaf, length(y))
+    h = b - a
+    pp = apply_bindings(p, leaf.bindings, h, h, macro_dt)
+    step = method_step(leaf, nothing, pp, y[dofs], a, h, nothing, false)
+    nf = split_implicit_result!("implicit_after operator $(only(leaf.opnames))", step, y, dofs, a)
+    isempty(entry.reform) && return nf
+    if !(fast.method isa ThetaMethod)
+        # A forward step already formed these entries from its starting state.
+        place!(y, entry.reform, view(base, entry.reform))
+        return nf
+    end
+    θ = fast.method.theta
+    fd = split_dofs(fast, length(y))
+    current = rhs!(with_background(fast, y).ops, zeros(length(fd)), y[fd], p, b)
+    previous = θ == 1 ? nothing : rhs!(with_background(fast, base).ops, zeros(length(fd)), base[fd], p, a)
+    for d in entry.reform
+        i = searchsortedfirst(fd, d)
+        explicit = previous === nothing ? 0.0 : (1 - θ) * previous[i]
+        y[d] = base[d] + h * (θ * current[i] + explicit + r[d])
+        isfinite(y[d]) || throw(RunFailure("Unstable", "split_explicit $(leaf.id) produced a nonfinite reformed state at t = $b"))
+    end
+    return nf + 1 + (previous !== nothing)
 end
 
 function split_step(node, yn, p, t, Δ, macro_dt)
@@ -182,20 +267,27 @@ function _split_step(node, yn, p, t, Δ, macro_dt)
         all(isfinite, rs) || throw(RunFailure("Unstable", "split_explicit $(node.id): nonfinite slow tendency at t = $tk"))
         fill!(r, 0)
         place!(r, sd, rs)
-        held = split_predictor_samples(node, predictor, p, tk)
+        held = split_predictor_samples(node, predictor, p, tk, (t + τ) - t, macro_dt)
         lag = IdDict()
         y = copy(yn)
         for j in 1:count
             a = t + (j - 1) * τ
             b = j == count ? t + dk : t + j * τ
             with_step_start(a) do
-                split_lag_samples!(held, lag, carry, y, p, a, j == 1)
-                for leaf in node.fast
+                split_lag_samples!(held, lag, carry, y, p, a, b - a, macro_dt, j == 1)
+                for (i, leaf) in enumerate(node.fast)
+                    base = node.reform_fast[i] && leaf.method isa ThetaMethod ? copy(y) : nothing
                     nf += split_fast_step(leaf, y, p, a, b - a, r)
+                    if node.reform_fast[i] && base === nothing
+                        base = copy(y)
+                    end
+                    for entry in node.implicit_after[i]
+                        nf += split_after_step!(entry, leaf, y, base, r, p, a, b, macro_dt)
+                    end
                 end
                 all(isfinite, view(y, node.fast_dofs)) ||
                     throw(RunFailure("Unstable", "split_explicit $(node.id): nonfinite fast state at t = $b"))
-                split_carry_samples!(held, carry, y, p, b)
+                split_carry_samples!(held, carry, y, p, b, b - a, macro_dt)
                 if sample !== nothing
                     for d in node.fast_dofs
                         sample[d] = y[d]
@@ -223,6 +315,16 @@ function _split_step(node, yn, p, t, Δ, macro_dt)
             end
         end
         all(isfinite, y) || throw(RunFailure("Unstable", "split_explicit $(node.id): nonfinite stage result at t = $tk"))
+        with_step_start(t) do
+            for (op, bindings) in node.stage_maps
+                pp = apply_bindings(p, bindings, dk, dk, macro_dt)
+                out = copy(y)
+                mask = Vector{Bool}(undef, mask_length(op, N))
+                apply!(op, out, mask, y, pp, t + dk, dk)
+                all(isfinite, out) || throw(RunFailure("Unstable", "split_explicit $(node.id): stage map $(opname(op)) produced a nonfinite state at t = $(t + dk)"))
+                y = out
+            end
+        end
         predictor = y
     end
     commit_frozen!(slow.ops)
@@ -258,6 +360,7 @@ end
 
 split_held(::AbstractOperator) = nothing
 split_held(op::PlannedOperator) = op.held
+split_held(op::LeafOperator) = split_held(op.op)
 function split_averages(op)
     h = split_held(op)
     return h !== nothing && !isempty(h.split.averaged)
@@ -277,27 +380,32 @@ function split_start_samples(node, u, p, t, Δ, macro_dt)
     return values
 end
 
-function split_predictor_samples(node, u, p, t)
+function split_predictor_samples(node, u, p, t, h, macro_dt)
     held = IdDict()
     with_step_start(t) do
-        for leaf in node.fast
-            op = only(leaf.ops.ops)
-            h = split_held(op isa LeafOperator ? op.op : op)
-            h === nothing || (held[h] = held_values(h, u, p, t))
+        for i in eachindex(node.fast)
+            leaves = Iterators.flatten(((node.fast[i],), (entry.leaf for entry in node.implicit_after[i])))
+            for leaf in leaves
+                inputs = split_held(only(leaf.ops.ops))
+                inputs === nothing && continue
+                pp = apply_bindings(p, leaf.bindings, h, h, macro_dt)
+                held[inputs] = (held_values(inputs, u, pp, t), leaf.bindings)
+            end
         end
     end
     return held
 end
 
-function split_lag_samples!(held, lag, carry, y, p, t, first)
-    for (h, predictor) in held
+function split_lag_samples!(held, lag, carry, y, p, t, Δ, macro_dt, first)
+    for (h, (predictor, bindings)) in held
         policy = h.split
         values = copy(predictor)
         # Lagged evaluation reads only the predictor-held slots. Use a new
         # slot vector for every substep so the Jacobian cache sees the change.
         set_split_samples!(h, values)
         if !isempty(policy.lagged)
-            current = held_values(h, y, p, t, policy.prior)[1:length(policy.lagged)]
+            pp = apply_bindings(p, bindings, Δ, Δ, macro_dt)
+            current = held_values(h, y, pp, t, policy.prior)[1:length(policy.lagged)]
             values[policy.lagged] = first ? current : lag[h]
             lag[h] = current
         end
@@ -308,10 +416,11 @@ function split_lag_samples!(held, lag, carry, y, p, t, first)
     return nothing
 end
 
-function split_carry_samples!(held, carry, y, p, t)
-    for h in keys(held)
+function split_carry_samples!(held, carry, y, p, t, Δ, macro_dt)
+    for (h, (_, bindings)) in held
         isempty(h.split.carried) && continue
-        values = held_values(h, y, p, t, h.split.prior)
+        pp = apply_bindings(p, bindings, Δ, Δ, macro_dt)
+        values = held_values(h, y, pp, t, h.split.prior)
         carry[h] = values[(length(h.split.lagged) + 1):end]
     end
     return nothing
@@ -348,7 +457,10 @@ function split_forcing_epochs(n)
     for leaf in n.fast
         append!(epochs, forcing_epochs(leaf.ops))
     end
-    for (op, _) in Iterators.flatten((n.scalar, n.scalar_last, n.finish_last))
+    for entry in Iterators.flatten(n.implicit_after)
+        append!(epochs, forcing_epochs(entry.leaf.ops))
+    end
+    for (op, _) in Iterators.flatten((n.scalar, n.scalar_last, n.finish_last, n.stage_maps))
         append!(epochs, forcing_epochs(op))
     end
     return epochs

@@ -143,7 +143,9 @@ function split_held_inputs!(ctx, n)
     scalar = union(named["average"], named["step_start"])
     used = Set{String}()
     held = Dict{String, Set{String}}()
-    for part in SPLIT_OPERATOR_PARTS, (name, _) in split_refs(n, part)
+    roles = [(part, name) for part in SPLIT_OPERATOR_PARTS for (name, _) in split_refs(n, part)]
+    append!(roles, (("fast", name) for (name, _) in split_after_refs(n)))
+    for (part, name) in roles
         haskey(ctx.ops, name) && !is_algebraic(ctx.ops[name]) || continue
         haskey(held, name) && continue
         op = ctx.ops[name]

@@ -160,3 +160,119 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
         end
     end
 end
+
+@testset "stage maps and implicit_after in a split_explicit plan" begin
+    dt, ns, steps = 0.125, 4, 3
+    expr(op, args...) = Dict("op" => op, "args" => Any[args...])
+    eq(lhs, rhs) = Dict("lhs" => lhs, "rhs" => rhs)
+    deriv(x) = Dict("op" => "D", "args" => [x], "wrt" => "t")
+    state(x) = Dict("type" => "unknown", "default" => x)
+    parameter = Dict("type" => "parameter", "default" => 1.0)
+    observed = Dict("type" => "unknown")
+    comp(vars, eqs...) = Dict("variables" => vars, "equations" => collect(eqs))
+    models = Dict(
+        "W" => comp(
+            Dict("w" => state(0.4), "ph" => state(-0.3), "wt" => observed, "pht" => observed, "mapped" => observed),
+            eq(deriv("w"), "wt"), eq("wt", expr("+", "A.fw", "Dm.f")),
+            eq(deriv("ph"), "pht"), eq("pht", "A.fph"),
+            eq("mapped", expr("+", "ph", expr("*", 0.1, "S.q"), expr("*", 0.01, "t"))
+        ),
+        "A" => comp(Dict("fw" => observed, "fph" => observed), eq("fw", expr("*", -1, "W.ph")), eq("fph", expr("*", 2, "W.w"))),
+        "Dm" => comp(
+            Dict("f" => observed, "h" => parameter),
+            eq("f", expr("*", -1, expr("+", 2, "h"), expr("+", "W.w", "S.qh")))
+        ),
+        "S" => comp(
+            Dict("q" => state(0.05), "qh" => observed, "floor" => observed, "dk" => parameter),
+            eq(deriv("q"), expr("+", expr("*", -0.5, "q"), "W.w", -4)), eq("qh", "q"),
+            eq("floor", expr("max", "q", expr("*", -1, "dk")))
+        )
+    )
+    operators = Dict(
+        "slow" => Dict("select" => Dict("components" => "S")),
+        "fast" => Dict("select" => Dict("components" => "A")),
+        "damp" => Dict("select" => Dict("components" => "Dm"), "bind_dt" => Dict("Dm.h" => "leaf")),
+        "clip" => Dict("map" => Dict("S.q" => "S.floor"), "bind_dt" => Dict("S.dk" => "node")),
+        "shift" => Dict("map" => Dict("W.ph" => "W.mapped"))
+    )
+    after = [Dict("op" => "damp", "after" => "fast", "reform" => ["W.ph"])]
+    body = Dict{
+        String, Any,
+    }(
+        "slow" => "slow", "fast" => "fast", "alg" => "WRF_RK3", "substeps" => ns,
+        "hold" => ["S.qh"], "implicit_after" => after, "stage_map" => ["clip", "shift"]
+    )
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "inline" => ["W"], "step" => Dict("dt" => dt),
+        "operators" => operators, "schedule" => Dict("split_explicit" => body)
+    )
+
+    function reference(θ)
+        q, ph, w = 0.05, -0.3, 0.4
+        for k in 0:(steps - 1)
+            qn, pn, wn = q, ph, w
+            for (dk, count) in ((dt / 3, 1), (dt / 2, ns ÷ 2), (dt, ns))
+                rq = -0.5q + w - 4
+                qheld = q
+                ph, w = pn, wn
+                h = dk / count
+                for _ in 1:count
+                    p0, w0 = ph, w
+                    w1 = (w0 - h * p0 - 2h^2 * θ * (1 - θ) * w0) / (1 + 2h^2 * θ^2)
+                    γ = 2 + h
+                    w = (w1 - h * γ * qheld) / (1 + h * γ)
+                    ph = p0 + 2h * (θ * w + (1 - θ) * w0)
+                end
+                q = max(qn + dk * rq, -dk)
+                ph += 0.1q + 0.01 * (k * dt + dk)
+            end
+        end
+        return [q, ph, w]
+    end
+
+    mktempdir() do dir
+        model = Dict(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "split-after-map"),
+            "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => steps * dt))
+        )
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        input = joinpath(dir, "split.run.json")
+        for (vertical, θ) in (("implicit", 0.6), ("explicit", 0.0))
+            body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => vertical, "epssm" => 0.2))
+            write(input, JSON.json(config))
+            draft = plan(input)
+            data = plan_dict(draft)
+            resolved = data["schedule"]["split_explicit"]
+            @test resolved["stage_map"] == ["clip", "shift"]
+            @test resolved["stage_map_bind_dt"] == Dict("clip" => Dict("S.dk" => "node"))
+            @test resolved["implicit_after"] == after
+            @test resolved["implicit_after_bind_dt"] == Dict("damp" => Dict("Dm.h" => "leaf"))
+            @test data["operators"]["damp"]["held"] == ["S.qh"]
+            @test haskey(data["derived"], "derived/damp.jacobian.esm")
+            out = joinpath(dir, vertical)
+            write_plan(draft, out)
+            run, _ = build_plan_run(out)
+            forward!(run)
+            @test run.retcode == "Success"
+            @test run.u ≈ reference(θ) rtol = 2e-12
+            @test replay(run)[1] == run.u
+        end
+        for (key, value, code, pointer) in (
+                ("stage_map", ["fast"], "operator_kind_mismatch", "/schedule/split_explicit/stage_map/0"),
+                ("implicit_after", [Dict("op" => "damp", "after" => "fast", "reform" => ["W.w"])], "split_explicit_invalid", "/schedule/split_explicit/implicit_after/0/reform/0"),
+            )
+            bad = deepcopy(config)
+            bad["schedule"]["split_explicit"][key] = value
+            write(input, JSON.json(bad))
+            err = try
+                plan(input)
+                nothing
+            catch e
+                e
+            end
+            @test err isa EarthSciIntegrator.PlannerRefusal
+            @test err.code == code
+            @test err.at == pointer
+        end
+    end
+end

@@ -999,6 +999,7 @@ function schedule_operators(node, acc = String[])
         for part in SPLIT_OPERATOR_PARTS
             append!(acc, split_names(body, part))
         end
+        append!(acc, (e["op"] for e in split_after(body)))
     end
     for f in get(body === nothing ? node : body, "frozen", Any[])
         push!(acc, frozen_name(f))

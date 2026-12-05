@@ -39,6 +39,14 @@ function split_refs(n::SNode, part)
         [(String(x), jptr(at, i - 1)) for (i, x) in enumerate(v)]
 end
 
+function split_after_refs(n::SNode)
+    at = nptr(n, "split_explicit", "implicit_after")
+    return [(String(e["op"]), jptr(at, i - 1, "op")) for (i, e) in enumerate(split_after(n.spec["split_explicit"]))]
+end
+
+map_refs(n::SNode) = is_split(n) ? split_refs(n, "stage_map") :
+    n.kind == "map" ? [(String(n.spec["map"]), nptr(n, "map"))] : Tuple{String, String}[]
+
 function build_snode(spec::AbstractDict, path::String, ptr::String, auto::Bool)
     kind = only(k for k in _NODE_KINDS if haskey(spec, k))
     kids = SNode[]
@@ -90,7 +98,7 @@ function operator_refs(n::SNode)
     n.kind == "solve" && return [(String(n.spec["solve"]), nptr(n, "solve"))]
     if is_split(n)
         # scalar_last may repeat scalar operators within this invocation.
-        return unique(first, reduce(vcat, (split_refs(n, part) for part in SPLIT_OPERATOR_PARTS)))
+        return unique(first, vcat(reduce(vcat, (split_refs(n, part) for part in SPLIT_OPERATOR_PARTS)), split_after_refs(n)))
     end
     is_leaflike(n) || return refs
     v = n.spec[n.kind]
@@ -114,6 +122,7 @@ function split_jacobian_uses(root::SNode, self_coupled)
             if get(split_fast_algorithm(body), "vertical", "implicit") == "implicit"
                 union!(implicit, (o for (o, _) in split_refs(n, "fast") if self_coupled(o)))
             end
+            union!(implicit, first.(split_after_refs(n)))
         else
             union!(ordinary, first.(operator_refs(n)))
         end
@@ -575,19 +584,20 @@ function check_schedule(ctx, root::SNode)
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
     end
-    # Rule 3 for map nodes (§5.1.5, D132): a map operator.
-    for n in nodes
-        n.kind == "map" || continue
-        o = String(n.spec["map"])
+    # Rule 3 for a map node (D132) or a split node's stage map (D184).
+    for n in nodes, (o, at) in map_refs(n)
         haskey(ctx.maps, o) && continue
-        haskey(ops, o) && refuse("operator_kind_mismatch", nptr(n, "map"), "a map node applies a map operator, and $o is not one")
-        refuse("operator_undefined", nptr(n, "map"), "the map node names operator $o, which the run config does not define")
+        haskey(ops, o) && refuse("operator_kind_mismatch", at, "a map operator is required, and $o resolves to a term or algebraic operator")
+        refuse("operator_undefined", at, "the run config does not define map operator $o")
     end
     for n in nodes
         is_split(n) || continue
         body = n.spec["split_explicit"]
-        for key in ("scalar_bind_dt", "finish_bind_dt")
+        for key in ("scalar_bind_dt", "finish_bind_dt", "stage_map_bind_dt", "implicit_after_bind_dt")
             haskey(body, key) && refuse("run_config_invalid", nptr(n, "split_explicit", key), "$key is written by the planner")
+        end
+        for (o, at) in split_after_refs(n)
+            is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "implicit_after operator $o is algebraic")
         end
         check_split_roles(body, o -> ops[o].writes) do msg, keys...
             refuse("split_explicit_invalid", nptr(n, "split_explicit", keys...), msg)
@@ -599,7 +609,7 @@ function check_schedule(ctx, root::SNode)
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
     end
-    mapped = Set{String}(String(n.spec["map"]) for n in nodes if n.kind == "map")
+    mapped = Set{String}(o for n in nodes for (o, _) in map_refs(n))
     for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
         haskey(ctx.maps, o) && (
             o in mapped || refuse(
@@ -1445,5 +1455,11 @@ function resolve_split(ctx, n::SNode)
         binds = Dict(o => ctx.ops[o].bind_dt for part in parts for (o, _) in split_refs(n, part) if ctx.ops[o].bind_dt !== nothing)
         isempty(binds) || (out[key] = binds)
     end
+    stage_maps = map_refs(n)
+    isempty(stage_maps) || (out["stage_map"] = first.(stage_maps))
+    stage_binds = Dict(o => ctx.maps[o]["bind_dt"] for (o, _) in stage_maps if haskey(ctx.maps[o], "bind_dt"))
+    isempty(stage_binds) || (out["stage_map_bind_dt"] = stage_binds)
+    after_binds = Dict(o => ctx.ops[o].bind_dt for (o, _) in split_after_refs(n) if ctx.ops[o].bind_dt !== nothing)
+    isempty(after_binds) || (out["implicit_after_bind_dt"] = after_binds)
     return out
 end
