@@ -193,6 +193,38 @@ impl<'a> PlanDocs<'a> {
         }
     }
 
+    /// In a split Jacobian, a shaped held state is a read-only input between
+    /// samples. Give the native compiler those inputs as runtime slots so
+    /// their expressions can be evaluated once per forcing epoch.
+    fn build_split_jacobian(
+        &self,
+        rel: &str,
+        tspan: (f64, f64),
+        held: &[String],
+    ) -> Result<(RhsProgram, bool), String> {
+        let mut doc = Arc::unwrap_or_clone(self.parse(rel)?);
+        if !promote_held_arrays(&mut doc, held) {
+            return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
+        }
+        if let Ok((_, prog)) = build_input(
+            ProblemInput::Json(&doc),
+            tspan,
+            true,
+            self.src.base_path(rel),
+        ) {
+            if held.iter().all(|name| {
+                prog.forcing_slots()
+                    .iter()
+                    .any(|s| s.kind == SlotKind::ArrayParameter && &s.name == name)
+            }) {
+                return Ok((prog, true));
+            }
+        }
+        // An input unsupported as a slot still has its original state
+        // representation. Keep the original compiler's validation and errors.
+        self.build_program(rel, tspan).map(|(_, p)| (p, false))
+    }
+
     /// Build a document whose program and forcing slots share its parse.
     fn build_slot_program(
         &self,
@@ -446,7 +478,76 @@ pub(crate) struct Document {
     /// A held operator's document (spec/plan.md §5.4.1, D165): the held
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
-    held: Option<(Arc<HeldState>, Vec<usize>)>,
+    held: Option<(Arc<HeldState>, HeldBinding)>,
+}
+
+/// Recognize the planner's shaped, zero-rate held placeholders. Leave any
+/// other valid document on the regular held-state path.
+fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
+    fn component_keys(path: &str) -> impl Iterator<Item = &str> {
+        let mut components = path.split('.');
+        [
+            "models",
+            components.next().expect("split always yields a model"),
+        ]
+        .into_iter()
+        .chain(components.flat_map(|name| ["subsystems", name]))
+    }
+
+    let sizes = index_set_sizes(doc);
+    let mut places = Vec::with_capacity(held.len());
+    for name in held {
+        let Some((path, field)) = name.rsplit_once('.') else {
+            return false;
+        };
+        let Some(m) = component_keys(path).try_fold(&*doc, |value, key| value.get(key)) else {
+            return false;
+        };
+        let var = &m["variables"][field];
+        let Some(shape) = var["shape"].as_array().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(region) = shape
+            .iter()
+            .map(|axis| Some(json!([1, sizes.get(axis.as_str()?)?])))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let zero = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
+        let derivative = json!({"op":"D", "args":[name], "wrt":"t"});
+        let Some(equations) = m["equations"].as_array() else {
+            return false;
+        };
+        let Some(i) = equations
+            .iter()
+            .position(|e| e["lhs"] == derivative && e["rhs"] == zero)
+        else {
+            return false;
+        };
+        if var["type"] != "unknown" || var["default"].as_f64() != Some(0.0) {
+            return false;
+        }
+        if places.contains(&(path, field, i)) {
+            return false;
+        }
+        places.push((path, field, i));
+    }
+    // Remove equations from the end of each component so their indices hold.
+    places.sort_unstable_by_key(|&(_, _, i)| std::cmp::Reverse(i));
+    for (path, field, i) in places {
+        let m = component_keys(path)
+            .try_fold(&mut *doc, |value, key| value.get_mut(key))
+            .expect("validated component path");
+        m["variables"][field]["type"] = json!("parameter");
+        m["equations"].as_array_mut().unwrap().remove(i);
+    }
+    !held.is_empty()
+}
+
+enum HeldBinding {
+    State(Vec<usize>),
+    Array(Vec<usize>),
 }
 
 /// A held operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its
@@ -766,16 +867,37 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         let fs = self.array_inputs.forcing_set(&self.prog, forcing, p)?;
-        if let Some((state, offs)) = &self.held {
+        if let Some((state, binding)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
-            let current = match StepScope::holds() {
-                Some(holds) => Some(holds.get(Arc::as_ptr(state) as usize).ok_or_else(|| {
+            let scope = StepScope::holds();
+            let id = Arc::as_ptr(state) as usize;
+            let current = match &scope {
+                Some(holds) => Some(holds.get(id).ok_or_else(|| {
                     "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)".to_string()
                 })?),
                 None => None,
             };
             let vals = current.as_deref().unwrap_or(&state.initial);
+            let offs = match binding {
+                HeldBinding::State(offs) => offs,
+                HeldBinding::Array(slots) => {
+                    let fill = || {
+                        let mut set = fs.clone();
+                        for (&slot, v) in slots.iter().zip(vals) {
+                            set = set
+                                .replace(slot, Arc::from(v.as_slice()))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(set)
+                    };
+                    let set = match scope {
+                        Some(holds) => holds.forcing_set(id, fs.epoch(), fill)?,
+                        None => fill()?,
+                    };
+                    return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &set, g);
+                }
+            };
             let extra: Vec<(usize, &[f64])> = offs
                 .iter()
                 .zip(vals)
@@ -1867,6 +1989,7 @@ fn load_plan_from<T: Scalar>(
         jac_path: Option<String>,
         rhs_prog: RhsProgram,
         jac_prog: Option<RhsProgram>,
+        held_arrays: bool,
         time_path: Option<String>,
         time_prog: Option<RhsProgram>,
         /// The switching surfaces of a term operator's right-hand-side
@@ -1958,16 +2081,6 @@ fn load_plan_from<T: Scalar>(
         let (rhs_prob, rhs_prog) = files
             .build_program(&rhs_path, tspan)
             .map_err(|e| refuse(name, &rhs_path, e))?;
-        let jac_prog = match &jac_path {
-            Some(jp) => Some(
-                files
-                    .build_program(jp, tspan)
-                    .map_err(|e| refuse(name, jp, e))?
-                    .1,
-            ),
-            None => None,
-        };
-
         // A held operator's documents hold its held observeds as states
         // beside the model's (spec/plan.md §5.4.1).
         let held_names: Vec<String> = entry["held"]
@@ -1977,6 +2090,31 @@ fn load_plan_from<T: Scalar>(
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        // Lagged and carried inputs replace the held set before every split
+        // substep, so there is no forcing set to reuse across substeps.
+        let resampled = ["lagged", "carried"].into_iter().any(|kind| {
+            entry[kind]
+                .as_array()
+                .is_some_and(|names| !names.is_empty())
+        });
+        let (jac_prog, held_arrays) = match &jac_path {
+            Some(jp) if split_path.is_some() && !held_names.is_empty() && !resampled => {
+                let (prog, promoted) = files
+                    .build_split_jacobian(jp, tspan, &held_names)
+                    .map_err(|e| refuse(name, jp, e))?;
+                (Some(prog), promoted)
+            }
+            Some(jp) => (
+                Some(
+                    files
+                        .build_program(jp, tspan)
+                        .map_err(|e| refuse(name, jp, e))?
+                        .1,
+                ),
+                false,
+            ),
+            None => (None, false),
+        };
         let this = program_dofs(&rhs_prog, |n| held_names.iter().any(|h| h == n));
         if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
             let jac_states = program_dofs(jprog, |n| {
@@ -2072,6 +2210,7 @@ fn load_plan_from<T: Scalar>(
             jac_path,
             rhs_prog,
             jac_prog,
+            held_arrays,
             time_path,
             time_prog,
             sites,
@@ -2534,12 +2673,40 @@ fn load_plan_from<T: Scalar>(
             let offs = state
                 .offsets_in(&rhs.prog)
                 .map_err(|e| refuse(name, rhs_path, e))?;
-            rhs.held = Some((state.clone(), offs));
+            rhs.held = Some((state.clone(), HeldBinding::State(offs)));
             if let (Some(j), Some(path)) = (jacobian.as_mut(), jac_path) {
-                let offs = state
-                    .offsets_in(&j.prog)
-                    .map_err(|e| refuse(name, path, e))?;
-                j.held = Some((state.clone(), offs));
+                let binding = if b.held_arrays {
+                    let slots = j.prog.program().forcing_slots();
+                    let indices = state
+                        .names
+                        .iter()
+                        .zip(&state.slots)
+                        .map(|(n, &(_, len))| {
+                            slots
+                                .iter()
+                                .position(|s| {
+                                    s.kind == SlotKind::ArrayParameter
+                                        && &s.name == n
+                                        && s.len() == len
+                                })
+                                .ok_or_else(|| {
+                                    refuse(
+                                        name,
+                                        path,
+                                        format!("no compatible held input slot for {n}"),
+                                    )
+                                })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    HeldBinding::Array(indices)
+                } else {
+                    HeldBinding::State(
+                        state
+                            .offsets_in(&j.prog)
+                            .map_err(|e| refuse(name, path, e))?,
+                    )
+                };
+                j.held = Some((state.clone(), binding));
             }
             Some(state)
         };
@@ -2562,7 +2729,7 @@ fn load_plan_from<T: Scalar>(
                     let offs = state
                         .offsets_in(&d.prog)
                         .map_err(|e| refuse(name, path, e))?;
-                    d.held = Some((state.clone(), offs));
+                    d.held = Some((state.clone(), HeldBinding::State(offs)));
                 }
                 d.eval(&m.u0, &m.p, tspan.0, |_| ())
                     .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
@@ -4124,5 +4291,190 @@ mod tests {
                 ("balance".to_string(), Role::Algebraic),
             ]
         );
+    }
+
+    #[test]
+    fn split_jacobian_promotes_stage_held_nested_arrays() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let state = json!({"type":"unknown","shape":["x"],"default":1.0});
+        let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":expr});
+        let held = "Coefficients.A.B.h";
+        let model = json!({
+            "esm":"1.3.0","metadata":{"name":"split-hold-policies"},
+            "solver":{"time_span":{"start":0,"end":0.2}},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{
+                "Fast":{"variables":{"u":state},"equations":[
+                    {"lhs":dt("u"),"rhs":faq(json!({"op":"-","args":[
+                        ix("Slow.q"), {"op":"*","args":[ix(held),ix("u")]}
+                    ]}))}
+                ]},
+                "Slow":{"variables":{"q":state},"equations":[
+                    {"lhs":dt("q"),"rhs":faq(json!({"op":"*","args":[-0.2,ix("q")]}))}
+                ]},
+                "Coefficients":{"variables":{},"equations":[],"subsystems":{
+                    "A":{"variables":{},"equations":[],"subsystems":{
+                        "B":{"variables":{"h":{"type":"unknown","shape":["x"]}},
+                            "equations":[{"lhs":"h","rhs":faq(ix("Fast.u"))}]}
+                    }}
+                }}
+            }
+        });
+        let model = serde_json::to_vec(&model).unwrap();
+        for policy in ["hold", "lag", "carry"] {
+            let mut config = json!({
+                "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
+                "operators":{"fast":{"select":{"components":"Fast"}},
+                             "slow":{"select":{"components":"Slow"}}},
+                "schedule":{"split_explicit":{"slow":"slow","fast":"fast","alg":"WRF_RK3",
+                    "substeps":4,"fast_alg":{"forward_backward":{"vertical":"implicit"}}}},
+                "step":{"dt":0.1}
+            });
+            config["schedule"]["split_explicit"][policy] = json!([held]);
+            let planned = plan_in_memory(
+                "case.run.json",
+                &serde_json::to_vec(&config).unwrap(),
+                &model,
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .unwrap_or_else(|e| panic!("plan with {policy}: {e}"));
+            let files = planned.files().unwrap();
+            assert!(files.contains_key("derived/fast.split_jacobian.esm"));
+            let loaded = load_plan_files::<f64>(&files).unwrap();
+            let fast = loaded.problem.operator("fast").unwrap();
+            let fast = fast
+                .as_any()
+                .unwrap()
+                .downcast_ref::<PlannedOperator>()
+                .unwrap();
+            let (_, binding) = fast.jacobian.as_ref().unwrap().held.as_ref().unwrap();
+            assert_eq!(
+                matches!(binding, HeldBinding::Array(_)),
+                policy == "hold",
+                "{policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn held_split_jacobian_array_epochs() {
+        use crate::forcing::StepHolds;
+        let a = json!({"type":"unknown","shape":["x"],"default":0.0});
+        let zero = json!({"op":"makearray","args":[],"regions":[[[1,2]]],"values":[0.0]});
+        let dt = |name| json!({"op":"D","wrt":"t","args":[name]});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":expr});
+        let doc = json!({
+            "esm":"1.1.0","metadata":{"name":"split-jacobian"},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{"M":{
+                "variables":{"h":a,"u":a,"j":a,"v":a,
+                    "k":{"type":"parameter","default":1.0},
+                    "scale":{"type":"parameter","shape":["x"],"default":1.0}},
+                "equations":[
+                    {"lhs":dt("M.h"),"rhs":zero},{"lhs":dt("M.u"),"rhs":zero},
+                    {"lhs":dt("M.j"),"rhs":faq(json!({"op":"*","args":[ix("h"),ix("scale"),"k"]}))},
+                    {"lhs":dt("M.v"),"rhs":faq(json!({"op":"+","args":[ix("u"),ix("h"),"t"]}))}
+                ]}}
+        });
+        let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true));
+        let names = vec!["M.h".to_owned()];
+        let (array, promoted) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
+            .unwrap();
+        assert!(promoted);
+        let dofs = Dofs::from_shapes([("M.u".to_owned(), vec![2])]);
+        let params = vec!["M.k".into(), "M.scale[1]".into(), "M.scale[2]".into()];
+        let make_doc = |prog| {
+            Document::new(
+                prog,
+                &dofs,
+                &params,
+                &BTreeMap::new(),
+                Arc::new(ForcingTimeline::empty(0.0)),
+            )
+            .unwrap()
+        };
+        let mut j = make_doc(array);
+        let original = files.build_program("jac.esm", (0.0, 4.0)).unwrap().1;
+        let mut reference = make_doc(original.clone());
+        let init = vec![vec![3.0, 5.0]];
+        let h = Arc::new(HeldState {
+            names,
+            values: make_doc(original),
+            slots: vec![(0, 2)],
+            initial: init.clone(),
+            lag: None,
+            averaged: None,
+            step_start: None,
+        });
+        let slot = j
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .position(|s| s.name == "M.h")
+            .unwrap();
+        j.held = Some((h.clone(), HeldBinding::Array(vec![slot])));
+        reference.held = Some((
+            h.clone(),
+            HeldBinding::State(h.offsets_in(&reference.prog).unwrap()),
+        ));
+        let id = Arc::as_ptr(&h) as usize;
+        fn values<T: Scalar>(doc: &Document, u: &[T], p: &[f64], t: f64) -> [f64; 4] {
+            let (s, _) = doc.prog.block_range("M.j").unwrap();
+            let (d, _) = doc.prog.block_range("M.v").unwrap();
+            doc.eval(u, p, t, |v| [v[s], v[s + 1], v[d], v[d + 1]])
+                .unwrap()
+        }
+        let check = |u: [f64; 2], p: [f64; 3], t: f64, held: [f64; 2]| {
+            let want = [
+                held[0] * p[1] * p[0],
+                held[1] * p[2] * p[0],
+                u[0] + held[0] + t,
+                u[1] + held[1] + t,
+            ];
+            let f32_state = u.map(|v| v as f32);
+            for doc in [&j, &reference] {
+                assert_eq!(values(doc, &u, &p, t), want);
+                assert_eq!(values(doc, &f32_state, &p, t), want);
+            }
+        };
+        let p = [2., 4., 6.];
+        let u = [1., 2.];
+        check(u, p, 0., [3., 5.]); // Before the first stage.
+        let holds = StepHolds::default();
+        let _scope = StepScope::enter(None, Some(&holds));
+        holds.set(id, Some(init.into()));
+        check(u, p, 0., [3., 5.]);
+        check([9., 7.], p, 1., [3., 5.]); // Same stage, new implicit iterate and time.
+        check(u, [7., 4., 6.], 1., [3., 5.]); // Scalar parameter refresh.
+        check(u, [7., 2., 8.], 1., [3., 5.]); // Array parameter refresh.
+        holds.set(id, Some(vec![vec![8., 3.]].into()));
+        check(u, [7., 2., 8.], 1., [8., 3.]); // Resample at the same time.
+        {
+            let retry = StepHolds::default();
+            let _retry = StepScope::enter(None, Some(&retry));
+            retry.set(id, Some(vec![vec![9., 4.]].into()));
+            check(u, [7., 2., 8.], 1., [9., 4.]);
+        }
+        check(u, [7., 2., 8.], 1., [8., 3.]); // Resume the parent scope.
+        std::thread::scope(|threads| {
+            for v in [3., 9.] {
+                let check = &check;
+                threads.spawn(move || {
+                    let stage = StepHolds::default();
+                    let _scope = StepScope::enter(None, Some(&stage));
+                    stage.set(id, Some(vec![vec![v, 2.]].into()));
+                    check(u, p, 0., [v, 2.]);
+                });
+            }
+        });
     }
 }
