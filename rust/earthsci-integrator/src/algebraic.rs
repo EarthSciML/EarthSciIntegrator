@@ -1612,9 +1612,9 @@ fn relax_slots(
     sizes: &[usize],
 ) -> Result<Vec<Option<(usize, usize)>>, Error> {
     let mut out = Vec::with_capacity(unknowns.len());
-    let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut spans: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for (i, z) in unknowns.iter().enumerate() {
-        first.entry(z.as_str()).or_insert(i);
+        spans.entry(z.as_str()).or_insert((i, 0)).1 += 1;
     }
     for (i, z) in unknowns.iter().enumerate() {
         let Some(o) = part.get(z) else {
@@ -1626,10 +1626,15 @@ fn relax_slots(
                 "solve: the relax observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
             ))
         })?;
-        let e = if sizes[k] == 1 {
-            0
-        } else {
-            i - first[z.as_str()]
+        let (first, count) = spans[z.as_str()];
+        let e = match sizes[k] {
+            1 => 0,
+            size if size == count => i - first,
+            size => {
+                return Err(Error::Config(format!(
+                    "solve: the relax observed {o} of {z} has {size} elements, expected 1 or {count}"
+                )));
+            }
         };
         out.push(Some((k, e)));
     }

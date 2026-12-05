@@ -720,8 +720,9 @@ function check_algebraic_schedule(ctx, nodes)
             X = String(nm["l1_by"])
             haskey(m.sizes, X) || refuse("name_unresolved", at, "l1_by $X is not an index set of the flattened model")
             o = String(conv["rel_change"])
-            X in get(m.shapes, o, String[]) || refuse(
-                "name_wrong_kind", at, "l1_by $X is not an index set of the rel_change observed $o, of shape $(get(m.shapes, o, String[]))"
+            sh = observed_shape(m, o)
+            X in sh || refuse(
+                "name_wrong_kind", at, "l1_by $X is not an index set of the rel_change observed $o, of shape $sh"
             )
         end
     end
@@ -785,7 +786,7 @@ function check_algebraic_schedule(ctx, nodes)
                     "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on an unknown of node $(n.id); a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)"
                 )
             end
-            sh = get(m.shapes, String(v), String[])
+            sh = _name_shape(m, String(v))
             isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
                 "solve_scale_invalid", at, "the scale $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
             )
@@ -840,7 +841,7 @@ function check_relax(ctx, nodes)
                 z in zs || refuse("name_wrong_kind", at, "relax $part key $z is not an unknown of node $(n.id)")
                 v = String(mp[z])
                 need_kind(m, v, :observed, at, "the relax $part of $z")
-                sh = get(m.shapes, v, String[])
+                sh = observed_shape(m, v)
                 isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
                     "solve_relax_invalid", at, "the relax $part $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
                 )
@@ -1039,7 +1040,7 @@ extents of the observed's index sets before `X` and `count` the extent of
 `(i ÷ stride) mod count`.
 """
 function l1_by_norm(m::PlanModel, o, X)
-    sh = m.shapes[o]
+    sh = observed_shape(m, o)
     j = findfirst(==(X), sh)
     stride = prod(Int[m.sizes[Y] for Y in sh[1:(j - 1)]]; init = 1)
     return Dict{String, Any}("l1_by" => X, "stride" => stride, "count" => m.sizes[X])
@@ -1277,7 +1278,7 @@ document `src`, written as §6.2 writes the Jacobian document (no `ic`
 equations, every state a `default`), and its io for the plan entry.
 """
 function parameter_product(src)
-    doc, io = EarthSciASTDiff.vjp_document(src.flat; wrt = :parameters, data_sources = src.file.data_sources)
+    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :parameters, data_sources = src.file.data_sources)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
     js = Dict{String, Any}(

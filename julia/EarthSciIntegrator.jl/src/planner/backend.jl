@@ -78,7 +78,7 @@ EarthSciASTDiff refusal is `band_model_failed` at `/model`, naming `what`.
 """
 function document_bands(flat::EarthSciAST.FlattenedSystem, what::AbstractString; coefficients::Bool = true)
     try
-        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(flat); wrt = :states, coefficients)
+        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(diff_flat(flat)); wrt = :states, coefficients)
     catch e
         e isa PlannerRefusal && rethrow()
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate $what: " * sprint(showerror, e))
@@ -496,7 +496,7 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     end
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
-        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(d.flat),
+        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(diff_flat(d.flat)),
         nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a

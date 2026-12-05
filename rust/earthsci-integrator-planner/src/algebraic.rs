@@ -770,7 +770,7 @@ pub fn check_schedule(
                             format!("l1_by {x} is not an index set of the flattened model"),
                         ));
                     }
-                    let sh = info.array_shapes.get(o).cloned().unwrap_or_default();
+                    let sh = observed_shape(info, o);
                     if !sh.iter().any(|y| y == x) {
                         return Err(refuse(
                             codes::NAME_WRONG_KIND,
@@ -882,7 +882,11 @@ pub fn check_schedule(
                         ));
                     }
                 }
-                let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                let sh = if info.is_observed(v) {
+                    observed_shape(info, v)
+                } else {
+                    info.array_shapes.get(v).cloned().unwrap_or_default()
+                };
                 if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
                     return Err(refuse(
                         codes::SOLVE_SCALE_INVALID,
@@ -978,7 +982,7 @@ fn check_relax(
                     }
                     let v = mp[z].as_str().unwrap_or_default();
                     need_observed(info, v, at.clone(), &format!("the relax {part} of {z}"))?;
-                    let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                    let sh = observed_shape(info, v);
                     if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
                         return Err(refuse(
                             codes::SOLVE_RELAX_INVALID,
@@ -1591,7 +1595,7 @@ pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
     ) else {
         return;
     };
-    let sh = info.array_shapes.get(&o).cloned().unwrap_or_default();
+    let sh = observed_shape(info, &o);
     let stride: i64 = sh
         .iter()
         .take_while(|y| **y != x)
