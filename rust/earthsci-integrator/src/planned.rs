@@ -33,7 +33,7 @@ use earthsci_ast::{
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
-use earthsci_integrator_solvers::linalg::{ColumnAxis, ColumnVar};
+use earthsci_integrator_solvers::linalg::{ColumnAxis, ColumnLayout, ColumnVar};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -231,6 +231,12 @@ impl<'a> PlanDocs<'a> {
     }
 }
 
+/// A leaf owns the offsets for one operator and immutable column layout.
+pub(crate) struct ColumnPoints {
+    layout: Arc<ColumnLayout>,
+    offsets: Vec<(usize, usize)>,
+}
+
 /// Where the Jacobian's band-field values are accumulated for this leaf.
 /// A column layout is immutable, so its offsets can be resolved once.
 enum JacScatter<'a, T> {
@@ -239,40 +245,32 @@ enum JacScatter<'a, T> {
 }
 
 impl<'a, T: Scalar> JacScatter<'a, T> {
-    fn new<P: Iterator<Item = (usize, usize, usize)>>(
-        out: &'a mut MatrixStorage<T>,
-        scratch: &'a mut JacOverScratch<T>,
+    fn column<P: Iterator<Item = (usize, usize, usize)>>(
+        layout: &Arc<ColumnLayout>,
+        data: &'a mut [T],
+        cache: &'a mut Option<ColumnPoints>,
         points: impl FnOnce() -> P,
     ) -> Self {
-        match out {
-            MatrixStorage::Banded { layout, data } => {
-                if !scratch
-                    .column_points
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(&p.layout, layout))
-                {
-                    let offsets = points()
-                        .map(|(k, r, c)| {
-                            (
-                                k,
-                                layout
-                                    .offset(r, c)
-                                    .unwrap_or_else(|e| panic!("column Jacobian: {e}")),
-                            )
-                        })
-                        .collect();
-                    scratch.column_points = Some(crate::operator::ColumnPoints {
-                        layout: Arc::clone(layout),
-                        offsets,
-                    });
-                }
-                JacScatter::Column(data, &scratch.column_points.as_ref().unwrap().offsets)
-            }
-            _ => JacScatter::Indexed(
-                out,
-                scratch.points.get_or_insert_with(|| points().collect()),
-            ),
+        if cache
+            .as_ref()
+            .is_none_or(|c| !Arc::ptr_eq(&c.layout, layout))
+        {
+            let offsets = points()
+                .map(|(k, r, c)| {
+                    (
+                        k,
+                        layout
+                            .offset(r, c)
+                            .unwrap_or_else(|e| panic!("column Jacobian: {e}")),
+                    )
+                })
+                .collect();
+            *cache = Some(ColumnPoints {
+                layout: Arc::clone(layout),
+                offsets,
+            });
         }
+        Self::Column(data, &cache.as_ref().unwrap().offsets)
     }
 
     fn add(&mut self, value: impl Fn(usize) -> T) {
@@ -948,6 +946,42 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    fn leaf_points<'a>(
+        &'a self,
+        dofs: &'a [usize],
+    ) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+        self.points.iter().filter_map(move |&(k, r, c)| {
+            Some((
+                k,
+                dofs.binary_search(&r).ok()?,
+                dofs.binary_search(&c).ok()?,
+            ))
+        })
+    }
+
+    fn assemble<T: Scalar>(&self, u: &[T], p: &[f64], t: f64, mut scatter: JacScatter<'_, T>) {
+        let done = self
+            .jac_doc(p)
+            .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
+        if let Err(e) = done {
+            self.record("Jacobian", e);
+            scatter.add(|_| T::from_f64(f64::NAN));
+        }
+    }
+
+    pub(crate) fn jac_over_column<T: Scalar>(
+        &self,
+        column: (&Arc<ColumnLayout>, &mut [T]),
+        dofs: &[usize],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut Option<ColumnPoints>,
+    ) {
+        let scatter = JacScatter::column(column.0, column.1, cache, || self.leaf_points(dofs));
+        self.assemble(u, p, t, scatter);
+    }
+
     /// The shifted documents when `p` carries shifts (spec/methods.md §16.2).
     fn shifted(&self, p: &[f64]) -> Option<&Switching> {
         self.switching.as_ref().filter(|s| p.len() > s.n_params)
@@ -1533,23 +1567,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // block_diagonal leaf's points stay inside their cell (checked by
         // structure_over), so either storage takes every point. They depend
         // only on the leaf's DOFs, so they are found at the first call.
-        let points = || {
-            self.points.iter().filter_map(|&(k, r, c)| {
-                Some((
-                    k,
-                    dofs.binary_search(&r).ok()?,
-                    dofs.binary_search(&c).ok()?,
-                ))
-            })
-        };
-        let mut scatter = JacScatter::new(out, scratch, points);
-        let done = self
-            .jac_doc(p)
-            .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
-        if let Err(e) = done {
-            self.record("Jacobian", e);
-            scatter.add(|_| T::from_f64(f64::NAN));
-        }
+        let at = scratch
+            .points
+            .get_or_insert_with(|| self.leaf_points(dofs).collect());
+        self.assemble(u, p, t, JacScatter::Indexed(out, at));
     }
     fn ft(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
         let Some((doc, places)) = &self.time else {
@@ -4031,13 +4052,23 @@ mod tests {
         fn check<T: Scalar>() {
             let points = [(2, 0, 0), (1, 1, 1), (2, 0, 0), (0, 2, 2), (1, 3, 3)];
             let visits = Cell::new(0);
-            let mut scratch = JacOverScratch::default();
+            let mut column = None;
+            let mut indexed = JacOverScratch::<T>::default();
             let mut run = |matrix: &mut MatrixStorage<T>| {
-                JacScatter::new(matrix, &mut scratch, || {
+                let find = || {
                     visits.set(visits.get() + 1);
                     points.into_iter()
-                })
-                .add(|i| T::from_f64([0.25, -2.0, 3.5][i]));
+                };
+                let mut scatter = match matrix {
+                    MatrixStorage::Banded { layout, data } => {
+                        JacScatter::column(layout, data, &mut column, find)
+                    }
+                    _ => JacScatter::Indexed(
+                        matrix,
+                        indexed.points.get_or_insert_with(|| find().collect()),
+                    ),
+                };
+                scatter.add(|i| T::from_f64([0.25, -2.0, 3.5][i]));
                 for i in 0..4 {
                     assert_eq!(matrix.get(i, i), T::from_f64([7., -2., 0.25, -2.][i]));
                 }

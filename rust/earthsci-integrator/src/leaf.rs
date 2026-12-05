@@ -7,7 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
-use crate::planned::PlannedOperator;
+use crate::planned::{ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, Decision};
@@ -1811,7 +1811,13 @@ pub struct BoundWork<T> {
     /// Model-state `u`-shaped arguments, zero outside the leaf's DOFs.
     args: Vec<Vec<T>>,
     /// Per operator, what its `jac_over` keeps for this leaf.
-    jac: Vec<JacOverScratch<T>>,
+    jac: Vec<OperatorJacWork<T>>,
+}
+
+#[derive(Default)]
+struct OperatorJacWork<T> {
+    indexed: JacOverScratch<T>,
+    column: Option<ColumnPoints>,
 }
 
 impl<T: Scalar> BoundWork<T> {
@@ -1820,7 +1826,7 @@ impl<T: Scalar> BoundWork<T> {
             state: Vec::new(),
             out: Vec::new(),
             args: Vec::new(),
-            jac: (0..nops).map(|_| JacOverScratch::default()).collect(),
+            jac: (0..nops).map(|_| OperatorJacWork::default()).collect(),
         }
     }
 }
@@ -2060,7 +2066,23 @@ impl<T: Scalar> Bound<'_, T> {
         put(&mut w.state, &leaf.dofs, u);
         for (k, (op, sc)) in leaf.ops.iter().zip(&mut w.jac).enumerate() {
             if leaf.in_part(k, part) {
-                op.jac_over(out, &leaf.dofs, &w.state, p, t, sc);
+                if let MatrixStorage::Banded { layout, data } = out {
+                    if let Some(planned) = op
+                        .as_any()
+                        .and_then(|op| op.downcast_ref::<PlannedOperator>())
+                    {
+                        planned.jac_over_column(
+                            (layout, data),
+                            &leaf.dofs,
+                            &w.state,
+                            p,
+                            t,
+                            &mut sc.column,
+                        );
+                        continue;
+                    }
+                }
+                op.jac_over(out, &leaf.dofs, &w.state, p, t, &mut sc.indexed);
             }
         }
     }
