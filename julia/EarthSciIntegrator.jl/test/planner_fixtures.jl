@@ -744,7 +744,7 @@ const PLAN_FILES = String[]
         a.entries = EarthSciASTDiff.JacEntry[]
         a.points = NTuple{4, Int}[]
         err = try
-            EarthSciIntegrator.derived_and_validation(b, ctx); nothing
+            EarthSciIntegrator.derived_and_validation(b, ctx; validate = "full"); nothing
         catch e
             e
         end
