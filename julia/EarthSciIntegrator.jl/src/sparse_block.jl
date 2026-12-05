@@ -40,21 +40,26 @@ struct SparseBlockLU{T, R}
     lower::Vector{Vector{Tuple{Int, T}}}
     upper::Vector{Vector{Tuple{Int, T}}}
     ok::Bool
+    original::Union{Nothing, Tuple{SparseBlockJacobian{T}, Bool}}
 end
 
-function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
+_copy_W(W::SparseBlockJacobian) = SparseBlockJacobian(W.structure, copy.(W.columns))
+_finite_factors(F::SparseBlockLU) = all(_finite_solve_value, F.diag)
+
+function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = true) where {T}
     columns = W.columns
     n = length(columns)
     # Row equilibration (D193, linsolve.jl).
     R = _scale_float(T)
-    amax = fill(_NOROW, n)
-    for col in columns, (i, v) in col
-        amax[i] = _keeprange(amax[i], v)
+    rs = ones(R, n)
+    if equilibrate
+        amax = fill(_NOROW, n)
+        for col in columns, (i, v) in col
+            amax[i] = _keeprange(amax[i], v)
+        end
+        map!(x -> _row_scale(R, x), rs, amax)
     end
-    rs = R[_row_scale(R, x) for x in amax]
-    for col in columns, (i, v) in col
-        col[i] = v * rs[i]
-    end
+    original = all(isone, rs) ? nothing : (_copy_W(W), pivot_rows)
     row_columns = [Int[] for _ in 1:n]
     for (j, col) in enumerate(columns), i in keys(col)
         push!(row_columns[i], j)
@@ -63,6 +68,15 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
     diag = Vector{T}(undef, n)
     lower = [Tuple{Int, T}[] for _ in 1:n]
     upper = [Tuple{Int, T}[] for _ in 1:n]
+    if original !== nothing
+        for col in columns, (i, v) in col
+            scaled = v * rs[i]
+            if !_matrix_scale_in_range(v, scaled, rs[i])
+                return _factor_with_retry(SparseBlockLU(rs, perm, diag, lower, upper, false, original))
+            end
+            col[i] = scaled
+        end
+    end
     for k in 1:n
         # Active columns use physical row indices. Remove each pivot row
         # from the trailing columns so the next search sees only live rows.
@@ -70,12 +84,12 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
         pivot, best = perm[k], zero(primal(zero(T)))
         for (i, value) in col
             magnitude = abs(primal(value))
-            isfinite(magnitude) || return SparseBlockLU(rs, perm, diag, lower, upper, false)
+            isfinite(magnitude) || return _factor_with_retry(SparseBlockLU(rs, perm, diag, lower, upper, false, original))
             if magnitude > best || (magnitude == best && position[i] < position[pivot])
                 pivot, best = i, magnitude
             end
         end
-        iszero(best) && return SparseBlockLU(rs, perm, diag, lower, upper, false)
+        iszero(best) && return _factor_with_retry(SparseBlockLU(rs, perm, diag, lower, upper, false, original))
 
         displaced, p = perm[k], position[pivot]
         perm[k], perm[p] = pivot, displaced
@@ -92,6 +106,9 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
 
         for (i, value) in col
             multiple = use_inverse ? value * inverse : value / diagonal
+            if original !== nothing && _lost_factor_multiple(value, multiple)
+                return _factor_with_retry(SparseBlockLU(rs, perm, diag, lower, upper, false, original))
+            end
             push!(lower[k], (i, multiple))
             for (j, u) in upper[k]
                 a = get!(columns[j], i) do
@@ -108,14 +125,12 @@ function lu_factor(W::SparseBlockJacobian{T}, ::Bool) where {T}
         map!(e -> (position[e[1]], e[2]), col, col)
         sort!(col; by = first)
     end
-    return SparseBlockLU(rs, perm, diag, lower, upper, true)
+    return _factor_with_retry(SparseBlockLU(rs, perm, diag, lower, upper, true, original))
 end
 
-function lu_solve(F::SparseBlockLU{T}, b::AbstractVector) where {T}
+function _solve_scaled(F::SparseBlockLU{T}, b::AbstractVector) where {T}
     x = Vector{promote_type(T, eltype(b))}(b[F.perm])
-    @inbounds for k in eachindex(x)
-        x[k] = x[k] * F.rs[F.perm[k]]
-    end
+    exact = _scale_rows!(x, F.rs; perm = F.perm)
     for (k, col) in enumerate(F.lower), (i, l) in col
         x[i] -= l * x[k]
     end
@@ -126,13 +141,16 @@ function lu_solve(F::SparseBlockLU{T}, b::AbstractVector) where {T}
         end
         x[k] = y / F.diag[k]
     end
-    return x
+    return x, exact
 end
 
-function lu_solve_transpose(F::SparseBlockLU{T}, b::AbstractVector) where {T}
+function _solve_transpose_scaled(F::SparseBlockLU{T}, b::AbstractVector) where {T}
+    exact = F.original === nothing || all(_normal_or_zero, b)
     x = Vector{promote_type(T, eltype(b))}(b)
     for (k, row) in enumerate(F.upper)
-        x[k] /= F.diag[k]
+        quotient = x[k] / F.diag[k]
+        exact &= !_lost_division(x[k], quotient)
+        x[k] = quotient
         for (j, u) in row
             x[j] -= u * x[k]
         end
@@ -140,8 +158,12 @@ function lu_solve_transpose(F::SparseBlockLU{T}, b::AbstractVector) where {T}
     for k in reverse(eachindex(x)), (i, l) in Iterators.reverse(F.lower[k])
         x[k] -= l * x[i]
     end
-    return _scale_rows!(place!(similar(x), F.perm, x), F.rs)
+    y = place!(similar(x), F.perm, x)
+    return y, _scale_rows!(y, F.rs; transpose = true) & exact
 end
+
+lu_solve(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_scaled, F, b)
+lu_solve_transpose(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_transpose_scaled, F, b)
 
 issuccess_lu(F::SparseBlockLU) = F.ok
 factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing) = lu_factor(form_W(J, α, mass), ls.pivot)

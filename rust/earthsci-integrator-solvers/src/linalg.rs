@@ -781,11 +781,105 @@ pub fn row_scale<T: Scalar>(r: RowRange) -> T {
     T::from_f64(2f64.powi(s))
 }
 
-/// `b_i ← d_i b_i`: a right-hand side scaled by the row scales `d`.
-#[inline]
-fn scale_by<T: Scalar>(b: &mut [T], d: &[T]) {
+fn lu_multiple<T: Scalar>(entry: T, pivot: T, inverse: T) -> T {
+    if inverse.is_finite() {
+        entry * inverse
+    } else {
+        entry / pivot
+    }
+}
+
+pub(crate) fn lost_division<T: Scalar>(entry: T, multiple: T) -> bool {
+    entry != T::zero() && multiple.to_f64().abs() < min_normal::<T>()
+}
+
+fn min_normal<T: Scalar>() -> f64 {
+    if T::NAME == "f32" {
+        f64::from(f32::MIN_POSITIVE)
+    } else {
+        f64::MIN_POSITIVE
+    }
+}
+
+/// Scale a leaf-order vector, and report whether the operation leaves the
+/// normal range. A subnormal transpose intermediate can already be rounded
+/// even when multiplying it by the row scale would give a normal result.
+fn scale_by<T: Scalar>(b: &mut [T], d: &[T], transpose: bool) -> bool {
+    let min_normal = min_normal::<T>();
+    let mut exact = true;
     for (x, &s) in b.iter_mut().zip(d) {
+        let original = *x;
         *x *= s;
+        if s != T::from_f64(1.0) && original != T::zero() {
+            let intermediate = if transpose { original } else { *x };
+            exact &= x.is_finite() && intermediate.to_f64().abs() >= min_normal;
+        }
+    }
+    exact
+}
+
+pub(crate) fn has_row_scaling<T: Scalar>(scales: &[T]) -> bool {
+    scales.iter().any(|&s| s != T::from_f64(1.0))
+}
+
+/// Scratch for preserving the RHS during the fast solve. Factorizations can
+/// be shared by read-only callers, so each one leases this buffer in turn.
+#[derive(Debug)]
+pub(crate) struct SolveBuffer<T>(std::sync::Mutex<Vec<T>>);
+
+impl<T> Default for SolveBuffer<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+}
+
+impl<T> Clone for SolveBuffer<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<T: Scalar> SolveBuffer<T> {
+    pub(crate) fn solve(
+        &self,
+        b: &mut [T],
+        equilibrated: bool,
+        solve: impl Fn(&mut [T], bool) -> bool,
+        retry: impl FnOnce(&[T], bool) -> Option<Vec<T>>,
+        scales: &[T],
+        transpose: bool,
+    ) {
+        if !equilibrated {
+            solve(b, transpose);
+            return;
+        }
+        let mut scaled = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scaled.clear();
+        scaled.extend_from_slice(b);
+        let exact = if transpose {
+            let min_normal = min_normal::<T>();
+            let normal_rhs = b
+                .iter()
+                .all(|&v| v == T::zero() || v.to_f64().abs() >= min_normal);
+            let exact = solve(&mut scaled, true);
+            scale_by(&mut scaled, scales, true) && normal_rhs && exact
+        } else {
+            let exact = scale_by(&mut scaled, scales, false);
+            solve(&mut scaled, false);
+            exact
+        };
+        if !exact || scaled.iter().any(|v| !v.is_finite()) {
+            if let Some(result) = retry(b, transpose) {
+                if result.iter().all(|v| v.is_finite()) {
+                    b.copy_from_slice(&result);
+                    return;
+                }
+            }
+        }
+        b.copy_from_slice(&scaled);
     }
 }
 
@@ -798,6 +892,8 @@ pub struct DenseLu<T> {
     lu: Vec<T>,
     /// The row scales (D193).
     rs: Vec<T>,
+    original: Vec<T>,
+    solve_buffer: SolveBuffer<T>,
     /// Row interchanges: row `k` was swapped with row `piv[k] ≥ k`.
     piv: Vec<usize>,
     /// Whether the last factorization succeeded.
@@ -811,6 +907,8 @@ impl<T: Scalar> DenseLu<T> {
             n,
             lu: vec![T::zero(); n * n],
             rs: vec![T::from_f64(1.0); n],
+            original: Vec::new(),
+            solve_buffer: SolveBuffer::default(),
             piv: (0..n).collect(),
             ok: false,
         }
@@ -819,26 +917,41 @@ impl<T: Scalar> DenseLu<T> {
     /// Factors the column-major `n × n` matrix `a`. Returns `false` (and the
     /// factorization is unusable) when a pivot is zero.
     pub fn factor(&mut self, a: &[T]) -> bool {
+        self.original.clear();
+        if !self.factor_impl(a, true) {
+            return has_row_scaling(&self.rs) && self.factor_impl(a, false);
+        }
+        if has_row_scaling(&self.rs) {
+            self.original.extend_from_slice(a);
+        }
+        true
+    }
+
+    fn factor_impl(&mut self, a: &[T], equilibrate: bool) -> bool {
         let n = self.n;
         assert_eq!(a.len(), n * n);
         self.lu.copy_from_slice(a);
         let m = &mut self.lu;
         self.ok = false;
         // Row equilibration (D193).
-        let mut amax = vec![RowRange::default(); n];
-        for j in 0..n {
-            for i in 0..n {
-                amax[i].add(m[j * n + i]);
+        self.rs.fill(T::from_f64(1.0));
+        if equilibrate {
+            let mut amax = vec![RowRange::default(); n];
+            for j in 0..n {
+                for i in 0..n {
+                    amax[i].add(m[j * n + i]);
+                }
+            }
+            for (r, &x) in self.rs.iter_mut().zip(&amax) {
+                *r = row_scale(x);
+            }
+            for j in 0..n {
+                for i in 0..n {
+                    m[j * n + i] *= self.rs[i];
+                }
             }
         }
-        for (r, &x) in self.rs.iter_mut().zip(&amax) {
-            *r = row_scale(x);
-        }
-        for j in 0..n {
-            for i in 0..n {
-                m[j * n + i] *= self.rs[i];
-            }
-        }
+        let scaled = has_row_scaling(&self.rs);
         for k in 0..n {
             // Pivot: the first row i ≥ k of largest |a_ik|.
             let mut kp = k;
@@ -859,9 +972,15 @@ impl<T: Scalar> DenseLu<T> {
                     m.swap(j * n + k, j * n + kp);
                 }
             }
-            let inv = T::from_f64(1.0) / m[k * n + k];
+            let pivot = m[k * n + k];
+            let inv = T::from_f64(1.0) / pivot;
             for i in k + 1..n {
-                m[k * n + i] *= inv;
+                let entry = m[k * n + i];
+                let multiple = lu_multiple(entry, pivot, inv);
+                if scaled && entry != T::zero() && multiple == T::zero() {
+                    return false;
+                }
+                m[k * n + i] = multiple;
             }
             for j in k + 1..n {
                 let akj = m[j * n + k];
@@ -871,15 +990,57 @@ impl<T: Scalar> DenseLu<T> {
                 }
             }
         }
+        if has_row_scaling(&self.rs) && self.lu.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
         self.ok = true;
         true
     }
 
     /// Solves `A x = b` in place.
     pub fn solve(&self, b: &mut [T]) {
+        self.solve_impl(b, false);
+    }
+
+    /// Solves the transposed system in place.
+    pub fn solve_t(&self, b: &mut [T]) {
+        self.solve_impl(b, true);
+    }
+
+    fn solve_impl(&self, b: &mut [T], transpose: bool) {
+        let b = &mut b[..self.n];
+        self.solve_buffer.solve(
+            b,
+            !self.original.is_empty(),
+            |b, transpose| {
+                if transpose {
+                    self.solve_t_scaled(b)
+                } else {
+                    self.solve_scaled(b);
+                    true
+                }
+            },
+            |b, transpose| {
+                let mut original = Self::new(self.n);
+                if !original.factor_impl(&self.original, false) {
+                    return None;
+                }
+                let mut result = b.to_vec();
+                if transpose {
+                    original.solve_t_scaled(&mut result);
+                } else {
+                    original.solve_scaled(&mut result);
+                }
+                Some(result)
+            },
+            &self.rs,
+            transpose,
+        );
+    }
+
+    fn solve_scaled(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let (n, m) = (self.n, &self.lu);
-        scale_by(&mut b[..n], &self.rs);
         for k in 0..n {
             b.swap(k, self.piv[k]);
         }
@@ -899,12 +1060,14 @@ impl<T: Scalar> DenseLu<T> {
     }
 
     /// Solves `Aᵀ x = b` in place.
-    pub fn solve_t(&self, b: &mut [T]) {
+    fn solve_t_scaled(&self, b: &mut [T]) -> bool {
         debug_assert!(self.ok);
+        let mut exact = true;
         let (n, m) = (self.n, &self.lu);
         // Uᵀ z = b: column j of Uᵀ is row j of U.
         for j in 0..n {
             let zj = b[j] / m[j * n + j];
+            exact &= !lost_division(b[j], zj);
             b[j] = zj;
             for i in j + 1..n {
                 b[i] -= m[i * n + j] * zj;
@@ -920,7 +1083,7 @@ impl<T: Scalar> DenseLu<T> {
         for k in (0..n).rev() {
             b.swap(k, self.piv[k]);
         }
-        scale_by(&mut b[..n], &self.rs);
+        exact
     }
 }
 
@@ -943,6 +1106,9 @@ pub struct BlockLu<T> {
     /// The row scales (D193), species-major: row `i` of lane `c` at
     /// `i·ncells + c`.
     rs: Vec<T>,
+    original: Vec<T>,
+    solve_buffer: SolveBuffer<T>,
+    original_implicit_zero: Option<T>,
     /// Scratch per lane for one pivot column: its largest magnitude, and the
     /// pivot's reciprocal.
     amax: Vec<f64>,
@@ -966,6 +1132,9 @@ impl<T: Scalar> BlockLu<T> {
                 .flat_map(|k| std::iter::repeat_n(k, ncells))
                 .collect(),
             rs: vec![T::from_f64(1.0); ncells * n],
+            original: Vec::new(),
+            solve_buffer: SolveBuffer::default(),
+            original_implicit_zero: None,
             amax: vec![0.0; ncells],
             inv: vec![T::zero(); ncells],
             ok: false,
@@ -978,6 +1147,7 @@ impl<T: Scalar> BlockLu<T> {
         assert_eq!(self.n, reduction.size());
         self.reduced = false;
         self.weak_matrix.clear();
+        self.original.clear();
         self.ok = false;
         self.reduction = Some(reduction);
     }
@@ -986,13 +1156,43 @@ impl<T: Scalar> BlockLu<T> {
     /// lane has a zero pivot.
     pub fn factor(&mut self, a: &[T]) -> bool {
         assert_eq!(a.len(), self.ncells * self.n * self.n);
-        if self.try_reduction(a, None) {
+        self.factor_with_retry(a, None)
+    }
+
+    fn factor_with_retry(&mut self, a: &[T], implicit_zero: Option<T>) -> bool {
+        self.original.clear();
+        if !self.factor_impl(a, implicit_zero, true) {
+            return has_row_scaling(&self.rs) && self.factor_impl(a, implicit_zero, false);
+        }
+        if has_row_scaling(&self.rs) {
+            self.original.extend_from_slice(a);
+            self.original_implicit_zero = implicit_zero;
+        }
+        true
+    }
+
+    fn factor_impl(&mut self, a: &[T], implicit_zero: Option<T>, equilibrate: bool) -> bool {
+        self.rs.fill(T::from_f64(1.0));
+        if self.try_reduction(a, implicit_zero, equilibrate) {
             return true;
         }
-        self.lu.clear();
-        self.lu.extend_from_slice(a);
-        self.equilibrate(None);
-        self.factor_dense()
+        if let Some(zero) = implicit_zero {
+            let reduction = self.reduction.clone().expect("a block reduction");
+            self.expand_pattern(reduction.entries(), a, zero);
+        } else {
+            self.lu.clear();
+            self.lu.extend_from_slice(a);
+        }
+        if equilibrate {
+            self.equilibrate(None);
+        }
+        if !self.factor_dense()
+            || (has_row_scaling(&self.rs) && self.lu.iter().any(|v| !v.is_finite()))
+        {
+            self.ok = false;
+            return false;
+        }
+        true
     }
 
     /// Row equilibration (D193) of the matrix in the workspace: dense
@@ -1026,17 +1226,12 @@ impl<T: Scalar> BlockLu<T> {
         assert_eq!(self.ncells, ncells);
         let reduction = self.reduction.as_ref().expect("a block reduction");
         assert!(Arc::ptr_eq(reduction, pattern) || reduction == pattern);
-        if self.try_reduction(&a.data, Some(zero)) {
-            return true;
-        }
-        self.expand_pattern(pattern.entries(), &a.data, zero);
-        self.equilibrate(None);
-        self.factor_dense()
+        self.factor_with_retry(&a.data, Some(zero))
     }
 
     /// With compact input, `implicit_zero` supplies the value of unstored
     /// entries. Dense input already contains the fill positions.
-    fn try_reduction(&mut self, a: &[T], implicit_zero: Option<T>) -> bool {
+    fn try_reduction(&mut self, a: &[T], implicit_zero: Option<T>, equilibrate: bool) -> bool {
         self.reduced = false;
         self.weak_matrix.clear();
         let Some(pattern) = self.reduction.clone() else {
@@ -1055,7 +1250,9 @@ impl<T: Scalar> BlockLu<T> {
                 self.lu[slot * nc..(slot + 1) * nc].copy_from_slice(&a[k * nc..(k + 1) * nc]);
             }
         }
-        self.equilibrate(Some(pattern.positions()));
+        if equilibrate {
+            self.equilibrate(Some(pattern.positions()));
+        }
         let Some(accepted) = pattern.factor(&mut self.lu, nc) else {
             return false;
         };
@@ -1102,6 +1299,7 @@ impl<T: Scalar> BlockLu<T> {
         let (nc, n) = (self.ncells, self.n);
         self.ok = false;
         let at = |i: usize, j: usize| (i * n + j) * nc;
+        let scaled = has_row_scaling(&self.rs);
         for k in 0..n {
             let pk = k * nc;
             if self.pivot {
@@ -1147,7 +1345,13 @@ impl<T: Scalar> BlockLu<T> {
             for i in k + 1..n {
                 let ai = at(i, k);
                 for c in 0..nc {
-                    self.lu[ai + c] *= inv[c];
+                    let entry = self.lu[ai + c];
+                    let pivot = self.lu[at(k, k) + c];
+                    let multiple = lu_multiple(entry, pivot, inv[c]);
+                    if scaled && entry != T::zero() && multiple == T::zero() {
+                        return false;
+                    }
+                    self.lu[ai + c] = multiple;
                 }
             }
             for i in k + 1..n {
@@ -1164,21 +1368,22 @@ impl<T: Scalar> BlockLu<T> {
         true
     }
 
-    fn solve_reduced(&self, b: &mut [T], transpose: bool) {
+    fn solve_reduced(&self, b: &mut [T], transpose: bool) -> bool {
         let nc = self.ncells;
         let b = &mut b[..nc * self.n];
         let pattern = self.reduction.as_ref().expect("reduced factorization");
         let original_rhs = (!self.weak_matrix.is_empty()).then(|| b.to_vec());
-        if transpose {
-            pattern.solve_t(&self.lu, nc, b);
+        let exact = if transpose {
+            pattern.solve_t(&self.lu, nc, b)
         } else {
             pattern.solve(&self.lu, nc, b);
-        }
+            true
+        };
         let Some(original_rhs) = original_rhs else {
-            return;
+            return exact;
         };
         if b.iter().all(|v| v.is_finite()) {
-            return;
+            return exact;
         }
         // A weak pivot can overflow substitution for this RHS even though
         // its factors are finite. Reconstruct the matrix only on that path.
@@ -1191,24 +1396,58 @@ impl<T: Scalar> BlockLu<T> {
         if dense.factor_dense() {
             b.copy_from_slice(&original_rhs);
             if transpose {
-                dense.solve_t_scaled(b);
+                return dense.solve_t_scaled(b);
             } else {
                 dense.solve_scaled(b);
+                return true;
             }
         }
+        exact
     }
 
     /// Solves every block's system in place; `b` is species-major (DOF `i` of
     /// cell `c` at `i·ncells + c`), which is lane-innermost.
     pub fn solve(&self, b: &mut [T]) {
-        scale_by(&mut b[..self.ncells * self.n], &self.rs);
-        self.solve_scaled(b);
+        self.solve_impl(b, false);
     }
 
     /// Solves every block's transposed system in place.
     pub fn solve_t(&self, b: &mut [T]) {
-        self.solve_t_scaled(b);
-        scale_by(&mut b[..self.ncells * self.n], &self.rs);
+        self.solve_impl(b, true);
+    }
+
+    fn solve_impl(&self, b: &mut [T], transpose: bool) {
+        let b = &mut b[..self.ncells * self.n];
+        self.solve_buffer.solve(
+            b,
+            !self.original.is_empty(),
+            |b, transpose| {
+                if transpose {
+                    self.solve_t_scaled(b)
+                } else {
+                    self.solve_scaled(b);
+                    true
+                }
+            },
+            |b, transpose| {
+                let mut original = Self::new(self.ncells, self.n, self.pivot);
+                if let Some(reduction) = &self.reduction {
+                    original.set_reduction(reduction.clone());
+                }
+                if !original.factor_impl(&self.original, self.original_implicit_zero, false) {
+                    return None;
+                }
+                let mut result = b.to_vec();
+                if transpose {
+                    original.solve_t_scaled(&mut result);
+                } else {
+                    original.solve_scaled(&mut result);
+                }
+                Some(result)
+            },
+            &self.rs,
+            transpose,
+        );
     }
 
     /// The solve of the row-scaled system `(D A) x = b`.
@@ -1252,18 +1491,21 @@ impl<T: Scalar> BlockLu<T> {
     }
 
     /// The transposed solve of the row-scaled system, `(D A)ᵀ y = b`.
-    fn solve_t_scaled(&self, b: &mut [T]) {
+    fn solve_t_scaled(&self, b: &mut [T]) -> bool {
         debug_assert!(self.ok);
+        let mut exact = true;
         if self.reduced {
-            self.solve_reduced(b, true);
-            return;
+            return self.solve_reduced(b, true);
         }
         let (nc, n, m) = (self.ncells, self.n, &self.lu);
         let at = |i: usize, j: usize| (i * n + j) * nc;
         for j in 0..n {
             let d = at(j, j);
             for c in 0..nc {
-                b[j * nc + c] = b[j * nc + c] / m[d + c];
+                let entry = b[j * nc + c];
+                let result = entry / m[d + c];
+                exact &= !lost_division(entry, result);
+                b[j * nc + c] = result;
             }
             for i in j + 1..n {
                 let u = at(j, i);
@@ -1289,6 +1531,7 @@ impl<T: Scalar> BlockLu<T> {
                 }
             }
         }
+        exact
     }
 }
 
@@ -1316,6 +1559,8 @@ pub struct BandedLu<T> {
     piv: Vec<usize>,
     /// The row scales (D193), in leaf order.
     rs: Vec<T>,
+    original: Vec<T>,
+    solve_buffer: SolveBuffer<T>,
     ok: bool,
 }
 
@@ -1331,6 +1576,8 @@ impl<T: Scalar> BandedLu<T> {
             lu: vec![T::zero(); layout.storage_len()],
             piv: vec![0; layout.ncols() * layout.m()],
             rs: vec![T::from_f64(1.0); layout.n()],
+            original: Vec::new(),
+            solve_buffer: SolveBuffer::default(),
             layout,
             ok: false,
         }
@@ -1338,6 +1585,17 @@ impl<T: Scalar> BandedLu<T> {
 
     /// Factors the banded storage `a`; `false` when a pivot is zero.
     pub fn factor(&mut self, a: &[T]) -> bool {
+        self.original.clear();
+        if !self.factor_impl(a, true) {
+            return has_row_scaling(&self.rs) && self.factor_impl(a, false);
+        }
+        if has_row_scaling(&self.rs) {
+            self.original.extend_from_slice(a);
+        }
+        true
+    }
+
+    fn factor_impl(&mut self, a: &[T], equilibrate: bool) -> bool {
         let lay = &*self.layout;
         let (ncols, kl, ku, m) = (lay.ncols(), lay.kl(), lay.ku(), lay.m());
         assert_eq!(a.len(), lay.storage_len());
@@ -1346,28 +1604,32 @@ impl<T: Scalar> BandedLu<T> {
         let w = &mut self.lu;
         // Row equilibration (D193): each stored entry, with its leaf row.
         let (nb, nd) = (lay.nband(), lay.decoupled().len());
-        let each = |f: &mut dyn FnMut(usize, usize)| {
-            for col in 0..ncols {
-                for c in 0..m {
-                    for r in c.saturating_sub(ku)..=(c + kl).min(m - 1) {
-                        f(lay.band_at(col, r, c), lay.dof(col, r));
+        self.rs.fill(T::from_f64(1.0));
+        if equilibrate {
+            let each = |f: &mut dyn FnMut(usize, usize)| {
+                for col in 0..ncols {
+                    for c in 0..m {
+                        for r in c.saturating_sub(ku)..=(c + kl).min(m - 1) {
+                            f(lay.band_at(col, r, c), lay.dof(col, r));
+                        }
                     }
                 }
+                for (k, &d) in lay.decoupled().iter().enumerate() {
+                    f(nb + k, d);
+                }
+                for (j, &(r, _)) in lay.couplings().iter().enumerate() {
+                    f(nb + nd + j, r);
+                }
+            };
+            let mut amax = vec![RowRange::default(); lay.n()];
+            each(&mut |k, d| amax[d].add(w[k]));
+            for (r, &x) in self.rs.iter_mut().zip(&amax) {
+                *r = row_scale(x);
             }
-            for (k, &d) in lay.decoupled().iter().enumerate() {
-                f(nb + k, d);
-            }
-            for (j, &(r, _)) in lay.couplings().iter().enumerate() {
-                f(nb + nd + j, r);
-            }
-        };
-        let mut amax = vec![RowRange::default(); lay.n()];
-        each(&mut |k, d| amax[d].add(w[k]));
-        for (r, &x) in self.rs.iter_mut().zip(&amax) {
-            *r = row_scale(x);
+            let rs = &self.rs;
+            each(&mut |k, d| w[k] *= rs[d]);
         }
-        let rs = &self.rs;
-        each(&mut |k, d| w[k] *= rs[d]);
+        let scaled = has_row_scaling(&self.rs);
         for col in 0..ncols {
             let at = |r: usize, c: usize| lay.band_at(col, r, c);
             for k in 0..m {
@@ -1393,7 +1655,12 @@ impl<T: Scalar> BandedLu<T> {
                 }
                 let inv = T::from_f64(1.0) / piv;
                 for i in k + 1..=rmax {
-                    w[at(i, k)] *= inv;
+                    let entry = w[at(i, k)];
+                    let multiple = lu_multiple(entry, piv, inv);
+                    if scaled && entry != T::zero() && multiple == T::zero() {
+                        return false;
+                    }
+                    w[at(i, k)] = multiple;
                 }
                 for j in k + 1..=cmax {
                     let akj = w[at(k, j)];
@@ -1410,17 +1677,59 @@ impl<T: Scalar> BandedLu<T> {
                 return false;
             }
         }
+        if has_row_scaling(&self.rs) && self.lu.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
         self.ok = true;
         true
     }
 
     /// Solves `A x = b` in place (`b` in leaf order).
     pub fn solve(&self, b: &mut [T]) {
+        self.solve_impl(b, false);
+    }
+
+    /// Solves the transposed system in place.
+    pub fn solve_t(&self, b: &mut [T]) {
+        self.solve_impl(b, true);
+    }
+
+    fn solve_impl(&self, b: &mut [T], transpose: bool) {
+        let b = &mut b[..self.layout.n()];
+        self.solve_buffer.solve(
+            b,
+            !self.original.is_empty(),
+            |b, transpose| {
+                if transpose {
+                    self.solve_t_scaled(b)
+                } else {
+                    self.solve_scaled(b);
+                    true
+                }
+            },
+            |b, transpose| {
+                let mut original = Self::with_layout(self.layout.clone());
+                if !original.factor_impl(&self.original, false) {
+                    return None;
+                }
+                let mut result = b.to_vec();
+                if transpose {
+                    original.solve_t_scaled(&mut result);
+                } else {
+                    original.solve_scaled(&mut result);
+                }
+                Some(result)
+            },
+            &self.rs,
+            transpose,
+        );
+    }
+
+    fn solve_scaled(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let lay = &*self.layout;
         let (ncols, kl, ku, m) = (lay.ncols(), lay.kl(), lay.ku(), lay.m());
         let w = &self.lu;
-        scale_by(&mut b[..lay.n()], &self.rs);
         let (nb, nd) = (lay.nband(), lay.decoupled().len());
         for (k, &d) in lay.decoupled().iter().enumerate() {
             b[d] = b[d] / w[nb + k];
@@ -1456,8 +1765,9 @@ impl<T: Scalar> BandedLu<T> {
     }
 
     /// Solves `Aᵀ x = b` in place (`b` in leaf order).
-    pub fn solve_t(&self, b: &mut [T]) {
+    fn solve_t_scaled(&self, b: &mut [T]) -> bool {
         debug_assert!(self.ok);
+        let mut exact = true;
         let lay = &*self.layout;
         let (ncols, kl, ku, m) = (lay.ncols(), lay.kl(), lay.ku(), lay.m());
         let w = &self.lu;
@@ -1469,6 +1779,7 @@ impl<T: Scalar> BandedLu<T> {
             }
             for j in 0..m {
                 let yj = y[j] / w[at(j, j)];
+                exact &= !lost_division(y[j], yj);
                 y[j] = yj;
                 for i in j + 1..=(j + kl + ku).min(m - 1) {
                     y[i] -= w[at(j, i)] * yj;
@@ -1491,9 +1802,11 @@ impl<T: Scalar> BandedLu<T> {
             b[c] -= d;
         }
         for (k, &d) in lay.decoupled().iter().enumerate() {
-            b[d] = b[d] / w[nb + k];
+            let result = b[d] / w[nb + k];
+            exact &= !lost_division(b[d], result);
+            b[d] = result;
         }
-        scale_by(&mut b[..lay.n()], &self.rs);
+        exact
     }
 }
 
@@ -1512,6 +1825,8 @@ pub struct CellBlockLu<T> {
     piv: Vec<usize>,
     /// The row scales (D193), in leaf order.
     rs: Vec<T>,
+    original: Vec<T>,
+    solve_buffer: SolveBuffer<T>,
     ok: bool,
 }
 
@@ -1522,6 +1837,8 @@ impl<T: Scalar> CellBlockLu<T> {
         CellBlockLu {
             lu: vec![T::zero(); layout.storage_len()],
             rs: vec![T::from_f64(1.0); layout.n()],
+            original: Vec::new(),
+            solve_buffer: SolveBuffer::default(),
             layout,
             pivot,
             piv,
@@ -1532,28 +1849,43 @@ impl<T: Scalar> CellBlockLu<T> {
     /// Factors every block of `a` (`cell_block` storage). Returns `false`
     /// when a pivot of any block is zero.
     pub fn factor(&mut self, a: &[T]) -> bool {
+        self.original.clear();
+        if !self.factor_impl(a, true) {
+            return has_row_scaling(&self.rs) && self.factor_impl(a, false);
+        }
+        if has_row_scaling(&self.rs) {
+            self.original.extend_from_slice(a);
+        }
+        true
+    }
+
+    fn factor_impl(&mut self, a: &[T], equilibrate: bool) -> bool {
         assert_eq!(a.len(), self.lu.len());
         self.lu.copy_from_slice(a);
         self.ok = false;
         let lay = &self.layout;
         // Row equilibration (D193), block by block.
-        for (b, blk) in lay.blocks().iter().enumerate() {
-            let n = blk.len();
-            let o = lay.offset[b];
-            let m = &mut self.lu[o..o + n * n];
-            for (i, &d) in blk.iter().enumerate() {
-                let mut range = RowRange::default();
-                for j in 0..n {
-                    range.add(m[j * n + i]);
-                }
-                self.rs[d] = row_scale(range);
-            }
-            for j in 0..n {
+        self.rs.fill(T::from_f64(1.0));
+        if equilibrate {
+            for (b, blk) in lay.blocks().iter().enumerate() {
+                let n = blk.len();
+                let o = lay.offset[b];
+                let m = &mut self.lu[o..o + n * n];
                 for (i, &d) in blk.iter().enumerate() {
-                    m[j * n + i] *= self.rs[d];
+                    let mut range = RowRange::default();
+                    for j in 0..n {
+                        range.add(m[j * n + i]);
+                    }
+                    self.rs[d] = row_scale(range);
+                }
+                for j in 0..n {
+                    for (i, &d) in blk.iter().enumerate() {
+                        m[j * n + i] *= self.rs[d];
+                    }
                 }
             }
         }
+        let scaled = has_row_scaling(&self.rs);
         for (b, blk) in lay.blocks().iter().enumerate() {
             let n = blk.len();
             let o = lay.offset[b];
@@ -1581,9 +1913,15 @@ impl<T: Scalar> CellBlockLu<T> {
                         m.swap(j * n + k, j * n + kp);
                     }
                 }
-                let inv = T::from_f64(1.0) / m[k * n + k];
+                let pivot = m[k * n + k];
+                let inv = T::from_f64(1.0) / pivot;
                 for i in k + 1..n {
-                    m[k * n + i] *= inv;
+                    let entry = m[k * n + i];
+                    let multiple = lu_multiple(entry, pivot, inv);
+                    if scaled && entry != T::zero() && multiple == T::zero() {
+                        return false;
+                    }
+                    m[k * n + i] = multiple;
                 }
                 for j in k + 1..n {
                     let akj = m[j * n + k];
@@ -1594,6 +1932,9 @@ impl<T: Scalar> CellBlockLu<T> {
                 }
             }
         }
+        if has_row_scaling(&self.rs) && self.lu.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
         self.ok = true;
         true
     }
@@ -1602,9 +1943,48 @@ impl<T: Scalar> CellBlockLu<T> {
     /// where its entries of `b` lie, through the block's leaf indices, so a
     /// solve allocates nothing.
     pub fn solve(&self, b: &mut [T]) {
+        self.solve_impl(b, false);
+    }
+
+    /// Solves the transposed system in place.
+    pub fn solve_t(&self, b: &mut [T]) {
+        self.solve_impl(b, true);
+    }
+
+    fn solve_impl(&self, b: &mut [T], transpose: bool) {
+        let b = &mut b[..self.layout.n()];
+        self.solve_buffer.solve(
+            b,
+            !self.original.is_empty(),
+            |b, transpose| {
+                if transpose {
+                    self.solve_t_scaled(b)
+                } else {
+                    self.solve_scaled(b);
+                    true
+                }
+            },
+            |b, transpose| {
+                let mut original = Self::new(self.layout.clone(), self.pivot);
+                if !original.factor_impl(&self.original, false) {
+                    return None;
+                }
+                let mut result = b.to_vec();
+                if transpose {
+                    original.solve_t_scaled(&mut result);
+                } else {
+                    original.solve_scaled(&mut result);
+                }
+                Some(result)
+            },
+            &self.rs,
+            transpose,
+        );
+    }
+
+    fn solve_scaled(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let lay = &self.layout;
-        scale_by(&mut b[..lay.n()], &self.rs);
         for (k, blk) in lay.blocks().iter().enumerate() {
             let n = blk.len();
             let m = &self.lu[lay.offset[k]..lay.offset[k] + n * n];
@@ -1630,8 +2010,9 @@ impl<T: Scalar> CellBlockLu<T> {
 
     /// Solves `Aᵀ x = b` in place, `b` in leaf order, as [`Self::solve`]
     /// does, allocating nothing.
-    pub fn solve_t(&self, b: &mut [T]) {
+    fn solve_t_scaled(&self, b: &mut [T]) -> bool {
         debug_assert!(self.ok);
+        let mut exact = true;
         let lay = &self.layout;
         for (k, blk) in lay.blocks().iter().enumerate() {
             let n = blk.len();
@@ -1640,6 +2021,7 @@ impl<T: Scalar> CellBlockLu<T> {
             // Uᵀ z = b: column j of Uᵀ is row j of U.
             for j in 0..n {
                 let zj = b[blk[j]] / m[j * n + j];
+                exact &= !lost_division(b[blk[j]], zj);
                 b[blk[j]] = zj;
                 for i in j + 1..n {
                     b[blk[i]] -= m[i * n + j] * zj;
@@ -1656,7 +2038,7 @@ impl<T: Scalar> CellBlockLu<T> {
                 b.swap(blk[k], blk[piv[k]]);
             }
         }
-        scale_by(&mut b[..lay.n()], &self.rs);
+        exact
     }
 }
 
@@ -1965,6 +2347,102 @@ mod tests {
             LinearSolver::new(LinsolveKind::Banded, column, 6).unwrap(),
             1,
             &one,
+        );
+    }
+
+    #[test]
+    fn equilibration_retries_when_factorization_or_solves_leave_range() {
+        let run = |a: [[f64; 2]; 2], rhs: [f64; 2], expected: [f64; 2], transpose: bool| {
+            let dense = Structure::Dense;
+            let block = Structure::BlockDiagonal { ncells: 1, n: 2 };
+            let column = Structure::Column {
+                ncols: 1,
+                n: 2,
+                nv: 1,
+                stride: 1,
+                kl: 1,
+                ku: 1,
+            };
+            let cases = [
+                (dense, LinsolveKind::DenseLu),
+                (block, LinsolveKind::BlockLu { pivot: true }),
+                (block, LinsolveKind::BlockLu { pivot: false }),
+                (block, LinsolveKind::SparseBlockLu),
+                (column, LinsolveKind::Banded),
+            ];
+            let check = |mut matrix: MatrixStorage<f64>, mut solver: LinearSolver<f64>| {
+                for (i, row) in a.iter().enumerate() {
+                    for (j, &entry) in row.iter().enumerate() {
+                        matrix.add(i, j, entry);
+                    }
+                }
+                assert!(solver.factor(&matrix));
+                let mut b = rhs;
+                if transpose {
+                    solver.solve_t(&mut b);
+                } else {
+                    solver.solve(&mut b);
+                }
+                for (actual, expected) in b.into_iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() <= expected.abs() * 1e-15,
+                        "got {actual:e}, expected {expected:e}"
+                    );
+                }
+            };
+            for (structure, kind) in cases {
+                check(
+                    MatrixStorage::for_solver(structure, 2, kind),
+                    LinearSolver::new(kind, structure, 2).unwrap(),
+                );
+            }
+            let cells = Arc::new(CellBlockLayout::new(2, vec![vec![0, 1]]).unwrap());
+            check(
+                MatrixStorage::cell_block(cells.clone()),
+                LinearSolver::CellBlock(CellBlockLu::new(cells, true)),
+            );
+        };
+        let p = |e| 2f64.powi(e);
+        let tiny = f64::from_bits(1);
+        let m = p(1022);
+        // Elimination rounds the scaled Schur complement to zero.
+        run([[m, 1.0 - p(-53)], [m, 1.0]], [m, m], [1.0, 0.0], false);
+        // A rounded-away multiplier can corrupt a representable solution.
+        run(
+            [[2.0, tiny], [f64::MIN_POSITIVE, 1.0]],
+            [p(100), 0.0],
+            [p(99), -p(-923)],
+            false,
+        );
+        // The extra D*b step can overflow or erase an otherwise usable RHS.
+        let a = 1.5 * p(-1022) * 0.5;
+        run([[a, 0.0], [0.0, 1.0]], [2.0, 0.0], [2.0 / a, 0.0], false);
+        run(
+            [[1.0, p(1000)], [0.0, 1.0]],
+            [p(-100), 0.0],
+            [p(-100), 0.0],
+            false,
+        );
+        // U^T substitution can overflow, or round to zero, before the final D.
+        run(
+            [[p(1023), 1.0], [p(1023), 2.0]],
+            [0.0, 4.0],
+            [-4.0, 4.0],
+            true,
+        );
+        let a = 1.5 * p(-1000);
+        run(
+            [[a, a], [a, -a]],
+            [0.0, tiny],
+            [p(-74) / 3.0, -p(-74) / 3.0],
+            true,
+        );
+        let min = f64::MIN_POSITIVE;
+        run(
+            [[1.5, 1.5], [a, -a]],
+            [min, min + tiny],
+            [min / 1.5, -p(-74) / 3.0],
+            true,
         );
     }
 

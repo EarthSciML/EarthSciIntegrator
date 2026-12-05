@@ -135,12 +135,93 @@ function _keeprange(r::Tuple{Float64, Float64}, v)
 end
 const _NOROW = (0.0, Inf)
 
-"""`x[i] ← x[i] · rs[i]` for the first `length(rs)` entries."""
-function _scale_rows!(x::AbstractVector, rs::AbstractVector)
+# A subnormal transpose intermediate may have lost precision before the
+# final multiply. Forward scaling can likewise lose a nonzero RHS entry.
+_normal_or_zero(x) = true
+_normal_or_zero(x::AbstractFloat) = iszero(x) || abs(x) >= floatmin(typeof(x))
+_normal_or_zero(x::ForwardDiff.Dual) = _normal_or_zero(ForwardDiff.value(x)) && all(_normal_or_zero, ForwardDiff.partials(x))
+_finite_solve_value(x) = isfinite(x)
+_finite_solve_value(x::ForwardDiff.Dual) = _finite_solve_value(ForwardDiff.value(x)) && all(_finite_solve_value, ForwardDiff.partials(x))
+_nonzero_components_preserved(x, y) = iszero(x) || !iszero(y)
+_lost_factor_multiple(entry, multiple) = !iszero(primal(entry)) && iszero(primal(multiple))
+function _lost_division(entry, quotient)
+    return !iszero(primal(entry)) && (iszero(primal(quotient)) || !_normal_or_zero(primal(quotient)))
+end
+_lu_multiple(entry, pivot, inverse) = _finite_solve_value(inverse) ? entry * inverse : entry / pivot
+
+function _nonzero_components_preserved(x::ForwardDiff.Dual, y::ForwardDiff.Dual)
+    return _nonzero_components_preserved(ForwardDiff.value(x), ForwardDiff.value(y)) &&
+        all(_nonzero_components_preserved(a, b) for (a, b) in zip(ForwardDiff.partials(x), ForwardDiff.partials(y)))
+end
+
+_matrix_scale_in_range(v, scaled, scale) = true
+function _matrix_scale_in_range(v::ForwardDiff.Dual, scaled::ForwardDiff.Dual, scale)
+    return isone(scale) || (_finite_solve_value(scaled) && _normal_or_zero(scaled) && _nonzero_components_preserved(v, scaled))
+end
+
+"""Scale a leaf-order vector and report whether scaling stayed in range."""
+function _scale_rows!(x::AbstractVector, rs::AbstractVector; transpose = false, perm = nothing)
+    exact = true
     @inbounds for i in eachindex(rs)
-        x[i] = x[i] * rs[i]
+        s = rs[perm === nothing ? i : perm[i]]
+        isone(s) && continue
+        v = x[i]
+        scaled = v * s
+        x[i] = scaled
+        exact &= _finite_solve_value(scaled) && _normal_or_zero(transpose ? v : scaled) &&
+            _nonzero_components_preserved(v, scaled)
+    end
+    return exact
+end
+
+_copy_W(W::Matrix) = copy(W)
+_copy_matrix_entries(data, buffer::Nothing) = copy(data)
+_copy_matrix_entries(data, buffer) = copyto!(resize!(buffer, length(data)), data)
+_copy_W(W::BlockJacobian, buffer = nothing) = BlockJacobian(W.ncells, W.n, _copy_matrix_entries(W.data, buffer))
+_copy_W(W::BandedJacobian{T}) where {T} = BandedJacobian{T}(W.s, W.m, W.ld, copy(W.data))
+_copy_W(W::CellBlockJacobian{T}, buffer = nothing) where {T} = CellBlockJacobian{T}(W.s, _copy_matrix_entries(W.data, buffer))
+
+function _solve_with_retry(solve, F, b)
+    x, exact = solve(F, b)
+    if F.original !== nothing && (!exact || !all(_finite_solve_value, x))
+        W, pivot = F.original
+        G = lu_factor(_copy_W(W), pivot; equilibrate = false)
+        if issuccess_lu(G)
+            y, _ = solve(G, b)
+            all(_finite_solve_value, y) && return y
+        end
     end
     return x
+end
+
+function _solve_with_retry!(solve!, F, x, scratch)
+    F.original === nothing && (solve!(F, x); return x)
+    b = scratch === nothing ? copy(x) : copyto!(resize!(scratch, length(x)), x)
+    exact = solve!(F, x)
+    if !exact || !all(_finite_solve_value, x)
+        W, pivot = F.original
+        G = lu_factor(_copy_W(W), pivot; equilibrate = false)
+        if issuccess_lu(G)
+            solve!(G, b)
+            all(_finite_solve_value, b) && copyto!(x, b)
+        end
+    end
+    return x
+end
+
+_finite_factors(F) = all(_finite_solve_value, F.F)
+
+function _factor_with_retry(F, args...)
+    # Reserve the input matrix before scaling. The arithmetic starts again
+    # from that input if scaling causes a lost or nonfinite pivot.
+    if F.original !== nothing && (!F.ok || !_finite_factors(F))
+        original, pivot = F.original
+        if isempty(args)
+            return lu_factor(original, pivot; equilibrate = false)
+        end
+        return lu_factor!(original, pivot, args...; equilibrate = false)
+    end
+    return F
 end
 
 # ---------------------------------------------------------------------------
@@ -152,6 +233,7 @@ struct DenseLU{T, R}
     perm::Vector{Int}
     rs::Vector{R}   # the row scales (D193)
     ok::Bool
+    original::Union{Nothing, Tuple{Matrix{T}, Bool}}
 end
 
 """`W = α I - J` as a new dense matrix (see the file header for the arithmetic)."""
@@ -168,17 +250,26 @@ function form_W(J::DenseJacobian, α, mass = nothing)
     return W
 end
 
-function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
+function lu_factor(W::Matrix{T}, pivot::Bool; equilibrate = true) where {T}
     N = size(W, 1)
     perm = collect(1:N)
     R = _scale_float(T)
-    amax = fill(_NOROW, N)
-    @inbounds for j in 1:N, i in 1:N
-        amax[i] = _keeprange(amax[i], W[i, j])
+    rs = ones(R, N)
+    if equilibrate
+        amax = fill(_NOROW, N)
+        @inbounds for j in 1:N, i in 1:N
+            amax[i] = _keeprange(amax[i], W[i, j])
+        end
+        map!(x -> _row_scale(R, x), rs, amax)
     end
-    rs = R[_row_scale(R, x) for x in amax]
-    @inbounds for j in 1:N, i in 1:N
-        W[i, j] = W[i, j] * rs[i]
+    original = all(isone, rs) ? nothing : (_copy_W(W), pivot)
+    if original !== nothing
+        @inbounds for j in 1:N, i in 1:N
+            v = W[i, j]
+            scaled = v * rs[i]
+            _matrix_scale_in_range(v, scaled, rs[i]) || return _factor_with_retry(DenseLU(W, perm, rs, false, original))
+            W[i, j] = scaled
+        end
     end
     @inbounds for k in 1:N
         if pivot
@@ -198,10 +289,15 @@ function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
             end
         end
         piv = W[k, k]
-        _singular_pivot(piv) && return DenseLU(W, perm, rs, false)
+        _singular_pivot(piv) && return _factor_with_retry(DenseLU(W, perm, rs, false, original))
         pinv = inv(piv)
         for i in (k + 1):N
-            W[i, k] = W[i, k] * pinv
+            entry = W[i, k]
+            multiple = _lu_multiple(entry, piv, pinv)
+            if original !== nothing && _lost_factor_multiple(entry, multiple)
+                return _factor_with_retry(DenseLU(W, perm, rs, false, original))
+            end
+            W[i, k] = multiple
         end
         for j in (k + 1):N
             akj = W[k, j]
@@ -210,17 +306,17 @@ function lu_factor(W::Matrix{T}, pivot::Bool) where {T}
             end
         end
     end
-    return DenseLU(W, perm, rs, true)
+    return _factor_with_retry(DenseLU(W, perm, rs, true, original))
 end
 
 """`W⁻¹ b` (`solve_W`)."""
-function lu_solve(F::DenseLU, b::AbstractVector)
+function _solve_scaled(F::DenseLU, b::AbstractVector)
     A = F.F
     N = length(b)
     T = promote_type(eltype(A), eltype(b))
     x = Vector{T}(undef, N)
     copyto!(x, b)
-    _scale_rows!(x, F.rs)
+    exact = _scale_rows!(x, F.rs)
     @inbounds for k in 1:N
         p = F.perm[k]
         p != k && ((x[k], x[p]) = (x[p], x[k]))
@@ -234,18 +330,21 @@ function lu_solve(F::DenseLU, b::AbstractVector)
             x[i] = x[i] - A[i, j] * x[j]
         end
     end
-    return x
+    return x, exact
 end
 
 """`W⁻ᵀ b` (`solve_Wt`) with the same factors."""
-function lu_solve_transpose(F::DenseLU, b::AbstractVector)
+function _solve_transpose_scaled(F::DenseLU, b::AbstractVector)
+    exact = F.original === nothing || all(_normal_or_zero, b)
     A = F.F
     N = length(b)
     T = promote_type(eltype(A), eltype(b))
     x = Vector{T}(undef, N)
     copyto!(x, b)
     @inbounds for j in 1:N
-        x[j] = x[j] / A[j, j]
+        quotient = x[j] / A[j, j]
+        exact &= !_lost_division(x[j], quotient)
+        x[j] = quotient
         for i in (j + 1):N
             x[i] = x[i] - A[j, i] * x[j]
         end
@@ -257,7 +356,7 @@ function lu_solve_transpose(F::DenseLU, b::AbstractVector)
         p = F.perm[k]
         p != k && ((x[k], x[p]) = (x[p], x[k]))
     end
-    return _scale_rows!(x, F.rs)
+    return x, _scale_rows!(x, F.rs; transpose = true) & exact
 end
 
 # ---------------------------------------------------------------------------
@@ -272,6 +371,7 @@ struct BlockLU{T, R}
     perm::Vector{Int}
     rs::Vector{R}   # the row scales (D193), DOF i of cell c at i*ncells + c
     ok::Bool
+    original::Union{Nothing, Tuple{BlockJacobian{T}, Bool}}
 end
 
 function form_W(J::BlockJacobian, α, mass = nothing)
@@ -292,8 +392,9 @@ function form_W!(W::BlockJacobian, J::BlockJacobian, α, mass)
     return W
 end
 
-lu_factor(W::BlockJacobian{T}, pivot::Bool) where {T} = lu_factor!(W, pivot, Int[], Vector{Base.promote_op(inv, T)}())
-function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector) where {T}
+lu_factor(W::BlockJacobian{T}, pivot::Bool; equilibrate = true) where {T} =
+    lu_factor!(W, pivot, Int[], Vector{Base.promote_op(inv, T)}(); equilibrate)
+function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector; equilibrate = true, original_buffer = nothing) where {T}
     nc, n = W.ncells, W.n
     a = W.data
     at(i, j) = (i * n + j) * nc          # 0-based (i, j) → offset of lane 0, minus 1
@@ -301,13 +402,22 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
     resize!(pinv, nc)
     ok = true
     R = _scale_float(T)
-    amax = fill(_NOROW, n * nc)
-    @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
-        amax[i * nc + c] = _keeprange(amax[i * nc + c], a[at(i, j) + c])
+    rs = ones(R, (n * nc))
+    if equilibrate
+        amax = fill(_NOROW, n * nc)
+        @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
+            amax[i * nc + c] = _keeprange(amax[i * nc + c], a[at(i, j) + c])
+        end
+        map!(x -> _row_scale(R, x), rs, amax)
     end
-    rs = R[_row_scale(R, x) for x in amax]
-    @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
-        a[at(i, j) + c] = a[at(i, j) + c] * rs[i * nc + c]
+    original = all(isone, rs) ? nothing : (_copy_W(W, original_buffer), pivot)
+    if original !== nothing
+        @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
+            v = a[at(i, j) + c]
+            scaled = v * rs[i * nc + c]
+            _matrix_scale_in_range(v, scaled, rs[i * nc + c]) || return _factor_with_retry(BlockLU(nc, n, a, perm, rs, false, original), perm, pinv)
+            a[at(i, j) + c] = scaled
+        end
     end
     @inbounds for k in 0:(n - 1)
         if pivot
@@ -335,13 +445,18 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
         for c in 1:nc
             _singular_pivot(a[at(k, k) + c]) && (ok = false)
         end
-        ok || return BlockLU(nc, n, a, perm, rs, false)
+        ok || return _factor_with_retry(BlockLU(nc, n, a, perm, rs, false, original), perm, pinv)
         for c in 1:nc
             pinv[c] = inv(a[at(k, k) + c])
         end
         for i in (k + 1):(n - 1)
             for c in 1:nc
-                a[at(i, k) + c] = a[at(i, k) + c] * pinv[c]
+                entry = a[at(i, k) + c]
+                multiple = _lu_multiple(entry, a[at(k, k) + c], pinv[c])
+                if original !== nothing && _lost_factor_multiple(entry, multiple)
+                    return _factor_with_retry(BlockLU(nc, n, a, perm, rs, false, original), perm, pinv)
+                end
+                a[at(i, k) + c] = multiple
             end
             for j in (k + 1):(n - 1)
                 for c in 1:nc
@@ -350,18 +465,19 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
             end
         end
     end
-    return BlockLU(nc, n, a, perm, rs, true)
+    return _factor_with_retry(BlockLU(nc, n, a, perm, rs, true, original), perm, pinv)
 end
 
-function lu_solve(F::BlockLU, b::AbstractVector)
+function _solve_scaled(F::BlockLU, b::AbstractVector)
     T = promote_type(eltype(F.F), eltype(b))
-    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+    x = copyto!(Vector{T}(undef, length(b)), b)
+    return x, _solve_scaled!(F, x)
 end
 
-function lu_solve!(F::BlockLU, x::AbstractVector)
+function _solve_scaled!(F::BlockLU, x::AbstractVector)
     nc, n, a = F.ncells, F.n, F.F
     at(i, j) = (i * n + j) * nc
-    _scale_rows!(x, F.rs)
+    exact = _scale_rows!(x, F.rs)
     @inbounds for k in 0:(n - 1), c in 1:nc
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
@@ -377,10 +493,11 @@ function lu_solve!(F::BlockLU, x::AbstractVector)
             x[i * nc + c] = x[i * nc + c] - a[at(i, j) + c] * x[j * nc + c]
         end
     end
-    return x
+    return exact
 end
 
-function lu_solve_transpose(F::BlockLU, b::AbstractVector)
+function _solve_transpose_scaled(F::BlockLU, b::AbstractVector)
+    exact = F.original === nothing || all(_normal_or_zero, b)
     nc, n, a = F.ncells, F.n, F.F
     at(i, j) = (i * n + j) * nc
     T = promote_type(eltype(a), eltype(b))
@@ -388,7 +505,9 @@ function lu_solve_transpose(F::BlockLU, b::AbstractVector)
     copyto!(x, b)
     @inbounds for j in 0:(n - 1)
         for c in 1:nc
-            x[j * nc + c] = x[j * nc + c] / a[at(j, j) + c]
+            quotient = x[j * nc + c] / a[at(j, j) + c]
+            exact &= !_lost_division(x[j * nc + c], quotient)
+            x[j * nc + c] = quotient
         end
         for i in (j + 1):(n - 1), c in 1:nc
             x[i * nc + c] = x[i * nc + c] - a[at(j, i) + c] * x[j * nc + c]
@@ -401,7 +520,7 @@ function lu_solve_transpose(F::BlockLU, b::AbstractVector)
         p = F.perm[k * nc + c]
         p != k && ((x[k * nc + c], x[p * nc + c]) = (x[p * nc + c], x[k * nc + c]))
     end
-    return _scale_rows!(x, F.rs)
+    return x, _scale_rows!(x, F.rs; transpose = true) & exact
 end
 
 # ---------------------------------------------------------------------------
@@ -432,6 +551,7 @@ struct BandedLU{T, R}
     perm::Vector{Int}
     rs::Vector{R}   # the row scales (D193), in leaf order
     ok::Bool
+    original::Union{Nothing, Tuple{BandedJacobian{T}, Bool}}
 end
 
 function form_W(J::BandedJacobian, α, mass = nothing)
@@ -456,7 +576,7 @@ function form_W(J::BandedJacobian, α, mass = nothing)
     return BandedJacobian{T}(s, m, ld, W)
 end
 
-function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
+function lu_factor(W::BandedJacobian{T}, pivot::Bool; equilibrate = true) where {T}
     s, m, ld = W.s, W.m, W.ld
     kl, ku = s.kl, s.ku
     a = W.data
@@ -475,10 +595,22 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
             f(nb + nd + j, r + 1)
         end
     end
-    amax = fill(_NOROW, length(s.slot))
-    each((o, d) -> (amax[d] = _keeprange(amax[d], a[o])))
-    rs = R[_row_scale(R, x) for x in amax]
-    each((o, d) -> (a[o] = a[o] * rs[d]))
+    rs = ones(R, length(s.slot))
+    if equilibrate
+        amax = fill(_NOROW, length(s.slot))
+        each((o, d) -> (amax[d] = _keeprange(amax[d], a[o])))
+        map!(x -> _row_scale(R, x), rs, amax)
+    end
+    original = all(isone, rs) ? nothing : (_copy_W(W), pivot)
+    if original !== nothing
+        exact = true
+        each() do o, d
+            v = a[o]
+            a[o] = v * rs[d]
+            exact &= _matrix_scale_in_range(v, a[o], rs[d])
+        end
+        exact || return _factor_with_retry(BandedLU(s, m, ld, a, perm, rs, false, original))
+    end
     @inbounds for col in 0:(s.ncols - 1)
         at(r, c) = _band_at(W, col, r, c) + 1
         for k in 0:(m - 1)
@@ -500,10 +632,15 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
                 end
             end
             piv = a[at(k, k)]
-            _singular_pivot(piv) && return BandedLU(s, m, ld, a, perm, rs, false)
+            _singular_pivot(piv) && return _factor_with_retry(BandedLU(s, m, ld, a, perm, rs, false, original))
             pinv = inv(piv)
             for i in (k + 1):rmax
-                a[at(i, k)] = a[at(i, k)] * pinv
+                entry = a[at(i, k)]
+                multiple = _lu_multiple(entry, piv, pinv)
+                if original !== nothing && _lost_factor_multiple(entry, multiple)
+                    return _factor_with_retry(BandedLU(s, m, ld, a, perm, rs, false, original))
+                end
+                a[at(i, k)] = multiple
             end
             for j in (k + 1):cmax
                 akj = a[at(k, j)]
@@ -514,12 +651,12 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
         end
     end
     for k in eachindex(s.decoupled)
-        _singular_pivot(a[nb + k]) && return BandedLU(s, m, ld, a, perm, rs, false)
+        _singular_pivot(a[nb + k]) && return _factor_with_retry(BandedLU(s, m, ld, a, perm, rs, false, original))
     end
-    return BandedLU(s, m, ld, a, perm, rs, true)
+    return _factor_with_retry(BandedLU(s, m, ld, a, perm, rs, true, original))
 end
 
-function lu_solve(F::BandedLU, b::AbstractVector)
+function _solve_scaled(F::BandedLU, b::AbstractVector)
     s, m, a = F.s, F.m, F.F
     kl, ku = s.kl, s.ku
     T = promote_type(eltype(a), eltype(b))
@@ -527,7 +664,8 @@ function lu_solve(F::BandedLU, b::AbstractVector)
     y = Vector{T}(undef, m)
     nb, nd = _nband(s), length(s.decoupled)
     # The decoupled DOFs, then the couplings, into a copy of b.
-    bb = _scale_rows!(copyto!(similar(x), b), F.rs)
+    bb = copyto!(similar(x), b)
+    exact = _scale_rows!(bb, F.rs)
     @inbounds for (k, d) in enumerate(s.decoupled)
         bb[d + 1] = bb[d + 1] / a[nb + k]
         x[d + 1] = bb[d + 1]
@@ -557,10 +695,11 @@ function lu_solve(F::BandedLU, b::AbstractVector)
             x[column_dof(s, col, l) + 1] = y[l + 1]
         end
     end
-    return x
+    return x, exact
 end
 
-function lu_solve_transpose(F::BandedLU, b::AbstractVector)
+function _solve_transpose_scaled(F::BandedLU, b::AbstractVector)
+    exact = F.original === nothing || all(_normal_or_zero, b)
     s, m, a = F.s, F.m, F.F
     kl, ku = s.kl, s.ku
     T = promote_type(eltype(a), eltype(b))
@@ -573,7 +712,9 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
         end
         # Uᵀ by ascending columns.
         for j in 0:(m - 1)
-            y[j + 1] = y[j + 1] / a[at(j, j)]
+            quotient = y[j + 1] / a[at(j, j)]
+            exact &= !_lost_division(y[j + 1], quotient)
+            y[j + 1] = quotient
             for i in (j + 1):min(j + kl + ku, m - 1)
                 y[i + 1] = y[i + 1] - a[at(j, i)] * y[j + 1]
             end
@@ -598,9 +739,11 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
         x[c + 1] = x[c + 1] - a[nb + nd + j] * x[r + 1]
     end
     @inbounds for (k, d) in enumerate(s.decoupled)
-        x[d + 1] = x[d + 1] / a[nb + k]
+        quotient = x[d + 1] / a[nb + k]
+        exact &= !_lost_division(x[d + 1], quotient)
+        x[d + 1] = quotient
     end
-    return _scale_rows!(x, F.rs)
+    return x, _scale_rows!(x, F.rs; transpose = true) & exact
 end
 
 # ---------------------------------------------------------------------------
@@ -620,6 +763,7 @@ struct CellBlockLU{T, R}
     perm::Vector{Int}
     rs::Vector{R}   # the row scales (D193), in leaf order
     ok::Bool
+    original::Union{Nothing, Tuple{CellBlockJacobian{T}, Bool}}
 end
 
 function form_W(J::CellBlockJacobian, α, mass = nothing)
@@ -639,24 +783,35 @@ function form_W!(W::CellBlockJacobian, J::CellBlockJacobian, α, mass)
     return W
 end
 
-lu_factor(W::CellBlockJacobian, pivot::Bool) = lu_factor!(W, pivot, Int[])
-function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) where {T}
+lu_factor(W::CellBlockJacobian, pivot::Bool; equilibrate = true) = lu_factor!(W, pivot, Int[]; equilibrate)
+function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}; equilibrate = true, original_buffer = nothing) where {T}
     s, a = W.s, W.data
     resize!(perm, length(s.of))
     # Row equilibration (D193), block by block.
     R = _scale_float(T)
     rs = ones(R, length(s.of))
-    @inbounds for (blk, b) in enumerate(s.blocks)
-        n, o = length(b), s.offset[blk]
-        for i in 1:n
-            m = _NOROW
-            for j in 1:n
-                m = _keeprange(m, a[o + (j - 1) * n + i])
+    if equilibrate
+        @inbounds for (blk, b) in enumerate(s.blocks)
+            n, o = length(b), s.offset[blk]
+            for i in 1:n
+                m = _NOROW
+                for j in 1:n
+                    m = _keeprange(m, a[o + (j - 1) * n + i])
+                end
+                rs[b[i]] = _row_scale(R, m)
             end
-            rs[b[i]] = _row_scale(R, m)
         end
-        for j in 1:n, i in 1:n
-            a[o + (j - 1) * n + i] = a[o + (j - 1) * n + i] * rs[b[i]]
+    end
+    original = all(isone, rs) ? nothing : (_copy_W(W, original_buffer), pivot)
+    if original !== nothing
+        @inbounds for (blk, b) in enumerate(s.blocks)
+            n, o = length(b), s.offset[blk]
+            for j in 1:n, i in 1:n
+                v = a[o + (j - 1) * n + i]
+                scaled = v * rs[b[i]]
+                _matrix_scale_in_range(v, scaled, rs[b[i]]) || return _factor_with_retry(CellBlockLU(s, a, perm, rs, false, original), perm)
+                a[o + (j - 1) * n + i] = scaled
+            end
         end
     end
     @inbounds for (blk, b) in enumerate(s.blocks)
@@ -683,10 +838,15 @@ function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) whe
                 end
             end
             piv = a[at(k, k)]
-            _singular_pivot(piv) && return CellBlockLU(s, a, perm, rs, false)
+            _singular_pivot(piv) && return _factor_with_retry(CellBlockLU(s, a, perm, rs, false, original), perm)
             pinv = inv(piv)
             for i in (k + 1):n
-                a[at(i, k)] = a[at(i, k)] * pinv
+                entry = a[at(i, k)]
+                multiple = _lu_multiple(entry, piv, pinv)
+                if original !== nothing && _lost_factor_multiple(entry, multiple)
+                    return _factor_with_retry(CellBlockLU(s, a, perm, rs, false, original), perm)
+                end
+                a[at(i, k)] = multiple
             end
             for j in (k + 1):n
                 akj = a[at(k, j)]
@@ -696,20 +856,19 @@ function lu_factor!(W::CellBlockJacobian{T}, pivot::Bool, perm::Vector{Int}) whe
             end
         end
     end
-    return CellBlockLU(s, a, perm, rs, true)
+    return _factor_with_retry(CellBlockLU(s, a, perm, rs, true, original), perm)
 end
 
-function lu_solve(F::CellBlockLU, b::AbstractVector)
+function _solve_scaled(F::CellBlockLU, b::AbstractVector)
     T = promote_type(eltype(F.F), eltype(b))
-    return lu_solve!(F, copyto!(Vector{T}(undef, length(b)), b))
+    x = copyto!(Vector{T}(undef, length(b)), b)
+    return x, _solve_scaled!(F, x)
 end
 
 """`W⁻¹ x` in place: `dense_lu`'s solve on each block's entries of `x`."""
-function lu_solve!(F::CellBlockLU, x::AbstractVector)
+function _solve_scaled!(F::CellBlockLU, x::AbstractVector)
     s, a = F.s, F.F
-    for d in eachindex(F.rs)
-        x[d] = x[d] * F.rs[d]
-    end
+    exact = _scale_rows!(x, F.rs)
     @inbounds for (blk, b) in enumerate(s.blocks)
         n, o, p0 = length(b), s.offset[blk], s.start[blk]
         at(i, j) = o + (j - 1) * n + i
@@ -727,22 +886,26 @@ function lu_solve!(F::CellBlockLU, x::AbstractVector)
             end
         end
     end
-    return x
+    return exact
 end
 
-function lu_solve_transpose(F::CellBlockLU, b::AbstractVector)
+function _solve_transpose_scaled(F::CellBlockLU, b::AbstractVector)
     T = promote_type(eltype(F.F), eltype(b))
-    return lu_solve_transpose!(F, copyto!(Vector{T}(undef, length(b)), b))
+    x = copyto!(Vector{T}(undef, length(b)), b)
+    return x, _solve_transpose_scaled!(F, x)
 end
 
 """`W⁻ᵀ x` in place: `dense_lu`'s transposed solve on each block's entries of `x`."""
-function lu_solve_transpose!(F::CellBlockLU, x::AbstractVector)
+function _solve_transpose_scaled!(F::CellBlockLU, x::AbstractVector)
+    exact = F.original === nothing || all(_normal_or_zero, x)
     s, a = F.s, F.F
     @inbounds for (blk, b) in enumerate(s.blocks)
         n, o, p0 = length(b), s.offset[blk], s.start[blk]
         at(i, j) = o + (j - 1) * n + i
         for j in 1:n
-            x[b[j]] = x[b[j]] / a[at(j, j)]
+            quotient = x[b[j]] / a[at(j, j)]
+            exact &= !_lost_division(x[b[j]], quotient)
+            x[b[j]] = quotient
             for i in (j + 1):n
                 x[b[i]] = x[b[i]] - a[at(j, i)] * x[b[j]]
             end
@@ -755,8 +918,16 @@ function lu_solve_transpose!(F::CellBlockLU, x::AbstractVector)
             p != k && ((x[b[k]], x[b[p]]) = (x[b[p]], x[b[k]]))
         end
     end
-    return _scale_rows!(x, F.rs)
+    return _scale_rows!(x, F.rs; transpose = true) & exact
 end
+
+const DirectLU = Union{DenseLU, BlockLU, BandedLU, CellBlockLU}
+lu_solve(F::DirectLU, b::AbstractVector) = _solve_with_retry(_solve_scaled, F, b)
+lu_solve_transpose(F::DirectLU, b::AbstractVector) = _solve_with_retry(_solve_transpose_scaled, F, b)
+lu_solve!(F::Union{BlockLU, CellBlockLU}, x::AbstractVector; scratch = nothing) =
+    _solve_with_retry!(_solve_scaled!, F, x, scratch)
+lu_solve_transpose!(F::CellBlockLU, x::AbstractVector) =
+    _solve_with_retry!(_solve_transpose_scaled!, F, x, nothing)
 
 issuccess_lu(F::Union{DenseLU, BlockLU, BandedLU, CellBlockLU}) = F.ok
 

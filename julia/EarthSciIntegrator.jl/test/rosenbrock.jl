@@ -169,6 +169,49 @@ using LinearAlgebra: I
         @test E._row_scale(Float64, (exp2(1023), 5.0e-324)) == 1.0
     end
 
+    @testset "equilibration retries when factors or substitutions leave range" begin
+        E = EarthSciIntegrator
+        function check(A, b, expected; transpose = false)
+            cols = E.ColumnStructure(1, 2, 1, 1, 1, 1)
+            cells = E.cell_block_layout(2, [[1, 2]])
+            structures = (
+                (DenseJacobian{Float64}(2), true),
+                (BlockJacobian{Float64}(1, 2), true),
+                (BlockJacobian{Float64}(1, 2), false),
+                (E.CellBlockJacobian{Float64}(cells), true),
+                (E.BandedJacobian{Float64}(cols), true),
+                (E.SparseBlockJacobian{Float64}(E.BlockDiagonalStructure(1, 2), 2), true),
+            )
+            for (W, pivot) in structures
+                for j in 1:2, i in 1:2
+                    E.addentry!(W, i, j, A[i, j])
+                end
+                F = lu_factor(W isa DenseJacobian ? W.A : W, pivot)
+                @test issuccess_lu(F)
+                x = transpose ? lu_solve_transpose(F, b) : lu_solve(F, b)
+                @test all(isapprox.(x, expected; rtol = 1.0e-15))
+            end
+        end
+        p(e) = ldexp(1.0, e)
+        tiny = nextfloat(0.0)
+        m = p(1022)
+        check([m (1 - p(-53)); m 1.0], [m, m], [1.0, 0.0])
+        check([2.0 tiny; floatmin(Float64) 1.0], [p(100), 0.0], [p(99), -p(-923)])
+        a = 1.5 * p(-1023)
+        check([a 0.0; 0.0 1.0], [2.0, 0.0], [2 / a, 0.0])
+        check([1.0 p(1000); 0.0 1.0], [p(-100), 0.0], [p(-100), 0.0])
+        check([p(1023) 1.0; p(1023) 2.0], [0.0, 4.0], [-4.0, 4.0]; transpose = true)
+        a = 1.5 * p(-1000)
+        check([a a; a -a], [0.0, tiny], [p(-74) / 3, -p(-74) / 3]; transpose = true)
+        min = floatmin(Float64)
+        check([1.5 1.5; a -a], [min, min + tiny], [min / 1.5, -p(-74) / 3]; transpose = true)
+        d(x, dx = 0.0) = ForwardDiff.Dual{Nothing}(x, dx)
+        W = [d(p(1000)) d(0.0, p(-100)); d(0.0) d(1.0)]
+        F = lu_factor(W, true)
+        @test issuccess_lu(F)
+        @test ForwardDiff.partials(lu_solve(F, [d(0.0), d(p(100))])[1], 1) == -p(-1000)
+    end
+
     @testset "block LU over the lane-innermost layout" begin
         nc, n = 5, 3
         B = BlockJacobian{Float64}(nc, n, randn(rng, n * n * nc))
