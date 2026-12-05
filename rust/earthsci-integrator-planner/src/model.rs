@@ -809,7 +809,7 @@ fn undeclared_axes(flat: &FlattenedSystem) -> Result<BTreeMap<String, Vec<String
     if flat.observed_variables.values().all(|v| v.shape.is_some()) {
         return Ok(BTreeMap::new());
     }
-    let sv = earthsci_astdiff::sysview_flat(flat)
+    let sv = crate::astdiff::sysview(flat)
         .map_err(|e| PlanError::Internal(format!("sysview_flat: {}", e.0)))?;
     let ctx = earthsci_astdiff::ctx_of(&sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
