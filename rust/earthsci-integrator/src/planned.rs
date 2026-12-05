@@ -768,9 +768,8 @@ pub struct PlannedOperator {
     linear_in_u: bool,
     /// Canonical DOFs written, ascending.
     pub(crate) writes: Vec<usize>,
-    /// Program-layout offset of each written DOF in the right-hand-side
-    /// document, beside its canonical DOF.
-    rhs_writes: Vec<(usize, usize)>,
+    /// Contiguous written fields as (canonical start, program offset, length).
+    rhs_writes: Vec<(usize, usize, usize)>,
     pub(crate) rhs: Document,
     /// `None` for an operator the schedule runs only frozen (D151): it
     /// provides `rhs` only.
@@ -1334,15 +1333,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
         let done = self.rhs_doc(p).eval(u, p, t, |du| {
-            for &(dof, off) in &self.rhs_writes {
-                out[dof] += T::from_f64(du[off]);
+            for &(start, off, len) in &self.rhs_writes {
+                for (dst, &value) in out[start..start + len].iter_mut().zip(&du[off..off + len]) {
+                    *dst += T::from_f64(value);
+                }
             }
         });
         if let Err(e) = done {
             // NaN, which the leaf's step rejects.
             self.record("right-hand-side", e);
-            for &(dof, _) in &self.rhs_writes {
-                out[dof] = T::from_f64(f64::NAN);
+            for &(start, _, len) in &self.rhs_writes {
+                out[start..start + len].fill(T::from_f64(f64::NAN));
             }
         }
     }
@@ -2451,7 +2452,7 @@ fn load_plan_from<T: Scalar>(
                         ));
                     }
                     ptargets.push((k, i));
-                    tdofs.push(Vec::new());
+                    tdofs.push(0..0);
                     continue;
                 }
                 let r = m
@@ -2469,7 +2470,7 @@ fn load_plan_from<T: Scalar>(
                         ),
                     ));
                 }
-                tdofs.push(r.collect());
+                tdofs.push(r);
             }
             maps.push(Arc::new(PlannedMap {
                 name: o.clone(),
@@ -2843,7 +2844,7 @@ struct PlannedMap {
     frozen: PlannedFrozen,
     /// Per target, in the plan's order, its state DOFs (empty for a
     /// parameter target).
-    targets: Vec<Vec<usize>>,
+    targets: Vec<std::ops::Range<usize>>,
     /// The parameter targets (D146): `(target position, parameter index)`.
     params: Vec<(usize, usize)>,
 }
@@ -2853,7 +2854,7 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
         &self.name
     }
     fn writes(&self) -> Vec<usize> {
-        let mut w: Vec<usize> = self.targets.iter().flatten().copied().collect();
+        let mut w: Vec<usize> = self.targets.iter().cloned().flatten().collect();
         w.sort_unstable();
         w
     }
@@ -2885,16 +2886,16 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
         match self.frozen.values(&uf, p, t) {
             Ok(vals) => {
                 for (ds, v) in self.targets.iter().zip(vals) {
-                    for (&d, x) in ds.iter().zip(v) {
-                        out[d] = T::from_f64(x);
+                    for (dst, x) in out[ds.clone()].iter_mut().zip(v) {
+                        *dst = T::from_f64(x);
                     }
                 }
             }
             // A failed evaluation makes the targets non-finite, which the
             // next step refuses.
             Err(_) => {
-                for &d in self.targets.iter().flatten() {
-                    out[d] = T::from_f64(f64::NAN);
+                for ds in &self.targets {
+                    out[ds.clone()].fill(T::from_f64(f64::NAN));
                 }
             }
         }
@@ -3335,11 +3336,14 @@ fn build_operator(
             .dofs_of(w)
             .ok_or_else(|| bad(format!("writes {w}, which is not a state")))?;
         let (off, _) = rhs.prog.block_range(w).expect("every state is a block");
-        rhs_writes.extend(r.clone().map(|j| (j, off + j - r.start)));
+        rhs_writes.push((r.start, off, r.len()));
     }
     rhs_writes.sort_unstable();
     rhs_writes.dedup();
-    let writes: Vec<usize> = rhs_writes.iter().map(|&(j, _)| j).collect();
+    let writes: Vec<usize> = rhs_writes
+        .iter()
+        .flat_map(|&(start, _, len)| start..start + len)
+        .collect();
 
     // The reads come from the structural bands, including when the schedule
     // evaluates only the RHS and the planner omits the derivative program.
