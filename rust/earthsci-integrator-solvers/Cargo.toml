@@ -10,3 +10,7 @@ repository.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bench]]
+name = "column_scatter"
+harness = false
