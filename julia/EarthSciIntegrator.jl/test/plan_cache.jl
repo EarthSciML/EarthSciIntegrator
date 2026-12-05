@@ -1,4 +1,4 @@
-# The plan cache (spec/plan.md §11, D194): a hit writes the files a plan
+# The plan cache (spec/plan.md §11, D195): a hit writes the files a plan
 # writes, any change to an input misses, a damaged entry is replaced, and the
 # scan follows every ref.
 

@@ -1,4 +1,4 @@
-//! The plan cache (spec/plan.md §11, D194): a planned run config's plan
+//! The plan cache (spec/plan.md §11, D195): a planned run config's plan
 //! directory, kept under a key that hashes every input the plan depends on,
 //! so planning the same inputs again writes the stored files instead of
 //! planning.

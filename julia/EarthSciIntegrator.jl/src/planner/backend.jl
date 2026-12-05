@@ -852,7 +852,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator; frozen_only::
     # are laid out once here, and the class and the plan both read them. An
     # operator the schedule runs only frozen has no Jacobian to factor, so
     # its cells are never laid out: its class is read without the cell axes
-    # (D151, D194).
+    # (D151, D195).
     cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
     blocks = nothing
     if !frozen_only && cax !== nothing && !(cls in (:empty, :block_diagonal))

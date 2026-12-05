@@ -1,4 +1,4 @@
-# The plan cache (spec/plan.md §11, D194): a planned run config's plan
+# The plan cache (spec/plan.md §11, D195): a planned run config's plan
 # directory, kept under a key that hashes every input the plan depends on, so
 # planning the same inputs again writes the stored files instead of planning.
 # The Rust planner's `cache.rs` has the same manifest, key and layout.
@@ -305,7 +305,7 @@ end
 
 Plan the run config at `config_path` and write its plan directory `dir`, as
 [`plan`](@ref) then [`write_plan`](@ref) do, through the plan cache in the
-directory `cache` (spec/plan.md §11, D194; `nothing` for none): when the
+directory `cache` (spec/plan.md §11, D195; `nothing` for none): when the
 cache holds an entry for these inputs, its files are written instead of
 planning; otherwise the plan is planned, written and stored. The files
 written are the same either way. Returns `:off` (no cache), `:hit`, `:miss`

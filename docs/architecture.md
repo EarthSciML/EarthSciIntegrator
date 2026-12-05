@@ -138,7 +138,7 @@ The planner and the runtime are separate on purpose:
 
 The same `.esm`, run config and planner spec version must produce byte-identical `plan.json` and derived documents in Julia and Rust. These are golden-gated, like EarthSciASTDiff's byte-identical goldens.
 
-The same determinism within one planner is what the plan cache relies on (spec/plan.md §11, D194): a plan directory kept under a key that hashes the run config, every model document its refs reach, the caller's options and the planner's build is written again when the key comes back, instead of planning. The cache lives where the caller says (`ESI_PLAN_CACHE` or the planners' `cache` option), and entries are immutable and renamed into place, so Slurm jobs can share one.
+The same determinism within one planner is what the plan cache relies on (spec/plan.md §11, D195): a plan directory kept under a key that hashes the run config, every model document its refs reach, the caller's options and the planner's build is written again when the key comes back, instead of planning. The cache lives where the caller says (`ESI_PLAN_CACHE` or the planners' `cache` option), and entries are immutable and renamed into place, so Slurm jobs can share one.
 
 ### 3.4 Picard is a frozen-observed Jacobian
 

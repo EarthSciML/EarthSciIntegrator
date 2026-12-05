@@ -96,7 +96,7 @@ fn reads_t(names: impl IntoIterator<Item = String>) -> bool {
 /// [`ModelInfo::state_dependent`], computed once per model. `frozen_only`:
 /// the schedule runs the operator only frozen (D151), so nothing factors
 /// its Jacobian; its `class` is read without the cell axes and it has no
-/// `block` (§5.4, D194).
+/// `block` (§5.4, D195).
 #[allow(clippy::too_many_arguments)]
 pub fn structure(
     info: &ModelInfo,
@@ -307,7 +307,7 @@ fn structure_from(
     // factorization plan read them (§5.4).
     let base = earthsci_astdiff::detect_structure(&bands, &ctx);
     let custom_blocks = match cell_axes {
-        // D194: an operator run only frozen has no Jacobian to factor, so
+        // D195: an operator run only frozen has no Jacobian to factor, so
         // its cells are never laid out.
         _ if frozen_only => None,
         Some(axes) if !matches!(base, "empty" | "block_diagonal") => {

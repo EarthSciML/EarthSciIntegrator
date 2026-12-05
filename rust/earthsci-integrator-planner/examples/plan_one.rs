@@ -7,7 +7,7 @@
 //!
 //! `--validate full` adds the numerical check of the bands (spec/plan.md
 //! §8.1, D188). `--cache <dir>` plans through the plan cache in `<dir>`
-//! (spec/plan.md §11, D194); without it the cache is `ESI_PLAN_CACHE`'s
+//! (spec/plan.md §11, D195); without it the cache is `ESI_PLAN_CACHE`'s
 //! directory, when that is set and not empty.
 
 use earthsci_integrator_planner::astdiff::AstDiffBands;

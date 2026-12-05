@@ -39,7 +39,7 @@ pub struct Options {
     /// Which of pass 8's checks run (spec/plan.md §8.1, D188).
     pub validate: Validate,
     /// The plan cache's directory for [`plan_into`] (spec/plan.md §11,
-    /// D194); `None` takes it from the environment variable
+    /// D195); `None` takes it from the environment variable
     /// `ESI_PLAN_CACHE`, and there is no cache when the one that applies is
     /// empty or unset.
     pub cache: Option<std::path::PathBuf>,
@@ -470,7 +470,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
 
 /// Plans the run config at `path` and writes its plan directory `out`, as
 /// [`plan`] then [`Planned::write`] do, through the plan cache (spec/plan.md
-/// §11, D194): when the cache holds an entry for these inputs, its files are
+/// §11, D195): when the cache holds an entry for these inputs, its files are
 /// written instead of planning; otherwise the plan is planned, written and
 /// stored. The files written are the same either way.
 #[cfg(not(target_arch = "wasm32"))]
