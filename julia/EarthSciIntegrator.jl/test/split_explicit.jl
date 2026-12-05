@@ -273,7 +273,7 @@ end
             run, _ = build_plan_run(out)
             forward!(run)
             @test run.retcode == "Success"
-            @test run.u ≈ reference(θ; frozen_first = true) rtol = 2e-12
+            @test run.u ≈ reference(θ; frozen_first = true) rtol = 2.0e-12
             @test replay(run)[1] == run.u
         end
 
