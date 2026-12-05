@@ -373,3 +373,33 @@ fn subcycle_expression_limit_after_solve() {
         assert!((x[i] - (1.0 - zi)).abs() < 1e-12, "cell {i}: {}", x[i]);
     }
 }
+
+/// A leaf's `freeze` (D189) on toy_freeze_relax (spec/toy-problems.md §1.15):
+/// with the effective Henry's constant frozen, each linearized BackwardEuler
+/// step is backward Euler of the linear relaxation with heff at the step's
+/// start, in closed form (MOSAIC's ASTEM_semi_volatiles with one section);
+/// without it the linearized step differentiates through heff and differs.
+#[test]
+fn frozen_observed_is_backward_euler_of_the_frozen_relaxation() {
+    let (k, h0, c, h) = (0.5f64, 2.0f64, 0.3f64, 1.0f64);
+    let (mut a, mut g) = (1.0f64, 3.0f64);
+    for _ in 0..2 {
+        let x = 1.0 + h * k * h0 * (1.0 + c * a);
+        let t = a + g;
+        let g1 = (t - a / x) / (1.0 + h * k / x);
+        a = (a + h * k * g1) / x;
+        g = g1;
+    }
+    let (run, spec) = run_fixture("toy_freeze_relax", "frozen");
+    let dof = |n: &str| spec.problem.variables.iter().position(|v| v == n).unwrap();
+    let (ja, jg) = (dof("Box.a"), dof("Box.g"));
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 2.0);
+    assert!((x[ja] - a).abs() < 1e-14, "a {} {a}", x[ja]);
+    assert!((x[jg] - g).abs() < 1e-14, "g {} {g}", x[jg]);
+    let (run, _) = run_fixture("toy_freeze_relax", "unfrozen");
+    let x = &run.outputs.last().unwrap().1;
+    assert!((x[ja] - a).abs() > 1e-3, "without freeze: a {} {a}", x[ja]);
+    // Mass is conserved either way.
+    assert!((x[ja] + x[jg] - 4.0).abs() < 1e-13);
+}

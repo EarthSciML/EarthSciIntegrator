@@ -58,7 +58,9 @@ impl Owners {
 /// The held observeds of operator `op` in a node advancing `advanced`
 /// (§5.4.1): following the names its terms read through observed
 /// definitions, each observed owned by some operator and by none of
-/// `advanced` is held and not followed further. Code-point order.
+/// `advanced` is held and not followed further, and so is each observed of
+/// `frozen`, the node's `freeze` list (D189), whoever owns it. Code-point
+/// order.
 fn held_of(
     info: &ModelInfo,
     defs: &BTreeMap<String, Vec<&earthsci_ast::Expr>>,
@@ -66,6 +68,7 @@ fn held_of(
     op: &Operator,
     terms: &[Term],
     advanced: &BTreeSet<&str>,
+    frozen: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut held = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -81,6 +84,11 @@ fn held_of(
         let Some(ds) = defs.get(&n) else {
             continue;
         };
+        // D189: an observed the node's `freeze` names is held, whoever owns it.
+        if frozen.contains(&n) {
+            held.insert(n);
+            continue;
+        }
         let own = owners.of(&n);
         if !own.is_empty() && own.iter().all(|o| !advanced.contains(o)) {
             held.insert(n);
@@ -154,6 +162,19 @@ fn named_from(
         }
     }
     held
+}
+
+/// A `leaf` or `coupled` node's `freeze` list (D189), with each entry's
+/// pointer.
+fn leaf_freeze(n: &Node) -> Vec<(String, String)> {
+    let Some(list) = n.value.get("freeze").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let at = n.key_ptr("freeze");
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.as_str().map(|s| (s.to_string(), ptr(&at, i))))
+        .collect()
 }
 
 /// A `split_explicit` node's `hold` list (D176), with each entry's pointer.
@@ -286,6 +307,7 @@ pub(crate) fn held_input_policies(
             || !split_carry(n).is_empty()
             || !split_average(n).is_empty()
             || !split_step_start(n).is_empty()
+            || !leaf_freeze(n).is_empty()
     });
     if owners.pairs.is_empty() && !has_split_hold {
         return Ok(HeldInputs::default());
@@ -296,17 +318,38 @@ pub(crate) fn held_input_policies(
         match &n.kind {
             Kind::Leaf { ops: names, .. } => {
                 let advanced: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                // D189: the node's `freeze` entries are observeds, each read
+                // by some operator the node advances.
+                let freeze = leaf_freeze(n);
+                if let Some((o, at)) = freeze.iter().find(|(o, _)| !info.is_observed(o)) {
+                    return Err(refuse(
+                        codes::FREEZE_INVALID,
+                        at,
+                        format!("freeze names {o}, which is not an observed of the model; a leaf's freeze names observeds (spec/run-config.md §4.2, D189)"),
+                    ));
+                }
+                let frozen: BTreeSet<String> = freeze.iter().map(|(o, _)| o.clone()).collect();
+                let mut used = BTreeSet::new();
                 for name in names {
                     let Some(op) = ops.get(name) else { continue };
                     if op.is_algebraic() {
                         continue;
                     }
+                    let held = held_of(info, &defs, &owners, op, terms, &advanced, &frozen);
+                    used.extend(held.intersection(&frozen).cloned());
                     policies.push((
                         name,
                         HoldPolicy {
-                            held: held_of(info, &defs, &owners, op, terms, &advanced),
+                            held,
                             ..HoldPolicy::default()
                         },
+                    ));
+                }
+                if let Some((o, at)) = freeze.iter().find(|(o, _)| !used.contains(o)) {
+                    return Err(refuse(
+                        codes::FREEZE_INVALID,
+                        at,
+                        format!("freeze names {o}, which no operator of the node reads (spec/run-config.md §4.2, D189)"),
                     ));
                 }
             }

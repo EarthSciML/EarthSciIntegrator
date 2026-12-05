@@ -27,7 +27,8 @@ function held_inputs(ctx, root::SNode)
             push!(pairs, (String(name), String(c)))
         end
     end
-    isempty(pairs) && return Dict{String, Vector{String}}()
+    has_freeze = any(n -> is_leaflike(n) && !isempty(get(n.spec, "freeze", Any[])), allnodes(root))
+    isempty(pairs) && !has_freeze && return Dict{String, Vector{String}}()
     owners(o) = Set{String}(n for (n, c) in pairs if covers(c, component_of(o)))
     found = Dict{String, Tuple{Set{String}, String}}()
     order = String[]
@@ -35,6 +36,17 @@ function held_inputs(ctx, root::SNode)
         is_leaflike(n) || continue
         advanced = Set{String}(String.(leaf_ops(n)))
         ptr = n.auto ? "/schedule" : n.ptr
+        # D189: the node's `freeze` entries are observeds, each read by some
+        # operator the node advances; each is held, whoever owns it.
+        freeze = String.(get(n.spec, "freeze", Any[]))
+        for (i, o) in enumerate(freeze)
+            is_observed(m, o) || refuse(
+                "freeze_invalid", nptr(n, "freeze", i - 1),
+                "freeze names $o, which is not an observed of the model; a leaf's freeze names observeds (spec/run-config.md §4.2, D189)"
+            )
+        end
+        frozen = Set{String}(freeze)
+        used = Set{String}()
         for name in leaf_ops(n)
             op = get(ctx.ops, name, nothing)
             (op === nothing || is_algebraic(op)) && continue
@@ -47,6 +59,11 @@ function held_inputs(ctx, root::SNode)
                 push!(seen, x)
                 defs = get(m.observed_rhs, x, nothing)
                 defs === nothing && continue
+                if x in frozen
+                    push!(h, x)
+                    push!(used, x)
+                    continue
+                end
                 own = owners(x)
                 if !isempty(own) && all(o -> !(o in advanced), own)
                     push!(h, x)
@@ -66,6 +83,12 @@ function held_inputs(ctx, root::SNode)
                 found[name] = (h, ptr)
                 push!(order, name)
             end
+        end
+        for (i, o) in enumerate(freeze)
+            o in used || refuse(
+                "freeze_invalid", nptr(n, "freeze", i - 1),
+                "freeze names $o, which no operator of the node reads (spec/run-config.md §4.2, D189)"
+            )
         end
     end
     # A held observed must not start a state: every document builds the

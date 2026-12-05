@@ -68,6 +68,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_subcycle_limit", "after"),
     ("toy_subcycle_limit", "before"),
     ("toy_subcycle_limit", "scalar"),
+    ("toy_freeze_relax", "frozen"),
+    ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("box_state_scale", "state_scale"),
