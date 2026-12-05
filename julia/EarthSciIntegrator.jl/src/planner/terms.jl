@@ -565,9 +565,9 @@ function map_operators(m::PlanModel, config::AbstractDict)
             ks = name_kind(m, src)
             ks === nothing && refuse("name_unresolved", at, "map source $src is not a name of the flattened model")
             ks === :observed || refuse("name_wrong_kind", at, "map source $src is a $ks, not an observed")
-            get(m.shapes, src, String[]) == get(m.shapes, tg, String[]) || refuse(
+            observed_shape(m, src) == get(m.shapes, tg, String[]) || refuse(
                 "map_shape_mismatch", at,
-                "map source $src has the shape $(get(m.shapes, src, String[])), its target $tg $(get(m.shapes, tg, String[]))"
+                "map source $src has the shape $(observed_shape(m, src)), its target $tg $(get(m.shapes, tg, String[]))"
             )
         end
         e = Dict{String, Any}(
