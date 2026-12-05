@@ -1541,14 +1541,12 @@ impl<T: Scalar> CellBlockLu<T> {
             let n = blk.len();
             let o = lay.offset[b];
             let m = &mut self.lu[o..o + n * n];
-            let mut amax = vec![RowRange::default(); n];
-            for j in 0..n {
-                for i in 0..n {
-                    amax[i].add(m[j * n + i]);
-                }
-            }
             for (i, &d) in blk.iter().enumerate() {
-                self.rs[d] = row_scale(amax[i]);
+                let mut range = RowRange::default();
+                for j in 0..n {
+                    range.add(m[j * n + i]);
+                }
+                self.rs[d] = row_scale(range);
             }
             for j in 0..n {
                 for (i, &d) in blk.iter().enumerate() {
