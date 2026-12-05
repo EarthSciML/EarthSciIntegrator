@@ -180,24 +180,29 @@ pub(crate) type HeldValues = Rc<[Vec<f64>]>;
 /// and, inside a `split_explicit` stage, each lagged operator's lagged
 /// values at the start of the last substep (D177).
 #[derive(Clone, Default)]
-pub(crate) struct StepHolds(
-    Rc<RefCell<HashMap<usize, HeldValues>>>,
-    Rc<RefCell<HashMap<usize, HeldValues>>>,
-    Rc<RefCell<HashMap<usize, (u64, ForcingSet)>>>,
-);
+pub(crate) struct StepHolds(Rc<RefCell<HeldBuffers>>);
+
+#[derive(Default)]
+struct HeldBuffers {
+    values: HashMap<usize, HeldValues>,
+    last: HashMap<usize, HeldValues>,
+    /// Per held operator, the base forcing epoch and its set with sampled
+    /// inputs. A native program's base set has a process-unique epoch.
+    sets: HashMap<usize, (u64, ForcingSet)>,
+}
 
 impl StepHolds {
     pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
-        self.0.borrow().get(&id).cloned()
+        self.0.borrow().values.get(&id).cloned()
     }
 
     /// The lagged values sampled at the start of the last substep (D177).
     pub(crate) fn last(&self, id: usize) -> Option<HeldValues> {
-        self.1.borrow().get(&id).cloned()
+        self.0.borrow().last.get(&id).cloned()
     }
 
     pub(crate) fn set_last(&self, id: usize, values: HeldValues) {
-        self.1.borrow_mut().insert(id, values);
+        self.0.borrow_mut().last.insert(id, values);
     }
 
     /// The native forcing set carrying these held values over this base
@@ -208,26 +213,26 @@ impl StepHolds {
         epoch: u64,
         fill: impl FnOnce() -> Result<ForcingSet, String>,
     ) -> Result<ForcingSet, String> {
-        let mut sets = self.2.borrow_mut();
-        if let Some((e, fs)) = sets.get(&id) {
+        let mut held = self.0.borrow_mut();
+        if let Some((e, fs)) = held.sets.get(&id) {
             if *e == epoch {
                 return Ok(fs.clone());
             }
         }
         let fs = fill()?;
-        sets.insert(id, (epoch, fs.clone()));
+        held.sets.insert(id, (epoch, fs.clone()));
         Ok(fs)
     }
 
     pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {
-        self.2.borrow_mut().remove(&id);
-        let mut holds = self.0.borrow_mut();
+        let mut held = self.0.borrow_mut();
+        held.sets.remove(&id);
         match values {
             Some(v) => {
-                holds.insert(id, v);
+                held.values.insert(id, v);
             }
             None => {
-                holds.remove(&id);
+                held.values.remove(&id);
             }
         }
     }

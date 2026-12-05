@@ -203,14 +203,26 @@ impl<'a> PlanDocs<'a> {
         held: &[String],
     ) -> Result<(RhsProgram, bool), String> {
         let mut doc = Arc::unwrap_or_clone(self.parse(rel)?);
-        let promoted = promote_held_arrays(&mut doc, held);
-        let (_, prog) = build_input(
+        if !promote_held_arrays(&mut doc, held) {
+            return self.build_json(&doc, rel, tspan).map(|(_, p)| (p, false));
+        }
+        if let Ok((_, prog)) = build_input(
             ProblemInput::Json(&doc),
             tspan,
-            promoted || self.src.array_inputs(),
+            true,
             self.src.base_path(rel),
-        )?;
-        Ok((prog, promoted))
+        ) {
+            if held.iter().all(|name| {
+                prog.forcing_slots()
+                    .iter()
+                    .any(|s| s.kind == SlotKind::ArrayParameter && &s.name == name)
+            }) {
+                return Ok((prog, true));
+            }
+        }
+        // An input unsupported as a slot still has its original state
+        // representation. Keep the original compiler's validation and errors.
+        self.build_program(rel, tspan).map(|(_, p)| (p, false))
     }
 
     /// Build a document whose program and forcing slots share its parse.
@@ -284,6 +296,9 @@ fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
             return false;
         };
         if var["type"] != "unknown" || var["default"].as_f64() != Some(0.0) {
+            return false;
+        }
+        if places.contains(&(model, field, i)) {
             return false;
         }
         places.push((model, field, i));
@@ -4100,6 +4115,123 @@ fn build_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_split_jacobian_array_epochs() {
+        use crate::forcing::StepHolds;
+        let a = json!({"type":"unknown","shape":["x"],"default":0.0});
+        let zero = json!({"op":"makearray","args":[],"regions":[[[1,2]]],"values":[0.0]});
+        let dt = |name| json!({"op":"D","wrt":"t","args":[name]});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":expr});
+        let doc = json!({
+            "esm":"1.1.0","metadata":{"name":"split-jacobian"},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{"M":{
+                "variables":{"h":a,"u":a,"j":a,"v":a,
+                    "k":{"type":"parameter","default":1.0},
+                    "scale":{"type":"parameter","shape":["x"],"default":1.0}},
+                "equations":[
+                    {"lhs":dt("M.h"),"rhs":zero},{"lhs":dt("M.u"),"rhs":zero},
+                    {"lhs":dt("M.j"),"rhs":faq(json!({"op":"*","args":[ix("h"),ix("scale"),"k"]}))},
+                    {"lhs":dt("M.v"),"rhs":faq(json!({"op":"+","args":[ix("u"),ix("h"),"t"]}))}
+                ]}}
+        });
+        let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true));
+        let names = vec!["M.h".to_owned()];
+        let (array, promoted) = files
+            .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
+            .unwrap();
+        assert!(promoted);
+        let dofs = Dofs::from_shapes([("M.u".to_owned(), vec![2])]);
+        let params = vec!["M.k".into(), "M.scale[1]".into(), "M.scale[2]".into()];
+        let make_doc = |prog| {
+            Document::new(
+                prog,
+                &dofs,
+                &params,
+                &BTreeMap::new(),
+                Arc::new(ForcingTimeline::empty(0.0)),
+            )
+            .unwrap()
+        };
+        let mut j = make_doc(array);
+        let original = files.build_program("jac.esm", (0.0, 4.0)).unwrap().1;
+        let mut reference = make_doc(original.clone());
+        let init = vec![vec![3.0, 5.0]];
+        let h = Arc::new(HeldState {
+            names,
+            values: make_doc(original),
+            slots: vec![(0, 2)],
+            initial: init.clone(),
+            lag: None,
+            averaged: None,
+            step_start: None,
+        });
+        let slot = j
+            .prog
+            .program()
+            .forcing_slots()
+            .iter()
+            .position(|s| s.name == "M.h")
+            .unwrap();
+        j.held = Some((h.clone(), HeldBinding::Array(vec![slot])));
+        reference.held = Some((
+            h.clone(),
+            HeldBinding::State(h.offsets_in(&reference.prog).unwrap()),
+        ));
+        let id = Arc::as_ptr(&h) as usize;
+        fn values<T: Scalar>(doc: &Document, u: &[T], p: &[f64], t: f64) -> [f64; 4] {
+            let (s, _) = doc.prog.block_range("M.j").unwrap();
+            let (d, _) = doc.prog.block_range("M.v").unwrap();
+            doc.eval(u, p, t, |v| [v[s], v[s + 1], v[d], v[d + 1]])
+                .unwrap()
+        }
+        let check = |u: [f64; 2], p: [f64; 3], t: f64, held: [f64; 2]| {
+            let want = [
+                held[0] * p[1] * p[0],
+                held[1] * p[2] * p[0],
+                u[0] + held[0] + t,
+                u[1] + held[1] + t,
+            ];
+            let f32_state = u.map(|v| v as f32);
+            for doc in [&j, &reference] {
+                assert_eq!(values(doc, &u, &p, t), want);
+                assert_eq!(values(doc, &f32_state, &p, t), want);
+            }
+        };
+        let p = [2., 4., 6.];
+        let u = [1., 2.];
+        check(u, p, 0., [3., 5.]); // Before the first stage.
+        let holds = StepHolds::default();
+        let _scope = StepScope::enter(None, Some(&holds));
+        holds.set(id, Some(init.into()));
+        check(u, p, 0., [3., 5.]);
+        check([9., 7.], p, 1., [3., 5.]); // Same stage, new implicit iterate and time.
+        check(u, [7., 4., 6.], 1., [3., 5.]); // Scalar parameter refresh.
+        check(u, [7., 2., 8.], 1., [3., 5.]); // Array parameter refresh.
+        holds.set(id, Some(vec![vec![8., 3.]].into()));
+        check(u, [7., 2., 8.], 1., [8., 3.]); // Resample at the same time.
+        {
+            let retry = StepHolds::default();
+            let _retry = StepScope::enter(None, Some(&retry));
+            retry.set(id, Some(vec![vec![9., 4.]].into()));
+            check(u, [7., 2., 8.], 1., [9., 4.]);
+        }
+        check(u, [7., 2., 8.], 1., [8., 3.]); // Resume the parent scope.
+        std::thread::scope(|threads| {
+            for v in [3., 9.] {
+                let check = &check;
+                threads.spawn(move || {
+                    let stage = StepHolds::default();
+                    let _scope = StepScope::enter(None, Some(&stage));
+                    stage.set(id, Some(vec![vec![v, 2.]].into()));
+                    check(u, p, 0., [v, 2.]);
+                });
+            }
+        });
+    }
 
     #[test]
     fn schedule_operators_in_tree_order() {
