@@ -12,6 +12,71 @@ import EarthSciAST, EarthSciASTDiff
 
 @isdefined(REPO) || include("paths.jl")
 
+function with_observed_shape_variant(f, edit, fixture, case)
+    source = joinpath(PFIX, fixture)
+    config = JSON.parsefile(joinpath(source, "$case.run.json"))
+    model = JSON.parsefile(normpath(joinpath(source, config["model"])))
+    edit(model, config)
+    return mktempdir() do dir
+        config["model"] = "model.esm"
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "run.json")
+        write(path, JSON.json(config))
+        f(path, dir)
+    end
+end
+
+@testset "observed shapes inferred from their definitions" begin
+    function broadcast_coefficient(model, config)
+        eq = only(e for e in model["models"]["Mtc"]["equations"] if e["lhs"] == "kg")
+        eq["rhs"]["op"] = "broadcast"
+        eq["rhs"]["fn"] = "*"
+        config["operators"]["map_kg"] = Dict("map" => Dict("Host.a" => "Mtc.kg"))
+        push!(config["schedule"]["sequence"], Dict("map" => "map_kg"))
+        return nothing
+    end
+    with_observed_shape_variant(broadcast_coefficient, "held_lifted_observed", "split") do path, dir
+        write_plan(EarthSciIntegrator.plan(path), dir)
+        rhs = JSON.parsefile(joinpath(dir, "derived", "transfer.rhs.esm"))
+        @test rhs["models"]["Mtc"]["variables"]["kg"]["shape"] == ["x", "y"]
+        for name in ("transfer.held.esm", "map_kg.map.esm")
+            doc = JSON.parsefile(joinpath(dir, "derived", name))
+            @test doc["models"]["FrozenEval"]["variables"]["frozen_1"]["shape"] == ["x", "y"]
+        end
+    end
+
+    remove_nu_shape(model, _) = delete!(model["models"]["Picard"]["variables"]["nu"], "shape")
+    with_observed_shape_variant(remove_nu_shape, "toy_picard_roots", "l1_by_face") do path, dir
+        write_plan(EarthSciIntegrator.plan(path), dir)
+        p = JSON.parsefile(joinpath(dir, "plan.json"))
+        @test p["schedule"]["method"]["converged"]["norm"] == Dict("l1_by" => "face", "stride" => 2, "count" => 2)
+    end
+
+    function use_cell_measure(model, config)
+        salt = model["models"]["Salt"]
+        salt["variables"]["cell_measure"] = Dict("type" => "unknown")
+        push!(
+            salt["equations"], Dict(
+                "lhs" => "cell_measure", "rhs" => Dict(
+                    "op" => "faq", "args" => [], "output_idx" => ["i"],
+                    "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => 1.0
+                )
+            )
+        )
+        config["schedule"]["method"]["relax"]["measure"]["Salt.E"] = "Salt.cell_measure"
+        return nothing
+    end
+    with_observed_shape_variant(use_cell_measure, "box_relax_group", "grouped") do path, _
+        err = try
+            EarthSciIntegrator.plan(path)
+            nothing
+        catch e
+            e
+        end
+        @test err isa PlannerRefusal && (err.code, err.at) == ("solve_relax_invalid", "/schedule/method/relax/measure/Salt.E")
+    end
+end
+
 """
 Whether plan files validate against spec/schemas/plan.schema.json, by
 Python's jsonschema (which resolves its reference into the run-config
@@ -83,6 +148,9 @@ function golden_bandvalues_mismatch(d, o, want)
                 F[n][i] = Float64(s["forcing"][e])
             end
         end
+        # §5.4.1: a held operator's held states take their values at this
+        # sample, as the planner set them when it wrote the golden.
+        EarthSciIntegrator.hold!(b, ctx, ctx.ops[o], u, Float64(s["t"]), F)
         JB = EarthSciIntegrator.band_jacobian(B, b.ops[o].points, u, Float64(s["t"]), F)
         G = Dict((L.names[r], L.names[c]) => v for ((r, c), v) in JB)
         W = Dict{Tuple{String, String}, Float64}()

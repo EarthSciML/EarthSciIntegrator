@@ -107,7 +107,7 @@ function rhs_sum_check(m::PlanModel, docs::AbstractVector; expanded = nothing, i
         for eq in d.equations
             x = differentiated_variable(eq.lhs)
             if x !== nothing && x in held_o
-                z = canonical_expr(EarthSciAST.expression_from_json(wire_form(zero_rhs(m, x))))
+                z = canonical_expr(EarthSciAST.expression_from_json(wire_form(frozen_zero(m, x))))
                 (canonical_expr(eq.rhs) == z && !(x in seen)) ||
                     fail("operator $o's right-hand-side document gives its held observed $x an equation other than the one zero right-hand side")
                 push!(seen, x)
