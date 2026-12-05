@@ -167,15 +167,16 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         m = doc["models"]["Decay"]
         # Keep the leaf independent of both data-fed parameters. The map
         # replaces z at each step start; its leaf tendency is zero.
+        m["variables"]["dtrec"] = Dict("type" => "parameter", "units" => "s", "default" => 3600.0)
         m["equations"][1]["rhs"]["values"][1]["expr"] =
-            Dict("op" => "*", "args" => [-1.0e-4, Dict("op" => "index", "args" => ["Decay.u", "i"])])
+            Dict("op" => "/", "args" => [Dict("op" => "-", "args" => [Dict("op" => "index", "args" => ["Decay.u", "i"])]), "Decay.dtrec"])
         m["variables"]["from_file"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
         m["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"], "default" => 0.0)
-        push!(m["equations"], Dict("lhs" => "from_file", "rhs" => "Decay.F_k"))
+        push!(m["equations"], Dict("lhs" => "from_file", "rhs" => Dict("op" => "*", "args" => ["Decay.F_k", "Decay.dtrec"])))
         push!(
             m["equations"], Dict(
                 "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
-                "rhs" => Dict("op" => "*", "args" => [0.0, "Decay.z"])
+                "rhs" => Dict("op" => "/", "args" => [Dict("op" => "*", "args" => [0.0, "Decay.z"]), "Decay.dtrec"])
             )
         )
         rc = decay_config(write_toy("data_map_source.esm", doc))
@@ -190,7 +191,7 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test run.retcode == "Success"
         @test run.bounds == [79200.0; saveat]
         z = EarthSciIntegrator.layout_dofs(pp, ["Decay.z"])
-        @test run.u[z] == [1.0e-4 * (1 + i / 2 + 1 / 4) for i in 0:2]
+        @test run.u[z] == [(1.0e-4 * (1 + i / 2 + 1 / 4)) * 3600 for i in 0:2]
         @test first(EarthSciIntegrator.replay(run)) == run.u
         empty!(rc["step"]["hit"])
         err = try
