@@ -389,6 +389,70 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, Vec<usize>)>,
+    /// Its evaluations at cells, by cell sets, built on first use inside a
+    /// [`CellScope`] (D196); `None` for sets it has no cell program over.
+    at_cells: ScopePrograms,
+}
+
+/// A [`CellScope`]'s sets and its cells' 1-based indices on them (`[D, n]`,
+/// column-major).
+type Scope = (Arc<[String]>, Arc<[i32]>);
+
+/// A document's evaluations at cells, by cell sets; `None` for sets it has
+/// no cell program over.
+type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
+
+/// A document's evaluation at the cells of some sets (EarthSciAST's
+/// `cell_program`), with the buffers of its callers.
+pub(crate) struct ScopeCells {
+    cp: CellProgram,
+    pool: Mutex<Vec<CellScratch>>,
+}
+
+/// How many cells one batch of an evaluation inside a [`CellScope`] holds:
+/// a scope lists one group's cells.
+const SCOPE_CELL_CAPACITY: usize = 1;
+
+thread_local! {
+    /// The cells of the innermost [`CellScope`] on this thread: the sets and
+    /// the cells' 1-based indices on them (`[D, n]`, column-major).
+    static CELL_SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+}
+
+/// While alive, the plan documents this thread evaluates are evaluated
+/// only at the listed cells of the sets (spec/methods.md §18.5, D196),
+/// each value there the whole-domain one bit for bit; elsewhere their
+/// results are unspecified. A document with no cell program over the sets
+/// (a rule reading another cell along a set, a state without a set, a
+/// shifted document) is evaluated over the whole domain as it is outside a
+/// scope. A subcycle with `group` enters one per group, so the callers read
+/// only the group's elements.
+pub struct CellScope {
+    prev: Option<Scope>,
+}
+
+impl CellScope {
+    /// Enters the scope of the cells `cells` (`[D, n]`, 1-based,
+    /// column-major) of the sets `sets`; an empty `sets` leaves the
+    /// documents evaluated over the whole domain.
+    pub fn enter(sets: Arc<[String]>, cells: Arc<[i32]>) -> CellScope {
+        let next = (!sets.is_empty()).then_some((sets, cells));
+        CellScope {
+            prev: CELL_SCOPE.with(|c| std::mem::replace(&mut *c.borrow_mut(), next)),
+        }
+    }
+}
+
+impl Drop for CellScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CELL_SCOPE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The current scope's sets and cells, if any.
+fn cell_scope() -> Option<Scope> {
+    CELL_SCOPE.with(|c| c.borrow().clone())
 }
 
 /// A held operator's held inputs (spec/plan.md §5.4.1, §6.9, D165): its
@@ -659,7 +723,55 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            at_cells: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The evaluation at cells of the current [`CellScope`]'s sets, when
+    /// there is a scope and this document has a cell program over them.
+    fn scope_cells(&self) -> Option<(Arc<ScopeCells>, Arc<[i32]>)> {
+        if self.remap.is_some() || !self.shifts.is_empty() {
+            return None;
+        }
+        let (sets, cells) = cell_scope()?;
+        let mut built = self.at_cells.lock().expect("cell programs");
+        if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
+            return c.clone().map(|c| (c, cells));
+        }
+        let c = self
+            .prog
+            .cell_program(&sets, SCOPE_CELL_CAPACITY)
+            .map(|cp| {
+                Arc::new(ScopeCells {
+                    cp,
+                    pool: Mutex::new(Vec::new()),
+                })
+            });
+        built.push((sets.to_vec(), c.clone()));
+        c.map(|c| (c, cells))
+    }
+
+    /// Evaluates the program at the scope's cells with the states `extra`
+    /// set (see [`Program::eval_cells_with_extra`]).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_scoped<T: Scalar, R>(
+        &self,
+        sc: &ScopeCells,
+        cells: &[i32],
+        u: &[T],
+        pv: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let popped = sc.pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        let r =
+            self.prog
+                .eval_cells_with_extra(&mut s, |j| u[j].to_f64(), pv, t, fs, extra, cells, g);
+        sc.pool.lock().expect("cell pool").push(s);
+        r
     }
 
     /// Evaluates the document's right-hand side at the canonical state `u`
@@ -723,11 +835,17 @@ impl Document {
                 .zip(vals)
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
+            if let Some((sc, cells)) = self.scope_cells() {
+                return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
+            }
             return self
                 .prog
                 .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
+            if let Some((sc, cells)) = self.scope_cells() {
+                return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
+            }
             return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &fs, g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
@@ -1067,7 +1185,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             if hi == lo {
                 continue;
             }
-            if hi - lo != len || shape.len() != ext.len() {
+            if shape.len() != ext.len() {
                 return None;
             }
             let mut dims = Vec::with_capacity(ext.len());
@@ -1112,8 +1230,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.cell_axes.clone()
     }
     fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
-        // §8.3, D179: every state variable at `dofs` whole and holding each
-        // cell axis at one dimension, with the same extents along them.
+        // §8.3, D179: every state variable at `dofs` holding each cell axis
+        // at one dimension, with the same extents along them. A variable
+        // need not be whole: a leaf restricted to a subcycle's group (D196)
+        // holds the group's elements, its blocks the group's cells.
         let mut cells = Vec::with_capacity(dofs.len());
         let mut cext: Option<Vec<usize>> = None;
         for ((start, ext), shape) in self.states.iter().zip(&self.shapes) {
@@ -1123,7 +1243,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             if hi == lo {
                 continue;
             }
-            if hi - lo != len || shape.len() != ext.len() {
+            if shape.len() != ext.len() {
                 return None;
             }
             let mut at = Vec::with_capacity(axes.len());
@@ -1143,7 +1263,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
             // Element f (column-major over `ext`) lies in the cell its
             // indices along the cell axes give, column-major over them.
-            for f in 0..len {
+            for f in dofs[lo..hi].iter().map(|&j| j - start) {
                 let (mut rest, mut idx) = (f, vec![0; ext.len()]);
                 for (i, &n) in ext.iter().enumerate() {
                     idx[i] = rest % n;
@@ -2085,6 +2205,7 @@ fn load_plan_from<T: Scalar>(
             vjp: vec![],
             fvjp: vec![],
             relax_cells: None,
+            elems: None,
         };
         let frozen_names: Vec<&str> = entry["frozen"]
             .as_array()
@@ -2624,12 +2745,10 @@ fn load_plan_from<T: Scalar>(
                 params: ptargets,
             }));
         } else {
-            if f.fdofs.len() != 1 || f.fdofs[0].len() != 1 {
-                return Err(refuse(
-                    o,
-                    path,
-                    "a limit document evaluates one scalar observed",
-                ));
+            // One value, or one per group of a subcycle with `group`
+            // (D196), which the schedule checks against its groups.
+            if f.fdofs.len() != 1 || f.fdofs[0].is_empty() {
+                return Err(refuse(o, path, "a limit document evaluates one observed"));
             }
             limits.insert(o.clone(), Arc::new(f));
         }
@@ -2653,6 +2772,7 @@ fn load_plan_from<T: Scalar>(
         operators,
         maps,
         invariants: vec![],
+        extents: m.dofs.states.clone(),
         algebraic,
         limits,
     };
@@ -3170,6 +3290,7 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            at_cells: Mutex::new(Vec::new()),
         })
     }
 }
@@ -3203,7 +3324,8 @@ fn block_cells(prog: &Program, name: &str, sets: &[String]) -> Option<Vec<Vec<i3
 
 impl PlannedRelaxCells {
     /// The evaluation at cells of `sets` of the residual operator `op` and
-    /// the frozen documents `fz`, for the unknowns `dofs` named `names`;
+    /// the frozen documents `fz`, for the unknowns `dofs` named `names`,
+    /// each its variable's element `elems`;
     /// `None` when a document is not a plain one, a document has no cell
     /// program over the sets (a rule reads another cell, or a state lacks a
     /// set), or an unknown or frozen observed does not carry every set.
@@ -3212,6 +3334,7 @@ impl PlannedRelaxCells {
         fz: &PlannedFrozen,
         dofs: &[usize],
         names: &[String],
+        elems: &[usize],
         sets: &[String],
     ) -> Result<Option<PlannedRelaxCells>, String> {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
@@ -3231,9 +3354,8 @@ impl PlannedRelaxCells {
         let mut r_off = Vec::with_capacity(dofs.len());
         let off_of: HashMap<usize, usize> = op.rhs_writes.iter().copied().collect();
         let mut by_var: BTreeMap<&str, Vec<Vec<i32>>> = BTreeMap::new();
-        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, (z, &dof)) in names.iter().zip(dofs).enumerate() {
-            let k = i - *first.entry(z.as_str()).or_insert(i);
+            let k = elems[i];
             if !by_var.contains_key(z.as_str()) {
                 let Some(c) = block_cells(&rdoc.prog, z, sets) else {
                     return Ok(None);
@@ -3401,12 +3523,13 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         residual: Option<&dyn std::any::Any>,
         dofs: &[usize],
         names: &[String],
+        elems: &[usize],
         sets: &[String],
     ) -> Result<Option<Arc<dyn crate::algebraic::RelaxCells>>, String> {
         let Some(op) = residual.and_then(|r| r.downcast_ref::<PlannedOperator>()) else {
             return Ok(None);
         };
-        Ok(PlannedRelaxCells::new(op, self, dofs, names, sets)?
+        Ok(PlannedRelaxCells::new(op, self, dofs, names, elems, sets)?
             .map(|c| Arc::new(c) as Arc<dyn crate::algebraic::RelaxCells>))
     }
 

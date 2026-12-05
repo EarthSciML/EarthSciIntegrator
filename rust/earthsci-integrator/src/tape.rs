@@ -65,6 +65,10 @@ pub enum TapeRecord {
         dt: f64,
         /// Number of substeps.
         n: usize,
+        /// With `group` or `tolerance` (D196), each group's number of
+        /// substeps, in group order; `n` is their sum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<Vec<usize>>,
     },
     Map {
         path: String,
@@ -203,14 +207,21 @@ impl TapeRecord {
                     })
             }
             (
-                R::Subcycle { path, t, dt, n },
+                R::Subcycle {
+                    path,
+                    t,
+                    dt,
+                    n,
+                    groups,
+                },
                 R::Subcycle {
                     path: path2,
                     t: t2,
                     dt: dt2,
                     n: n2,
+                    groups: groups2,
                 },
-            ) => path == path2 && b(t, t2) && b(dt, dt2) && n == n2,
+            ) => path == path2 && b(t, t2) && b(dt, dt2) && n == n2 && groups == groups2,
             (
                 R::Map { path, t, dt, mask },
                 R::Map {
@@ -648,6 +659,7 @@ mod tests {
                     t: 0.0,
                     dt: 0.1,
                     n: 4,
+                    groups: None,
                 },
                 TapeRecord::Macro {
                     path: "0".into(),

@@ -778,10 +778,31 @@ impl Program {
         cells: &[i32],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        self.eval_cells_with_extra(s, u, p, t, fs, &[], cells, g)
+    }
+
+    /// [`Program::eval_cells_with`] with states the DOF order does not hold
+    /// set as [`Program::eval_with_extra`] sets them (a held operator's held
+    /// states, D165).
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cells_with_extra<R>(
+        &self,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         for &(start, off, len) in &self.map {
             for k in 0..len {
                 s.u[off + k] = u(start + k);
             }
+        }
+        for &(off, vals) in extra {
+            s.u[off..off + vals.len()].copy_from_slice(vals);
         }
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);

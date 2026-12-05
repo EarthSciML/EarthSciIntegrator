@@ -324,6 +324,7 @@ fn push_relax() -> ToyProblem<f64> {
         operators: vec![Arc::new(Push), Arc::new(Relax)],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
     }
@@ -436,6 +437,7 @@ fn a_block_structure_short_of_the_model_state_is_refused() {
         operators: vec![Arc::new(Short) as Arc<dyn Operator<f64>>],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
     };
@@ -590,6 +592,7 @@ fn a_short_block_structure_runs_in_a_leaf_that_writes_every_dof() {
         ],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
     };
@@ -674,6 +677,7 @@ fn a_block_leaf_structure_short_of_the_leaf_state_is_refused() {
         operators: vec![Arc::new(OverShort) as Arc<dyn Operator<f64>>],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
     };

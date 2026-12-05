@@ -1,7 +1,7 @@
 {
   "esm_integrator": "0.1.0",
   "model": "../../../toys/subcycle_limit.esm",
-  "description": "An expression limit whose faq has output indices: a limit is one value, so the faq must reduce over every index (D182).",
+  "description": "An expression limit with a faq with output indices inside it: only the faq at an expression limit's top may have output indices (D182, D196); any other is refused, a limit being one value per cell of its shape.",
   "operators": {
     "alg": {
       "select": {
@@ -48,29 +48,35 @@
       {
         "name": "zlim",
         "expr": {
-          "op": "faq",
-          "output_idx": [
-            "i"
-          ],
-          "args": [],
-          "ranges": {
-            "i": {
-              "from": "cell"
-            }
-          },
-          "expr": {
-            "op": "/",
-            "args": [
-              0.1,
-              {
-                "op": "index",
+          "op": "*",
+          "args": [
+            1,
+            {
+              "op": "faq",
+              "output_idx": [
+                "i"
+              ],
+              "args": [],
+              "ranges": {
+                "i": {
+                  "from": "cell"
+                }
+              },
+              "expr": {
+                "op": "/",
                 "args": [
-                  "Box.k",
-                  "i"
+                  0.1,
+                  {
+                    "op": "index",
+                    "args": [
+                      "Box.k",
+                      "i"
+                    ]
+                  }
                 ]
               }
-            ]
-          }
+            }
+          ]
         }
       }
     ],

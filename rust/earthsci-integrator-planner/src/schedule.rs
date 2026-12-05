@@ -321,7 +321,9 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
-    check_increments(root, &[], cx)
+    check_increments(root, &[], cx)?;
+    // Rule 23's structural checks (D196), right after rule 21's.
+    crate::groups::check(root, cx.info, cx.ops, cx.maps)
 }
 
 /// Bindings are scoped to one invocation of the enclosing sequence.
@@ -528,6 +530,20 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
             }
             Kind::SplitExplicit => check_split(n, cx)?,
             Kind::Subcycle(_) => {
+                // D196: the reverse pass through each group's substeps is
+                // not specified yet.
+                if cx.rc.at("/adjoint").is_some() && crate::groups::is_grouped(n) {
+                    let key = if n.value.contains_key("group") {
+                        "group"
+                    } else {
+                        "tolerance"
+                    };
+                    return Err(refuse(
+                        codes::UNSUPPORTED_SUBCYCLE_ADJOINT,
+                        n.key_ptr(key),
+                        format!("the run config has adjoint and subcycle {} has {key}, whose adjoint is not implemented", n.id()),
+                    ));
+                }
                 if let Some(Value::Array(limits)) = n.value.get("limits") {
                     for (i, l) in limits.iter().enumerate() {
                         if l.is_string() {
@@ -1700,12 +1716,31 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
+/// A leading node (`after`, D138, D182, D196) runs at the step's start
+/// before the step's size is known: a solve node, or a map node that binds
+/// no step size (no `bind_dt` on the node or on its map operator), a state
+/// edit that reads no Δ.
+fn leading(c: &Node, cx: &CheckContext) -> bool {
+    let binds = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|b| !b.is_empty());
+    match c.kind {
+        Kind::Solve => true,
+        Kind::Map => {
+            let op = c.value["map"].as_str().unwrap_or_default();
+            !binds(c.value.get("bind_dt"))
+                && !binds(cx.maps.get(op).and_then(|m| m.get("bind_dt")))
+                && !binds(cx.rc.at(&format!("/operators/{op}/bind_dt")))
+        }
+        _ => false,
+    }
+}
+
 /// Rule 12: with neither `step.dt` nor `step.limits`, the root is a single
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
-    // A subcycle's `after` (D182) names a child of its sequence, a solve node
-    // with only solve nodes before it, as step.after does the root's.
+    // A subcycle's `after` (D182) names a child of its sequence, which with
+    // every child before it is a leading node, as step.after does the
+    // root's.
     for n in root.preorder() {
         let (Kind::Subcycle(child), Some(a)) = (&n.kind, n.value.get("after")) else {
             continue;
@@ -1724,19 +1759,19 @@ fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
                 format!("the subcycle's after {a} is not a child of its sequence"),
             ));
         };
-        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+        if let Some(c) = kids[..=j].iter().find(|c| !leading(c, cx)) {
             return Err(refuse(
                 codes::STEP_AFTER_INVALID,
                 at,
                 format!(
-                    "node {}, at or before the subcycle's after {a} in its sequence, is not a solve node: it would run before its substep's size is known",
+                    "node {}, at or before the subcycle's after {a} in its sequence, is not a solve node or a map node without bind_dt: it would run before its substep's size is known",
                     c.id()
                 ),
             ));
         }
     }
-    // step.after names a child of the root sequence, a solve node with only
-    // solve nodes before it (D138).
+    // step.after names a child of the root sequence, which with every child
+    // before it is a leading node (D138).
     if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
         let kids = if matches!(root.kind, Kind::Sequence(_)) {
             root.children()
@@ -1750,12 +1785,12 @@ fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
                 format!("step.after {a} is not a child of the schedule's root sequence"),
             ));
         };
-        if let Some(c) = kids[..=j].iter().find(|c| !matches!(c.kind, Kind::Solve)) {
+        if let Some(c) = kids[..=j].iter().find(|c| !leading(c, cx)) {
             return Err(refuse(
                 codes::STEP_AFTER_INVALID,
                 "/step/after",
                 format!(
-                    "node {}, at or before step.after {a} in the root sequence, is not a solve node: it would run before its step size is known",
+                    "node {}, at or before step.after {a} in the root sequence, is not a solve node or a map node without bind_dt: it would run before its step size is known",
                     c.id()
                 ),
             ));
@@ -2251,6 +2286,24 @@ pub fn write(
                     out.insert("after".into(), a.clone());
                 }
             }
+            // D196: its groups, with each written variable's group
+            // dimensions, and its tolerance with the defaults.
+            if let Some(g) = n.value.get("group") {
+                out.insert("group".into(), g.clone());
+                out.insert(
+                    "group_dims".into(),
+                    Value::Object(crate::groups::group_dims(n, info, ops, maps)),
+                );
+            }
+            if let Some(tol) = n.value.get("tolerance") {
+                out.insert(
+                    "tolerance".into(),
+                    json!({
+                        "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
+                        "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
+                    }),
+                );
+            }
         }
         Kind::Every(child) => {
             out.insert(
@@ -2632,16 +2685,20 @@ mod split_derivative_tests {
 // ---------------------------------------------------------------------------
 // Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
 
-/// Every `limits` list of the run config with its pointer: `step.limits`,
-/// then each subcycle's, in tree order.
-fn limit_lists<'a>(root: &'a Node, rc: &'a RunConfig) -> Vec<(&'a Vec<Value>, String)> {
+/// Every `limits` list of the run config with its pointer and its group
+/// (a subcycle's `group` index sets, D196; empty for `step.limits` and an
+/// ungrouped subcycle): `step.limits`, then each subcycle's, in tree order.
+fn limit_lists<'a>(
+    root: &'a Node,
+    rc: &'a RunConfig,
+) -> Vec<(&'a Vec<Value>, String, Vec<String>)> {
     let mut out = Vec::new();
     if let Some(Value::Array(l)) = rc.at("/step/limits") {
-        out.push((l, "/step/limits".to_string()));
+        out.push((l, "/step/limits".to_string(), vec![]));
     }
     for n in root.preorder() {
         if let (Kind::Subcycle(_), Some(Value::Array(l))) = (&n.kind, n.value.get("limits")) {
-            out.push((l, n.key_ptr("limits")));
+            out.push((l, n.key_ptr("limits"), crate::groups::group_sets(n)));
         }
     }
     out
@@ -2653,9 +2710,9 @@ pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<
         return BTreeSet::new();
     }
     let mut refs: BTreeSet<String> = observed_limits(root, rc).into_iter().collect();
-    for (_, expr) in expr_limits(root, rc) {
+    for (_, expr, _) in expr_limits(root, rc) {
         let mut expression_refs = BTreeSet::new();
-        if expr_shape(&expr, info, &BTreeSet::new(), &mut expression_refs).is_ok() {
+        if limit_shape(&expr, info, &mut expression_refs).is_ok() {
             refs.extend(expression_refs);
         }
     }
@@ -2678,28 +2735,31 @@ pub(crate) fn map_forcing(rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> 
     crate::derived::forcing_of(info, &sources)
 }
 
-/// Every expression limit, `(name, expr)`, in code-point order of name
-/// (§6.8, D182).
-pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value)> {
+/// Every expression limit, `(name, expr, group)`, in code-point order of
+/// name (§6.8, D182); `group` is its subcycle's `group` (D196), empty when
+/// it has none.
+pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value, Vec<String>)> {
     let mut out = BTreeMap::new();
-    for (list, _) in limit_lists(root, rc) {
+    for (list, _, group) in limit_lists(root, rc) {
         for l in list {
             if let (Some(n), Some(e)) = (l.get("name").and_then(Value::as_str), l.get("expr")) {
-                out.insert(n.to_string(), e.clone());
+                out.insert(n.to_string(), (e.clone(), group.clone()));
             }
         }
     }
-    out.into_iter().collect()
+    out.into_iter().map(|(n, (e, g))| (n, e, g)).collect()
 }
 
 /// §7.1 (D182): each expression limit, `step.limits` then the subcycles' in
 /// tree order, entries in written order: its name is an identifier without
 /// a dot used by no other expression limit (`limit_expr_invalid` at
 /// `name`); its expression's names resolve (`name_unresolved` at `expr`) and
-/// its shape is one ([`expr_shape`]; `limit_expr_invalid` at `expr`).
+/// its shape is one ([`limit_shape`]; `limit_expr_invalid` at `expr`); in a
+/// subcycle with `group`, an array one's shape holds each group set exactly
+/// once (D196).
 fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for (list, base) in limit_lists(root, cx.rc) {
+    for (list, base, group) in limit_lists(root, cx.rc) {
         for (i, l) in list.iter().enumerate() {
             let Some(e) = l.get("expr") else { continue };
             let at = ptr(&base, i);
@@ -2711,14 +2771,103 @@ fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
                     format!("the expression limit name {name} is used twice"),
                 ));
             }
-            expr_shape(e, cx.info, &BTreeSet::new(), &mut BTreeSet::new())
+            let shape = limit_shape(e, cx.info, &mut BTreeSet::new())
                 .map_err(|(code, m)| refuse(code, ptr(&at, "expr"), m))?;
+            // A group entry that is not an index set is rule 23's.
+            let sets_known = group
+                .iter()
+                .all(|x| cx.info.index_sets.contains_key(x.as_str()));
+            if !shape.is_empty()
+                && sets_known
+                && crate::groups::group_positions(&shape, &group).is_none()
+            {
+                return Err(refuse(
+                    codes::LIMIT_EXPR_INVALID,
+                    ptr(&at, "expr"),
+                    format!("the expression limit {name} has the shape {shape:?}, which does not hold each of its subcycle's group sets {group:?} exactly once"),
+                ));
+            }
         }
     }
     Ok(())
 }
 
 type ShapeError = (&'static str, String);
+
+/// The output symbols and their index sets of an expression limit that is,
+/// at its top, a `faq` with output indices (D196); `None` for any other
+/// expression.
+fn output_faq(e: &Value) -> Option<Vec<(String, Value)>> {
+    let o = e.as_object()?;
+    if o.get("op").and_then(Value::as_str) != Some("faq") {
+        return None;
+    }
+    let out = o.get("output_idx").and_then(Value::as_array)?;
+    if out.is_empty() {
+        return None;
+    }
+    let ranges = o.get("ranges");
+    Some(
+        out.iter()
+            .map(|s| {
+                let s = s.as_str().unwrap_or_default().to_string();
+                let r = ranges
+                    .and_then(|r| r.get(&s))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                (s, r)
+            })
+            .collect(),
+    )
+}
+
+/// The shape of an expression limit (spec/run-config.md §3.4), and the
+/// model names it reads, into `refs`: at its top a `faq` with output
+/// indices (D196) has the shape of the index sets its output symbols range
+/// over, each `{"from": X}` with no set twice; any other expression has
+/// [`expr_shape`]'s.
+pub fn limit_shape(
+    e: &Value,
+    info: &ModelInfo,
+    refs: &mut BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ShapeError> {
+    let Some(outputs) = output_faq(e) else {
+        return expr_shape(e, info, &BTreeSet::new(), refs);
+    };
+    let mut shape = Vec::new();
+    for (sym, r) in &outputs {
+        let set = r
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get("from"))
+            .and_then(Value::as_str)
+            .filter(|x| info.index_sets.contains_key(*x))
+            .ok_or_else(|| {
+                (
+                    codes::LIMIT_EXPR_INVALID,
+                    format!("the expression limit's faq output index {sym:?} does not range over an index set ({{\"from\": X}})"),
+                )
+            })?;
+        if shape.iter().any(|x| x == set) {
+            return Err((
+                codes::LIMIT_EXPR_INVALID,
+                format!("the expression limit's faq output indices range over the index set {set} twice"),
+            ));
+        }
+        shape.push(set.to_string());
+    }
+    let o = e.as_object().expect("a faq");
+    let mut b = BTreeSet::new();
+    if let Some(r) = o.get("ranges").and_then(Value::as_object) {
+        b.extend(r.keys().cloned());
+    }
+    for k in ["expr", "filter"] {
+        if let Some(x) = o.get(k) {
+            expr_shape(x, info, &b, refs)?;
+        }
+    }
+    Ok(shape)
+}
 
 /// The shape of an expression limit (D182), and the model names it reads,
 /// into `refs`: a number, `t` and an index name bound by an enclosing `faq`
@@ -2834,13 +2983,16 @@ pub fn expr_shape(
 /// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182):
 /// the expression itself when it is a scalar, else the minimum over the
 /// cells of its shape of the expression read cell by cell, each array
-/// name outside a `faq` read at the cell.
-pub fn expr_limit_rhs(e: &Value, info: &ModelInfo) -> Value {
-    let shape = expr_shape(e, info, &BTreeSet::new(), &mut BTreeSet::new()).unwrap_or_default();
+/// name outside a `faq` read at the cell; a `faq` with output indices
+/// (D196) is reduced over its output symbols instead. With a subcycle's
+/// `group` (D196), the minimum is taken per group: the `faq` keeps as
+/// output indices the symbols of the dimensions holding the group sets, in
+/// the group's order.
+pub fn expr_limit_rhs(e: &Value, info: &ModelInfo, group: &[String]) -> Value {
+    let shape = limit_shape(e, info, &mut BTreeSet::new()).unwrap_or_default();
     if shape.is_empty() {
         return e.clone();
     }
-    let names: Vec<String> = (1..=shape.len()).map(|k| format!("_l{k}")).collect();
     fn at_cell(e: &Value, info: &ModelInfo, names: &[String]) -> Value {
         let is_array =
             |s: &str| info.array_shapes.contains_key(s) || info.undeclared_axes.contains_key(s);
@@ -2870,10 +3022,60 @@ pub fn expr_limit_rhs(e: &Value, info: &ModelInfo) -> Value {
             _ => e.clone(),
         }
     }
+    let mut filter = None;
+    let (names, expr): (Vec<String>, Value) = match output_faq(e) {
+        Some(outputs) => {
+            let names: Vec<String> = outputs.into_iter().map(|(s, _)| s).collect();
+            let mut inner = e.as_object().cloned().unwrap_or_default();
+            inner.insert("output_idx".into(), json!([]));
+            if let Some(Value::Object(r)) = inner.get_mut("ranges") {
+                for s in &names {
+                    r.remove(s);
+                }
+            }
+            // With no range left, its `expr` itself, its `filter` the
+            // outer faq's: a faq over no range is not a reduction.
+            let empty = inner
+                .get("ranges")
+                .and_then(Value::as_object)
+                .is_none_or(Map::is_empty);
+            if empty {
+                filter = inner.remove("filter");
+                (names, inner.remove("expr").unwrap_or(Value::Null))
+            } else {
+                (names, Value::Object(inner))
+            }
+        }
+        None => {
+            let names: Vec<String> = (1..=shape.len()).map(|k| format!("_l{k}")).collect();
+            let expr = at_cell(e, info, &names);
+            (names, expr)
+        }
+    };
     let ranges: Map<String, Value> = names
         .iter()
         .zip(&shape)
         .map(|(n, s)| (n.clone(), json!({"from": s})))
         .collect();
-    json!({"op": "faq", "args": [], "output_idx": [], "ranges": ranges, "reduce": "min", "expr": at_cell(e, info, &names)})
+    let output_idx: Vec<&String> = group
+        .iter()
+        .filter_map(|x| shape.iter().position(|s| s == x).map(|d| &names[d]))
+        .collect();
+    let mut out = json!({"op": "faq", "args": [], "output_idx": output_idx, "ranges": ranges, "reduce": "min", "expr": expr});
+    if let Some(f) = filter {
+        out["filter"] = f;
+    }
+    out
+}
+
+/// The declaration of an expression limit's `FrozenEval.frozen_1` (§6.8):
+/// a scalar, or, for an array limit of a subcycle with `group` (D196), an
+/// array over the group sets holding each group's value.
+pub fn expr_limit_declaration(e: &Value, info: &ModelInfo, group: &[String]) -> Value {
+    let shape = limit_shape(e, info, &mut BTreeSet::new()).unwrap_or_default();
+    if shape.is_empty() || group.is_empty() {
+        json!({"type": "unknown", "default": 0.0})
+    } else {
+        json!({"type": "unknown", "shape": group, "default": 0.0})
+    }
 }

@@ -68,6 +68,11 @@ const CASES: &[(&str, &str)] = &[
     ("toy_subcycle_limit", "after"),
     ("toy_subcycle_limit", "before"),
     ("toy_subcycle_limit", "scalar"),
+    ("toy_subcycle_limit", "after_map"),
+    ("toy_subcycle_groups", "limits"),
+    ("toy_subcycle_groups", "faq"),
+    ("toy_subcycle_groups", "tolerance"),
+    ("toy_subcycle_groups", "tolerance_whole"),
     ("toy_freeze_relax", "frozen"),
     ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
@@ -995,8 +1000,9 @@ fn hand_bands_agree() {
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
     // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums
-    // over bins (D179), and none for `held_lifted_observed`'s sum over
-    // sections (D187).
+    // over bins (D179), none for `held_lifted_observed`'s sum over
+    // sections (D187), and none for `toy_subcycle_groups`'s exchange
+    // between cells (D196).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -1009,6 +1015,7 @@ fn hand_bands_agree() {
                 | "cell_block_leaf"
                 | "cell_block_wide"
                 | "held_lifted_observed"
+                | "toy_subcycle_groups"
         )
     }) {
         let ours = planned(fixture, case);

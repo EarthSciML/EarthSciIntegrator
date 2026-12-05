@@ -251,6 +251,10 @@
     "code": "name_wrong_kind",
     "at": "/step/limits/0"
   },
+  "subcycle-after-map-bind-dt": {
+    "code": "step_after_invalid",
+    "at": "/schedule/after"
+  },
   "subcycle-after-not-solve": {
     "code": "step_after_invalid",
     "at": "/schedule/after"

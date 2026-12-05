@@ -251,6 +251,7 @@ impl Slice {
             ],
             maps: vec![],
             invariants: vec![],
+            extents: Default::default(),
             algebraic: Default::default(),
             limits: Default::default(),
         }

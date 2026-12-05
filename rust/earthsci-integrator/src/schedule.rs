@@ -62,6 +62,22 @@ pub enum SNode {
         /// none.
         after: usize,
     },
+    /// A `subcycle` with `group` or `tolerance` (spec/run-config.md §4.8,
+    /// spec/methods.md §18, D196): each group runs its own substeps with
+    /// its own copy of the child, restricted to it, under the limits
+    /// `Schedule::limits[limits]` taken at the group, or by step doubling
+    /// against `tolerance`. Without `group` there is one group, the whole
+    /// model state, and `sets` is empty.
+    GroupedSubcycle {
+        id: String,
+        sets: Arc<[String]>,
+        groups: Vec<GroupRun>,
+        limits: Option<usize>,
+        /// As [`SNode::AdaptiveSubcycle`]'s.
+        after: usize,
+        /// `tolerance.reltol`, with `tolerance`.
+        reltol: Option<f64>,
+    },
     /// `every` (spec/run-config.md §4.9): the child fires on the
     /// invocation that contains some `phase + k·period`, over the time since
     /// the end of its previous firing.
@@ -82,6 +98,23 @@ pub enum SNode {
         id: String,
         idx: usize,
     },
+}
+
+/// One group of a [`SNode::GroupedSubcycle`] (spec/methods.md §18.1).
+#[derive(Debug, Clone)]
+pub struct GroupRun {
+    /// The child at the group: every leaf, solve and map restricted to the
+    /// group's elements.
+    pub child: SNode,
+    /// The group's 1-based indices on the group sets.
+    pub cells: Arc<[i32]>,
+    /// The error elements (spec/methods.md §18.3): the group's DOFs of the
+    /// states the child's leaves write, ascending, with their `abstol`.
+    pub err: Vec<usize>,
+    pub abstol: Vec<f64>,
+    /// The leaves of `child`, whose persistent state a discarded substep
+    /// restores.
+    pub leaves: Vec<usize>,
 }
 
 /// The state elements a sequence snapshots and the parameter slots that read them.
@@ -220,6 +253,8 @@ fn every_nodes(n: &SNode) -> Vec<(f64, f64)> {
         SNode::Subcycle { child, .. } | SNode::AdaptiveSubcycle { child, .. } => {
             out.extend(every_nodes(child))
         }
+        // A grouped subcycle's child holds no `every` (rule 23).
+        SNode::GroupedSubcycle { .. } => {}
         _ => {}
     }
     out
@@ -244,6 +279,9 @@ pub struct MapSpec<T: Scalar> {
     /// The node's `bind_dt` (a plan's map, D132): parameter index and kind,
     /// set in the parameters the map reads.
     pub binds: Vec<(usize, BindKind)>,
+    /// At a subcycle's group (D196): the group's DOFs, the only ones the
+    /// map assigns; `None` assigns every target.
+    pub only: Option<Vec<usize>>,
 }
 
 /// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
@@ -306,31 +344,36 @@ impl LimitSpec {
         })
     }
 
-    /// spec/run-config.md §5, "The step under limits, exactly": the
-    /// smallest limit at `(u, p, t)` (entries in written order, `<`),
-    /// floored at the resolution, against `tau − t`; its reason (the
-    /// observed's name, or `max`), or `tail` when `tau` is closer; then the
-    /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
-    /// NaN limit is `DtNaN`; a non-positive one, or a step that is not a
-    /// stop and does not advance `t` (`t + h == t`), is `DtLessThanMin`.
-    pub fn step<T: Scalar>(
+    /// The smallest limit at `(u, p, t)` for group `g` (entries in written
+    /// order, `<`), floored at the resolution, and its reason (the
+    /// observed's name, or `max`). A NaN limit is `DtNaN`, a non-positive
+    /// one `DtLessThanMin`.
+    pub fn limit_at<T: Scalar>(
         &self,
         u: &[T],
         p: &[f64],
         t: f64,
-        tau: f64,
-        tail: &str,
-    ) -> Result<(f64, String, bool), Error> {
+        g: usize,
+    ) -> Result<(f64, String), Error> {
         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-        let (mut best, mut src) = (f64::INFINITY, tail.to_string());
+        let (mut best, mut src) = (f64::INFINITY, String::new());
         for e in &self.entries {
             let (v, s) = match e {
                 LimitEntry::Observed(name, f) => {
                     let v = f
                         .values(&uf, p, t)
                         .map_err(|m| Error::Run(format!("step limit {name}: {m}")))?;
-                    let v = v.first().and_then(|x| x.first()).copied().ok_or_else(|| {
-                        Error::Run(format!("step limit {name}: its document gives no value"))
+                    let vals = v.first().map(Vec::as_slice).unwrap_or_default();
+                    let v = match vals {
+                        [one] => Some(*one),
+                        _ => vals.get(g).copied(),
+                    }
+                    .ok_or_else(|| {
+                        Error::Run(format!(
+                            "step limit {name}: its document gives {} values, none for group {}",
+                            vals.len(),
+                            g + 1
+                        ))
                     })?;
                     (v, name.clone())
                 }
@@ -354,6 +397,41 @@ impl LimitSpec {
         if let Some(r) = self.resolution {
             best = r.max(r * (best / r).floor());
         }
+        Ok((best, src))
+    }
+
+    /// spec/run-config.md §5, "The step under limits, exactly": the
+    /// smallest limit at `(u, p, t)` (entries in written order, `<`),
+    /// floored at the resolution, against `tau − t`; its reason (the
+    /// observed's name, or `max`), or `tail` when `tau` is closer; then the
+    /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
+    /// NaN limit is `DtNaN`; a non-positive one, or a step that is not a
+    /// stop and does not advance `t` (`t + h == t`), is `DtLessThanMin`.
+    pub fn step<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+    ) -> Result<(f64, String, bool), Error> {
+        self.step_at(u, p, t, tau, tail, 0)
+    }
+
+    /// [`LimitSpec::step`] with each limit's value at group `g` of a
+    /// subcycle with `group` (spec/run-config.md §3.4, D196): a limit
+    /// document with one value has it at every group, one with a value per
+    /// group its `g`-th.
+    pub fn step_at<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+        g: usize,
+    ) -> Result<(f64, String, bool), Error> {
+        let (best, src) = self.limit_at(u, p, t, g)?;
         let (h, reason) = if best <= tau - t {
             (best, src)
         } else {
@@ -370,11 +448,87 @@ impl LimitSpec {
     }
 }
 
+/// The groups of the sets `sets` (spec/methods.md §18.1, D196), in
+/// column-major order of the sets (the first fastest): each group's
+/// 1-based indices on the sets, and its DOFs, the elements of the
+/// variables `dims` names whose indices at `dims`' positions are the
+/// group's.
+#[allow(clippy::type_complexity)]
+fn group_members<T: Scalar>(
+    pb: &ToyProblem<T>,
+    sets: &[String],
+    dims: &BTreeMap<String, Vec<usize>>,
+) -> Result<(Vec<Vec<i32>>, Vec<BTreeSet<usize>>), String> {
+    let mut sizes: Option<Vec<usize>> = None;
+    let mut vars = Vec::new();
+    for (v, pos) in dims {
+        let (start, ext) = pb
+            .extents
+            .get(v)
+            .ok_or_else(|| format!("{v} is not a state of the plan's layout"))?;
+        if pos.len() != sets.len() || pos.iter().any(|&q| q == 0 || q > ext.len()) {
+            return Err(format!("group_dims of {v} {pos:?} do not fit its shape"));
+        }
+        let s: Vec<usize> = pos.iter().map(|&q| ext[q - 1]).collect();
+        match &sizes {
+            None => sizes = Some(s),
+            Some(z) if *z == s => {}
+            Some(z) => {
+                return Err(format!(
+                    "{v} has the extents {s:?} along the group sets, another variable {z:?}"
+                ))
+            }
+        }
+        vars.push((*start, ext.clone(), pos.clone()));
+    }
+    let sizes = sizes.ok_or("its child writes no variable")?;
+    let ngroups: usize = sizes.iter().product();
+    let mut cells = Vec::with_capacity(ngroups);
+    let mut members = vec![BTreeSet::new(); ngroups];
+    for g in 0..ngroups {
+        let mut rem = g;
+        cells.push(
+            sizes
+                .iter()
+                .map(|&n| {
+                    let i = rem % n;
+                    rem /= n;
+                    (i + 1) as i32
+                })
+                .collect(),
+        );
+    }
+    for (start, ext, pos) in &vars {
+        let len: usize = ext.iter().product();
+        for f in 0..len {
+            let (mut rem, mut idx) = (f, vec![0; ext.len()]);
+            for (d, &n) in ext.iter().enumerate() {
+                idx[d] = rem % n;
+                rem /= n;
+            }
+            let (mut g, mut stride) = (0, 1);
+            for (&q, &n) in pos.iter().zip(&sizes) {
+                g += idx[q - 1] * stride;
+                stride *= n;
+            }
+            members[g].insert(start + f);
+        }
+    }
+    Ok((cells, members))
+}
+
 /// `step.after` (spec/run-config.md §5, D138) and a subcycle's `after`
 /// (§4.8, D182): the position (1-based) of child `id` of `seq`, the root or
 /// the subcycle's child, which must be a `sequence`, every child up to it a
-/// `solve` node. `what` names the key in messages.
-fn after_count(seq: &SNode, id: &str, what: &str) -> Result<usize, Error> {
+/// `solve` node or a `map` node that binds no step size (D196: a state edit
+/// at the step's start, which reads no Δ, as the step is not yet known).
+/// `what` names the key in messages.
+fn after_count<T: Scalar>(
+    seq: &SNode,
+    id: &str,
+    what: &str,
+    maps: &[MapSpec<T>],
+) -> Result<usize, Error> {
     let SNode::Sequence { children, .. } = seq else {
         return Err(Error::Config(format!("{what}: {id} needs a sequence")));
     };
@@ -383,14 +537,29 @@ fn after_count(seq: &SNode, id: &str, what: &str) -> Result<usize, Error> {
         .position(|c| c.id() == id)
         .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
-        if !matches!(c, SNode::Solve { .. }) {
+        let leading = match c {
+            SNode::Solve { .. } => true,
+            SNode::Map { idx, .. } => maps[*idx].binds.is_empty(),
+            _ => false,
+        };
+        if !leading {
             return Err(Error::Config(format!(
-                "{what}: child {} of the sequence, at or before {id}, is not a solve node",
+                "{what}: child {} of the sequence, at or before {id}, is not a solve node or a map node without bind_dt",
                 c.id()
             )));
         }
     }
     Ok(j + 1)
+}
+
+/// The leading nodes' records (`after`, D138, D182, D196), solves' and
+/// maps', get the length of the step they belong to, once it is known.
+fn stamp_lead(records: &mut [TapeRecord], dt: f64) {
+    for r in records {
+        if let TapeRecord::Solve { dt: d, .. } | TapeRecord::Map { dt: d, .. } = r {
+            *d = dt;
+        }
+    }
 }
 
 /// A built schedule: the node tree plus its leaves and maps.
@@ -403,6 +572,9 @@ pub struct Schedule<T: Scalar> {
     pub limits: Vec<LimitSpec>,
     /// The `split_explicit` nodes (D175).
     pub splits: Vec<crate::split::SplitSpec<T>>,
+    /// While building a grouped subcycle's child at a group (D196): the
+    /// group's DOFs, to which its leaves, solves and maps are restricted.
+    restrict: Option<Arc<BTreeSet<usize>>>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -425,6 +597,7 @@ impl<T: Scalar> Schedule<T> {
             solves: Vec::new(),
             limits: Vec::new(),
             splits: Vec::new(),
+            restrict: None,
         };
         if needs.adjoint {
             let mut inputs = BTreeSet::new();
@@ -459,7 +632,7 @@ impl<T: Scalar> Schedule<T> {
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
-                let spec = build_leaf(l, &id, pb, needs)?;
+                let spec = build_leaf_at(l, &id, pb, needs, self.restrict.as_deref())?;
                 self.leaves.push(spec);
                 SNode::Leaf {
                     id,
@@ -495,6 +668,12 @@ impl<T: Scalar> Schedule<T> {
                         "solve node {id}: warm_start {warm:?}"
                     )));
                 }
+                // At a group (D196): the group's elements of its unknowns.
+                let info = match &self.restrict {
+                    Some(r) => crate::algebraic::restrict_info(&info, r)
+                        .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?,
+                    None => info,
+                };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
                 let method = SolveMethod::from_json(&spec["method"], &id)?;
                 let mut info = info;
@@ -515,7 +694,7 @@ impl<T: Scalar> Schedule<T> {
                     };
                     if !sets.is_empty() {
                         info.relax_cells = f
-                            .relax_cells(op.as_any(), &info.dofs, &info.names, &sets)
+                            .relax_cells(op.as_any(), &info.dofs, &info.names, &info.elems(), &sets)
                             .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?
                             .map(crate::algebraic::RelaxCellsRef);
                     }
@@ -568,6 +747,7 @@ impl<T: Scalar> Schedule<T> {
                     op: m,
                     bind: BindKind::Node,
                     binds,
+                    only: self.restrict.as_ref().map(|r| r.iter().copied().collect()),
                 });
                 SNode::Map {
                     id,
@@ -625,7 +805,24 @@ impl<T: Scalar> Schedule<T> {
                 limits,
                 resolution,
                 after,
+                group,
+                tolerance,
             } => {
+                if group.is_some() || tolerance.is_some() {
+                    let id = id_or(id);
+                    return self.build_grouped(
+                        &id,
+                        child,
+                        path,
+                        limits.as_ref(),
+                        resolution.as_ref(),
+                        after.as_deref(),
+                        group.as_ref(),
+                        tolerance.as_ref(),
+                        pb,
+                        needs,
+                    );
+                }
                 if let Some(l) = limits {
                     // spec/run-config.md §4.8 (D132): adaptive substeps.
                     let id = id_or(id);
@@ -649,7 +846,9 @@ impl<T: Scalar> Schedule<T> {
                     )?);
                     // D182: its leading solves, as step.after's (D138).
                     let after = match after {
-                        Some(a) => after_count(&child, a, &format!("subcycle {id}: after"))?,
+                        Some(a) => {
+                            after_count(&child, a, &format!("subcycle {id}: after"), &self.maps)?
+                        }
                         None => 0,
                     };
                     return Ok(SNode::AdaptiveSubcycle {
@@ -677,6 +876,123 @@ impl<T: Scalar> Schedule<T> {
                 )?);
                 SNode::Subcycle { id, child, n }
             }
+        })
+    }
+
+    /// A subcycle with `group` or `tolerance` (D196): its limits, then its
+    /// child built once per group with the leaves, solves and maps
+    /// restricted to the group (spec/methods.md §18.1), and each group's
+    /// error elements.
+    #[allow(clippy::too_many_arguments)]
+    fn build_grouped(
+        &mut self,
+        id: &str,
+        child: &Node,
+        path: &str,
+        limits: Option<&serde_json::Value>,
+        resolution: Option<&serde_json::Value>,
+        after: Option<&str>,
+        group: Option<&crate::config::SubcycleGroup>,
+        tolerance: Option<&serde_json::Value>,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+    ) -> Result<SNode, Error> {
+        if needs.adjoint {
+            return Err(Error::Unimplemented(format!(
+                "subcycle {id}: the adjoint through a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint)"
+            )));
+        }
+        let limits = match limits {
+            Some(l) => {
+                let mut spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                if let Some(r) = resolution {
+                    spec.own_resolution = true;
+                    spec.resolution = if r.as_str() == Some("none") {
+                        None
+                    } else {
+                        Some(parse_duration(r)?)
+                    };
+                }
+                self.limits.push(spec);
+                Some(self.limits.len() - 1)
+            }
+            None => None,
+        };
+        let (sets, cells, members) = match group {
+            Some((sets, dims)) => {
+                let (cells, members) = group_members(pb, sets, dims)
+                    .map_err(|e| Error::Config(format!("subcycle {id}: {e}")))?;
+                (sets.clone(), cells, members.into_iter().map(Some).collect())
+            }
+            None => (Vec::new(), vec![Vec::new()], vec![None]),
+        };
+        let (reltol, abstol) = match tolerance {
+            Some(tol) => {
+                let num = |k: &str, d: f64| -> Result<f64, Error> {
+                    match tol.get(k) {
+                        None => Ok(d),
+                        Some(v) => v.as_f64().ok_or_else(|| {
+                            Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))
+                        }),
+                    }
+                };
+                let reltol = num("reltol", 1e-3)?;
+                let abstol: Vec<f64> = match tol.get("abstol") {
+                    Some(serde_json::Value::Object(m)) => pb
+                        .variables
+                        .iter()
+                        .map(|v| m.get(v).and_then(|x| x.as_f64()).unwrap_or(1e-6))
+                        .collect(),
+                    _ => vec![num("abstol", 1e-6)?; pb.n],
+                };
+                (Some(reltol), abstol)
+            }
+            None => (None, Vec::new()),
+        };
+        let mut groups = Vec::with_capacity(members.len());
+        for (g, member) in members.into_iter().enumerate() {
+            let first_leaf = self.leaves.len();
+            self.restrict = member.map(Arc::new);
+            let built = self.build_node(child, &format!("{path}.subcycle"), pb, needs, false);
+            self.restrict = None;
+            let child = built?;
+            let leaves: Vec<usize> = (first_leaf..self.leaves.len()).collect();
+            let mut err: Vec<usize> = leaves
+                .iter()
+                .flat_map(|&k| self.leaves[k].dofs.iter().copied())
+                .collect();
+            err.sort_unstable();
+            err.dedup();
+            let abstol = if abstol.is_empty() {
+                Vec::new()
+            } else {
+                err.iter().map(|&j| abstol[j]).collect()
+            };
+            groups.push(GroupRun {
+                child,
+                cells: Arc::from(cells[g].clone()),
+                err,
+                abstol,
+                leaves,
+            });
+        }
+        // D182: its leading solves, as step.after's (D138).
+        let after = match after {
+            Some(a) => after_count(
+                &groups[0].child,
+                a,
+                &format!("subcycle {id}: after"),
+                &self.maps,
+            )?,
+            None => 0,
+        };
+        Ok(SNode::GroupedSubcycle {
+            id: id.to_string(),
+            sets: Arc::from(sets),
+            groups,
+            limits,
+            after,
+            reltol,
         })
     }
 
@@ -716,6 +1032,7 @@ impl SNode {
             | SNode::Strang { id, .. }
             | SNode::Subcycle { id, .. }
             | SNode::AdaptiveSubcycle { id, .. }
+            | SNode::GroupedSubcycle { id, .. }
             | SNode::Every { id, .. } => id,
         }
     }
@@ -733,6 +1050,10 @@ fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<
         SNode::Subcycle { id, child, .. }
         | SNode::AdaptiveSubcycle { id, child, .. }
         | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
+        // The groups' children are copies of one child, with its ids.
+        SNode::GroupedSubcycle { id, groups, .. } => {
+            (id, groups.iter().take(1).map(|g| &g.child).collect())
+        }
     };
     if !seen.insert(id.clone()) {
         return Err(Error::Config(format!("duplicate node id {id:?}")));
@@ -761,6 +1082,18 @@ fn build_leaf<T: Scalar>(
     id: &str,
     pb: &ToyProblem<T>,
     needs: Needs,
+) -> Result<LeafSpec<T>, Error> {
+    build_leaf_at(l, id, pb, needs, None)
+}
+
+/// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
+/// `restrict`.
+fn build_leaf_at<T: Scalar>(
+    l: &LeafNode,
+    id: &str,
+    pb: &ToyProblem<T>,
+    needs: Needs,
+    restrict: Option<&BTreeSet<usize>>,
 ) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
@@ -859,6 +1192,11 @@ fn build_leaf<T: Scalar>(
         .collect();
     dofs.sort_unstable();
     dofs.dedup();
+    // A leaf in a grouped subcycle's child at a group advances the group's
+    // elements of its states (spec/methods.md §18.1, D196).
+    if let Some(r) = restrict {
+        dofs.retain(|j| r.contains(j));
+    }
     if dofs.is_empty() {
         return Err(Error::Config(format!(
             "leaf {id}: its operators write nothing"
@@ -2537,6 +2875,213 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         Ok(())
     }
 
+    /// A grouped subcycle's leading solves (`after`, D182) at `a`: the
+    /// first `after` children of its sequence over `[a, a]`. Returns the
+    /// sequence's increment history.
+    fn lead(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        u: &mut [T],
+        a: f64,
+    ) -> Result<Vec<Vec<f64>>, Error> {
+        let mut history = Vec::new();
+        if after > 0 {
+            let SNode::Sequence {
+                children,
+                increments,
+                ..
+            } = child
+            else {
+                unreachable!("a subcycle's after needs a sequence child");
+            };
+            self.exec_sequence(
+                children,
+                increments.as_ref(),
+                0..after,
+                &mut history,
+                u,
+                a,
+                a,
+            )?;
+        }
+        Ok(history)
+    }
+
+    /// The rest of a substep over `[a, b]`: the children after the leading
+    /// solves, or the whole child without `after`.
+    #[allow(clippy::too_many_arguments)]
+    fn rest(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        a: f64,
+        b: f64,
+    ) -> Result<(), Error> {
+        if after == 0 {
+            return self.exec(child, u, a, b, false);
+        }
+        let SNode::Sequence {
+            children,
+            increments,
+            ..
+        } = child
+        else {
+            unreachable!("a subcycle's after needs a sequence child");
+        };
+        self.exec_sequence(
+            children,
+            increments.as_ref(),
+            after..children.len(),
+            history,
+            u,
+            a,
+            b,
+        )
+    }
+
+    /// The leading nodes' records `tape_out[r]`, solves' and maps', get
+    /// the substep's length (D182, D196).
+    fn stamp_solves(&mut self, r: std::ops::Range<usize>, dt: f64) {
+        stamp_lead(&mut self.tape_out[r], dt);
+    }
+
+    /// Group `g`'s substeps under limits (spec/methods.md §18.2): each runs
+    /// the group's leading solves, takes its size from the limits at the
+    /// group, and runs the rest of the child at the group. Returns the
+    /// number of substeps.
+    #[allow(clippy::too_many_arguments)]
+    fn group_limited(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        spec: &LimitSpec,
+        g: usize,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        let (mut a, mut n) = (t0, 0usize);
+        while a != t1 {
+            let r0 = self.tape_out.len();
+            let mut history = self.lead(&gr.child, after, u, a)?;
+            let r1 = self.tape_out.len();
+            let (h, _, isstop) = spec.step_at(u, &self.p, a, t1, "remaining", g)?;
+            let b = if isstop { t1 } else { a + h };
+            self.stamp_solves(r0..r1, b - a);
+            self.rest(&gr.child, after, &mut history, u, a, b)?;
+            a = b;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
+    /// doubling, each pair of half substeps compared with one whole one on
+    /// the group's error elements, sized by an I controller of order 1
+    /// (γ 0.9, qmin 0.2, qmax 10) and capped by the limits at the group.
+    /// A discarded run leaves no record on the tape and the persistent
+    /// state of the group's leaves as it found it. Returns the number of
+    /// substeps, two per accepted pair.
+    #[allow(clippy::too_many_arguments)]
+    fn group_doubling(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        spec: Option<&LimitSpec>,
+        g: usize,
+        reltol: f64,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        const GAMMA: f64 = 0.9;
+        const QMIN: f64 = 0.2;
+        const QMAX: f64 = 10.0;
+        let (mut a, mut n) = (t0, 0usize);
+        let mut proposal = f64::INFINITY;
+        while a != t1 {
+            let r0 = self.tape_out.len();
+            let history = self.lead(&gr.child, after, u, a)?;
+            let r1 = self.tape_out.len();
+            let lim = match spec {
+                Some(s) => s.limit_at(u, &self.p, a, g)?.0,
+                None => f64::INFINITY,
+            };
+            let y: Vec<T> = u.to_vec();
+            let persist: Vec<LeafPersist> =
+                gr.leaves.iter().map(|&k| self.persist[k].clone()).collect();
+            let occ = self.occ.clone();
+            // The parameters too: a map with parameter targets (D146) in
+            // the child changes them.
+            let params = self.p.clone();
+            let restore = |this: &mut Self, mark: usize| {
+                this.tape_out.truncate(mark);
+                for (&k, p) in gr.leaves.iter().zip(&persist) {
+                    this.persist[k] = p.clone();
+                }
+                this.occ = occ.clone();
+                this.p = params.clone();
+            };
+            let mut h = proposal.min(lim).min(t1 - a);
+            loop {
+                let (hs, isstop) = crate::leaf::stop_rule(a, h, t1);
+                let b = if isstop { t1 } else { a + hs };
+                if !isstop && b == a {
+                    return Err(Error::Run(format!(
+                        "DtLessThanMin: subcycle substep h = {h} does not advance t = {a}"
+                    )));
+                }
+                let m = a + (b - a) / 2.0;
+                let mark = self.tape_out.len();
+                // One substep over [a, b], compared with and then discarded.
+                let mut y1 = y.clone();
+                self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                restore(self, mark);
+                // Two over [a, m] and [m, b].
+                let mut y2 = y.clone();
+                self.rest(&gr.child, after, &mut history.clone(), &mut y2, a, m)?;
+                let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
+                self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
+                let mut sum = 0.0;
+                for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                    let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
+                    let sc = at + reltol * u0.abs().max(v2.abs());
+                    let r = (v2 - v1) / sc;
+                    sum += r * r;
+                }
+                let e = if gr.err.is_empty() {
+                    0.0
+                } else {
+                    (sum / gr.err.len() as f64).sqrt()
+                };
+                let q = if e == 0.0 {
+                    1.0 / QMAX
+                } else {
+                    (e.sqrt() / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
+                };
+                if e <= 1.0 {
+                    u.copy_from_slice(&y2);
+                    self.stamp_solves(r0..r1, b - a);
+                    proposal = (b - a) / q;
+                    a = b;
+                    n += 2;
+                    break;
+                }
+                restore(self, mark);
+                h = if e.is_finite() {
+                    (b - a) / q
+                } else {
+                    (b - a) * QMIN
+                };
+                h = h.min(lim).min(t1 - a);
+            }
+        }
+        Ok(n)
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -2780,7 +3325,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         mask: mask.clone(),
                     });
                 }
-                u.copy_from_slice(&out);
+                match &m.only {
+                    None => u.copy_from_slice(&out),
+                    Some(only) => {
+                        for &j in only {
+                            u[j] = out[j];
+                        }
+                    }
+                }
                 self.tape_out.push(TapeRecord::Map {
                     path,
                     t: t0,
@@ -2970,8 +3522,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             }
                             Some(count) if n + 1 == count => Some(t1),
                             Some(_) => {
-                                // The next leading solve carries the exact boundary,
-                                // including when t + dt would round to another value.
+                                // The next leading node, a solve or a map,
+                                // carries the exact boundary, including when
+                                // t + dt would round to another value.
                                 let id = children[0].id();
                                 let next = invocation_path(
                                     self.macro_index,
@@ -2979,8 +3532,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                     self.occ.get(id).copied().unwrap_or(0) + 1,
                                 );
                                 match self.recorded(&next)? {
-                                    Some(TapeRecord::Solve { t, .. }) if a < *t && *t < t1 => Some(*t),
-                                    _ => return Err(Error::Run(format!("replay: {next} is not a solve at the next substep boundary"))),
+                                    Some(TapeRecord::Solve { t, .. } | TapeRecord::Map { t, .. })
+                                        if a < *t && *t < t1 =>
+                                    {
+                                        Some(*t)
+                                    }
+                                    _ => return Err(Error::Run(format!("replay: {next} is not a leading node's record at the next substep boundary"))),
                                 }
                             }
                             None => None,
@@ -2997,15 +3554,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         let b = if let Some(b) = recorded_end {
                             b
                         } else {
-                            // Run the leading solves before the limits and stamp
+                            // Run the leading nodes before the limits and stamp
                             // their elapsed time once the substep is known.
                             let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
                             let b = if isstop { t1 } else { a + h };
-                            for r in &mut self.tape_out[r0..] {
-                                if let TapeRecord::Solve { dt, .. } = r {
-                                    *dt = b - a;
-                                }
-                            }
+                            stamp_lead(&mut self.tape_out[r0..], b - a);
                             b
                         };
                         self.exec_sequence(
@@ -3033,6 +3586,48 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     t: t0,
                     dt: delta,
                     n,
+                    groups: None,
+                });
+            }
+            SNode::GroupedSubcycle {
+                id,
+                sets,
+                groups,
+                limits,
+                after,
+                reltol,
+            } => {
+                let path = self.path(id);
+                if self.replay.is_some() {
+                    return Err(Error::Unimplemented(format!(
+                        "replay: subcycle {path} has group or tolerance, whose replay is not implemented (unsupported_subcycle_adjoint)"
+                    )));
+                }
+                let sched = self.sched;
+                let spec = limits.map(|k| &sched.limits[k]);
+                let mut counts = Vec::with_capacity(groups.len());
+                for (g, gr) in groups.iter().enumerate() {
+                    // spec/methods.md §18.5: the documents at the group's cells.
+                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+                    let n = match (reltol, spec) {
+                        (Some(rt), _) => {
+                            self.group_doubling(gr, *after, spec, g, *rt, u, t0, t1)?
+                        }
+                        (None, Some(spec)) => self.group_limited(gr, *after, spec, g, u, t0, t1)?,
+                        (None, None) => {
+                            return Err(Error::Config(format!(
+                                "subcycle {id}: neither limits nor tolerance"
+                            )))
+                        }
+                    };
+                    counts.push(n);
+                }
+                self.tape_out.push(TapeRecord::Subcycle {
+                    path,
+                    t: t0,
+                    dt: delta,
+                    n: counts.iter().sum(),
+                    groups: Some(counts),
                 });
             }
             SNode::Subcycle { id, child, n } => {
@@ -3054,6 +3649,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     t: t0,
                     dt: delta,
                     n: *n,
+                    groups: None,
                 });
             }
         }
@@ -3379,7 +3975,9 @@ impl<T: Scalar> RunSpec<T> {
             l.resolution = resolution;
         }
         match (&step.after, &mut limits) {
-            (Some(a), Some(l)) => l.after = after_count(&schedule.root, a, "step.after")?,
+            (Some(a), Some(l)) => {
+                l.after = after_count(&schedule.root, a, "step.after", &schedule.maps)?
+            }
             (Some(_), None) => {
                 return Err(Error::Config(
                     "step.after needs step.limits (spec/run-config.md §5)".into(),
@@ -4119,18 +4717,14 @@ impl<T: Scalar> RunSpec<T> {
                 },
                 Some(lim),
             ) => {
-                // step.after (D138): the leading solve nodes at t0, then the
-                // limits on their result give the macro step's end; their
-                // records carry its Δ.
+                // step.after (D138): the leading solve and map nodes at t0,
+                // then the limits on the state and parameters they leave
+                // give the macro step's end; their records carry its Δ.
                 let mut history = Vec::new();
                 ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
-                let (h, reason, isstop) = lim.step(u, p, t0, tau, "tstop")?;
+                let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;
                 let t1 = if isstop { tau } else { t0 + h };
-                for r in &mut ex.tape_out {
-                    if let TapeRecord::Solve { dt, .. } = r {
-                        *dt = t1 - t0;
-                    }
-                }
+                stamp_lead(&mut ex.tape_out, t1 - t0);
                 ex.macro_dt = t1 - t0;
                 ex.stops = stops_in(t0, t1);
                 ex.exec_sequence(

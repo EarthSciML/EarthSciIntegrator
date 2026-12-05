@@ -254,7 +254,7 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// The cell of each index of a leaf's state vector, the model state at
     /// `dofs` (ascending), over the cell axes `axes` (§8.3, D179): its
     /// position in column-major order of the axes' extents. `None` when a
-    /// state variable of the leaf is not whole, does not hold each axis at
+    /// state variable of the leaf does not hold each axis at
     /// exactly one dimension, or holds them with other extents than the
     /// others, or when the operator cannot tell.
     fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {

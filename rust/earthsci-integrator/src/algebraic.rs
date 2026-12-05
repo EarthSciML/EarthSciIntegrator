@@ -60,16 +60,17 @@ pub trait FrozenEval: Send + Sync {
     /// as [`crate::operator::Operator::as_any`] gives it) and of these
     /// frozen observeds at some of the cells of the index sets `sets`
     /// (spec/methods.md §15.9, D190), for the unknowns `dofs` (canonical,
-    /// named `names`): `Ok(None)` when the documents have no such
+    /// named `names`, each its variable's element `elems`): `Ok(None)` when the documents have no such
     /// evaluation, and the node evaluates them over the whole domain.
     fn relax_cells(
         &self,
         residual: Option<&dyn std::any::Any>,
         dofs: &[usize],
         names: &[String],
+        elems: &[usize],
         sets: &[String],
     ) -> Result<Option<Arc<dyn RelaxCells>>, String> {
-        let _ = (residual, dofs, names, sets);
+        let _ = (residual, dofs, names, elems, sets);
         Ok(None)
     }
 }
@@ -176,6 +177,11 @@ pub struct AlgebraicInfo {
     /// observeds at cells (D190), set by the schedule for the node's
     /// cell sets; `None` evaluates them over the whole domain.
     pub relax_cells: Option<RelaxCellsRef>,
+    /// Each unknown's element index in its variable (column-major), when
+    /// the unknowns are not every element of their variables (a solve
+    /// restricted to a subcycle's group, D196); `None` when they are, and
+    /// the index is the position among the variable's unknowns.
+    pub elems: Option<Vec<usize>>,
 }
 
 impl AlgebraicInfo {
@@ -199,6 +205,20 @@ impl AlgebraicInfo {
             self.lower.iter().map(|b| v(b, f64::NEG_INFINITY)).collect(),
             self.upper.iter().map(|b| v(b, f64::INFINITY)).collect(),
         )
+    }
+
+    /// Each unknown's element index in its variable: [`AlgebraicInfo::elems`],
+    /// or its position among its variable's unknowns.
+    pub fn elems(&self) -> Vec<usize> {
+        if let Some(e) = &self.elems {
+            return e.clone();
+        }
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        self.names
+            .iter()
+            .enumerate()
+            .map(|(i, z)| i - *first.entry(z.as_str()).or_insert(i))
+            .collect()
     }
 
     /// Whether any DOF has a bound.
@@ -233,6 +253,7 @@ impl AlgebraicInfo {
             vjp: infos.iter().flat_map(|i| i.vjp.iter().cloned()).collect(),
             fvjp: vec![],
             relax_cells: None,
+            elems: None,
         };
         for i in infos {
             out.dofs.extend(&i.dofs);
@@ -464,7 +485,10 @@ fn relax_groups(
             ))
         })?;
         let ext = info.extents.get(z).cloned().unwrap_or_default();
-        let mut rem = i - first[z.as_str()];
+        let mut rem = match &info.elems {
+            Some(e) => e[i],
+            None => i - first[z.as_str()],
+        };
         let mut idx = Vec::with_capacity(ext.len());
         for &e in &ext {
             idx.push(rem % e.max(1));
@@ -1124,6 +1148,12 @@ struct Blocks<'a> {
     /// The unknown variable of each position (a relax method's observeds
     /// are named per unknown).
     names: &'a [String],
+    /// Each position's element of its unknown variable (column-major), and
+    /// each unknown variable's element count: a relax observed over the
+    /// whole variable is read at the element, also when the solve is
+    /// restricted to a subcycle's group (D196).
+    elems: Vec<usize>,
+    sizes: BTreeMap<String, usize>,
     /// A relax node's evaluation at cells (D190).
     cells: Option<&'a dyn RelaxCells>,
 }
@@ -1174,6 +1204,8 @@ impl<'a> Blocks<'a> {
             blocks,
             of,
             names: &info.names,
+            elems: info.elems(),
+            sizes: unknown_sizes(info),
             cells,
         })
     }
@@ -1702,14 +1734,24 @@ fn attempt<T: Scalar>(
     Ok((z, false, m.maxiter))
 }
 
+/// Each unknown variable's element count, from its extents.
+fn unknown_sizes(info: &AlgebraicInfo) -> BTreeMap<String, usize> {
+    info.extents
+        .iter()
+        .map(|(z, e)| (z.clone(), e.iter().product()))
+        .collect()
+}
+
 /// Per DOF, the frozen observed and element a `relax` part names for its
-/// unknown (§15.9), `None` where the part names none.
+/// unknown (§15.9), `None` where the part names none. An observed of the
+/// unknown's shape is read at the DOF's element of its variable.
 fn relax_slots(
-    unknowns: &[String],
+    bl: &Blocks<'_>,
     names: &[String],
     part: &BTreeMap<String, String>,
     sizes: &[usize],
 ) -> Result<Vec<Option<(usize, usize)>>, Error> {
+    let unknowns = bl.names;
     let mut out = Vec::with_capacity(unknowns.len());
     let mut spans: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for (i, z) in unknowns.iter().enumerate() {
@@ -1728,6 +1770,7 @@ fn relax_slots(
         let (first, count) = spans[z.as_str()];
         let e = match sizes[k] {
             1 => 0,
+            size if bl.sizes.get(z.as_str()) == Some(&size) => bl.elems[i],
             size if size == count => i - first,
             size => {
                 return Err(Error::Config(format!(
@@ -1767,10 +1810,10 @@ fn relax_attempt<T: Scalar>(
     let mut z = proj(z0, l, h);
     let vals0 = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
     let sizes: Vec<usize> = vals0.iter().map(Vec::len).collect();
-    let cap = relax_slots(bl.names, names, &rx.capacity, &sizes)?;
-    let meas = relax_slots(bl.names, names, &rx.measure, &sizes)?;
-    let snap = relax_slots(bl.names, names, &rx.snap, &sizes)?;
-    let stop = relax_slots(bl.names, names, &rx.stop, &sizes)?;
+    let cap = relax_slots(bl, names, &rx.capacity, &sizes)?;
+    let meas = relax_slots(bl, names, &rx.measure, &sizes)?;
+    let snap = relax_slots(bl, names, &rx.snap, &sizes)?;
+    let stop = relax_slots(bl, names, &rx.stop, &sizes)?;
     let at = |vals: &[Vec<f64>], s: Option<(usize, usize)>| s.map(|(k, e)| vals[k][e]);
     let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
     let nb = bl.blocks.len();
@@ -2138,6 +2181,8 @@ impl<'a> Blocks<'a> {
             blocks,
             of,
             names: &info.names,
+            elems: info.elems(),
+            sizes: unknown_sizes(info),
             cells: None,
         }
     }
@@ -2500,5 +2545,124 @@ mod relax_cell_tests {
         let mut g = [f64::NAN; 2];
         r.g_at_cells(&Cell, &mut x, &[], &[0], &mut g);
         assert_eq!(g.map(f64::to_bits), [1.0f64.to_bits(), 0.0f64.to_bits()]);
+    }
+}
+
+/// An operator's unknowns restricted to a subcycle's group (spec/methods.md
+/// §18.1, D196): the unknowns at the DOFs `keep`, in their order, with
+/// their bounds, element indices and the blocks among them (a block the
+/// group splits is refused), and the frozen documents with their
+/// Jacobian's positions renumbered. The parameter products are dropped: a
+/// run with an adjoint refuses the subcycle.
+pub fn restrict_info(
+    info: &AlgebraicInfo,
+    keep: &std::collections::BTreeSet<usize>,
+) -> Result<AlgebraicInfo, String> {
+    let elems = info.elems();
+    let pos: Vec<usize> = (0..info.dofs.len())
+        .filter(|&i| keep.contains(&info.dofs[i]))
+        .collect();
+    if pos.is_empty() {
+        return Err("the group holds none of its unknowns".into());
+    }
+    let mut new_of = vec![None; info.dofs.len()];
+    for (k, &i) in pos.iter().enumerate() {
+        new_of[i] = Some(k);
+    }
+    let blocks = match &info.blocks {
+        None => None,
+        Some(bs) => {
+            let mut out = Vec::new();
+            for b in bs {
+                let m: Vec<Option<usize>> = b.iter().map(|&i| new_of[i]).collect();
+                if m.iter().all(Option::is_none) {
+                    continue;
+                }
+                if m.iter().any(Option::is_none) {
+                    return Err("one of its blocks lies in two groups".into());
+                }
+                out.push(m.into_iter().flatten().collect());
+            }
+            Some(out)
+        }
+    };
+    let frozen = info.frozen.as_ref().map(|Frozen(f)| {
+        Frozen(Arc::new(RestrictedFrozen {
+            inner: Arc::clone(f),
+            new_of: new_of.clone(),
+        }) as Arc<dyn FrozenEval>)
+    });
+    let pick = |v: &[Option<Bound>]| pos.iter().map(|&i| v[i].clone()).collect();
+    Ok(AlgebraicInfo {
+        dofs: pos.iter().map(|&i| info.dofs[i]).collect(),
+        names: pos.iter().map(|&i| info.names[i].clone()).collect(),
+        lower: pick(&info.lower),
+        upper: pick(&info.upper),
+        frozen,
+        blocks,
+        doc: info.doc.clone(),
+        extents: info.extents.clone(),
+        vjp: Vec::new(),
+        fvjp: Vec::new(),
+        relax_cells: None,
+        elems: Some(pos.iter().map(|&i| elems[i]).collect()),
+    })
+}
+
+/// Frozen documents whose Jacobian is over a group's unknowns: the
+/// positions `new_of` maps (entries at other positions dropped).
+struct RestrictedFrozen {
+    inner: Arc<dyn FrozenEval>,
+    new_of: Vec<Option<usize>>,
+}
+
+impl RestrictedFrozen {
+    fn renumber(&self, a: Entries) -> Entries {
+        a.into_iter()
+            .filter_map(|((r, c), v)| Some(((self.new_of[r]?, self.new_of[c]?), v)))
+            .collect()
+    }
+}
+
+impl FrozenEval for RestrictedFrozen {
+    fn forcing_refresh_times(&self) -> &[f64] {
+        self.inner.forcing_refresh_times()
+    }
+
+    fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        self.inner.values(x, p, t)
+    }
+
+    fn has_jacobian(&self) -> bool {
+        self.inner.has_jacobian()
+    }
+
+    fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<Entries, String> {
+        Ok(self.renumber(self.inner.jacobian(x, p, t)?))
+    }
+
+    fn jacobian_at(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+    ) -> Result<Entries, String> {
+        Ok(self.renumber(self.inner.jacobian_at(x, frozen, p, t)?))
+    }
+
+    fn names(&self) -> &[String] {
+        self.inner.names()
+    }
+
+    fn relax_cells(
+        &self,
+        residual: Option<&dyn std::any::Any>,
+        dofs: &[usize],
+        names: &[String],
+        elems: &[usize],
+        sets: &[String],
+    ) -> Result<Option<Arc<dyn RelaxCells>>, String> {
+        self.inner.relax_cells(residual, dofs, names, elems, sets)
     }
 }
