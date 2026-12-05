@@ -395,6 +395,24 @@ const PLAN_FILES = String[]
             end
             @test !isempty(walked) && walked == one_by_one(b, ops)
         end
+        large = BandEntry(
+            "a", "b", [(1, 512)], Union{String, Int}["i"],
+            Any[op("+", "i", "j"), call("lookup", Dict("k" => op("-", "j", 1)))],
+            [("j", 1, 512), ("k", 1, 2)], op(">=", "j", 2)
+        )
+        binding = EarthSciIntegrator.BandBinding(large)
+        budget = EarthSciIntegrator.BAND_CACHE_SLOTS
+        @test isempty(EarthSciIntegrator.BandIndexValues(large.col_idx[1], binding, budget).values)
+        @test length(EarthSciIntegrator.BandIndexValues(large.guard, binding, budget).values) == 512
+        # The lookup would fail at j = 1 if the guard were applied late,
+        # and at j = 4 if the walk continued after the visitor stopped.
+        walked = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+        complete = EarthSciIntegrator.walk_band_points(large, ops) do cell, cc, col
+            push!(walked, (cell, cc, col))
+            return length(walked) < 2
+        end
+        @test !complete
+        @test walked == [([1], [2, 1], [3, 2]), ([1], [3, 1], [4, 1])]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]

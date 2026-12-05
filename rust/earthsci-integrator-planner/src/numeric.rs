@@ -1167,14 +1167,18 @@ pub fn band_points(
     .map(|_| ())
 }
 
-/// The index names a band binds at each of its points: its row indices that
-/// are names, then its contracted names, a name bound twice taking its last
-/// binding (as a map filled in that order holds it).
+/// The index names a band binds at each of its points and the current point's
+/// values. A name bound twice takes its last binding, with contracted indices
+/// following row indices.
 struct BandBinding {
     names: Vec<String>,
     /// Per name: where its value comes from (the row cell's dimension, or
     /// the contracted cell's after the row's) and the range it takes.
     from: Vec<(usize, i64, i64)>,
+    varying_dimensions: usize,
+    vals: Vec<i64>,
+    env: HashMap<String, f64>,
+    env_current: bool,
 }
 
 impl BandBinding {
@@ -1182,6 +1186,11 @@ impl BandBinding {
         let mut out = BandBinding {
             names: vec![],
             from: vec![],
+            varying_dimensions: b.rows.iter().filter(|(lo, hi)| hi > lo).count()
+                + b.contracted.iter().filter(|(_, lo, hi)| hi > lo).count(),
+            vals: vec![],
+            env: HashMap::new(),
+            env_current: false,
         };
         let mut bind = |name: &str, at: usize, lo: i64, hi: i64| {
             match out.names.iter().position(|n| n == name) {
@@ -1200,25 +1209,41 @@ impl BandBinding {
         for (k, (n, lo, hi)) in b.contracted.iter().enumerate() {
             bind(n, b.ridx.len() + k, *lo, *hi);
         }
+        out.vals.resize(out.names.len(), 0);
+        out.env
+            .extend(out.names.iter().map(|name| (name.clone(), 0.0)));
         out
     }
 
-    /// The value of every name at the point `(cell, cc)`.
-    fn values(&self, cell: &[i64], cc: &[i64], out: &mut [i64]) {
-        for (v, &(at, _, _)) in out.iter_mut().zip(&self.from) {
+    fn set_point(&mut self, cell: &[i64], cc: &[i64]) {
+        for (v, &(at, _, _)) in self.vals.iter_mut().zip(&self.from) {
             *v = if at < cell.len() {
                 cell[at]
             } else {
                 cc[at - cell.len()]
             };
         }
+        self.env_current = false;
+    }
+
+    /// Fill the evaluator's bindings at most once per point, on a miss or
+    /// when an expression is evaluated without a cache.
+    fn env(&mut self) -> &HashMap<String, f64> {
+        if !self.env_current {
+            for (name, &val) in self.names.iter().zip(&self.vals) {
+                *self.env.get_mut(name).expect("initialized band index") = val as f64;
+            }
+            self.env_current = true;
+        }
+        &self.env
     }
 }
 
-/// A column index or guard of a band, evaluated once for each value of the
-/// band's index names it reads. It is a function of those names alone, so a
-/// point whose names it reads take values met before has the value they
-/// gave then, from the same evaluation.
+/// At most 65,536 cached values across all expressions of one band. Large
+/// projections and expressions with no reuse use the usual evaluator directly.
+const BAND_CACHE_SLOTS: usize = 1 << 16;
+
+/// A column index or guard, optionally cached by the index names it reads.
 struct BandIndexValues<'e> {
     expr: &'e Expr,
     /// Per name it reads: its position in the binding, its range's low end
@@ -1228,48 +1253,59 @@ struct BandIndexValues<'e> {
 }
 
 impl<'e> BandIndexValues<'e> {
-    fn new(expr: &'e Expr, binding: &BandBinding) -> Self {
+    fn new(expr: &'e Expr, binding: &BandBinding, remaining: &mut usize) -> Self {
+        let (reads, values) = match Self::cache_dimensions(expr, binding, *remaining) {
+            Some((reads, len)) => {
+                *remaining -= len;
+                (reads, vec![None; len])
+            }
+            None => (vec![], vec![]),
+        };
+        Self {
+            expr,
+            reads,
+            values,
+        }
+    }
+
+    fn cache_dimensions(
+        expr: &Expr,
+        binding: &BandBinding,
+        remaining: usize,
+    ) -> Option<(Vec<(usize, i64, usize)>, usize)> {
         // A reference's body is read through the operator registry, so an
         // expression holding one is taken to read every name.
         let free = (!has_reference(expr)).then(|| earthsci_ast::free_variables(expr));
         let mut reads = Vec::new();
         let mut len = 1usize;
         for (i, (name, &(_, lo, hi))) in binding.names.iter().zip(&binding.from).enumerate() {
-            if free.as_ref().is_some_and(|f| !f.contains(name)) {
+            if lo >= hi || free.as_ref().is_some_and(|f| !f.contains(name)) {
                 continue;
             }
             reads.push((i, lo, len));
-            len = len.saturating_mul(usize::try_from(hi - lo + 1).unwrap_or(0));
+            let width = usize::try_from(hi.checked_sub(lo)?.checked_add(1)?).ok()?;
+            len = len.checked_mul(width)?;
+            if len > remaining {
+                return None;
+            }
         }
-        BandIndexValues {
-            expr,
-            reads,
-            values: vec![None; len],
-        }
+        // Reading every varying dimension gives a different key at each point.
+        (len <= remaining && reads.len() < binding.varying_dimensions).then_some((reads, len))
     }
 
-    /// The value at the point whose names take `vals`.
-    fn at(
-        &mut self,
-        binding: &BandBinding,
-        vals: &[i64],
-        ops: &OperatorRegistry,
-    ) -> Result<f64, String> {
+    fn at(&mut self, binding: &mut BandBinding, ops: &OperatorRegistry) -> Result<f64, String> {
+        if self.values.is_empty() {
+            return eval_band_value(self.expr, binding.env(), ops);
+        }
         let slot: usize = self
             .reads
             .iter()
-            .map(|&(i, lo, stride)| (vals[i] - lo) as usize * stride)
+            .map(|&(i, lo, stride)| (binding.vals[i] - lo) as usize * stride)
             .sum();
         if let Some(v) = self.values[slot] {
             return Ok(v);
         }
-        let bind: HashMap<String, f64> = binding
-            .names
-            .iter()
-            .zip(vals)
-            .map(|(n, &v)| (n.clone(), v as f64))
-            .collect();
-        let v = eval_band_value(self.expr, &bind, ops)?;
+        let v = eval_band_value(self.expr, binding.env(), ops)?;
         self.values[slot] = Some(v);
         Ok(v)
     }
@@ -1294,25 +1330,25 @@ pub(crate) fn walk_band_points(
     } else {
         cells(&cranges)
     };
-    let binding = BandBinding::of(b);
+    let mut binding = BandBinding::of(b);
+    let mut remaining = BAND_CACHE_SLOTS;
     let mut guard = b
         .guard
         .as_ref()
         .filter(|_| check_guard)
-        .map(|g| BandIndexValues::new(g, &binding));
+        .map(|g| BandIndexValues::new(g, &binding, &mut remaining));
     let mut cidx: Vec<BandIndexValues> = b
         .cidx
         .iter()
-        .map(|c| BandIndexValues::new(c, &binding))
+        .map(|c| BandIndexValues::new(c, &binding, &mut remaining))
         .collect();
-    let mut vals = vec![0i64; binding.names.len()];
     let mut col = vec![0i64; cidx.len()];
     for cell in &rows {
         for cc in &ccells {
-            binding.values(cell, cc, &mut vals);
+            binding.set_point(cell, cc);
             if let Some(guard) = guard.as_mut() {
                 let value = guard
-                    .at(&binding, &vals, ops)
+                    .at(&mut binding, ops)
                     .map_err(|e| format!("band guard: {e}"))?;
                 if value == 0.0 {
                     continue;
@@ -1320,7 +1356,7 @@ pub(crate) fn walk_band_points(
             }
             for (c, v) in col.iter_mut().zip(cidx.iter_mut()) {
                 *c = v
-                    .at(&binding, &vals, ops)
+                    .at(&mut binding, ops)
                     .map(|v| v.round() as i64)
                     .map_err(|e| format!("column index: {e}"))?;
             }
@@ -1733,6 +1769,52 @@ mod tests {
             assert!(!walked.is_empty());
             assert_eq!(walked, points_one_by_one(&en, &ops).unwrap(), "{band}");
         }
+    }
+
+    #[test]
+    fn oversized_band_cache_keeps_guard_and_early_exit() {
+        let band = serde_json::json!({
+            "row": "a", "col": "b", "rows": [[1, 512]], "row_idx": ["i"],
+            "contracted": [["j", 1, 512], ["k", 1, 2]],
+            "where": {"op": ">=", "args": ["j", 2]},
+            "col_idx": [
+                {"op": "+", "args": ["i", "j"]},
+                {"op": "apply_operator", "args": [], "name": "lookup",
+                 "bindings": {"j": {"op": "-", "args": ["j", 1]}}}
+            ],
+            "coef": 1
+        });
+        let definitions = serde_json::json!({
+            "lookup": {"params": ["j"], "body": {"op": "index", "args": [
+                {"op": "const", "args": [], "value": [2, 1]}, "j"
+            ]}}
+        });
+        let ops = OperatorRegistry::from_json(definitions.as_object().unwrap());
+        let en = earthsci_astdiff::parse_band(&band).unwrap();
+        let binding = BandBinding::of(&en.band);
+        let mut remaining = BAND_CACHE_SLOTS;
+        let index = BandIndexValues::new(&en.band.cidx[0], &binding, &mut remaining);
+        assert!(index.values.is_empty());
+        let guard = BandIndexValues::new(en.band.guard.as_ref().unwrap(), &binding, &mut remaining);
+        assert_eq!(guard.values.len(), 512);
+        assert_eq!(remaining, BAND_CACHE_SLOTS - 512);
+
+        // The lookup would fail at j = 1 if the guard were applied late,
+        // and at j = 4 if the walk continued after the visitor stopped.
+        let mut points = Vec::new();
+        let complete = walk_band_points(&en, &ops, true, |row, contracted, col| {
+            points.push((row.to_vec(), contracted.to_vec(), col.to_vec()));
+            points.len() < 2
+        })
+        .unwrap();
+        assert!(!complete);
+        assert_eq!(
+            points,
+            [
+                (vec![1], vec![2, 1], vec![3, 2]),
+                (vec![1], vec![3, 1], vec![4, 1])
+            ]
+        );
     }
 
     #[test]

@@ -722,25 +722,28 @@ end
 """
     BandBinding(b)
 
-The index names band `b` binds at each of its points: its row indices that
-are names, then its contracted names, a name bound twice taking its last
-binding (as a dictionary filled in that order holds it). `from` gives, per
-name, the position of its value in the point (the row cell's dimensions,
-then the contracted cell's) and the range it takes.
+The index names band `b` binds and their values at the current point. A name
+bound twice takes its last binding, with contracted indices following row
+indices. `from` gives each name's dimension and range.
 """
-struct BandBinding
+mutable struct BandBinding
     names::Vector{String}
     from::Vector{NTuple{3, Int}}
+    varying_dimensions::Int
+    vals::Vector{Int}
+    env::Dict{String, Float64}
+    env_current::Bool
 end
 function BandBinding(b::BandEntry)
-    out = BandBinding(String[], NTuple{3, Int}[])
+    names = String[]
+    from = NTuple{3, Int}[]
     function bind!(n, at, lo, hi)
-        i = findfirst(==(n), out.names)
+        i = findfirst(==(n), names)
         if i === nothing
-            push!(out.names, n)
-            push!(out.from, (at, lo, hi))
+            push!(names, n)
+            push!(from, (at, lo, hi))
         else
-            out.from[i] = (at, lo, hi)
+            from[i] = (at, lo, hi)
         end
         return nothing
     end
@@ -750,28 +753,39 @@ function BandBinding(b::BandEntry)
     for (j, (n, lo, hi)) in enumerate(b.contracted)
         bind!(n, length(b.row_idx) + j, lo, hi)
     end
-    return out
+    varying = count(((lo, hi),) -> lo < hi, b.rows) + count(((_, lo, hi),) -> lo < hi, b.contracted)
+    return BandBinding(names, from, varying, zeros(Int, length(names)), Dict(n => 0.0 for n in names), false)
 end
 
-"""The value of every name of `bb` at the point `(cell, cc)`, into `out`."""
-function binding_values!(out, bb::BandBinding, cell, cc)
+function set_band_point!(bb::BandBinding, cell, cc)
     n = length(cell)
     for (i, (at, _, _)) in enumerate(bb.from)
-        out[i] = at <= n ? cell[at] : cc[at - n]
+        bb.vals[i] = at <= n ? cell[at] : cc[at - n]
     end
-    return out
+    bb.env_current = false
+    return nothing
 end
 
-"""
-    BandIndexValues(raw, bb)
+"""The evaluator's bindings, filled at most once per point on demand."""
+function band_env(bb::BandBinding)
+    if !bb.env_current
+        for (name, val) in zip(bb.names, bb.vals)
+            bb.env[name] = val
+        end
+        bb.env_current = true
+    end
+    return bb.env
+end
 
-A column index or guard of a band (`raw` as the plan writes it), evaluated
-once for each value of the band's index names it reads. It is a function of
-those names alone, so a point whose names it reads take values met before
-has the value they gave then, from the same evaluation. `reads` holds, per
-name read, its position in `bb`, its range's low end and its stride in
-`values`. A reference's body is read through the operator registry, so an
-expression holding one is taken to read every name.
+# Limit the combined cache across a band's column indices and guard. Larger
+# projections and expressions with no reuse use the usual evaluator directly.
+const BAND_CACHE_SLOTS = 1 << 16
+
+"""
+    BandIndexValues(raw, bb, remaining)
+
+A column index or guard, optionally cached by the index names it reads.
+`reads` holds each cached name's position in `bb`, range start and stride.
 """
 struct BandIndexValues
     expr::Any
@@ -779,30 +793,44 @@ struct BandIndexValues
     values::Vector{Float64}
     known::BitVector
 end
-function BandIndexValues(raw, bb::BandBinding)
+function BandIndexValues(raw, bb::BandBinding, remaining::Int)
     expr = index_expr(raw)
+    dims = band_cache_dimensions(raw, expr, bb, remaining)
+    dims === nothing && return BandIndexValues(expr, NTuple{3, Int}[], Float64[], falses(0))
+    reads, len = dims
+    return BandIndexValues(expr, reads, Vector{Float64}(undef, len), falses(len))
+end
+
+function band_cache_dimensions(raw, expr, bb::BandBinding, remaining::Int)
+    # A reference's body is read through the registry, so a reference is
+    # taken to read every name.
     free = has_band_reference(raw) ? nothing :
         expr isa AbstractString ? Set{String}([expr]) :
         expr isa Real ? Set{String}() : EarthSciAST.free_variables(expr)
     reads = NTuple{3, Int}[]
     len = 1
     for (i, (n, (_, lo, hi))) in enumerate(zip(bb.names, bb.from))
+        lo < hi || continue
         free === nothing || n in free || continue
+        width = widen(hi) - widen(lo) + 1
+        width <= remaining ÷ len || return nothing
         push!(reads, (i, lo, len))
-        len *= max(hi - lo + 1, 0)
+        len *= Int(width)
     end
-    return BandIndexValues(expr, reads, Vector{Float64}(undef, len), falses(len))
+    # Reading every varying dimension gives a different key at each point.
+    len <= remaining && length(reads) < bb.varying_dimensions || return nothing
+    return reads, len
 end
 
-"""The value of `v` at the point whose names of `bb` take `vals`, resolving calls against `ops`."""
-function band_value(v::BandIndexValues, bb::BandBinding, vals, ops)
+"""The value of `v` at the current point of `bb`, resolving calls against `ops`."""
+function band_value(v::BandIndexValues, bb::BandBinding, ops)
+    isempty(v.values) && return eval_value(v.expr, band_env(bb), ops)
     slot = 1
     for (i, lo, stride) in v.reads
-        slot += (vals[i] - lo) * stride
+        slot += (bb.vals[i] - lo) * stride
     end
     v.known[slot] && return v.values[slot]
-    bind = Dict{String, Float64}(n => vals[i] for (i, n) in enumerate(bb.names))
-    x = eval_value(v.expr, bind, ops)
+    x = eval_value(v.expr, band_env(bb), ops)
     v.values[slot] = x
     v.known[slot] = true
     return x
@@ -813,13 +841,18 @@ function walk_band_points(visit, b::BandEntry, operators)
     rowcells = box_cells(b.rows)
     ccells = box_cells([(lo, hi) for (_, lo, hi) in b.contracted])
     bb = BandBinding(b)
-    cidx = BandIndexValues[BandIndexValues(x, bb) for x in b.col_idx]
-    guard = b.guard === nothing ? nothing : BandIndexValues(b.guard, bb)
-    vals = zeros(Int, length(bb.names))
+    guard = b.guard === nothing ? nothing : BandIndexValues(b.guard, bb, BAND_CACHE_SLOTS)
+    remaining = BAND_CACHE_SLOTS - (guard === nothing ? 0 : length(guard.values))
+    cidx = BandIndexValues[]
+    for x in b.col_idx
+        v = BandIndexValues(x, bb, remaining)
+        remaining -= length(v.values)
+        push!(cidx, v)
+    end
     for cell in rowcells, cc in ccells
-        binding_values!(vals, bb, cell, cc)
-        guard === nothing || band_value(guard, bb, vals, operators) != 0 || continue
-        visit(cell, cc, Int[Int(round(band_value(x, bb, vals, operators))) for x in cidx]) || return false
+        set_band_point!(bb, cell, cc)
+        guard === nothing || band_value(guard, bb, operators) != 0 || continue
+        visit(cell, cc, Int[Int(round(band_value(x, bb, operators))) for x in cidx]) || return false
     end
     return true
 end
