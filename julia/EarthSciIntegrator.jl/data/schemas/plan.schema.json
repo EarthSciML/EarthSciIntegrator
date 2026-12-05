@@ -254,7 +254,7 @@
         "writes": {"$ref": "#/$defs/sortedNames"},
         "reads": {"$ref": "#/$defs/sortedNames"},
         "forcing": {
-          "description": "The data-fed parameters among reads (spec/plan.md §5.3, D87). Present only when non-empty.",
+          "description": "The data-fed parameters among reads and those needed by the held-values document (spec/plan.md §5.3 and §6.9). Present only when non-empty.",
           "allOf": [{"$ref": "#/$defs/sortedNames"}, {"minItems": 1}]
         },
         "frozen": {

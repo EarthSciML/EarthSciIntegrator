@@ -237,6 +237,11 @@ function check_reserved_names(file::EarthSciAST.EsmFile)
     return
 end
 
+function operator_forcing_reads(m, op, held)
+    names = held === nothing ? op.reads : union(op.reads, observed_closure(m, held))
+    return forcing_among(m, names)
+end
+
 """The plan's object for an operator (§3, §5)."""
 function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     op.structure === nothing && throw(PlannerStageError("operator $(op.name)'s structure (§5.4) needs EarthSciASTDiff"))
@@ -265,7 +270,7 @@ function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     )
     # §5.4.1 (D165): the held observeds, in order.
     held === nothing || (d["held"] = Any[held...])
-    f = forcing_among(m, op.reads)
+    f = operator_forcing_reads(m, op, held)
     isempty(f) || (d["forcing"] = f)               # §5.3
     return d
 end

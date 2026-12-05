@@ -1110,15 +1110,25 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
-        if self.rhs.prog.forcing_slot_names().is_empty()
-            && self
-                .jacobian
+        let reads_data = |doc: &Document| {
+            doc.prog
+                .program()
+                .forcing_slots()
+                .iter()
+                .any(|slot| slot.kind != SlotKind::ArrayParameter)
+        };
+        if reads_data(&self.rhs)
+            || self.jacobian.as_ref().is_some_and(reads_data)
+            || self.time.as_ref().is_some_and(|(doc, _)| reads_data(doc))
+            || self
+                .held
                 .as_ref()
-                .is_none_or(|j| j.prog.forcing_slot_names().is_empty())
+                .is_some_and(|held| reads_data(&held.values))
         {
-            return Vec::new();
+            self.rhs.timeline.refresh_times().to_vec()
+        } else {
+            Vec::new()
         }
-        self.rhs.timeline.refresh_times().to_vec()
     }
     fn provides_jac_over(&self, dofs: &[usize]) -> bool {
         self.jacobian.is_some() && (!self.split_jacobian || dofs == self.writes)
@@ -1659,6 +1669,7 @@ fn load_plan_from<T: Scalar>(
     }
     let mut built = Vec::new();
     let mut slots: BTreeMap<String, earthsci_ast::ForcingSlot> = BTreeMap::new();
+    let mut sample_programs = BTreeMap::new();
     for (name, role) in &names {
         let entry = &plan["operators"][name];
         if !entry.is_object() {
@@ -1767,6 +1778,19 @@ fn load_plan_from<T: Scalar>(
         for (prog, path) in progs {
             register_forcing_slots(prog, &sizes, &forcing, &mut slots)
                 .map_err(|e| refuse(name, path, e))?;
+        }
+        // The sampled observeds can be the only readers of a data slot.
+        // Build their documents before selecting the timeline's providers.
+        for kind in ["held", "lagged", "averaged", "step_start"] {
+            if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
+                let (_, prog) = src
+                    .build_program(path, tspan)
+                    .map_err(|e| refuse(name, path, e))?;
+                let sizes = index_set_sizes(src, path).map_err(|e| refuse(name, path, e))?;
+                register_forcing_slots(&prog, &sizes, &forcing, &mut slots)
+                    .map_err(|e| refuse(name, path, e))?;
+                sample_programs.insert(path.as_str(), prog);
+            }
         }
         match &model {
             None => {
@@ -2212,9 +2236,9 @@ fn load_plan_from<T: Scalar>(
             let hp = docs
                 .get(&(name.clone(), "held".to_string()))
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no held document")))?;
-            let (_, hprog) = src
-                .build_program(hp, tspan)
-                .map_err(|e| refuse(name, hp, e))?;
+            let hprog = sample_programs
+                .remove(hp.as_str())
+                .expect("held program was built before the forcing timeline");
             let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
             let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
@@ -2248,15 +2272,15 @@ fn load_plan_from<T: Scalar>(
                         state.names
                     )));
                 }
-                let sample = |kind: &str, names: Vec<String>| -> Result<_, Error> {
+                let mut sample = |kind: &str, names: Vec<String>| -> Result<_, Error> {
                     if names.is_empty() {
                         return Ok(None);
                     }
                     let path = docs.get(&(name.clone(), kind.to_string()));
                     let doc = if let Some(path) = path {
-                        let (_, prog) = src
-                            .build_program(path, tspan)
-                            .map_err(|e| refuse(name, path, e))?;
+                        let prog = sample_programs
+                            .remove(path.as_str())
+                            .expect("sample program was built before the forcing timeline");
                         Some(
                             Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
                                 .map_err(|e| refuse(name, path, e))?,
@@ -2279,9 +2303,9 @@ fn load_plan_from<T: Scalar>(
                     .ok_or_else(|| {
                         cfg(format!("operator {name}: the plan has no lagged document"))
                     })?;
-                let (_, lprog) = src
-                    .build_program(lp, tspan)
-                    .map_err(|e| refuse(name, lp, e))?;
+                let lprog = sample_programs
+                    .remove(lp.as_str())
+                    .expect("lagged program was built before the forcing timeline");
                 let ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, lp, e))?;
                 state = state
