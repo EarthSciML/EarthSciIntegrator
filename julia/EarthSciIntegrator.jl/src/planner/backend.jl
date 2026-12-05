@@ -891,6 +891,15 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
         # hold beside it (D153).
         fs = sort!([f for (f, c) in axes.faces if c == axes.vertical])
         isempty(fs) || (s["column"]["faces"] = Any[fs...])
+        # The other axes of the model's states (D191): a banded leaf's columns
+        # keep their elements inside a level, or in a border.
+        os = sort!(
+            [
+                X for X in keys(m.sizes) if axis_role(axes, X) === :other && !haskey(axes.faces, X) &&
+                    any(x -> X in get(m.shapes, x, String[]), m.states)
+            ]
+        )
+        isempty(os) || (s["column"]["other"] = Any[os...])
     elseif loc === :stencil
         s["stencil"] = Dict{String, Any}("footprint" => stencil_footprint(pattern(), m, axes))
     end

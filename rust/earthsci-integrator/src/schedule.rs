@@ -2019,14 +2019,16 @@ fn imex_partition(
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D131, D153) over its state vector `dofs`. Its columns hold the
-/// states the leaf's own operators `ops` write: some operator is a column
-/// operator over those (`column_variables`), and all of those agree. The other
-/// DOFs of the leaf, which only its frozen operators write (D145), are
-/// decoupled. The half-bandwidths are the largest distances below and above
-/// the diagonal, in level-major local indices, of the band entries of the
-/// operators the method differentiates inside the columns; their
-/// entries from a column row into a decoupled DOF are the couplings.
+/// §8.3, D131, D153, D191) over its state vector `dofs`. Its columns hold
+/// the states the leaf's own operators `ops` write: some operator is a
+/// column operator over those (`column_variables`), and all of those agree.
+/// A state with levels is in the columns' bands, its other axes inside each
+/// level; one without is in the columns' borders. The other DOFs of the
+/// leaf, which only its frozen operators write (D145), are decoupled. The
+/// half-bandwidths are the largest distances below and above the diagonal,
+/// in level-major local indices, of the band entries of the operators the
+/// method differentiates inside the bands; their entries from a column row
+/// into a decoupled DOF are the couplings.
 fn column_structure<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],
     dofs: &[usize],
@@ -2053,17 +2055,18 @@ fn column_structure<T: Scalar>(
     }
     let Some(c) = col else {
         return Err(refuse(
-            "no column operator whose axis (or a face set of it) every state the leaf's own \
-             operators write holds, over the same horizontal positions",
+            "no column operator over the states the leaf's own operators write: each must be \
+             whole, hold its axis (or a face set of it) at one dimension at most, and have the \
+             same horizontal index sets of the same extents, and one must hold the axis",
         ));
     };
     let leaf = |j: usize| dofs.binary_search(&j).ok();
     let vars: Vec<ColumnVar> = c
         .vars
         .iter()
-        .map(|&var| ColumnVar {
+        .map(|var| ColumnVar {
             start: leaf(var.start).expect("a column variable of the leaf"),
-            ..var
+            dims: var.dims.clone(),
         })
         .collect();
     let mut entries = Vec::new();
@@ -2078,23 +2081,22 @@ fn column_structure<T: Scalar>(
         }
     }
     let layout = ColumnLayout::new(dofs.len(), c.ncols, &vars, entries).map_err(|e| refuse(&e))?;
-    let legacy = match vars.first() {
-        Some(first)
-            if layout.decoupled().is_empty()
-                && vars
-                    .iter()
-                    .all(|v| v.nv == first.nv && v.stride == first.stride) =>
-        {
-            Structure::Column {
-                ncols: c.ncols,
-                n: vars.len(),
-                nv: first.nv,
-                stride: first.stride,
-                kl: layout.kl(),
-                ku: layout.ku(),
-            }
-        }
-        _ => Structure::Dense,
+    // D131's uniform structure, when the layout is one: no decoupled DOFs
+    // and every variable of one shape without other axes.
+    let uniform = ops
+        .iter()
+        .find_map(|o| o.column_over(&own))
+        .filter(|u| layout.decoupled().is_empty() && u.n == vars.len());
+    let legacy = match uniform {
+        Some(u) => Structure::Column {
+            ncols: u.ncols,
+            n: u.n,
+            nv: u.nv,
+            stride: u.stride,
+            kl: layout.kl(),
+            ku: layout.ku(),
+        },
+        None => Structure::Dense,
     };
     Ok((legacy, Arc::new(layout)))
 }
