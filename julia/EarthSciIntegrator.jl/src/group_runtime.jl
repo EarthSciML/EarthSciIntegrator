@@ -29,16 +29,14 @@ end
 """
     restrict_operator(op, keep)
 
-A planned operator that writes only its DOFs in `keep` (a model-sized mask):
+A planned operator that writes only its DOFs in `keep`:
 its documents, caches and band points are the operator's own, so it
 evaluates as the operator does, and a leaf or solve bound to it advances
 only the group's elements. Another operator is returned as it is.
 """
-function restrict_operator(op::PlannedOperator, keep::BitVector)
-    w = Int[d for d in op.writes if keep[d]]
-    # Its own band cache: at the group's cells its Jacobian document's
-    # values are the group's only (spec/methods.md §18.5).
-    field(f) = f === :writes ? w : f === :cache ? BandCache() : getfield(op, f)
+function restrict_operator(op::PlannedOperator, keep::Set{Int})
+    w = Int[d for d in op.writes if d in keep]
+    field(f) = f === :writes ? w : getfield(op, f)
     return PlannedOperator((field(f) for f in fieldnames(PlannedOperator))...)
 end
 restrict_operator(op, keep) = op
@@ -51,8 +49,8 @@ elements of its unknowns, in their order, with their bounds, their element
 within each variable, the blocks among them and the frozen Jacobian's points
 among them.
 """
-function restrict_info(info::AlgebraicInfo, keep::BitVector)
-    sel = findall(d -> keep[d], info.dofs)
+function restrict_info(info::AlgebraicInfo, keep::Set{Int})
+    sel = findall(in(keep), info.dofs)
     pos = zeros(Int, length(info.dofs))
     pos[sel] = 1:length(sel)
     blocks = info.blocks === nothing ? nothing :
@@ -111,10 +109,10 @@ The problem as the child at group `γ` of `n` sees it (spec/methods.md
 unknowns are the group's, its maps assign the group's targets and its
 limits take their values at the group.
 """
-function restrict_problem(prob::ToyProblem, keep::BitVector, γ::Int, n::Int)
+function restrict_problem(prob::ToyProblem, kept::Vector{Int}, γ::Int, n::Int)
+    keep = Set(kept)
     ops = Dict{String, AbstractOperator}(k => restrict_operator(o, keep) for (k, o) in prob.operators)
     alg = Dict{String, Any}(k => restrict_info(i, keep) for (k, i) in prob.algebraic)
-    kept = findall(keep)
     maps = Dict{String, AbstractMapOperator}(k => GroupMap(m, kept) for (k, m) in prob.maps)
     lims = Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits)
     return ToyProblem(
@@ -215,23 +213,21 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     if haskey(spec, "group")
         haskey(spec, "group_dims") || throw(ConfigError("subcycle $id: group needs group_dims (the planner writes it)"))
         L = problem_layout(prob, id)
-        G, sizes = group_dofs(L, spec["group_dims"], id)
-        keeps = [(m = falses(prob.N); m[g] .= true; m) for g in G]
-        gcells = Any[nothing for _ in G]
-        if isdefined(EarthSciAST, :cell_program)
-            cps = CellPrograms(String.(spec["group"]))
-            gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
-        end
+        keeps, sizes = group_dofs(L, spec["group_dims"], id)
+        cps = CellPrograms(String.(spec["group"]))
+        gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
     end
     ng = keeps === nothing ? 1 : length(keeps)
     probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng) for γ in 1:ng]
     kids = Node[build_node(spec["subcycle"], probs[γ], "$path.subcycle", pools) for γ in 1:ng]
+    keeps !== nothing && has_increments(allnodes(kids[1])) &&
+        throw(ConfigError("subcycle $id: uses_increment inside a grouped subcycle (subcycle_group_invalid)"))
     after = haskey(spec, "after") ? after_count(kids[1], String(spec["after"]), "subcycle $id: after") : 0
     lims = LimitSpec[limit_spec(get(spec, "limits", Any[]), probs[γ], "subcycle $id") for γ in 1:ng]
     errdofs = Vector{Int}[]
     for (γ, k) in enumerate(kids)
         d = sort!(collect(_leaf_dofs(k, prob.N)))
-        keeps === nothing || all(i -> keeps[γ][i], d) ||
+        keeps === nothing || issubset(d, keeps[γ]) ||
             throw(ConfigError("subcycle $id: a leaf of its child writes outside group $γ; group runs on a plan's operators (D196)"))
         push!(errdofs, d)
     end
@@ -257,14 +253,16 @@ end
 
 """
 The cell programs over a subcycle's group sets, by program (`nothing` for a
-program that has none), shared by its groups, with a pool of workspaces each.
+program that has none). The groups share the programs, their workspaces and
+the full-state buffers used when evaluating a restricted leaf.
 """
 struct CellPrograms
     sets::Vector{String}
     progs::IdDict{Any, Any}
+    state_buffers::Vector{Vector{Float64}}
     lock::ReentrantLock
 end
-CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), ReentrantLock())
+CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), Vector{Float64}[], ReentrantLock())
 
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
@@ -284,7 +282,7 @@ group's elements.
 """
 function group_cell_program(prog)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
-    gc === nothing && return nothing
+    (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
     cps = gc.programs
     entry = lock(cps.lock) do
         get!(cps.progs, prog) do
@@ -298,6 +296,27 @@ function group_cell_program(prog)
     end
     entry === nothing && return nothing
     return (entry..., cps.lock, gc.cells)
+end
+
+"""The slots of a solve's convergence observed that belong to the current group."""
+function group_convergence_elements(F::FrozenDocs, observed::Int)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    slots = F.fdofs[observed]
+    slot = F.resid.perm[first(slots)]
+    for block in EarthSciAST.tile_layout(F.resid.prog).u
+        block.base == slot || continue
+        stride = 1
+        axes = Tuple{Int, Int, Int, Int}[]
+        for (set, range) in zip(block.sets, block.storage)
+            i = findfirst(==(set), gc.programs.sets)
+            i === nothing || push!(axes, (stride, length(range), first(range), gc.cells[i]))
+            stride *= length(range)
+        end
+        isempty(axes) && return nothing
+        return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(slots) - 1)]
+    end
+    return nothing
 end
 
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
@@ -398,17 +417,15 @@ Group `γ`'s substeps by step doubling (spec/methods.md §18.3): from `a`, the
 pair of one substep over `[a, b]` and two over its halves, accepted when the
 scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
-removed; the leaves' controllers and the occurrence counters are put back to
-their state before whatever is discarded.
+removed; their changes to persistent state and run statistics are discarded.
 """
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
     tol = Tolerances(reltol, abstol, node.errdofs[γ])
     ctrls = node.controllers[γ]
+    frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     a, n, hhat = ta, 0, NaN
-    snapshot() = Dict{String, ControllerState}(k => copy(v) for (k, v) in ctrls)
-    restore!(s) = (empty!(ctrls); merge!(ctrls, s); nothing)
     while a != tb
         n0 = length(tape.records)
         y, history = _lead(run, ctx, node, child, u, a)
@@ -416,20 +433,34 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
         p = _params(run, ctx.mode)
         Lv = first(limit_value(prob, L, y, p, a))
         h = isnan(hhat) ? min(Lv, tb - a) : min(hhat, Lv, tb - a)
+        saved = Dict(k => copy(v) for (k, v) in ctrls)
+        held = [copy(f.held) for f in frozen]
+        occ, pcur = copy(ctx.occ), _pcopy(run)
+        summary = (run.accepted, run.rejected, run.nf, run.q)
+        outputs = length(run.pending_outputs)
+        function restore_trial!()
+            empty!(ctrls)
+            for (k, v) in saved
+                ctrls[k] = copy(v)
+            end
+            for (f, v) in zip(frozen, held)
+                copyto!(f.held, v)
+                fill!(f.pending, nothing)
+            end
+            run.pcur = pcur === nothing ? nothing : copy(pcur)
+            return nothing
+        end
+        rejected_end = nothing
         while true
-            h, isstop = stop_rule(a, h, tb)
-            b = isstop ? tb : a + h
-            !isstop && a + h == a &&
-                throw(RunFailure("DtLessThanMin", "subcycle $(node.id): the step-doubling substep h = $h does not advance t = $a"))
+            # A retry must shorten the interval, even within the landing tolerance.
+            b = rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
             m = a + (b - a) / 2
-            # A map with parameter targets changes the run's parameters (D146).
-            saved, occ, pcur = snapshot(), copy(ctx.occ), run.pcur === nothing ? nothing : copy(run.pcur)
-            restore_p!() = (run.pcur = pcur === nothing ? nothing : copy(pcur); nothing)
+            (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
+                throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
             # y₁, one substep over [a, b], off the tape.
             scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing)
             y1 = _rest(run, scratch, node, child, history, y, a, b)
-            restore!(saved)
-            restore_p!()
+            restore_trial!()
             # y₂, two substeps over [a, m] and [m, b], on the tape.
             ym = _rest(run, ctx, node, child, history, y, a, m)
             nm = length(tape.records)
@@ -449,8 +480,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             truncate_tape!(tape, nlead)
             empty!(ctx.occ)
             merge!(ctx.occ, occ)
-            restore!(saved)
-            restore_p!()
+            restore_trial!()
+            run.accepted, run.rejected, run.nf, run.q = summary
+            resize!(run.pending_outputs, outputs)
+            rejected_end = b
             if isfinite(E)
                 q = clamp(sqrt(E) / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
                 hhat = (b - a) / q

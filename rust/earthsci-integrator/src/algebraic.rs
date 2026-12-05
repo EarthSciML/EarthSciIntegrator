@@ -40,6 +40,10 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// Which elements of a convergence observed belong to the active subcycle group.
+    fn convergence_elements(&self, _observed: usize) -> Option<Vec<bool>> {
+        None
+    }
     /// Whether the frozen Jacobian document is loaded (a `picard` node).
     fn has_jacobian(&self) -> bool;
     /// The Jacobian over the `nz` unknowns with the frozen observeds held at
@@ -299,11 +303,17 @@ impl AlgebraicInfo {
         for (i, z) in self.names.iter().enumerate() {
             first.entry(z.as_str()).or_insert(i);
         }
+        let elems = self.elems();
         for (z, v) in &m.scale {
             let Some(&f) = first.get(z.as_str()) else {
                 continue;
             };
-            let n = self.names.iter().filter(|x| *x == z).count();
+            let count = self.names.iter().filter(|x| *x == z).count();
+            let n = if self.elems.is_some() {
+                self.extents[z].iter().product()
+            } else {
+                count
+            };
             let vals: Vec<f64> = if let Some(x) = v.as_f64() {
                 vec![x; n]
             } else {
@@ -333,13 +343,15 @@ impl AlgebraicInfo {
                     vals.len()
                 )));
             }
-            d[f..f + n].copy_from_slice(&vals);
+            for i in f..f + count {
+                d[i] = vals[elems[i]];
+            }
         }
         if let Some(bad) = d.iter().position(|x| !(x.is_finite() && *x > 0.0)) {
             let z = &self.names[bad];
             return Err(Error::Run(format!(
                 "solve node {id}: the scale of {z} element {} is {}, not positive and finite (spec/methods.md §15.1) (SolveFailure)",
-                bad - first[z.as_str()] + 1,
+                elems[bad] + 1,
                 d[bad]
             )));
         }
@@ -1493,13 +1505,26 @@ fn attempt<T: Scalar>(
         let gu: Vec<f64> = g.iter().zip(d).map(|(a, b)| a / b).collect();
         ninf(&reform(z, &gu, l, h))
     };
+    let active = fz
+        .zip(m.rel_change)
+        .and_then(|(f, i)| f.convergence_elements(i));
     let observed = |z: &[f64]| -> Result<Vec<f64>, Error> {
         let (Some(f), Some(i)) = (fz, m.rel_change) else {
             return Ok(vec![]);
         };
-        Ok(f.values(&r.state_f64(z), p, r.t)
+        let mut values = f
+            .values(&r.state_f64(z), p, r.t)
             .map_err(fail)?
-            .swap_remove(i))
+            .swap_remove(i);
+        if let Some(active) = &active {
+            // Keep the array indexing used by the l1_by norm.
+            for (x, &in_group) in values.iter_mut().zip(active) {
+                if !in_group {
+                    *x = 0.0;
+                }
+            }
+        }
+        Ok(values)
     };
     let nz = z0.len();
     let mut z = proj(z0, l, h);
@@ -2631,6 +2656,10 @@ impl FrozenEval for RestrictedFrozen {
 
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         self.inner.values(x, p, t)
+    }
+
+    fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {
+        self.inner.convergence_elements(observed)
     }
 
     fn has_jacobian(&self) -> bool {

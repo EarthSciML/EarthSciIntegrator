@@ -13,14 +13,21 @@ const SG_FIX = joinpath(PFIX, "toy_subcycle_groups")
 const SG_C = [0.25, 2.0]
 const SG_S = [1.0, 40.0]
 
-"""Plan and run `config` (a run config object) whose model is the JSON `model`, written beside it; with the tape."""
-function _sg_run(config, model)
+"""Write a run config and its model together in a temporary directory."""
+function _sg_inputs(config, model)
     dir = mktempdir()
     write(joinpath(dir, "model.esm"), JSON.json(model))
     c = deepcopy(config)
     c["model"] = "model.esm"
     rc = joinpath(dir, "run.json")
     write(rc, JSON.json(c))
+    return rc
+end
+
+"""Plan and run `config` on `model` and retain the tape."""
+function _sg_run(config, model)
+    rc = _sg_inputs(config, model)
+    dir = dirname(rc)
     out = joinpath(dir, "plan")
     mkpath(out)
     SG.write_plan(SG.plan(rc), out)
@@ -92,6 +99,7 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
             else
                 # Step doubling: every group takes pairs of substeps.
                 @test all(iseven, rec.groups)
+                @test run.accepted == sum(r.accepted for r in run.tape.records if r isa SG.LeafRecord)
                 x = _sg_values(run, pp, "Box.x")
                 z = _sg_values(run, pp, "Box.z")
                 for g in 1:2
@@ -111,6 +119,12 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
         run, pp = _sg_run(config, _sg_model())
         @test run.retcode == "Success"
         rec = only(_sg_records(run))
+        sub = run.root.children[1]
+        leaves = [child.children[2] for child in sub.children]
+        @test all(l -> l.state.loc isa SG.LeafDofMap, leaves)
+        ops = [only(l.ops.ops) for l in leaves]
+        @test all(o -> o.background === run.prob.u0 && isempty(o.pool), ops)
+        @test ops[1].op.cache === ops[2].op.cache
         serial = deepcopy(config)
         delete!(_sg_subcycle(serial), "group")
         for g in 1:2
@@ -134,4 +148,75 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
             @test abs(x[g] - exp(-SG_S[g] * z[g])) <= 1.0e-2 * exp(-SG_S[g] * z[g]) + 1.0e-5
         end
     end
+end
+
+@testset "step-doubling retry inside the landing tolerance" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
+    model = _sg_model()
+    a = 1.0e9
+    b = nextfloat(a, 32)
+    model["solver"]["time_span"] = Dict("start" => a, "end" => b)
+    model["models"]["Box"]["variables"]["s"]["default"] = [1.0e6, 1.0e6]
+    config["step"]["dt"] = b - a
+    _sg_subcycle(config)["tolerance"]["reltol"] = 0.05
+    run, _ = _sg_run(config, model)
+    @test run.retcode == "Success"
+    @test only(_sg_records(run)).n > 2
+    @test last(run.outputs)[1] == b
+end
+
+@testset "discarded trials restore scheduled frozen tendencies" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
+    model = _sg_model()
+    model["models"]["Box"]["variables"]["s"]["default"] = [0.1, 0.1]
+    config["step"]["dt"] = 0.5
+    sub = _sg_subcycle(config)
+    sub["tolerance"]["reltol"] = 0.1
+    sub["subcycle"]["sequence"][2]["frozen"] = [
+        Dict("every" => "vdecay", "period" => 100, "phase" => 0.875, "hold" => "tendency"),
+    ]
+    config["schedule"]["sequence"][2]["leaf"] = "mix"
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    @test [r.n for r in _sg_records(run)] == [2, 2]
+    k = 0.1 * first(_sg_values(run, pp, "Box.z"))
+    # The committed refresh is at the start of the second half, at 0.75.
+    x = (1 - 0.25k)^3
+    v = 0.925 * (1 - 0.025x)
+    @test _sg_values(run, pp, "Box.v") ≈ [v, v]
+end
+
+@testset "group-local solve convergence" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+    model = _sg_model()
+    box = model["models"]["Box"]
+    box["variables"]["w"]["default"] = 1.0e8
+    box["variables"]["convergence"] = Dict("type" => "unknown", "shape" => ["cell"])
+    push!(
+        box["equations"], JSON.parse(
+            """
+            {"lhs":"convergence","rhs":{
+              "op":"faq","args":[],"output_idx":["i"],"ranges":{"i":{"from":"cell"}},
+              "expr":{"op":"+","args":[{"op":"index","args":["z","i"]},
+                {"op":"*","args":[{"op":"-","args":["i",1]},{"op":"index","args":["w",1]}]}]}
+            }}
+            """
+        )
+    )
+    sub = _sg_subcycle(config)
+    sub["limits"] = [Dict("max" => 1.0)]
+    method = sub["subcycle"]["sequence"][1]["method"]
+    method["scale"] = Dict("Box.z" => "Box.s")
+    method["converged"] = Dict("rel_change" => "Box.convergence", "tol" => 1.0e-4)
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    z = first(_sg_values(run, pp, "Box.z"))
+    @test abs(z + z^3 - 0.25) < 1.0e-8
+end
+
+@testset "grouped subcycles refuse increment bindings" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+    leaf = _sg_subcycle(config)["subcycle"]["sequence"][2]
+    leaf["uses_increment"] = [Dict("from" => "z_solve", "states" => Dict("Box.s" => "Box.z"))]
+    @test_throws r"subcycle_group_invalid.*uses_increment" SG.plan(_sg_inputs(config, _sg_model()))
 end

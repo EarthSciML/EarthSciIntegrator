@@ -3766,6 +3766,32 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         })
     }
 
+    fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {
+        let (sets, cell) = cell_scope()?;
+        let name = earthsci_integrator_planner::algebraic::frozen_state(observed + 1);
+        let block = self.resid.prog.program().layout().block(&name)?;
+        let mut stride = 1;
+        let mut axes = Vec::new();
+        for (set, &(lo, hi)) in block.sets.iter().zip(&block.storage) {
+            let len = (hi - lo + 1) as usize;
+            if let Some(i) = sets.iter().position(|s| s == set) {
+                axes.push((stride, len, lo, i64::from(cell[i])));
+            }
+            stride *= len;
+        }
+        if axes.is_empty() {
+            return None;
+        }
+        Some(
+            (0..block.len())
+                .map(|e| {
+                    axes.iter()
+                        .all(|&(s, n, lo, c)| lo + ((e / s) % n) as i64 == c)
+                })
+                .collect(),
+        )
+    }
+
     fn has_jacobian(&self) -> bool {
         self.jac.is_some()
     }

@@ -6,6 +6,19 @@ abstract type Node end
 """How a leaf binds parameters to step sizes (spec/run-config.md §4.4): parameter index => :leaf, :node or :macro."""
 const Bindings = Vector{Pair{Int, Symbol}}
 
+"""Inverse DOF lookup for a leaf whose DOFs cover a small part of the model."""
+struct LeafDofMap <: AbstractVector{Int}
+    dofs::Vector{Int}
+    n::Int
+end
+Base.size(l::LeafDofMap) = (l.n,)
+Base.IndexStyle(::Type{LeafDofMap}) = IndexLinear()
+function Base.getindex(l::LeafDofMap, d::Int)
+    @boundscheck checkbounds(l, d)
+    i = searchsortedfirst(l.dofs, d)
+    return i <= length(l.dofs) && l.dofs[i] == d ? i : 0
+end
+
 """
     LeafState
 
@@ -20,7 +33,7 @@ hold as their background.
 """
 struct LeafState
     dofs::Vector{Int}
-    loc::Vector{Int}
+    loc::Union{Vector{Int}, LeafDofMap}
 end
 
 """
@@ -33,6 +46,7 @@ is a [`ConfigError`](@ref).
 function leaf_state(ops, N, id)
     dofs = sort!(unique!(reduce(vcat, (writes(o, N) for o in ops); init = Int[])))
     isempty(dofs) && throw(ConfigError("leaf $id: its operators write nothing"))
+    length(dofs) < N ÷ 2 && return LeafState(dofs, LeafDofMap(dofs, N))
     loc = zeros(Int, N)
     loc[dofs] = 1:length(dofs)
     return LeafState(dofs, loc)

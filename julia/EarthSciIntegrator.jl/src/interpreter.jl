@@ -1002,6 +1002,13 @@ function _forward!(run::Run, checkpoints, io, keep_history)
     run.pcur = nothing
     restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
+    for n in allnodes(run.root)
+        n isa GroupedSubcycleNode || continue
+        for (child, controllers) in zip(n.children, n.controllers)
+            empty!(controllers)
+            restore_frozen!(run, Dict(), frozen_operators(run, allnodes(child)))
+        end
+    end
     run.tape = Tape()
     run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]

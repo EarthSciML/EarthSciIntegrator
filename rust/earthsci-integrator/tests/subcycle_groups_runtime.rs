@@ -9,8 +9,8 @@ use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
-use earthsci_integrator_planner::{plan, Options};
-use serde_json::Value;
+use earthsci_integrator_planner::{plan, Options, PlanError};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
@@ -23,6 +23,27 @@ fn scratch(parts: &[&str]) -> PathBuf {
         d = d.join(p);
     }
     d
+}
+
+fn fixture_inputs(case: &str) -> (Value, Value) {
+    let dir = fixtures().join("toy_subcycle_groups");
+    let rc: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{case}.run.json"))).unwrap())
+            .unwrap();
+    let model =
+        serde_json::from_slice(&std::fs::read(dir.join(rc["model"].as_str().unwrap())).unwrap())
+            .unwrap();
+    (rc, model)
+}
+
+fn write_inputs(test: &str, mut rc: Value, model: Value) -> PathBuf {
+    let dir = scratch(&[test]);
+    std::fs::create_dir_all(&dir).unwrap();
+    rc["model"] = json!("model.esm");
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let path = dir.join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+    path
 }
 
 /// Plans the run config at `rc` into `dir`, loads the plan and runs it.
@@ -222,6 +243,89 @@ fn tolerance_without_group() {
             x[g]
         );
     }
+}
+
+#[test]
+fn retry_inside_stop_landing_tolerance() {
+    let (mut rc, mut model) = fixture_inputs("tolerance_whole");
+    let start = 1e9_f64;
+    let end = f64::from_bits(start.to_bits() + 32);
+    model["solver"]["time_span"] = json!({"start": start, "end": end});
+    model["models"]["Box"]["variables"]["s"]["default"] = json!([1e6, 1e6]);
+    rc["step"]["dt"] = json!(end - start);
+    rc["schedule"]["sequence"][0]["tolerance"]["reltol"] = json!(0.05);
+    let path = write_inputs("close_stop", rc, model);
+    let (out, _) = run(&path, &path.with_file_name("plan"));
+    assert!(groups(&out)[0][0] > 2);
+    assert_eq!(out.outputs.last().unwrap().0, end);
+}
+
+#[test]
+fn parent_subcycle_keeps_its_limit() {
+    let (mut rc, model) = fixture_inputs("limits");
+    let inner = &mut rc["schedule"]["sequence"][0];
+    inner["limits"] = json!([{"max": 1.0}]);
+    let inner = inner.take();
+    rc["schedule"]["sequence"][0] = json!({
+        "id": "outer", "subcycle": inner, "limits": [{"max": 0.25}], "resolution": "none"
+    });
+    let path = write_inputs("parent_limit", rc, model);
+    let (out, _) = run(&path, &path.with_file_name("plan"));
+    assert!(out.tape.records.iter().any(|r| matches!(
+        r,
+        TapeRecord::Subcycle {
+            n: 4,
+            groups: None,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn convergence_and_scale_use_the_active_group() {
+    let (mut rc, mut model) = fixture_inputs("limits");
+    let bx = &mut model["models"]["Box"];
+    bx["variables"]["w"]["default"] = json!(1e8);
+    bx["variables"]["convergence"] = json!({"type": "unknown", "shape": ["cell"]});
+    bx["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "convergence",
+        "rhs": {
+            "op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "+", "args": [
+                {"op": "index", "args": ["z", "i"]},
+                {"op": "*", "args": [
+                    {"op": "-", "args": ["i", 1]},
+                    {"op": "index", "args": ["w", 1]}
+                ]}
+            ]}
+        }
+    }));
+    let sub = &mut rc["schedule"]["sequence"][0];
+    sub["limits"] = json!([{"max": 1.0}]);
+    let method = &mut sub["subcycle"]["sequence"][0]["method"];
+    method["scale"] = json!({"Box.z": "Box.s"});
+    method["converged"] = json!({"rel_change": "Box.convergence", "tol": 1e-4});
+    let path = write_inputs("convergence", rc, model);
+    let (out, spec) = run(&path, &path.with_file_name("plan"));
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z + z.powi(3) - 0.25).abs() < 1e-8);
+}
+
+#[test]
+fn grouped_subcycle_refuses_increment_bindings() {
+    let (mut rc, model) = fixture_inputs("limits");
+    rc["schedule"]["sequence"][0]["subcycle"]["sequence"][1]["uses_increment"] =
+        json!([{"from": "z_solve", "states": {"Box.s": "Box.z"}}]);
+    let path = write_inputs("increment", rc, model);
+    let result = plan(&path, &Options::default(), &AstDiffBands);
+    let Err(PlanError::Refused(err)) = result else {
+        panic!(
+            "expected a grouped subcycle refusal, got {:?}",
+            result.err()
+        );
+    };
+    assert_eq!(err.code, "subcycle_group_invalid");
+    assert!(err.pointer.ends_with("/uses_increment"));
 }
 
 /// A grouped subcycle's leaf with `cell_block` storage (D179) on

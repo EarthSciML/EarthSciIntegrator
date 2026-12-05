@@ -352,12 +352,13 @@ mutable struct BandCache
     t::Float64
     fkey::NTuple{2, Int}
     held::Union{Nothing, Vector{Vector{Float64}}}
+    group::Any
     u::Vector{Float64}
     p::Vector{Float64}
     vals::Vector{Float64}
     const lock::ReentrantLock
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
 # A derivative can first be requested by several callers, including replay.
 # Publish only after a successful build; release the captured source afterwards.
@@ -664,8 +665,10 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
     held = op.held === nothing ? nothing : current_held(op.held)
+    group = get(task_local_storage(), :esi_group_cells, nothing)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && c.held === held && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group &&
+            bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     vals = evaluate_kind(op, :jac, u, p, tt) do du
@@ -674,7 +677,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     lock(c.lock) do
         resize!(c.u, length(u)) .= u
         resize!(c.p, length(p)) .= p
-        c.t, c.fkey, c.held, c.vals, c.valid = tt, fkey, held, vals, true
+        c.t, c.fkey, c.held, c.group, c.vals, c.valid = tt, fkey, held, group, vals, true
     end
     return f(vals)
 end
@@ -760,13 +763,15 @@ end
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
 function with_full_state(f, o::LeafOperator, x)
     _check_f64(x, o.background)
-    borrowed = lock(() -> isempty(o.pool) ? nothing : pop!(o.pool), o.lock)
+    group = get(task_local_storage(), :esi_group_cells, nothing)
+    pool, lk = group === nothing ? (o.pool, o.lock) : (group.programs.state_buffers, group.programs.lock)
+    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
         return f(full)
     finally
-        lock(() -> push!(o.pool, full), o.lock)
+        lock(() -> push!(pool, full), lk)
     end
 end
 
@@ -882,7 +887,7 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         )
         st = cb
     end
-    bg = copy(prob.u0)
+    bg = prob.u0
     bound = map(ops) do o
         # A restricted operator's points in another group's rows are dropped.
         project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0 && loc[r] > 0]

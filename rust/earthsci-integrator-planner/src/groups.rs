@@ -166,6 +166,13 @@ pub fn check(
                     ),
                 ));
             }
+            if !group.is_empty() && c.value.contains_key("uses_increment") {
+                return Err(refuse(
+                    codes::SUBCYCLE_GROUP_INVALID,
+                    c.key_ptr("uses_increment"),
+                    "uses_increment may read another group's state through its parameter binding",
+                ));
+            }
             let scope = c
                 .value
                 .get("control")

@@ -869,7 +869,13 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # convergence test on the unscaled one.
     G(z) = residual_at(ops, dofs, u, z, p, t) .* d
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
-    O(z) = frozen_values(F, _with_z(u, dofs, z), p, t)[m.relchange]
+    active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
+    function O(z)
+        values = frozen_values(F, _with_z(u, dofs, z), p, t)[m.relchange]
+        # Keep the indexing used by the l1_by norm.
+        active === nothing || (values[.!active] .= 0)
+        return values
+    end
     z = _proj(z0, l, h)
     g = G(z)
     r = _R(z, g, l, h)

@@ -70,6 +70,10 @@ function check_groups(ctx, nodes)
                 "subcycle_group_invalid", nptr(c),
                 "node $(c.id) is a $(c.kind == "subcycle" ? "adaptive subcycle" : c.kind); the child of a subcycle with group or tolerance holds only sequence, strang, leaf, solve, map and fixed-n subcycle nodes (D196)"
             )
+            haskey(n.spec, "group") && haskey(c.spec, "uses_increment") && refuse(
+                "subcycle_group_invalid", nptr(c, "uses_increment"),
+                "uses_increment may read another group's state through its parameter binding"
+            )
             if c.kind == "leaf"
                 s = local_scope(c)
                 s === nothing || refuse(

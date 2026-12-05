@@ -623,10 +623,17 @@ impl<T: Scalar> Schedule<T> {
         needs: Needs,
         in_sequence: bool,
     ) -> Result<SNode, Error> {
-        if !in_sequence && node.uses_increment().is_some() {
-            return Err(Error::Config(format!(
-                "{path}: uses_increment needs an earlier sibling in a sequence"
-            )));
+        if node.uses_increment().is_some() {
+            if self.restrict.is_some() {
+                return Err(Error::Config(format!(
+                    "{path}: uses_increment inside a grouped subcycle (subcycle_group_invalid)"
+                )));
+            }
+            if !in_sequence {
+                return Err(Error::Config(format!(
+                    "{path}: uses_increment needs an earlier sibling in a sequence"
+                )));
+            }
         }
         let id_or = |id: &Option<String>| id.clone().unwrap_or_else(|| path.to_string());
         Ok(match node {
@@ -836,6 +843,7 @@ impl<T: Scalar> Schedule<T> {
                             Some(parse_duration(r)?)
                         };
                     }
+                    let limits = self.limits.len();
                     self.limits.push(spec);
                     let child = Box::new(self.build_node(
                         child,
@@ -854,7 +862,7 @@ impl<T: Scalar> Schedule<T> {
                     return Ok(SNode::AdaptiveSubcycle {
                         id,
                         child,
-                        limits: self.limits.len() - 1,
+                        limits,
                         after,
                     });
                 }
@@ -3026,15 +3034,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.p = params.clone();
             };
             let mut h = proposal.min(lim).min(t1 - a);
+            let mut rejected_end = None;
             loop {
-                let (hs, isstop) = crate::leaf::stop_rule(a, h, t1);
-                let b = if isstop { t1 } else { a + hs };
-                if !isstop && b == a {
+                // Once a trial is rejected, the landing tolerance must not
+                // snap its shorter retry back to the same endpoint.
+                let b = if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 {
+                    t1
+                } else {
+                    a + h
+                };
+                let m = a + (b - a) / 2.0;
+                if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
                     return Err(Error::Run(format!(
-                        "DtLessThanMin: subcycle substep h = {h} does not advance t = {a}"
+                        "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
                     )));
                 }
-                let m = a + (b - a) / 2.0;
                 let mark = self.tape_out.len();
                 // One substep over [a, b], compared with and then discarded.
                 let mut y1 = y.clone();
@@ -3075,6 +3089,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     break;
                 }
                 restore(self, mark);
+                rejected_end = Some(b);
                 h = if e.is_finite() {
                     (b - a) / q
                 } else {
