@@ -550,7 +550,7 @@ end
 
 """The held states of operator `op`'s documents (§5.4.1), each with its extents, in order: the `probes` its builds keep the slots of."""
 held_probes(ctx, op::PlanOperator) = Pair{String, Vector{Int}}[
-    o => Int[ctx.model.sizes[X] for X in get(ctx.model.shapes, o, String[])] for o in get(ctx.held, op.name, String[])
+    o => Int[ctx.model.sizes[X] for X in observed_shape(ctx.model, o)] for o in get(ctx.held, op.name, String[])
 ]
 
 """

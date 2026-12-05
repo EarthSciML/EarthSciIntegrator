@@ -990,7 +990,7 @@ function residual_probe_bands(b, ctx, sn::SolvingNode, probe, at)
         for (k, o) in enumerate(freeze)
             x = frozen_state(k)
             v["variables"][last_segment(x)] = frozen_declaration(m, String(o))
-            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => zero_rhs(m, String(o))))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => frozen_zero(m, String(o))))
         end
     end
     d = DerivedDocument(doc)
@@ -1152,17 +1152,39 @@ end
 
 frozen_state(k::Integer) = "$FROZEN_COMPONENT.frozen_$k"
 
+"""
+    observed_shape(m, o) -> Vector{String}
+
+The shape of observed `o`: its declared shape, or for an observed declared
+without one the index sets its definition spans (`undeclared_axes`: a 0-D
+component's coefficient lifted over a column by its couplings); empty for a
+scalar. A held or frozen observed's state is declared with it (§5.4.1, §6.5),
+so an undeclared array observed is held cell by cell, not as one scalar.
+"""
+observed_shape(m::PlanModel, o) = get(m.shapes, o, get(m.undeclared_axes, o, String[]))
+
 """The declaration of a frozen state for observed `o` (§6.5): its shape, `default` 0.0."""
 function frozen_declaration(m::PlanModel, o)
     d = Dict{String, Any}("type" => "unknown", "default" => 0.0)
-    haskey(m.shapes, o) && (d["shape"] = Any[m.shapes[o]...])
+    shape = observed_shape(m, o)
+    isempty(shape) || (d["shape"] = Any[shape...])
     return d
+end
+
+"""The zero right-hand side over observed `o`'s shape ([`observed_shape`](@ref))."""
+function frozen_zero(m::PlanModel, o)
+    shape = observed_shape(m, o)
+    isempty(shape) && return 0.0
+    return Dict{String, Any}(
+        "op" => "makearray", "args" => Any[],
+        "regions" => Any[Any[Any[1, m.sizes[X]] for X in shape]], "values" => Any[0.0]
+    )
 end
 
 """`D(frozen_k) = O_k`, an array observed read cell by cell (§6.5)."""
 function frozen_rhs(m::PlanModel, o)
-    haskey(m.shapes, o) || return o
-    shape = m.shapes[o]
+    shape = observed_shape(m, o)
+    isempty(shape) && return o
     names = cell_names(length(shape))
     return Dict{String, Any}(
         "op" => "faq", "args" => Any[], "output_idx" => Any[names...],
@@ -1222,7 +1244,7 @@ function frozen_documents!(b, ctx, op)
         for (k, o) in enumerate(op.frozen)
             x = frozen_state(k)
             v["variables"][last_segment(x)] = frozen_declaration(m, o)
-            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => zero_rhs(m, o)))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => frozen_zero(m, o)))
         end
         src = DerivedDocument(doc)
         entries = document_bands(src.flat, "the frozen Jacobian of operator $(op.name)")

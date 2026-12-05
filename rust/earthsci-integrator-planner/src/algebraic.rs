@@ -1844,12 +1844,18 @@ pub fn frozen_state(k: usize) -> String {
     format!("{}.frozen_{k}", crate::derived::FROZEN_COMPONENT)
 }
 
-/// The shape of observed `o` (empty when it has none).
+/// The shape of observed `o`: its declared shape, or for an observed
+/// declared without one the index sets its definition spans
+/// ([`ModelInfo::undeclared_axes`]: a 0-D component's coefficient lifted
+/// over a column by its couplings); empty for a scalar. A held or frozen
+/// observed's state is declared with it (§5.4.1, §6.5), so an undeclared
+/// array observed is held cell by cell, not as one scalar.
 pub fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
     info.flat
         .observed_variables
         .get(o)
         .and_then(|v| v.shape.clone())
+        .or_else(|| info.undeclared_axes.get(o).cloned())
         .unwrap_or_default()
 }
 

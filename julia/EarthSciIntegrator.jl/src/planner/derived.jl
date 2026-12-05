@@ -190,7 +190,7 @@ function _rhs_document(
                 comp = component_model!(models, component_of(o))
                 comp["variables"][last_segment(o)] = frozen_declaration(m, o)
                 lhs = Dict{String, Any}("op" => "D", "args" => Any[o], "wrt" => "t")
-                push!(comp["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => zero_rhs(m, o)))
+                push!(comp["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => frozen_zero(m, o)))
                 continue
             end
             o in live || continue
