@@ -187,6 +187,33 @@ const CR = EarthSciIntegrator
             @test isapprox(CR.lu_solve_transpose(F, b), transpose(Wd) \ b; rtol = 1.0e-11)
         end
     end
+
+    @testset "a singular band uses a border row as a pivot" begin
+        vars = [CR.ColumnVar(0, 2, 2, 2), CR.ColumnVar(4, [(2, :horizontal)])]
+        entries = [(6, 6, 2.0), (4, 6, -3.0), (1, 6, 1.0)]
+        # A later band pivot fails in column 0, after its band has been
+        # overwritten. Column 1 still uses the Schur complement.
+        for (dofs, block) in (
+                ((0, 2, 4), [1.0 1.0 2.0; 2.0 2.0 5.0; 3.0 6.0 4.0]),
+                ((1, 3, 5), [4.0 1.0 2.0; 1.0 5.0 1.0; 3.0 2.0 6.0]),
+            ),
+                (i, r) in enumerate(dofs), (j, c) in enumerate(dofs)
+            push!(entries, (r, c, block[i, j]))
+        end
+        s = CR.column_layout(7, 2, vars, ((r, c) for (r, c, _) in entries))
+        W = CR.BandedJacobian{Float64}(s)
+        for (r, c, v) in entries
+            CR.addentry!(W, r + 1, c + 1, v)
+        end
+        Wd = CR.todense(W)
+        F = CR.lu_factor(W, true)
+        @test CR.issuccess_lu(F)
+        @test haskey(F.dense_columns, 0)
+        @test !haskey(F.dense_columns, 1)
+        rhs = [2.0, 7.0, -1.0, 3.0, 5.0, -2.0, 4.0]
+        @test CR.lu_solve(F, rhs) ≈ Wd \ rhs
+        @test CR.lu_solve_transpose(F, rhs) ≈ transpose(Wd) \ rhs
+    end
 end
 
 """Plan fixture `fixture`'s `case` (with `linsolve` replaced when given), run it, and return the run and its problem."""

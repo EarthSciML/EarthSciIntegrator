@@ -357,6 +357,8 @@ end
 # l ascending) by `dense_lu`; the solve takes y = A⁻¹ b_A, solves
 # S x_B = b_B − C y and sets x_A = y − Z x_B; the transposed solve solves
 # Sᵀ y_B = b_B − Zᵀ b_A, then Aᵀ y_A = b_A − Cᵀ y_B.
+# If either factorization fails, partial pivoting on the original full
+# column can use a border row as a pivot instead.
 #
 # The decoupled DOFs of a column structure (D153) make W = [[W_c, B], [0, D]],
 # D diagonal: the solve divides the decoupled entries by D, subtracts each
@@ -364,7 +366,11 @@ end
 # the columns; the transposed solve solves the columns transposed, subtracts
 # each coupling's B_rc y_r from c's entry, then divides by D.
 
-"""Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based); `schur[col + 1]` the factored Schur complement of a column with a border."""
+"""
+Per-column LU factors of a banded W. `perm[col*m + k + 1]` is the local row
+swapped with row k of column col (0-based). A bordered column has either a
+factored Schur complement in `schur[col + 1]` or full factors in `dense_columns[col]`.
+"""
 struct BandedLU{T}
     s::ColumnStructure
     m::Int
@@ -372,6 +378,7 @@ struct BandedLU{T}
     F::Vector{T}
     perm::Vector{Int}
     schur::Vector{DenseLU{T}}
+    dense_columns::Dict{Int, DenseLU{T}}
     ok::Bool
 end
 
@@ -445,78 +452,136 @@ function _band_solve_transpose!(y, a, perm, s::ColumnStructure, ld, col)
     return y
 end
 
+function _factor_column_band!(W::BandedJacobian, perm, col, pivot)
+    s, m, ld = W.s, W.m, W.ld
+    kl, ku = s.kl, s.ku
+    a = W.data
+    at(r, c) = _band_at(W, col, r, c) + 1
+    @inbounds for k in 0:(m - 1)
+        rmax, cmax = min(k + kl, m - 1), min(k + kl + ku, m - 1)
+        p = k
+        if pivot
+            best = abs(primal(a[at(k, k)]))
+            for i in (k + 1):rmax
+                v = abs(primal(a[at(i, k)]))
+                if v > best
+                    best, p = v, i
+                end
+            end
+        end
+        perm[col * m + k + 1] = p
+        if p != k
+            for j in k:cmax
+                a[at(k, j)], a[at(p, j)] = a[at(p, j)], a[at(k, j)]
+            end
+        end
+        piv = a[at(k, k)]
+        _singular_pivot(piv) && return false
+        pinv = inv(piv)
+        for i in (k + 1):rmax
+            a[at(i, k)] = a[at(i, k)] * pinv
+        end
+        for j in (k + 1):cmax
+            akj = a[at(k, j)]
+            for i in (k + 1):rmax
+                a[at(i, j)] = a[at(i, j)] - a[at(i, k)] * akj
+            end
+        end
+    end
+    return true
+end
+
+function _factor_column_schur!(W::BandedJacobian{T}, perm, col, pivot, Z) where {T}
+    s, m, a = W.s, W.m, W.data
+    nbd = s.nbd
+    # Keep the original B until the Schur factorization succeeds.
+    for j in 0:(nbd - 1)
+        y = view(Z, :, j + 1)
+        copyto!(y, 1, a, _b_at(s, col, 0, j) + 1, m)
+        _band_solve!(y, a, perm, s, W.ld, col)
+    end
+    all(v -> isfinite(primal(v)), Z) || return nothing
+    S = Matrix{T}(undef, nbd, nbd)
+    @inbounds for j in 0:(nbd - 1), i in 0:(nbd - 1)
+        v = a[_d_at(s, col, i, j) + 1]
+        for l in 0:(m - 1)
+            v = v - a[_c_at(s, col, i, l) + 1] * Z[l + 1, j + 1]
+        end
+        S[i + 1, j + 1] = v
+    end
+    all(v -> isfinite(primal(v)), S) || return nothing
+    F = lu_factor(S, pivot)
+    F.ok || return nothing
+    copyto!(a, _b_at(s, col, 0, 0) + 1, Z, 1, length(Z))
+    return F
+end
+
+function _factor_dense_column(W::BandedJacobian{T}, col, original_band, pivot) where {T}
+    s, m, ld, a = W.s, W.m, W.ld, W.data
+    nbd = s.nbd
+    dense = zeros(T, m + nbd, m + nbd)
+    @inbounds for c in 0:(m - 1)
+        for r in max(0, c - s.ku):min(m - 1, c + s.kl)
+            dense[r + 1, c + 1] = original_band[c * ld + s.kl + s.ku + r - c + 1]
+        end
+        for i in 0:(nbd - 1)
+            dense[m + i + 1, c + 1] = a[_c_at(s, col, i, c) + 1]
+        end
+    end
+    @inbounds for j in 0:(nbd - 1)
+        for r in 0:(m - 1)
+            dense[r + 1, m + j + 1] = a[_b_at(s, col, r, j) + 1]
+        end
+        for i in 0:(nbd - 1)
+            dense[m + i + 1, m + j + 1] = a[_d_at(s, col, i, j) + 1]
+        end
+    end
+    all(v -> isfinite(primal(v)), dense) || return nothing
+    F = lu_factor(dense, pivot)
+    return F.ok ? F : nothing
+end
+
 function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
     s, m, ld = W.s, W.m, W.ld
-    kl, ku, nbd = s.kl, s.ku, s.nbd
+    nbd = s.nbd
     a = W.data
     perm = Vector{Int}(undef, m * s.ncols)
-    schur = DenseLU{T}[]
-    @inbounds for col in 0:(s.ncols - 1)
-        at(r, c) = _band_at(W, col, r, c) + 1
-        for k in 0:(m - 1)
-            rmax, cmax = min(k + kl, m - 1), min(k + kl + ku, m - 1)
-            p = k
-            if pivot
-                best = abs(primal(a[at(k, k)]))
-                for i in (k + 1):rmax
-                    v = abs(primal(a[at(i, k)]))
-                    if v > best
-                        best, p = v, i
-                    end
-                end
-            end
-            perm[col * m + k + 1] = p
-            if p != k
-                for j in k:cmax
-                    a[at(k, j)], a[at(p, j)] = a[at(p, j)], a[at(k, j)]
-                end
-            end
-            piv = a[at(k, k)]
-            _singular_pivot(piv) && return BandedLU{T}(s, m, ld, a, perm, schur, false)
-            pinv = inv(piv)
-            for i in (k + 1):rmax
-                a[at(i, k)] = a[at(i, k)] * pinv
-            end
-            for j in (k + 1):cmax
-                akj = a[at(k, j)]
-                for i in (k + 1):rmax
-                    a[at(i, j)] = a[at(i, j)] - a[at(i, k)] * akj
-                end
-            end
-        end
-    end
+    schur = Vector{DenseLU{T}}(undef, nbd > 0 ? s.ncols : 0)
+    dense_columns = Dict{Int, DenseLU{T}}()
+    result(ok) = BandedLU{T}(s, m, ld, a, perm, schur, dense_columns, ok)
     nb = _nband(s)
     for k in eachindex(s.decoupled)
-        _singular_pivot(a[nb + k]) && return BandedLU{T}(s, m, ld, a, perm, schur, false)
+        _singular_pivot(a[nb + k]) && return result(false)
     end
-    if nbd > 0
-        y = Vector{T}(undef, m)
-        @inbounds for col in 0:(s.ncols - 1)
-            # Z = A⁻¹ B, in place of B.
-            for j in 0:(nbd - 1)
-                for l in 0:(m - 1)
-                    y[l + 1] = a[_b_at(s, col, l, j) + 1]
-                end
-                _band_solve!(y, a, perm, s, ld, col)
-                for l in 0:(m - 1)
-                    a[_b_at(s, col, l, j) + 1] = y[l + 1]
-                end
-            end
-            # S = D − C Z.
-            S = Matrix{T}(undef, nbd, nbd)
-            for j in 0:(nbd - 1), i in 0:(nbd - 1)
-                v = a[_d_at(s, col, i, j) + 1]
-                for l in 0:(m - 1)
-                    v = v - a[_c_at(s, col, i, l) + 1] * a[_b_at(s, col, l, j) + 1]
-                end
-                S[i + 1, j + 1] = v
-            end
-            F = lu_factor(S, pivot)
-            push!(schur, F)
-            F.ok || return BandedLU{T}(s, m, ld, a, perm, schur, false)
+    original_band = Vector{T}(undef, nbd > 0 ? m * ld : 0)
+    Z = Matrix{T}(undef, m, nbd)
+    for col in 0:(s.ncols - 1)
+        if nbd == 0
+            _factor_column_band!(W, perm, col, pivot) || return result(false)
+            continue
         end
+        copyto!(original_band, 1, a, col * m * ld + 1, length(original_band))
+        if _factor_column_band!(W, perm, col, pivot)
+            F = _factor_column_schur!(W, perm, col, pivot, Z)
+            if F !== nothing
+                schur[col + 1] = F
+                continue
+            end
+        end
+        F = _factor_dense_column(W, col, original_band, pivot)
+        F === nothing && return result(false)
+        dense_columns[col] = F
     end
-    return BandedLU{T}(s, m, ld, a, perm, schur, true)
+    return result(true)
+end
+
+function _solve_dense_column!(solve, x, F, b, s, col)
+    dofs = [
+        [column_dof(s, col, l) + 1 for l in 0:(s.m - 1)]
+        [column_border_dof(s, col, j) + 1 for j in 0:(s.nbd - 1)]
+    ]
+    x[dofs] = solve(F, b[dofs])
+    return nothing
 end
 
 function lu_solve(F::BandedLU, b::AbstractVector)
@@ -536,6 +601,11 @@ function lu_solve(F::BandedLU, b::AbstractVector)
         bb[r + 1] = bb[r + 1] - a[nb + nd + j] * bb[c + 1]
     end
     @inbounds for col in 0:(s.ncols - 1)
+        dense = get(F.dense_columns, col, nothing)
+        if dense !== nothing
+            _solve_dense_column!(lu_solve, x, dense, bb, s, col)
+            continue
+        end
         for l in 0:(m - 1)
             y[l + 1] = bb[column_dof(s, col, l) + 1]
         end
@@ -570,6 +640,11 @@ function lu_solve_transpose(F::BandedLU, b::AbstractVector)
     y = Vector{T}(undef, m)
     z = Vector{T}(undef, nbd)
     @inbounds for col in 0:(s.ncols - 1)
+        dense = get(F.dense_columns, col, nothing)
+        if dense !== nothing
+            _solve_dense_column!(lu_solve_transpose, x, dense, b, s, col)
+            continue
+        end
         for l in 0:(m - 1)
             y[l + 1] = b[column_dof(s, col, l) + 1]
         end

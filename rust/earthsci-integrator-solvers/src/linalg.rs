@@ -33,6 +33,7 @@
 use crate::reduction::{AcceptedReduction, BlockReduction};
 use crate::scalar::Scalar;
 pub use crate::sparse_block::{SparseBlockLu, SparseBlockMatrix};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The layout and Jacobian structure an operator declares
@@ -1371,6 +1372,8 @@ impl<T: Scalar> BlockLu<T> {
 /// `dense_lu`; `solve` takes `y = A⁻¹ b_A`, solves
 /// `S x_B = b_B − C y` and sets `x_A = y − Z x_B`; `solve_t` solves
 /// `Sᵀ y_B = b_B − Zᵀ b_A`, then `Aᵀ y_A = b_A − Cᵀ y_B`.
+/// If either factorization fails, partial pivoting on the original full
+/// column can use a border row as a pivot instead.
 ///
 /// The decoupled DOFs of the layout (D153) make `W = [[W_c, B], [0, D]]`,
 /// `D` diagonal: `solve` divides the decoupled entries by `D`, subtracts
@@ -1387,6 +1390,8 @@ pub struct BandedLu<T> {
     /// Each column's factored Schur complement, when the columns have a
     /// border.
     schur: Vec<DenseLu<T>>,
+    /// Full factors for the columns that could not use the Schur complement.
+    dense_columns: BTreeMap<usize, DenseLu<T>>,
     ok: bool,
 }
 
@@ -1407,93 +1412,74 @@ impl<T: Scalar> BandedLu<T> {
             } else {
                 Vec::new()
             },
+            dense_columns: BTreeMap::new(),
             layout,
             ok: false,
         }
     }
 
-    /// Factors the banded storage `a`; `false` when a pivot is zero.
+    /// Factors the banded storage `a`, returning `false` if a column or
+    /// decoupled diagonal cannot be factored.
     pub fn factor(&mut self, a: &[T]) -> bool {
         let lay = self.layout.clone();
-        let (ncols, kl, ku, m, nbd) = (lay.ncols(), lay.kl(), lay.ku(), lay.m(), lay.border());
+        let (m, nbd) = (lay.m(), lay.border());
         assert_eq!(a.len(), lay.storage_len());
         self.lu.copy_from_slice(a);
+        self.dense_columns.clear();
         self.ok = false;
-        let w = &mut self.lu;
-        for col in 0..ncols {
-            let at = |r: usize, c: usize| lay.band_at(col, r, c);
-            for k in 0..m {
-                let (rmax, cmax) = ((k + kl).min(m - 1), (k + kl + ku).min(m - 1));
-                let mut p = k;
-                let mut amax = w[at(k, k)].to_f64().abs();
-                for i in k + 1..=rmax {
-                    let v = w[at(i, k)].to_f64().abs();
-                    if v > amax {
-                        amax = v;
-                        p = i;
-                    }
-                }
-                self.piv[col * m + k] = p;
-                if p != k {
-                    for j in k..=cmax {
-                        w.swap(at(k, j), at(p, j));
-                    }
-                }
-                let piv = w[at(k, k)];
-                if piv == T::zero() || piv.to_f64().is_nan() {
-                    return false;
-                }
-                let inv = T::from_f64(1.0) / piv;
-                for i in k + 1..=rmax {
-                    w[at(i, k)] *= inv;
-                }
-                for j in k + 1..=cmax {
-                    let akj = w[at(k, j)];
-                    for i in k + 1..=rmax {
-                        let d = w[at(i, k)] * akj;
-                        w[at(i, j)] -= d;
-                    }
-                }
-            }
-        }
         let nb = lay.nband();
-        for k in 0..lay.decoupled().len() {
-            let d = w[nb + k];
+        for &d in &a[nb..nb + lay.decoupled().len()] {
             if d == T::zero() || d.to_f64().is_nan() {
                 return false;
             }
         }
-        if nbd > 0 {
-            let mut y = vec![T::zero(); m];
-            let mut s = vec![T::zero(); nbd * nbd];
-            for col in 0..ncols {
-                // Z = A⁻¹ B, in place of B.
-                for j in 0..nbd {
-                    for (l, yl) in y.iter_mut().enumerate() {
-                        *yl = self.lu[lay.b_at(col, l, j)];
-                    }
-                    band_solve(&lay, &self.lu, &self.piv, col, &mut y);
-                    for (l, &yl) in y.iter().enumerate() {
-                        self.lu[lay.b_at(col, l, j)] = yl;
-                    }
-                }
-                // S = D − C Z.
-                for j in 0..nbd {
-                    for i in 0..nbd {
-                        let mut v = self.lu[lay.d_at(col, i, j)];
-                        for l in 0..m {
-                            v -= self.lu[lay.c_at(col, i, l)] * self.lu[lay.b_at(col, l, j)];
-                        }
-                        s[j * nbd + i] = v;
-                    }
-                }
-                if !self.schur[col].factor(&s) {
-                    return false;
-                }
+        let mut y = vec![T::zero(); if nbd > 0 { m } else { 0 }];
+        let mut s = vec![T::zero(); nbd * nbd];
+        for col in 0..lay.ncols() {
+            if factor_band(&lay, &mut self.lu, &mut self.piv, col)
+                && (nbd == 0 || self.factor_schur(col, &mut y, &mut s))
+            {
+                continue;
             }
+            if nbd == 0 {
+                return false;
+            }
+            let Some(factor) = factor_dense_column(&lay, a, col) else {
+                return false;
+            };
+            self.dense_columns.insert(col, factor);
         }
         self.ok = true;
         true
+    }
+
+    fn factor_schur(&mut self, col: usize, y: &mut [T], s: &mut [T]) -> bool {
+        let lay = &self.layout;
+        let (m, nbd) = (lay.m(), lay.border());
+        // Z = A⁻¹ B, in place of B.
+        for j in 0..nbd {
+            for (l, yl) in y.iter_mut().enumerate() {
+                *yl = self.lu[lay.b_at(col, l, j)];
+            }
+            band_solve(lay, &self.lu, &self.piv, col, y);
+            if y.iter().any(|yl| !yl.is_finite()) {
+                return false;
+            }
+            for (l, &yl) in y.iter().enumerate() {
+                self.lu[lay.b_at(col, l, j)] = yl;
+            }
+        }
+        // S = D − C Z.
+        for j in 0..nbd {
+            for i in 0..nbd {
+                let mut v = self.lu[lay.d_at(col, i, j)];
+                for l in 0..m {
+                    v -= self.lu[lay.c_at(col, i, l)] * self.lu[lay.b_at(col, l, j)];
+                }
+                s[j * nbd + i] = v;
+            }
+        }
+        s.iter().all(|v| v.is_finite()) && self.schur[col].factor(s)
     }
 
     /// Solves `A x = b` in place (`b` in leaf order).
@@ -1513,6 +1499,10 @@ impl<T: Scalar> BandedLu<T> {
         let mut y = vec![T::zero(); m];
         let mut z = vec![T::zero(); nbd];
         for col in 0..ncols {
+            if let Some(factor) = self.dense_columns.get(&col) {
+                solve_dense_column(lay, col, factor, b, false);
+                continue;
+            }
             for (l, yl) in y.iter_mut().enumerate() {
                 *yl = b[lay.dof(col, l)];
             }
@@ -1550,6 +1540,10 @@ impl<T: Scalar> BandedLu<T> {
         let mut y = vec![T::zero(); m];
         let mut z = vec![T::zero(); nbd];
         for col in 0..ncols {
+            if let Some(factor) = self.dense_columns.get(&col) {
+                solve_dense_column(lay, col, factor, b, true);
+                continue;
+            }
             for (l, yl) in y.iter_mut().enumerate() {
                 *yl = b[lay.dof(col, l)];
             }
@@ -1584,6 +1578,95 @@ impl<T: Scalar> BandedLu<T> {
         for (k, &d) in lay.decoupled().iter().enumerate() {
             b[d] = b[d] / w[nb + k];
         }
+    }
+}
+
+fn factor_band<T: Scalar>(
+    lay: &ColumnLayout,
+    w: &mut [T],
+    pivots: &mut [usize],
+    col: usize,
+) -> bool {
+    let (kl, ku, m) = (lay.kl(), lay.ku(), lay.m());
+    let at = |r: usize, c: usize| lay.band_at(col, r, c);
+    for k in 0..m {
+        let (rmax, cmax) = ((k + kl).min(m - 1), (k + kl + ku).min(m - 1));
+        let mut p = k;
+        let mut amax = w[at(k, k)].to_f64().abs();
+        for i in k + 1..=rmax {
+            let v = w[at(i, k)].to_f64().abs();
+            if v > amax {
+                amax = v;
+                p = i;
+            }
+        }
+        pivots[col * m + k] = p;
+        if p != k {
+            for j in k..=cmax {
+                w.swap(at(k, j), at(p, j));
+            }
+        }
+        let pivot = w[at(k, k)];
+        if pivot == T::zero() || pivot.to_f64().is_nan() {
+            return false;
+        }
+        let inv = T::from_f64(1.0) / pivot;
+        for i in k + 1..=rmax {
+            w[at(i, k)] *= inv;
+        }
+        for j in k + 1..=cmax {
+            let akj = w[at(k, j)];
+            for i in k + 1..=rmax {
+                let d = w[at(i, k)] * akj;
+                w[at(i, j)] -= d;
+            }
+        }
+    }
+    true
+}
+
+fn factor_dense_column<T: Scalar>(lay: &ColumnLayout, a: &[T], col: usize) -> Option<DenseLu<T>> {
+    let (m, nbd) = (lay.m(), lay.border());
+    let n = m + nbd;
+    let mut dense = vec![T::zero(); n * n];
+    for c in 0..m {
+        for r in c.saturating_sub(lay.ku())..(c + lay.kl() + 1).min(m) {
+            dense[c * n + r] = a[lay.band_at(col, r, c)];
+        }
+        for i in 0..nbd {
+            dense[c * n + m + i] = a[lay.c_at(col, i, c)];
+        }
+    }
+    for j in 0..nbd {
+        for r in 0..m {
+            dense[(m + j) * n + r] = a[lay.b_at(col, r, j)];
+        }
+        for i in 0..nbd {
+            dense[(m + j) * n + m + i] = a[lay.d_at(col, i, j)];
+        }
+    }
+    let mut factor = DenseLu::new(n);
+    (dense.iter().all(|v| v.is_finite()) && factor.factor(&dense)).then_some(factor)
+}
+
+fn solve_dense_column<T: Scalar>(
+    lay: &ColumnLayout,
+    col: usize,
+    factor: &DenseLu<T>,
+    b: &mut [T],
+    transpose: bool,
+) {
+    let dofs = (0..lay.m())
+        .map(|l| lay.dof(col, l))
+        .chain((0..lay.border()).map(|j| lay.border_dof(col, j)));
+    let mut rhs: Vec<_> = dofs.clone().map(|d| b[d]).collect();
+    if transpose {
+        factor.solve_t(&mut rhs);
+    } else {
+        factor.solve(&mut rhs);
+    }
+    for (d, x) in dofs.zip(rhs) {
+        b[d] = x;
     }
 }
 
@@ -2773,6 +2856,68 @@ mod tests {
                     td[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bordered_banded_lu_pivots_into_the_border_when_the_band_is_singular() {
+        let vars = [
+            ColumnVar::levels(0, 2, 2, 2),
+            ColumnVar {
+                start: 4,
+                dims: vec![(2, ColumnAxis::Horizontal)],
+            },
+        ];
+        // The first column needs a border pivot after eliminating its first
+        // band column. The second uses the Schur complement. Both also read
+        // a decoupled DOF.
+        let mut entries = vec![(6, 6, 2.0), (4, 6, -3.0), (1, 6, 1.0)];
+        for (dofs, block) in [
+            (
+                [0, 2, 4],
+                [[1.0, 1.0, 2.0], [2.0, 2.0, 5.0], [3.0, 6.0, 4.0]],
+            ),
+            (
+                [1, 3, 5],
+                [[4.0, 1.0, 2.0], [1.0, 5.0, 1.0], [3.0, 2.0, 6.0]],
+            ),
+        ] {
+            for (i, &r) in dofs.iter().enumerate() {
+                for (j, &c) in dofs.iter().enumerate() {
+                    entries.push((r, c, block[i][j]));
+                }
+            }
+        }
+        let layout = Arc::new(
+            ColumnLayout::new(7, 2, &vars, entries.iter().map(|&(r, c, _)| (r, c))).unwrap(),
+        );
+        let mut banded = MatrixStorage::<f64>::banded(layout.clone());
+        let mut dense = MatrixStorage::zeros(Structure::Dense, 7);
+        let mut factors = BandedLu::with_layout(layout);
+        let mut dense_factors = DenseLu::new(7);
+        let rhs = [2.0, 7.0, -1.0, 3.0, 5.0, -2.0, 4.0];
+        for shift in [0.0, 3.0] {
+            banded.clear();
+            dense.clear();
+            for &(r, c, v) in &entries {
+                let v = if r == c { v + shift } else { v };
+                banded.add(r, c, v);
+                dense.add(r, c, v);
+            }
+            assert!(factors.factor(banded.data()));
+            assert!(dense_factors.factor(dense.data()));
+            assert_eq!(factors.dense_columns.contains_key(&0), shift == 0.0);
+            assert!(!factors.dense_columns.contains_key(&1));
+
+            let (mut xb, mut xd) = (rhs, rhs);
+            factors.solve(&mut xb);
+            dense_factors.solve(&mut xd);
+            assert!(xb.iter().zip(xd).all(|(&x, y)| (x - y).abs() <= 1e-12));
+
+            let (mut xb, mut xd) = (rhs, rhs);
+            factors.solve_t(&mut xb);
+            dense_factors.solve_t(&mut xd);
+            assert!(xb.iter().zip(xd).all(|(&x, y)| (x - y).abs() <= 1e-12));
         }
     }
 }
