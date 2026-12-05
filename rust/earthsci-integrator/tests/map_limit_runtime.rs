@@ -72,6 +72,15 @@ fn check_without_history(mut spec: RunSpec<f64>, run: &ForwardRun<f64>) {
     assert_eq!(end.macro_index, expected.macro_index);
     assert_eq!(end.t.to_bits(), expected.t.to_bits());
     assert_eq!(end.u, expected.u);
+
+    // A supplied tape still selects replay and retains the whole history.
+    let replayed = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(replayed.outputs, run.outputs);
+    assert_eq!(replayed.checkpoints.len(), run.checkpoints.len());
+    assert_eq!(replayed.tape.records.len(), run.tape.records.len());
+    for (actual, expected) in replayed.tape.records.iter().zip(&run.tape.records) {
+        assert!(actual.bitwise_eq(expected), "{actual:?} != {expected:?}");
+    }
 }
 
 #[test]
