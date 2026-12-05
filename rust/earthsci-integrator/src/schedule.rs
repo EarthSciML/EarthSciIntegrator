@@ -22,6 +22,7 @@ use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnV
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -2917,8 +2918,9 @@ pub struct RunSpec<T: Scalar> {
     /// macro-step boundary and the whole tape (spec/tape.md §4), which a
     /// replay or the adjoint needs. Default `true`. With `false` a forward
     /// run without an adjoint keeps only the initial and the latest
-    /// checkpoint and no tape records, so its memory does not grow with the
-    /// number of macro steps (D192); the step counts are still reported.
+    /// checkpoint and no tape records (D192); the step counts are still
+    /// reported. A fixed macro-step schedule and saved outputs retain their
+    /// own storage.
     pub history: bool,
 }
 
@@ -3509,58 +3511,55 @@ impl<T: Scalar> RunSpec<T> {
             integral: 0.0,
         };
         let index = tape.map(|tp| tp.index());
-        let mut bounds = self.bounds.clone();
-        let mut reasons: Vec<String> = self.reasons.iter().map(|r| r.to_string()).collect();
-        if self.limits.is_some() {
-            if let Some(tp) = tape {
-                // A replay holds the recorded macro steps (spec/tape.md §3).
-                for r in &tp.records {
-                    if let TapeRecord::Macro { t, reason, .. } = r {
-                        if *t != t0 {
-                            bounds.push(*t);
-                        }
-                        reasons.push(reason.clone());
+        // A replay with limits holds the macro steps recorded on the tape.
+        let replay_grid = tape.filter(|_| self.limits.is_some()).map(|tp| {
+            let mut bounds = vec![t0];
+            let mut reasons = Vec::new();
+            for r in &tp.records {
+                if let TapeRecord::Macro { t, reason, .. } = r {
+                    if *t != t0 {
+                        bounds.push(*t);
                     }
+                    reasons.push(reason.as_str());
                 }
-                bounds.push(self.tspan.1);
             }
-        }
+            bounds.push(self.tspan.1);
+            (bounds, reasons)
+        });
+        let (bounds, reasons) = replay_grid.as_ref().map_or(
+            (self.bounds.as_slice(), self.reasons.as_slice()),
+            |(bounds, reasons)| (bounds.as_slice(), reasons.as_slice()),
+        );
         let mut every_last: HashMap<String, f64> = HashMap::new();
         // The parameters, as maps with parameter targets leave them (D146).
         let mut pcur: Vec<f64> = p.to_vec();
         let mut k = 0;
+        let mut ta = bounds.first().copied().unwrap_or(t0);
         loop {
             let p: &[f64] = &pcur;
             // step.after (D138): the leading solve nodes run inside the
             // macro step, before the limits give its end.
             let mut lead: Option<(usize, f64)> = None;
-            if let (Some(lim), None) = (&self.limits, tape) {
-                if bounds.len() == k + 1 {
-                    let ta = bounds[k];
-                    if ta == self.tspan.1 {
-                        break;
-                    }
-                    let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
-                        .first()
-                        .copied()
-                        .unwrap_or(self.tspan.1);
-                    if lim.after > 0 {
-                        lead = Some((lim.after, tau));
-                    } else {
-                        let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
-                        bounds.push(if isstop { tau } else { ta + h });
-                        reasons.push(reason);
-                    }
+            let (tb, reason) = if let (Some(lim), None) = (&self.limits, tape) {
+                if ta == self.tspan.1 {
+                    break;
                 }
-            }
-            if lead.is_none() && k + 1 >= bounds.len() {
-                break;
-            }
-            let ta = bounds[k];
-            let tb = if lead.is_some() {
-                f64::NAN
+                let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
+                    .first()
+                    .copied()
+                    .unwrap_or(self.tspan.1);
+                if lim.after > 0 {
+                    lead = Some((lim.after, tau));
+                    (f64::NAN, None)
+                } else {
+                    let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                    (if isstop { tau } else { ta + h }, Some(Cow::Owned(reason)))
+                }
             } else {
-                bounds[k + 1]
+                let Some(&tb) = bounds.get(k + 1) else {
+                    break;
+                };
+                (tb, reasons.get(k).copied().map(Cow::Borrowed))
             };
             let delta = tb - ta;
             if let Some(ix) = &index {
@@ -3608,13 +3607,9 @@ impl<T: Scalar> RunSpec<T> {
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
             }
-            let (tb, delta) = match &mo.lead_step {
-                Some((t1, reason)) => {
-                    bounds.push(*t1);
-                    reasons.push(reason.clone());
-                    (*t1, t1 - ta)
-                }
-                None => (tb, delta),
+            let (tb, delta, reason) = match mo.lead_step {
+                Some((t1, reason)) => (t1, t1 - ta, Some(Cow::Owned(reason))),
+                None => (tb, delta, reason),
             };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
@@ -3636,7 +3631,7 @@ impl<T: Scalar> RunSpec<T> {
                     path: k.to_string(),
                     t: ta,
                     dt: delta,
-                    reason: reasons[k].clone(),
+                    reason: reason.expect("the macro step has a reason").into_owned(),
                 });
             } else {
                 let (a, r) = Tape {
@@ -3664,6 +3659,7 @@ impl<T: Scalar> RunSpec<T> {
             {
                 out.outputs.push((tb, u.clone()));
             }
+            ta = tb;
             k += 1;
         }
         if history {
