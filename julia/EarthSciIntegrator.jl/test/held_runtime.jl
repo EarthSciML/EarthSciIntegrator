@@ -117,7 +117,7 @@
             out = joinpath(dir, "plan")
             EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), out)
             run, _ = EarthSciIntegrator.build_plan_run(out)
-            forward!(run)
+            forward!(run; history = true)
             T = 290.0
             for _ in 1:round(Int, run.tspan[2] / (2dt))
                 for _ in 1:2

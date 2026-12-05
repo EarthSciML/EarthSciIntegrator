@@ -15,7 +15,7 @@ function _run_case(fixture, case)
     out = mktempdir()
     AR.write_plan(AR.plan(joinpath(PFIX, fixture, "$case.run.json")), out)
     run, pp = AR.build_plan_run(out)
-    AR.forward!(run)
+    AR.forward!(run; history = true)
     return run, pp
 end
 

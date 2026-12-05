@@ -417,7 +417,7 @@ fn newton_failure() {
         Some(grad_all("y3", "final")),
     );
     let s = spec(&r, (0.0, 1.0), None);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     let h1 = fwd
         .tape
         .records

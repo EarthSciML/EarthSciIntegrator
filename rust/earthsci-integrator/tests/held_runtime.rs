@@ -148,7 +148,9 @@ fn held_regression_euler_fsal() {
     let lp = load_plan::<f64>(&plan_path).unwrap();
     let span = lp.tspan;
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, span, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
     let mut expected = 290.0;
     for _ in 0..steps(span) / 2 {
         for _ in 0..2 {

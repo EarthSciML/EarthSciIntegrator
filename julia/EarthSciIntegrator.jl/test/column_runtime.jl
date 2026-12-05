@@ -231,7 +231,7 @@ function _column_run(case; linsolve = nothing, fixture = "toy_column_imex")
     out = mktempdir()
     CR.write_plan(CR.plan(joinpath(dir, "$case.run.json")), out)
     run, pp = CR.build_plan_run(out)
-    CR.forward!(run)
+    CR.forward!(run; history = true)
     return run, pp
 end
 

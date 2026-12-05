@@ -64,7 +64,7 @@ end
 """Plan the case's run config for `variant`, build it on the variant's threads and run it."""
 function m3_run(case, variant; whole_state = false)
     run, pp = m3_build(case, variant; whole_state)
-    forward!(run)
+    forward!(run; history = true)
     return run, pp
 end
 
@@ -453,7 +453,7 @@ unit_controllers(run, id) = [
 """Run `run` forward; the exception it throws, or `nothing`."""
 function forward_catching(run)
     try
-        forward!(run)
+        forward!(run; history = true)
         return nothing
     catch e
         return e

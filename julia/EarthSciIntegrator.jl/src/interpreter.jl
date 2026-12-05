@@ -38,8 +38,8 @@ end
     Run
 
 A run of a schedule on a toy problem: the configuration, and after
-[`forward!`](@ref) the tape, the checkpoints (one per macro-step boundary, in
-memory, spec/tape.md §4), the outputs and the statistics.
+[`forward!`](@ref) the checkpoints, the outputs and the statistics. Runs
+with history also keep the tape and all macro-step boundaries (spec/tape.md §4).
 """
 mutable struct Run
     prob::ToyProblem
@@ -393,7 +393,7 @@ function build_run(
                     throw(UnsupportedError("leaf $(n.id): operator $(opname(op)) may read states the leaf does not advance; the adjoint of a leaf through its constants is not implemented (operator-interface.md §1)"))
             end
         end
-        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: M1 checkpoints every macro step in memory"))
+        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: pass checkpoint_dir to forward! to store checkpoints on disk"))
         functional = build_functional(adj["functional"], prob)
         if functional.over === :time
             # spec/adjoint.md §2.1: the auxiliary state q' = ψ(u) is integrated by
@@ -910,25 +910,27 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
 end
 
 """
-    forward!(run; checkpoint_dir=nothing) -> run
+    forward!(run; history=false, checkpoint_dir=nothing) -> run
 
 Run the schedule forward over the case's interval with every leaf's
-controller on, recording the tape, a checkpoint at every macro-step boundary,
-and the outputs. A non-success return code from any leaf ends the run with
-that code (spec/methods.md §12), stored in `run.retcode` and `run.failure`.
+controller on, recording the outputs and step counts. Adjoint runs, or runs
+with `history=true`, keep the tape and a checkpoint at every macro-step
+boundary. Other runs keep just the initial and final checkpoints.
+A non-success return code from any leaf ends the run with that code
+(spec/methods.md §12), stored in `run.retcode` and `run.failure`.
 
-Pass `checkpoint_dir` to keep the complete checkpoints in a unique temporary
-file in that directory. Indexed reads and replay load one checkpoint at a time.
+Pass `checkpoint_dir` to enable history and store its checkpoints in a unique
+temporary file in that directory. Indexed reads load one checkpoint at a time.
 The directory must exist and remain available while using the run. Julia
 removes the temporary file on normal process exit. Each solve uses a new file.
 An error writing the file throws and marks the run unsuccessful.
 """
-function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = nothing)
+function forward!(run::Run; history::Bool = false, checkpoint_dir::Union{Nothing, AbstractString} = nothing)
     return try
-        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
+        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing, history || run.functional !== nothing)
         path, io = mktemp(abspath(checkpoint_dir))
         try
-            return _forward!(run, FileCheckpoints(path, Int64[]), io)
+            return _forward!(run, FileCheckpoints(path, Int64[]), io, true)
         finally
             close(io)
         end
@@ -965,7 +967,7 @@ function drain_output!(run, streams, stream_only)
     return nothing
 end
 
-function _forward!(run::Run, checkpoints, io)
+function _forward!(run::Run, checkpoints, io, keep_history)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
     stream_sample!(streams, run.tspan[1], run.u0)
@@ -993,20 +995,31 @@ function _forward!(run::Run, checkpoints, io)
     end
     empty!(run.every_last)
     empty!(run.every_at)
+    function checkpoint!(k, t, state)
+        ctrls = Dict(id => copy(c) for (id, c) in run.controllers)
+        cp = Checkpoint(k, t, copy(state), ctrls, scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run))
+        return save_checkpoint!(checkpoints, io, cp)
+    end
     try
-        k = -1
+        k = 0
+        ta = run.tspan[1]
+        keep_history || checkpoint!(k, ta, u)
         while true
-            k += 1
-            lead = 0
-            if run.limits !== nothing && length(run.bounds) == k + 1
-                ta = run.bounds[k + 1]
+            if run.limits === nothing
+                k + 2 > length(run.bounds) && break
+            else
                 ta == run.tspan[2] && break
+            end
+            if keep_history
+                push!(run.every_at, copy(run.every_last))
+                checkpoint!(k, ta, u)
+            end
+            lead = 0
+            if run.limits !== nothing
                 lead = run.limits.after
                 if lead > 0
                     # step.after (D138): the leading solve nodes run first,
                     # at ta, and the limits are evaluated on their result.
-                    push!(run.every_at, copy(run.every_last))
-                    save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
                     n0 = length(run.tape.records)
                     history = Vector{eltype(u)}[]
@@ -1015,39 +1028,52 @@ function _forward!(run::Run, checkpoints, io)
                 τ = next_stop(run.tstops, ta)
                 # The parameters as maps have left them (D146), as Rust's limits read.
                 h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
-                push!(run.bounds, isstop ? τ : ta + h)
-                push!(run.reasons, reason)
+                tb = isstop ? τ : ta + h
+                if keep_history
+                    push!(run.bounds, tb)
+                    push!(run.reasons, reason)
+                end
                 if lead > 0
                     # The leading solves' records carry the macro step's Δ.
-                    tb = run.bounds[k + 2]
                     for i in (n0 + 1):length(run.tape.records)
                         r = run.tape.records[i]
                         run.tape.records[i] = SolveRecord(r.path, r.t, tb - ta, r.z, r.iterations, r.recover, r.active)
                     end
                 end
+            else
+                tb = run.bounds[k + 2]
+                reason = run.reasons[k + 1]
             end
-            k + 2 > length(run.bounds) && break
-            ta, tb = run.bounds[k + 1], run.bounds[k + 2]
             if lead == 0
-                push!(run.every_at, copy(run.every_last))
-                save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                 ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
                 ctx.Δmacro = tb - ta
                 u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
             end
-            push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
+            keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
             drain_output!(run, streams, stream_only)
             record_output!(run, streams, stream_only, tb, u)
+            if !keep_history
+                empty!(run.tape.records)
+                empty!(run.tape.index)
+            end
+            k += 1
+            ta = tb
         end
-        K = length(run.bounds) - 1
-        save_checkpoint!(checkpoints, io, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+        if !keep_history && run.limits !== nothing && k > 0
+            push!(run.bounds, ta)
+        end
+        (keep_history || k > 0) && checkpoint!(k, ta, u)
         close_streams!(streams, run.tspan[2])
         run.retcode = "Success"
         run.failure = ""
     catch e
         e isa RunFailure || rethrow()
+        if !keep_history
+            empty!(run.tape.records)
+            empty!(run.tape.index)
+        end
         drain_output!(run, streams, stream_only)
         run.retcode = e.retcode
         run.failure = e.msg
@@ -1096,6 +1122,7 @@ re-shards exactly as the run did (spec/partitioning.md §6.2, §11). The run's
 own scope states are put back afterwards.
 """
 function rerun_macro(run::Run, k::Integer)
+    isempty(run.tape.records) && throw(ReplayMismatchError("rerunning a macro step requires forward!(run; history=true)"))
     cp = run.checkpoints[k + 1]
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
@@ -1133,6 +1160,7 @@ using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
 function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+    isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
@@ -1162,6 +1190,7 @@ time, in order; `q` is the integrated functional of a functional over time
 (`nothing` otherwise).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+    isempty(tape.records) && length(run.bounds) > 1 && throw(ReplayMismatchError("replay requires a recorded tape"))
     T = promote_type(eltype(u0), eltype(p))
     u = convert(Vector{T}, copy(u0))
     pp = convert(Vector{T}, copy(p))

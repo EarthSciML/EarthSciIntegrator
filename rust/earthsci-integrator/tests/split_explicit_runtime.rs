@@ -455,7 +455,7 @@ fn split_checkpoint_preserves_the_held_tendency() {
         None,
     )
     .unwrap();
-    let result = spec.forward(&y0, &[]).unwrap();
+    let result = spec.forward_with_history(&y0, &[]).unwrap();
     let mut from = result.checkpoints[1].clone();
     let to = &result.checkpoints[2];
     spec.macro_step(

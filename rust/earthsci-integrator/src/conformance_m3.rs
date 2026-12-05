@@ -117,7 +117,9 @@ pub fn run_plan_configured(
     configure(&spec);
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let fwd = spec
+        .forward_with_history(&u0, &p)
+        .map_err(|e| e.to_string())?;
     let result = json!({
         "case": case.id,
         "producer": "rust",
@@ -282,7 +284,9 @@ pub fn resume_and_concurrent_runs(
     .map_err(|e| e.to_string())?;
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let fwd = spec
+        .forward_with_history(&u0, &p)
+        .map_err(|e| e.to_string())?;
     let same = |a: &crate::schedule::ForwardRun<f64>| {
         a.tape.records.len() == fwd.tape.records.len()
             && a.tape
@@ -297,8 +301,8 @@ pub fn resume_and_concurrent_runs(
                 .all(|(x, y)| x.bitwise_eq(y))
     };
     let (a, b) = std::thread::scope(|s| {
-        let a = s.spawn(|| spec.forward(&u0, &p));
-        let b = s.spawn(|| spec.forward(&u0, &p));
+        let a = s.spawn(|| spec.forward_with_history(&u0, &p));
+        let b = s.spawn(|| spec.forward_with_history(&u0, &p));
         (a.join(), b.join())
     });
     for r in [a, b] {
@@ -309,7 +313,9 @@ pub fn resume_and_concurrent_runs(
             return Err("two runs of one RunSpec at once differ from a run alone".into());
         }
     }
-    let again = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let again = spec
+        .forward_with_history(&u0, &p)
+        .map_err(|e| e.to_string())?;
     if !same(&again) {
         return Err("a second run differs from the first".into());
     }

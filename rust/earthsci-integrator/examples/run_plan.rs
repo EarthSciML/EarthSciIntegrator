@@ -1,5 +1,5 @@
 //! Loads a plan directory, runs it forward and prints the named variables at
-//! the end and the solve records.
+//! the end. Pass `--history` to print the solve records.
 //!
 //! ```text
 //! cargo run --release -p earthsci-integrator --features zarr-output --example run_plan -- [options] <plan dir> <variable>...
@@ -19,15 +19,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
+    let mut history = false;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => data.model = Some(PathBuf::from(args.next().expect(usage))),
             "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
+            "--history" => history = true,
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -58,8 +60,9 @@ fn main() {
     let t0 = Instant::now();
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
-    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+    let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
+    spec.history = history;
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
         Ok(r) => r,
