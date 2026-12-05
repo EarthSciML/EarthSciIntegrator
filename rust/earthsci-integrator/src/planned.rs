@@ -31,7 +31,7 @@ use earthsci_ast::{
     SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, CellScratch, Dofs, Forcing, Program,
+    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::ColumnVar;
 use serde_json::{json, Value};
@@ -2930,7 +2930,7 @@ const RELAX_CELL_CAPACITY: usize = 16;
 /// `cell_program`, API_SPEC §5.8), with the buffers of its callers.
 struct DocCells {
     doc: Document,
-    cp: earthsci_ast::CellProgram,
+    cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
 }
 
@@ -2956,7 +2956,7 @@ impl DocCells {
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
         let r = d
             .prog
-            .eval_cells_with(&self.cp, &mut s, |j| u[j], pv, t, &fs, cells, g);
+            .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g);
         self.pool.lock().expect("cell pool").push(s);
         r
     }
@@ -3048,8 +3048,8 @@ impl PlannedRelaxCells {
         let (Some(rdoc), Some(fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
             return Ok(None);
         };
-        let build = |d: &Document| d.prog.program().cell_program(sets, RELAX_CELL_CAPACITY);
-        let (Ok(rcp), Ok(fcp)) = (build(&rdoc), build(&fdoc)) else {
+        let build = |d: &Document| d.prog.cell_program(sets, RELAX_CELL_CAPACITY);
+        let (Some(rcp), Some(fcp)) = (build(&rdoc), build(&fdoc)) else {
             return Ok(None);
         };
         // The cells, in order of first appearance over the unknowns.

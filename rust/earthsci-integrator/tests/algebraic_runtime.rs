@@ -412,14 +412,10 @@ fn spec_of(fixture: &str, case: &str, name: &str, change: impl FnOnce(&mut Value
     RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
 }
 
-/// The schedule's one solve run with its evaluation at cells and without
-/// (D190): the same iterate, bit for bit, the same iterations and outcome.
+/// The schedule's one solve run by default and with forced whole-domain
+/// evaluation (D190): the same iterate, iterations and outcome.
 fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
     let s = &spec.schedule.solves[0];
-    assert!(
-        s.info.relax_cells.is_some(),
-        "the relax node has an evaluation at cells"
-    );
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
     let r = Residual {
@@ -459,9 +455,8 @@ fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
     (cells.z, cells.iterations, cells.ok)
 }
 
-/// D190: a relax node grouped by cell evaluates, once cell 1 has stopped
-/// (pass 4), only cell 2's documents, to the same iterate as evaluating every
-/// cell.
+/// D190: when EarthSciAST supports a cell program, the solve evaluates only
+/// cell 2's documents after cell 1 stops (pass 4).
 #[test]
 fn relax_evaluates_only_the_groups_still_iterating() {
     let spec = spec_of("box_relax_group", "grouped", "relax_cells_grouped", |_| {});

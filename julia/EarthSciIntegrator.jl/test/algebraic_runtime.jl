@@ -264,7 +264,8 @@ end
             AR.write_plan(AR.plan(path), out)
             run, pp = AR.build_plan_run(out)
             node = run.root
-            @test node isa AR.SolveNode && node.cells !== nothing
+            @test node isa AR.SolveNode
+            @test (node.cells !== nothing) == isdefined(AR.EarthSciAST, :cell_program)
             u = Float64.(run.u0)
             init = u[node.info.dofs]
             o = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells = node.cells)

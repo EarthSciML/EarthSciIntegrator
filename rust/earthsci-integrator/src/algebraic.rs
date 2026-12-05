@@ -1058,6 +1058,29 @@ impl<T: Scalar> Residual<'_, T> {
         self.dofs.iter().map(|&d| out[d].to_f64()).collect()
     }
 
+    /// The residual at selected cells, with the same state and output
+    /// conversions as `g`. The frozen observeds use the original f64 state.
+    fn g_at_cells(
+        &self,
+        c: &dyn RelaxCells,
+        x: &mut [f64],
+        p: &[f64],
+        active: &[usize],
+        out: &mut [f64],
+    ) {
+        if T::NAME != "f64" {
+            for value in x.iter_mut() {
+                *value = T::from_f64(*value).to_f64();
+            }
+        }
+        c.residual(x, p, self.t, active, out);
+        if T::NAME != "f64" {
+            for value in out {
+                *value = (T::zero() + T::from_f64(*value)).to_f64();
+            }
+        }
+    }
+
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
         let x = self.state(z);
@@ -1772,11 +1795,11 @@ fn relax_attempt<T: Scalar>(
         };
         match at_cells {
             Some(c) => {
-                let x = r.state_f64(&z);
+                let mut x = r.state_f64(&z);
                 if k > 1 {
                     c.frozen(&x, p, r.t, &active, &mut vals).map_err(fail)?;
                 }
-                c.residual(&x, p, r.t, &active, &mut g);
+                r.g_at_cells(c, &mut x, p, &active, &mut g);
             }
             None => {
                 if k > 1 {
@@ -2422,5 +2445,55 @@ mod rel_norm_tests {
         let r = 5.0 / (16f64 + 36.0).sqrt();
         assert!(rel_met(&o, &prev, r * 1.000001, Some((1, 2))));
         assert!(!rel_met(&o, &prev, r * 0.999999, Some((1, 2))));
+    }
+}
+
+#[cfg(test)]
+mod relax_cell_tests {
+    use super::{RelaxCells, Residual};
+
+    struct Cell;
+
+    impl RelaxCells for Cell {
+        fn n_cells(&self) -> usize {
+            1
+        }
+
+        fn cell_of(&self) -> &[usize] {
+            &[0, 0]
+        }
+
+        fn residual(&self, x: &[f64], _: &[f64], _: f64, cells: &[usize], g: &mut [f64]) {
+            assert_eq!(cells, &[0]);
+            assert_eq!(x, &[1.0, 2.0, 3.0]);
+            g[0] = 1.0 + f64::from(f32::EPSILON) / 4.0;
+            g[1] = -f64::from(f32::from_bits(1)) / 4.0;
+        }
+
+        fn frozen(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+            _: &[usize],
+            _: &mut [Vec<f64>],
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn residual_at_cells_uses_f32_state_and_accumulation() {
+        let eps = f64::from(f32::EPSILON);
+        let r = Residual::<f32> {
+            ops: &[],
+            dofs: &[0, 2],
+            u: &[0.0, 2.0 + eps / 4.0, 0.0],
+            t: 0.0,
+        };
+        let mut x = r.state_f64(&[1.0 + eps / 4.0, 3.0 + eps / 4.0]);
+        let mut g = [f64::NAN; 2];
+        r.g_at_cells(&Cell, &mut x, &[], &[0], &mut g);
+        assert_eq!(g.map(f64::to_bits), [1.0f64.to_bits(), 0.0f64.to_bits()]);
     }
 }

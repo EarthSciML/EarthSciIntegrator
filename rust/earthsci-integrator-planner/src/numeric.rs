@@ -8,8 +8,8 @@ use crate::model::ModelInfo;
 use earthsci_ast::operator_refs::{has_reference, reference_node, Frame, OperatorRegistry};
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
-    esm_problem, rhs_program, CellProgram, CellWorkspace, Compiler, Expr, ForcingSet, ProblemInput,
-    ProblemOptions, RhsProgram, RhsWorkspace,
+    esm_problem, rhs_program, Compiler, Expr, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
+    RhsWorkspace,
 };
 use earthsci_astdiff::{JacEntry, RIdx};
 use std::collections::{BTreeMap, HashMap};
@@ -441,10 +441,60 @@ struct Scratch {
     valid: bool,
 }
 
-/// The buffers of one caller of [`Program::eval_cells_with`]: the cell
-/// program's workspace and the program-layout state, parameters and result.
+// EarthSciAST 0.18.0 does not supply an evaluation at cells. The inherent
+// method takes precedence over this extension when EarthSciAST provides it.
+// Keep the workspace behind a closure so we can compile with either API.
+#[allow(dead_code)]
+mod without_cell_program {
+    use super::{ForcingSet, RhsProgram};
+
+    pub(super) trait RhsProgramExt {
+        fn cell_program(
+            &self,
+            sets: &[String],
+            capacity: usize,
+        ) -> Result<Unavailable, &'static str>;
+    }
+
+    impl RhsProgramExt for RhsProgram {
+        fn cell_program(&self, _: &[String], _: usize) -> Result<Unavailable, &'static str> {
+            Err("EarthSciAST does not provide cell programs")
+        }
+    }
+
+    pub(super) struct Unavailable;
+
+    impl Unavailable {
+        pub(super) fn new_workspace(&self) -> Self {
+            unreachable!()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn eval_cells_into(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+            _: &ForcingSet,
+            _: &[i32],
+            _: &mut [f64],
+            _: &mut Self,
+        ) -> Result<(), &'static str> {
+            unreachable!()
+        }
+    }
+}
+
+type CellEval =
+    dyn FnMut(&[f64], &[f64], f64, &ForcingSet, &[i32], &mut [f64]) -> Result<(), String> + Send;
+
+/// A compiled evaluation at cells, with a factory for each caller's workspace.
+pub struct CellProgram(Box<dyn Fn() -> Box<CellEval> + Send + Sync>);
+
+/// A caller's evaluator and its program-layout state, parameters and result.
 pub struct CellScratch {
-    ws: CellWorkspace,
+    eval: Box<CellEval>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -681,12 +731,30 @@ impl Program {
         self.blocks.get(name).copied()
     }
 
+    /// Compiles an evaluation at cells when supported by EarthSciAST and by
+    /// this document. Otherwise the caller evaluates the whole document.
+    pub fn cell_program(&self, sets: &[String], capacity: usize) -> Option<CellProgram> {
+        #[allow(unused_imports)]
+        use without_cell_program::RhsProgramExt as _;
+
+        let compiled = Arc::new(self.prog.cell_program(sets, capacity).ok()?);
+        Some(CellProgram(Box::new(move || {
+            let program = Arc::clone(&compiled);
+            let mut workspace = program.new_workspace();
+            Box::new(move |u, p, t, forcing, cells, du| {
+                program
+                    .eval_cells_into(u, &[], p, t, forcing, cells, du, &mut workspace)
+                    .map_err(|e| format!("EarthSciAST evaluation at cells: {e}"))
+            })
+        })))
+    }
+
     /// The buffers of one caller of [`Program::eval_cells_with`] for the
     /// cell program `cp` of this program.
     pub fn cell_scratch(&self, cp: &CellProgram) -> CellScratch {
         let n = self.prog.n_states();
         CellScratch {
-            ws: cp.new_workspace(),
+            eval: (cp.0)(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -694,7 +762,7 @@ impl Program {
     }
 
     /// [`Program::eval_with_set`] at the cells `cells` of the cell program
-    /// `cp` of this program (EarthSciAST's `cell_program`, API_SPEC §5.8):
+    /// used to build `s` (EarthSciAST's `cell_program`, API_SPEC §5.8):
     /// `cells` is `[D, n]`, column-major, 1-based. `g` receives a
     /// program-layout vector holding, at every element on a listed cell of
     /// every state that carries the cell sets, the whole-domain evaluation's
@@ -702,7 +770,6 @@ impl Program {
     #[allow(clippy::too_many_arguments)]
     pub fn eval_cells_with<R>(
         &self,
-        cp: &CellProgram,
         s: &mut CellScratch,
         u: impl Fn(usize) -> f64,
         p: impl Fn(usize) -> f64,
@@ -719,8 +786,7 @@ impl Program {
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);
         }
-        cp.eval_cells_into(&s.u, &[], &s.p, t, fs, cells, &mut s.du, &mut s.ws)
-            .map_err(|e| format!("EarthSciAST evaluation at cells: {e}"))?;
+        (s.eval)(&s.u, &s.p, t, fs, cells, &mut s.du)?;
         Ok(g(&s.du))
     }
 

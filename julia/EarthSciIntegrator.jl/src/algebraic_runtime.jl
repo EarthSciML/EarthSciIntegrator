@@ -1735,6 +1735,7 @@ the whole domain.
 """
 function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
     isempty(sets) && return nothing
+    isdefined(EarthSciAST, :cell_program) || return nothing
     F = info.frozen
     (op isa PlannedOperator && F isa FrozenDocs) || return nothing
     (op.sw === nothing && op.held === nothing && op.rhs.held === nothing && F.resid.held === nothing) ||
