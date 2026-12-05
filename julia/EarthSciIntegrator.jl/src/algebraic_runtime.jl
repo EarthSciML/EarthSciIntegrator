@@ -332,6 +332,7 @@ function _relax_options(r)
             for part in ("capacity", "measure", "snap", "stop")
     )
     haskey(r, "group_dims") && (out["group_dims"] = Dict{String, Vector{Int}}(String(z) => Int[Int(x) for x in v] for (z, v) in r["group_dims"]))
+    haskey(r, "group") && (out["group"] = String[String(x) for x in r["group"]])
     return out
 end
 
@@ -842,10 +843,10 @@ One attempt of a solve from `z0` (§15.2–§15.5); `ω` the under-relaxation,
 attempt converges when every criterion given is met; the change is measured
 from the previous iterate, so the starting iterate cannot meet it.
 """
-function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[])
+function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing)
     dofs = info.dofs
     F = _frozen(info, m)
-    m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h)
+    m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h; cells = cells)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
     # convergence test on the unscaled one.
     G(z) = residual_at(ops, dofs, u, z, p, t) .* d
@@ -1021,9 +1022,11 @@ pass evaluates the rate G and the relax observeds at the iterate, sets the
 snapped elements to their lower bound, stops the blocks whose stop observed is
 nonzero or whose measure is within `converged.residual`, and steps each
 element of the others by a fraction of its capacity, the fraction adapted
-from the measure's last two values.
+from the measure's last two values. With an evaluation at cells (`cells`, a
+[`RelaxCells`](@ref), D190) a pass evaluates the documents only at the cells
+of the blocks still taking passes, to the same values.
 """
-function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod, l, h)
+function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod, l, h; cells = nothing)
     dofs = info.dofs
     nz = length(z0)
     z = _proj(z0, l, h)
@@ -1039,9 +1042,28 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     stopped = falses(length(B.blocks))
     φold = zeros(nz)
     aold = zeros(nz)
+    g = zeros(nz)
     for k in 1:m.maxiter
-        k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
-        g = residual_at(ops, dofs, u, z, p, t)
+        # D190: a pass evaluates the documents at the cells of the blocks
+        # still taking passes, when that is not every cell; a stopped block's
+        # values are never read again.
+        act = nothing
+        if cells !== nothing
+            on = falses(size(cells.cells, 2))
+            for i in 1:nz
+                stopped[B.of[i][1]] || (on[cells.cell_of[i]] = true)
+            end
+            a = findall(on)
+            length(a) < length(on) && (act = a)
+        end
+        if act === nothing
+            k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
+            g = residual_at(ops, dofs, u, z, p, t)
+        else
+            x = _with_z(u, dofs, z)
+            k > 1 && relax_frozen!(vals, cells, x, p, t, act)
+            relax_residual!(g, cells, x, p, t, act)
+        end
         # The rate: G, zero where it points out of the box at a bound.
         rate = Float64[((z[i] <= l[i] && g[i] < 0) || (z[i] >= h[i] && g[i] > 0)) ? 0.0 : g[i] for i in 1:nz]
         φ = Float64[(v = at(vals, meas[i]); v === nothing ? rate[i] : v) for i in 1:nz]
@@ -1059,7 +1081,13 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             end
         end
         # The capacity and stop observeds at the snapped iterate.
-        snapped && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
+        if snapped
+            if act === nothing
+                vals = frozen_values(F, _with_z(u, dofs, z), p, t)
+            else
+                relax_frozen!(vals, cells, _with_z(u, dofs, z), p, t, act)
+            end
+        end
         for (b, blk) in enumerate(B.blocks)
             stopped[b] && continue
             halt = any(i -> (v = at(vals, stop[i]); v !== nothing && v != 0), blk)
@@ -1102,7 +1130,7 @@ A solve with its `recover` ladder (§15.7) and, at convergence, the active set
 `warm` is the starting iterate; `initial` the model's initial value of the
 unknowns (`revert_warm_start`).
 """
-function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "")
+function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, initial, pnames; id = "", cells = nothing)
     # Referenced bounds and scales are evaluated once per invocation (D125),
     # and again from the scaled parameters after a scale_param action (§15.7).
     function box(pv)
@@ -1123,14 +1151,14 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
     end
     l, h, d = box(p)
     actions = String[]
-    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d)
+    z, ok, it = solve_attempt(ops, info, u, warm, p, t, m, l, h, 1.0, d; cells = cells)
     pp = copy(p)
     scaled = Dict{Int, Int}()
     for a in m.recover
         ok && break
         if a isa AbstractDict && haskey(a, "underrelax")
             push!(actions, "underrelax")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, Float64(a["underrelax"]), d; cells = cells)
         elseif a isa AbstractDict && haskey(a, "underrelax_frozen")
             names = info.frozen === nothing ? String[] : info.frozen.names
             fr = Tuple{Int, Float64}[]
@@ -1142,7 +1170,7 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
                 push!(fr, (i, Float64(w)))
             end
             push!(actions, "underrelax_frozen")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; frelax = fr, cells = cells)
         elseif a isa AbstractDict && haskey(a, "scale_param")
             i = findfirst(==(String(a["scale_param"])), pnames)
             i === nothing && throw(ConfigError("solve: recover scale_param $(a["scale_param"]) is not a scalar parameter"))
@@ -1151,15 +1179,15 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
                 pp[i] *= Float64(a["by"])
                 l, h, d = box(pp)
                 push!(actions, "scale_param")
-                z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d)
+                z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; cells = cells)
             end
         elseif a == "revert_warm_start" || (a isa AbstractDict && haskey(a, "revert_warm_start"))
             push!(actions, "revert_warm_start")
-            z, ok, it = solve_attempt(ops, info, u, initial, pp, t, m, l, h, 1.0, d)
+            z, ok, it = solve_attempt(ops, info, u, initial, pp, t, m, l, h, 1.0, d; cells = cells)
         elseif a isa AbstractDict && haskey(a, "method")
             # An attempt with another method from the warm start (D125).
             push!(actions, "method")
-            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, recover_method(m, a["method"]), l, h, 1.0, d)
+            z, ok, it = solve_attempt(ops, info, u, warm, pp, t, recover_method(m, a["method"]), l, h, 1.0, d; cells = cells)
         end
     end
     lower, upper, degenerate = Int[], Int[], Int[]
@@ -1202,7 +1230,11 @@ struct SolveNode <: Node
     info::AlgebraicInfo
     method::SolveMethod
     warm_start::Symbol
+    # A relax node's evaluation at cells (D190), a `RelaxCells`; `nothing`
+    # evaluates its documents over the whole domain.
+    cells::Any
 end
+SolveNode(id, opname, ops, info, method, warm_start) = SolveNode(id, opname, ops, info, method, warm_start, nothing)
 children(::SolveNode) = Node[]
 nodekind(::SolveNode) = "solve"
 
@@ -1224,7 +1256,13 @@ function build_solve(spec::AbstractDict, prob::ToyProblem, id::String)
     info === nothing && throw(ConfigError("solve node $id: '$name' is not an algebraic operator"))
     ws = Symbol(get(spec, "warm_start", "previous"))
     ws in (:previous, :initial) || throw(ConfigError("solve node $id: warm_start $ws"))
-    return SolveNode(id, name, AbstractOperator[prob.operators[name]], info, SolveMethod(spec["method"], id), ws)
+    method = SolveMethod(spec["method"], id)
+    op = prob.operators[name]
+    # A relax node evaluates its documents at the cells of the blocks still
+    # taking passes (spec/methods.md §15.9, D190): the cells of its `group`
+    # sets, else of its operator's block structure.
+    cells = method.kind === :relax ? relax_cells(op, info, _relax_sets(method, op)) : nothing
+    return SolveNode(id, name, AbstractOperator[op], info, method, ws, cells)
 end
 
 """The active set of an outcome per bounded unknown variable, element positions 0-based within the variable (spec/tape.md §2)."""
@@ -1278,7 +1316,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
         p = _params(run, ctx)
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
-        o = run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id)
+        o = run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells)
         o.ok || throw(RunFailure("SolveFailure", "solve node $(node.id) ($path) did not converge at t = $ta"))
         push!(mode.tape, SolveRecord(path, ta, tb - ta, o.z, o.iterations, o.recover, active_sets(info, o)))
         out[info.dofs] = o.z
@@ -1620,4 +1658,187 @@ function replay_held(ops, info::AlgebraicInfo, u, z0, p, t, held, up)
         ns == 0 && break
     end
     return z
+end
+
+# ---------------------------------------------------------------------------
+# A relax node's documents at cells (spec/methods.md §15.9, D190)
+
+"""The cells one batch of an evaluation at cells holds (D190)."""
+const RELAX_CELL_CHUNK = 16
+
+"""
+    RelaxCells
+
+A `relax` node's residual and frozen observeds evaluated at a list of cells
+(spec/methods.md §15.9, D190): the residual operator's right-hand-side
+document and the frozen residual document, each an EarthSciAST cell program
+over the node's cell sets (API_SPEC §5.8, "Evaluation at cells"), every value
+at an unknown on a listed cell equal bit for bit to the whole-domain
+evaluation's. `cells` holds each cell's 1-based indices on the sets (a
+column per cell), `cell_of` the cell of each unknown by position, `rslot` its
+row's slot in the residual document's output, and `fat` per frozen observed,
+per element, its slot in the frozen residual document's output and its cell
+(0 on a cell no unknown is on).
+"""
+struct RelaxCells{O, C1, C2}
+    op::O
+    rcp::C1
+    fcp::C2
+    F::FrozenDocs
+    cells::Matrix{Int32}
+    cell_of::Vector{Int}
+    rslot::Vector{Int}
+    fat::Vector{Vector{Tuple{Int, Int}}}
+    lock::ReentrantLock
+    rws::Vector{Any}
+    fws::Vector{Any}
+end
+
+"""A relax node's cell sets (D190): its `group` sets, else its operator's `structure.block` cell axes, else none."""
+function _relax_sets(m::SolveMethod, op)
+    haskey(m.relax, "group") && return m.relax["group"]
+    if op isa PlannedOperator && op.cellblock !== nothing && !isempty(first(op.cellblock))
+        return first(op.cellblock)
+    end
+    return String[]
+end
+
+# The indices on `sets` of the element at slot `slot` of the layout `L`, or
+# `nothing` when its block lacks a set.
+function _slot_cell(L, slot::Int, sets::Vector{String})
+    for b in L.u
+        n = prod(length.(b.storage); init = 1)
+        b.base <= slot < b.base + n || continue
+        dims = Union{Nothing, Int}[findfirst(==(s), b.sets) for s in sets]
+        any(isnothing, dims) && return nothing
+        r = slot - b.base
+        coords = Vector{Int}(undef, length(b.storage))
+        for d in eachindex(b.storage)
+            len = length(b.storage[d])
+            coords[d] = first(b.storage[d]) + r % len
+            r ÷= len
+        end
+        return Int32[coords[d] for d in dims]
+    end
+    return nothing
+end
+
+"""
+    relax_cells(op, info, sets) -> Union{RelaxCells, Nothing}
+
+The evaluation at the cells of `sets` of the residual operator `op` and the
+frozen documents of `info` (D190), or `nothing` when a document is not a plain
+one (switching surfaces, held inputs), a document has no cell program over the
+sets (a rule reads another cell, or a state lacks a set), or an unknown or a
+frozen observed does not carry every set: the node then evaluates them over
+the whole domain.
+"""
+function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
+    isempty(sets) && return nothing
+    F = info.frozen
+    (op isa PlannedOperator && F isa FrozenDocs) || return nothing
+    (op.sw === nothing && op.held === nothing && op.rhs.held === nothing && F.resid.held === nothing) ||
+        return nothing
+    rcp, fcp = try
+        (
+            EarthSciAST.cell_program(op.rhs.prog, sets; chunk = RELAX_CELL_CHUNK),
+            EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK),
+        )
+    catch err
+        err isa EarthSciAST.EarthSciASTError || rethrow()
+        return nothing
+    end
+    RL = EarthSciAST.tile_layout(op.rhs.prog)
+    FL = EarthSciAST.tile_layout(F.resid.prog)
+    index = Dict{Vector{Int32}, Int}()
+    cols = Vector{Int32}[]
+    cell_of = Int[]
+    rslot = Int[]
+    for dof in info.dofs
+        s = op.rhs.perm[dof]
+        c = _slot_cell(RL, s, sets)
+        c === nothing && return nothing
+        k = get!(index, c) do
+            push!(cols, c)
+            length(cols)
+        end
+        push!(cell_of, k)
+        push!(rslot, s)
+    end
+    fat = Vector{Tuple{Int, Int}}[]
+    for ds in F.fdofs
+        at = Tuple{Int, Int}[]
+        for d in ds
+            s = F.resid.perm[d]
+            c = _slot_cell(FL, s, sets)
+            c === nothing && return nothing
+            push!(at, (s, get(index, c, 0)))
+        end
+        push!(fat, at)
+    end
+    cells = Int32[c[r] for r in eachindex(sets), c in cols]
+    return RelaxCells(op, rcp, fcp, F, cells, cell_of, rslot, fat, ReentrantLock(), Any[], Any[])
+end
+
+# The cell program `cp` of the document `d` at the canonical state `x` on the
+# cells `act`, with forcing set `fs` (`nothing`: the document's own); `f` of
+# its program-layout output.
+function _relax_cells_eval(f, rc::RelaxCells, pool, cp, d::PlanDocument, x, p, t, fs, act)
+    _check_f64(x, p)
+    w = lock(rc.lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    w === nothing && (w = (EarthSciAST.rhs_workspace(cp), zeros(d.nslots), zeros(d.nslots), zeros(length(d.pidx))))
+    try
+        cw, U, du, P = w
+        fill!(U, 0.0)
+        @inbounds for i in eachindex(d.perm)
+            U[d.perm[i]] = x[i]
+        end
+        @inbounds for j in eachindex(d.pidx)
+            P[j] = p[d.pidx[j]]
+        end
+        aux = zeros(EarthSciAST.tile_layout(d.prog).n_aux)
+        set = fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs
+        EarthSciAST.rhs!(
+            du, cp, cw, U, aux, P, Float64(t), with_array_inputs(d.array_inputs, set, p),
+            rc.cells[:, act]
+        )
+        return f(du)
+    finally
+        lock(rc.lock) do
+            push!(pool, w)
+        end
+    end
+end
+
+"""`G` at the model state `x`, written into `g` at each unknown on the cells `act` (D190); `g`'s other entries are left as they were."""
+function relax_residual!(g, rc::RelaxCells, x, p, t, act)
+    on = falses(size(rc.cells, 2))
+    on[act] .= true
+    op = rc.op
+    fs = _doc_forcing(op, op.rhs, op.rhs_fs, t)
+    _relax_cells_eval(rc, rc.rws, rc.rcp, op.rhs, x, p, t, fs, act) do du
+        @inbounds for i in eachindex(rc.cell_of)
+            # As the residual operator accumulates its rows.
+            on[rc.cell_of[i]] && (g[i] = 0.0 + du[rc.rslot[i]])
+        end
+    end
+    return g
+end
+
+"""The frozen observeds at `x`, written into `vals` at each element on the cells `act` (D190); the other elements are left as they were."""
+function relax_frozen!(vals, rc::RelaxCells, x, p, t, act)
+    on = falses(size(rc.cells, 2))
+    on[act] .= true
+    F = rc.F
+    uf = frozen_state_vector(F, x)
+    _relax_cells_eval(rc, rc.fws, rc.fcp, F.resid, uf, p, t, nothing, act) do du
+        for (v, at) in zip(vals, rc.fat)
+            @inbounds for (e, (slot, c)) in enumerate(at)
+                (c > 0 && on[c]) && (v[e] = du[slot])
+            end
+        end
+    end
+    return vals
 end

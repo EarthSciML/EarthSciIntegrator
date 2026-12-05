@@ -56,6 +56,59 @@ pub trait FrozenEval: Send + Sync {
     ) -> Result<Entries, String>;
     /// The frozen observeds `O_m`, in order (the plan entry's `frozen`).
     fn names(&self) -> &[String];
+    /// The evaluation of a `relax` node's residual (the operator `residual`,
+    /// as [`crate::operator::Operator::as_any`] gives it) and of these
+    /// frozen observeds at some of the cells of the index sets `sets`
+    /// (spec/methods.md §15.9, D190), for the unknowns `dofs` (canonical,
+    /// named `names`): `Ok(None)` when the documents have no such
+    /// evaluation, and the node evaluates them over the whole domain.
+    fn relax_cells(
+        &self,
+        residual: Option<&dyn std::any::Any>,
+        dofs: &[usize],
+        names: &[String],
+        sets: &[String],
+    ) -> Result<Option<Arc<dyn RelaxCells>>, String> {
+        let _ = (residual, dofs, names, sets);
+        Ok(None)
+    }
+}
+
+/// A `relax` node's residual and frozen observeds evaluated at a list of
+/// cells (spec/methods.md §15.9, D190): each value at an unknown on a listed
+/// cell equal bit for bit to the whole-domain evaluation's. A pass evaluates
+/// only the cells of the blocks still taking passes.
+pub trait RelaxCells: Send + Sync {
+    /// The number of cells.
+    fn n_cells(&self) -> usize;
+    /// The cell of each unknown, by position.
+    fn cell_of(&self) -> &[usize];
+    /// `G` at the model state `x`, written into `g` at each unknown on the
+    /// cells `cells` (ascending, no repeats); `g`'s other entries are left as
+    /// they were. A failed evaluation writes NaN there, as the residual
+    /// operator does.
+    fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]);
+    /// The frozen observeds at `x`, written into `vals` (each column-major,
+    /// in the frozen documents' order) at each element on the cells
+    /// `cells`; the other elements are left as they were.
+    fn frozen(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String>;
+}
+
+/// A `relax` node's evaluation at cells, when it has one.
+#[derive(Clone)]
+pub struct RelaxCellsRef(pub Arc<dyn RelaxCells>);
+
+impl std::fmt::Debug for RelaxCellsRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelaxCells")
+    }
 }
 
 /// The frozen documents of an algebraic operator, when the plan has them.
@@ -119,6 +172,10 @@ pub struct AlgebraicInfo {
     pub vjp: Vec<Product>,
     /// The frozen residual document's parameter product.
     pub fvjp: Vec<Product>,
+    /// A `relax` node's evaluation of the residual and the frozen
+    /// observeds at cells (D190), set by the schedule for the node's
+    /// cell sets; `None` evaluates them over the whole domain.
+    pub relax_cells: Option<RelaxCellsRef>,
 }
 
 impl AlgebraicInfo {
@@ -175,6 +232,7 @@ impl AlgebraicInfo {
             extents: BTreeMap::new(),
             vjp: infos.iter().flat_map(|i| i.vjp.iter().cloned()).collect(),
             fvjp: vec![],
+            relax_cells: None,
         };
         for i in infos {
             out.dofs.extend(&i.dofs);
@@ -333,6 +391,8 @@ pub struct RelaxOpts {
     /// D174: each unknown's 1-based positions of the `group` index sets in
     /// its shape (the plan's `group_dims`); empty without `group`.
     pub group_dims: BTreeMap<String, Vec<usize>>,
+    /// D174: the `group` index sets, in order; empty without `group`.
+    pub group: Vec<String>,
 }
 
 impl RelaxOpts {
@@ -352,6 +412,14 @@ impl RelaxOpts {
             measure: part("measure"),
             snap: part("snap"),
             stop: part("stop"),
+            group: r
+                .get("group")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
             group_dims: r
                 .get("group_dims")
                 .and_then(Value::as_object)
@@ -1033,6 +1101,8 @@ struct Blocks<'a> {
     /// The unknown variable of each position (a relax method's observeds
     /// are named per unknown).
     names: &'a [String],
+    /// A relax node's evaluation at cells (D190).
+    cells: Option<&'a dyn RelaxCells>,
 }
 
 impl<'a> Blocks<'a> {
@@ -1072,10 +1142,16 @@ impl<'a> Blocks<'a> {
                 "solve: the plan's blocks do not cover every unknown".into(),
             ));
         }
+        let cells = info
+            .relax_cells
+            .as_ref()
+            .filter(|c| m.kind == MethodKind::Relax && c.0.cell_of().len() == nz)
+            .map(|c| c.0.as_ref());
         Ok(Blocks {
             blocks,
             of,
             names: &info.names,
+            cells,
         })
     }
 }
@@ -1641,7 +1717,9 @@ fn relax_slots(
 /// sets the snapped elements to their lower bound, stops the blocks whose
 /// stop observed is nonzero or whose measure is within `converged.residual`,
 /// and steps each element of the others by a fraction of its capacity, the
-/// fraction adapted from the measure's last two values.
+/// fraction adapted from the measure's last two values. With an evaluation
+/// at cells (D190) a pass evaluates the documents only at the cells of the
+/// blocks still taking passes, to the same values.
 #[allow(clippy::too_many_arguments)]
 fn relax_attempt<T: Scalar>(
     r: &Residual<'_, T>,
@@ -1672,11 +1750,41 @@ fn relax_attempt<T: Scalar>(
     let mut phi_old = vec![0.0f64; nz];
     let mut a_old = vec![0.0f64; nz];
     let mut vals = vals0;
+    let mut g = vec![0.0f64; nz];
+    let mut active: Vec<usize> = Vec::new();
     for k in 1..=m.maxiter {
-        if k > 1 {
-            vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+        // D190: a pass evaluates the documents at the cells of the blocks
+        // still taking passes, when that is not every cell; a stopped block's
+        // values are never read again.
+        let at_cells = match bl.cells {
+            Some(c) => {
+                let mut on = vec![false; c.n_cells()];
+                for (i, &cell) in c.cell_of().iter().enumerate() {
+                    if !stopped[bl.of[i].0] {
+                        on[cell] = true;
+                    }
+                }
+                active.clear();
+                active.extend((0..on.len()).filter(|&j| on[j]));
+                (active.len() < on.len()).then_some(c)
+            }
+            None => None,
+        };
+        match at_cells {
+            Some(c) => {
+                let x = r.state_f64(&z);
+                if k > 1 {
+                    c.frozen(&x, p, r.t, &active, &mut vals).map_err(fail)?;
+                }
+                c.residual(&x, p, r.t, &active, &mut g);
+            }
+            None => {
+                if k > 1 {
+                    vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+                }
+                g = r.g(&z, p);
+            }
         }
-        let g = r.g(&z, p);
         // The rate: G, zero where it points out of the box at a bound.
         let mut rate: Vec<f64> = (0..nz)
             .map(|i| {
@@ -1704,7 +1812,12 @@ fn relax_attempt<T: Scalar>(
         }
         // The capacity and stop observeds at the snapped iterate.
         if snapped {
-            vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
+            match at_cells {
+                Some(c) => c
+                    .frozen(&r.state_f64(&z), p, r.t, &active, &mut vals)
+                    .map_err(fail)?,
+                None => vals = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?,
+            }
         }
         for (b, blk) in bl.blocks.iter().enumerate() {
             if stopped[b] {
@@ -1997,6 +2110,7 @@ impl<'a> Blocks<'a> {
             blocks,
             of,
             names: &info.names,
+            cells: None,
         }
     }
 }

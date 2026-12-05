@@ -8,8 +8,8 @@ use crate::model::ModelInfo;
 use earthsci_ast::operator_refs::{has_reference, reference_node, Frame, OperatorRegistry};
 use earthsci_ast::provider::{DataProvider, ProviderError};
 use earthsci_ast::{
-    esm_problem, rhs_program, Compiler, Expr, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
-    RhsWorkspace,
+    esm_problem, rhs_program, CellProgram, CellWorkspace, Compiler, Expr, ForcingSet, ProblemInput,
+    ProblemOptions, RhsProgram, RhsWorkspace,
 };
 use earthsci_astdiff::{JacEntry, RIdx};
 use std::collections::{BTreeMap, HashMap};
@@ -441,6 +441,15 @@ struct Scratch {
     valid: bool,
 }
 
+/// The buffers of one caller of [`Program::eval_cells_with`]: the cell
+/// program's workspace and the program-layout state, parameters and result.
+pub struct CellScratch {
+    ws: CellWorkspace,
+    u: Vec<f64>,
+    p: Vec<f64>,
+    du: Vec<f64>,
+}
+
 /// A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
 /// with the permutation between its own state layout and the canonical
 /// order. It may be evaluated from several threads at once: each takes a
@@ -670,6 +679,49 @@ impl Program {
     /// length).
     pub fn block_range(&self, name: &str) -> Option<(usize, usize)> {
         self.blocks.get(name).copied()
+    }
+
+    /// The buffers of one caller of [`Program::eval_cells_with`] for the
+    /// cell program `cp` of this program.
+    pub fn cell_scratch(&self, cp: &CellProgram) -> CellScratch {
+        let n = self.prog.n_states();
+        CellScratch {
+            ws: cp.new_workspace(),
+            u: vec![0.0; n],
+            p: vec![0.0; self.p.len()],
+            du: vec![0.0; n],
+        }
+    }
+
+    /// [`Program::eval_with_set`] at the cells `cells` of the cell program
+    /// `cp` of this program (EarthSciAST's `cell_program`, API_SPEC §5.8):
+    /// `cells` is `[D, n]`, column-major, 1-based. `g` receives a
+    /// program-layout vector holding, at every element on a listed cell of
+    /// every state that carries the cell sets, the whole-domain evaluation's
+    /// value bit for bit; its other elements are unspecified.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cells_with<R>(
+        &self,
+        cp: &CellProgram,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        cells: &[i32],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        for &(start, off, len) in &self.map {
+            for k in 0..len {
+                s.u[off + k] = u(start + k);
+            }
+        }
+        for (i, slot) in s.p.iter_mut().enumerate() {
+            *slot = p(i);
+        }
+        cp.eval_cells_into(&s.u, &[], &s.p, t, fs, cells, &mut s.du, &mut s.ws)
+            .map_err(|e| format!("EarthSciAST evaluation at cells: {e}"))?;
+        Ok(g(&s.du))
     }
 
     /// The names of the program's forcing slots, in slot order.

@@ -31,7 +31,7 @@ use earthsci_ast::{
     SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, Dofs, Forcing, Program,
+    band_field, band_operators, band_scatter, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::ColumnVar;
 use serde_json::{json, Value};
@@ -1927,6 +1927,7 @@ fn load_plan_from<T: Scalar>(
             extents: BTreeMap::new(),
             vjp: vec![],
             fvjp: vec![],
+            relax_cells: None,
         };
         let frozen_names: Vec<&str> = entry["frozen"]
             .as_array()
@@ -2921,6 +2922,274 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
     }
 }
 
+/// The cells one batch of an evaluation at cells holds (D190): a batch is
+/// computed whole, so a few cells cost a batch.
+const RELAX_CELL_CAPACITY: usize = 16;
+
+/// A document evaluated at cells of its index sets (EarthSciAST's
+/// `cell_program`, API_SPEC §5.8), with the buffers of its callers.
+struct DocCells {
+    doc: Document,
+    cp: earthsci_ast::CellProgram,
+    pool: Mutex<Vec<CellScratch>>,
+}
+
+impl DocCells {
+    /// The document's program-layout result at the canonical state `u` on
+    /// the cells `cells` (`[D, n]`, 1-based), handed to `g`; elements on
+    /// other cells are unspecified.
+    fn eval<R>(
+        &self,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[i32],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let d = &self.doc;
+        let pv = |i: usize| match d.p_index[i] {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+        let popped = self.pool.lock().expect("cell pool").pop();
+        let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
+        let r = d
+            .prog
+            .eval_cells_with(&self.cp, &mut s, |j| u[j], pv, t, &fs, cells, g);
+        self.pool.lock().expect("cell pool").push(s);
+        r
+    }
+}
+
+/// A `relax` node's residual and frozen observeds at cells (D190): the
+/// residual operator's right-hand-side document and the frozen residual
+/// document, each a cell program over the node's cell sets.
+struct PlannedRelaxCells {
+    resid: DocCells,
+    frozen: DocCells,
+    /// The number of cell sets and each cell's 1-based indices on them.
+    d: usize,
+    cells: Vec<i32>,
+    /// The cell of each unknown, by position, and its residual's offset in
+    /// the residual document's output.
+    cell_of: Vec<usize>,
+    r_off: Vec<usize>,
+    /// Per frozen observed, per element: its offset in the frozen residual
+    /// document's output and its cell, `None` on a cell no unknown is on.
+    f_at: Vec<Vec<(usize, Option<usize>)>>,
+    /// The frozen layout (the frozen residual document's states).
+    nf: usize,
+    tolf: Vec<usize>,
+}
+
+impl Document {
+    /// A copy of this plain document (no shifts, no held inputs) sharing its
+    /// program, for an evaluation at cells.
+    fn plain_copy(&self) -> Option<Document> {
+        if self.remap.is_some() || self.held.is_some() || !self.shifts.is_empty() {
+            return None;
+        }
+        Some(Document {
+            prog: Arc::clone(&self.prog),
+            p_index: self.p_index.clone(),
+            array_inputs: Arc::clone(&self.array_inputs),
+            timeline: Arc::clone(&self.timeline),
+            shifts: Vec::new(),
+            remap: None,
+            held: None,
+        })
+    }
+}
+
+/// The cell of each element of the program block `name` over the cell
+/// sets `sets`: per element (column-major), its 1-based indices on the sets.
+/// `None` when the block lacks a set, or its offset in the program's layout
+/// is not the state layout's.
+fn block_cells(prog: &Program, name: &str, sets: &[String]) -> Option<Vec<Vec<i32>>> {
+    let b = prog.program().layout().block(name)?;
+    if prog.block_range(name).map(|r| r.0) != Some(b.base) {
+        return None;
+    }
+    let dims: Vec<usize> = sets
+        .iter()
+        .map(|s| b.sets.iter().position(|x| x == s))
+        .collect::<Option<_>>()?;
+    let mut out = Vec::with_capacity(b.len());
+    for e in 0..b.len() {
+        let mut rem = e;
+        let mut g = Vec::with_capacity(b.storage.len());
+        for (lo, hi) in &b.storage {
+            let n = (hi - lo + 1) as usize;
+            g.push(lo + (rem % n) as i64);
+            rem /= n;
+        }
+        out.push(dims.iter().map(|&d| g[d] as i32).collect());
+    }
+    Some(out)
+}
+
+impl PlannedRelaxCells {
+    /// The evaluation at cells of `sets` of the residual operator `op` and
+    /// the frozen documents `fz`, for the unknowns `dofs` named `names`;
+    /// `None` when a document is not a plain one, a document has no cell
+    /// program over the sets (a rule reads another cell, or a state lacks a
+    /// set), or an unknown or frozen observed does not carry every set.
+    fn new(
+        op: &PlannedOperator,
+        fz: &PlannedFrozen,
+        dofs: &[usize],
+        names: &[String],
+        sets: &[String],
+    ) -> Result<Option<PlannedRelaxCells>, String> {
+        if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
+            return Ok(None);
+        }
+        let (Some(rdoc), Some(fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
+            return Ok(None);
+        };
+        let build = |d: &Document| d.prog.program().cell_program(sets, RELAX_CELL_CAPACITY);
+        let (Ok(rcp), Ok(fcp)) = (build(&rdoc), build(&fdoc)) else {
+            return Ok(None);
+        };
+        // The cells, in order of first appearance over the unknowns.
+        let mut index: HashMap<Vec<i32>, usize> = HashMap::new();
+        let mut cells = Vec::new();
+        let mut cell_of = Vec::with_capacity(dofs.len());
+        let mut r_off = Vec::with_capacity(dofs.len());
+        let off_of: HashMap<usize, usize> = op.rhs_writes.iter().copied().collect();
+        let mut by_var: BTreeMap<&str, Vec<Vec<i32>>> = BTreeMap::new();
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, (z, &dof)) in names.iter().zip(dofs).enumerate() {
+            let k = i - *first.entry(z.as_str()).or_insert(i);
+            if !by_var.contains_key(z.as_str()) {
+                let Some(c) = block_cells(&rdoc.prog, z, sets) else {
+                    return Ok(None);
+                };
+                by_var.insert(z.as_str(), c);
+            }
+            let Some(coords) = by_var[z.as_str()].get(k) else {
+                return Ok(None);
+            };
+            let n = index.len();
+            let c = *index.entry(coords.clone()).or_insert_with(|| {
+                cells.extend_from_slice(coords);
+                n
+            });
+            cell_of.push(c);
+            let Some(&off) = off_of.get(&dof) else {
+                return Ok(None);
+            };
+            r_off.push(off);
+        }
+        let mut f_at = Vec::with_capacity(fz.fslots.len());
+        for (m, slots) in fz.fslots.iter().enumerate() {
+            let name = format!(
+                "{}.frozen_{}",
+                earthsci_integrator_planner::derived::FROZEN_COMPONENT,
+                m + 1
+            );
+            let Some(coords) = block_cells(&fdoc.prog, &name, sets) else {
+                return Ok(None);
+            };
+            if coords.len() != slots.len() {
+                return Ok(None);
+            }
+            f_at.push(
+                slots
+                    .iter()
+                    .zip(&coords)
+                    .map(|(&off, c)| (off, index.get(c).copied()))
+                    .collect(),
+            );
+        }
+        Ok(Some(PlannedRelaxCells {
+            resid: DocCells {
+                doc: rdoc,
+                cp: rcp,
+                pool: Mutex::new(Vec::new()),
+            },
+            frozen: DocCells {
+                doc: fdoc,
+                cp: fcp,
+                pool: Mutex::new(Vec::new()),
+            },
+            d: sets.len(),
+            cells,
+            cell_of,
+            r_off,
+            f_at,
+            nf: fz.nf,
+            tolf: fz.tolf.clone(),
+        }))
+    }
+
+    /// The 1-based indices of the cells `cells`, `[D, n]`, and which cells
+    /// they are.
+    fn listed(&self, cells: &[usize]) -> (Vec<i32>, Vec<bool>) {
+        let mut flat = Vec::with_capacity(cells.len() * self.d);
+        let mut on = vec![false; self.cells.len() / self.d];
+        for &c in cells {
+            flat.extend_from_slice(&self.cells[c * self.d..(c + 1) * self.d]);
+            on[c] = true;
+        }
+        (flat, on)
+    }
+}
+
+impl crate::algebraic::RelaxCells for PlannedRelaxCells {
+    fn n_cells(&self) -> usize {
+        self.cells.len() / self.d
+    }
+
+    fn cell_of(&self) -> &[usize] {
+        &self.cell_of
+    }
+
+    fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
+        let (flat, on) = self.listed(cells);
+        let done = self.resid.eval(x, p, t, &flat, |du| {
+            for (i, &c) in self.cell_of.iter().enumerate() {
+                if on[c] {
+                    // As the residual operator accumulates its rows.
+                    g[i] = 0.0 + du[self.r_off[i]];
+                }
+            }
+        });
+        if done.is_err() {
+            for (i, &c) in self.cell_of.iter().enumerate() {
+                if on[c] {
+                    g[i] = f64::NAN;
+                }
+            }
+        }
+    }
+
+    fn frozen(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        let (flat, on) = self.listed(cells);
+        let mut uf = vec![0.0; self.nf];
+        for (i, &j) in self.tolf.iter().enumerate() {
+            uf[j] = x[i];
+        }
+        self.frozen.eval(&uf, p, t, &flat, |du| {
+            for (v, at) in vals.iter_mut().zip(&self.f_at) {
+                for (e, &(off, c)) in at.iter().enumerate() {
+                    if c.is_some_and(|c| on[c]) {
+                        v[e] = du[off];
+                    }
+                }
+            }
+        })
+    }
+}
+
 impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn forcing_refresh_times(&self) -> &[f64] {
         if self
@@ -2953,6 +3222,20 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
 
     fn names(&self) -> &[String] {
         &self.names
+    }
+
+    fn relax_cells(
+        &self,
+        residual: Option<&dyn std::any::Any>,
+        dofs: &[usize],
+        names: &[String],
+        sets: &[String],
+    ) -> Result<Option<Arc<dyn crate::algebraic::RelaxCells>>, String> {
+        let Some(op) = residual.and_then(|r| r.downcast_ref::<PlannedOperator>()) else {
+            return Ok(None);
+        };
+        Ok(PlannedRelaxCells::new(op, self, dofs, names, sets)?
+            .map(|c| Arc::new(c) as Arc<dyn crate::algebraic::RelaxCells>))
     }
 
     fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<crate::algebraic::Entries, String> {
