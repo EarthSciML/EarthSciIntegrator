@@ -41,6 +41,8 @@ struct BlockRosenbrockWorkspace
     iteration_matrix::Vector{Float64}
     permutation::Vector{Int}
     inverse_pivots::Vector{Float64}
+    solve_rhs::Vector{Float64}
+    original_matrix::Vector{Float64}
     ft::Vector{Float64}
     f0::Vector{Float64}
     f1::Vector{Float64}
@@ -58,7 +60,7 @@ stage_buffer(ws::BlockRosenbrockWorkspace, field, ::Type{Float64}, n) = resize!(
 scale_stage(x, σ, ::Nothing) = x .* σ
 scale_stage(x, σ, ::BlockRosenbrockWorkspace) = (x .*= σ)
 stage_solve!(F, x, ::Nothing) = lu_solve(F, x)
-stage_solve!(F::Union{BlockLU, CellBlockLU}, x, ::BlockRosenbrockWorkspace) = lu_solve!(F, x)
+stage_solve!(F::Union{BlockLU, CellBlockLU}, x, ws::BlockRosenbrockWorkspace) = lu_solve!(F, x; scratch = ws.solve_rhs)
 
 # A forward workspace's Jacobian and factors of W, cleared (block_diagonal
 # storage, or cell_block storage, D179).
@@ -70,11 +72,11 @@ function workspace_jacobian(s::CellBlockStructure, workspace)
 end
 function workspace_factor(J::BlockJacobian, α, ctx, workspace)
     W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
-    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots)
+    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots; original_buffer = workspace.original_matrix)
 end
 function workspace_factor(J::CellBlockJacobian, α, ctx, workspace)
     W = CellBlockJacobian{Float64}(J.s, resize!(workspace.iteration_matrix, length(J.data)))
-    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation)
+    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation; original_buffer = workspace.original_matrix)
 end
 
 
@@ -96,7 +98,7 @@ struct RosenbrockMethod <: AbstractMethod
     workspaces::ForwardWorkspacePool{BlockRosenbrockWorkspace}
 end
 
-new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 8)...)
+new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 10)...)
 
 function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockRosenbrockWorkspace}())
     if tab.form === :rosenbrock23

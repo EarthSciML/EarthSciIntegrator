@@ -190,7 +190,7 @@ const CR = EarthSciIntegrator
 
     @testset "a singular band uses a border row as a pivot" begin
         vars = [CR.ColumnVar(0, 2, 2, 2), CR.ColumnVar(4, [(2, :horizontal)])]
-        entries = [(6, 6, 2.0), (4, 6, -3.0), (1, 6, 1.0)]
+        entries = [(6, 6, 2.0), (4, 6, -12.0), (1, 6, 1.0)]
         # A later band pivot fails in column 0, after its band has been
         # overwritten. Column 1 still uses the Schur complement.
         for (dofs, block) in (
@@ -208,6 +208,7 @@ const CR = EarthSciIntegrator
         Wd = CR.todense(W)
         F = CR.lu_factor(W, true)
         @test CR.issuccess_lu(F)
+        @test F.rs == CR.lu_factor(copy(Wd), true).rs
         @test haskey(F.dense_columns, 0)
         @test !haskey(F.dense_columns, 1)
         rhs = [2.0, 7.0, -1.0, 3.0, 5.0, -2.0, 4.0]
