@@ -591,7 +591,7 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool; equilibrate = true) where 
         @inbounds for (k, d) in enumerate(s.decoupled)
             f(nb + k, d + 1)
         end
-        @inbounds for (j, (r, _)) in enumerate(s.couplings)
+        return @inbounds for (j, (r, _)) in enumerate(s.couplings)
             f(nb + nd + j, r + 1)
         end
     end
