@@ -28,9 +28,9 @@
 //! if its substitutions overflow.
 
 use crate::scalar::Scalar;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Pivot {
     row: usize,
     /// The columns of the pivot's row in U, beyond its diagonal, ascending.
@@ -39,15 +39,14 @@ struct Pivot {
     below: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockReduction {
     order: Vec<Pivot>,
-    /// The flat positions `i·n + j` of the pattern, diagonal included: where
-    /// a block's largest entry is found.
-    entries: Vec<usize>,
-    /// The flat positions the factorization reads or writes (the pattern and
-    /// its fill), ascending: all a factorization needs copied in.
-    touched: Vec<usize>,
+    /// Flat positions `i·n + j`, with the original entries (including the
+    /// diagonal) first, followed by the fill needed only by the factors.
+    positions: Vec<usize>,
+    entry_count: usize,
+    slots: HashMap<usize, usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,27 +94,47 @@ impl BlockReduction {
 
     /// The flat positions of the original matrix's structural entries.
     pub(crate) fn entries(&self) -> &[usize] {
-        &self.entries
+        &self.positions[..self.entry_count]
     }
 
     /// The flat positions `i·n + j` the factorization reads or writes.
-    pub(crate) fn touched(&self) -> &[usize] {
-        &self.touched
+    pub(crate) fn positions(&self) -> &[usize] {
+        &self.positions
     }
 
-    fn new(n: usize, order: Vec<Pivot>, entries: Vec<usize>) -> Self {
-        let mut touched: BTreeSet<usize> = entries.iter().copied().collect();
+    pub(crate) fn entry_slot(&self, row: usize, col: usize) -> Option<usize> {
+        let n = self.size();
+        if row >= n || col >= n {
+            return None;
+        }
+        self.slots
+            .get(&(row * n + col))
+            .copied()
+            .filter(|&slot| slot < self.entry_count)
+    }
+
+    fn new(n: usize, order: Vec<Pivot>, mut positions: Vec<usize>) -> Self {
+        let entry_count = positions.len();
+        let mut fill = BTreeSet::new();
         for p in &order {
-            touched.extend(p.next.iter().map(|&q| p.row * n + q));
             for &i in &p.below {
-                touched.insert(i * n + p.row);
-                touched.extend(p.next.iter().map(|&q| i * n + q));
+                fill.extend(p.next.iter().map(|&q| i * n + q));
             }
         }
+        for k in &positions {
+            fill.remove(k);
+        }
+        positions.extend(fill);
+        let slots = positions
+            .iter()
+            .enumerate()
+            .map(|(slot, &k)| (k, slot))
+            .collect();
         Self {
             order,
-            entries,
-            touched: touched.into_iter().collect(),
+            positions,
+            entry_count,
+            slots,
         }
     }
 
@@ -255,13 +274,12 @@ impl BlockReduction {
     /// pivot's diagonal, one of its upper entries, or an entry below it, so
     /// a non-finite value anywhere in the factors returns `None`.
     pub(crate) fn factor<T: Scalar>(&self, a: &mut [T], lanes: usize) -> Option<AcceptedReduction> {
-        let n = self.order.len();
-        let at = |i: usize, j: usize| (i * n + j) * lanes;
+        let at = |i: usize, j: usize| self.slots[&(i * self.size() + j)] * lanes;
         let allow_growth = T::EPSILON <= f64::EPSILON;
         let mut scale = Vec::new();
         if allow_growth {
             scale.resize(lanes, 0.0f64);
-            for &k in &self.entries {
+            for k in 0..self.entry_count {
                 for (lane, s) in scale.iter_mut().enumerate() {
                     *s = s.max(a[k * lanes + lane].to_f64().abs());
                 }
@@ -329,12 +347,13 @@ impl BlockReduction {
     }
 
     pub(crate) fn solve<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
-        let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
+        let at = |i: usize, j: usize| self.slots[&(i * self.size() + j)] * lanes;
         for pivot in &self.order {
             let p = pivot.row;
             for &i in &pivot.below {
+                let ip = at(i, p);
                 for c in 0..lanes {
-                    let change = a[at(i, p) + c] * b[p * lanes + c];
+                    let change = a[ip + c] * b[p * lanes + c];
                     b[i * lanes + c] -= change;
                 }
             }
@@ -342,27 +361,31 @@ impl BlockReduction {
         for pivot in self.order.iter().rev() {
             let p = pivot.row;
             for &q in &pivot.next {
+                let pq = at(p, q);
                 for c in 0..lanes {
-                    let change = a[at(p, q) + c] * b[q * lanes + c];
+                    let change = a[pq + c] * b[q * lanes + c];
                     b[p * lanes + c] -= change;
                 }
             }
+            let diag = at(p, p);
             for c in 0..lanes {
-                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+                b[p * lanes + c] = b[p * lanes + c] / a[diag + c];
             }
         }
     }
 
     pub(crate) fn solve_t<T: Scalar>(&self, a: &[T], lanes: usize, b: &mut [T]) {
-        let at = |i: usize, j: usize| (i * self.order.len() + j) * lanes;
+        let at = |i: usize, j: usize| self.slots[&(i * self.size() + j)] * lanes;
         for pivot in &self.order {
             let p = pivot.row;
+            let diag = at(p, p);
             for c in 0..lanes {
-                b[p * lanes + c] = b[p * lanes + c] / a[at(p, p) + c];
+                b[p * lanes + c] = b[p * lanes + c] / a[diag + c];
             }
             for &q in &pivot.next {
+                let pq = at(p, q);
                 for c in 0..lanes {
-                    let change = a[at(p, q) + c] * b[p * lanes + c];
+                    let change = a[pq + c] * b[p * lanes + c];
                     b[q * lanes + c] -= change;
                 }
             }
@@ -370,8 +393,9 @@ impl BlockReduction {
         for pivot in self.order.iter().rev() {
             let p = pivot.row;
             for &i in &pivot.below {
+                let ip = at(i, p);
                 for c in 0..lanes {
-                    let change = a[at(i, p) + c] * b[i * lanes + c];
+                    let change = a[ip + c] * b[i * lanes + c];
                     b[p * lanes + c] -= change;
                 }
             }

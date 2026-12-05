@@ -47,9 +47,10 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::linalg::{
-    BandedLu, CellBlockLayout, CellBlockLu, ColumnLayout, LinearSolver, LinsolveKind,
+    BandedLu, BlockLu, CellBlockLayout, CellBlockLu, ColumnLayout, LinearSolver, LinsolveKind,
     MatrixStorage, Structure,
 };
+use crate::reduction::BlockReduction;
 use crate::scalar::Scalar;
 use crate::tableau::{ErrorEstimate, Family, Form, Tableau};
 use crate::NormFn;
@@ -296,6 +297,25 @@ impl Implicit {
             layout.n(),
             MatrixStorage::banded(layout.clone()),
             LinearSolver::Banded(BandedLu::with_layout(layout)),
+        )
+    }
+
+    /// A workspace for `block_lu` with a certified per-block Jacobian pattern.
+    pub fn reduced_block_workspace<T: Scalar>(
+        &self,
+        n: usize,
+        pattern: Arc<BlockReduction>,
+        pivot: bool,
+    ) -> ImplicitWork<T> {
+        let width = pattern.size();
+        assert_eq!(n % width, 0);
+        let ncells = n / width;
+        let mut lu = BlockLu::new(ncells, width, pivot);
+        lu.set_reduction(pattern.clone());
+        self.workspace_with_matrices(
+            n,
+            MatrixStorage::reduced_block(ncells, pattern),
+            LinearSolver::Block(lu),
         )
     }
 

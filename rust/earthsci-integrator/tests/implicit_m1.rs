@@ -49,6 +49,90 @@ fn check_gradient(rc: &RunConfig, tspan: (f64, f64), saveat: Option<&[f64]>, wha
     assert_pass(check_replay(&s, &fwd, &u0, &p), &format!("{what} replay"));
 }
 
+#[test]
+fn custom_block_jacobian_keeps_dense_storage_with_a_reduction() {
+    use earthsci_integrator::operator::{Call, MatrixStorage, Operator, Structure};
+    use earthsci_integrator::toy::ToyProblem;
+    use earthsci_integrator_solvers::reduction::BlockReduction;
+    use std::sync::Arc;
+
+    struct Decay;
+    impl Operator<f64> for Decay {
+        fn name(&self) -> &str {
+            "decay"
+        }
+        fn structure(&self) -> Structure {
+            Structure::BlockDiagonal { ncells: 1, n: 3 }
+        }
+        fn depends_on_t(&self) -> bool {
+            false
+        }
+        fn linear_in_u(&self) -> bool {
+            true
+        }
+        fn writes(&self) -> Vec<usize> {
+            vec![0, 1, 2]
+        }
+        fn provides(&self, call: Call) -> bool {
+            matches!(call, Call::Rhs | Call::JvpU | Call::VjpU | Call::Jac)
+        }
+        fn rhs(&self, out: &mut [f64], u: &[f64], _p: &[f64], _t: f64) {
+            for (o, &x) in out.iter_mut().zip(u) {
+                *o -= x;
+            }
+        }
+        fn jvp_u(&self, out: &mut [f64], _u: &[f64], p: &[f64], t: f64, v: &[f64]) {
+            self.rhs(out, v, p, t);
+        }
+        fn vjp_u(&self, out: &mut [f64], _u: &[f64], p: &[f64], t: f64, w: &[f64]) {
+            self.rhs(out, w, p, t);
+        }
+        fn jac(&self, out: &mut MatrixStorage<f64>, _u: &[f64], _p: &[f64], _t: f64) {
+            let data = match out {
+                MatrixStorage::BlockDiagonal { data, .. } => data,
+                MatrixStorage::Dense { .. }
+                | MatrixStorage::Banded { .. }
+                | MatrixStorage::CellBlock { .. }
+                | MatrixStorage::SparseBlock(_) => panic!("expected dense blocks"),
+            };
+            assert_eq!(data.len(), 9);
+            for (k, v) in data.iter_mut().enumerate() {
+                *v += if k % 4 == 0 { -1.0 } else { 0.0 };
+            }
+        }
+    }
+
+    let problem = ToyProblem {
+        name: "block_decay".into(),
+        n: 3,
+        param_names: vec![],
+        p: vec![],
+        u0: vec![1.0, 2.0, 3.0],
+        tspan: (0.0, 0.125),
+        variables: vec!["x".into(), "y".into(), "z".into()],
+        cells: None,
+        operators: vec![Arc::new(Decay)],
+        maps: vec![],
+        invariants: vec![],
+        algebraic: Default::default(),
+        limits: Default::default(),
+    };
+    let config = rc(
+        "toy:block_decay",
+        json!({"leaf": "decay", "alg": "Theta", "theta": 1.0, "dt": "step"}),
+        0.125,
+        None,
+    );
+    let mut spec = RunSpec::with_problem(problem, &config, (0.0, 0.125), None).unwrap();
+    spec.schedule.leaves[0].block_reduction =
+        Some(Arc::new(BlockReduction::from_pattern(3, []).unwrap()));
+    let u0 = spec.u0();
+    let run = spec.forward(&u0, &[]).unwrap();
+    for (&value, &initial) in run.outputs.last().unwrap().1.iter().zip(&u0) {
+        assert!((value - initial / 1.125).abs() < 1e-12);
+    }
+}
+
 /// The implicit leaves as schedules: every SDIRK table, the θ-method at
 /// several θ (0 is forward Euler, 1 backward Euler), and IMEX Euler with
 /// everything implicit, converged and linearized.

@@ -1,7 +1,7 @@
 //! Matrix storage and the direct linear solvers of the `linsolve` option
 //! (spec/run-config.md §4.2, spec/operator-interface.md §4, architecture §6.1):
 //! `dense_lu`, an LU of a column-major `N × N` matrix, and `block_lu`, a
-//! batched LU of `ncells` dense `n × n` blocks stored lane-innermost.
+//! batched LU of `ncells` independent `n × n` blocks stored lane-innermost.
 //!
 //! **Arithmetic.** Both follow Julia's `LinearAlgebra.generic_lufact!` (the
 //! LU that LinearSolve's `GenericLUFactorization` and EarthSciMLBase's
@@ -23,13 +23,14 @@
 //! `Aᵀx = b` is `Uᵀz = b` (ascending columns, divide first), then `Lᵀy = z`
 //! (descending columns), then the row interchanges undone in reverse order.
 //!
-//! `block_lu` performs, for every lane, exactly the arithmetic `dense_lu`
-//! performs on that lane's block; its loops run one operation across all
-//! lanes at a time (the lane index innermost).
+//! The dense path of `block_lu` performs the arithmetic of `dense_lu` on
+//! each lane's block, one operation across all lanes at a time. When a
+//! reduction is available, it stores only structural entries and their fill.
 
 // Index loops mirror the elimination and stage formulas.
 #![allow(clippy::needless_range_loop)]
 
+use crate::reduction::{AcceptedReduction, BlockReduction};
 use crate::scalar::Scalar;
 pub use crate::sparse_block::{SparseBlockLu, SparseBlockMatrix};
 use std::sync::Arc;
@@ -461,7 +462,8 @@ pub enum MatrixStorage<T> {
         layout: Arc<CellBlockLayout>,
         data: Vec<T>,
     },
-    /// Sparse independent cell blocks.
+    /// Sparse independent cell blocks, including lane-innermost storage for a
+    /// certified pattern.
     SparseBlock(SparseBlockMatrix<T>),
 }
 
@@ -497,6 +499,10 @@ impl<T: Scalar> MatrixStorage<T> {
         Self::SparseBlock(SparseBlockMatrix::mixed(layout))
     }
 
+    pub(crate) fn reduced_block(ncells: usize, pattern: Arc<BlockReduction>) -> Self {
+        Self::SparseBlock(SparseBlockMatrix::reduced(ncells, pattern))
+    }
+
     /// Zeroed banded storage for an explicit, possibly mixed column layout.
     pub fn banded(layout: Arc<ColumnLayout>) -> Self {
         Self::Banded {
@@ -515,7 +521,10 @@ impl<T: Scalar> MatrixStorage<T> {
 
     /// Sets every entry to zero.
     pub fn clear(&mut self) {
-        self.data_mut().iter_mut().for_each(|x| *x = T::zero());
+        match self {
+            MatrixStorage::SparseBlock(a) => a.clear(),
+            _ => self.data_mut().fill(T::zero()),
+        }
     }
 
     /// The stored entries.
@@ -541,7 +550,8 @@ impl<T: Scalar> MatrixStorage<T> {
     }
 
     /// Adds `v` to the entry at state indices `(row, col)`. For block-diagonal
-    /// storage both indices must be in the same cell.
+    /// storage both indices must be in the same cell. With a certified
+    /// pattern, nonzero values must also belong to that pattern.
     pub fn add(&mut self, row: usize, col: usize, v: T) {
         match self {
             MatrixStorage::SparseBlock(a) => a.add(row, col, v),
@@ -814,17 +824,19 @@ impl<T: Scalar> DenseLu<T> {
     }
 }
 
-/// A batched LU of `ncells` dense `n × n` blocks, lane-innermost (`block_lu`).
+/// A batched LU of `ncells` independent `n × n` blocks, lane-innermost (`block_lu`).
 #[derive(Debug, Clone)]
 pub struct BlockLu<T> {
     ncells: usize,
     n: usize,
     pivot: bool,
-    reduction: Option<std::sync::Arc<crate::reduction::BlockReduction>>,
+    reduction: Option<Arc<BlockReduction>>,
     reduced: bool,
     /// Original structural entries, saved only when accepting a weak pivot.
     weak_matrix: Vec<T>,
-    /// Factors, lane-innermost like the matrix: `(i·n + j)·ncells + c`.
+    /// Value of unstored entries in a saved compact matrix.
+    weak_implicit_zero: T,
+    /// Factors, lane-innermost in the reduction's slots or in dense order.
     lu: Vec<T>,
     /// Row interchanges per lane: `piv[k·ncells + c]`.
     piv: Vec<usize>,
@@ -845,7 +857,8 @@ impl<T: Scalar> BlockLu<T> {
             reduction: None,
             reduced: false,
             weak_matrix: Vec::new(),
-            lu: vec![T::zero(); ncells * n * n],
+            weak_implicit_zero: T::zero(),
+            lu: Vec::new(),
             piv: (0..n)
                 .flat_map(|k| std::iter::repeat_n(k, ncells))
                 .collect(),
@@ -857,7 +870,7 @@ impl<T: Scalar> BlockLu<T> {
 
     /// Install a reduction certified from the union of the structural
     /// nonzeros of all matrices this workspace will factor.
-    pub fn set_reduction(&mut self, reduction: std::sync::Arc<crate::reduction::BlockReduction>) {
+    pub fn set_reduction(&mut self, reduction: Arc<BlockReduction>) {
         assert_eq!(self.n, reduction.size());
         self.reduced = false;
         self.weak_matrix.clear();
@@ -868,30 +881,79 @@ impl<T: Scalar> BlockLu<T> {
     /// Factors every block of `a` (lane-innermost). Returns `false` when any
     /// lane has a zero pivot.
     pub fn factor(&mut self, a: &[T]) -> bool {
-        let (nc, n) = (self.ncells, self.n);
-        assert_eq!(a.len(), nc * n * n);
+        assert_eq!(a.len(), self.ncells * self.n * self.n);
+        if self.try_reduction(a, None) {
+            return true;
+        }
+        self.lu.clear();
+        self.lu.extend_from_slice(a);
+        self.factor_dense()
+    }
+
+    fn factor_reduced_matrix(&mut self, a: &SparseBlockMatrix<T>) -> bool {
+        let (ncells, pattern, zero) = a.reduction().expect("a reduced block matrix");
+        assert_eq!(self.ncells, ncells);
+        let reduction = self.reduction.as_ref().expect("a block reduction");
+        assert!(Arc::ptr_eq(reduction, pattern) || reduction == pattern);
+        if self.try_reduction(&a.data, Some(zero)) {
+            return true;
+        }
+        self.expand_pattern(pattern.entries(), &a.data, zero);
+        self.factor_dense()
+    }
+
+    /// With compact input, `implicit_zero` supplies the value of unstored
+    /// entries. Dense input already contains the fill positions.
+    fn try_reduction(&mut self, a: &[T], implicit_zero: Option<T>) -> bool {
         self.reduced = false;
         self.weak_matrix.clear();
-        if let Some(pattern) = &self.reduction {
-            // The reduction reads and writes only its pattern and fill: copy
-            // those, not the whole of every block.
-            for &k in pattern.touched() {
-                self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[k * nc..(k + 1) * nc]);
-            }
-            if let Some(accepted) = pattern.factor(&mut self.lu, nc) {
-                if accepted == crate::reduction::AcceptedReduction::BoundedGrowth {
-                    self.weak_matrix.reserve(pattern.entries().len() * nc);
-                    for &k in pattern.entries() {
-                        self.weak_matrix.extend_from_slice(&a[k * nc..(k + 1) * nc]);
-                    }
-                }
-                self.ok = true;
-                self.reduced = true;
-                return true;
+        let Some(pattern) = &self.reduction else {
+            return false;
+        };
+        let nc = self.ncells;
+        let len = pattern.positions().len() * nc;
+        let was_dense = self.lu.len() > len;
+        self.lu.resize(len, T::zero());
+        if let Some(zero) = implicit_zero {
+            let (entries, fill) = self.lu.split_at_mut(a.len());
+            entries.copy_from_slice(a);
+            fill.fill(zero);
+        } else {
+            for (slot, &k) in pattern.positions().iter().enumerate() {
+                self.lu[slot * nc..(slot + 1) * nc].copy_from_slice(&a[k * nc..(k + 1) * nc]);
             }
         }
-        self.lu.copy_from_slice(a);
-        self.factor_dense()
+        let Some(accepted) = pattern.factor(&mut self.lu, nc) else {
+            return false;
+        };
+        // Keep the allocation across successive dense retries, then give it
+        // back once reduced factors can take over.
+        if was_dense {
+            self.lu.shrink_to_fit();
+        }
+        if accepted == AcceptedReduction::BoundedGrowth {
+            self.weak_implicit_zero = implicit_zero.unwrap_or_else(T::zero);
+            if implicit_zero.is_some() {
+                self.weak_matrix.extend_from_slice(a);
+            } else {
+                self.weak_matrix.reserve(pattern.entries().len() * nc);
+                for &k in pattern.entries() {
+                    self.weak_matrix.extend_from_slice(&a[k * nc..(k + 1) * nc]);
+                }
+            }
+        }
+        self.ok = true;
+        self.reduced = true;
+        true
+    }
+
+    fn expand_pattern(&mut self, positions: &[usize], data: &[T], zero: T) {
+        let nc = self.ncells;
+        self.lu.clear();
+        self.lu.resize(nc * self.n * self.n, zero);
+        for (slot, &k) in positions.iter().enumerate() {
+            self.lu[k * nc..(k + 1) * nc].copy_from_slice(&data[slot * nc..(slot + 1) * nc]);
+        }
     }
 
     /// Factors the dense matrix already in the workspace.
@@ -980,13 +1042,11 @@ impl<T: Scalar> BlockLu<T> {
         // A weak pivot can overflow substitution for this RHS even though
         // its factors are finite. Reconstruct the matrix only on that path.
         let mut dense = Self::new(nc, self.n, self.pivot);
-        for (&k, values) in pattern
-            .entries()
-            .iter()
-            .zip(self.weak_matrix.chunks_exact(nc))
-        {
-            dense.lu[k * nc..(k + 1) * nc].copy_from_slice(values);
-        }
+        dense.expand_pattern(
+            pattern.entries(),
+            &self.weak_matrix,
+            self.weak_implicit_zero,
+        );
         if dense.factor_dense() {
             b.copy_from_slice(&original_rhs);
             if transpose {
@@ -1453,7 +1513,12 @@ impl<T: Scalar> LinearSolver<T> {
     pub fn factor(&mut self, a: &MatrixStorage<T>) -> bool {
         match self {
             LinearSolver::Dense(lu) => lu.factor(a.data()),
-            LinearSolver::Block(lu) => lu.factor(a.data()),
+            LinearSolver::Block(lu) => match a {
+                MatrixStorage::SparseBlock(a) if a.reduction().is_some() => {
+                    lu.factor_reduced_matrix(a)
+                }
+                _ => lu.factor(a.data()),
+            },
             LinearSolver::Banded(lu) => lu.factor(a.data()),
             LinearSolver::CellBlock(lu) => lu.factor(a.data()),
             LinearSolver::SparseBlock(lu) => {
@@ -1562,7 +1627,6 @@ mod tests {
 
     #[test]
     fn reduced_blocks_solve_both_directions_and_retry_with_pivoting() {
-        use crate::reduction::BlockReduction;
         // Row 0 substitutes into row 2, creating its tridiagonal neighbor.
         let edges = [(0, 1), (1, 2), (2, 0), (2, 3), (3, 2)];
         let n = 4;
@@ -1610,6 +1674,73 @@ mod tests {
             BlockReduction::from_pattern(3, (0..3).flat_map(|i| (0..3).map(move |j| (i, j))))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn compact_block_storage_shifts_and_refactors_like_dense_input() {
+        let edges = [(0, 1), (1, 2), (2, 0), (2, 3), (3, 2)];
+        let (n, lanes) = (4, 2);
+        let pattern = Arc::new(BlockReduction::from_pattern(n, edges).unwrap());
+        let mut jac = MatrixStorage::<f64>::reduced_block(lanes, pattern.clone());
+        let mut shifted = jac.clone();
+        assert_eq!(jac.data().len(), (n + edges.len()) * lanes);
+        assert!(pattern.positions().len() > n + edges.len());
+        let mut dense_jac =
+            MatrixStorage::zeros(Structure::BlockDiagonal { ncells: lanes, n }, n * lanes);
+        let mut dense_shifted = dense_jac.clone();
+        let mut compact_lu = BlockLu::new(lanes, n, true);
+        compact_lu.set_reduction(pattern.clone());
+        let mut dense_input_lu = BlockLu::new(lanes, n, true);
+        dense_input_lu.set_reduction(pattern);
+        let mut mass = vec![false; n * lanes];
+        mass[0] = true;
+
+        for diag in [5.0, 0.0, 5.0] {
+            jac.clear();
+            dense_jac.clear();
+            for matrix in [&mut jac, &mut dense_jac] {
+                matrix.add(0, 3 * lanes, -0.0);
+                for c in 0..lanes {
+                    for i in 0..n {
+                        let at = i * lanes + c;
+                        let d = if i == 1 && c == 1 { diag } else { 5.0 };
+                        matrix.add(at, at, if mass[at] { -d } else { 8.0 - d });
+                    }
+                    for (k, &(i, j)) in edges.iter().enumerate() {
+                        matrix.add(i * lanes + c, j * lanes + c, -(k as f64 + 1.0) / 8.0);
+                    }
+                }
+            }
+            shifted.shifted_negation_masked(&jac, 8.0, Some(&mass));
+            dense_shifted.shifted_negation_masked(&dense_jac, 8.0, Some(&mass));
+            for i in 0..n * lanes {
+                for j in 0..n * lanes {
+                    assert_eq!(
+                        shifted.get(i, j).to_bits(),
+                        dense_shifted.get(i, j).to_bits()
+                    );
+                }
+            }
+            let MatrixStorage::SparseBlock(matrix) = &shifted else {
+                unreachable!();
+            };
+            assert!(compact_lu.factor_reduced_matrix(matrix));
+            assert!(dense_input_lu.factor(dense_shifted.data()));
+            assert_eq!(compact_lu.reduced, diag != 0.0);
+            if compact_lu.reduced {
+                assert_eq!(compact_lu.lu.len(), (n + edges.len() + 1) * lanes);
+                assert!(compact_lu.lu.capacity() < n * n * lanes);
+            } else {
+                assert_eq!(compact_lu.lu.len(), n * n * lanes);
+            }
+            for solve in [BlockLu::solve, BlockLu::solve_t] {
+                let mut x = [1.0; 8];
+                let mut y = x;
+                solve(&compact_lu, &mut x);
+                solve(&dense_input_lu, &mut y);
+                assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits));
+            }
+        }
     }
 
     #[test]
@@ -1754,21 +1885,33 @@ mod tests {
 
     #[test]
     fn weak_reduced_pivot_retries_overflowing_substitution() {
-        use crate::reduction::BlockReduction;
+        let pattern = Arc::new(BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap());
+        let mut jac = MatrixStorage::reduced_block(1, pattern.clone());
+        let mut dense_jac = MatrixStorage::zeros(Structure::BlockDiagonal { ncells: 1, n: 3 }, 3);
+        for (i, j, value) in [(0, 0, 0.5), (0, 1, -1.0), (1, 0, -1.0), (1, 1, 1.0)] {
+            jac.add(i, j, value);
+            dense_jac.add(i, j, value);
+        }
+        let mut matrix = jac.clone();
+        matrix.shifted_negation(&jac, 1.0);
+        let mut dense_matrix = dense_jac.clone();
+        dense_matrix.shifted_negation(&dense_jac, 1.0);
 
         let mut solver = BlockLu::new(1, 3, true);
-        solver.set_reduction(std::sync::Arc::new(
-            BlockReduction::from_pattern(3, [(0, 1), (1, 0)]).unwrap(),
-        ));
-
-        assert!(solver.factor(&[0.5, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
-        assert!(solver.reduced);
-        let mut b = [1e308, 0.0, 1.0];
-        solver.solve(&mut b);
-        assert_eq!(b, [0.0, 1e308, 1.0]);
-        let mut b = [1e308, 0.0, 1.0];
-        solver.solve_t(&mut b);
-        assert_eq!(b, [0.0, 1e308, 1.0]);
+        solver.set_reduction(pattern);
+        let mut solver = LinearSolver::Block(solver);
+        assert!(solver.factor(&matrix));
+        assert!(matches!(&solver, LinearSolver::Block(lu) if lu.reduced));
+        let mut dense = LinearSolver::Block(BlockLu::new(1, 3, true));
+        assert!(dense.factor(&dense_matrix));
+        for solve in [LinearSolver::solve, LinearSolver::solve_t] {
+            let mut b = [1e308, 0.0, -0.0];
+            let mut expected = b;
+            solve(&dense, &mut expected);
+            solve(&solver, &mut b);
+            assert_eq!(b, [0.0, 1e308, 0.0]);
+            assert_eq!(b.map(f64::to_bits), expected.map(f64::to_bits));
+        }
         let mut b = [1.0, 0.0, 1.0];
         solver.solve(&mut b);
         assert_eq!(b, [0.0, 1.0, 1.0]);

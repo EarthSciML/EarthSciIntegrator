@@ -7,6 +7,7 @@
 
 use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
+use crate::planned::PlannedOperator;
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, Decision};
@@ -15,7 +16,9 @@ use earthsci_integrator_solvers::implicit::{
     Implicit, ImplicitForm, ImplicitOutcome, ImplicitWork, NewtonMode, Part,
 };
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
-use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, LinsolveKind};
+use earthsci_integrator_solvers::linalg::{
+    CellBlockLayout, ColumnLayout, LinearSolver, LinsolveKind,
+};
 use earthsci_integrator_solvers::norm::{error_norm, Tolerances};
 use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rosenbrock};
 use earthsci_integrator_solvers::scalar::eps_f64;
@@ -1131,25 +1134,40 @@ impl<T: Scalar> LeafSpec<T> {
                         w
                     })),
                     LeafMethod::Imp(m, ls) => MethodWork::Imp(Box::new({
-                        let mut w = match (&self.column_layout, &self.cell_layout, ls) {
-                            (Some(layout), _, _) => m.banded_workspace(layout.clone()),
-                            (None, Some(layout), LinsolveKind::SparseBlockLu) => {
-                                m.sparse_block_workspace(layout.clone())
+                        // The planner certifies this operator's writes into
+                        // compact storage. Custom operators may index the
+                        // dense block buffer directly.
+                        let compact_pattern = match self.ops.as_slice() {
+                            [op] if op.as_any().is_some_and(|op| op.is::<PlannedOperator>()) => {
+                                self.block_reduction.as_ref()
                             }
-                            (None, Some(layout), LinsolveKind::BlockLu { pivot }) => {
-                                m.cell_block_workspace(layout.clone(), *pivot)
-                            }
-                            _ => m
-                                .workspace(n, self.structure, *ls)
-                                .map_err(|e| Error::Config(format!("leaf {}: {e}", self.id)))?,
+                            _ => None,
                         };
-                        if let (
-                            Some(pattern),
-                            earthsci_integrator_solvers::linalg::LinearSolver::Block(lu),
-                        ) = (&self.block_reduction, &mut w.lu)
-                        {
-                            lu.set_reduction(pattern.clone());
-                        }
+                        let mut w =
+                            match (&self.column_layout, &self.cell_layout, compact_pattern, ls) {
+                                (Some(layout), _, _, _) => m.banded_workspace(layout.clone()),
+                                (None, Some(layout), _, LinsolveKind::SparseBlockLu) => {
+                                    m.sparse_block_workspace(layout.clone())
+                                }
+                                (None, Some(layout), _, LinsolveKind::BlockLu { pivot }) => {
+                                    m.cell_block_workspace(layout.clone(), *pivot)
+                                }
+                                (None, None, Some(pattern), LinsolveKind::BlockLu { pivot }) => {
+                                    m.reduced_block_workspace(n, pattern.clone(), *pivot)
+                                }
+                                _ => {
+                                    let mut w =
+                                        m.workspace(n, self.structure, *ls).map_err(|e| {
+                                            Error::Config(format!("leaf {}: {e}", self.id))
+                                        })?;
+                                    if let (Some(pattern), LinearSolver::Block(lu)) =
+                                        (&self.block_reduction, &mut w.lu)
+                                    {
+                                        lu.set_reduction(pattern.clone());
+                                    }
+                                    w
+                                }
+                            };
                         w.mass = self.dae.as_ref().map(|d| d.mass.clone());
                         w
                     })),
