@@ -1122,12 +1122,13 @@ re-shards exactly as the run did (spec/partitioning.md §6.2, §11). The run's
 own scope states are put back afterwards.
 """
 function rerun_macro(run::Run, k::Integer)
-    isempty(run.tape.records) && throw(ReplayMismatchError("rerunning a macro step requires forward!(run; history=true)"))
-    cp = run.checkpoints[k + 1]
+    checkbounds(Bool, run.reasons, k + 1) || throw(ReplayMismatchError("no recorded boundary for macro step $k"))
+    cp = get(run.checkpoints, k + 1, nothing)
+    (cp === nothing || cp.index != k) && throw(ReplayMismatchError("no checkpoint for macro step $k; use forward!(run; history=true)"))
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
-    isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
+    run.every_last = isempty(run.every_at) ? Dict{String, Float64}() : copy(run.every_at[k + 1])
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ForwardMode(tape, ctrls))
     held = scope_checkpoint(run)
     for (id, saved) in cp.units
