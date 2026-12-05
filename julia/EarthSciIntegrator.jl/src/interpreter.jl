@@ -38,8 +38,8 @@ end
     Run
 
 A run of a schedule on a toy problem: the configuration, and after
-[`forward!`](@ref) the tape, the checkpoints (one per macro-step boundary, in
-memory, spec/tape.md §4), the outputs and the statistics.
+[`forward!`](@ref) the checkpoints, the outputs and the statistics. Runs
+with history also keep the tape and all macro-step boundaries (spec/tape.md §4).
 """
 mutable struct Run
     prob::ToyProblem
@@ -291,6 +291,13 @@ function build_run(
     # the planner requires (spec/plan.md §7.3). They and the caller's tstops
     # are tstops like the output times, and are not reported.
     epochs = reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])
+    for n in nodes
+        if n isa SplitNode
+            append!(epochs, split_forcing_epochs(n))
+        elseif n isa MapNode
+            append!(epochs, forcing_epochs(n.op))
+        end
+    end
     for l in values(prob.limits)
         append!(epochs, forcing_epochs(l))
     end
@@ -360,6 +367,7 @@ function build_run(
     end
     sort!(unique!(bound))
     if haskey(config, "adjoint")
+        any(n -> n isa SplitNode, nodes) && throw(UnsupportedError("the adjoint of split_explicit is not implemented"))
         has_increments(nodes) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
         adj = config["adjoint"]
         any(n -> n isa EveryNode, nodes) &&
@@ -385,7 +393,7 @@ function build_run(
                     throw(UnsupportedError("leaf $(n.id): operator $(opname(op)) may read states the leaf does not advance; the adjoint of a leaf through its constants is not implemented (operator-interface.md §1)"))
             end
         end
-        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: M1 checkpoints every macro step in memory"))
+        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: pass checkpoint_dir to forward! to store checkpoints on disk"))
         functional = build_functional(adj["functional"], prob)
         if functional.over === :time
             # spec/adjoint.md §2.1: the auxiliary state q' = ψ(u) is integrated by
@@ -571,28 +579,39 @@ _params(run::Run, ctx::ExecCtx) = ctx.increment_params === nothing ? _params(run
 """The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
 _pcopy(run::Run) = run.pcur === nothing ? nothing : copy(run.pcur)
 
-"""Each leaf's held frozen tendencies (D145), by leaf id, for a checkpoint."""
-function frozen_checkpoint(run::Run)
-    out = Dict{String, Vector{Any}}()
-    for (id, l) in run.leaves
-        fs = [f for f in l.ops.ops if f isa FrozenTendency]
-        isempty(fs) || (out[id] = Any[copy(f.held) for f in fs])
+"""The frozen tendency operators by owning schedule node."""
+function frozen_operators(run, nodes = allnodes(run.root))
+    result = Dict{String, Vector{FrozenTendency}}()
+    for n in nodes
+        leaf = n isa SplitNode ? n.slow : n
+        leaf isa LeafNode || continue
+        ops = FrozenTendency[f for f in leaf.ops.ops if f isa FrozenTendency]
+        isempty(ops) || (result[n.id] = ops)
     end
-    return out
+    return result
 end
 
-"""Puts back the held frozen tendencies of [`frozen_checkpoint`](@ref)."""
-function restore_frozen!(run::Run, saved)
-    for (id, hs) in saved
-        fs = [f for f in run.leaves[id].ops.ops if f isa FrozenTendency]
-        for (f, h) in zip(fs, hs)
-            copyto!(f.held, h)
-            fill!(f.pending, nothing)
+split_frozen_operators(run) = frozen_operators(run, filter(n -> n isa SplitNode, allnodes(run.root)))
+
+"""Each node's held frozen tendencies (D145), by id, for a checkpoint."""
+frozen_checkpoint(run) = Dict{String, Vector{Any}}(
+    id => Any[copy(f.held) for f in ops] for (id, ops) in frozen_operators(run)
+)
+
+"""Put back the held frozen tendencies saved at a checkpoint."""
+function restore_frozen!(run, saved, operators = frozen_operators(run))
+    for (id, fs) in operators, (k, f) in enumerate(fs)
+        if haskey(saved, id)
+            copyto!(f.held, saved[id][k])
+        else
+            fill!(f.held, nothing)
         end
+        fill!(f.pending, nothing)
     end
     return nothing
 end
 
+"""An integration failure with its run retcode and diagnostic."""
 struct RunFailure <: Exception
     retcode::String
     msg::String
@@ -891,25 +910,27 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
 end
 
 """
-    forward!(run; checkpoint_dir=nothing) -> run
+    forward!(run; history=false, checkpoint_dir=nothing) -> run
 
 Run the schedule forward over the case's interval with every leaf's
-controller on, recording the tape, a checkpoint at every macro-step boundary,
-and the outputs. A non-success return code from any leaf ends the run with
-that code (spec/methods.md §12), stored in `run.retcode` and `run.failure`.
+controller on, recording the outputs and step counts. Adjoint runs, or runs
+with `history=true`, keep the tape and a checkpoint at every macro-step
+boundary. Other runs keep just the initial and final checkpoints.
+A non-success return code from any leaf ends the run with that code
+(spec/methods.md §12), stored in `run.retcode` and `run.failure`.
 
-Pass `checkpoint_dir` to keep the complete checkpoints in a unique temporary
-file in that directory. Indexed reads and replay load one checkpoint at a time.
+Pass `checkpoint_dir` to enable history and store its checkpoints in a unique
+temporary file in that directory. Indexed reads load one checkpoint at a time.
 The directory must exist and remain available while using the run. Julia
 removes the temporary file on normal process exit. Each solve uses a new file.
 An error writing the file throws and marks the run unsuccessful.
 """
-function forward!(run::Run; checkpoint_dir::Union{Nothing, AbstractString} = nothing)
+function forward!(run::Run; history::Bool = false, checkpoint_dir::Union{Nothing, AbstractString} = nothing)
     return try
-        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing)
+        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing, history || run.functional !== nothing)
         path, io = mktemp(abspath(checkpoint_dir))
         try
-            return _forward!(run, FileCheckpoints(path, Int64[]), io)
+            return _forward!(run, FileCheckpoints(path, Int64[]), io, true)
         finally
             close(io)
         end
@@ -946,7 +967,7 @@ function drain_output!(run, streams, stream_only)
     return nothing
 end
 
-function _forward!(run::Run, checkpoints, io)
+function _forward!(run::Run, checkpoints, io, keep_history)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
     stream_sample!(streams, run.tspan[1], run.u0)
@@ -955,6 +976,7 @@ function _forward!(run::Run, checkpoints, io)
     empty!(run.pending_outputs)
     run.output_reduction = 0.0
     run.pcur = nothing
+    restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
     run.tape = Tape()
     run.checkpoints = checkpoints
@@ -973,20 +995,31 @@ function _forward!(run::Run, checkpoints, io)
     end
     empty!(run.every_last)
     empty!(run.every_at)
+    function checkpoint!(k, t, state)
+        ctrls = Dict(id => copy(c) for (id, c) in run.controllers)
+        cp = Checkpoint(k, t, copy(state), ctrls, scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run))
+        return save_checkpoint!(checkpoints, io, cp)
+    end
     try
-        k = -1
+        k = 0
+        ta = run.tspan[1]
+        keep_history || checkpoint!(k, ta, u)
         while true
-            k += 1
-            lead = 0
-            if run.limits !== nothing && length(run.bounds) == k + 1
-                ta = run.bounds[k + 1]
+            if run.limits === nothing
+                k + 2 > length(run.bounds) && break
+            else
                 ta == run.tspan[2] && break
+            end
+            if keep_history
+                push!(run.every_at, copy(run.every_last))
+                checkpoint!(k, ta, u)
+            end
+            lead = 0
+            if run.limits !== nothing
                 lead = run.limits.after
                 if lead > 0
                     # step.after (D138): the leading solve nodes run first,
                     # at ta, and the limits are evaluated on their result.
-                    push!(run.every_at, copy(run.every_last))
-                    save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
                     n0 = length(run.tape.records)
                     history = Vector{eltype(u)}[]
@@ -995,39 +1028,52 @@ function _forward!(run::Run, checkpoints, io)
                 τ = next_stop(run.tstops, ta)
                 # The parameters as maps have left them (D146), as Rust's limits read.
                 h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
-                push!(run.bounds, isstop ? τ : ta + h)
-                push!(run.reasons, reason)
+                tb = isstop ? τ : ta + h
+                if keep_history
+                    push!(run.bounds, tb)
+                    push!(run.reasons, reason)
+                end
                 if lead > 0
                     # The leading solves' records carry the macro step's Δ.
-                    tb = run.bounds[k + 2]
                     for i in (n0 + 1):length(run.tape.records)
                         r = run.tape.records[i]
                         run.tape.records[i] = SolveRecord(r.path, r.t, tb - ta, r.z, r.iterations, r.recover, r.active)
                     end
                 end
+            else
+                tb = run.bounds[k + 2]
+                reason = run.reasons[k + 1]
             end
-            k + 2 > length(run.bounds) && break
-            ta, tb = run.bounds[k + 1], run.bounds[k + 2]
             if lead == 0
-                push!(run.every_at, copy(run.every_last))
-                save_checkpoint!(checkpoints, io, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
                 ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
                 u = advance!(run, ctx, run.root, u, ta, tb)
             else
                 ctx.Δmacro = tb - ta
                 u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
             end
-            push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
+            keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
             drain_output!(run, streams, stream_only)
             record_output!(run, streams, stream_only, tb, u)
+            if !keep_history
+                empty!(run.tape.records)
+                empty!(run.tape.index)
+            end
+            k += 1
+            ta = tb
         end
-        K = length(run.bounds) - 1
-        save_checkpoint!(checkpoints, io, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run)))
+        if !keep_history && run.limits !== nothing && k > 0
+            push!(run.bounds, ta)
+        end
+        (keep_history || k > 0) && checkpoint!(k, ta, u)
         close_streams!(streams, run.tspan[2])
         run.retcode = "Success"
         run.failure = ""
     catch e
         e isa RunFailure || rethrow()
+        if !keep_history
+            empty!(run.tape.records)
+            empty!(run.tape.index)
+        end
         drain_output!(run, streams, stream_only)
         run.retcode = e.retcode
         run.failure = e.msg
@@ -1076,11 +1122,13 @@ re-shards exactly as the run did (spec/partitioning.md §6.2, §11). The run's
 own scope states are put back afterwards.
 """
 function rerun_macro(run::Run, k::Integer)
-    cp = run.checkpoints[k + 1]
+    checkbounds(Bool, run.reasons, k + 1) || throw(ReplayMismatchError("no recorded boundary for macro step $k"))
+    cp = get(run.checkpoints, k + 1, nothing)
+    (cp === nothing || cp.index != k) && throw(ReplayMismatchError("no checkpoint for macro step $k; use forward!(run; history=true)"))
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
-    isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
+    run.every_last = isempty(run.every_at) ? Dict{String, Float64}() : copy(run.every_at[k + 1])
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ForwardMode(tape, ctrls))
     held = scope_checkpoint(run)
     for (id, saved) in cp.units
@@ -1112,12 +1160,25 @@ Replay macro step `k` from state `u` with parameters `p` (any element types)
 using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
-function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing)
+function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+    isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
     isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
+    if split_history
+        frozen = split_frozen_operators(run)
+        if !isempty(frozen)
+            finish = frozen_checkpoint(run)
+            restore_frozen!(run, run.checkpoints[k + 1].frozen, frozen)
+            try
+                return advance!(run, ctx, run.root, u, ta, tb)
+            finally
+                restore_frozen!(run, finish, frozen)
+            end
+        end
+    end
     return advance!(run, ctx, run.root, u, ta, tb)
 end
 
@@ -1130,6 +1191,10 @@ time, in order; `q` is the integrated functional of a functional over time
 (`nothing` otherwise).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+    K = length(run.bounds) - 1
+    if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
+        throw(ReplayMismatchError("replay requires a recorded tape"))
+    end
     T = promote_type(eltype(u0), eltype(p))
     u = convert(Vector{T}, copy(u0))
     pp = convert(Vector{T}, copy(p))
@@ -1139,14 +1204,24 @@ function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
         times = sort!(unique!(vcat(times, run.planned_output.times)))
     end
     visit = (t, x) -> (t in times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
-    K = length(run.bounds) - 1
     haskey(tape, "macro:$K") && throw(ReplayMismatchError("the tape has more than the run's $K macro steps"))
     timefun = run.functional !== nothing && run.functional.over === :time
     qacc = timefun ? Ref{Any}(zero(T)) : nothing
-    for k in 0:(K - 1)
-        u = replay_macro(run, k, u, pp; tape, visit, qacc)
-        tb = run.bounds[k + 2]
-        tb in times && push!(outputs, (tb, copy(u)))
+    frozen = split_frozen_operators(run)
+    finish = isempty(frozen) ? nothing : frozen_checkpoint(run)
+    restore_frozen!(run, Dict(), frozen)
+    # An external tape can replay a run that kept no per-macro firing state.
+    every_last = run.every_last
+    run.every_last = Dict{String, Float64}()
+    try
+        for k in 0:(K - 1)
+            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
+            tb = run.bounds[k + 2]
+            tb in times && push!(outputs, (tb, copy(u)))
+        end
+    finally
+        run.every_last = every_last
+        finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)
     return u, outputs, (timefun ? qacc[] : nothing)

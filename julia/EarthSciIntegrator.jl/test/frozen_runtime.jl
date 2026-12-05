@@ -54,7 +54,7 @@ fz_cfg(sch, dt; adjoint = nothing) = (
             ), dt
         ); tspan = (t0, t1)
     )
-    forward!(run)
+    forward!(run; history = true)
     got = run.outputs[end][2]
     u = copy(prob.u0)
     c = nothing
@@ -89,7 +89,7 @@ fz_cfg(sch, dt; adjoint = nothing) = (
             ), 0.5
         ); tspan = (0.0, 0.5)
     )
-    forward!(run)
+    forward!(run; history = true)
     @test run.rejected > 0
     _, routs, _ = replay(run)
     @test routs[end][2] == run.outputs[end][2]

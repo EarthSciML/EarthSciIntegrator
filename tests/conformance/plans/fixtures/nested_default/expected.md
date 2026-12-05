@@ -11,4 +11,4 @@ in both `default_pointwise.rhs.esm` and `default_pointwise.jacobian.esm`. Before
 
 **Operator `default_pointwise`.** `locality` `{"class": "pointwise"}`; `writes` `["M.u"]`; `reads` `["M.A", "M.B", "M.u"]`; `structure.class` `block_diagonal`, one band `M.u` on `M.u` with `row_idx` = `col_idx`; `stiffness` `{"stiff", "run_config"}`.
 
-**Schedule.** One `Rodas4` leaf with `dense_lu`, `reltol` 1e-6, `abstol` 1e-10. **Validation.** `rhs_sum`, `band_model` and `non_empty` pass.
+**Schedule.** One `Rodas4` leaf with `dense_lu`, `reltol` 1e-6, `abstol` 1e-10. **Validation.** `rhs_sum` and `non_empty` pass (no `band_model` entry, D188).

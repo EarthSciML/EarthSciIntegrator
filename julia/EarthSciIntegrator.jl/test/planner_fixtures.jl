@@ -424,7 +424,9 @@ const PLAN_FILES = String[]
 
     @testset "fixture $fixture/$case" for (fixture, case) in fixture_cases()
         key = "$fixture/$case"
-        d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"))
+        # `validate = "full"` (D188): the band-value files need ForwardDiff's
+        # values, which only the numerical checks compute.
+        d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
         dir = mktempdir()
         write_plan(d, dir; bandvalues = true)
         text = read(joinpath(dir, "plan.json"), String)
@@ -555,13 +557,11 @@ const PLAN_FILES = String[]
                 end
             end
         end
-        # §8: the validation entries, and the band-value files (§8.2).
+        # §8: the validation entries, the structural checks only whatever
+        # `validate` is (D188), and the band-value files (§8.2).
         @test p["validation"] == vcat(
             Any[Dict("check" => "rhs_sum", "passed" => true)],
-            Any[
-                Dict("check" => c, "operator" => o, "passed" => true) for o in ops
-                    for c in (o in fonly ? ("non_empty",) : ("band_model", "non_empty"))
-            ]
+            Any[Dict("check" => "non_empty", "operator" => o, "passed" => true) for o in ops]
         )
         for o in ops
             o in fonly && (@test !isfile(joinpath(dir, "validation", "$o.bandvalues.json")); continue)
@@ -719,7 +719,7 @@ const PLAN_FILES = String[]
     # document, no `band_model` check and no band values; its stiffness, where
     # rules 1–3 do not classify it, is `nonstiff` from source `frozen`.
     @testset "an operator run only frozen has no Jacobian ($case)" for case in ("frozen", "frozen_auto")
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"); validate = "full")
         dir = mktempdir()
         write_plan(d, dir; bandvalues = true)
         p = JSON.parsefile(joinpath(dir, "plan.json"))
@@ -762,8 +762,27 @@ const PLAN_FILES = String[]
         @test without_rc(d) == without_rc(d0)
     end
 
+    # D188: production planning runs the structural checks only. The
+    # numerical checks of the bands run with `validate = "full"`, which
+    # changes the report and not the plan.
+    @testset "validate" begin
+        cfg = joinpath(PFIX, "toy_robertson", "rodas4.run.json")
+        d = EarthSciIntegrator.plan(cfg)
+        @test d.ctx.backend.validate == "structural"
+        @test !haskey(d.ctx.backend.report, "band_model") && isempty(d.ctx.backend.bandvalues)
+        full = EarthSciIntegrator.plan(cfg; validate = "full")
+        @test haskey(full.ctx.backend.report["band_model"], "kinetics")
+        @test haskey(full.ctx.backend.bandvalues, "kinetics")
+        @test EarthSciIntegrator.plan_json(full) == EarthSciIntegrator.plan_json(d)
+        @test EarthSciIntegrator.plan(cfg; backend = DiffBackend(validate = "full")).ctx.backend.validate == "full"
+        @test_throws ArgumentError EarthSciIntegrator.plan(cfg; validate = "partial")
+        dir = mktempdir()
+        write_plan(d, dir; bandvalues = true)
+        @test isempty(readdir(joinpath(dir, "validation")))
+    end
+
     @testset "validation refuses" begin
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"); validate = "full")
         b, ctx = d.ctx.backend, d.ctx
         op = ctx.ops["kinetics"]
         # A band list missing a dependence fails band_model (§8.1): drop band 3 (y1 on y3).
@@ -781,7 +800,7 @@ const PLAN_FILES = String[]
         a.entries = EarthSciASTDiff.JacEntry[]
         a.points = NTuple{4, Int}[]
         err = try
-            EarthSciIntegrator.derived_and_validation(b, ctx); nothing
+            EarthSciIntegrator.derived_and_validation(b, ctx; validate = "full"); nothing
         catch e
             e
         end
@@ -815,7 +834,7 @@ const PLAN_FILES = String[]
         )
         for key in unique(first.(collect(keys(want))))
             fixture, case = split(key, "/")
-            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"))
+            d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
             b, ctx = d.ctx.backend, d.ctx
             L = E.layout!(b, ctx)
             for o in sort!(collect(keys(b.ops)))
@@ -830,7 +849,7 @@ const PLAN_FILES = String[]
 
     @testset "band_model on the colouring (§8.2)" begin
         E = EarthSciIntegrator
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "toy_robertson", "rodas4.run.json"); validate = "full")
         b, ctx = d.ctx.backend, d.ctx
         op = ctx.ops["kinetics"]
         a = b.ops["kinetics"]

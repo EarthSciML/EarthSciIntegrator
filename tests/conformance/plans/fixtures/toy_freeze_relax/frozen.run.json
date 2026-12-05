@@ -1,0 +1,29 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/freeze_relax.esm",
+  "description": "Two linearized BackwardEuler steps (D166) with the effective Henry's constant Box.heff frozen at each step's start (D189): backward Euler of the frozen linear relaxation.",
+  "operators": {
+    "relax": {
+      "select": {
+        "components": "Box"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "relax",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "control": {
+      "dt_scope": "global"
+    },
+    "freeze": [
+      "Box.heff"
+    ]
+  }
+}

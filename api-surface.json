@@ -400,6 +400,14 @@
       }
     },
     {
+      "name": "plan_validate",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "earthsci_integrator_planner::Validate"
+      }
+    },
+    {
       "name": "planned",
       "kind": "type",
       "tier": "stable",

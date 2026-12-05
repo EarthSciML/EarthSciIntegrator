@@ -16,7 +16,7 @@
         @test pools[3] !== pools[5]
         @test pools[1] !== other.root.children[1].method.workspaces
         @test pools[3] !== other.root.children[3].method.workspaces
-        E.forward!(run)
+        E.forward!(run; history = true)
         @test run.retcode == "Success"
         @test length(pools[1].available) == length(pools[3].available) == length(pools[5].available) == 1
         @test isequal(first(E.replay(run)), run.u)

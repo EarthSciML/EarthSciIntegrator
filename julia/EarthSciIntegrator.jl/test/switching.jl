@@ -37,7 +37,7 @@ end
 function _switch_cells(case, alg, tag = "", edit! = identity)
     out = _switch_plan(case, alg, edit!)
     run, pp = SW.build_plan_run(out; saveat = collect(0.0:5.0:200.0))
-    SW.forward!(run)
+    SW.forward!(run; history = true)
     js = SW.layout_dofs(pp, ["M.x"])
     xs = [(t, u[js]) for (t, u) in run.outputs]
     # The outputs bit for bit, one line per output, for comparing with the
@@ -163,7 +163,7 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             out = joinpath(dir, "plan")
             SW.write_plan(SW.plan(rcp), out)
             run, pp = SW.build_plan_run(out)
-            SW.forward!(run)
+            SW.forward!(run; history = true)
             _, routs, _ = SW.replay(run)
             x = run.outputs[end][2][SW.layout_dofs(pp, ["M.c", "M.d", "M.e", "M.f"])]
             return x, _bitwise(routs, run.outputs)
@@ -189,7 +189,7 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             end
         )
         run, pp = SW.build_plan_run(out)
-        SW.forward!(run)
+        SW.forward!(run; history = true)
         _, routs, _ = SW.replay(run)
         names = ["M.x", "M.y", "M.c", "M.n", "F.d"]
         u = run.outputs[end][2][SW.layout_dofs(pp, names)]

@@ -20,7 +20,7 @@ function _sdm_run(case; edit = nothing)
     end
     ML.write_plan(ML.plan(rc), out)
     run, pp = ML.build_plan_run(out)
-    ML.forward!(run)
+    ML.forward!(run; history = true)
     return run, pp
 end
 
@@ -114,11 +114,11 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         # toy_solve_limit (spec/toy-problems.md §1.13): lim = 0.1/(z + 0.01)
         # with z + z³ = 1, evaluated after the solve.
         z = 0.6823278038280195
-        function _run(case)
+        function _run(case; history = true)
             out = mktempdir()
             ML.write_plan(ML.plan(joinpath(PFIX, "toy_solve_limit", "$case.run.json")), out)
             run, pp = ML.build_plan_run(out)
-            ML.forward!(run)
+            ML.forward!(run; history)
             return run, pp
         end
         run, pp = _run("after")
@@ -132,6 +132,12 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         @test only(x) ≈ prod(1 .- z .* Δ) atol = 1.0e-12
         ur, _, _ = ML.replay(run)
         @test ur == run.u
+        lean, _ = _run("after"; history = false)
+        @test lean.retcode == "Success"
+        @test lean.u == run.u && lean.outputs == run.outputs
+        @test (lean.accepted, lean.rejected, lean.nf) == (run.accepted, run.rejected, run.nf)
+        @test lean.bounds == [0.0, 1.0] && isempty(lean.reasons)
+        @test length(lean.checkpoints) == 2 && isempty(lean.tape.records)
         run, pp = _run("before")
         @test run.reasons == ["max"] && run.bounds == [0.0, 1.0]
         @test only(run.outputs[end][2][ML.layout_dofs(pp, ["Box.x"])]) ≈ 1 - z atol = 1.0e-12
@@ -160,7 +166,7 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
             end
             ML.write_plan(ML.plan(rc), joinpath(out, "plan"))
             run, pp = ML.build_plan_run(joinpath(out, "plan"))
-            ML.forward!(run)
+            ML.forward!(run; history = true)
             return run, pp
         end
         for case in ("after", "scalar")
@@ -198,5 +204,40 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
             end
             @test e isa ML.PlannerRefusal && (e.code, e.at) == (code, at)
         end
+    end
+    @testset "a leaf's freeze: backward Euler of the frozen relaxation (D189)" begin
+        # toy_freeze_relax (spec/toy-problems.md §1.15): heff = H0 (1 + c a)
+        # frozen at each step's start.
+        k, h0, c, h = 0.5, 2.0, 0.3, 1.0
+        a, g = 1.0, 3.0
+        for _ in 1:2
+            x = 1 + h * k * h0 * (1 + c * a)
+            T = a + g
+            g1 = (T - a / x) / (1 + h * k / x)
+            a, g = (a + h * k * g1) / x, g1
+        end
+        function _run(case)
+            out = mktempdir()
+            ML.write_plan(ML.plan(joinpath(PFIX, "toy_freeze_relax", "$case.run.json")), out)
+            run, pp = ML.build_plan_run(out)
+            ML.forward!(run)
+            return run, pp
+        end
+        run, pp = _run("frozen")
+        @test run.retcode == "Success"
+        u = run.outputs[end][2]
+        @test abs(only(u[ML.layout_dofs(pp, ["Box.a"])]) - a) < 1.0e-14
+        @test abs(only(u[ML.layout_dofs(pp, ["Box.g"])]) - g) < 1.0e-14
+        run, pp = _run("unfrozen")
+        u = run.outputs[end][2]
+        @test abs(only(u[ML.layout_dofs(pp, ["Box.a"])]) - a) > 1.0e-3
+        @test abs(only(u[ML.layout_dofs(pp, ["Box.a"])]) + only(u[ML.layout_dofs(pp, ["Box.g"])]) - 4) < 1.0e-13
+        e = try
+            ML.plan(joinpath(CONF, "plans", "refusals", "freeze-not-observed", "run.json"))
+            nothing
+        catch y
+            y
+        end
+        @test e isa ML.PlannerRefusal && (e.code, e.at) == ("freeze_invalid", "/schedule/freeze/0")
     end
 end

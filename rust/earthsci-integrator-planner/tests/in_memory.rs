@@ -137,7 +137,7 @@ fn frozen_and_rhs_only_operators_keep_recurrence_structure() {
             assert!(p.documents["phys"].jacobian.is_none());
             let st = &p.structures["phys"];
             assert_eq!(st.linear_in_u, linear);
-            assert_eq!(st.column, Some(("lev".into(), 3, 3, vec![])));
+            assert_eq!(st.column, Some(("lev".into(), 3, 3, vec![], vec![])));
             assert!(!st.bands.is_empty());
             assert!(st.bands.iter().all(|en| {
                 en.v == "Column.x" && en.band.coef == earthsci_ast::Expr::Integer(0)
