@@ -305,7 +305,8 @@
   },
   "validation-band-nonfinite": {
     "code": "validation_band_model_failed",
-    "at": "/model"
+    "at": "/model",
+    "validate": "full"
   },
   "wrt-matches-nothing": {
     "code": "wrt_matches_nothing",

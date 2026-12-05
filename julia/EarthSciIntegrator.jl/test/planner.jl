@@ -121,7 +121,14 @@ end
             want = expected[name]
             @test want["code"] in codes
             # With EarthSciASTDiff (the default backend): every refusal is decided.
-            got = refusal(() -> EarthSciIntegrator.plan(joinpath(dir, name, "run.json")))
+            # `validate` (D188): a refusal of a check that runs only with
+            # `validate = "full"` is planned without it.
+            run = joinpath(dir, name, "run.json")
+            validate = get(want, "validate", "structural")
+            got = refusal(() -> EarthSciIntegrator.plan(run; validate))
+            if validate != "structural"
+                @test refusal(() -> EarthSciIntegrator.plan(run)) === nothing
+            end
             if want["code"] in julias
                 @test got == (want["code"], want["at"])
                 got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
@@ -134,6 +141,18 @@ end
         src = join((read(joinpath(srcdir, f), String) for f in readdir(srcdir)), "\n")
         raised = Set(m.captures[1] for m in eachmatch(r"refuse\(\s*\"([a-z_]+)\"", src))
         @test !isempty(raised) && issubset(raised, codes)
+    end
+
+    @testset "validation override lasts one planning call" begin
+        run = joinpath(CONF, "plans", "refusals", "validation-band-nonfinite", "run.json")
+        failure = ("validation_band_model_failed", "/model")
+        backend = EarthSciIntegrator.DiffBackend()
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "full")) == failure
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) === nothing
+
+        backend = EarthSciIntegrator.DiffBackend(; validate = "full")
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "structural")) === nothing
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) == failure
     end
 
     @testset "cross_component_term by-label: the whole plan" begin

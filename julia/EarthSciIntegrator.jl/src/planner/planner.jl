@@ -67,18 +67,23 @@ struct PlanDraft
 end
 
 """
-    plan(config_path; tspan=nothing, backend=DiffBackend()) -> draft
+    plan(config_path; tspan=nothing, validate=nothing, backend=DiffBackend()) -> draft
 
 Plan the run config at `config_path` (spec/plan.md): read and flatten its
 model, run passes 1–4, check and resolve the schedule and the settings, and
 resolve strategies, then derive the documents and validate them.
 `tspan` is the caller's run interval (§7.2), a pair of numbers or of RFC
-3339 UTC timestamps. A refusal is a [`PlannerRefusal`](@ref); a part of the
+3339 UTC timestamps. `validate = "full"` adds the numerical checks of the
+bands against ForwardDiff, `band_model` and `time_band_model`, to the
+structural ones (§8.1, D188); their outcome goes to `plan.report.json`.
+`validate = "structural"` is the default ([`DiffBackend`](@ref)'s own
+`validate` when not given). A refusal is a [`PlannerRefusal`](@ref); a part of the
 plan that needs EarthSciASTDiff, with a backend that cannot give it (a test
 backend), is a [`PlannerStageError`](@ref). Write the result with
 [`write_plan`](@ref).
 """
-function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend = DiffBackend())
+function plan(config_path::AbstractString; tspan = nothing, validate::Union{Nothing, AbstractString} = nothing, backend::PlanBackend = DiffBackend())
+    validate === nothing || (validate = check_validate(validate))
     inp = read_inputs(config_path)                       # §4 steps 1–5
     check_scope(inp.flat, inp.file)                      # step 6
     check_reserved_names(inp.file)                       # step 7
@@ -140,7 +145,11 @@ function plan(config_path::AbstractString; tspan = nothing, backend::PlanBackend
     end
     # §6: derived documents (§6.7's time-derivative documents for the
     # operators Rosenbrock leaves advance), then §8 validation.
-    derived = derived_and_validation(backend, ctx, schedule)
+    derived = if backend isa DiffBackend && validate !== nothing
+        derived_and_validation(backend, ctx, schedule; validate)
+    else
+        derived_and_validation(backend, ctx, schedule)
+    end
     return PlanDraft(ctx, stiff, schedule, step, output, partition, precision, derived)
 end
 

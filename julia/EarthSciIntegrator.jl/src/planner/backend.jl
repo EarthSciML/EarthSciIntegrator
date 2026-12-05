@@ -161,13 +161,27 @@ mutable struct DiffBackend <: PlanBackend
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
     # The map and limit documents (spec/plan.md §6.8, D132), by derived path.
     observed_docs::Dict{String, Any}
+    # Which of pass 8's checks run (spec/plan.md §8.1, D188): "structural",
+    # or "full", which adds `band_model` and `time_band_model`.
+    validate::String
 end
-DiffBackend() = DiffBackend(
+DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}()
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate)
 )
+
+"""
+    check_validate(v) -> String
+
+The `validate` option (spec/plan.md §8.1, D188): `"structural"`, the
+default, or `"full"`; anything else is an `ArgumentError`.
+"""
+function check_validate(v::AbstractString)
+    v in ("structural", "full") || throw(ArgumentError("validate must be \"structural\" or \"full\", not $(repr(v))"))
+    return String(v)
+end
 
 """Bind `b` to the planning context `ctx`, dropping everything derived from another one."""
 function bind!(b::DiffBackend, ctx)
@@ -946,7 +960,7 @@ function rosenbrock_time_operators(ctx, schedule)
     return out
 end
 
-function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
+function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
@@ -1012,16 +1026,16 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         op = ctx.ops[o]
         # `non_empty` runs first, so an operator that reads a state but has
         # no band is `validation_empty_operator` rather than a `band_model`
-        # failure; `validation` still lists `band_model` first.
+        # failure.
         non_empty_check(b, ctx, op)
-        if !(o in fonly)
-            band_model_check!(b, ctx, op)
-            push!(validation, Dict{String, Any}("check" => "band_model", "operator" => o, "passed" => true))
-        end
         push!(validation, Dict{String, Any}("check" => "non_empty", "operator" => o, "passed" => true))
+        # D188: the numerical checks of the bands run only with
+        # `validate = "full"`, and the plan's `validation` lists neither
+        # (their results are in the report), so the plan is the same.
+        validate == "full" || continue
+        o in fonly || band_model_check!(b, ctx, op)
         # `time_band_model` (§8.1, D107): made here because Julia
-        # differentiates exactly in t; a planner that cannot skips it, so the
-        # plan's `validation` does not list it (its result is in the report).
+        # differentiates exactly in t; a planner that cannot skips it.
         o in timed && time_band_model_check!(b, ctx, op)
     end
     return derived, validation
