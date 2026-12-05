@@ -263,56 +263,6 @@ impl<'a> PlanDocs<'a> {
     }
 }
 
-/// Recognize the planner's shaped, zero-rate held placeholders. Leave any
-/// other valid document on the regular held-state path.
-fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
-    let sizes = index_set_sizes(doc);
-    let mut places = Vec::with_capacity(held.len());
-    for name in held {
-        let Some((model, field)) = name.rsplit_once('.') else {
-            return false;
-        };
-        let m = &doc["models"][model];
-        let var = &m["variables"][field];
-        let Some(shape) = var["shape"].as_array().filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let Some(region) = shape
-            .iter()
-            .map(|axis| Some(json!([1, sizes.get(axis.as_str()?)?])))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        let zero = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
-        let derivative = json!({"op":"D", "args":[name], "wrt":"t"});
-        let Some(equations) = m["equations"].as_array() else {
-            return false;
-        };
-        let Some(i) = equations
-            .iter()
-            .position(|e| e["lhs"] == derivative && e["rhs"] == zero)
-        else {
-            return false;
-        };
-        if var["type"] != "unknown" || var["default"].as_f64() != Some(0.0) {
-            return false;
-        }
-        if places.contains(&(model, field, i)) {
-            return false;
-        }
-        places.push((model, field, i));
-    }
-    // Remove equations from the end of each model so their indices hold.
-    places.sort_unstable_by_key(|&(_, _, i)| std::cmp::Reverse(i));
-    for (model, field, i) in places {
-        let m = &mut doc["models"][model];
-        m["variables"][field]["type"] = json!("parameter");
-        m["equations"].as_array_mut().unwrap().remove(i);
-    }
-    !held.is_empty()
-}
-
 /// The switching documents of an operator (spec/methods.md §16.2), built.
 struct SwitchingPrograms {
     /// Its sites: plan-wide index, first slot (spec/methods.md §16.3) and
@@ -471,6 +421,56 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, HeldBinding)>,
+}
+
+/// Recognize the planner's shaped, zero-rate held placeholders. Leave any
+/// other valid document on the regular held-state path.
+fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
+    let sizes = index_set_sizes(doc);
+    let mut places = Vec::with_capacity(held.len());
+    for name in held {
+        let Some((model, field)) = name.rsplit_once('.') else {
+            return false;
+        };
+        let m = &doc["models"][model];
+        let var = &m["variables"][field];
+        let Some(shape) = var["shape"].as_array().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(region) = shape
+            .iter()
+            .map(|axis| Some(json!([1, sizes.get(axis.as_str()?)?])))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let zero = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
+        let derivative = json!({"op":"D", "args":[name], "wrt":"t"});
+        let Some(equations) = m["equations"].as_array() else {
+            return false;
+        };
+        let Some(i) = equations
+            .iter()
+            .position(|e| e["lhs"] == derivative && e["rhs"] == zero)
+        else {
+            return false;
+        };
+        if var["type"] != "unknown" || var["default"].as_f64() != Some(0.0) {
+            return false;
+        }
+        if places.contains(&(model, field, i)) {
+            return false;
+        }
+        places.push((model, field, i));
+    }
+    // Remove equations from the end of each model so their indices hold.
+    places.sort_unstable_by_key(|&(_, _, i)| std::cmp::Reverse(i));
+    for (model, field, i) in places {
+        let m = &mut doc["models"][model];
+        m["variables"][field]["type"] = json!("parameter");
+        m["equations"].as_array_mut().unwrap().remove(i);
+    }
+    !held.is_empty()
 }
 
 enum HeldBinding {
@@ -4117,6 +4117,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schedule_operators_in_tree_order() {
+        let sched = json!({"sequence": [
+            {"frozen": [{"every": "advection"}, "physics"], "leaf": "kinetics"},
+            {"map": "clip"},
+            {"solve": "balance", "unknowns": ["x"]},
+            {"leaf": "advection", "frozen": ["kinetics"]}
+        ]});
+        let mut out = Vec::new();
+        schedule_operators(&sched, &mut out);
+        assert_eq!(
+            out,
+            [
+                ("kinetics".to_string(), Role::Term),
+                ("advection".to_string(), Role::Term),
+                ("physics".to_string(), Role::Frozen),
+                ("clip".to_string(), Role::Map),
+                ("balance".to_string(), Role::Algebraic),
+            ]
+        );
+    }
+
+    #[test]
     fn held_split_jacobian_array_epochs() {
         use crate::forcing::StepHolds;
         let a = json!({"type":"unknown","shape":["x"],"default":0.0});
@@ -4231,27 +4253,5 @@ mod tests {
                 });
             }
         });
-    }
-
-    #[test]
-    fn schedule_operators_in_tree_order() {
-        let sched = json!({"sequence": [
-            {"frozen": [{"every": "advection"}, "physics"], "leaf": "kinetics"},
-            {"map": "clip"},
-            {"solve": "balance", "unknowns": ["x"]},
-            {"leaf": "advection", "frozen": ["kinetics"]}
-        ]});
-        let mut out = Vec::new();
-        schedule_operators(&sched, &mut out);
-        assert_eq!(
-            out,
-            [
-                ("kinetics".to_string(), Role::Term),
-                ("advection".to_string(), Role::Term),
-                ("physics".to_string(), Role::Frozen),
-                ("clip".to_string(), Role::Map),
-                ("balance".to_string(), Role::Algebraic),
-            ]
-        );
     }
 }
