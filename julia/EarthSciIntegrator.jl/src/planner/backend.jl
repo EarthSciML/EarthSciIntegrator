@@ -950,14 +950,18 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
-    # D151: an operator the schedule runs only frozen gets no Jacobian
-    # document and no band numbers; nothing reads them.
-    fonly = schedule === nothing ? Set{String}() : frozen_only(build_snode(schedule, "root", "/schedule", false))
+    # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
+    rhs_only = Set{String}()
+    if schedule !== nothing
+        root = build_snode(schedule, "root", "/schedule", false)
+        split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
+        union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
+    end
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
         docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
-        o in fonly || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
+        o in rhs_only || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
@@ -966,6 +970,15 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # §6.9 (D165): the held-values document.
         hd = held_document!(b, ctx, op)
         hd === nothing || push!(docs, ("held", hd))
+        samples = get(ctx.split_samples, o, Dict())
+        prior = vcat(get(samples, "lagged", String[]), get(samples, "carried", String[]))
+        if !isempty(prior)
+            other = setdiff(ctx.held[o], prior)
+            # Keep the predictor-held states in scope when sampling a prior substep.
+            d = observed_document(with_held(m, other), o, prior)
+            b.observed_docs["derived/$o.lagged.esm"] = d
+            push!(docs, ("lagged", d))
+        end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
         for (kind, d) in docs
@@ -1014,7 +1027,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
         # no band is `validation_empty_operator` rather than a `band_model`
         # failure; `validation` still lists `band_model` first.
         non_empty_check(b, ctx, op)
-        if !(o in fonly)
+        if !(o in rhs_only)
             band_model_check!(b, ctx, op)
             push!(validation, Dict{String, Any}("check" => "band_model", "operator" => o, "passed" => true))
         end

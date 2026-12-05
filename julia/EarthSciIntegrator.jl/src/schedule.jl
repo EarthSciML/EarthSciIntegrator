@@ -379,6 +379,8 @@ function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspac
         P = parse_duration(spec["period"], prob, "every $id: period")
         φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
         return EveryNode(id, build_node(spec["every"], prob, "$path.every", workspace_pools), P, φ)
+    elseif kind == "split_explicit"
+        return build_split(spec[kind], prob, id, workspace_pools)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"
@@ -760,7 +762,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
                 push!(
                     fevery, (
                         parse_duration(e["period"], prob, "leaf $id: frozen period"),
-                        haskey(e, "phase") ? parse_duration(e["phase"], prob, "leaf $id: frozen phase") : 0.0,
+                        get(e, "phase", 0) == 0 ? 0.0 : parse_duration(e["phase"], prob, "leaf $id: frozen phase"),
                     )
                 )
                 e = e["every"]

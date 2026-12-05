@@ -612,11 +612,12 @@ function check_algebraic_schedule(ctx, nodes)
                 "operator_kind_mismatch", nptr(n, "solve"),
                 "solve node $(n.id) names operator $o, which holds right-hand-side terms, not algebraic equations"
             )
-        elseif n.kind == "leaf"
-            for (o, p) in operator_refs(n)
+        elseif n.kind == "leaf" || is_split(n)
+            refs = is_split(n) ? vcat(operator_refs(n), frozen_refs(n)) : operator_refs(n)
+            for (o, p) in refs
                 is_algebraic(ops[o]) && refuse(
                     "operator_kind_mismatch", p,
-                    "leaf $(n.id) names algebraic operator $o; a solve node or a coupled node advances it"
+                    "$(n.kind) $(n.id) names algebraic operator $o; a solve node or a coupled node advances it"
                 )
             end
         end

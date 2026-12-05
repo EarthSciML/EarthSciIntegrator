@@ -25,6 +25,7 @@ mutable struct PlanContext
     # some, and the model as each such operator sees it ([`with_held`](@ref)).
     held::Dict{String, Vector{String}}
     held_models::Dict{String, PlanModel}
+    split_samples::Dict{String, Dict{String, Vector{String}}}
 end
 
 """The model as operator `name` sees it: with its held observeds as states (§5.4.1), or the model itself."""
@@ -43,7 +44,7 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     time = resolve_time(m, inp.config; tspan)
     return PlanContext(
         inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
-        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}()
+        Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}()
     )
 end
 
@@ -237,6 +238,11 @@ function check_reserved_names(file::EarthSciAST.EsmFile)
     return
 end
 
+function operator_forcing_reads(m, op, held)
+    names = held === nothing ? op.reads : union(op.reads, observed_closure(m, held))
+    return forcing_among(m, names)
+end
+
 """The plan's object for an operator (§3, §5)."""
 function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     op.structure === nothing && throw(PlannerStageError("operator $(op.name)'s structure (§5.4) needs EarthSciASTDiff"))
@@ -265,7 +271,7 @@ function operator_json(m::PlanModel, op::PlanOperator, stiff, held = nothing)
     )
     # §5.4.1 (D165): the held observeds, in order.
     held === nothing || (d["held"] = Any[held...])
-    f = forcing_among(m, op.reads)
+    f = operator_forcing_reads(m, op, held)
     isempty(f) || (d["forcing"] = f)               # §5.3
     return d
 end
@@ -307,6 +313,9 @@ function plan_dict(d::PlanDraft)
         "derived" => derived,
         "validation" => validation
     )
+    for (name, samples) in ctx.split_samples
+        merge!(out["operators"][name], samples)
+    end
     # §6.5: a picard operator's frozen Jacobian band list.
     if ctx.backend isa DiffBackend
         for (n, fb) in ctx.backend.frozen_bands

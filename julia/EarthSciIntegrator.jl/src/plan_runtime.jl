@@ -136,6 +136,15 @@ mutable struct HeldInputs
     forcing::Any                     # the run's `ForcingRuntime`, or `nothing`
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
+    split::Any                       # a SplitSamples policy, or nothing
+end
+
+struct SplitSamples
+    lagged::Vector{Int}
+    carried::Vector{Int}
+    averaged::Vector{Int}
+    started::Vector{Int}
+    prior::Any                       # the lagged-values document (FrozenDocs), or nothing
 end
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
@@ -147,9 +156,10 @@ function current_held(h::HeldInputs)
 end
 
 """`d` with the held states of `h` (§5.4.1): each held observed's slots in `d`."""
-function with_held(d::PlanDocument, h::HeldInputs, opname)
+function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names)
     blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
     slots = map(h.names) do o
+        o in names || return Int[]
         haskey(blocks, o) || throw(ConfigError("operator '$opname': $(basename(d.path)) has no held state $o"))
         Int[d.slots[element_name(o, c)] for c in cells(blocks[o])]
     end
@@ -298,7 +308,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
             vals === nothing &&
                 error("$(basename(d.path)): its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)")
             for (sl, v) in zip(slots, vals)
-                U[sl] .= v
+                isempty(sl) || (U[sl] .= v)
             end
         end
         EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
@@ -465,8 +475,7 @@ function hold!(op::PlannedOperator, u, p, t)
     return nothing
 end
 
-function held_values(h::HeldInputs, u, p, t)
-    F = h.values
+function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
     return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
         [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
@@ -985,8 +994,14 @@ function schedule_operators(node, acc = String[])
     for k in ("leaf", "coupled", "solve")
         haskey(node, k) && append!(acc, node[k] isa AbstractString ? [node[k]] : node[k])
     end
-    for f in get(node, "frozen", Any[])
-        push!(acc, f isa AbstractString ? f : f["every"])
+    body = get(node, "split_explicit", nothing)
+    if body !== nothing
+        for part in SPLIT_OPERATOR_PARTS
+            append!(acc, split_names(body, part))
+        end
+    end
+    for f in get(body === nothing ? node : body, "frozen", Any[])
+        push!(acc, frozen_name(f))
     end
     for k in ("sequence", "strang"), c in get(node, k, Any[])
         schedule_operators(c, acc)
@@ -1114,10 +1129,16 @@ function plan_problem(
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
-    # Only a frozen-only operator can omit its Jacobian. Older plans
-    # may still list a Jacobian for such an operator (D151).
+    # A frozen operator or an explicitly advanced split operator can omit
+    # its Jacobian. Implicit split operators may provide only the own-state bands.
     root = build_snode(schedule, "root", "/schedule", false)
     fonly = frozen_only(root)
+    split_only, implicit_split = split_jacobian_uses(
+        root, name -> begin
+            entry = plan["operators"][name]
+            has_own_jacobian_column(entry["writes"], entry["structure"])
+        end
+    )
     rhs = Dict(n => doc(n, first_kind(n)) for n in names)
     # A cached plan promises to populate the caller's document cache eagerly.
     candidates = !eager_jacobians && cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
@@ -1125,7 +1146,14 @@ function plan_problem(
     function jacdoc(n)
         entry = plan["operators"][n]
         rel = "derived/$n.jacobian.esm"
-        n in fonly && !haskey(plan["derived"], rel) && return nothing
+        if !haskey(plan["derived"], rel)
+            if n in split_only && n in implicit_split && haskey(plan["derived"], "derived/$n.split_jacobian.esm")
+                return doc(n, "split_jacobian")
+            end
+            if n in fonly || (n in split_only && !(n in implicit_split))
+                return nothing
+            end
+        end
         if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
             path, _, bytes = checked_path(n, "jacobian")
             # Keep the verified source so that derivatives still work after a
@@ -1158,7 +1186,8 @@ function plan_problem(
     # §6.8 (D132): the map and limit documents, by (name, kind).
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
-        e["kind"] in ("map", "limit") || continue
+        e["kind"] in ("map", "limit", "held", "lagged") || continue
+        e["kind"] in ("held", "lagged") && !(e["operator"] in names) && continue
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
     defaults = Dict{String, Float64}()
@@ -1214,7 +1243,7 @@ function plan_problem(
             check_slots(n, d, false)
         end
         for ((n, kind), d) in observed
-            kind == "limit" && check_slots(n, d, true)
+            kind in ("limit", "held", "lagged") && check_slots(n, d, true)
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
@@ -1319,8 +1348,11 @@ function plan_problem(
         # state.
         held = nothing
         if !isempty(held_of(n))
-            hd = doc(n, "held")
-            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing)
+            hd = observed[(n, "held")]
+            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing, nothing)
+            if n in split_only
+                held.split = split_sample_policy(held, plan["operators"][n], n, observed, L, pnames)
+            end
             r = with_held(r, held, n)
             j === nothing || (j = with_held(j, held, n))
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
@@ -1369,6 +1401,7 @@ function plan_problem(
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
     for ((n, kind), d) in observed
+        kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
         if kind == "map"
             entry = plan["operators"][n]
@@ -1526,9 +1559,10 @@ residual document is: its layout is the model's states and the states
 `FrozenEval.frozen_m`, which evaluating it at a model state fills with the
 observeds' values ([`frozen_values`](@ref)).
 """
-function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames)
-    Lf = canonical_layout(d)
+function observed_eval(name, kind, d::PlanDocument, L::DofLayout, pnames; held = nothing, names = String[])
+    Lf = canonical_layout(d; skip = names)
     r = bind_document(d, Lf, pnames, name)
+    held === nothing || (r = with_held(r, held, name; names))
     at = Dict(n => i for (i, n) in enumerate(Lf.names))
     tolf = Int[
         get(at, n) do
@@ -1734,9 +1768,13 @@ function planned_operator(
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
     # `rhs` only, and its bands are never scattered.
-    bands = j === nothing ? BandEntry[] : BandEntry[BandEntry(b) for b in st["bands"]]
+    entries = j === nothing ? Any[] : st["bands"]
+    if j isa PlanDocument && endswith(j.path, ".split_jacobian.esm")
+        entries = [b for b in entries if b["col"] in entry["writes"]]
+    end
+    bands = BandEntry[BandEntry(b) for b in entries]
     w = state_dofs(L, String.(entry["writes"]))
-    operators = j === nothing ? nothing : band_operators(st["bands"], r.path)
+    operators = j === nothing ? nothing : band_operators(entries, r.path)
     make_bandpts() = band_points(L, bands; operators)
     bandpts = j isa DeferredBuild ? DeferredPoints{4}(make_bandpts) : make_bandpts()
     make_points() = scatter_points(resolve(j), bands, bandpts, L, name)
