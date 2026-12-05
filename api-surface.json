@@ -278,6 +278,23 @@
       }
     },
     {
+      "name": "plan_into",
+      "kind": "function",
+      "tier": "stable",
+      "bindings": {
+        "julia": "plan_into",
+        "rust": "earthsci_integrator_planner::plan_into"
+      }
+    },
+    {
+      "name": "plan_cache_use",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "earthsci_integrator_planner::CacheUse"
+      }
+    },
+    {
       "name": "plan_in_memory",
       "kind": "function",
       "tier": "stable",
