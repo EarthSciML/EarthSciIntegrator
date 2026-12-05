@@ -82,7 +82,7 @@ pub fn add_restricted<T: crate::Scalar>(
                     }
                 }
             }
-            // Each column's border blocks (D188), dense.
+            // Each column's border blocks (D191), dense.
             for col in 0..layout.ncols() {
                 for i in 0..layout.border() {
                     let a = layout.border_dof(col, i);
@@ -143,7 +143,7 @@ pub struct ColumnOver {
     pub stride: usize,
 }
 
-/// A column operator's variables over a leaf's state (D153, D188): each
+/// A column operator's variables over a leaf's state (D153, D191): each
 /// starts at a model DOF and spans every column; a column variable has
 /// levels, a border variable none.
 #[derive(Debug, Clone, PartialEq, Eq)]

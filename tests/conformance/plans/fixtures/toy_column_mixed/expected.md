@@ -12,7 +12,7 @@ and top faces. `q` (`x × lev`) relaxes to `n[i,k,1]/100`, `Ts` (`x × soil`) to
 `land` (writes `Col.Ts` and `Col.Tsk`, reads `Col.r`) and `phys` (writes `Col.q`). `mix` and `land` are `{"class":
 "column"}` (`land` reads the lowest level of `r`), `structure.column` `{"axis": "lev", "faces": ["lev_nodes"], "kl":
 K, "ku": K, "other": ["bin", "comp", "soil"]}` with `K` 1 for `mix` and 0 for `land`. `structure.column.other` lists
-the model's other axes (D188): the runtime's column storage keeps a state's elements along them inside a level (`r`'s
+the model's other axes (D191): the runtime's column storage keeps a state's elements along them inside a level (`r`'s
 bins and components beside `n`'s bins), or in the column's border for a state without a vertical axis (`Ts`, `Tsk`).
 `phys` is pointwise.
 
@@ -32,7 +32,7 @@ As `mixed` with BackwardEuler and `implicit_solve: "linearized"` (D166).
 ## bordered
 
 As `mixed` with the leaf `["mix", "land"]` and `frozen: ["phys"]`: `Ts` and `Tsk` are written by a leaf operator and
-have no vertical axis, so each column's border holds its 3 of them (D188), solved through the Schur complement of the
+have no vertical axis, so each column's border holds its 3 of them (D191), solved through the Schur complement of the
 column's band; `q` stays decoupled.
 
 ## auto

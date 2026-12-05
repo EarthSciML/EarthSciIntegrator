@@ -889,7 +889,7 @@ fn hand_bands_agree() {
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
-    // D188), and none for `cell_block_leaf`'s and `cell_block_wide`'s sums
+    // D191), and none for `cell_block_leaf`'s and `cell_block_wide`'s sums
     // over bins (D179).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
@@ -1514,7 +1514,7 @@ fn toy_column_staggered() {
     }
 }
 
-/// A column operator lists the model's other axes (D188), which a banded
+/// A column operator lists the model's other axes (D191), which a banded
 /// leaf's columns keep inside a level or in a border; with no horizontal
 /// axis, `x` is one. A stiff leaf of column operators resolves an omitted
 /// `linsolve` to `banded` whatever its states' shapes.

@@ -198,7 +198,7 @@ fn layout_of(
 }
 
 /// A column leaf whose states have other axes inside a level and states
-/// without a vertical axis in a border (D188; toy_column_mixed): `n` on
+/// without a vertical axis in a border (D191; toy_column_mixed): `n` on
 /// `x × lev × bin`, `r` on `x × lev × bin × comp` and `w` on
 /// `x × lev_nodes` share each column's level-major order; `Ts` on
 /// `x × soil` and `Tsk` on `x` are frozen-only and decoupled in `mixed`,

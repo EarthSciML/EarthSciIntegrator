@@ -741,7 +741,7 @@ pub(crate) struct Switching {
     time: Option<Document>,
 }
 
-/// A column operator's index sets (spec/plan.md §5.4, D131, D153, D188):
+/// A column operator's index sets (spec/plan.md §5.4, D131, D153, D191):
 /// its vertical axis (`structure.column.axis`), the index sets that are
 /// that axis or one of its face sets (`faces`), and the other axes
 /// (`other`). Every other index set of a state's shape is horizontal.
@@ -796,7 +796,7 @@ pub struct PlannedOperator {
     split_jacobian: bool,
     /// Its locality class (spec/plan.md §5.2).
     class: String,
-    /// A column operator's index sets (D131, D153, D188).
+    /// A column operator's index sets (D131, D153, D191).
     column: Option<ColumnSets>,
     /// The switching surfaces (spec/methods.md §16.2), `None` for an
     /// operator without any.
@@ -977,7 +977,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             })
     }
     fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
-        // §8.3, D131, D153, D188: the state variables at `dofs`, whole, each
+        // §8.3, D131, D153, D191: the state variables at `dofs`, whole, each
         // holding the axis or a face set of it at one dimension at most and
         // the same horizontal index sets of the same extents; at least one
         // holds the axis.
@@ -3472,7 +3472,7 @@ fn build_operator(
         _ => Structure::Dense,
     };
     // A column operator's axis, its face sets and the other axes, which the
-    // plan lists (D131, D153, D188).
+    // plan lists (D131, D153, D191).
     let names = |key: &str| -> Vec<String> {
         st["column"][key]
             .as_array()

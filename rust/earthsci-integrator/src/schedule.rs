@@ -1816,7 +1816,7 @@ fn imex_partition(
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D131, D153, D188) over its state vector `dofs`. Its columns hold
+/// §8.3, D131, D153, D191) over its state vector `dofs`. Its columns hold
 /// the states the leaf's own operators `ops` write: some operator is a
 /// column operator over those (`column_variables`), and all of those agree.
 /// A state with levels is in the columns' bands, its other axes inside each

@@ -434,7 +434,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # extents and roles (`:vertical`, `:other` for the index sets
     # `structure.column.other` lists, else `:horizontal`) and its horizontal
     # index sets with their extents (shapes read from the right-hand-side
-    # document; D131, D153, D188), else `nothing`.
+    # document; D131, D153, D191), else `nothing`.
     column::Union{Nothing, Tuple{String, Dict{String, Tuple{Vector{Tuple{Int, Symbol}}, Vector{Tuple{String, Int}}}}}}
     # The switching surfaces (spec/methods.md §16.2), or `nothing`: see `SwitchingDocs`.
     sw::Any
@@ -930,7 +930,7 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
 end
 
 """
-The `column` storage (spec/operator-interface.md §4, §8.3, D131, D153, D188)
+The `column` storage (spec/operator-interface.md §4, §8.3, D131, D153, D191)
 of a leaf of `n` DOFs whose own (not frozen) planned operators are `ops`
 (`loc` the leaf index of each model DOF, 0 outside the leaf), or
 `DenseStructure()` when it has none. Its columns hold the states `ops` write:

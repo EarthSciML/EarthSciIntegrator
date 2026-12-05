@@ -351,7 +351,7 @@ end
 # j = m-1, …, 0, `y_j ← y_j - l_ij y_i` over ascending i in j+1..j+kl, then
 # exchange j undone.
 #
-# A column with a border (D188) is [[A, B], [C, D]], solved through the Schur
+# A column with a border (D191) is [[A, B], [C, D]], solved through the Schur
 # complement of A: the factorization replaces B by Z = A⁻¹B (one banded solve
 # per border column) and factors S = D − C Z (each entry D_ij − Σ_l C_il Z_lj,
 # l ascending) by `dense_lu`; the solve takes y = A⁻¹ b_A, solves

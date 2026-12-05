@@ -48,7 +48,7 @@ fn block_of(mut plan: Value) -> Option<Block> {
 }
 
 /// A column operator's `structure.column` (§5.4): its axis, `kl`, `ku`,
-/// the vertical axis's face sets (D153) and the other axes (D188).
+/// the vertical axis's face sets (D153) and the other axes (D191).
 pub type ColumnEntry = (String, i64, i64, Vec<String>, Vec<String>);
 
 /// An operator's `structure` (§5.4).
@@ -391,7 +391,7 @@ fn structure_from(
                 .filter(|(_, c)| *c == v)
                 .map(|(f, _)| f.clone())
                 .collect();
-            // The other axes of the model's states (D188): a banded leaf's
+            // The other axes of the model's states (D191): a banded leaf's
             // columns keep their elements inside a level, or in a border.
             let mut other: Vec<String> = info
                 .index_sets

@@ -96,7 +96,7 @@ storage_length(s::CellBlockStructure) = isempty(s.blocks) ? 0 : s.offset[end] + 
     ColumnVar(start, dims)
     ColumnVar(start, nv, stride, ncols)
 
-One state variable of a [`ColumnStructure`](@ref) (D153, D188): its DOFs
+One state variable of a [`ColumnStructure`](@ref) (D153, D191): its DOFs
 are contiguous in the leaf's state from the 0-based index `start`,
 column-major over its shape, whose dimensions have the extents and roles
 `dims`, each `(extent, role)` with `role` `:horizontal`, `:vertical` (the
@@ -145,7 +145,7 @@ end
 """
     ColumnStructure
 
-The `column` storage of a leaf (operator-interface.md §4, D131, D153, D188):
+The `column` storage of a leaf (operator-interface.md §4, D131, D153, D191):
 `ncols` columns, each of `m` banded DOFs and `nbd` border DOFs, and some
 decoupled DOFs.
 
@@ -565,7 +565,7 @@ end
 """
     BandedJacobian(s::ColumnStructure)
 
-`column` storage (operator-interface.md §4, D131, D153, D188): per column of
+`column` storage (operator-interface.md §4, D131, D153, D191): per column of
 `s`, LAPACK band storage of its `m × m` matrix with room for pivoting's fill,
 `ld = 2kl + ku + 1` rows by `m` columns, column-major, local entry `(r, c)`
 (0-based) of column `col` at 0-based offset `col*ld*m + c*ld + kl + ku + r -

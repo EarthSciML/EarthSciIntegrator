@@ -108,7 +108,7 @@ const CR = EarthSciIntegrator
         @test !CR.issuccess_lu(CR.lu_factor(CR.form_W(J, 1.0, mass), true))
     end
 
-    # Other axes inside a level and a bordered column (D188): n on x × lev ×
+    # Other axes inside a level and a bordered column (D191): n on x × lev ×
     # bin, r on lev × bin × comp × x (the horizontal axis last) and w on x ×
     # lev_nodes in the bands, the per-column scalar Tsk on x and Ts on x × soil
     # in the border, and a decoupled q on x × lev. Against dense_lu on the
@@ -267,7 +267,7 @@ end
 end
 
 # A column leaf whose states have other axes inside a level and states without
-# a vertical axis in a border (D188; toy_column_mixed): n on x × lev × bin, r on
+# a vertical axis in a border (D191; toy_column_mixed): n on x × lev × bin, r on
 # x × lev × bin × comp and w on x × lev_nodes share each column's level-major
 # order; Ts on x × soil and Tsk on x are frozen-only and decoupled in `mixed`,
 # and in each column's border when `land` is in the leaf. With no horizontal

@@ -76,7 +76,7 @@ pub fn column_dof(ncols: usize, n: usize, nv: usize, stride: usize, col: usize, 
     v * ncols * nv + r + stride * (k + nv * q)
 }
 
-/// The role of one dimension of a [`ColumnVar`]'s shape (D153, D188).
+/// The role of one dimension of a [`ColumnVar`]'s shape (D153, D191).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnAxis {
     /// A horizontal index set: with the variable's other horizontal
@@ -89,7 +89,7 @@ pub enum ColumnAxis {
     Other,
 }
 
-/// One state variable of a [`ColumnLayout`] (D153, D188): its DOFs are
+/// One state variable of a [`ColumnLayout`] (D153, D191): its DOFs are
 /// contiguous in the leaf's state vector from `start`, column-major over its
 /// shape, whose dimensions have the extents and roles `dims`. A variable with
 /// a vertical dimension (at most one) is a **column variable**; one without
@@ -187,7 +187,7 @@ enum Place {
 }
 
 /// The `column` storage of a leaf (spec/operator-interface.md §4, D131,
-/// D153, D188). The leaf's state is `ncols` columns, each of `m` banded
+/// D153, D191). The leaf's state is `ncols` columns, each of `m` banded
 /// DOFs and `b` border DOFs, plus some **decoupled** DOFs.
 ///
 /// - **Columns.** Each column [`ColumnVar`] has `nv_i` levels in every
@@ -658,7 +658,7 @@ pub enum MatrixStorage<T> {
     /// `(r, c)` of column `col` at `col·ld·m + c·ld + kl + ku + r − c`; then
     /// the diagonal of the decoupled DOFs, in their order; then the
     /// couplings, in theirs; then each column's border blocks `B`, `C` and
-    /// `D` (D188), each dense and column-major.
+    /// `D` (D191), each dense and column-major.
     Banded {
         layout: Arc<ColumnLayout>,
         data: Vec<T>,
@@ -1364,7 +1364,7 @@ impl<T: Scalar> BlockLu<T> {
 /// `j = m−1, …, 0`: `y_j ← y_j − l_ij y_i` over ascending `i`, then exchange
 /// `j` undone.
 ///
-/// A column with a border (D188) is `[[A, B], [C, D]]`, solved through the
+/// A column with a border (D191) is `[[A, B], [C, D]]`, solved through the
 /// Schur complement of `A`: the factorization replaces `B` by
 /// `Z = A⁻¹B` (one banded solve per border column) and factors
 /// `S = D − C Z` (each entry `D_ij − Σ_l C_il Z_lj`, `l` ascending) by
@@ -2649,7 +2649,7 @@ mod tests {
         assert!(!BandedLu::with_layout(lay.clone()).factor(wb.data()));
     }
 
-    /// Other axes inside a level and a bordered column (D188): `n` on
+    /// Other axes inside a level and a bordered column (D191): `n` on
     /// `x × lev × bin`, `r` on `lev × bin × comp × x` (the horizontal axis
     /// last) and `w` on `x × lev_nodes` in the bands, the per-column scalar
     /// `Tsk` on `x` and `Ts` on `x × soil` in the border, and a decoupled
