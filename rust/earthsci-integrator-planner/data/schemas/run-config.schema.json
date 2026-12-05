@@ -390,6 +390,20 @@
             "scalar": {"$ref": "#/$defs/operatorRefs"},
             "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "finish_last": {"$ref": "#/$defs/operatorRefs"},
+            "implicit_after": {
+              "description": "Operators applied by backward Euler inside every substep, right after the fast operator they follow, with that operator's reform states formed again from its step at the state they leave (D184).",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["op", "after"],
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"$ref": "#/$defs/operatorName"},
+                  "after": {"$ref": "#/$defs/operatorName"},
+                  "reform": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+                }
+              }
+            },
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {

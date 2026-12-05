@@ -289,12 +289,31 @@ pub struct SplitExplicitNode {
     /// The operators whose increment is added once, after the last
     /// stage's substeps, from the last stage's predictor (D183).
     pub finish_last: Vec<String>,
+    /// The operators applied by backward Euler inside a fast operator's
+    /// substep, after its step (D184).
+    pub implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
     pub scalar_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
     /// The individual bindings from the planned finishing operators.
     pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One `implicit_after` entry of a `split_explicit` node (D184): the
+/// operator `op` takes one backward-Euler step of the substep over the
+/// states it writes, right after the fast operator `after` has taken its
+/// step, and then the `reform` states of `after` are formed again from
+/// `after`'s step at the state that left (WRF's `damp_opt = 3`: the
+/// implicit Rayleigh damping of W'' after the vertically implicit solve,
+/// and φ'' back-substituted from the damped W'').
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitAfter {
+    pub op: String,
+    pub after: String,
+    #[serde(default)]
+    pub reform: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +372,10 @@ struct SplitBody {
     /// increment over the stage added after its substeps (D183).
     #[serde(default)]
     finish_last: Option<OperatorRefs>,
+    /// The operators applied by backward Euler inside a fast operator's
+    /// substep, after its step (D184).
+    #[serde(default)]
+    implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings.
     #[serde(default)]
     bind_dt: Option<BTreeMap<String, String>>,
@@ -592,6 +615,7 @@ impl Node {
                     scalar_last: b.scalar_last.map(|s| s.names()).unwrap_or_default(),
                     step_start: b.step_start,
                     finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
+                    implicit_after: b.implicit_after,
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
                     finish_bind_dt: b.finish_bind_dt,

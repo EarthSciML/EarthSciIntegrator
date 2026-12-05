@@ -410,7 +410,11 @@ pub(crate) fn held_input_policies(
                         continue;
                     };
                     let mut policy = HoldPolicy::default();
-                    if path.starts_with(&fast_at) && !named.is_empty() {
+                    // D184: an implicit_after operator is advanced inside the
+                    // substeps, as a fast operator is, and holds as one.
+                    let in_substeps = path.starts_with(&fast_at)
+                        || crate::schedule::in_part(&path, &ptr(&at, "implicit_after"));
+                    if in_substeps && !named.is_empty() {
                         policy.held = named_of(info, &defs, op, terms, &named);
                         policy.lagged = policy.held.intersection(&lag_only).cloned().collect();
                         policy.carried = policy.held.intersection(&carry_only).cloned().collect();

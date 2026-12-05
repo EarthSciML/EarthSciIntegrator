@@ -1517,6 +1517,16 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     "map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
                     "frozen" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt" => continue,
+                    // D184: each implicit_after entry's operator, a term;
+                    // its `after` is a fast operator listed already.
+                    "implicit_after" => {
+                        for e in v.as_array().into_iter().flatten() {
+                            if let Some(name) = e["op"].as_str() {
+                                add_operator(out, name, Role::Term);
+                            }
+                        }
+                        continue;
+                    }
                     _ => None,
                 };
                 match (role, v) {
