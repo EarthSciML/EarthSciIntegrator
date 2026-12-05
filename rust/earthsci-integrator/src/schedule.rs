@@ -1337,6 +1337,9 @@ fn build_split<T: Scalar>(
     let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
     let theta = 0.5 * (1.0 + se.epssm);
     let mut fast = Vec::new();
+    // The θ of each fast operator's step: 0 for a forward step (D185 reads
+    // it to re-form states after an implicit_after operator).
+    let mut fast_theta = Vec::new();
     let mut fast_dofs = std::collections::BTreeSet::new();
     for name in &se.fast {
         let op = pb.operator(name).ok_or_else(|| {
@@ -1362,8 +1365,10 @@ fn build_split<T: Scalar>(
             )));
         }
         let v = if se.vertical_implicit && self_coupled {
+            fast_theta.push(theta);
             json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"})
         } else {
+            fast_theta.push(0.0);
             json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
         };
         fast.push(build_leaf(
@@ -1529,6 +1534,122 @@ fn build_split<T: Scalar>(
             finish_binds.insert(name.clone(), binds);
         }
     }
+    // D184: the maps applied to each stage's result, after its scalar
+    // update and finishing operators (WRF's bound_tke after every
+    // rk_update_scalar of the TKE).
+    let mut stage_maps = Vec::new();
+    for name in &se.stage_map {
+        let m = pb.map(name).ok_or_else(|| {
+            Error::Config(format!(
+                "split_explicit {id}: stage_map names {name:?}, which is not a map operator of {}",
+                pb.name
+            ))
+        })?;
+        if !m.param_writes().is_empty() {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: stage_map operator {name:?} writes parameters; a stage map writes states only"
+            )));
+        }
+        let binds = resolve_bind_dt(&pb.param_names, se.stage_map_bind_dt.get(name), &context)?;
+        stage_maps.push(crate::split::StageMap { op: m, binds });
+    }
+    for name in se.stage_map_bind_dt.keys() {
+        if !se.stage_map.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: stage_map_bind_dt names {name:?}, which is not a stage_map operator"
+            )));
+        }
+    }
+    // D185: the operators applied by backward Euler inside a fast
+    // operator's substep, right after its step, and the states of that
+    // operator formed again from its step at the state they leave.
+    for name in se.implicit_after_bind_dt.keys() {
+        if !se.implicit_after.iter().any(|e| &e.op == name) {
+            return Err(Error::Config(format!(
+                "{context}: implicit_after_bind_dt names {name:?}, which is not an implicit_after operator"
+            )));
+        }
+    }
+    let mut implicit_after = Vec::new();
+    for (k, e) in se.implicit_after.iter().enumerate() {
+        let name = &e.op;
+        let what = format!("split_explicit {id}: implicit_after entry {k} ({name:?})");
+        let Some(fi) = se.fast.iter().position(|f| f == &e.after) else {
+            return Err(Error::Config(format!(
+                "{what}: after names {:?}, which is not a fast operator of the node",
+                e.after
+            )));
+        };
+        if pb.algebraic.contains_key(name) {
+            return Err(Error::Config(format!("{what}: the operator is algebraic")));
+        }
+        let part = if se.slow.contains(name) {
+            Some("slow")
+        } else if se.fast.contains(name) {
+            Some("fast")
+        } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+            Some("scalar")
+        } else if se.finish_last.contains(name) {
+            Some("finish_last")
+        } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+            Some("frozen")
+        } else if se.implicit_after[..k].iter().any(|x| &x.op == name) {
+            Some("an earlier implicit_after entry")
+        } else {
+            None
+        };
+        if let Some(part) = part {
+            return Err(Error::Config(format!(
+                "{what}: the operator is also {part}"
+            )));
+        }
+        let op = pb.operator(name).ok_or_else(|| {
+            Error::Config(format!("{what}: no operator named {name:?} in {}", pb.name))
+        })?;
+        let after_dofs = &fast[fi].dofs;
+        let writes = op.writes();
+        if let Some(j) = writes.iter().find(|j| after_dofs.binary_search(j).is_err()) {
+            return Err(Error::Config(format!(
+                "{what}: the operator writes DOF {j} ({:?}), which {:?} does not write; it may write only states of the fast operator it follows",
+                pb.variables[*j], e.after
+            )));
+        }
+        let mut reform = Vec::new();
+        for v in &e.reform {
+            for j in variable_dofs(pb, v)? {
+                if after_dofs.binary_search(&j).is_err() {
+                    return Err(Error::Config(format!(
+                        "{what}: reform names {v:?}, which {:?} does not write",
+                        e.after
+                    )));
+                }
+                if writes.binary_search(&j).is_ok() {
+                    return Err(Error::Config(format!(
+                        "{what}: reform names {v:?}, which the operator itself writes"
+                    )));
+                }
+                reform.push(j);
+            }
+        }
+        reform.sort_unstable();
+        reform.dedup();
+        let mut v = json!({"leaf": name, "alg": "BackwardEuler", "dt": "step"});
+        if let Some(bindings) = se.implicit_after_bind_dt.get(name) {
+            v["bind_dt"] = json!(bindings);
+        }
+        let leaf = build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.implicit_after.{name}"),
+            pb,
+            needs,
+        )?;
+        implicit_after.push(crate::split::ImplicitAfterSpec {
+            after: fi,
+            leaf,
+            reform,
+            theta: fast_theta[fi],
+        });
+    }
     let mut slow_only: Vec<usize> = slow
         .dofs
         .iter()
@@ -1540,7 +1661,10 @@ fn build_split<T: Scalar>(
     slow_only.dedup();
     // D176: the fast operators' held inputs are taken at each stage's
     // predictor.
-    let holds_any = fast.iter().any(|f| f.ops.iter().any(|o| o.holds()));
+    let holds_any = fast
+        .iter()
+        .chain(implicit_after.iter().map(|e| &e.leaf))
+        .any(|f| f.ops.iter().any(|o| o.holds()));
     Ok(crate::split::SplitSpec {
         id: id.to_string(),
         slow,
@@ -1548,8 +1672,10 @@ fn build_split<T: Scalar>(
         scalar,
         scalar_last,
         finish_last,
+        implicit_after,
         scalar_binds,
         finish_binds,
+        stage_maps,
         slow_only,
         substeps: se.substeps,
         holds_any,
