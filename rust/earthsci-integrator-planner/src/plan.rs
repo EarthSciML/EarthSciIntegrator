@@ -463,6 +463,58 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     plan_read(rc, info, options, bands)
 }
 
+/// Plans the run config at `path` and writes its plan directory `out`, as
+/// [`plan`] with [`astdiff::AstDiffBands`] then [`Planned::write`] do.
+/// Uses the cache in `cache_dir`, or `ESI_PLAN_CACHE` when none is given.
+/// An empty path disables the cache (spec/plan.md §11, D195).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn plan_into(
+    path: &Path,
+    out: &Path,
+    options: &Options,
+    cache_dir: Option<&Path>,
+) -> Result<crate::cache::CacheUse> {
+    use crate::cache::{self, CacheUse};
+    trace("start");
+    let rc = runconfig::read(path)?;
+    let bands = &astdiff::AstDiffBands;
+    let Some(dir) = cache::directory(cache_dir) else {
+        let info = model::read(&rc)?;
+        plan_read(rc, info, options, bands)?.write(out)?;
+        return Ok(CacheUse::Off);
+    };
+    let (snapshot, key) = match cache::snapshot(&rc, options).and_then(|s| s.key().map(|k| (s, k)))
+    {
+        Ok(entry) => entry,
+        Err(reason) => {
+            let info = model::read(&rc)?;
+            plan_read(rc, info, options, bands)?.write(out)?;
+            return Ok(CacheUse::Uncacheable { reason });
+        }
+    };
+    trace("cache key");
+    if let Some(files) = cache::lookup(&dir, &key, &snapshot.manifest) {
+        write_files(out, files)?;
+        trace("written from the cache");
+        return Ok(CacheUse::Hit { key });
+    }
+    let info = model::read(&rc)?;
+    let planned = plan_read(rc, info, options, bands)?;
+    let checked = planned.inputs["model"]["sha256"].as_str() == Some(snapshot.model_hash.as_str())
+        && cache::snapshot(&planned.run_config, options).is_ok_and(|after| after == snapshot);
+    let files = planned.files()?;
+    drop(planned);
+    write_files(out, files.clone())?;
+    let store_error = if checked {
+        cache::store(&dir, &key, &snapshot.manifest, &files)
+            .err()
+            .map(|e| format!("{}: {e}", dir.display()))
+    } else {
+        Some("planner inputs changed or could not be checked after planning".into())
+    };
+    Ok(CacheUse::Miss { key, store_error })
+}
+
 /// [`plan`] of a run config and its model held in memory: needs no
 /// filesystem, so it serves wasm32. The run config is read as if it were
 /// the file `run_config_name` (say `decay.run.json`) in the directory `/`,
@@ -778,6 +830,7 @@ fn plan_read(
             band_list,
             view.flat.operators(),
             state_dependent,
+            frozen,
         )?;
         if let Some(linear) = pattern_linearity {
             st.linear_in_u = linear;
@@ -2224,22 +2277,7 @@ impl Planned {
     /// and `plan.report.json`. Removes obsolete derived documents whose
     /// contents still match the previous plan's manifest.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        let io = |e: io::Error| PlanError::Io(format!("{}: {e}", dir.display()));
-        let mut files = self.files()?;
-        let manifest = files.remove("plan.json").expect("files includes plan.json");
-        let manifest_path = dir.join("plan.json");
-        let previous: Value = match fs::read(&manifest_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(io(e)),
-        };
-        fs::create_dir_all(dir.join("derived")).map_err(io)?;
-        for (path, bytes) in &files {
-            fs::write(dir.join(path), bytes).map_err(io)?;
-        }
-        remove_stale_derived(dir, &previous, &files).map_err(io)?;
-        fs::write(manifest_path, manifest).map_err(io)?;
-        Ok(())
+        write_files(dir, self.files()?)
     }
 
     /// The plan directory's files (§1), by their paths relative to it:
@@ -2279,6 +2317,29 @@ fn held_values_document(info: &ModelInfo, name: &str, held: &[String]) -> Value 
         .collect();
     let refs: BTreeSet<String> = held.iter().cloned().collect();
     derived::frozen_residual_document(info, name, &extra, &refs)
+}
+
+/// Writes a plan directory's `files` ([`Planned::files`]) into `dir`:
+/// each file, then `plan.json` last, removing the derived files of the plan
+/// it replaces that this one does not write.
+fn write_files(dir: &Path, mut files: BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let io = |e: io::Error| PlanError::Io(format!("{}: {e}", dir.display()));
+    let manifest = files
+        .remove("plan.json")
+        .ok_or_else(|| internal("a plan directory without plan.json"))?;
+    let manifest_path = dir.join("plan.json");
+    let previous: Value = match fs::read(&manifest_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(io(e)),
+    };
+    fs::create_dir_all(dir.join("derived")).map_err(io)?;
+    for (path, bytes) in &files {
+        fs::write(dir.join(path), bytes).map_err(io)?;
+    }
+    remove_stale_derived(dir, &previous, &files).map_err(io)?;
+    fs::write(manifest_path, manifest).map_err(io)?;
+    Ok(())
 }
 
 /// Remove only direct, unmodified derived files owned by the old manifest.

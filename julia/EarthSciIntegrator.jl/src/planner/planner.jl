@@ -124,8 +124,9 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
         ctx.held_models[o] = with_held(m, ctx.held[o])
         with_op_model(() -> held_terms!(ctx, ctx.ops[o], Set(ctx.held[o])), ctx, o)
     end
+    fonly = frozen_only(root)                          # D151, D195
     for o in opnames                                   # pass 4
-        ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o]), ctx, o)
+        ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o], o in fonly), ctx, o)
     end
     check_schedule(ctx, root)
     # §5.9: the pairing of each solving node, the algebraic operators' passes
@@ -362,25 +363,23 @@ directories) are removed first, so no file of an earlier plan survives;
 anything else in `dir` is left alone.
 """
 function write_plan(d::PlanDraft, dir::AbstractString; bandvalues::Bool = false)
+    return _write_plan_files(dir, _plan_output_files(d; bandvalues); bandvalues)
+end
+
+# Serialize once so a cache entry holds this draft's files even when another
+# process writes to the same plan directory before the cache is stored.
+function _plan_output_files(d::PlanDraft; bandvalues::Bool)
     b = d.ctx.backend
     b isa DiffBackend || throw(PlannerStageError("writing a plan needs the derived documents' bytes (DiffBackend)"))
-    text = plan_json(d)
-    for x in ("plan.json", "plan.report.json", "derived", "validation")
-        rm(joinpath(dir, x); force = true, recursive = true)
-    end
-    mkpath(joinpath(dir, "derived"))
-    write(joinpath(dir, "plan.json"), text)
-    for (path, bytes) in derived_files(b)
-        write(joinpath(dir, path), bytes)
-    end
-    write(joinpath(dir, "plan.report.json"), EarthSciASTDiff.stable_json(plan_report(b, d.ctx)))
+    files = derived_files(b)
+    files["plan.json"] = plan_json(d)
+    files["plan.report.json"] = EarthSciASTDiff.stable_json(plan_report(b, d.ctx))
     if bandvalues
-        mkpath(joinpath(dir, "validation"))
         for (o, v) in b.bandvalues
-            write(joinpath(dir, "validation", "$o.bandvalues.json"), EarthSciASTDiff.stable_json(bandvalues_json(b, d.ctx, v)))
+            files["validation/$o.bandvalues.json"] = EarthSciASTDiff.stable_json(bandvalues_json(b, d.ctx, v))
         end
     end
-    return dir
+    return files
 end
 
 """`plan.report.json` (§1): the planner, the upstream versions it was built with, and the measured errors behind the validation checks. Its format is not specified."""

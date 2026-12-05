@@ -56,8 +56,7 @@ fn baseline(c: &Value) -> &'static RunResult {
             .map(|case| (case["id"].as_str().unwrap().to_owned(), OnceLock::new()))
             .collect()
     });
-    baselines[c["id"].as_str().unwrap()]
-        .get_or_init(|| run(c, Variant::default(), "base"))
+    baselines[c["id"].as_str().unwrap()].get_or_init(|| run(c, Variant::default(), "base"))
 }
 
 fn lane_result(c: &Value, variant: Variant, tag: &str) -> Cow<'static, RunResult> {

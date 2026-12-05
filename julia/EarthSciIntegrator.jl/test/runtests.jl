@@ -461,6 +461,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "planner_pure.jl",
             "planner.jl",
             "planner_fixtures.jl",
+            "plan_cache.jl",
             "zarr_output.jl",
             "observed.jl",
             "algebraic_runtime.jl",
