@@ -426,13 +426,25 @@ pub(crate) struct Document {
 /// Recognize the planner's shaped, zero-rate held placeholders. Leave any
 /// other valid document on the regular held-state path.
 fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
+    fn component_keys(path: &str) -> impl Iterator<Item = &str> {
+        let mut components = path.split('.');
+        [
+            "models",
+            components.next().expect("split always yields a model"),
+        ]
+        .into_iter()
+        .chain(components.flat_map(|name| ["subsystems", name]))
+    }
+
     let sizes = index_set_sizes(doc);
     let mut places = Vec::with_capacity(held.len());
     for name in held {
-        let Some((model, field)) = name.rsplit_once('.') else {
+        let Some((path, field)) = name.rsplit_once('.') else {
             return false;
         };
-        let m = &doc["models"][model];
+        let Some(m) = component_keys(path).try_fold(&*doc, |value, key| value.get(key)) else {
+            return false;
+        };
         let var = &m["variables"][field];
         let Some(shape) = var["shape"].as_array().filter(|s| !s.is_empty()) else {
             return false;
@@ -458,15 +470,17 @@ fn promote_held_arrays(doc: &mut Value, held: &[String]) -> bool {
         if var["type"] != "unknown" || var["default"].as_f64() != Some(0.0) {
             return false;
         }
-        if places.contains(&(model, field, i)) {
+        if places.contains(&(path, field, i)) {
             return false;
         }
-        places.push((model, field, i));
+        places.push((path, field, i));
     }
-    // Remove equations from the end of each model so their indices hold.
+    // Remove equations from the end of each component so their indices hold.
     places.sort_unstable_by_key(|&(_, _, i)| std::cmp::Reverse(i));
-    for (model, field, i) in places {
-        let m = &mut doc["models"][model];
+    for (path, field, i) in places {
+        let m = component_keys(path)
+            .try_fold(&mut *doc, |value, key| value.get_mut(key))
+            .expect("validated component path");
         m["variables"][field]["type"] = json!("parameter");
         m["equations"].as_array_mut().unwrap().remove(i);
     }
@@ -1996,8 +2010,15 @@ fn load_plan_from<T: Scalar>(
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        // Lagged and carried inputs replace the held set before every split
+        // substep, so there is no forcing set to reuse across substeps.
+        let resampled = ["lagged", "carried"].into_iter().any(|kind| {
+            entry[kind]
+                .as_array()
+                .is_some_and(|names| !names.is_empty())
+        });
         let (jac_prog, held_arrays) = match &jac_path {
-            Some(jp) if split_path.is_some() && !held_names.is_empty() => {
+            Some(jp) if split_path.is_some() && !held_names.is_empty() && !resampled => {
                 let (prog, promoted) = files
                     .build_split_jacobian(jp, tspan, &held_names)
                     .map_err(|e| refuse(name, jp, e))?;
@@ -4136,6 +4157,74 @@ mod tests {
                 ("balance".to_string(), Role::Algebraic),
             ]
         );
+    }
+
+    #[test]
+    fn split_jacobian_promotes_stage_held_nested_arrays() {
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+
+        let state = json!({"type":"unknown","shape":["x"],"default":1.0});
+        let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
+        let ix = |name| json!({"op":"index","args":[name,"i"]});
+        let faq = |expr| json!({"op":"faq","args":[],"output_idx":["i"],"ranges":{"i":[1,2]},"expr":expr});
+        let held = "Coefficients.A.B.h";
+        let model = json!({
+            "esm":"1.3.0","metadata":{"name":"split-hold-policies"},
+            "solver":{"time_span":{"start":0,"end":0.2}},
+            "index_sets":{"x":{"kind":"interval","size":2}},
+            "models":{
+                "Fast":{"variables":{"u":state},"equations":[
+                    {"lhs":dt("u"),"rhs":faq(json!({"op":"-","args":[
+                        ix("Slow.q"), {"op":"*","args":[ix(held),ix("u")]}
+                    ]}))}
+                ]},
+                "Slow":{"variables":{"q":state},"equations":[
+                    {"lhs":dt("q"),"rhs":faq(json!({"op":"*","args":[-0.2,ix("q")]}))}
+                ]},
+                "Coefficients":{"variables":{},"equations":[],"subsystems":{
+                    "A":{"variables":{},"equations":[],"subsystems":{
+                        "B":{"variables":{"h":{"type":"unknown","shape":["x"]}},
+                            "equations":[{"lhs":"h","rhs":faq(ix("Fast.u"))}]}
+                    }}
+                }}
+            }
+        });
+        let model = serde_json::to_vec(&model).unwrap();
+        for policy in ["hold", "lag", "carry"] {
+            let mut config = json!({
+                "esm_integrator":"0.1.0","model":"model.esm","axes":{"horizontal":["x"]},
+                "operators":{"fast":{"select":{"components":"Fast"}},
+                             "slow":{"select":{"components":"Slow"}}},
+                "schedule":{"split_explicit":{"slow":"slow","fast":"fast","alg":"WRF_RK3",
+                    "substeps":4,"fast_alg":{"forward_backward":{"vertical":"implicit"}}}},
+                "step":{"dt":0.1}
+            });
+            config["schedule"]["split_explicit"][policy] = json!([held]);
+            let planned = plan_in_memory(
+                "case.run.json",
+                &serde_json::to_vec(&config).unwrap(),
+                &model,
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .unwrap_or_else(|e| panic!("plan with {policy}: {e}"));
+            let files = planned.files().unwrap();
+            assert!(files.contains_key("derived/fast.split_jacobian.esm"));
+            let loaded = load_plan_files::<f64>(&files).unwrap();
+            let fast = loaded.problem.operator("fast").unwrap();
+            let fast = fast
+                .as_any()
+                .unwrap()
+                .downcast_ref::<PlannedOperator>()
+                .unwrap();
+            let (_, binding) = fast.jacobian.as_ref().unwrap().held.as_ref().unwrap();
+            assert_eq!(
+                matches!(binding, HeldBinding::Array(_)),
+                policy == "hold",
+                "{policy}"
+            );
+        }
     }
 
     #[test]
