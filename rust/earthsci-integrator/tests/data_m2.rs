@@ -284,19 +284,17 @@ fn map_source_reads_data() {
         .as_object_mut()
         .unwrap()
         .remove("records_per_sample");
-    for name in ["w", "dtrec"] {
-        v.as_object_mut().unwrap().remove(name);
-    }
+    v.as_object_mut().unwrap().remove("w");
     v["so"] = json!({"type": "unknown", "units": "1", "shape": ["x"]});
     v["z"] = json!({"type": "unknown", "units": "1", "shape": ["x"], "default": 0.0});
     let eqs = doc["models"]["Decay"]["equations"].as_array_mut().unwrap();
     eqs.retain(|eq| eq["lhs"] != "w");
-    eqs[0]["rhs"]["values"][0]["expr"] = json!({"op": "*", "args": [
-        -1.0e-4, {"op": "index", "args": ["Decay.u", "i"]}
+    eqs[0]["rhs"]["values"][0]["expr"] = json!({"op": "/", "args": [
+        {"op": "-", "args": [{"op": "index", "args": ["Decay.u", "i"]}]}, "Decay.dtrec"
     ]});
-    eqs.push(json!({"lhs": "so", "rhs": "Decay.F_k"}));
+    eqs.push(json!({"lhs": "so", "rhs": {"op": "*", "args": ["Decay.F_k", "Decay.dtrec"]}}));
     eqs.push(json!({"lhs": {"op": "D", "args": ["z"], "wrt": "t"},
-                    "rhs": {"op": "*", "args": [0.0, "Decay.z"]}}));
+                    "rhs": {"op": "/", "args": [{"op": "*", "args": [0.0, "Decay.z"]}, "Decay.dtrec"]}}));
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("map_source.esm");
@@ -326,6 +324,6 @@ fn map_source_reads_data() {
     );
     // The states in canonical order, Decay.u then Decay.z; z is held.
     let (_, u) = run.outputs.last().unwrap();
-    let expected = [0.0, 1.0, 2.0].map(|i| 1.0e-4 * (1.0 + i / 2.0 + 0.25));
+    let expected = [0.0, 1.0, 2.0].map(|i| (1.0e-4 * (1.0 + i / 2.0 + 0.25)) * 3600.0);
     assert_eq!(&u[3..], expected);
 }
