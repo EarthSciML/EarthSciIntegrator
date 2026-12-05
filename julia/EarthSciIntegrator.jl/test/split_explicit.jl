@@ -205,20 +205,21 @@ end
         "operators" => operators, "schedule" => Dict("split_explicit" => body)
     )
 
-    function reference(θ)
+    function reference(θ; frozen_first = false)
         q, ph, w = 0.05, -0.3, 0.4
         for k in 0:(steps - 1)
             qn, pn, wn = q, ph, w
-            for (dk, count) in ((dt / 3, 1), (dt / 2, ns ÷ 2), (dt, ns))
+            for (stage, (dk, count)) in enumerate(((dt / 3, 1), (dt / 2, ns ÷ 2), (dt, ns)))
                 rq = -0.5q + w - 4
                 qheld = q
                 ph, w = pn, wn
                 h = dk / count
+                first = frozen_first && stage == 1 ? -3 * (wn + qn) : 0.0
                 for _ in 1:count
                     p0, w0 = ph, w
-                    w1 = (w0 - h * p0 - 2h^2 * θ * (1 - θ) * w0) / (1 + 2h^2 * θ^2)
+                    w1 = (w0 - h * p0 - 2h^2 * θ * (1 - θ) * w0 + h * first) / (1 + 2h^2 * θ^2)
                     γ = 2 + h
-                    w = (w1 - h * γ * qheld) / (1 + h * γ)
+                    w = frozen_first ? w1 : (w1 - h * γ * qheld) / (1 + h * γ)
                     ph = p0 + 2h * (θ * w + (1 - θ) * w0)
                 end
                 q = max(qn + dk * rq, -dk)
@@ -255,9 +256,31 @@ end
             @test run.u ≈ reference(θ) rtol = 2.0e-12
             @test replay(run)[1] == run.u
         end
+        first = deepcopy(config)
+        first_body = first["schedule"]["split_explicit"]
+        delete!(first_body, "implicit_after")
+        delete!(first_body, "hold")
+        first_body["frozen_first"] = "damp"
+        for (vertical, θ) in (("implicit", 0.6), ("explicit", 0.0))
+            first_body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => vertical, "epssm" => 0.2))
+            write(input, JSON.json(first))
+            draft = plan(input)
+            data = plan_dict(draft)
+            @test data["schedule"]["split_explicit"]["frozen_first"] == ["damp"]
+            @test !haskey(data["derived"], "derived/damp.jacobian.esm")
+            out = joinpath(dir, "first_$vertical")
+            write_plan(draft, out)
+            run, _ = build_plan_run(out)
+            forward!(run)
+            @test run.retcode == "Success"
+            @test run.u ≈ reference(θ; frozen_first = true) rtol = 2e-12
+            @test replay(run)[1] == run.u
+        end
+
         for (key, value, code, pointer) in (
                 ("stage_map", ["fast"], "operator_kind_mismatch", "/schedule/split_explicit/stage_map/0"),
                 ("implicit_after", [Dict("op" => "damp", "after" => "fast", "reform" => ["W.w"])], "split_explicit_invalid", "/schedule/split_explicit/implicit_after/0/reform/0"),
+                ("frozen_first", "damp", "split_explicit_invalid", "/schedule/split_explicit/frozen_first"),
             )
             bad = deepcopy(config)
             bad["schedule"]["split_explicit"][key] = value
@@ -272,5 +295,26 @@ end
             @test err.code == code
             @test err.at == pointer
         end
+
+        # An ordinary invocation of damp holds S.qh, owned by the slow term.
+        split = first["schedule"]
+        first["schedule"] = Dict("sequence" => [split, Dict("leaf" => "damp", "alg" => "ForwardEuler", "dt" => "step")])
+        write(input, JSON.json(first))
+        err = try
+            plan(input)
+            nothing
+        catch e
+            e
+        end
+        @test err isa EarthSciIntegrator.PlannerRefusal
+        @test err.code == "split_explicit_invalid"
+        @test err.at == "/schedule/sequence/0/split_explicit/frozen_first"
+
+        out = joinpath(dir, "explicit")
+        manifest_path = joinpath(out, "plan.json")
+        manifest = JSON.parsefile(manifest_path)
+        manifest["schedule"]["split_explicit"]["frozen_first"] = ["damp"]
+        write(manifest_path, JSON.json(manifest))
+        @test_throws EarthSciIntegrator.ConfigError build_plan_run(out)
     end
 end

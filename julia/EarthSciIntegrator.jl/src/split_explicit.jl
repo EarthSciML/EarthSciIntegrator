@@ -46,6 +46,12 @@ function check_split_roles(invalid, body, writes_of; state_dofs = name -> (name,
         invalid("scalar_last and scalar must write the same states", "scalar_last")
     used = Set(name for part in SPLIT_OPERATOR_PARTS for name in names(part))
     union!(used, frozen_name.(get(body, "frozen", [])))
+    after_names = Set(entry["op"] for entry in split_after(body))
+    for (i, name) in enumerate(names("frozen_first"))
+        (name in used || name in after_names) &&
+            invalid("frozen_first operator $name already has another role", pointer_keys("frozen_first", i)...)
+        push!(used, name)
+    end
     for (i, entry) in enumerate(split_after(body))
         at = ("implicit_after", i - 1)
         op, after = entry["op"], entry["after"]
@@ -76,6 +82,7 @@ struct SplitNode <: Node
     scalar::Vector{Tuple{AbstractOperator, Bindings}}
     scalar_last::Vector{Tuple{AbstractOperator, Bindings}}
     finish_last::Vector{Tuple{AbstractOperator, Bindings}}
+    frozen_first::Union{Nothing, LeafNode}
     stage_maps::Vector{Tuple{AbstractMapOperator, Bindings}}
     implicit_after::Vector{Vector{SplitImplicitAfter}}
     reform_fast::Vector{Bool}
@@ -89,7 +96,7 @@ split_dofs(l::LeafNode, N) = l.state === nothing ? (1:N) : l.state.dofs
 
 function build_split(body, prob, id, pools)
     keys_allowed = (
-        SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "frozen", "alg", "substeps", "fast_alg", "bind_dt",
+        SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "frozen", "frozen_first", "alg", "substeps", "fast_alg", "bind_dt",
         "scalar_bind_dt", "finish_bind_dt", "stage_map", "stage_map_bind_dt", "implicit_after", "implicit_after_bind_dt",
     )
     for key in keys(body)
@@ -116,6 +123,16 @@ function build_split(body, prob, id, pools)
     slow_spec = Dict{String, Any}("leaf" => split_names(body, "slow"), "alg" => "ForwardEuler", "dt" => "step")
     haskey(body, "frozen") && (slow_spec["frozen"] = body["frozen"])
     slow = build_leaf(slow_spec, prob, "$id.slow", pools; split = true)
+    first_names = split_names(body, "frozen_first")
+    for name in first_names
+        holds(term(name)) && throw(ConfigError("split_explicit $id: frozen_first operator $name has held inputs"))
+    end
+    first = if isempty(first_names)
+        nothing
+    else
+        spec = Dict{String, Any}("leaf" => first_names, "alg" => "ForwardEuler", "dt" => "step")
+        build_leaf(spec, prob, "$id.frozen_first", pools; split = true)
+    end
     fast = LeafNode[]
     fast_dofs = Int[]
     fast_names = split_names(body, "fast")
@@ -169,11 +186,12 @@ function build_split(body, prob, id, pools)
     end
     reform_fast = [any(e -> !isempty(e.reform), entries) for entries in after]
     slow_writes = collect(split_dofs(slow, N))
+    first === nothing || append!(slow_writes, split_dofs(first, N))
     for (op, _) in scalar
         append!(slow_writes, writes(op, N))
     end
     slow_only = sort!(setdiff(slow_writes, fast_dofs))
-    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, maps, after, reform_fast, sort!(fast_dofs), slow_only)
+    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, first, maps, after, reform_fast, sort!(fast_dofs), slow_only)
 end
 
 function split_implicit_result!(label, step, y, dofs, a)
@@ -245,11 +263,20 @@ function _split_step(node, yn, p, t, Δ, macro_dt)
     for op in slow.ops.ops
         op isa FrozenTendency && (frozen .+= op.c)
     end
+    first = node.frozen_first
+    first_dofs = first === nothing ? Int[] : split_dofs(first, N)
+    first_tendency = zeros(length(first_dofs))
+    nf = 0
+    if first !== nothing
+        with_step_start(t) do
+            rhs!(with_background(first, yn).ops, first_tendency, yn[first_dofs], p, t)
+        end
+        nf += 1
+    end
     starts = split_start_samples(node, yn, p, t, Δ, macro_dt)
     carry = IdDict()
     predictor = yn
     r = zeros(N)
-    nf = 0
     for (k, (dk, count, τ, offset)) in enumerate(((Δ / 3, 1, Δ / 3, 0.0), (Δ / 2, ns ÷ 2, Δ / ns, Δ / 3), (Δ, ns, Δ / ns, Δ / 2)))
         tk = t + offset
         scalar = k == 3 && !isempty(node.scalar_last) ? node.scalar_last : node.scalar
@@ -267,6 +294,12 @@ function _split_step(node, yn, p, t, Δ, macro_dt)
         all(isfinite, rs) || throw(RunFailure("Unstable", "split_explicit $(node.id): nonfinite slow tendency at t = $tk"))
         fill!(r, 0)
         place!(r, sd, rs)
+        if k == 1
+            for (i, d) in enumerate(first_dofs)
+                r[d] += first_tendency[i]
+                isfinite(r[d]) || throw(RunFailure("Unstable", "split_explicit $(node.id): nonfinite frozen_first tendency at t = $t"))
+            end
+        end
         held = split_predictor_samples(node, predictor, p, tk, (t + τ) - t, macro_dt)
         lag = IdDict()
         y = copy(yn)
@@ -454,6 +487,7 @@ end
 
 function split_forcing_epochs(n)
     epochs = forcing_epochs(n.slow.ops)
+    n.frozen_first === nothing || append!(epochs, forcing_epochs(n.frozen_first.ops))
     for leaf in n.fast
         append!(epochs, forcing_epochs(leaf.ops))
     end
