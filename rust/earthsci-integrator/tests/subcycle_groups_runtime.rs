@@ -207,7 +207,10 @@ fn tolerance_without_group() {
     let counts = groups(&both);
     assert_eq!(counts.len(), 1);
     assert_eq!(counts[0].len(), 1);
-    assert!(counts[0][0] >= 2 && counts[0][0].is_multiple_of(2), "{counts:?}");
+    assert!(
+        counts[0][0] >= 2 && counts[0][0].is_multiple_of(2),
+        "{counts:?}"
+    );
     let x = last(&both, &spec, "Box.x");
     let z = last(&both, &spec, "Box.z");
     for (g, s) in [1.0, 40.0].into_iter().enumerate() {

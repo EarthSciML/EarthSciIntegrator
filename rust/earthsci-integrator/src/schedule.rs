@@ -3043,7 +3043,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
                 self.rest(&gr.child, after, &mut history.clone(), &mut y2, a, m)?;
+                let rm = self.tape_out.len();
                 let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
+                // The midpoint's leading records belong to the second half.
+                let rm1 = self.tape_out.len();
+                self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 let mut sum = 0.0;
                 for (&j, &at) in gr.err.iter().zip(&gr.abstol) {

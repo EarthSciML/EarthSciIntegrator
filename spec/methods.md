@@ -633,7 +633,7 @@ Let $S(y; a, b)$ be one substep of $C_\gamma$ from the state $y$ over $[a, b]$ (
 
 $$y_1 = S(y; a, b), \qquad y_2 = S\big(S(y; a, m); m, b\big), \qquad m = a + \tfrac{b - a}{2},$$
 
-with the leading nodes at $a$ run once for both (they see the same state at the same time); $S(y; a, m)$'s second half runs them again at $m$, as any substep does. Its error is $e = y_2 - y_1$ on the **error elements**: the group's elements of the states the child's leaves write, in ascending canonical order (a solve's unknowns and a map's targets are not among them; they follow from the leaf states at the next substep's start). With $u$ the state at $a$ and the subcycle's `tolerance`,
+with the leading nodes at $a$ run once for both (they see the same state at the same time); the second half runs them again at $m$, as any substep does, and their records carry that half's length $b - m$; the first leading records carry the accepted pair's $b - a$. Its error is $e = y_2 - y_1$ on the **error elements**: the group's elements of the states the child's leaves write, in ascending canonical order (a solve's unknowns and a map's targets are not among them; they follow from the leaf states at the next substep's start). With $u$ the state at $a$ and the subcycle's `tolerance`,
 
 $$\mathrm{sc}_j = \mathrm{abstol}_j + \mathrm{reltol}\cdot\max(|u_j|, |y_{2,j}|), \qquad E = \sqrt{\tfrac{1}{N}\textstyle\sum_j (e_j/\mathrm{sc}_j)^2},$$
 
