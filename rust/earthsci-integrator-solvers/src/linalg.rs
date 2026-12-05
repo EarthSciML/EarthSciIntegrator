@@ -508,7 +508,7 @@ impl ColumnLayout {
     }
     /// The storage offset of the entry at leaf indices `(row, col)`, or why
     /// it has none.
-    fn offset(&self, row: usize, col: usize) -> Result<usize, String> {
+    pub fn offset(&self, row: usize, col: usize) -> Result<usize, String> {
         let (pr, pc) = (self.place(row), self.place(col));
         match (pr, pc) {
             (Place::Decoupled(k), _) => {

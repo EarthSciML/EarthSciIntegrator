@@ -22,8 +22,9 @@ use crate::Scalar;
 /// The layout and Jacobian structure (§2) and the matrix storage `jac`
 /// accumulates into (§4) live in the solvers crate, beside the linear
 /// solvers that read them.
-use earthsci_integrator_solvers::linalg::ColumnVar;
+use earthsci_integrator_solvers::linalg::{ColumnLayout, ColumnVar};
 pub use earthsci_integrator_solvers::linalg::{MatrixStorage, Structure};
+use std::sync::Arc;
 
 /// What an operator's [`jac_over`](Operator::jac_over) keeps between calls
 /// for one leaf. The leaf owns it, one per operator, and passes the same
@@ -38,6 +39,9 @@ pub struct JacOverScratch<T> {
     /// An operator's entries at the leaf's rows and columns, as
     /// `(entry, leaf row, leaf column)`, for one that knows them (a plan's).
     pub points: Option<Vec<(usize, usize, usize)>>,
+    /// An operator's column storage offsets, for the layout they were
+    /// resolved against. Each pair is (operator entry, storage offset).
+    pub column_points: Option<(Arc<ColumnLayout>, Vec<(usize, usize)>)>,
 }
 
 /// Adds the entries of `m`, storage over the model state, at the rows and

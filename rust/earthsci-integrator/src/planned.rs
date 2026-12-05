@@ -231,6 +231,30 @@ impl<'a> PlanDocs<'a> {
     }
 }
 
+/// Where the Jacobian's band-field values are accumulated for this leaf.
+/// A column layout is immutable, so its offsets can be resolved once.
+enum JacScatter<'a, T> {
+    Column(&'a mut [T], &'a [(usize, usize)]),
+    Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
+}
+
+impl<T: Scalar> JacScatter<'_, T> {
+    fn add(&mut self, value: impl Fn(usize) -> T) {
+        match self {
+            Self::Column(data, points) => {
+                for &(k, offset) in points.iter() {
+                    data[offset] += value(k);
+                }
+            }
+            Self::Indexed(matrix, points) => {
+                for &(k, r, c) in points.iter() {
+                    matrix.add(r, c, value(k));
+                }
+            }
+        }
+    }
+}
+
 /// The switching documents of an operator (spec/methods.md §16.2), built.
 struct SwitchingPrograms {
     /// Its sites: plan-wide index, first slot (spec/methods.md §16.3) and
@@ -1473,28 +1497,47 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // block_diagonal leaf's points stay inside their cell (checked by
         // structure_over), so either storage takes every point. They depend
         // only on the leaf's DOFs, so they are found at the first call.
-        let at = scratch.points.get_or_insert_with(|| {
-            self.points
-                .iter()
-                .filter_map(|&(k, r, c)| {
-                    Some((
-                        k,
-                        dofs.binary_search(&r).ok()?,
-                        dofs.binary_search(&c).ok()?,
-                    ))
-                })
-                .collect()
-        });
-        let done = self.jac_doc(p).eval(u, p, t, |du| {
-            for &(k, a, b) in at.iter() {
-                out.add(a, b, T::from_f64(du[k]));
+        let points = || {
+            self.points.iter().filter_map(|&(k, r, c)| {
+                Some((
+                    k,
+                    dofs.binary_search(&r).ok()?,
+                    dofs.binary_search(&c).ok()?,
+                ))
+            })
+        };
+        let mut scatter = match out {
+            MatrixStorage::Banded { layout, data } => {
+                if !scratch
+                    .column_points
+                    .as_ref()
+                    .is_some_and(|(l, _)| Arc::ptr_eq(l, layout))
+                {
+                    let offsets = points()
+                        .map(|(k, r, c)| {
+                            (
+                                k,
+                                layout
+                                    .offset(r, c)
+                                    .unwrap_or_else(|e| panic!("column Jacobian: {e}")),
+                            )
+                        })
+                        .collect();
+                    scratch.column_points = Some((Arc::clone(layout), offsets));
+                }
+                JacScatter::Column(data, &scratch.column_points.as_ref().unwrap().1)
             }
-        });
+            _ => JacScatter::Indexed(
+                out,
+                scratch.points.get_or_insert_with(|| points().collect()),
+            ),
+        };
+        let done = self
+            .jac_doc(p)
+            .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
         if let Err(e) = done {
             self.record("Jacobian", e);
-            for &(_, a, b) in at.iter() {
-                out.add(a, b, T::from_f64(f64::NAN));
-            }
+            scatter.add(|_| T::from_f64(f64::NAN));
         }
     }
     fn ft(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
