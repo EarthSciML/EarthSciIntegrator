@@ -140,14 +140,15 @@ function frozen_refs(n::SNode)
         f isa AbstractString ? push!(refs, (String(f), jptr(at, i - 1))) :
             push!(refs, (String(f["every"]), jptr(at, i - 1, "every")))
     end
+    is_split(n) && append!(refs, split_refs(n, "frozen_first"))
     return refs
 end
 
 """
     frozen_only(root) -> Set{String}
 
-The operators the schedule runs only frozen (D145, D151): each is named by
-some node's `frozen` list and by no `leaf`, `coupled` or `solve` node. Such an
+The operators the schedule runs only frozen (D145, D151, D186): each is named
+by a `frozen` or `frozen_first` list and by no other advancing role. Such an
 operator's tendency is a constant of each step it is added to, so nothing
 reads its Jacobian.
 """
@@ -599,8 +600,14 @@ function check_schedule(ctx, root::SNode)
         for (o, at) in split_after_refs(n)
             is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "implicit_after operator $o is algebraic")
         end
+        for (o, at) in split_refs(n, "frozen_first")
+            is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "frozen_first operator $o is algebraic")
+        end
         check_split_roles(body, o -> ops[o].writes) do msg, keys...
             refuse("split_explicit_invalid", nptr(n, "split_explicit", keys...), msg)
+        end
+        for (o, at) in split_refs(n, "frozen_first")
+            haskey(ctx.held, o) && refuse("split_explicit_invalid", at, "frozen_first operator $o has held inputs in another node")
         end
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
@@ -1440,7 +1447,7 @@ end
 function resolve_split(ctx, n::SNode)
     body = n.spec["split_explicit"]
     out = Dict{String, Any}(body)
-    for part in SPLIT_OPERATOR_PARTS
+    for part in (SPLIT_OPERATOR_PARTS..., "frozen_first")
         haskey(body, part) && (out[part] = first.(split_refs(n, part)))
     end
     fb = split_fast_algorithm(body)
