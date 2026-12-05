@@ -41,7 +41,15 @@ pub struct JacOverScratch<T> {
     pub points: Option<Vec<(usize, usize, usize)>>,
     /// An operator's column storage offsets, for the layout they were
     /// resolved against. Each pair is (operator entry, storage offset).
-    pub column_points: Option<(Arc<ColumnLayout>, Vec<(usize, usize)>)>,
+    pub column_points: Option<ColumnPoints>,
+}
+
+/// A planned Jacobian's band-field indices paired with their offsets in an
+/// immutable column layout.
+#[derive(Debug)]
+pub struct ColumnPoints {
+    pub layout: Arc<ColumnLayout>,
+    pub offsets: Vec<(usize, usize)>,
 }
 
 /// Adds the entries of `m`, storage over the model state, at the rows and

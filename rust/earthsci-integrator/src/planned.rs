@@ -238,7 +238,43 @@ enum JacScatter<'a, T> {
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
 }
 
-impl<T: Scalar> JacScatter<'_, T> {
+impl<'a, T: Scalar> JacScatter<'a, T> {
+    fn new<P: Iterator<Item = (usize, usize, usize)>>(
+        out: &'a mut MatrixStorage<T>,
+        scratch: &'a mut JacOverScratch<T>,
+        points: impl FnOnce() -> P,
+    ) -> Self {
+        match out {
+            MatrixStorage::Banded { layout, data } => {
+                if !scratch
+                    .column_points
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.layout, layout))
+                {
+                    let offsets = points()
+                        .map(|(k, r, c)| {
+                            (
+                                k,
+                                layout
+                                    .offset(r, c)
+                                    .unwrap_or_else(|e| panic!("column Jacobian: {e}")),
+                            )
+                        })
+                        .collect();
+                    scratch.column_points = Some(crate::operator::ColumnPoints {
+                        layout: Arc::clone(layout),
+                        offsets,
+                    });
+                }
+                JacScatter::Column(data, &scratch.column_points.as_ref().unwrap().offsets)
+            }
+            _ => JacScatter::Indexed(
+                out,
+                scratch.points.get_or_insert_with(|| points().collect()),
+            ),
+        }
+    }
+
     fn add(&mut self, value: impl Fn(usize) -> T) {
         match self {
             Self::Column(data, points) => {
@@ -1506,32 +1542,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 ))
             })
         };
-        let mut scatter = match out {
-            MatrixStorage::Banded { layout, data } => {
-                if !scratch
-                    .column_points
-                    .as_ref()
-                    .is_some_and(|(l, _)| Arc::ptr_eq(l, layout))
-                {
-                    let offsets = points()
-                        .map(|(k, r, c)| {
-                            (
-                                k,
-                                layout
-                                    .offset(r, c)
-                                    .unwrap_or_else(|e| panic!("column Jacobian: {e}")),
-                            )
-                        })
-                        .collect();
-                    scratch.column_points = Some((Arc::clone(layout), offsets));
-                }
-                JacScatter::Column(data, &scratch.column_points.as_ref().unwrap().1)
-            }
-            _ => JacScatter::Indexed(
-                out,
-                scratch.points.get_or_insert_with(|| points().collect()),
-            ),
-        };
+        let mut scatter = JacScatter::new(out, scratch, points);
         let done = self
             .jac_doc(p)
             .eval(u, p, t, |du| scatter.add(|k| T::from_f64(du[k])));
@@ -4012,6 +4023,39 @@ fn build_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_scatter_reuses_only_the_same_layout() {
+        use earthsci_integrator_solvers::linalg::ColumnLayout;
+        use std::cell::Cell;
+        fn check<T: Scalar>() {
+            let points = [(2, 0, 0), (1, 1, 1), (2, 0, 0), (0, 2, 2), (1, 3, 3)];
+            let visits = Cell::new(0);
+            let mut scratch = JacOverScratch::default();
+            let mut run = |matrix: &mut MatrixStorage<T>| {
+                JacScatter::new(matrix, &mut scratch, || {
+                    visits.set(visits.get() + 1);
+                    points.into_iter()
+                })
+                .add(|i| T::from_f64([0.25, -2.0, 3.5][i]));
+                for i in 0..4 {
+                    assert_eq!(matrix.get(i, i), T::from_f64([7., -2., 0.25, -2.][i]));
+                }
+            };
+            let first = Arc::new(ColumnLayout::uniform(2, 1, 2, 2, 1, 1));
+            run(&mut MatrixStorage::banded(first.clone()));
+            run(&mut MatrixStorage::banded(first));
+            assert_eq!(visits.get(), 1);
+            let other = Arc::new(ColumnLayout::uniform(2, 1, 2, 1, 0, 0));
+            run(&mut MatrixStorage::banded(other));
+            assert_eq!(visits.get(), 2);
+            run(&mut MatrixStorage::zeros(Structure::Dense, 4));
+            run(&mut MatrixStorage::zeros(Structure::Dense, 4));
+            assert_eq!(visits.get(), 3);
+        }
+        check::<f32>();
+        check::<f64>();
+    }
 
     #[test]
     fn schedule_operators_in_tree_order() {
