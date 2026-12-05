@@ -15,6 +15,37 @@ enum Blocks {
     Reduced(usize, Arc<BlockReduction>),
 }
 
+/// Source and destination runs for one fixed contributor to a reduced Jacobian.
+/// The contributor must use the same points, in the same order, on every call.
+#[derive(Debug, Default)]
+pub struct ReducedScatter {
+    layout: Option<(usize, Arc<BlockReduction>)>,
+    runs: Option<Vec<ScatterRun>>,
+}
+
+#[derive(Debug)]
+struct ScatterRun {
+    source: usize,
+    target: usize,
+    len: usize,
+}
+
+/// Access to a matrix using a validated, ordered set of scatter runs.
+pub struct PreparedScatter<'a, T> {
+    runs: &'a [ScatterRun],
+    data: &'a mut [T],
+}
+
+impl<T> PreparedScatter<'_, T> {
+    /// Visits each contiguous destination in contribution order with its starting
+    /// source index. Repeated contributions to a slot are visited separately.
+    pub fn for_each_run(&mut self, mut apply: impl FnMut(usize, &mut [T])) {
+        for run in self.runs {
+            apply(run.source, &mut self.data[run.target..run.target + run.len]);
+        }
+    }
+}
+
 /// Sparse storage for independent blocks, assembled by column or in slots
 /// from a certified pattern shared by all lanes.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +91,57 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             Blocks::Reduced(ncells, pattern) => Some((*ncells, pattern, self.implicit_zero)),
             _ => None,
         }
+    }
+
+    /// Resolve a fixed contributor's (source, row, column) points into runs
+    /// over a certified reduction. A different lane count or reduction rebuilds
+    /// the offsets. Uncertified layouts or points outside their pattern use the
+    /// caller's indexed assembly, which preserves value-dependent zero checks.
+    pub fn prepare_scatter<'a, I>(
+        &'a mut self,
+        cache: &'a mut ReducedScatter,
+        points: impl FnOnce() -> I,
+    ) -> Option<PreparedScatter<'a, T>>
+    where
+        I: Iterator<Item = (usize, usize, usize)>,
+    {
+        let (ncells, pattern, _) = self.reduction()?;
+        if !cache
+            .layout
+            .as_ref()
+            .is_some_and(|(n, p)| *n == ncells && Arc::ptr_eq(p, pattern))
+        {
+            let mut runs: Vec<ScatterRun> = Vec::new();
+            let covered = points().all(|(source, row, col)| {
+                if ncells == 0 || row % ncells != col % ncells {
+                    return false;
+                }
+                let Some(slot) = pattern.entry_slot(row / ncells, col / ncells) else {
+                    return false;
+                };
+                let target = slot * ncells + row % ncells;
+                if let Some(last) = runs.last_mut() {
+                    if source.checked_sub(last.source) == Some(last.len)
+                        && target.checked_sub(last.target) == Some(last.len)
+                    {
+                        last.len += 1;
+                        return true;
+                    }
+                }
+                runs.push(ScatterRun {
+                    source,
+                    target,
+                    len: 1,
+                });
+                true
+            });
+            cache.layout = Some((ncells, Arc::clone(pattern)));
+            cache.runs = covered.then_some(runs);
+        }
+        Some(PreparedScatter {
+            runs: cache.runs.as_deref()?,
+            data: &mut self.data,
+        })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -434,6 +516,94 @@ impl<T: Scalar> SparseBlockLu<T> {
 mod tests {
     use super::*;
     use crate::linalg::{LinearSolver, MatrixStorage, Structure};
+
+    #[test]
+    fn reduced_scatter_retains_addition_order_and_rebinds_layout() {
+        fn check<T: Scalar>() {
+            // Three adjacent lanes, then a duplicate and a discontinuous source.
+            let points = [
+                (1, 0, 0),
+                (2, 1, 1),
+                (3, 2, 2),
+                (5, 0, 0),
+                (0, 0, 0),
+                (6, 3, 0),
+            ];
+            let mut cache = ReducedScatter::default();
+            let pattern = Arc::new(BlockReduction::from_pattern(3, [(1, 0), (2, 0)]).unwrap());
+            for (lanes, layout) in [
+                (3, Arc::clone(&pattern)), // fresh
+                (3, Arc::clone(&pattern)), // same layout on a different matrix
+                (1, Arc::clone(&pattern)), // different lane count; row 3 is outside
+                (
+                    3,
+                    Arc::new(BlockReduction::from_pattern(3, [(1, 0), (0, 1)]).unwrap()),
+                ),
+            ] {
+                let mut expected = SparseBlockMatrix::<T>::reduced(lanes, Arc::clone(&layout));
+                let mut actual = expected.clone();
+                let build = cache
+                    .layout
+                    .as_ref()
+                    .is_none_or(|(n, p)| *n != lanes || !Arc::ptr_eq(&layout, p));
+                let mut called = false;
+                let prepared = actual.prepare_scatter(&mut cache, || {
+                    called = true;
+                    points.into_iter()
+                });
+                assert_eq!(called, build);
+                if lanes == 1 {
+                    assert!(prepared.is_none());
+                    assert!(actual
+                        .prepare_scatter(&mut cache, || unreachable_points())
+                        .is_none());
+                    continue;
+                }
+                let mut prepared = prepared.unwrap();
+                let v = [3.0, 1e30, -0.0, 0.5, 0.0, -1e30, 9.0];
+                let mut lengths = Vec::new();
+                prepared.for_each_run(|src, dst| {
+                    lengths.push(dst.len());
+                    for (d, &x) in dst.iter_mut().zip(&v[src..]) {
+                        *d += T::from_f64(x);
+                    }
+                });
+                assert_eq!(lengths, [3, 1, 1, 1]);
+                for (k, r, c) in points {
+                    expected.add(r, c, T::from_f64(v[k]));
+                }
+                for (&a, &b) in actual.data.iter().zip(&expected.data) {
+                    assert_eq!(a.to_f64().to_bits(), b.to_f64().to_bits());
+                }
+                assert_eq!(actual.get(0, 0).to_f64(), 3.0);
+            }
+        }
+        fn unreachable_points() -> std::iter::Empty<(usize, usize, usize)> {
+            panic!("the same layout must reuse its offsets or indexed fallback");
+        }
+        check::<f32>();
+        check::<f64>();
+    }
+
+    #[test]
+    fn unsupported_sparse_scatter_keeps_indexed_validation() {
+        let pattern = Arc::new(BlockReduction::from_pattern(3, [(1, 0)]).unwrap());
+        for point in [(0, 1, 0), (0, 0, 4), (0, 8, 8)] {
+            let mut cache = ReducedScatter::default();
+            let mut m = SparseBlockMatrix::<f64>::reduced(2, Arc::clone(&pattern));
+            assert!(m
+                .prepare_scatter(&mut cache, || std::iter::once(point))
+                .is_none());
+        }
+        let mut cache = ReducedScatter::default();
+        let mut uncertified = SparseBlockMatrix::<f32>::uniform(2, 6);
+        assert!(uncertified
+            .prepare_scatter(&mut cache, || panic_points())
+            .is_none());
+        fn panic_points() -> std::iter::Empty<(usize, usize, usize)> {
+            panic!("no fixed layout")
+        }
+    }
 
     #[test]
     fn subnormal_pivot_keeps_elimination_finite() {

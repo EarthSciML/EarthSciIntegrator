@@ -17,7 +17,7 @@ use earthsci_integrator_solvers::implicit::{
 };
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{
-    CellBlockLayout, ColumnLayout, LinearSolver, LinsolveKind,
+    CellBlockLayout, ColumnLayout, LinearSolver, LinsolveKind, ReducedScatter,
 };
 use earthsci_integrator_solvers::norm::{error_norm, Tolerances};
 use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rosenbrock};
@@ -1818,6 +1818,7 @@ pub struct BoundWork<T> {
 struct OperatorJacWork<T> {
     indexed: JacOverScratch<T>,
     column: Option<ColumnPoints>,
+    reduced: ReducedScatter,
 }
 
 impl<T: Scalar> BoundWork<T> {
@@ -2055,7 +2056,12 @@ impl<T: Scalar> Bound<'_, T> {
         out.clear();
         let leaf = self.leaf;
         let partial = leaf.is_partial();
-        if !partial && !matches!(out, MatrixStorage::Banded { .. }) {
+        if !partial
+            && !matches!(
+                out,
+                MatrixStorage::Banded { .. } | MatrixStorage::SparseBlock(_)
+            )
+        {
             for op in leaf.part_ops(part) {
                 op.jac(out, u, p, t);
             }
@@ -2074,13 +2080,21 @@ impl<T: Scalar> Bound<'_, T> {
             if !leaf.in_part(k, part) {
                 continue;
             }
-            if let MatrixStorage::Banded { layout, data } = out {
-                if let Some(planned) = op
-                    .as_any()
-                    .and_then(|op| op.downcast_ref::<PlannedOperator>())
-                {
-                    planned.jac_column((layout, data), dofs, model_u, p, t, &mut sc.column);
-                    continue;
+            if let Some(planned) = op
+                .as_any()
+                .and_then(|op| op.downcast_ref::<PlannedOperator>())
+            {
+                match out {
+                    MatrixStorage::Banded { layout, data } => {
+                        planned.jac_column((layout, data), dofs, model_u, p, t, &mut sc.column);
+                        continue;
+                    }
+                    MatrixStorage::SparseBlock(matrix) => {
+                        if planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced) {
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(dofs) = dofs {

@@ -41,7 +41,7 @@
 
 use crate::reduction::{AcceptedReduction, BlockReduction};
 use crate::scalar::Scalar;
-pub use crate::sparse_block::{SparseBlockLu, SparseBlockMatrix};
+pub use crate::sparse_block::{PreparedScatter, ReducedScatter, SparseBlockLu, SparseBlockMatrix};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
