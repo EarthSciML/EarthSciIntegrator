@@ -390,6 +390,7 @@
             "scalar": {"$ref": "#/$defs/operatorRefs"},
             "scalar_last": {"$ref": "#/$defs/operatorRefs"},
             "finish_last": {"$ref": "#/$defs/operatorRefs"},
+            "stage_map": {"$ref": "#/$defs/operatorRefs"},
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -442,6 +443,12 @@
             },
             "finish_bind_dt": {
               "description": "Operator-specific finish_last bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "stage_map_bind_dt": {
+              "description": "Map-specific stage_map bindings written by the planner (D184).",
               "type": "object",
               "propertyNames": {"$ref": "#/$defs/operatorName"},
               "additionalProperties": {"$ref": "#/$defs/bindDt"}

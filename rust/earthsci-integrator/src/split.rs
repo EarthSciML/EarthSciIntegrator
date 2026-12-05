@@ -44,16 +44,24 @@
 //! stage's substeps, to fast states too: WRF's `small_step_finish` takes the
 //! previous step's diabatic heating back out of θ there, with the column
 //! mass of the last stage's start.
+//!
+//! The `stage_map` maps (D184) are applied, in order, to every stage's
+//! result, after its scalar update and finishing operators, at the stage's
+//! end time `t^n + Δ_k`: WRF's `bound_tke` clips the TKE into
+//! `[0, tke_upper_bound]` after every `rk_update_scalar`, so the next
+//! stage's tendencies read the clipped predictor.
 
 use crate::forcing::{
     AverageScope, CarryScope, StageHoldScope, StartScope, StepHolds, StepScope, StepSpan,
 };
 use crate::leaf::{BindKind, HeldFrozen, LeafCall, LeafSpec};
+use crate::operator::MapOperator;
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A built `split_explicit` node.
 pub struct SplitSpec<T: Scalar> {
@@ -79,6 +87,10 @@ pub struct SplitSpec<T: Scalar> {
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// Parameter bindings for each finishing operator.
     pub finish_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
+    /// The maps applied, in order, to each stage's result after its scalar
+    /// update and finishing operators (D184), as WRF's `bound_tke` clips
+    /// the TKE after every `rk_update_scalar`.
+    pub stage_maps: Vec<StageMap<T>>,
     /// The model DOFs that the slow, frozen or scalar operators write and
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
@@ -87,6 +99,14 @@ pub struct SplitSpec<T: Scalar> {
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D176).
     pub holds_any: bool,
+}
+
+/// A map applied to each stage's result (D184).
+pub struct StageMap<T: Scalar> {
+    pub op: Arc<dyn MapOperator<T>>,
+    /// Its `bind_dt`: parameter index and kind, set to the stage's `Δ_k`
+    /// (`leaf`, `node`) or to the macro step (`macro`).
+    pub binds: Vec<(usize, BindKind)>,
 }
 
 /// What a step needs from the executing schedule.
@@ -412,6 +432,34 @@ impl<T: Scalar> SplitSpec<T> {
                         }
                     }
                 }
+            }
+            // D184: the stage maps, in order, on the stage's result.
+            for sm in &self.stage_maps {
+                let p: Cow<'_, [f64]> = if sm.binds.is_empty() {
+                    Cow::Borrowed(cx.p)
+                } else {
+                    let mut q = cx.p.to_vec();
+                    for &(i, kind) in &sm.binds {
+                        q[i] = match kind {
+                            BindKind::Leaf | BindKind::Node => dk,
+                            BindKind::Macro => cx.macro_dt,
+                        };
+                    }
+                    Cow::Owned(q)
+                };
+                let mut out = y.clone();
+                let mut mask = Vec::new();
+                sm.op.apply(&mut out, &y, &p, t0 + dk, dk, &mut mask);
+                for j in sm.op.writes() {
+                    if !out[j].is_finite() {
+                        return Err(Error::Run(format!(
+                            "split_explicit {}: nonfinite state at DOF {j} after stage map {} in the stage from t = {tk}",
+                            self.id,
+                            sm.op.name()
+                        )));
+                    }
+                }
+                y = out;
             }
             ystar = y;
         }
