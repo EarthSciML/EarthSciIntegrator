@@ -832,6 +832,7 @@ fn plan_read(
             interval,
             blocks: &blocks,
             maps: &maps,
+            held: &held,
         },
     )?;
     // §5.9: each solving node's pairing, in tree order, then each algebraic

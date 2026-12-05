@@ -78,7 +78,7 @@ EarthSciASTDiff refusal is `band_model_failed` at `/model`, naming `what`.
 """
 function document_bands(flat::EarthSciAST.FlattenedSystem, what::AbstractString; coefficients::Bool = true)
     try
-        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(flat); wrt = :states, coefficients)
+        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(diff_flat(flat)); wrt = :states, coefficients)
     catch e
         e isa PlannerRefusal && rethrow()
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate $what: " * sprint(showerror, e))
@@ -496,7 +496,7 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     end
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
-        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(d.flat),
+        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(diff_flat(d.flat)),
         nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a
@@ -550,7 +550,7 @@ end
 
 """The held states of operator `op`'s documents (§5.4.1), each with its extents, in order: the `probes` its builds keep the slots of."""
 held_probes(ctx, op::PlanOperator) = Pair{String, Vector{Int}}[
-    o => Int[ctx.model.sizes[X] for X in get(ctx.model.shapes, o, String[])] for o in get(ctx.held, op.name, String[])
+    o => Int[ctx.model.sizes[X] for X in observed_shape(ctx.model, o)] for o in get(ctx.held, op.name, String[])
 ]
 
 """
