@@ -127,7 +127,9 @@ impl PlanFiles<'_> {
 /// is what EarthSciAST builds the document's program from and what every
 /// other reader of the document reads (its index sets, its switching
 /// surfaces, an algebraic operator's bounds and blocks). EarthSciAST reads a
-/// parse exactly as it reads the file's text (numbers round-trip).
+/// parse exactly as it reads the file's text (numbers round-trip). A parse
+/// is kept only while a reader after the build still needs it ([`Self::doc`],
+/// [`Self::forget`]).
 struct PlanDocs<'a> {
     src: PlanFiles<'a>,
     parsed: RefCell<HashMap<String, Arc<Value>>>,
@@ -141,13 +143,28 @@ impl<'a> PlanDocs<'a> {
         }
     }
 
-    /// The derived document at `rel`, parsed. One held in memory that refers
-    /// to another file is refused: from memory there is no directory to
-    /// read it from (D149).
+    /// The derived document at `rel`, parsed, and kept until
+    /// [`Self::forget`].
     fn doc(&self, rel: &str) -> Result<Arc<Value>, String> {
         if let Some(d) = self.parsed.borrow().get(rel) {
             return Ok(d.clone());
         }
+        let doc = self.parse(rel)?;
+        self.parsed
+            .borrow_mut()
+            .insert(rel.to_string(), doc.clone());
+        Ok(doc)
+    }
+
+    /// Drops the parse of the document at `rel`: no reader needs it again.
+    fn forget(&self, rel: &str) {
+        self.parsed.borrow_mut().remove(rel);
+    }
+
+    /// The derived document at `rel`, read and parsed. One held in memory
+    /// that refers to another file is refused: from memory there is no
+    /// directory to read it from (D149).
+    fn parse(&self, rel: &str) -> Result<Arc<Value>, String> {
         let doc: Value =
             serde_json::from_str(&self.src.read(rel)?).map_err(|e| format!("{rel}: {e}"))?;
         if matches!(self.src, PlanFiles::Memory(..)) {
@@ -157,20 +174,21 @@ impl<'a> PlanDocs<'a> {
                 ));
             }
         }
-        let doc = Arc::new(doc);
-        self.parsed
-            .borrow_mut()
-            .insert(rel.to_string(), doc.clone());
-        Ok(doc)
+        Ok(Arc::new(doc))
     }
 
-    /// [`build_input`] of the derived document at `rel`, from its parse.
+    /// [`build_input`] of the derived document at `rel`, from its kept
+    /// parse, or from a parse made for the build alone.
     fn build_program(
         &self,
         rel: &str,
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
-        let doc = self.doc(rel)?;
+        let kept = self.parsed.borrow().get(rel).cloned();
+        let doc = match kept {
+            Some(d) => d,
+            None => self.parse(rel)?,
+        };
         self.build_json(&doc, rel, tspan)
     }
 
@@ -1692,6 +1710,9 @@ fn load_plan_from<T: Scalar>(
         jac_prog: Option<RhsProgram>,
         time_path: Option<String>,
         time_prog: Option<RhsProgram>,
+        /// The switching surfaces of a term operator's right-hand-side
+        /// document (spec/methods.md §16.1).
+        sites: Vec<crate::switching::Site>,
     }
     let mut built = Vec::new();
     let mut slots: BTreeMap<String, earthsci_ast::ForcingSlot> = BTreeMap::new();
@@ -1748,6 +1769,23 @@ fn load_plan_from<T: Scalar>(
         let time_path = docs
             .get(&(name.clone(), "time_derivative".to_string()))
             .cloned();
+        // The right-hand-side document is read again below (its index sets,
+        // its switching surfaces, an algebraic operator's bounds and blocks);
+        // the Jacobian and time-derivative documents of one with switching
+        // surfaces are rewritten with them (spec/methods.md §16.2).
+        let rhs_doc = files
+            .doc(&rhs_path)
+            .map_err(|e| refuse(name, &rhs_path, e))?;
+        let sites = if first == "rhs" {
+            crate::switching::discover(&rhs_doc)
+        } else {
+            Vec::new()
+        };
+        if !sites.is_empty() && !entry["held"].is_array() {
+            for p in [&jac_path, &time_path].into_iter().flatten() {
+                files.doc(p).map_err(|e| refuse(name, p, e))?;
+            }
+        }
         let time_prog = match &time_path {
             Some(tp) => Some(
                 files
@@ -1794,11 +1832,7 @@ fn load_plan_from<T: Scalar>(
         }
         // §8.4.1: a slot names a data-fed parameter of the plan, with its
         // shape.
-        let sizes = index_set_sizes(
-            &*files
-                .doc(&rhs_path)
-                .map_err(|e| refuse(name, &rhs_path, e))?,
-        );
+        let sizes = index_set_sizes(&rhs_doc);
         let mut progs = vec![(&rhs_prog, &rhs_path)];
         if let (Some(jp), Some(path)) = (&jac_prog, &jac_path) {
             progs.push((jp, path));
@@ -1859,6 +1893,9 @@ fn load_plan_from<T: Scalar>(
             }
             Some(_) => {}
         }
+        if sites.is_empty() && first == "rhs" {
+            files.forget(&rhs_path);
+        }
         built.push(Built {
             name: name.clone(),
             rhs_path,
@@ -1867,6 +1904,7 @@ fn load_plan_from<T: Scalar>(
             jac_prog,
             time_path,
             time_prog,
+            sites,
         });
     }
     let mut limit_programs = BTreeMap::new();
@@ -1874,15 +1912,18 @@ fn load_plan_from<T: Scalar>(
         if kind != "limit" {
             continue;
         }
+        // Its index sets are read when it reads data.
+        let doc = files.doc(path).map_err(|e| refuse(name, path, e))?;
         let (_, prog) = files
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
+        files.forget(path);
         if prog
             .forcing_slots()
             .iter()
             .any(|slot| slot.kind != SlotKind::ArrayParameter)
         {
-            let sizes = index_set_sizes(&*files.doc(path).map_err(|e| refuse(name, path, e))?);
+            let sizes = index_set_sizes(&doc);
             register_forcing_slots(&prog, &sizes, &forcing, &mut slots)
                 .map_err(|e| refuse(name, path, e))?;
         }
@@ -2069,6 +2110,7 @@ fn load_plan_from<T: Scalar>(
         }
         info.blocks = solve_blocks(&b.name, entry, &m.dofs, &doc, &info.names)
             .map_err(|e| refuse(&b.name, &b.rhs_path, format!("its block structure: {e}")))?;
+        files.forget(&b.rhs_path);
         info.doc = Some(doc);
         algebraic.insert(b.name.clone(), info);
     }
@@ -2085,19 +2127,20 @@ fn load_plan_from<T: Scalar>(
         if plan["operators"][&b.name]["kind"].as_str() != Some("rhs") {
             continue;
         }
-        let read = |path: &str| files.doc(path).map_err(|e| refuse(&b.name, path, e));
-        let doc = read(&b.rhs_path)?;
-        let found = crate::switching::discover(&doc);
-        if found.is_empty() {
+        if b.sites.is_empty() {
             continue;
         }
+        let found = b.sites.clone();
         // An operator with held inputs (spec/plan.md §5.4.1) has no
         // switching documents: an adaptive leaf that advances it is refused
         // when it is built (`unlocated_switching`).
         if plan["operators"][&b.name]["held"].is_array() {
             unlocated.insert(b.name.clone());
+            files.forget(&b.rhs_path);
             continue;
         }
+        let read = |path: &str| files.doc(path).map_err(|e| refuse(&b.name, path, e));
+        let doc = read(&b.rhs_path)?;
         let mut mine: Vec<(usize, crate::switching::Site)> = Vec::new();
         for s in found {
             let k = match site_index.find(&s, |k| k) {
@@ -2138,6 +2181,12 @@ fn load_plan_from<T: Scalar>(
             Some(tp) => shifted(&*read(tp)?, tp)?,
             None => None,
         };
+        for p in [Some(&b.rhs_path), b.jac_path.as_ref(), b.time_path.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            files.forget(p);
+        }
         switch_progs.insert(
             b.name.clone(),
             SwitchingPrograms {
