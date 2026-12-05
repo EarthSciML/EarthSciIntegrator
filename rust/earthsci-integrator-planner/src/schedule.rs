@@ -736,8 +736,39 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
     frozen.difference(&advanced).cloned().collect()
 }
 
-/// The operator names a node's `frozen` list holds, with their pointers.
+/// The operator names a `split_explicit` node's `frozen_first` list holds
+/// (D186), with their pointers, in written order.
+pub fn frozen_first_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "frozen_first");
+    match b.get("frozen_first") {
+        Some(Value::String(s)) => out.push((s.clone(), at)),
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                if let Some(s) = e.as_str() {
+                    out.push((s.to_string(), ptr(&at, i)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers,
+/// and for a `split_explicit` node then its `frozen_first` ones (D186),
+/// which are frozen operators too (rules 3 and 5, D151).
 pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = plain_frozen_ops(n);
+    out.extend(frozen_first_ops(n));
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers.
+fn plain_frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // A split_explicit node's frozen list is inside its body (D175).
     let (list, base) = match (&n.kind, n.value.get("split_explicit")) {
@@ -857,7 +888,42 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| in_part(p, &scalar_ptr) || in_part(p, &last_ptr))
         .map(|(o, _)| o.as_str())
         .collect();
-    let frozen: BTreeSet<String> = frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    let frozen: BTreeSet<String> = plain_frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    // D186: a first-stage frozen operator is none of the node's other parts
+    // (the schema's unique items list it once): it is added to the first stage's slow tendency
+    // only (WRF's relax_bdy_dry on mu_tend, rk_step == 1).
+    let finishing: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| in_part(p, &finish_ptr))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    for (o, p) in frozen_first_ops(n) {
+        if cx.ops.get(&o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                p,
+                format!("frozen_first operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o.as_str()) {
+            "slow"
+        } else if fast.contains(o.as_str()) {
+            "fast"
+        } else if scalars.contains(o.as_str()) {
+            "scalar"
+        } else if finishing.contains(o.as_str()) {
+            "finish_last"
+        } else if frozen.contains(&o) {
+            "frozen"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            p,
+            format!("{o} is both frozen_first and {other} (spec/run-config.md §4.11)"),
+        ));
+    }
     for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
         if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
             return Err(refuse(
@@ -2115,6 +2181,14 @@ pub fn write(
                     "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
                 }}),
             );
+            // D186: the first stage's frozen operators, as a list.
+            let first = frozen_first_ops(n);
+            if !first.is_empty() {
+                body.insert(
+                    "frozen_first".into(),
+                    Value::Array(first.into_iter().map(|(o, _)| json!(o)).collect()),
+                );
+            }
             if let Some(Value::Array(frozen)) = b.get("frozen") {
                 let mut list = Vec::new();
                 for (i, f) in frozen.iter().enumerate() {

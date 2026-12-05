@@ -1517,7 +1517,9 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     // And the maps applied to each of its stages (D184).
                     "map" | "stage_map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
-                    "frozen" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt"
+                    // A split_explicit node's first-stage frozen operators
+                    // (D186) are frozen ones, added below.
+                    "frozen" | "frozen_first" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt"
                     | "stage_map_bind_dt" => continue,
                     _ => None,
                 };
@@ -1535,6 +1537,12 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
             for e in node["frozen"].as_array().into_iter().flatten() {
                 let name = e.as_str().or_else(|| e["every"].as_str());
                 if let Some(name) = name {
+                    add_operator(out, name, Role::Frozen);
+                }
+            }
+            // A split_explicit node's first-stage frozen operators (D186).
+            for e in node["frozen_first"].as_array().into_iter().flatten() {
+                if let Some(name) = e.as_str() {
                     add_operator(out, name, Role::Frozen);
                 }
             }

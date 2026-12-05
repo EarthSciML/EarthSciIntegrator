@@ -292,6 +292,9 @@ pub struct SplitExplicitNode {
     /// The map operators applied to each stage's result, in order, after
     /// its scalar update and finishing operators (D184).
     pub stage_map: Vec<String>,
+    /// The operators evaluated once at the step's start state and added to
+    /// the first stage's slow tendency only (D186).
+    pub frozen_first: Vec<String>,
     /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
     /// The individual bindings from the planned scalar operators.
@@ -361,6 +364,10 @@ struct SplitBody {
     /// The map operators applied to each stage's result (D184).
     #[serde(default)]
     stage_map: Option<OperatorRefs>,
+    /// The operators frozen at the step's start state and added to the
+    /// first stage only (D186).
+    #[serde(default)]
+    frozen_first: Option<OperatorRefs>,
     /// Default scalar bindings.
     #[serde(default)]
     bind_dt: Option<BTreeMap<String, String>>,
@@ -604,6 +611,7 @@ impl Node {
                     step_start: b.step_start,
                     finish_last: b.finish_last.map(|s| s.names()).unwrap_or_default(),
                     stage_map: b.stage_map.map(|s| s.names()).unwrap_or_default(),
+                    frozen_first: b.frozen_first.map(|s| s.names()).unwrap_or_default(),
                     bind_dt: b.bind_dt,
                     scalar_bind_dt: b.scalar_bind_dt,
                     finish_bind_dt: b.finish_bind_dt,
