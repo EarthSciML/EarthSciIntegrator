@@ -15,7 +15,7 @@ mod common;
 use common::{band_values_file, compare_band_values, conformance, HandBands};
 use earthsci_integrator_planner::astdiff::{AstDiffBands, FlatView};
 use earthsci_integrator_planner::numeric::{self, Dofs};
-use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned};
+use earthsci_integrator_planner::{jcs, plan, validation, Options, PlanError, Planned};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -116,6 +116,7 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "together"),
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
+    ("held_lifted_observed", "split"),
     ("toy_column_staggered", "linearized"),
     ("cell_block_leaf", "linearized"),
     ("cell_block_leaf", "linearized_dense"),
@@ -211,6 +212,103 @@ fn planned(fixture: &str, case: &str) -> Planned {
         &AstDiffBands,
     )
     .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+}
+
+fn plan_observed_shape_variant(
+    fixture: &str,
+    case: &str,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> Result<Planned, PlanError> {
+    let config_path = run_config(fixture, case);
+    let read = |path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut config = read(config_path.clone());
+    let mut model = read(
+        config_path
+            .parent()
+            .unwrap()
+            .join(config["model"].as_str().unwrap()),
+    );
+    edit(&mut model, &mut config);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("observed_shape_variants")
+        .join(fixture);
+    std::fs::create_dir_all(&dir).unwrap();
+    config["model"] = json!("model.esm");
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let path = dir.join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    plan(&path, &Options::default(), &AstDiffBands)
+}
+
+#[test]
+fn held_and_mapped_broadcast_observed_uses_named_axes() {
+    let p = plan_observed_shape_variant("held_lifted_observed", "split", |model, config| {
+        let eq = model["models"]["Mtc"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|eq| eq["lhs"] == "kg")
+            .unwrap();
+        eq["rhs"]["op"] = json!("broadcast");
+        eq["rhs"]["fn"] = json!("*");
+        config["operators"]["map_kg"] = json!({"map": {"Host.a": "Mtc.kg"}});
+        config["schedule"]["sequence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"map": "map_kg"}));
+    })
+    .unwrap();
+    let files = p.files().unwrap();
+    let read = |path| serde_json::from_slice::<Value>(&files[path]).unwrap();
+    let rhs = read("derived/transfer.rhs.esm");
+    let held = read("derived/transfer.held.esm");
+    let mapped = read("derived/map_kg.map.esm");
+    assert_eq!(
+        rhs["models"]["Mtc"]["variables"]["kg"]["shape"],
+        json!(["x", "y"])
+    );
+    for doc in [held, mapped] {
+        assert_eq!(
+            doc["models"]["FrozenEval"]["variables"]["frozen_1"]["shape"],
+            json!(["x", "y"])
+        );
+    }
+}
+
+#[test]
+fn l1_by_uses_inferred_axes_of_the_frozen_observed() {
+    let p = plan_observed_shape_variant("toy_picard_roots", "l1_by_face", |model, _| {
+        model["models"]["Picard"]["variables"]["nu"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shape");
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["method"]["converged"]["norm"],
+        json!({"l1_by": "face", "stride": 2, "count": 2})
+    );
+}
+
+#[test]
+fn relax_rejects_an_inferred_shape_that_differs_from_the_unknown() {
+    let result = plan_observed_shape_variant("box_relax_group", "grouped", |model, config| {
+        let salt = &mut model["models"]["Salt"];
+        salt["variables"]["cell_measure"] = json!({"type": "unknown"});
+        salt["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": "cell_measure",
+            "rhs": {
+                "op": "faq", "args": [], "output_idx": ["i"],
+                "ranges": {"i": {"from": "cell"}}, "expr": 1.0
+            }
+        }));
+        config["schedule"]["method"]["relax"]["measure"]["Salt.E"] = json!("Salt.cell_measure");
+    });
+    let Err(PlanError::Refused(refusal)) = result else {
+        panic!("expected a shape refusal");
+    };
+    assert_eq!(refusal.code, "solve_relax_invalid");
+    assert_eq!(refusal.pointer, "/schedule/method/relax/measure/Salt.E");
 }
 
 fn canon(v: &Value) -> String {
@@ -886,7 +984,8 @@ fn hand_bands_agree() {
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179).
+    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179),
+    // and none for `held_lifted_observed`'s sum over sections (D187).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -897,6 +996,7 @@ fn hand_bands_agree() {
                 | "toy_column_staggered"
                 | "cell_block_leaf"
                 | "cell_block_wide"
+                | "held_lifted_observed"
         )
     }) {
         let ours = planned(fixture, case);

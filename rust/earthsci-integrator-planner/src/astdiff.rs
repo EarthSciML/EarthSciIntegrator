@@ -14,6 +14,69 @@ use earthsci_astdiff::{Band, BandError, JacEntry, RIdx, StructureEntry, SysView,
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
+
+/// EarthSciASTDiff's view for shape inference, bands, and derivative documents.
+/// Spell `broadcast` as its equivalent scalar operator (esm-spec §4.3.4) in
+/// this view, since EarthSciASTDiff treats the explicit spelling as opaque.
+pub(crate) fn sysview(flat: &FlattenedSystem) -> Result<SysView<'_>, BandError> {
+    let mut view = earthsci_astdiff::sysview_flat(flat)?;
+    let mut memo = HashMap::new();
+    let changes: Vec<_> = view
+        .equations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, eq)| {
+            let lhs = lower_broadcast(&eq.lhs, &mut memo);
+            let rhs = lower_broadcast(&eq.rhs, &mut memo);
+            (lhs.is_some() || rhs.is_some()).then_some((i, lhs, rhs))
+        })
+        .collect();
+    if !changes.is_empty() {
+        let equations = view.equations.to_mut();
+        for (i, lhs, rhs) in changes {
+            if let Some(lhs) = lhs {
+                equations[i].lhs = lhs;
+            }
+            if let Some(rhs) = rhs {
+                equations[i].rhs = rhs;
+            }
+        }
+    }
+    Ok(view)
+}
+
+/// Return a rewritten expression only when it changes, retaining shared subtrees.
+fn lower_broadcast(
+    expr: &Expr,
+    memo: &mut HashMap<*const ExpressionNode, Option<Expr>>,
+) -> Option<Expr> {
+    let Expr::Operator(node) = expr else {
+        return None;
+    };
+    let key = Arc::as_ptr(node);
+    if let Some(result) = memo.get(&key) {
+        return result.clone();
+    }
+    let operator = node
+        .broadcast_fn
+        .as_ref()
+        .filter(|_| node.op == "broadcast");
+    let result =
+        if operator.is_some() || node.any_child(&mut |e| lower_broadcast(e, memo).is_some()) {
+            let mut lowered =
+                node.map_children(&mut |e| lower_broadcast(e, memo).unwrap_or_else(|| e.clone()));
+            if let Some(operator) = operator {
+                lowered.op.clone_from(operator);
+                lowered.broadcast_fn = None;
+            }
+            Some(Expr::operator(lowered))
+        } else {
+            None
+        };
+    memo.insert(key, result.clone());
+    result
+}
 
 /// A derived document, loaded and flattened by EarthSciAST.
 #[derive(Debug, Clone)]
@@ -60,8 +123,7 @@ impl FlatView {
     /// which checks each lifted state's shape. It is not free: build it
     /// once and pass it to [`bands`] and the passes that read it.
     pub fn sysview(&self) -> Result<SysView<'_>, BandError> {
-        Ok(earthsci_astdiff::sysview_flat(&self.flat)?
-            .with_data_sources(self.data_sources.as_ref()))
+        Ok(sysview(&self.flat)?.with_data_sources(self.data_sources.as_ref()))
     }
 }
 

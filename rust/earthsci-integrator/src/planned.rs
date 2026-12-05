@@ -1524,9 +1524,25 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     // And its last stage's finishing operators (D183).
                     "leaf" | "coupled" | "slow" | "fast" | "scalar" | "scalar_last"
                     | "finish_last" => Some(Role::Term),
-                    "map" => Some(Role::Map),
+                    // And the maps applied to each of its stages (D184).
+                    "map" | "stage_map" => Some(Role::Map),
                     "solve" => Some(Role::Algebraic),
-                    "frozen" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt" => continue,
+                    "frozen"
+                    | "bind_dt"
+                    | "scalar_bind_dt"
+                    | "finish_bind_dt"
+                    | "stage_map_bind_dt"
+                    | "implicit_after_bind_dt" => continue,
+                    // D185: each implicit_after entry's operator, a term;
+                    // its `after` is a fast operator listed already.
+                    "implicit_after" => {
+                        for e in v.as_array().into_iter().flatten() {
+                            if let Some(name) = e["op"].as_str() {
+                                add_operator(out, name, Role::Term);
+                            }
+                        }
+                        continue;
+                    }
                     _ => None,
                 };
                 match (role, v) {

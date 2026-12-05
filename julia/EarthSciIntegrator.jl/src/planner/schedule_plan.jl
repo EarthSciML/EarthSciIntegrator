@@ -468,7 +468,7 @@ function check_schedule(ctx, root::SNode)
     # limit document (§6.8).
     function observed_limit(l, at)
         need_kind(m, l, :observed, at, "step limit")
-        isempty(get(m.shapes, String(l), String[])) ||
+        isempty(observed_shape(m, String(l))) ||
             refuse("name_wrong_kind", at, "step limit $l is an array observed; a limit is a scalar")
         String(l) in ctx.limits || push!(ctx.limits, String(l))
         return nothing
