@@ -123,12 +123,10 @@ impl PlanFiles<'_> {
     }
 }
 
-/// A plan's derived documents, each read and parsed once (§8.1): the parse
-/// is what EarthSciAST builds the document's program from and what every
-/// other reader of the document reads (its index sets, its switching
-/// surfaces, an algebraic operator's bounds and blocks). EarthSciAST reads a
-/// parse exactly as it reads the file's text (numbers round-trip). A parse
-/// is kept only while a reader after the build still needs it ([`Self::doc`],
+/// A plan's derived documents (§8.1). EarthSciAST owns the parse when it is
+/// the only reader of a file. A parse shared among the program builder and
+/// other readers (its index sets, switching surfaces or algebraic bounds
+/// and blocks) is kept only while a reader still needs it ([`Self::doc`],
 /// [`Self::forget`]).
 struct PlanDocs<'a> {
     src: PlanFiles<'a>,
@@ -177,23 +175,26 @@ impl<'a> PlanDocs<'a> {
         Ok(Arc::new(doc))
     }
 
-    /// [`build_input`] of the derived document at `rel`, from its kept
-    /// parse, or from a parse made for the build alone.
+    /// [`build_input`] of the derived document at `rel`, using a kept parse
+    /// if one exists. A file without other readers can be parsed directly by
+    /// EarthSciAST, which can consume its parse without copying the tree.
     fn build_program(
         &self,
         rel: &str,
         tspan: (f64, f64),
     ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
         let kept = self.parsed.borrow().get(rel).cloned();
-        let doc = match kept {
-            Some(d) => d,
-            None => self.parse(rel)?,
-        };
-        self.build_json(&doc, rel, tspan)
+        match (kept, self.src) {
+            (Some(doc), _) => self.build_json(&doc, rel, tspan),
+            (None, PlanFiles::Dir(dir, arrays)) => {
+                build_input(ProblemInput::Path(&dir.join(rel)), tspan, arrays, None)
+            }
+            (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
+        }
     }
 
-    /// [`build_input`] of `doc`, a document made from the derived document
-    /// at `rel` (its switching or shifted documents, spec/methods.md §16.2).
+    /// [`build_input`] from a shared parse or a switching or shifted
+    /// document made from the derived document at `rel` (spec/methods.md §16.2).
     fn build_json(
         &self,
         doc: &Value,
