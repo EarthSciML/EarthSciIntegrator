@@ -65,6 +65,7 @@ fn planned_with(
     let tspan = &case["tspan"];
     let options = Options {
         time: Some(json!({"start": tspan[0], "end": tspan[1]})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
@@ -106,6 +107,59 @@ fn buffers_at_t0_are_esm_problems() {
         lp.timeline.boundaries(),
         [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
     );
+}
+
+#[test]
+fn frozen_observed_reads_data_at_each_step_start() {
+    use earthsci_integrator::schedule::RunSpec;
+
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay.esm")).unwrap()).unwrap();
+    for (_, src) in doc["data_sources"].as_object_mut().unwrap() {
+        let url = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = json!(toys.join(url).to_string_lossy());
+    }
+    let decay = &mut doc["models"]["Decay"];
+    decay["variables"]["G"] = json!({"type": "unknown", "units": "1/s", "shape": ["x"]});
+    decay["equations"][1]["rhs"]["values"][0]["expr"] = json!({
+        "op": "-", "args": [{"op": "*", "args": [
+            {"op": "index", "args": ["Decay.G", "i"]},
+            {"op": "index", "args": ["Decay.u", "i"]}
+        ]}]
+    });
+    decay["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "G",
+        "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+            "expr": {"op": "*", "args": [
+                {"op": "index", "args": ["Decay.s", "i"]},
+                {"op": "index", "args": ["Decay.F_k", 1, "i"]}
+            ]}
+        }
+    }));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("data_decay_frozen.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (_, plan_dir, data) = planned_with("data_decay_frozen", &model, |rc| {
+        rc["step"] = json!({"dt": 3600, "hit": ["forcing_refresh"]});
+        rc["schedule"] = json!({
+            "leaf": "decay", "alg": "BackwardEuler", "implicit_solve": "linearized",
+            "dt": "step", "control": {"dt_scope": "global"}, "freeze": ["Decay.G"]
+        });
+    });
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    assert_eq!(spec.refresh_times, [82800.0, 86400.0, 90000.0, 93600.0]);
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let final_state = &run.checkpoints.last().unwrap().u;
+    for (i, &s) in [1.0, 1.25, 1.5].iter().enumerate() {
+        let expected = (22..26).fold(1.0, |u, h| {
+            let k = 1e-4 * (1.0 + i as f64 / 2.0 + (h % 5) as f64 / 4.0);
+            u / (1.0 + 3600.0 * s * k)
+        });
+        assert!((final_state[i] - expected).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -262,4 +316,71 @@ fn initial_state_reads_data_with_algebraic_equation() {
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
     // Decay.u (S_i = 1 + i/4) and Alg.z's default, in canonical order.
     assert_eq!(lp.problem.u0, [0.0, 1.0, 1.25, 1.5]);
+}
+
+/// A data-fed parameter read only by a map operator's source (spec/plan.md
+/// §4.1, D193) is on the run's forcing timeline. The step limits would take
+/// two-hour steps without the map's refresh times. At each hourly boundary
+/// the map takes the new one-record forcing value.
+#[test]
+fn map_source_reads_data() {
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay.esm")).unwrap()).unwrap();
+    doc["data_sources"]["Scale"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/scale.nc"));
+    doc["data_sources"]["Rate"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/rate_{date:%Y%m%d}.nc"));
+    doc["index_sets"].as_object_mut().unwrap().remove("rec");
+    let v = &mut doc["models"]["Decay"]["variables"];
+    v["F_k"]["shape"] = json!(["x"]);
+    v["F_k"]["update"]["from"]
+        .as_object_mut()
+        .unwrap()
+        .remove("records_per_sample");
+    v.as_object_mut().unwrap().remove("w");
+    v["so"] = json!({"type": "unknown", "units": "1", "shape": ["x"]});
+    v["z"] = json!({"type": "unknown", "units": "1", "shape": ["x"], "default": 0.0});
+    let eqs = doc["models"]["Decay"]["equations"].as_array_mut().unwrap();
+    eqs.retain(|eq| eq["lhs"] != "w");
+    eqs[0]["rhs"]["values"][0]["expr"] = json!({"op": "/", "args": [
+        {"op": "-", "args": [{"op": "index", "args": ["Decay.u", "i"]}]}, "Decay.dtrec"
+    ]});
+    eqs.push(json!({"lhs": "so", "rhs": {"op": "*", "args": ["Decay.F_k", "Decay.dtrec"]}}));
+    eqs.push(json!({"lhs": {"op": "D", "args": ["z"], "wrt": "t"},
+                    "rhs": {"op": "/", "args": [{"op": "*", "args": [0.0, "Decay.z"]}, "Decay.dtrec"]}}));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("map_source.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (_, plan_dir, data) = planned_with("map_source_reads_data", &model, |rc| {
+        rc["operators"]["init_z"] = json!({"map": {"Decay.z": "Decay.so"}});
+        let leaf = rc["schedule"].clone();
+        rc["schedule"] = json!({"sequence": [{"map": "init_z"}, leaf]});
+        rc["step"] = json!({"limits": [{"max": 7200}], "hit": ["forcing_refresh"]});
+    });
+    let plan_json: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan_json["forcing"]["Decay.F_k"]["cadence"], "discrete");
+    assert_eq!(plan_json["forcing"].as_object().unwrap().len(), 1);
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    let spec = earthsci_integrator::schedule::RunSpec::<f64>::with_problem(
+        lp.problem,
+        &lp.run_config,
+        lp.tspan,
+        None,
+    )
+    .unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert_eq!(
+        run.checkpoints.iter().map(|cp| cp.t).collect::<Vec<_>>(),
+        [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+    );
+    // The states in canonical order, Decay.u then Decay.z; z is held.
+    for interval in run.checkpoints.windows(2) {
+        let hour = (interval[0].t / 3600.0) as u64;
+        let phase = (hour % 5) as f64 / 4.0;
+        let expected = [0.0, 1.0, 2.0].map(|i| (1.0e-4 * (1.0 + i / 2.0 + phase)) * 3600.0);
+        assert_eq!(&interval[1].u[3..], expected, "record at hour {hour}");
+    }
 }

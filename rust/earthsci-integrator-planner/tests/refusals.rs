@@ -7,7 +7,7 @@ use common::conformance;
 use earthsci_integrator_planner::astdiff::{self, testing, AstDiffBands, Mode};
 use earthsci_integrator_planner::error::codes;
 use earthsci_integrator_planner::locality::{BandSourceError, NoBands};
-use earthsci_integrator_planner::{model, plan, runconfig, terms, Options, PlanError};
+use earthsci_integrator_planner::{model, plan, runconfig, terms, Options, PlanError, Validate};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -38,7 +38,21 @@ fn refusal_fixtures() {
     let mut passed = 0;
     for (name, want) in expected.as_object().unwrap() {
         let path = dir.join(name).join("run.json");
-        let got = plan(&path, &Options::default(), &AstDiffBands);
+        // `validate` (D188): a refusal of a check that runs only under
+        // `validate: "full"` is planned without it.
+        let validate = want.get("validate").map_or(Validate::Structural, |v| {
+            Validate::parse(v.as_str().unwrap()).unwrap()
+        });
+        let options = Options {
+            validate,
+            ..Options::default()
+        };
+        let got = plan(&path, &options, &AstDiffBands);
+        if validate != Validate::Structural
+            && plan(&path, &Options::default(), &AstDiffBands).is_err()
+        {
+            failures.push(format!("{name}: want a plan without validate: \"full\""));
+        }
         let (code, at) = (want["code"].as_str().unwrap(), want["at"].as_str().unwrap());
         // A refusal only other planners raise (`planners` in
         // spec/planner-errors.json, tests/conformance/README.md): this

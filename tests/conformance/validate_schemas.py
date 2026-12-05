@@ -218,6 +218,10 @@ def check_planner_fixtures(failures):
                 f"tests/conformance/plans/refusals/expected-codes.json: '{name}' has no run.json"
             )
             continue
+        if entry.get("validate", "full") != "full":
+            failures.append(
+                f"tests/conformance/plans/refusals/expected-codes.json: '{name}' has a 'validate' other than 'full'"
+            )
         if entry["code"] not in codes:
             failures.append(
                 f"{run.relative_to(ROOT)}: code '{entry['code']}' is not in spec/planner-errors.json"

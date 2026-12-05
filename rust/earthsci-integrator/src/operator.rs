@@ -64,8 +64,8 @@ pub fn add_restricted<T: crate::Scalar>(
             }
         }
         MatrixStorage::Banded { layout, .. } => {
-            // Only each column's band, the couplings and the decoupled
-            // diagonal: O(N·(kl + ku + 1)) reads, not N².
+            // Only each column's band and border blocks, the couplings and
+            // the decoupled diagonal: O(N·(kl + ku + 1 + b)) reads, not N².
             let layout = layout.clone();
             let (mloc, kl, ku) = (layout.m(), layout.kl(), layout.ku());
             let mut put = |a: usize, b: usize| {
@@ -79,6 +79,20 @@ pub fn add_restricted<T: crate::Scalar>(
                     let b = layout.dof(col, c);
                     for r in c.saturating_sub(ku)..(c + kl + 1).min(mloc) {
                         put(layout.dof(col, r), b);
+                    }
+                }
+            }
+            // Each column's border blocks (D191), dense.
+            for col in 0..layout.ncols() {
+                for i in 0..layout.border() {
+                    let a = layout.border_dof(col, i);
+                    for l in 0..mloc {
+                        let b = layout.dof(col, l);
+                        put(b, a);
+                        put(a, b);
+                    }
+                    for j in 0..layout.border() {
+                        put(a, layout.border_dof(col, j));
                     }
                 }
             }
@@ -129,8 +143,9 @@ pub struct ColumnOver {
     pub stride: usize,
 }
 
-/// A column operator's (potentially staggered) variables over a leaf's state.
-/// Each variable starts at a model DOF and spans all columns and its levels.
+/// A column operator's variables over a leaf's state (D153, D191): each
+/// starts at a model DOF and spans every column; a column variable has
+/// levels, a border variable none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnVariables {
     pub axis: String,
@@ -225,11 +240,7 @@ pub trait Operator<T: Scalar>: Send + Sync {
         }
         let vars = dofs
             .chunks_exact(len)
-            .map(|d| ColumnVar {
-                start: d[0],
-                nv,
-                stride,
-            })
+            .map(|d| ColumnVar::levels(d[0], nv, stride, ncols))
             .collect();
         Some(ColumnVariables { axis, ncols, vars })
     }
@@ -482,6 +493,10 @@ pub trait Operator<T: Scalar>: Send + Sync {
 pub trait MapOperator<T: Scalar>: Send + Sync {
     /// The operator's name in the schedule.
     fn name(&self) -> &str;
+    /// Discrete forcing refresh times, empty for a map without data.
+    fn forcing_refresh_times(&self) -> &[f64] {
+        &[]
+    }
     /// The DOFs (full-state indices, ascending) the map writes. The caller
     /// fills `out` with `u` before `apply`, so every other DOF passes
     /// through unchanged, and `map_vjp` covers only the written rows.

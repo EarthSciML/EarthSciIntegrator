@@ -55,6 +55,34 @@ fn macros(run: &ForwardRun<f64>) -> Vec<(f64, f64, String)> {
         .collect()
 }
 
+fn check_without_history(mut spec: RunSpec<f64>, run: &ForwardRun<f64>) {
+    spec.history = false;
+    let limited = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert!(limited.tape.records.is_empty());
+    assert_eq!(limited.checkpoints.len(), 2);
+    assert_eq!(limited.outputs, run.outputs);
+    assert_eq!(
+        (limited.accepted, limited.rejected),
+        (run.accepted, run.rejected)
+    );
+    let (end, expected) = (
+        limited.checkpoints.last().unwrap(),
+        run.checkpoints.last().unwrap(),
+    );
+    assert_eq!(end.macro_index, expected.macro_index);
+    assert_eq!(end.t.to_bits(), expected.t.to_bits());
+    assert_eq!(end.u, expected.u);
+
+    // A supplied tape still selects replay and retains the whole history.
+    let replayed = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(replayed.outputs, run.outputs);
+    assert_eq!(replayed.checkpoints.len(), run.checkpoints.len());
+    assert_eq!(replayed.tape.records.len(), run.tape.records.len());
+    for (actual, expected) in replayed.tape.records.iter().zip(&run.tape.records) {
+        assert!(actual.bitwise_eq(expected), "{actual:?} != {expected:?}");
+    }
+}
+
 #[test]
 fn planned_map() {
     let (run, _) = run_case("map");
@@ -96,6 +124,7 @@ fn planned_limits() {
     // The tape replays the run exactly.
     let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+    check_without_history(spec, &run);
 }
 
 #[test]
@@ -171,7 +200,7 @@ fn every_node() {
 #[test]
 fn limits_after_solve() {
     let z = 0.6823278038280195;
-    let (run, _) = run_fixture("toy_solve_limit", "after");
+    let (run, spec) = run_fixture("toy_solve_limit", "after");
     let m = macros(&run);
     // 0.1/(z + 0.01) = 0.1444, floored to 0.14: seven steps, then 0.02.
     assert_eq!(m.len(), 8, "{m:?}");
@@ -207,6 +236,7 @@ fn limits_after_solve() {
         want *= 1.0 - z * dt;
     }
     assert!((x[0] - want).abs() < 1e-12, "{x:?} {want}");
+    check_without_history(spec, &run);
     // Before the solve (the default), the first step sees z = 0: lim = 10,
     // so the maximum 1 s is the whole run.
     let (run, _) = run_fixture("toy_solve_limit", "before");
@@ -372,4 +402,34 @@ fn subcycle_expression_limit_after_solve() {
     for (i, zi) in z.iter().enumerate() {
         assert!((x[i] - (1.0 - zi)).abs() < 1e-12, "cell {i}: {}", x[i]);
     }
+}
+
+/// A leaf's `freeze` (D189) on toy_freeze_relax (spec/toy-problems.md §1.15):
+/// with the effective Henry's constant frozen, each linearized BackwardEuler
+/// step is backward Euler of the linear relaxation with heff at the step's
+/// start, in closed form (MOSAIC's ASTEM_semi_volatiles with one section);
+/// without it the linearized step differentiates through heff and differs.
+#[test]
+fn frozen_observed_is_backward_euler_of_the_frozen_relaxation() {
+    let (k, h0, c, h) = (0.5f64, 2.0f64, 0.3f64, 1.0f64);
+    let (mut a, mut g) = (1.0f64, 3.0f64);
+    for _ in 0..2 {
+        let x = 1.0 + h * k * h0 * (1.0 + c * a);
+        let t = a + g;
+        let g1 = (t - a / x) / (1.0 + h * k / x);
+        a = (a + h * k * g1) / x;
+        g = g1;
+    }
+    let (run, spec) = run_fixture("toy_freeze_relax", "frozen");
+    let dof = |n: &str| spec.problem.variables.iter().position(|v| v == n).unwrap();
+    let (ja, jg) = (dof("Box.a"), dof("Box.g"));
+    let (t, x) = run.outputs.last().unwrap();
+    assert_eq!(*t, 2.0);
+    assert!((x[ja] - a).abs() < 1e-14, "a {} {a}", x[ja]);
+    assert!((x[jg] - g).abs() < 1e-14, "g {} {g}", x[jg]);
+    let (run, _) = run_fixture("toy_freeze_relax", "unfrozen");
+    let x = &run.outputs.last().unwrap().1;
+    assert!((x[ja] - a).abs() > 1e-3, "without freeze: a {} {a}", x[ja]);
+    // Mass is conserved either way.
+    assert!((x[ja] + x[jg] - 4.0).abs() < 1e-13);
 }

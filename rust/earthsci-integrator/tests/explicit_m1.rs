@@ -927,3 +927,37 @@ fn replay_mismatches_are_errors() {
     let fo = other.forward(&other.u0(), &other.problem.p).unwrap();
     mismatch(&s, &fo.tape, "another step.dt's tape");
 }
+
+/// D192: a forward run without history keeps the initial and the latest
+/// checkpoint and no tape records, and reports the same steps and end state
+/// as one with history. An adjoint run keeps its history regardless.
+#[test]
+fn a_run_without_history_keeps_two_checkpoints_and_no_tape() {
+    let leaf =
+        json!({"leaf": "decay", "alg": "Tsit5", "control": {"reltol": 1e-6, "abstol": 1e-8}});
+    let r = rc("toy:forced_decay", leaf.clone(), 0.1, None);
+    let full = spec(&r, (0.0, 1.0), None);
+    let a = full.forward(&full.u0(), &full.problem.p).unwrap();
+    let mut lean = spec(&r, (0.0, 1.0), None);
+    lean.history = false;
+    let b = lean.forward(&lean.u0(), &lean.problem.p).unwrap();
+    assert_eq!(a.checkpoints.len(), 11);
+    assert!(a.accepted > 10);
+    assert_eq!(
+        b.checkpoints.iter().map(|c| c.t).collect::<Vec<_>>(),
+        vec![0.0, 1.0]
+    );
+    assert!(b.tape.records.is_empty());
+    assert_eq!((b.accepted, b.rejected), (a.accepted, a.rejected));
+    assert_eq!(b.final_state(), a.final_state());
+    assert_eq!(b.outputs, a.outputs);
+    assert!(b.checkpoints[1].bitwise_eq(a.checkpoints.last().unwrap()));
+
+    let r = rc("toy:forced_decay", leaf, 0.1, Some(grad_all("u", "saveat")));
+    let mut adj = spec(&r, (0.0, 1.0), None);
+    adj.history = false;
+    let c = adj.forward(&adj.u0(), &adj.problem.p).unwrap();
+    assert_eq!(c.checkpoints.len(), 11);
+    assert!(!c.tape.records.is_empty());
+    adj.gradient(&c, &adj.problem.p).unwrap();
+}

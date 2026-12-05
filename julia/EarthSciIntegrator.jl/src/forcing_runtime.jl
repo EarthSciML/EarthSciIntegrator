@@ -245,7 +245,7 @@ The data layer of the plan whose model, loaded, is `file` and, flattened,
 `flat` (spec/operator-interface.md
 §8.4.2): providers from EarthSciAST's `providers_from_document`, built for the
 sources of the parameters of the plan's `forcing` only; `readers` the names
-some operator reads (the union of the operators' `forcing`). The const
+some operator or step limit reads, including the map documents' slots. The const
 buffers and the first and last epochs' are read here, so missing data refuses
 the run before its first step.
 """

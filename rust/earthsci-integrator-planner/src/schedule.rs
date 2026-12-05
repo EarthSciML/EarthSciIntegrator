@@ -297,6 +297,8 @@ pub struct CheckContext<'a> {
     pub blocks: &'a BTreeSet<String>,
     /// The map operators' plan entries (§5.1.5, D132).
     pub maps: &'a BTreeMap<String, Value>,
+    /// The operators with held inputs anywhere in the schedule (§5.4.1).
+    pub held: &'a BTreeMap<String, Vec<String>>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
@@ -741,8 +743,39 @@ pub fn frozen_only(root: &Node) -> BTreeSet<String> {
     frozen.difference(&advanced).cloned().collect()
 }
 
-/// The operator names a node's `frozen` list holds, with their pointers.
+/// The operator names a `split_explicit` node's `frozen_first` list holds
+/// (D186), with their pointers, in written order.
+pub fn frozen_first_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "frozen_first");
+    match b.get("frozen_first") {
+        Some(Value::String(s)) => out.push((s.clone(), at)),
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                if let Some(s) = e.as_str() {
+                    out.push((s.to_string(), ptr(&at, i)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers,
+/// and for a `split_explicit` node then its `frozen_first` ones (D186),
+/// which are frozen operators too (rules 3 and 5, D151).
 pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = plain_frozen_ops(n);
+    out.extend(frozen_first_ops(n));
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers.
+fn plain_frozen_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // A split_explicit node's frozen list is inside its body (D175).
     let (list, base) = match (&n.kind, n.value.get("split_explicit")) {
@@ -862,7 +895,59 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| in_part(p, &scalar_ptr) || in_part(p, &last_ptr))
         .map(|(o, _)| o.as_str())
         .collect();
-    let frozen: BTreeSet<String> = frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    let frozen: BTreeSet<String> = plain_frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    // D186: a first-stage frozen operator is none of the node's other parts
+    // (the schema's unique items list it once): it is added to the first stage's slow tendency
+    // only (WRF's relax_bdy_dry on mu_tend, rk_step == 1).
+    let finishing: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| in_part(p, &finish_ptr))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let after_ptr = ptr(&at, "implicit_after");
+    for (o, p) in frozen_first_ops(n) {
+        if cx.ops.get(&o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                p,
+                format!("frozen_first operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o.as_str()) {
+            Some("slow")
+        } else if fast.contains(o.as_str()) {
+            Some("fast")
+        } else if scalars.contains(o.as_str()) {
+            Some("scalar")
+        } else if finishing.contains(o.as_str()) {
+            Some("finish_last")
+        } else if frozen.contains(&o) {
+            Some("frozen")
+        } else if ops
+            .iter()
+            .any(|(name, at)| name == &o && in_part(at, &after_ptr))
+        {
+            Some("implicit_after")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("{o} is both frozen_first and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        // Each plan has one set of sampling policies per operator, even
+        // when an operator is used by more than one node.
+        if cx.held.contains_key(&o) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("frozen_first operator {o} has held inputs in another node (spec/run-config.md §4.11)"),
+            ));
+        }
+    }
     for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
         if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
             return Err(refuse(
@@ -891,7 +976,6 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
     // D185: an implicit_after operator follows one fast operator, is none of
     // the node's other parts, writes only states that operator writes, and
     // the states it re-forms are that operator's and not its own.
-    let after_ptr = ptr(&at, "implicit_after");
     let mut seen_after: BTreeSet<&str> = BTreeSet::new();
     for (i, e) in body
         .get("implicit_after")
@@ -1710,7 +1794,8 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
             limit_forcing(root, cx.rc, cx.info)
                 .into_iter()
                 .find(is_discrete)
-        });
+        })
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
     let Some(p) = discrete else {
         return Ok(());
     };
@@ -2228,6 +2313,14 @@ pub fn write(
                     "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
                 }}),
             );
+            // D186: the first stage's frozen operators, as a list.
+            let first = frozen_first_ops(n);
+            if !first.is_empty() {
+                body.insert(
+                    "frozen_first".into(),
+                    Value::Array(first.into_iter().map(|(o, _)| json!(o)).collect()),
+                );
+            }
             if let Some(Value::Array(frozen)) = b.get("frozen") {
                 let mut list = Vec::new();
                 for (i, f) in frozen.iter().enumerate() {
@@ -2567,6 +2660,22 @@ pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<
         }
     }
     crate::derived::forcing_of(info, &refs)
+}
+
+/// Data-fed parameters read by map sources, directly or through observeds (D193).
+pub(crate) fn map_forcing(rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let sources = rc
+        .at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|ops| ops.values())
+        .filter_map(|op| op.get("map").and_then(Value::as_object))
+        .flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_string))
+        .collect();
+    crate::derived::forcing_of(info, &sources)
 }
 
 /// Every expression limit, `(name, expr)`, in code-point order of name

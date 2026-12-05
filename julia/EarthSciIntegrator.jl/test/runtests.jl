@@ -408,6 +408,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
     include("leaf_state.jl")
     include("frozen_runtime.jl")
     include("held_runtime.jl")
+    include("split_explicit.jl")
     include("map_parameter_runtime.jl")
     include("step_increment_runtime.jl")
     include("implicit.jl")
