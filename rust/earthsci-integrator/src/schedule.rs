@@ -1536,6 +1536,13 @@ fn build_split<T: Scalar>(
     // D185: the operators applied by backward Euler inside a fast
     // operator's substep, right after its step, and the states of that
     // operator formed again from its step at the state they leave.
+    for name in se.implicit_after_bind_dt.keys() {
+        if !se.implicit_after.iter().any(|e| &e.op == name) {
+            return Err(Error::Config(format!(
+                "{context}: implicit_after_bind_dt names {name:?}, which is not an implicit_after operator"
+            )));
+        }
+    }
     let mut implicit_after = Vec::new();
     for (k, e) in se.implicit_after.iter().enumerate() {
         let name = &e.op;
@@ -1599,7 +1606,10 @@ fn build_split<T: Scalar>(
         }
         reform.sort_unstable();
         reform.dedup();
-        let v = json!({"leaf": name, "alg": "BackwardEuler", "dt": "step"});
+        let mut v = json!({"leaf": name, "alg": "BackwardEuler", "dt": "step"});
+        if let Some(bindings) = se.implicit_after_bind_dt.get(name) {
+            v["bind_dt"] = json!(bindings);
+        }
         let leaf = build_leaf(
             &leaf_node(v)?,
             &format!("{id}.implicit_after.{name}"),

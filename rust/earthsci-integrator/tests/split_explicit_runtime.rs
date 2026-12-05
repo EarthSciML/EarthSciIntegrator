@@ -2953,6 +2953,141 @@ fn planned_implicit_after_without_reform() {
     assert!(worst <= 1e-12, "{worst:e}");
 }
 
+fn planned_explicit_after_case(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, serde_json::Value, serde_json::Value) {
+    let entry = json!([{"op": "damp", "after": "fwp", "reform": ["W.ph"]}]);
+    let input = planned_after_case(dir, 3.0, entry);
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("model.esm")).unwrap()).unwrap();
+    model["solver"]["time_span"]["end"] = json!(1.0);
+    model["models"]["W"]["variables"]["w"]["default"] = json!(1.75);
+    model["models"]["A"]["variables"]["drive"] = json!({"type": "parameter", "default": 1.0});
+    model["models"]["A"]["equations"][0]["rhs"] = json!("drive");
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    rc["schedule"]["split_explicit"]["fast_alg"]["forward_backward"]["vertical"] =
+        json!("explicit");
+    rc["step"]["dt"] = json!(1.0);
+    (input, model, rc)
+}
+
+#[test]
+fn planned_implicit_after_preserves_forward_euler_reform() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("split_planned_implicit_after_explicit");
+    let (input, mut model, mut rc) = planned_explicit_after_case(&dir);
+    model["models"]["A"]["equations"][1]["rhs"] = json!({"op": "sqrt", "args": ["W.w"]});
+    model["models"]["Dm"]["equations"][0]["rhs"] =
+        json!({"op": "*", "args": [-0.1, {"op": "+", "args": ["W.w", 30.0]}]});
+    let observed = json!({"type": "unknown"});
+    let equations = &mut model["models"]["W"]["equations"];
+    let wt = equations[1]["rhs"].take();
+    equations[1]["rhs"] = json!({"op": "+", "args": [wt, "D2.fw"]});
+    equations[3]["rhs"] = json!({"op": "+", "args": ["A.fph", "Dm.fph"]});
+    let dm = &mut model["models"]["Dm"];
+    dm["variables"]["fph"] = observed.clone();
+    dm["equations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"lhs": "fph", "rhs": {"op": "*", "args": [-1.0, "W.ph"]}}));
+    model["models"]["D2"] = json!({"variables": {"fw": observed}, "equations": [
+        {"lhs": "fw", "rhs": {"op": "*", "args": [-0.1, "W.w"]}}
+    ]});
+    // The second entry must restore ph after Dm changed it.
+    rc["operators"]["damp2"] = json!({"select": {"components": "D2"}});
+    rc["schedule"]["split_explicit"]["implicit_after"] = json!([
+        {"op": "damp", "after": "fwp"},
+        {"op": "damp2", "after": "fwp", "reform": ["W.ph"]}
+    ]);
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+
+    // Each forward step reads positive w. The last damping step makes w
+    // negative, where an extra sqrt evaluation would fail.
+    let (mut w, mut ph) = (1.75_f64, -0.3);
+    let h = 0.25_f64;
+    for _ in 0..4 {
+        assert!(w > 0.0);
+        ph += h * w.sqrt();
+        w = (w - 2.0 * h) / (1.0 + 0.1 * h).powi(2);
+    }
+    assert!(w < 0.0);
+    let (_, got) = run_planned(&input);
+    for (name, want) in [("W.w", w), ("W.ph", ph)] {
+        let actual = got.iter().find(|(n, _)| n == name).unwrap().1;
+        assert!((actual - want).abs() < 1e-12, "{name}: {actual} vs {want}");
+    }
+}
+
+#[test]
+fn planned_implicit_after_reform_at_theta_one() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("split_planned_implicit_after_theta_one");
+    let (input, mut model, mut rc) = planned_explicit_after_case(&dir);
+    let fu = &mut model["models"]["Fu"];
+    fu["variables"]["u"]["default"] = json!(0.0);
+    fu["equations"][0]["rhs"] = json!(-1.0);
+    let acoustic = &mut model["models"]["A"]["equations"];
+    acoustic[0]["rhs"] = json!({"op": "*", "args": [-1.0, "W.w"]});
+    acoustic[1]["rhs"] = json!({"op": "sqrt", "args": [
+        {"op": "+", "args": [0.1, "Fu.u", "t"]}
+    ]});
+    rc["schedule"]["split_explicit"]["fast_alg"]["forward_backward"] =
+        json!({"vertical": "implicit", "epssm": 1.0});
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+
+    // Fu advances first and leaves u = -tb. The right-end square root's
+    // input is 0.1. The left-end square root has zero weight at θ = 1.
+    let (_, got) = run_planned(&input);
+    let want = -0.3 + 0.1_f64.sqrt();
+    let actual = got.iter().find(|(n, _)| n == "W.ph").unwrap().1;
+    assert!((actual - want).abs() < 1e-12, "W.ph: {actual} vs {want}");
+}
+
+#[test]
+fn planned_implicit_after_bind_dt() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("split_planned_implicit_after_bind_dt");
+    let (input, mut model, mut rc) = planned_explicit_after_case(&dir);
+    let damping = &mut model["models"]["Dm"];
+    for name in ["leaf_dt", "node_dt", "macro_dt"] {
+        damping["variables"][name] = json!({"type": "parameter", "default": 0.0});
+    }
+    let rate = json!({"op": "+", "args": ["leaf_dt",
+        {"op": "*", "args": [2.0, "node_dt"]}, {"op": "*", "args": [3.0, "macro_dt"]}]});
+    damping["equations"][0]["rhs"] = json!({"op": "*", "args": [-1.0, rate,
+        {"op": "+", "args": ["W.w", "S.qh"]}]});
+    model["models"]["S"]["equations"][1]["rhs"] =
+        json!({"op": "+", "args": ["Dm.leaf_dt", "Dm.macro_dt"]});
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+
+    let bindings = json!({"Dm.leaf_dt": "leaf", "Dm.node_dt": "node", "Dm.macro_dt": "macro"});
+    rc["operators"]["damp"]["bind_dt"] = bindings.clone();
+    rc["schedule"]["split_explicit"]["hold"] = json!(["S.qh"]);
+    let split = rc["schedule"].take();
+    rc["schedule"] = json!({"subcycle": split, "n": 2});
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+
+    let (pj, got) = run_planned(&input);
+    assert_eq!(
+        pj["schedule"]["subcycle"]["split_explicit"]["implicit_after_bind_dt"]["damp"],
+        bindings
+    );
+    // The two split invocations each finish with four 1/8 steps. The
+    // backward-Euler rate and its stage-held target both read the bindings.
+    let h = 0.125;
+    let rate = h + 2.0 * h + 3.0;
+    let held = h + 1.0;
+    let mut want = 1.75;
+    for _ in 0..8 {
+        want = (want + h - h * rate * held) / (1.0 + h * rate);
+    }
+    let actual = got.iter().find(|(n, _)| n == "W.w").unwrap().1;
+    assert!((actual - want).abs() < 1e-12, "W.w: {actual} vs {want}");
+}
+
 #[test]
 fn planned_implicit_after_refusals() {
     use earthsci_integrator_planner::astdiff::AstDiffBands;

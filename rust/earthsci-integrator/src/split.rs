@@ -144,6 +144,8 @@ impl<T: Scalar> SplitSpec<T> {
     /// followed operator `f` left; then the entry's `reform` states formed
     /// again from `f`'s step, `r = r⁰ + τ (θ F(ŷ) + (1 − θ) F(y⁰) + R)|_r`,
     /// at the state `ŷ` that left, `y⁰` being the state before `f`'s step.
+    /// `reform_base` holds `y⁰` for a θ-step or the original update for a
+    /// Forward Euler step.
     #[allow(clippy::too_many_arguments)]
     fn implicit_after_step(
         &self,
@@ -151,7 +153,7 @@ impl<T: Scalar> SplitSpec<T> {
         f: &LeafSpec<T>,
         persist: &mut LeafPersist,
         y: &mut [T],
-        y0: Option<&[T]>,
+        reform_base: Option<&[T]>,
         r: &[T],
         call: &LeafCall<'_>,
         s: usize,
@@ -168,7 +170,15 @@ impl<T: Scalar> SplitSpec<T> {
         if e.reform.is_empty() {
             return Ok(calls);
         }
-        let y0 = y0.expect("the state before the step is kept when an entry re-forms");
+        let base = reform_base.expect("the fast step's state is kept when an entry re-forms");
+        if e.theta == 0.0 {
+            // Reuse the original forward update, even if an earlier entry
+            // changed one of these states.
+            for &j in &e.reform {
+                y[j] = base[j];
+            }
+            return Ok(calls);
+        }
         let tau = call.t1 - call.t0;
         let eval = |state: &[T], t: f64| -> Vec<T> {
             let b = f.bound(state);
@@ -179,8 +189,8 @@ impl<T: Scalar> SplitSpec<T> {
             out
         };
         let new = eval(y, call.t1);
-        let old = eval(y0, call.t0);
-        calls += 2;
+        let old = (e.theta != 1.0).then(|| eval(base, call.t0));
+        calls += 1 + u64::from(old.is_some());
         let (th, tau) = (T::from_f64(e.theta), T::from_f64(tau));
         let one = T::from_f64(1.0);
         for &j in &e.reform {
@@ -188,7 +198,8 @@ impl<T: Scalar> SplitSpec<T> {
                 .dofs
                 .binary_search(&j)
                 .expect("a re-formed state is the operator's");
-            y[j] = y0[j] + tau * (th * new[i] + (one - th) * old[i] + r[j]);
+            let explicit = old.as_ref().map_or(T::zero(), |old| (one - th) * old[i]);
+            y[j] = base[j] + tau * (th * new[i] + explicit + r[j]);
             if !y[j].is_finite() {
                 return Err(Error::Run(format!(
                     "split_explicit {}: nonfinite re-formed state at DOF {j} after implicit_after leaf {} in substep {} of the stage from t = {tk}",
@@ -205,9 +216,13 @@ impl<T: Scalar> SplitSpec<T> {
         cx: &StepCtx<'a>,
         dt: f64,
     ) -> Cow<'a, [f64]> {
-        let Some(binds) = bindings.get(name) else {
+        Self::bound_params(bindings.get(name).map_or(&[], Vec::as_slice), cx, dt)
+    }
+
+    fn bound_params<'a>(binds: &[(usize, BindKind)], cx: &StepCtx<'a>, dt: f64) -> Cow<'a, [f64]> {
+        if binds.is_empty() {
             return Cow::Borrowed(cx.p);
-        };
+        }
         let mut params = cx.p.to_vec();
         for &(i, kind) in binds {
             params[i] = match kind {
@@ -275,9 +290,9 @@ impl<T: Scalar> SplitSpec<T> {
             .fast
             .iter()
             .chain(self.implicit_after.iter().map(|e| &e.leaf))
-            .flat_map(|leaf| &leaf.ops);
-        let lagged: Vec<_> = fast_ops.clone().filter(|op| op.lags()).collect();
-        let carried: Vec<_> = fast_ops.clone().filter(|op| op.carries()).collect();
+            .flat_map(|leaf| leaf.ops.iter().map(move |op| (op, leaf.binds.as_slice())));
+        let lagged: Vec<_> = fast_ops.clone().filter(|(op, _)| op.lags()).collect();
+        let carried: Vec<_> = fast_ops.clone().filter(|(op, _)| op.carries()).collect();
         let _carry = (!carried.is_empty()).then(CarryScope::enter);
         // D181: the scalar operators' inputs taken at the step's start
         // state y^n, once, for every stage.
@@ -364,8 +379,10 @@ impl<T: Scalar> SplitSpec<T> {
                 let holds = StepHolds::default();
                 let scope = StageHoldScope::enter(holds.clone());
                 let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&holds));
-                for op in fast_ops.clone().filter(|op| op.holds()) {
-                    op.hold(&ystar, cx.p, tk);
+                let first_h = (t0 + tau) - t0;
+                for (op, binds) in fast_ops.clone().filter(|(op, _)| op.holds()) {
+                    let p = Self::bound_params(binds, cx, first_h);
+                    op.hold(&ystar, &p, tk);
                 }
                 scope
             });
@@ -388,18 +405,19 @@ impl<T: Scalar> SplitSpec<T> {
                 };
                 if !lagged.is_empty() {
                     let _step = StepScope::enter(Some(span), holds.as_ref());
-                    for op in &lagged {
-                        op.lag(&y, cx.p, ta, s == 0);
+                    for (op, binds) in &lagged {
+                        let p = Self::bound_params(binds, cx, span.h);
+                        op.lag(&y, &p, ta, s == 0);
                     }
                 }
                 for (fi, (f, fp)) in self.fast.iter().zip(fast_persist.iter_mut()).enumerate() {
-                    // D185: the state before this operator's step, which a
-                    // re-formed state starts from.
-                    let reforms = self
+                    // D185: a θ-step re-forms from its initial state. A
+                    // forward step can reuse the result it already formed.
+                    let reform = self
                         .implicit_after
                         .iter()
-                        .any(|e| e.after == fi && !e.reform.is_empty());
-                    let y0 = reforms.then(|| y.clone());
+                        .find(|e| e.after == fi && !e.reform.is_empty());
+                    let mut reform_base = reform.filter(|e| e.theta != 0.0).map(|_| y.clone());
                     let call = LeafCall {
                         p: cx.p,
                         t0: ta,
@@ -421,6 +439,9 @@ impl<T: Scalar> SplitSpec<T> {
                             self.id, f.id, f.alg, out.retcode, s + 1
                         )));
                     }
+                    if reform.is_some_and(|e| e.theta == 0.0) {
+                        reform_base = Some(y.clone());
+                    }
                     for (e, ep) in self.implicit_after.iter().zip(after_persist.iter_mut()) {
                         if e.after != fi {
                             continue;
@@ -430,7 +451,7 @@ impl<T: Scalar> SplitSpec<T> {
                             f,
                             ep,
                             &mut y,
-                            y0.as_deref(),
+                            reform_base.as_deref(),
                             &r,
                             &call,
                             s,
@@ -442,8 +463,9 @@ impl<T: Scalar> SplitSpec<T> {
                 // the step's next substep.
                 if !carried.is_empty() {
                     let _step = StepScope::enter(Some(span), holds.as_ref());
-                    for op in &carried {
-                        op.carry(&y, cx.p, tb);
+                    for (op, binds) in &carried {
+                        let p = Self::bound_params(binds, cx, span.h);
+                        op.carry(&y, &p, tb);
                     }
                 }
                 // D178: the averaged inputs at the substep's end: the fast

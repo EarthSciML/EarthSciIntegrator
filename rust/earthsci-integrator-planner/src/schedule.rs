@@ -675,7 +675,7 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(split) = n.value.get("split_explicit") {
             let at = n.key_ptr("split_explicit");
             bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
-            for key in ["scalar_bind_dt", "finish_bind_dt"] {
+            for key in ["scalar_bind_dt", "finish_bind_dt", "implicit_after_bind_dt"] {
                 if split.get(key).is_some() {
                     return Err(refuse(
                         codes::RUN_CONFIG_INVALID,
@@ -2231,12 +2231,14 @@ pub fn write(
             if let Some(bind) = b.get("bind_dt") {
                 body.insert("bind_dt".into(), bind.clone());
             }
-            // Keep each scalar or finishing operator's bindings on that operator.
+            // Keep operator-specific bindings separate from the scalar defaults.
             let scalar_at = ptr(&at, "scalar");
             let last_at = ptr(&at, "scalar_last");
             let finish_at = ptr(&at, "finish_last");
+            let after_at = ptr(&at, "implicit_after");
             let mut scalar_binds = Map::new();
             let mut finish_binds = Map::new();
+            let mut after_binds = Map::new();
             for (o, p) in split_ops(n) {
                 let Some(bind) = ops.get(&o).and_then(|op| op.bind_dt.clone()) else {
                     continue;
@@ -2245,11 +2247,14 @@ pub fn write(
                     scalar_binds.insert(o, bind);
                 } else if in_part(&p, &finish_at) {
                     finish_binds.insert(o, bind);
+                } else if in_part(&p, &after_at) {
+                    after_binds.insert(o, bind);
                 }
             }
             for (key, binds) in [
                 ("scalar_bind_dt", scalar_binds),
                 ("finish_bind_dt", finish_binds),
+                ("implicit_after_bind_dt", after_binds),
             ] {
                 if !binds.is_empty() {
                     body.insert(key.into(), Value::Object(binds));

@@ -459,6 +459,12 @@
               "type": "object",
               "propertyNames": {"$ref": "#/$defs/operatorName"},
               "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "implicit_after_bind_dt": {
+              "description": "Operator-specific implicit_after bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
             }
           }
         }
