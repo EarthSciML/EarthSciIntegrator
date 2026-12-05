@@ -244,6 +244,37 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9
     end
+    @testset "box_relax_group: relax evaluates only the groups still iterating (D190)" begin
+        # Grouped by cell, cell 1 stops at pass 4 and cell 2 at pass 9; from
+        # pass 5 the node evaluates cell 2's documents alone, to the iterate
+        # evaluating every cell gives, bit for bit. With six passes and
+        # on_maxiter accept, cell 2 is still iterating at the cap.
+        for (maxiter, want, iters) in (
+                (80, [8.986666666666666, 0.0, 9.933, 3.0116110092900468], 9),
+                (6, [8.986666666666666, 0.0, 9.933, 2.881127485005571], 6),
+            )
+            dir = mktempdir()
+            cp(joinpath(PFIX, "box_relax_group", "model.esm"), joinpath(dir, "model.esm"))
+            rc = JSON.parsefile(joinpath(PFIX, "box_relax_group", "grouped.run.json"))
+            rc["schedule"]["method"]["maxiter"] = maxiter
+            maxiter == 80 || (rc["schedule"]["method"]["on_maxiter"] = "accept")
+            path = joinpath(dir, "grouped.run.json")
+            write(path, JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            node = run.root
+            @test node isa AR.SolveNode
+            @test (node.cells !== nothing) == isdefined(AR.EarthSciAST, :cell_program)
+            u = Float64.(run.u0)
+            init = u[node.info.dofs]
+            o = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells = node.cells)
+            w = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames)
+            @test reinterpret(UInt64, o.z) == reinterpret(UInt64, w.z)
+            @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
+            @test isapprox(o.z, want; atol = 1.0e-12)
+        end
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

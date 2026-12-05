@@ -496,13 +496,37 @@ impl<T: Scalar> Schedule<T> {
                     )));
                 }
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
+                let method = SolveMethod::from_json(&spec["method"], &id)?;
+                let mut info = info;
+                // A relax node evaluates its documents at the cells of the
+                // blocks still taking passes (spec/methods.md §15.9, D190):
+                // the cells of its `group` sets, else of its operator's
+                // block structure.
+                if let (Some(r), Some(crate::algebraic::Frozen(f))) =
+                    (method.relax.as_ref(), info.frozen.as_ref())
+                {
+                    let sets = if r.group.is_empty() {
+                        match op.cell_axes() {
+                            Some(Some(axes)) => axes,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        r.group.clone()
+                    };
+                    if !sets.is_empty() {
+                        info.relax_cells = f
+                            .relax_cells(op.as_any(), &info.dofs, &info.names, &sets)
+                            .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?
+                            .map(crate::algebraic::RelaxCellsRef);
+                    }
+                }
                 self.solves.push(SolveSpec {
                     id: id.clone(),
                     ops: vec![op],
                     initial,
                     pnames: pb.param_names.clone(),
                     info,
-                    method: SolveMethod::from_json(&spec["method"], &id)?,
+                    method,
                     warm_initial: warm == "initial",
                 });
                 SNode::Solve {

@@ -389,6 +389,99 @@ fn box_relax_group() {
     assert_eq!(*iterations, 9);
 }
 
+/// The schedule of the fixture case's plan, with `change` applied to its
+/// run config first.
+fn spec_of(fixture: &str, case: &str, name: &str, change: impl FnOnce(&mut Value)) -> RunSpec<f64> {
+    let input = fixtures().join(fixture);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("algebraic_runtime")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(input.join("model.esm"), dir.join("model.esm")).unwrap();
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(input.join(format!("{case}.run.json"))).unwrap())
+            .unwrap();
+    change(&mut config);
+    let path = dir.join(format!("{case}.run.json"));
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    plan(&path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir.join("plan")))
+        .unwrap();
+    let lp = load_plan::<f64>(&dir.join("plan")).unwrap();
+    RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+}
+
+/// The schedule's one solve run by default and with forced whole-domain
+/// evaluation (D190): the same iterate, iterations and outcome.
+fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {
+    let s = &spec.schedule.solves[0];
+    let u0 = spec.u0();
+    let p = spec.problem.p.clone();
+    let r = Residual {
+        ops: &s.ops,
+        dofs: &s.info.dofs,
+        u: &u0,
+        t: 0.0,
+    };
+    let cells = run_solve(
+        &r, &s.info, &p, &s.pnames, &s.method, &s.initial, &s.initial, "x",
+    )
+    .unwrap();
+    let mut whole_info = s.info.clone();
+    whole_info.relax_cells = None;
+    let whole = run_solve(
+        &r,
+        &whole_info,
+        &p,
+        &s.pnames,
+        &s.method,
+        &s.initial,
+        &s.initial,
+        "x",
+    )
+    .unwrap();
+    let bits = |z: &[f64]| z.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(
+        bits(&cells.z),
+        bits(&whole.z),
+        "{:?} vs {:?}",
+        cells.z,
+        whole.z
+    );
+    assert_eq!(cells.iterations, whole.iterations);
+    assert_eq!(cells.ok, whole.ok);
+    assert_eq!(cells.lower, whole.lower);
+    (cells.z, cells.iterations, cells.ok)
+}
+
+/// D190: when EarthSciAST supports a cell program, the solve evaluates only
+/// cell 2's documents after cell 1 stops (pass 4).
+#[test]
+fn relax_evaluates_only_the_groups_still_iterating() {
+    let spec = spec_of("box_relax_group", "grouped", "relax_cells_grouped", |_| {});
+    let (z, it, ok) = relax_at_cells_and_whole(&spec);
+    assert!(ok);
+    assert_eq!(it, 9);
+    let want = [8.986666666666666, 0.0, 9.933, 3.0116110092900468];
+    assert!(close(&z, &want, 1e-12), "{z:?}");
+}
+
+/// D190 with `on_maxiter: "accept"`: six passes leave cell 2 unstopped, and
+/// the last iterate is kept as without the evaluation at cells.
+#[test]
+fn relax_at_cells_keeps_the_last_iterate_at_the_pass_cap() {
+    let spec = spec_of("box_relax_group", "grouped", "relax_cells_accept", |c| {
+        c["schedule"]["method"]["maxiter"] = json!(6);
+        c["schedule"]["method"]["on_maxiter"] = json!("accept");
+    });
+    let (z, it, ok) = relax_at_cells_and_whole(&spec);
+    assert!(ok);
+    assert_eq!(it, 6);
+    let want = [8.986666666666666, 0.0, 9.933, 2.881127485005571];
+    assert!(close(&z, &want, 1e-12), "{z:?}");
+}
+
 #[test]
 fn picard_roots() {
     // The roots of z + z³ = c, c = i/4 (spec/toy-problems.md §1.11).
