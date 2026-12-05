@@ -2913,6 +2913,13 @@ pub struct RunSpec<T: Scalar> {
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
+    /// Whether a forward run keeps its history: a checkpoint at every
+    /// macro-step boundary and the whole tape (spec/tape.md §4), which a
+    /// replay or the adjoint needs. Default `true`. With `false` a forward
+    /// run without an adjoint keeps only the initial and the latest
+    /// checkpoint and no tape records, so its memory does not grow with the
+    /// number of macro steps (D192); the step counts are still reported.
+    pub history: bool,
 }
 
 /// The result of a forward run or a replay.
@@ -3371,6 +3378,7 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             wrt_u0,
             wrt_p,
+            history: true,
         })
     }
 
@@ -3467,6 +3475,10 @@ impl<T: Scalar> RunSpec<T> {
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
+        // Without history (D192) the checkpoints are the initial and the
+        // latest boundary and the tape holds no records. A replay and an
+        // adjoint run always keep it.
+        let history = self.history || tape.is_some() || self.functional.is_some();
         if output.is_some() && u0.len() != self.problem.n {
             return Err(Error::Config(
                 "initial state does not match the planned output layout".into(),
@@ -3618,13 +3630,23 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
             streams.sample(tb, &u)?;
-            out.tape.records.extend(mo.records);
-            out.tape.records.push(TapeRecord::Macro {
-                path: k.to_string(),
-                t: ta,
-                dt: delta,
-                reason: reasons[k].clone(),
-            });
+            if history {
+                out.tape.records.extend(mo.records);
+                out.tape.records.push(TapeRecord::Macro {
+                    path: k.to_string(),
+                    t: ta,
+                    dt: delta,
+                    reason: reasons[k].clone(),
+                });
+            } else {
+                let (a, r) = Tape {
+                    records: mo.records,
+                }
+                .step_counts();
+                out.accepted += a;
+                out.rejected += r;
+                out.checkpoints.truncate(1);
+            }
             out.checkpoints.push(Checkpoint {
                 macro_index: k + 1,
                 t: tb,
@@ -3644,9 +3666,11 @@ impl<T: Scalar> RunSpec<T> {
             }
             k += 1;
         }
-        let (a, r) = out.tape.step_counts();
-        out.accepted = a;
-        out.rejected = r;
+        if history {
+            let (a, r) = out.tape.step_counts();
+            out.accepted = a;
+            out.rejected = r;
+        }
         out.outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         if !stream_only && out.outputs.len() != self.output_times.len() + 1 {
             return Err(Error::Run(format!(
