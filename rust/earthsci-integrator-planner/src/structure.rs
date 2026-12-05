@@ -97,10 +97,10 @@ fn reads_t(names: impl IntoIterator<Item = String>) -> bool {
 /// footprint read the operator's terms' lists, the pattern its locality and
 /// radius read, so they agree with the radius even when a coupling cancels
 /// in the full mode (§5.4). `state_dependent` is
-/// [`ModelInfo::state_dependent`], computed once per model. `frozen_only`:
-/// the schedule runs the operator only frozen (D151), so nothing factors
-/// its Jacobian; its `class` is read without the cell axes and it has no
-/// `block` (§5.4, D195).
+/// [`ModelInfo::state_dependent`], computed once per model. For a
+/// `frozen_only` operator (D151), the planner reads `class` without the
+/// cell axes. A pointwise `block_diagonal` operator still has a `block`
+/// (§5.4, D195).
 #[allow(clippy::too_many_arguments)]
 pub fn structure(
     info: &ModelInfo,

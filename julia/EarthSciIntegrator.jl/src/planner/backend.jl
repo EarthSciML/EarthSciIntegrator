@@ -842,7 +842,7 @@ function cell_blocks_with_operators(a::OperatorArtifacts, axes, sizes)
     return blocks
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator; frozen_only::Bool = false)
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op)
     m, axes = ctx.model, ctx.axes
     # The cells are the run config's horizontal and vertical axes (§5.4, D123).

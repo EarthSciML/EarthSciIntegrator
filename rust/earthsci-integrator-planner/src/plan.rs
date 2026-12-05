@@ -38,11 +38,6 @@ pub struct Options {
     pub time: Option<Value>,
     /// Which of pass 8's checks run (spec/plan.md §8.1, D188).
     pub validate: Validate,
-    /// The plan cache's directory for [`plan_into`] (spec/plan.md §11,
-    /// D195); `None` takes it from the environment variable
-    /// `ESI_PLAN_CACHE`, and there is no cache when the one that applies is
-    /// empty or unset.
-    pub cache: Option<std::path::PathBuf>,
 }
 
 /// Which of pass 8's checks the planner runs (spec/plan.md §8.1, D188).
@@ -469,50 +464,55 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
 }
 
 /// Plans the run config at `path` and writes its plan directory `out`, as
-/// [`plan`] then [`Planned::write`] do, through the plan cache (spec/plan.md
-/// §11, D195): when the cache holds an entry for these inputs, its files are
-/// written instead of planning; otherwise the plan is planned, written and
-/// stored. The files written are the same either way.
+/// [`plan`] with [`astdiff::AstDiffBands`] then [`Planned::write`] do.
+/// Uses the cache in `cache_dir`, or `ESI_PLAN_CACHE` when none is given.
+/// An empty path disables the cache (spec/plan.md §11, D195).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn plan_into(
     path: &Path,
     out: &Path,
     options: &Options,
-    bands: &dyn BandSource,
+    cache_dir: Option<&Path>,
 ) -> Result<crate::cache::CacheUse> {
     use crate::cache::{self, CacheUse};
     trace("start");
     let rc = runconfig::read(path)?;
-    let Some(dir) = cache::directory(options.cache.as_deref()) else {
+    let bands = &astdiff::AstDiffBands;
+    let Some(dir) = cache::directory(cache_dir) else {
         let info = model::read(&rc)?;
         plan_read(rc, info, options, bands)?.write(out)?;
         return Ok(CacheUse::Off);
     };
-    let manifest = match cache::manifest(&rc, options) {
-        Ok(m) => m,
+    let (snapshot, key) = match cache::snapshot(&rc, options).and_then(|s| s.key().map(|k| (s, k)))
+    {
+        Ok(entry) => entry,
         Err(reason) => {
             let info = model::read(&rc)?;
             plan_read(rc, info, options, bands)?.write(out)?;
             return Ok(CacheUse::Uncacheable { reason });
         }
     };
-    let key = cache::key(&manifest)?;
     trace("cache key");
-    if let Some(files) = cache::lookup(&dir, &key, &manifest) {
+    if let Some(files) = cache::lookup(&dir, &key, &snapshot.manifest) {
         write_files(out, files)?;
         trace("written from the cache");
         return Ok(CacheUse::Hit { key });
     }
     let info = model::read(&rc)?;
-    let files = plan_read(rc, info, options, bands)?.files()?;
+    let planned = plan_read(rc, info, options, bands)?;
+    let checked = planned.inputs["model"]["sha256"].as_str() == Some(snapshot.model_hash.as_str())
+        && cache::snapshot(&planned.run_config, options).is_ok_and(|after| after == snapshot);
+    let files = planned.files()?;
+    drop(planned);
     write_files(out, files.clone())?;
-    let stored = cache::store(&dir, &key, &manifest, &files)
-        .map_err(|e| format!("{}: {e}", dir.display()))
-        .err();
-    Ok(CacheUse::Miss {
-        key,
-        store_error: stored,
-    })
+    let store_error = if checked {
+        cache::store(&dir, &key, &snapshot.manifest, &files)
+            .err()
+            .map(|e| format!("{}: {e}", dir.display()))
+    } else {
+        Some("planner inputs changed or could not be checked after planning".into())
+    };
+    Ok(CacheUse::Miss { key, store_error })
 }
 
 /// [`plan`] of a run config and its model held in memory: needs no

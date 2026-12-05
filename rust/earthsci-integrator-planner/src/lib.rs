@@ -24,14 +24,14 @@
 //!   Jacobians (§5.5.1, §8).
 //! - [`validation`]: the Gershgorin bound (§5.4) and pass 8's checks (§8).
 //! - [`plan`]: the pipeline and the plan directory.
-//! - [`cache`]: the plan cache (§11).
+//! - Native builds expose the plan cache (§11) through `plan_into`.
 //! - [`jcs`]: RFC 8785 canonical JSON (§2.1).
 
 pub mod algebraic;
 pub mod astdiff;
 pub mod axes;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod cache;
+mod cache;
 pub mod derived;
 pub mod error;
 pub mod held;

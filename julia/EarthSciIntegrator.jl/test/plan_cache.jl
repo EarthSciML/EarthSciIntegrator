@@ -3,6 +3,7 @@
 # scan follows every ref.
 
 using EarthSciIntegrator: plan, plan_into, write_plan
+using JSON
 using Test
 
 @isdefined(REPO) || include("paths.jl")
@@ -35,12 +36,38 @@ end
     @test plan_into(rc, joinpath(work, "off"); cache = nothing) === :off
     @test _plan_tree(joinpath(work, "off")) == want
 
+    @test plan_into(rc, joinpath(work, "values-miss"); bandvalues = true, cache) === :miss
+    @test plan_into(rc, joinpath(work, "values-hit"); bandvalues = true, cache) === :hit
+    @test isdir(joinpath(work, "values-miss", "validation"))
+    @test isdir(joinpath(work, "values-hit", "validation"))
+    @test _plan_tree(joinpath(work, "values-miss")) == _plan_tree(joinpath(work, "values-hit"))
+
+    # The interval key uses the same conversion as the planner.
+    rational_time = (1 // 2, 121 // 2)
+    @test plan_into(rc, joinpath(work, "time-miss"); tspan = rational_time, cache) === :miss
+    @test plan_into(rc, joinpath(work, "time-hit"); tspan = (0.5, 60.5), cache) === :hit
+    @test _plan_tree(joinpath(work, "time-miss")) == _plan_tree(joinpath(work, "time-hit"))
+
+    # A config's lexical name is part of the plan, even when the bytes are shared.
+    if !Sys.iswindows()
+        alias = joinpath(case, "alias.run.json")
+        symlink(rc, alias)
+        @test plan_into(alias, joinpath(work, "alias"); cache) === :miss
+        @test JSON.parsefile(joinpath(work, "alias", "plan.json"))["inputs"]["run_config"]["path"] == "alias.run.json"
+    end
+
     # A damaged entry misses and is replaced.
     m = EarthSciIntegrator.plan_cache_manifest(rc)
     key = EarthSciIntegrator.plan_cache_key(m)
     write(joinpath(cache, "v1", key, "files", "plan.json"), "{}")
     @test plan_into(rc, joinpath(work, "c"); cache) === :miss
     @test _plan_tree(joinpath(work, "c")) == want
+    @test plan_into(rc, joinpath(work, "c"); cache) === :hit
+    entry = joinpath(cache, "v1", key, "entry.json")
+    record = JSON.parsefile(entry)
+    record["files"] = nothing
+    write(entry, JSON.json(record))
+    @test plan_into(rc, joinpath(work, "c"); cache) === :miss
     @test plan_into(rc, joinpath(work, "c"); cache) === :hit
 
     # Any change to the run config or the model, or to the options, is a new key.
@@ -61,7 +88,7 @@ end
     root = joinpath(work, "scan", "root.esm")
     write(root, """{"models": {"A": {"subsystems": {"B": {"ref": "lib/b.esm"}, "S": {"ref": "esm:std/interp.esm"}}}}}""")
     write(joinpath(lib, "b.esm"), """{"imports": [{"ref": "\${ESI_CACHE_TEST_LIB}/c.esm"}, {"ref": "./c.esm"}]}""")
-    write(joinpath(lib, "c.esm"), "not json")
+    write(joinpath(lib, "c.esm"), "{}")
     srcrc = joinpath(work, "scan", "x.run.json")
     write(srcrc, """{"esm_integrator": "0.1.0", "model": "root.esm"}""")
     withenv("ESI_CACHE_TEST_LIB" => lib) do
@@ -74,4 +101,44 @@ end
         write(joinpath(lib, "b.esm"), """{"ref": "https://example.org/x.esm"}""")
         @test occursin("URL", EarthSciIntegrator.plan_cache_manifest(srcrc))
     end
+
+    # A source document can have different local dependencies at each mount.
+    if !Sys.iswindows()
+        left = mkpath(joinpath(work, "scan", "left"))
+        right = mkpath(joinpath(work, "scan", "right"))
+        shared = joinpath(work, "scan", "shared.esm")
+        write(shared, """{"imports": [{"ref": "local.esm"}]}""")
+        write(joinpath(root), """{"imports": [{"ref": "left/alias.esm"}, {"ref": "right/alias.esm"}]}""")
+        for d in (left, right)
+            symlink(shared, joinpath(d, "alias.esm"))
+            write(joinpath(d, "local.esm"), "{}")
+        end
+        before = EarthSciIntegrator.plan_cache_manifest(srcrc)
+        @test Set(f["path"] for f in before["files"]) == Set(
+            [
+                root, joinpath(left, "alias.esm"), joinpath(left, "local.esm"),
+                joinpath(right, "alias.esm"), joinpath(right, "local.esm"),
+            ]
+        )
+        write(joinpath(left, "local.esm"), "{ }")
+        @test EarthSciIntegrator.plan_cache_manifest(srcrc) != before
+    end
+
+    # Fingerprinting a checkout ignores outputs and explicitly nested caches.
+    package = mkpath(joinpath(work, "package"))
+    source = mkpath(joinpath(package, "src"))
+    code = joinpath(source, "Package.jl")
+    write(code, "module Package; end")
+    baseline = EarthSciIntegrator._tree_hash(package)
+    nested_cache = mkpath(joinpath(source, ".cache", "v1"))
+    entry_name = repeat("a", 64)
+    entry_dir = mkpath(joinpath(nested_cache, entry_name))
+    write(joinpath(entry_dir, "entry.json"), "{}")
+    out_dir = mkpath(joinpath(source, "out"))
+    write(joinpath(out_dir, "plan.json"), "{}")
+    write(joinpath(out_dir, "plan.report.json"), "{}")
+    @test EarthSciIntegrator._tree_hash(package, nested_cache, out_dir) == baseline
+    @test EarthSciIntegrator._tree_hash(package) == baseline
+    write(code, "module Package; answer = 42; end")
+    @test EarthSciIntegrator._tree_hash(package, nested_cache, out_dir) != baseline
 end

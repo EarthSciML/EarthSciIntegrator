@@ -1,7 +1,7 @@
 # The plan cache (spec/plan.md §11, D195): a planned run config's plan
 # directory, kept under a key that hashes every input the plan depends on, so
 # planning the same inputs again writes the stored files instead of planning.
-# The Rust planner's `cache.rs` has the same manifest, key and layout.
+# The Rust planner's `cache.rs` uses the same entry layout.
 
 """The layout and key version of a cache directory's entries (spec/plan.md §11)."""
 const PLAN_CACHE_FORMAT = 1
@@ -21,6 +21,9 @@ function plan_cache_dir()
 end
 
 _sha256_hex(bytes::AbstractVector{UInt8}) = bytes2hex(sha256(bytes))
+_sha256_hex(bytes::AbstractString) = _sha256_hex(codeunits(bytes))
+
+_cache_resource_error(e) = e isa Union{InterruptException, OutOfMemoryError}
 
 # Whether an environment variable can change what the planner or EarthSciAST
 # computes (§11.1): the ESI_, ESS_, ESM_ and EARTHSCI_ families, except the
@@ -57,16 +60,37 @@ function _cache_expand(r::AbstractString, vars::AbstractDict)
     )
 end
 
-# A document's JSON, read in the format its extension names (esm-spec §1.2.1),
-# or `nothing` when it does not decode (the load refuses it).
+# A document's JSON, read in the format its extension names (esm-spec §1.2.1).
 function _cache_document(path::AbstractString, bytes::Vector{UInt8})
     text = String(copy(bytes))
-    try
-        endswith(path, ".md") && return EarthSciAST.parse_markdown(text)
-        endswith(path, ".typ") && return EarthSciAST.parse_typst(text)
-        return JSON.parse(text)
-    catch
-        return nothing
+    endswith(path, ".md") && return EarthSciAST.parse_markdown(text)
+    endswith(path, ".typ") && return EarthSciAST.parse_typst(text)
+    return JSON.parse(text)
+end
+
+# Use the open file's identity so a rename during the scan cannot associate
+# bytes from one file with the stat of another. Reading can change atime.
+_file_stamp(s) = (s.device, s.inode, s.size, s.mtime, s.ctime)
+
+function _read_cache_input(path, stamps)
+    link = _file_stamp(lstat(path))
+    return open(path) do io
+        stamp = _file_stamp(stat(io))
+        bytes = read(io)
+        stamp == _file_stamp(stat(io)) || error("input changed while reading $path")
+        stamps[path] = (stamp, link)
+        return bytes
+    end
+end
+
+function _cache_inputs_unchanged(stamps, vars)
+    return try
+        all(_file_stamp(stat(path)) == stamp && _file_stamp(lstat(path)) == link for (path, (stamp, link)) in stamps) &&
+            all(get(ENV, k, nothing) == v for (k, v) in vars) &&
+            all(haskey(vars, k) for k in keys(ENV) if _planner_variable(k))
+    catch e
+        _cache_resource_error(e) && rethrow()
+        false
     end
 end
 
@@ -74,15 +98,48 @@ end
 # EarthSciIntegrator's dependency closure that is loaded. A package installed
 # in a depot's `packages` directory or among the standard libraries is
 # immutable and named by its path; any other (a developed package, this one
-# from a checkout) by the hash of its files. Computed once per session.
-const _BUILD_IDENTITY = Ref{Union{Nothing, Dict{String, Any}}}(nothing)
+# from a checkout) by the hash of its package files.
 
-function _tree_hash(dir::AbstractString)
-    entries = String[]
-    for (root, dirs, files) in walkdir(dir)
-        filter!(d -> !(d in (".git", "test", "docs")), dirs)
-        for f in files
-            push!(entries, joinpath(root, f))
+const _PLAN_OUTPUT_NAMES = ("plan.json", "plan.report.json", "derived", "validation")
+
+# Resolve existing ancestors as well, so generated paths passed through
+# symlinks can be excluded before the files exist.
+function _cache_build_path(path::AbstractString)
+    p = abspath(path)
+    ispath(p) && return realpath(p)
+    return joinpath(_cache_build_path(dirname(p)), basename(p))
+end
+
+function _tree_hash(dir::AbstractString, cache_entries = nothing, output = nothing)
+    dir = realpath(dir)
+    # Hash the package's declarations, source, extensions, and runtime data.
+    # A plan or cache written elsewhere in the checkout is not package code.
+    entries = filter(
+        isfile, [
+            joinpath(dir, name) for name in (
+                    "Project.toml", "JuliaProject.toml", "Artifacts.toml", "LocalPreferences.toml",
+                )
+        ]
+    )
+    for name in ("src", "ext", "data", "lib", "deps")
+        path = joinpath(dir, name)
+        isdir(path) || continue
+        for (root, dirs, files) in walkdir(path)
+            plan_output = root == output || ("plan.json" in files && "plan.report.json" in files)
+            filter!(dirs) do name
+                name in _PLAN_OUTPUT_NAMES && plan_output && return false
+                child = joinpath(root, name)
+                child == cache_entries && return false
+                # Exclude existing caches at other locations as well, so the
+                # identity stays the same when callers switch cache directories.
+                return name != "v$PLAN_CACHE_FORMAT" || !all(
+                    n -> occursin(r"\A(?:[0-9a-f]{64}|\.(?:tmp|trash)-[0-9a-f]{64}-.+)\z", n), readdir(child)
+                )
+            end
+            for f in files
+                f in _PLAN_OUTPUT_NAMES && plan_output && continue
+                push!(entries, joinpath(root, f))
+            end
         end
     end
     sort!(entries)
@@ -98,8 +155,7 @@ function _immutable_package(dir::AbstractString)
     return any(d -> startswith(dir, joinpath(d, "packages") * "/"), DEPOT_PATH)
 end
 
-function plan_build_identity()
-    _BUILD_IDENTITY[] === nothing || return _BUILD_IDENTITY[]
+function plan_build_identity(cache_entries = nothing, output = nothing)
     packages = Dict{String, Any}()
     todo = Base.PkgId[Base.PkgId(@__MODULE__)]
     seen = Set{Base.PkgId}()
@@ -112,7 +168,7 @@ function plan_build_identity()
         dir === nothing && continue
         packages[string(id.uuid)] = Dict{String, Any}(
             "name" => id.name,
-            "identity" => _immutable_package(dir) ? dir : _tree_hash(dir)
+            "identity" => _immutable_package(dir) ? dir : _tree_hash(dir, cache_entries, output)
         )
         proj = joinpath(dir, "Project.toml")
         isfile(proj) || continue
@@ -120,11 +176,10 @@ function plan_build_identity()
             push!(todo, Base.PkgId(Base.UUID(uuid), name))
         end
     end
-    _BUILD_IDENTITY[] = Dict{String, Any}(
+    return Dict{String, Any}(
         "julia" => string(VERSION) * "+" * Base.GIT_VERSION_INFO.commit,
         "packages" => packages
     )
-    return _BUILD_IDENTITY[]
 end
 
 """
@@ -135,12 +190,27 @@ options, or, as a string, why it has none (the run config does not read, its
 model is a toy, or a ref this scan cannot resolve to a local file, which the
 load may read some other way).
 """
-function plan_cache_manifest(config_path::AbstractString; tspan = nothing, validate = nothing, bandvalues::Bool = false)
+function plan_cache_manifest(
+        config_path::AbstractString; tspan = nothing, validate = nothing, bandvalues::Bool = false,
+        stamps = Dict{String, Any}(), cache = nothing, output = nothing
+    )
+    # The planner converts the first two numeric bounds to Float64 (time.jl).
+    # Key their bits so canonical JSON keeps the distinction between signed zeros.
+    time = if tspan === nothing
+        nothing
+    else
+        Any[
+            value isa Real && !(value isa Bool) ?
+                Dict("float64" => string(reinterpret(UInt64, Float64(value)); base = 16, pad = 16)) : value
+                for value in (tspan[1], tspan[2])
+        ]
+    end
     isfile(config_path) || return "no run config at $config_path"
-    rc_bytes = read(config_path)
+    rc_bytes = _read_cache_input(config_path, stamps)
     config = try
         JSON.parse(String(copy(rc_bytes)))
-    catch
+    catch e
+        _cache_resource_error(e) && rethrow()
         return "the run config is not JSON"
     end
     model = config isa AbstractDict ? get(config, "model", nothing) : nothing
@@ -152,42 +222,43 @@ function plan_cache_manifest(config_path::AbstractString; tspan = nothing, valid
     queue = String[root]
     while !isempty(queue)
         lexical = pop!(queue)
-        ispath(lexical) || return "cannot resolve $lexical"
-        identity = realpath(lexical)
-        haskey(files, identity) && continue
-        bytes = read(identity)
-        files[identity] = _sha256_hex(bytes)
-        doc = _cache_document(identity, bytes)
-        doc === nothing && continue
-        bases = unique!([dirname(identity), dirname(lexical)])
+        haskey(files, lexical) && continue
+        isfile(lexical) || return "cannot resolve $lexical"
+        bytes = _read_cache_input(lexical, stamps)
+        files[lexical] = _sha256_hex(bytes)
+        # EarthSciAST chooses both the parser and the reference base from
+        # the lexical name. Two aliases of one file can load different inputs.
+        doc = try
+            _cache_document(lexical, bytes)
+        catch e
+            _cache_resource_error(e) && rethrow()
+            return "cannot parse $lexical"
+        end
         for r in _collect_refs!(String[], doc)
             startswith(r, "esm:") && continue
             expanded = _cache_expand(r, vars)
             startswith(expanded, "esm:") && continue
             (startswith(expanded, "http://") || startswith(expanded, "https://")) &&
                 return "the ref $r names a URL"
-            found = false
-            for b in bases
-                p = joinpath(b, expanded)
-                isfile(p) || continue
-                push!(queue, p)
-                found = true
-            end
-            found || return "the ref $r in $identity names no file"
+            p = abspath(joinpath(dirname(lexical), expanded))
+            isfile(p) || return "the ref $r in $lexical names no file"
+            push!(queue, p)
         end
     end
     for (k, v) in ENV
         _planner_variable(k) && (vars[k] = v)
     end
+    cache_entries = cache === nothing ? nothing : _cache_build_path(_cache_entries(cache))
+    output = output === nothing ? nothing : _cache_build_path(output)
     return Dict{String, Any}(
         "format" => PLAN_CACHE_FORMAT,
-        "planner" => Dict{String, Any}("implementation" => "julia", "build" => plan_build_identity()),
+        "planner" => Dict{String, Any}("implementation" => "julia", "build" => plan_build_identity(cache_entries, output)),
         "options" => Dict{String, Any}(
-            "time" => tspan === nothing ? nothing : Any[tspan...],
+            "time" => time,
             "validate" => validate === nothing ? "structural" : String(validate),
             "bandvalues" => bandvalues
         ),
-        "run_config" => Dict{String, Any}("path" => realpath(config_path), "sha256" => _sha256_hex(rc_bytes)),
+        "run_config" => Dict{String, Any}("path" => abspath(config_path), "sha256" => _sha256_hex(rc_bytes)),
         "model" => Dict{String, Any}("path" => model),
         "files" => Any[Dict{String, Any}("path" => p, "sha256" => files[p]) for p in sort!(collect(keys(files)))],
         "environment" => vars
@@ -199,24 +270,6 @@ plan_cache_key(manifest) = _sha256_hex(Vector{UInt8}(jcs(manifest)))
 
 _cache_entries(dir) = joinpath(dir, "v$PLAN_CACHE_FORMAT")
 
-# The relative paths of a plan directory's files, as `plan_into` stores them.
-function _plan_dir_files(dir::AbstractString)
-    out = Dict{String, Vector{UInt8}}()
-    for x in ("plan.json", "plan.report.json")
-        p = joinpath(dir, x)
-        isfile(p) && (out[x] = read(p))
-    end
-    for sub in ("derived", "validation")
-        d = joinpath(dir, sub)
-        isdir(d) || continue
-        for f in readdir(d)
-            p = joinpath(d, f)
-            isfile(p) && (out["$sub/$f"] = read(p))
-        end
-    end
-    return out
-end
-
 """
     plan_cache_lookup(dir, key, manifest) -> Union{Dict{String, Vector{UInt8}}, Nothing}
 
@@ -226,23 +279,36 @@ otherwise (a miss).
 """
 function plan_cache_lookup(dir::AbstractString, key::AbstractString, manifest)
     entry = joinpath(_cache_entries(dir), key)
-    record = try
-        JSON.parsefile(joinpath(entry, "entry.json"))
-    catch
+    try
+        record = JSON.parsefile(joinpath(entry, "entry.json"))
+        record isa AbstractDict || return nothing
+        paths = get(record, "files", nothing)
+        paths isa AbstractDict || return nothing
+        jcs(get(record, "manifest", nothing)) == jcs(manifest) || return nothing
+        out = Dict{String, Vector{UInt8}}()
+        for (path, hash) in paths
+            (
+                path in ("plan.json", "plan.report.json") ||
+                    occursin(r"\A(?:derived/[^/\\:\x00]+\.esm|validation/[^/\\:\x00]+\.bandvalues\.json)\z", path)
+            ) ||
+                return nothing
+            startswith(path, "validation/") && !manifest["options"]["bandvalues"] && return nothing
+            hash isa AbstractString || return nothing
+            bytes = read(joinpath(entry, "files", path))
+            _sha256_hex(bytes) == hash || return nothing
+            out[path] = bytes
+        end
+        all(haskey(out, p) for p in ("plan.json", "plan.report.json")) || return nothing
+        plan_doc = JSON.parse(String(copy(out["plan.json"])))
+        derived = get(plan_doc, "derived", nothing)
+        derived isa AbstractDict || return nothing
+        all(haskey(out, path) && get(paths, path, nothing) == get(doc, "sha256", nothing) for (path, doc) in derived) ||
+            return nothing
+        return out
+    catch e
+        _cache_resource_error(e) && rethrow()
         return nothing
     end
-    (record isa AbstractDict && haskey(record, "manifest") && haskey(record, "files")) || return nothing
-    jcs(record["manifest"]) == jcs(manifest) || return nothing
-    out = Dict{String, Vector{UInt8}}()
-    for (path, hash) in record["files"]
-        any(s -> s in ("", ".", ".."), split(path, '/')) && return nothing
-        p = joinpath(entry, "files", path)
-        isfile(p) || return nothing
-        bytes = read(p)
-        _sha256_hex(bytes) == hash || return nothing
-        out[path] = bytes
-    end
-    return haskey(out, "plan.json") ? out : nothing
 end
 
 _cache_unique(prefix) = ".$prefix-$(gethostname())-$(getpid())-$(time_ns())"
@@ -268,32 +334,34 @@ function plan_cache_store(dir::AbstractString, key::AbstractString, manifest, fi
             record[path] = _sha256_hex(bytes)
         end
         write(joinpath(tmp, "entry.json"), JSON.json(Dict{String, Any}("manifest" => manifest, "files" => record)))
-    catch
+        dest = joinpath(root, key)
+        # Use atomic rename without Julia's copy fallback.
+        _rename(src, dst) = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), src, dst)
+        err = _rename(tmp, dest)
+        err == 0 && return nothing
+        plan_cache_lookup(dir, key, manifest) === nothing || return nothing
+        if ispath(dest)
+            trash = joinpath(root, _cache_unique("trash-$key"))
+            _rename(dest, trash) == 0 && rm(trash; force = true, recursive = true)
+        end
+        err = _rename(tmp, dest)
+        err == 0 && return nothing
+        plan_cache_lookup(dir, key, manifest) === nothing || return nothing
+        Base.uv_error("could not rename $tmp to $dest", err)
+    finally
         rm(tmp; force = true, recursive = true)
-        rethrow()
     end
-    dest = joinpath(root, key)
-    # rename(2), atomic within a file system; it fails when `dst` is a
-    # directory that is not empty (an entry another planner stored).
-    _rename(src, dst) = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), src, dst) == 0
-    _rename(tmp, dest) && return nothing
-    if plan_cache_lookup(dir, key, manifest) === nothing && ispath(dest)
-        trash = joinpath(root, _cache_unique("trash-$key"))
-        _rename(dest, trash) && rm(trash; force = true, recursive = true)
-        _rename(tmp, dest) && return nothing
-    end
-    rm(tmp; force = true, recursive = true)
     return nothing
 end
 
-function _write_plan_files(dir::AbstractString, files::AbstractDict)
-    for x in ("plan.json", "plan.report.json", "derived", "validation")
+function _write_plan_files(dir::AbstractString, files::AbstractDict; bandvalues::Bool)
+    for x in _PLAN_OUTPUT_NAMES
         rm(joinpath(dir, x); force = true, recursive = true)
     end
     mkpath(joinpath(dir, "derived"))
+    bandvalues && mkpath(joinpath(dir, "validation"))
     for (path, bytes) in files
         path == "plan.json" && continue
-        mkpath(dirname(joinpath(dir, path)))
         write(joinpath(dir, path), bytes)
     end
     write(joinpath(dir, "plan.json"), files["plan.json"])
@@ -317,26 +385,47 @@ function plan_into(
         cache::Union{Nothing, AbstractString} = plan_cache_dir()
     )
     validate === nothing || (validate = check_validate(validate))
-    fresh() = write_plan(plan(config_path; tspan, validate), dir; bandvalues)
+    planning_time = tspan
+    fresh() = plan(config_path; tspan = planning_time, validate)
     if cache === nothing || isempty(cache)
-        fresh()
+        write_plan(fresh(), dir; bandvalues)
         return :off
     end
-    manifest = plan_cache_manifest(config_path; tspan, validate, bandvalues)
-    if manifest isa AbstractString
-        fresh()
+    stamps = Dict{String, Any}()
+    prepared = try
+        planning_time = tspan === nothing ? nothing : (tspan[1], tspan[2])
+        manifest = plan_cache_manifest(config_path; tspan = planning_time, validate, bandvalues, stamps, cache, output = dir)
+        manifest isa AbstractString ? nothing : (manifest, plan_cache_key(manifest))
+    catch e
+        _cache_resource_error(e) && rethrow()
+        nothing
+    end
+    if prepared === nothing
+        write_plan(fresh(), dir; bandvalues)
         return :uncacheable
     end
-    key = plan_cache_key(manifest)
+    manifest, key = prepared
+    vars = manifest["environment"]
     files = plan_cache_lookup(cache, key, manifest)
-    if files !== nothing
-        _write_plan_files(dir, files)
+    if files !== nothing && _cache_inputs_unchanged(stamps, vars)
+        _write_plan_files(dir, files; bandvalues)
         return :hit
     end
-    fresh()
+    draft = fresh()
+    files = _plan_output_files(draft; bandvalues)
+    _write_plan_files(dir, files; bandvalues)
+    # The normal planner opens its own files. Store only when the inputs
+    # remained stable while it ran and the config and model bytes agree.
+    inputs = draft.ctx.inputs
+    if !_cache_inputs_unchanged(stamps, vars) ||
+            _sha256_hex(inputs.config_bytes) != manifest["run_config"]["sha256"] ||
+            !any(f -> f["path"] == inputs.model_path && f["sha256"] == _sha256_hex(inputs.model_bytes), manifest["files"])
+        return :uncacheable
+    end
     try
-        plan_cache_store(cache, key, manifest, _plan_dir_files(dir))
+        plan_cache_store(cache, key, manifest, files)
     catch e
+        _cache_resource_error(e) && rethrow()
         @warn "the plan was not stored in the plan cache $cache" exception = e
     end
     return :miss

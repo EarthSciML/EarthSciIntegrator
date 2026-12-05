@@ -722,10 +722,9 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
-/// The operators the schedule runs only frozen (D145, D151): each is named
-/// by some node's `frozen` list and by no `leaf`, `coupled` or `solve` node.
-/// Such an operator's tendency is a constant of each step it is added to, so
-/// nothing reads its Jacobian.
+/// The operators the schedule runs only frozen (D145, D151). The schedule
+/// names each in a `frozen` or `frozen_first` list and gives it no other
+/// advancing role, so its tendency is constant and needs no Jacobian.
 pub fn frozen_only(root: &Node) -> BTreeSet<String> {
     let mut frozen = BTreeSet::new();
     let mut advanced = BTreeSet::new();
