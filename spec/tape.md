@@ -54,6 +54,8 @@ A checkpoint is taken at a macro-step boundary and holds everything needed to re
 
 Restart (architecture §11) uses the same contents. At M1 the adjoint checkpoints every macro step in memory; the planner's checkpoint schedule (D34) replaces this at M4.
 
+A forward run that will be neither replayed nor differentiated MAY be run without history (D192). It keeps only the initial and latest checkpoints and discards each macro step's tape records after counting its accepted and rejected steps. A schedule driven by state-dependent step limits keeps only its current boundary and reason. Storage for an already resolved fixed-step schedule and for saved outputs follows their own lifetimes. Step counts, outputs, streamed records and the end state are unchanged. A run whose config has an `adjoint` block, and every replay, keeps the whole history regardless. In the Rust runtime set `RunSpec::history = false` to disable history.
+
 ## 5. Serialized form
 
 For tests and debugging, an implementation can write its tape as JSON Lines, one object per invocation in execution order:

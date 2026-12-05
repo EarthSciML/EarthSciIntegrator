@@ -55,6 +55,25 @@ fn macros(run: &ForwardRun<f64>) -> Vec<(f64, f64, String)> {
         .collect()
 }
 
+fn check_without_history(mut spec: RunSpec<f64>, run: &ForwardRun<f64>) {
+    spec.history = false;
+    let limited = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert!(limited.tape.records.is_empty());
+    assert_eq!(limited.checkpoints.len(), 2);
+    assert_eq!(limited.outputs, run.outputs);
+    assert_eq!(
+        (limited.accepted, limited.rejected),
+        (run.accepted, run.rejected)
+    );
+    let (end, expected) = (
+        limited.checkpoints.last().unwrap(),
+        run.checkpoints.last().unwrap(),
+    );
+    assert_eq!(end.macro_index, expected.macro_index);
+    assert_eq!(end.t.to_bits(), expected.t.to_bits());
+    assert_eq!(end.u, expected.u);
+}
+
 #[test]
 fn planned_map() {
     let (run, _) = run_case("map");
@@ -96,6 +115,7 @@ fn planned_limits() {
     // The tape replays the run exactly.
     let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+    check_without_history(spec, &run);
 }
 
 #[test]
@@ -171,7 +191,7 @@ fn every_node() {
 #[test]
 fn limits_after_solve() {
     let z = 0.6823278038280195;
-    let (run, _) = run_fixture("toy_solve_limit", "after");
+    let (run, spec) = run_fixture("toy_solve_limit", "after");
     let m = macros(&run);
     // 0.1/(z + 0.01) = 0.1444, floored to 0.14: seven steps, then 0.02.
     assert_eq!(m.len(), 8, "{m:?}");
@@ -207,6 +227,7 @@ fn limits_after_solve() {
         want *= 1.0 - z * dt;
     }
     assert!((x[0] - want).abs() < 1e-12, "{x:?} {want}");
+    check_without_history(spec, &run);
     // Before the solve (the default), the first step sees z = 0: lim = 10,
     // so the maximum 1 s is the whole run.
     let (run, _) = run_fixture("toy_solve_limit", "before");
