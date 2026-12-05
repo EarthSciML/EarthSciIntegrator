@@ -15,7 +15,7 @@ using Test
 
 const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "run-configs", "valid")
 
-@testset "EarthSciIntegrator" begin
+@testset verbose = true "EarthSciIntegrator" begin
     @testset "run-config fixtures target this spec version" begin
         files = filter(endswith(".json"), readdir(FIXTURES; join = true))
         @test !isempty(files)
@@ -444,32 +444,38 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
-    include("test_operators.jl")
-    include("oracle.jl")
-    include("conformance.jl")
-    include("rosenbrock.jl")
-    include("forward_workspaces.jl")
-    include("extra.jl")
-    include("leaf_state.jl")
-    include("frozen_runtime.jl")
-    include("held_runtime.jl")
-    include("split_explicit.jl")
-    include("map_parameter_runtime.jl")
-    include("step_increment_runtime.jl")
-    include("implicit.jl")
-    include("planner_pure.jl")
-    include("planner.jl")
-    include("planner_fixtures.jl")
-    include("plan_cache.jl")
-    include("zarr_output.jl")
-    include("observed.jl")
-    include("algebraic_runtime.jl")
-    include("column_runtime.jl")
-    include("cell_block_runtime.jl")
-    include("map_limit_runtime.jl")
-    include("m2.jl")
-    include("m2_data.jl")
-    include("m3.jl")
-    include("switching.jl")
-    include("mosaic_eqwefic.jl")    # opt-in: EQWEFIC_DIR
+    for file in (
+            "test_operators.jl",
+            "oracle.jl",
+            "conformance.jl",
+            "rosenbrock.jl",
+            "forward_workspaces.jl",
+            "extra.jl",
+            "leaf_state.jl",
+            "frozen_runtime.jl",
+            "held_runtime.jl",
+            "split_explicit.jl",
+            "map_parameter_runtime.jl",
+            "step_increment_runtime.jl",
+            "implicit.jl",
+            "planner_pure.jl",
+            "planner.jl",
+            "planner_fixtures.jl",
+            "plan_cache.jl",
+            "zarr_output.jl",
+            "observed.jl",
+            "algebraic_runtime.jl",
+            "column_runtime.jl",
+            "cell_block_runtime.jl",
+            "map_limit_runtime.jl",
+            "m2.jl",
+            "m2_data.jl",
+            "m3.jl",
+            "switching.jl",
+            "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
+        )
+        @testset "$file" begin
+            include(file)
+        end
+    end
 end
