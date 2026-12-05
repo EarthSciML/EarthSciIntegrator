@@ -80,7 +80,8 @@ function parse_linsolve(x, s::Structure, id)
         s isa ColumnStructure || throw(
             ConfigError(
                 "leaf $id: linsolve banded needs column storage (operator-interface.md §4, §8.3: " *
-                    "the states its own operators write, each holding the vertical axis of its column operators or a face set of it, over the same horizontal positions)"
+                    "the states its own operators write, each whole, holding the vertical axis of its column operators or a face set of it at one dimension at most, " *
+                    "over the same horizontal index sets, one of them holding the axis)"
             )
         )
         isempty(opts) || throw(ConfigError("leaf $id: banded takes no options"))
@@ -350,19 +351,27 @@ end
 # j = m-1, …, 0, `y_j ← y_j - l_ij y_i` over ascending i in j+1..j+kl, then
 # exchange j undone.
 #
-# The decoupled DOFs of a column structure (D153) make W = [[A, B], [0, D]],
+# A column with a border (D188) is [[A, B], [C, D]], solved through the Schur
+# complement of A: the factorization replaces B by Z = A⁻¹B (one banded solve
+# per border column) and factors S = D − C Z (each entry D_ij − Σ_l C_il Z_lj,
+# l ascending) by `dense_lu`; the solve takes y = A⁻¹ b_A, solves
+# S x_B = b_B − C y and sets x_A = y − Z x_B; the transposed solve solves
+# Sᵀ y_B = b_B − Zᵀ b_A, then Aᵀ y_A = b_A − Cᵀ y_B.
+#
+# The decoupled DOFs of a column structure (D153) make W = [[W_c, B], [0, D]],
 # D diagonal: the solve divides the decoupled entries by D, subtracts each
 # coupling's B_rc x_c from its row in ascending coupling order, then solves
 # the columns; the transposed solve solves the columns transposed, subtracts
 # each coupling's B_rc y_r from c's entry, then divides by D.
 
-"""Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based)."""
+"""Per-column LU factors of a banded W; `perm[col*m + k + 1]` the local row swapped with row k of column col (0-based); `schur[col + 1]` the factored Schur complement of a column with a border."""
 struct BandedLU{T}
     s::ColumnStructure
     m::Int
     ld::Int
     F::Vector{T}
     perm::Vector{Int}
+    schur::Vector{DenseLU{T}}
     ok::Bool
 end
 
@@ -379,6 +388,12 @@ function form_W(J::BandedJacobian, α, mass = nothing)
             W[o] = α - J.data[o]
         end
     end
+    @inbounds for col in 0:(s.ncols - 1), i in 0:(s.nbd - 1)
+        if mass === nothing || !mass[column_border_dof(s, col, i) + 1]
+            o = _d_at(s, col, i, i) + 1
+            W[o] = α - J.data[o]
+        end
+    end
     nb = _nband(s)
     @inbounds for (k, d) in enumerate(s.decoupled)
         if mass === nothing || !mass[d + 1]
@@ -388,11 +403,54 @@ function form_W(J::BandedJacobian, α, mass = nothing)
     return BandedJacobian{T}(s, m, ld, W)
 end
 
+# Column `col`'s banded A y = y in place, from the factors `a` and exchanges `perm`.
+function _band_solve!(y, a, perm, s::ColumnStructure, ld, col)
+    m, kl, ku = s.m, s.kl, s.ku
+    at(r, c) = col * ld * m + c * ld + kl + ku + r - c + 1
+    @inbounds for k in 0:(m - 1)
+        p = perm[col * m + k + 1]
+        p != k && ((y[k + 1], y[p + 1]) = (y[p + 1], y[k + 1]))
+        for i in (k + 1):min(k + kl, m - 1)
+            y[i + 1] = y[i + 1] - a[at(i, k)] * y[k + 1]
+        end
+    end
+    @inbounds for j in (m - 1):-1:0
+        y[j + 1] = y[j + 1] / a[at(j, j)]
+        for i in max(0, j - kl - ku):(j - 1)
+            y[i + 1] = y[i + 1] - a[at(i, j)] * y[j + 1]
+        end
+    end
+    return y
+end
+
+# Column `col`'s banded Aᵀ y = y in place.
+function _band_solve_transpose!(y, a, perm, s::ColumnStructure, ld, col)
+    m, kl, ku = s.m, s.kl, s.ku
+    at(r, c) = col * ld * m + c * ld + kl + ku + r - c + 1
+    # Uᵀ by ascending columns.
+    @inbounds for j in 0:(m - 1)
+        y[j + 1] = y[j + 1] / a[at(j, j)]
+        for i in (j + 1):min(j + kl + ku, m - 1)
+            y[i + 1] = y[i + 1] - a[at(j, i)] * y[j + 1]
+        end
+    end
+    # Lᵀ by descending columns, each exchange undone after its column.
+    @inbounds for j in (m - 1):-1:0
+        for i in (j + 1):min(j + kl, m - 1)
+            y[j + 1] = y[j + 1] - a[at(i, j)] * y[i + 1]
+        end
+        p = perm[col * m + j + 1]
+        p != j && ((y[j + 1], y[p + 1]) = (y[p + 1], y[j + 1]))
+    end
+    return y
+end
+
 function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
     s, m, ld = W.s, W.m, W.ld
-    kl, ku = s.kl, s.ku
+    kl, ku, nbd = s.kl, s.ku, s.nbd
     a = W.data
     perm = Vector{Int}(undef, m * s.ncols)
+    schur = DenseLU{T}[]
     @inbounds for col in 0:(s.ncols - 1)
         at(r, c) = _band_at(W, col, r, c) + 1
         for k in 0:(m - 1)
@@ -414,7 +472,7 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
                 end
             end
             piv = a[at(k, k)]
-            _singular_pivot(piv) && return BandedLU{T}(s, m, ld, a, perm, false)
+            _singular_pivot(piv) && return BandedLU{T}(s, m, ld, a, perm, schur, false)
             pinv = inv(piv)
             for i in (k + 1):rmax
                 a[at(i, k)] = a[at(i, k)] * pinv
@@ -429,17 +487,44 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool) where {T}
     end
     nb = _nband(s)
     for k in eachindex(s.decoupled)
-        _singular_pivot(a[nb + k]) && return BandedLU{T}(s, m, ld, a, perm, false)
+        _singular_pivot(a[nb + k]) && return BandedLU{T}(s, m, ld, a, perm, schur, false)
     end
-    return BandedLU{T}(s, m, ld, a, perm, true)
+    if nbd > 0
+        y = Vector{T}(undef, m)
+        @inbounds for col in 0:(s.ncols - 1)
+            # Z = A⁻¹ B, in place of B.
+            for j in 0:(nbd - 1)
+                for l in 0:(m - 1)
+                    y[l + 1] = a[_b_at(s, col, l, j) + 1]
+                end
+                _band_solve!(y, a, perm, s, ld, col)
+                for l in 0:(m - 1)
+                    a[_b_at(s, col, l, j) + 1] = y[l + 1]
+                end
+            end
+            # S = D − C Z.
+            S = Matrix{T}(undef, nbd, nbd)
+            for j in 0:(nbd - 1), i in 0:(nbd - 1)
+                v = a[_d_at(s, col, i, j) + 1]
+                for l in 0:(m - 1)
+                    v = v - a[_c_at(s, col, i, l) + 1] * a[_b_at(s, col, l, j) + 1]
+                end
+                S[i + 1, j + 1] = v
+            end
+            F = lu_factor(S, pivot)
+            push!(schur, F)
+            F.ok || return BandedLU{T}(s, m, ld, a, perm, schur, false)
+        end
+    end
+    return BandedLU{T}(s, m, ld, a, perm, schur, true)
 end
 
 function lu_solve(F::BandedLU, b::AbstractVector)
-    s, m, a = F.s, F.m, F.F
-    kl, ku = s.kl, s.ku
+    s, m, a, nbd = F.s, F.m, F.F, F.s.nbd
     T = promote_type(eltype(a), eltype(b))
     x = Vector{T}(undef, length(b))
     y = Vector{T}(undef, m)
+    z = Vector{T}(undef, nbd)
     nb, nd = _nband(s), length(s.decoupled)
     # The decoupled DOFs, then the couplings, into a copy of b.
     bb = copyto!(similar(x), b)
@@ -451,21 +536,24 @@ function lu_solve(F::BandedLU, b::AbstractVector)
         bb[r + 1] = bb[r + 1] - a[nb + nd + j] * bb[c + 1]
     end
     @inbounds for col in 0:(s.ncols - 1)
-        at(r, c) = col * F.ld * m + c * F.ld + kl + ku + r - c + 1
         for l in 0:(m - 1)
             y[l + 1] = bb[column_dof(s, col, l) + 1]
         end
-        for k in 0:(m - 1)
-            p = F.perm[col * m + k + 1]
-            p != k && ((y[k + 1], y[p + 1]) = (y[p + 1], y[k + 1]))
-            for i in (k + 1):min(k + kl, m - 1)
-                y[i + 1] = y[i + 1] - a[at(i, k)] * y[k + 1]
+        _band_solve!(y, a, F.perm, s, F.ld, col)
+        if nbd > 0
+            for i in 0:(nbd - 1)
+                v = bb[column_border_dof(s, col, i) + 1]
+                for l in 0:(m - 1)
+                    v = v - a[_c_at(s, col, i, l) + 1] * y[l + 1]
+                end
+                z[i + 1] = v
             end
-        end
-        for j in (m - 1):-1:0
-            y[j + 1] = y[j + 1] / a[at(j, j)]
-            for i in max(0, j - kl - ku):(j - 1)
-                y[i + 1] = y[i + 1] - a[at(i, j)] * y[j + 1]
+            xb = lu_solve(F.schur[col + 1], z)
+            for l in 0:(m - 1), j in 0:(nbd - 1)
+                y[l + 1] = y[l + 1] - a[_b_at(s, col, l, j) + 1] * xb[j + 1]
+            end
+            for i in 0:(nbd - 1)
+                x[column_border_dof(s, col, i) + 1] = xb[i + 1]
             end
         end
         for l in 0:(m - 1)
@@ -476,31 +564,32 @@ function lu_solve(F::BandedLU, b::AbstractVector)
 end
 
 function lu_solve_transpose(F::BandedLU, b::AbstractVector)
-    s, m, a = F.s, F.m, F.F
-    kl, ku = s.kl, s.ku
+    s, m, a, nbd = F.s, F.m, F.F, F.s.nbd
     T = promote_type(eltype(a), eltype(b))
     x = Vector{T}(undef, length(b))
     y = Vector{T}(undef, m)
+    z = Vector{T}(undef, nbd)
     @inbounds for col in 0:(s.ncols - 1)
-        at(r, c) = col * F.ld * m + c * F.ld + kl + ku + r - c + 1
         for l in 0:(m - 1)
             y[l + 1] = b[column_dof(s, col, l) + 1]
         end
-        # Uᵀ by ascending columns.
-        for j in 0:(m - 1)
-            y[j + 1] = y[j + 1] / a[at(j, j)]
-            for i in (j + 1):min(j + kl + ku, m - 1)
-                y[i + 1] = y[i + 1] - a[at(j, i)] * y[j + 1]
+        if nbd > 0
+            for j in 0:(nbd - 1)
+                v = b[column_border_dof(s, col, j) + 1]
+                for l in 0:(m - 1)
+                    v = v - a[_b_at(s, col, l, j) + 1] * y[l + 1]
+                end
+                z[j + 1] = v
+            end
+            yb = lu_solve_transpose(F.schur[col + 1], z)
+            for l in 0:(m - 1), i in 0:(nbd - 1)
+                y[l + 1] = y[l + 1] - a[_c_at(s, col, i, l) + 1] * yb[i + 1]
+            end
+            for j in 0:(nbd - 1)
+                x[column_border_dof(s, col, j) + 1] = yb[j + 1]
             end
         end
-        # Lᵀ by descending columns, each exchange undone after its column.
-        for j in (m - 1):-1:0
-            for i in (j + 1):min(j + kl, m - 1)
-                y[j + 1] = y[j + 1] - a[at(i, j)] * y[i + 1]
-            end
-            p = F.perm[col * m + j + 1]
-            p != j && ((y[j + 1], y[p + 1]) = (y[p + 1], y[j + 1]))
-        end
+        _band_solve_transpose!(y, a, F.perm, s, F.ld, col)
         for l in 0:(m - 1)
             x[column_dof(s, col, l) + 1] = y[l + 1]
         end

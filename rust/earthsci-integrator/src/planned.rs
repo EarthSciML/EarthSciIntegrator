@@ -33,7 +33,7 @@ use earthsci_ast::{
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, Dofs, Forcing, Program,
 };
-use earthsci_integrator_solvers::linalg::ColumnVar;
+use earthsci_integrator_solvers::linalg::{ColumnAxis, ColumnVar};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -741,9 +741,16 @@ pub(crate) struct Switching {
     time: Option<Document>,
 }
 
-/// A state's dimension that is a column operator's axis or one of its face
-/// sets (0-based), and the shape's other index sets (D153).
-type ColumnDim = (usize, Vec<String>);
+/// A column operator's index sets (spec/plan.md §5.4, D131, D153, D188):
+/// its vertical axis (`structure.column.axis`), the index sets that are
+/// that axis or one of its face sets (`faces`), and the other axes
+/// (`other`). Every other index set of a state's shape is horizontal.
+#[derive(Debug, Clone)]
+struct ColumnSets {
+    axis: String,
+    vertical: Vec<String>,
+    other: Vec<String>,
+}
 
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
@@ -789,12 +796,8 @@ pub struct PlannedOperator {
     split_jacobian: bool,
     /// Its locality class (spec/plan.md §5.2).
     class: String,
-    /// A column operator's vertical axis (`structure.column.axis`) and,
-    /// for each state of `states`, the 0-based dimension of its shape that
-    /// is that axis or one of its face sets (`structure.column.faces`), with
-    /// the shape's other index sets, if it has exactly one such dimension
-    /// (D131, D153).
-    column: Option<(String, Vec<Option<ColumnDim>>)>,
+    /// A column operator's index sets (D131, D153, D188).
+    column: Option<ColumnSets>,
     /// The switching surfaces (spec/methods.md §16.2), `None` for an
     /// operator without any.
     pub(crate) switching: Option<Switching>,
@@ -951,63 +954,82 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         Some(&self.class)
     }
     fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
+        // D131's uniform columns: every variable of one shape, its vertical
+        // dimension preceded by horizontal ones only, no other axes.
         let ColumnVariables { axis, ncols, vars } =
             <Self as Operator<T>>::column_variables(self, dofs)?;
-        let first = vars.first()?;
+        let uniform = |v: &ColumnVar| -> Option<(usize, usize)> {
+            let at = v.dims.iter().position(|d| d.1 == ColumnAxis::Vertical)?;
+            if v.dims.iter().any(|d| d.1 == ColumnAxis::Other) {
+                return None;
+            }
+            Some((v.dims[at].0, v.dims[..at].iter().map(|d| d.0).product()))
+        };
+        let first = uniform(vars.first()?)?;
         vars.iter()
-            .all(|v| v.nv == first.nv && v.stride == first.stride)
+            .all(|v| uniform(v) == Some(first))
             .then_some(ColumnOver {
                 axis,
                 ncols,
                 n: vars.len(),
-                nv: first.nv,
-                stride: first.stride,
+                nv: first.0,
+                stride: first.1,
             })
     }
     fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
-        // §8.3, D131, D153: the state variables at `dofs`, whole, each
-        // holding the axis or a face set of it at one dimension, the others
-        // the same index sets of the same extents.
-        let (axis, dims) = self.column.as_ref()?;
-        let mut horizontal: Option<(&Vec<String>, Vec<usize>)> = None;
+        // §8.3, D131, D153, D188: the state variables at `dofs`, whole, each
+        // holding the axis or a face set of it at one dimension at most and
+        // the same horizontal index sets of the same extents; at least one
+        // holds the axis.
+        let cs = self.column.as_ref()?;
+        let mut horizontal: Option<Vec<(&str, usize)>> = None;
         let mut vars = Vec::new();
-        let mut whole = 0;
-        for ((start, ext), dim) in self.states.iter().zip(dims) {
+        let (mut whole, mut levels) = (0, false);
+        for ((start, ext), shape) in self.states.iter().zip(&self.shapes) {
             let len: usize = ext.iter().product();
             let lo = dofs.partition_point(|&j| j < *start);
             let hi = dofs.partition_point(|&j| j < start + len);
             if hi == lo {
                 continue;
             }
-            let (d, rest) = dim.as_ref()?;
-            if hi - lo != len {
+            if hi - lo != len || shape.len() != ext.len() {
                 return None;
             }
-            let hext: Vec<usize> = ext
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != *d)
-                .map(|(_, &e)| e)
-                .collect();
+            let mut dims = Vec::with_capacity(ext.len());
+            let mut h = Vec::new();
+            for (a, &e) in shape.iter().zip(ext) {
+                let role = if cs.vertical.contains(a) {
+                    ColumnAxis::Vertical
+                } else if cs.other.contains(a) {
+                    ColumnAxis::Other
+                } else {
+                    h.push((a.as_str(), e));
+                    ColumnAxis::Horizontal
+                };
+                dims.push((e, role));
+            }
+            match dims.iter().filter(|d| d.1 == ColumnAxis::Vertical).count() {
+                0 => {}
+                1 => levels = true,
+                _ => return None,
+            }
             match &horizontal {
-                None => horizontal = Some((rest, hext)),
-                Some((r0, h0)) if *r0 == rest && *h0 == hext => {}
+                None => horizontal = Some(h),
+                Some(h0) if *h0 == h => {}
                 _ => return None,
             }
             vars.push(ColumnVar {
                 start: *start,
-                nv: ext[*d],
-                stride: ext[..*d].iter().product(),
+                dims,
             });
             whole += len;
         }
-        let (_, hext) = horizontal?;
-        if whole != dofs.len() {
+        if !levels || whole != dofs.len() {
             return None;
         }
         Some(ColumnVariables {
-            axis: axis.clone(),
-            ncols: hext.iter().product(),
+            axis: cs.axis.clone(),
+            ncols: horizontal?.iter().map(|h| h.1).product(),
             vars,
         })
     }
@@ -3449,35 +3471,25 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // A column operator's axis, at its dimension of each state: the axis
-    // or one of its face sets, which the plan lists (D131, D153).
-    let column = st["column"]["axis"].as_str().map(|axis| {
-        let faces: Vec<&str> = st["column"]["faces"]
+    // A column operator's axis, its face sets and the other axes, which the
+    // plan lists (D131, D153, D188).
+    let names = |key: &str| -> Vec<String> {
+        st["column"][key]
             .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let vertical = |a: &str| a == axis || faces.contains(&a);
-        (
-            axis.to_string(),
-            dofs.states
-                .keys()
-                .map(|x| {
-                    let sh = shapes.get(x)?;
-                    let mut at = (0..sh.len()).filter(|&i| vertical(&sh[i]));
-                    let d = at.next()?;
-                    if at.next().is_some() {
-                        return None;
-                    }
-                    let rest = sh
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, _)| i != d)
-                        .map(|(_, a)| a.clone())
-                        .collect();
-                    Some((d, rest))
-                })
-                .collect(),
-        )
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let column = st["column"]["axis"].as_str().map(|axis| ColumnSets {
+        axis: axis.to_string(),
+        vertical: std::iter::once(axis.to_string())
+            .chain(names("faces"))
+            .collect(),
+        other: names("other"),
     });
     Ok(PlannedOperator {
         name: name.to_string(),

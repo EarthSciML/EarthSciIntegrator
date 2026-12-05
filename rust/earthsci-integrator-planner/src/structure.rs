@@ -1,7 +1,7 @@
 //! Pass 4, structure (spec/plan.md §5.4): an operator's band list from
 //! EarthSciASTDiff and what the plan records about it.
 
-use crate::axes::Axes;
+use crate::axes::{Axes, Role};
 use crate::error::{PlanError, Result};
 use crate::locality::{band_reach, BandEntry, Class};
 use crate::model::ModelInfo;
@@ -47,6 +47,10 @@ fn block_of(mut plan: Value) -> Option<Block> {
     })
 }
 
+/// A column operator's `structure.column` (§5.4): its axis, `kl`, `ku`,
+/// the vertical axis's face sets (D153) and the other axes (D188).
+pub type ColumnEntry = (String, i64, i64, Vec<String>, Vec<String>);
+
 /// An operator's `structure` (§5.4).
 #[derive(Debug, Clone)]
 pub struct Structure {
@@ -64,7 +68,7 @@ pub struct Structure {
     pub block: Option<Block>,
     /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
     /// of the vertical axis (`axes.faces`, in code-point order; D153).
-    pub column: Option<(String, i64, i64, Vec<String>)>,
+    pub column: Option<ColumnEntry>,
     /// Stencil operators: the footprint, sorted.
     pub footprint: Option<Vec<Vec<i64>>>,
     /// The time band list (spec/plan.md §6.7), for an operator with a
@@ -387,7 +391,17 @@ fn structure_from(
                 .filter(|(_, c)| *c == v)
                 .map(|(f, _)| f.clone())
                 .collect();
-            Some((v.clone(), kl, ku, faces))
+            // The other axes of the model's states (D188): a banded leaf's
+            // columns keep their elements inside a level, or in a border.
+            let mut other: Vec<String> = info
+                .index_sets
+                .keys()
+                .filter(|set| axes.role(set) == Role::Other && !axes.faces.contains_key(*set))
+                .filter(|set| info.shapes.values().any(|s| s.contains(set)))
+                .cloned()
+                .collect();
+            other.sort();
+            Some((v.clone(), kl, ku, faces, other))
         }
         _ => None,
     };
@@ -451,10 +465,13 @@ impl Structure {
         if let Some(b) = &self.block {
             out.insert("block".into(), b.json.clone());
         }
-        if let Some((axis, kl, ku, faces)) = &self.column {
+        if let Some((axis, kl, ku, faces, other)) = &self.column {
             let mut c = json!({"axis": axis, "kl": kl, "ku": ku});
             if !faces.is_empty() {
                 c["faces"] = json!(faces);
+            }
+            if !other.is_empty() {
+                c["other"] = json!(other);
             }
             out.insert("column".into(), c);
         }
@@ -498,7 +515,7 @@ mod tests {
             depends_on_t: false,
             bands: vec![],
             block: None,
-            column: Some(("lev".into(), 1, 2, vec![])),
+            column: Some(("lev".into(), 1, 2, vec![], vec![])),
             footprint: Some(vec![vec![-1, 0], vec![0, 0]]),
             split_bands: None,
             time_bands: None,

@@ -170,3 +170,85 @@ fn column_staggered() {
         assert_ne!(u, &run.outputs[0].1, "{case}");
     }
 }
+
+/// Plans `case` of `fx` and returns its first leaf's column layout.
+fn layout_of(
+    fx: &str,
+    case: &str,
+) -> std::sync::Arc<earthsci_integrator_solvers::linalg::ColumnLayout> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("column_runtime")
+        .join(format!("{fx}__{case}__layout"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fixture(fx).join("model.esm"), dir.join("model.esm")).unwrap();
+    let rcpath = dir.join(format!("{case}.run.json"));
+    std::fs::copy(fixture(fx).join(format!("{case}.run.json")), &rcpath).unwrap();
+    let out = dir.join("plan");
+    plan(&rcpath, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
+    let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+    spec.schedule.leaves[0]
+        .column_layout
+        .clone()
+        .unwrap_or_else(|| panic!("{case}: no column storage"))
+}
+
+/// A column leaf whose states have other axes inside a level and states
+/// without a vertical axis in a border (D188; toy_column_mixed): `n` on
+/// `x × lev × bin`, `r` on `x × lev × bin × comp` and `w` on
+/// `x × lev_nodes` share each column's level-major order; `Ts` on
+/// `x × soil` and `Tsk` on `x` are frozen-only and decoupled in `mixed`,
+/// and in each column's border when `land` is in the leaf. With no
+/// horizontal axis (`single`) `x` is an other axis and the leaf one column.
+/// Banded against dense_lu, as julia/EarthSciIntegrator.jl/test/column_runtime.jl
+/// tests it.
+#[test]
+fn column_mixed_and_bordered() {
+    // (case, ncols, m, border, kl, ku, decoupled, couplings): a level holds
+    // n's 2 bins, r's 4 bins × comps and w, the top face w alone; r's rows
+    // read q, n's read Tsk.
+    for (case, layout) in [
+        ("mixed", (2, 22, 0, 13, 13, 12, 36)),
+        ("linearized", (2, 22, 0, 13, 13, 12, 36)),
+        ("bordered", (2, 22, 3, 13, 13, 6, 24)),
+        ("auto", (2, 22, 3, 13, 13, 6, 24)),
+        ("single", (1, 44, 6, 26, 26, 6, 24)),
+    ] {
+        let lay = layout_of("toy_column_mixed", case);
+        assert_eq!(
+            (
+                lay.ncols(),
+                lay.m(),
+                lay.border(),
+                lay.kl(),
+                lay.ku(),
+                lay.decoupled().len(),
+                lay.couplings().len()
+            ),
+            layout,
+            "{case}"
+        );
+        let run = run_fixture("toy_column_mixed", case, None);
+        let reference = run_fixture("toy_column_mixed", case, Some(json!({"dense_lu": {}})));
+        let (u, ur) = (
+            &run.outputs.last().unwrap().1,
+            &reference.outputs.last().unwrap().1,
+        );
+        assert_eq!(
+            run.tape.records.len(),
+            reference.tape.records.len(),
+            "{case}"
+        );
+        for (a, b) in u.iter().zip(ur) {
+            assert!(
+                (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                "{case}: {a} vs {b}"
+            );
+        }
+        assert_ne!(u, &run.outputs[0].1, "{case}");
+    }
+}

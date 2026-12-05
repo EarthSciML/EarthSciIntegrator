@@ -123,6 +123,11 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "trbdf2_dense"),
     ("cell_block_wide", "rodas4"),
     ("cell_block_wide", "rodas4_dense"),
+    ("toy_column_mixed", "mixed"),
+    ("toy_column_mixed", "linearized"),
+    ("toy_column_mixed", "bordered"),
+    ("toy_column_mixed", "auto"),
+    ("toy_column_mixed", "single"),
     ("zero_side", "tsit5"),
     ("zero_side", "forward_euler"),
 ];
@@ -883,8 +888,9 @@ fn hand_bands_agree() {
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
-    // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179).
+    // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
+    // D188), and none for `cell_block_leaf`'s and `cell_block_wide`'s sums
+    // over bins (D179).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -893,6 +899,7 @@ fn hand_bands_agree() {
                 | "argument_bands"
                 | "toy_column_imex"
                 | "toy_column_staggered"
+                | "toy_column_mixed"
                 | "cell_block_leaf"
                 | "cell_block_wide"
         )
@@ -1495,7 +1502,7 @@ fn toy_column_staggered() {
         same(&o["locality"], &json!({"class": "column"}), "locality");
         same(
             &o["structure"]["column"],
-            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1}),
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1, "other": ["soil"]}),
             "column",
         );
         same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
@@ -1505,6 +1512,36 @@ fn toy_column_staggered() {
             "phys writes",
         );
     }
+}
+
+/// A column operator lists the model's other axes (D188), which a banded
+/// leaf's columns keep inside a level or in a border; with no horizontal
+/// axis, `x` is one. A stiff leaf of column operators resolves an omitted
+/// `linsolve` to `banded` whatever its states' shapes.
+#[test]
+fn toy_column_mixed() {
+    for (case, other) in [
+        ("mixed", json!(["bin", "comp", "soil"])),
+        ("bordered", json!(["bin", "comp", "soil"])),
+        ("single", json!(["bin", "comp", "soil", "x"])),
+    ] {
+        let p = planned("toy_column_mixed", case);
+        for (name, kl) in [("mix", 1), ("land", 0)] {
+            let o = p.operator_json(name);
+            same(&o["locality"], &json!({"class": "column"}), "locality");
+            same(
+                &o["structure"]["column"],
+                &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": kl, "ku": kl, "other": other}),
+                "column",
+            );
+        }
+    }
+    let p = planned("toy_column_mixed", "auto");
+    same(
+        &p.resolved_schedule["linsolve"],
+        &json!({"banded": {}}),
+        "linsolve",
+    );
 }
 
 /// A pointwise leaf over states of mixed shapes whose operator has a
