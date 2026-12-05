@@ -148,6 +148,9 @@ function golden_bandvalues_mismatch(d, o, want)
                 F[n][i] = Float64(s["forcing"][e])
             end
         end
+        # §5.4.1: a held operator's held states take their values at this
+        # sample, as the planner set them when it wrote the golden.
+        EarthSciIntegrator.hold!(b, ctx, ctx.ops[o], u, Float64(s["t"]), F)
         JB = EarthSciIntegrator.band_jacobian(B, b.ops[o].points, u, Float64(s["t"]), F)
         G = Dict((L.names[r], L.names[c]) => v for ((r, c), v) in JB)
         W = Dict{Tuple{String, String}, Float64}()
