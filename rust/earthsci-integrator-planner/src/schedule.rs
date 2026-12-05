@@ -677,7 +677,12 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(split) = n.value.get("split_explicit") {
             let at = n.key_ptr("split_explicit");
             bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
-            for key in ["scalar_bind_dt", "finish_bind_dt", "stage_map_bind_dt"] {
+            for key in [
+                "scalar_bind_dt",
+                "finish_bind_dt",
+                "stage_map_bind_dt",
+                "implicit_after_bind_dt",
+            ] {
                 if split.get(key).is_some() {
                     return Err(refuse(
                         codes::RUN_CONFIG_INVALID,
@@ -899,6 +904,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
         .filter(|(_, p)| in_part(p, &finish_ptr))
         .map(|(o, _)| o.as_str())
         .collect();
+    let after_ptr = ptr(&at, "implicit_after");
     for (o, p) in frozen_first_ops(n) {
         if cx.ops.get(&o).is_some_and(Operator::is_algebraic) {
             return Err(refuse(
@@ -917,6 +923,11 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             Some("finish_last")
         } else if frozen.contains(&o) {
             Some("frozen")
+        } else if ops
+            .iter()
+            .any(|(name, at)| name == &o && in_part(at, &after_ptr))
+        {
+            Some("implicit_after")
         } else {
             None
         };
@@ -961,6 +972,90 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             p.clone(),
             format!("{o} is both finish_last and {other} (spec/run-config.md §4.11)"),
         ));
+    }
+    // D185: an implicit_after operator follows one fast operator, is none of
+    // the node's other parts, writes only states that operator writes, and
+    // the states it re-forms are that operator's and not its own.
+    let mut seen_after: BTreeSet<&str> = BTreeSet::new();
+    for (i, e) in body
+        .get("implicit_after")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let eat = ptr(&after_ptr, i);
+        let o = e.get("op").and_then(Value::as_str).unwrap_or_default();
+        let a = e.get("after").and_then(Value::as_str).unwrap_or_default();
+        if !fast.contains(a) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "after"),
+                format!("implicit_after entry {i} follows {a}, which is not a fast operator of the node (spec/run-config.md §4.11)"),
+            ));
+        }
+        if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                ptr(&eat, "op"),
+                format!("implicit_after operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o) {
+            Some("slow")
+        } else if fast.contains(o) {
+            Some("fast")
+        } else if scalars.contains(o) {
+            Some("scalar")
+        } else if frozen.contains(o) {
+            Some("frozen")
+        } else if ops.iter().any(|(x, p)| x == o && in_part(p, &finish_ptr)) {
+            Some("finish_last")
+        } else if !seen_after.insert(o) {
+            Some("in an earlier implicit_after entry")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "op"),
+                format!("{o} is both implicit_after and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        let (Some(op), Some(after)) = (cx.ops.get(o), cx.ops.get(a)) else {
+            continue;
+        };
+        if let Some(st) = op.writes.iter().find(|st| !after.writes.contains(st)) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "op"),
+                format!("implicit_after operator {o} writes {st}, which {a} does not write; it may write only states of the fast operator it follows"),
+            ));
+        }
+        for (k, r) in e
+            .get("reform")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let r = r.as_str().unwrap_or_default();
+            if !after.writes.iter().any(|st| st == r) {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    ptr(&ptr(&eat, "reform"), k),
+                    format!("implicit_after entry {i} re-forms {r}, which {a} does not write"),
+                ));
+            }
+            if op.writes.iter().any(|st| st == r) {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    ptr(&ptr(&eat, "reform"), k),
+                    format!("implicit_after entry {i} re-forms {r}, which its operator {o} writes"),
+                ));
+            }
+        }
     }
     // D181: the last-stage scalar operators replace the scalar ones on the
     // step's last stage, so they write exactly the states those write.
@@ -1025,6 +1120,16 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
+        // D185: an implicit_after operator takes backward-Euler steps.
+        if b.get("implicit_after")
+            .and_then(Value::as_array)
+            .is_some_and(|es| {
+                es.iter()
+                    .any(|e| e.get("op").and_then(Value::as_str) == Some(op))
+            })
+        {
+            return Some(Full);
+        }
         return (names(b.get("slow"))
             || names(b.get("scalar"))
             || names(b.get("scalar_last"))
@@ -1070,6 +1175,19 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
                 }
             }
             _ => {}
+        }
+    }
+    // D185: each implicit_after entry's operator, at `<entry>/op`.
+    let at = ptr(&body, "implicit_after");
+    for (i, e) in b
+        .get("implicit_after")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(s) = e.get("op").and_then(Value::as_str) {
+            out.push((s.to_string(), ptr(&ptr(&at, i), "op")));
         }
     }
     out
@@ -2250,15 +2368,22 @@ pub fn write(
             if let Some(a) = b.get("step_start") {
                 body.insert("step_start".into(), a.clone());
             }
+            // D185: the operators applied by backward Euler after a fast
+            // operator's step, as written.
+            if let Some(e) = b.get("implicit_after") {
+                body.insert("implicit_after".into(), e.clone());
+            }
             if let Some(bind) = b.get("bind_dt") {
                 body.insert("bind_dt".into(), bind.clone());
             }
-            // Keep each scalar or finishing operator's bindings on that operator.
+            // Keep operator-specific bindings separate from the scalar defaults.
             let scalar_at = ptr(&at, "scalar");
             let last_at = ptr(&at, "scalar_last");
             let finish_at = ptr(&at, "finish_last");
+            let after_at = ptr(&at, "implicit_after");
             let mut scalar_binds = Map::new();
             let mut finish_binds = Map::new();
+            let mut after_binds = Map::new();
             for (o, p) in split_ops(n) {
                 let Some(bind) = ops.get(&o).and_then(|op| op.bind_dt.clone()) else {
                     continue;
@@ -2267,6 +2392,8 @@ pub fn write(
                     scalar_binds.insert(o, bind);
                 } else if in_part(&p, &finish_at) {
                     finish_binds.insert(o, bind);
+                } else if in_part(&p, &after_at) {
+                    after_binds.insert(o, bind);
                 }
             }
             // D184: the stage maps, in order, with each map operator's
@@ -2288,6 +2415,7 @@ pub fn write(
                 ("scalar_bind_dt", scalar_binds),
                 ("finish_bind_dt", finish_binds),
                 ("stage_map_bind_dt", stage_binds),
+                ("implicit_after_bind_dt", after_binds),
             ] {
                 if !binds.is_empty() {
                     body.insert(key.into(), Value::Object(binds));

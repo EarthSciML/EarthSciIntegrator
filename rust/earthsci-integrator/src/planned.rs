@@ -1519,8 +1519,23 @@ fn schedule_operators(node: &Value, out: &mut Vec<(String, Role)>) {
                     "solve" => Some(Role::Algebraic),
                     // A split_explicit node's first-stage frozen operators
                     // (D186) are frozen ones, added below.
-                    "frozen" | "frozen_first" | "bind_dt" | "scalar_bind_dt" | "finish_bind_dt"
-                    | "stage_map_bind_dt" => continue,
+                    "frozen"
+                    | "frozen_first"
+                    | "bind_dt"
+                    | "scalar_bind_dt"
+                    | "finish_bind_dt"
+                    | "stage_map_bind_dt"
+                    | "implicit_after_bind_dt" => continue,
+                    // D185: each implicit_after entry's operator, a term;
+                    // its `after` is a fast operator listed already.
+                    "implicit_after" => {
+                        for e in v.as_array().into_iter().flatten() {
+                            if let Some(name) = e["op"].as_str() {
+                                add_operator(out, name, Role::Term);
+                            }
+                        }
+                        continue;
+                    }
                     _ => None,
                 };
                 match (role, v) {

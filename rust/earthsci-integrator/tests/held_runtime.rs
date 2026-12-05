@@ -235,3 +235,64 @@ fn held_regression_auto_schedule() {
     assert_eq!(result["schedule"]["sequence"][1]["leaf"], json!(["a"]));
     assert_eq!(result["operators"]["b"]["held"], json!(["A.obs"]));
 }
+
+/// The fixture `held_lifted_observed`: the leaf `transfer` holds `Mtc.kg`,
+/// an observed declared without a shape whose couplings lift it over x by
+/// y, at its step's start. Its held state is that array, not one scalar.
+/// Given the held `K = c0 (1 + a)`, the step is linear, so the linearized
+/// BackwardEuler step is backward Euler of each cell's relaxation, then
+/// Mtc's ForwardEuler step.
+#[test]
+fn held_lifted_observed_holds_each_cell() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/held_lifted_observed");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("held_lifted_observed");
+    let _ = std::fs::remove_dir_all(&dir);
+    let planned = plan(
+        &fx.join("split.run.json"),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap_or_else(|e| panic!("plan: {e}"));
+    planned.write(&dir).unwrap();
+    let p: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(
+        p["operators"]["transfer"]["held"],
+        serde_json::json!(["Mtc.kg"])
+    );
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let (t0, t1) = lp.tspan;
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let u = out.final_state();
+    // Host.a[x, y] (column-major), Host.g[x], Mtc.age.
+    let (c0, dt) = (0.5, 1.0);
+    let mut a = [[1.0, 0.5], [2.0, 1.5], [0.25, 3.0]];
+    let mut g = [3.0, 1.0, 2.0];
+    let mut age = 1.0;
+    for _ in 0..((t1 - t0) / dt).round() as usize {
+        for i in 0..3 {
+            let w = a[i].map(|aj| {
+                let k = c0 * (1.0 + aj);
+                dt * k / (1.0 + dt * k)
+            });
+            let gi = (g[i] + w[0] * a[i][0] + w[1] * a[i][1]) / (1.0 + w[0] + w[1]);
+            for j in 0..2 {
+                a[i][j] = (1.0 - w[j]) * a[i][j] + w[j] * gi;
+            }
+            g[i] = gi;
+        }
+        age += dt * (-c0 * age);
+    }
+    let want: Vec<f64> = (0..2)
+        .flat_map(|j| (0..3).map(move |i| (i, j)))
+        .map(|(i, j)| a[i][j])
+        .chain(g)
+        .chain([age])
+        .collect();
+    assert_eq!(u.len(), want.len());
+    for (k, (x, y)) in u.iter().zip(&want).enumerate() {
+        assert!((x - y).abs() <= 1e-12 * y.abs(), "dof {k}: {x} vs {y}");
+    }
+}

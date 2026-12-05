@@ -997,9 +997,10 @@ Per DOF of `info`, the frozen observed and element a `relax` part names for
 its unknown (§15.9), `nothing` where the part names none.
 """
 function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
-    first = Dict{String, Int}()
+    spans = Dict{String, Tuple{Int, Int}}()
     for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
+        first, count = get(spans, z, (i, 0))
+        spans[z] = (first, count + 1)
     end
     out = Union{Nothing, Tuple{Int, Int}}[]
     for (i, z) in enumerate(info.names)
@@ -1010,7 +1011,11 @@ function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, si
         end
         k = findfirst(==(o), F.names)
         k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
-        push!(out, (k, sizes[k] == 1 ? 1 : i - first[z] + 1))
+        first, count = spans[z]
+        n = sizes[k]
+        (n == 1 || n == count) ||
+            throw(ConfigError("solve: the relax observed $o of $z has $n elements, expected 1 or $count"))
+        push!(out, (k, n == 1 ? 1 : i - first + 1))
     end
     return out
 end
