@@ -168,7 +168,7 @@ end
         for (id, v) in (("m3.reseact_mini.cell", Dict{String, Any}()), ("m3.reseact_mini.shard", Dict{String, Any}("lanes" => 3)))
             isempty(pat) || occursin(Regex(pat), id) || continue
             case = only_case(cases, id)
-            lanes, _ = m3_run(case, v)
+            lanes, _ = isempty(v) ? base_of(case) : m3_run(case, v)
             whole, _ = m3_run(case, v; whole_state = true)
             why = bitwise_diff(lanes, whole)
             @test why === nothing
@@ -195,7 +195,7 @@ end
     @testset "lane programs are lane-exact" begin
         case = only_case(cases, "m3.reseact_mini.cell")
         if isempty(pat) || occursin(Regex(pat), case["id"])
-            m3_run(case, Dict{String, Any}())   # plans it
+            base_of(case)   # ensures the default plan exists
             rc = m3_run_config(case, Dict{String, Any}())
             tag = bytes2hex(sha256(JSON.json(rc)))[1:12]
             pp = plan_problem(

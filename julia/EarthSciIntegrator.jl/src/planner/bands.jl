@@ -347,6 +347,9 @@ would.
 """
 all_term_bands(b::PlanBackend, ctx, terms) = [term_bands(b, ctx, t) for t in terms]
 
+# DiffBackend can skip the cell layout for frozen-only operators (D195).
+operator_structure(b::PlanBackend, ctx, op, ::Bool) = operator_structure(b, ctx, op)
+
 term_bands(::PendingBackend, ctx, t) = all(s -> !haskey(ctx.model.shapes, s), ctx.model.states) ? BandEntry[] : nothing
 operator_structure(::PendingBackend, ctx, op) = nothing
 gershgorin_bound(::PendingBackend, ctx, op) = nothing

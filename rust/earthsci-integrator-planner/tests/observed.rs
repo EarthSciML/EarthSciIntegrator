@@ -224,6 +224,16 @@ fn a_document_with_no_observeds_reports_none() {
 }
 
 #[test]
+fn program_eval_ignores_empty_extra_blocks() {
+    let dofs = dofs_x();
+    let prog = Program::new(&no_observeds(), (0.0, 10.0), &dofs).unwrap();
+    let du = prog
+        .eval_extra(&dofs, &[2.0], 1.0, &Forcing::empty(), &[(usize::MAX, &[])])
+        .unwrap();
+    assert_eq!(du, vec![-1.0]);
+}
+
+#[test]
 fn observed_values_with_data_fed_parameters() {
     let dofs = dofs_x();
     let prog = Program::with_observed(&fed(), (0.0, 10.0), &dofs).unwrap();

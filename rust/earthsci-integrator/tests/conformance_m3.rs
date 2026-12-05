@@ -18,25 +18,54 @@ use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn cases() -> Vec<Value> {
-    let v: Value = serde_json::from_str(
-        &std::fs::read_to_string(repo().join("tests/conformance/m3/cases.json")).unwrap(),
-    )
-    .unwrap();
-    v["cases"].as_array().unwrap().clone()
+fn cases() -> &'static [Value] {
+    static CASES: OnceLock<Vec<Value>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(repo().join("tests/conformance/m3/cases.json")).unwrap(),
+        )
+        .unwrap();
+        v["cases"].as_array().unwrap().clone()
+    })
 }
 
 fn case_json(id: &str) -> Value {
     cases()
-        .into_iter()
+        .iter()
         .find(|c| c["id"] == id)
         .unwrap_or_else(|| panic!("no M3 case {id}"))
+        .clone()
+}
+
+/// Plain result used by the case, scope and lane comparisons. Serialize only
+/// the first build of each case so parallel tests never rewrite its plan.
+fn baseline(c: &Value) -> &'static RunResult {
+    static BASELINES: OnceLock<HashMap<String, OnceLock<RunResult>>> = OnceLock::new();
+    let baselines = BASELINES.get_or_init(|| {
+        cases()
+            .iter()
+            .map(|case| (case["id"].as_str().unwrap().to_owned(), OnceLock::new()))
+            .collect()
+    });
+    baselines[c["id"].as_str().unwrap()].get_or_init(|| run(c, Variant::default(), "base"))
+}
+
+fn lane_result(c: &Value, variant: Variant, tag: &str) -> Cow<'static, RunResult> {
+    let config = &c["run_config"];
+    if variant.threads.unwrap_or(1) == 1 && variant.run_config(config) == *config {
+        Cow::Borrowed(baseline(c))
+    } else {
+        Cow::Owned(run(c, variant, tag))
+    }
 }
 
 /// Plans case `c` with variant `v`'s partition into the target's directory
@@ -136,23 +165,23 @@ fn run_spec(c: &Value, v: Variant, tag: &str) -> RunSpec<f64> {
 fn check_case(id: &str) {
     let c = case_json(id);
     let case: Case = serde_json::from_value(c.clone()).unwrap();
-    let base = run(&c, Variant::default(), "base");
+    let base = baseline(&c);
     // Result files for `cross_language`, beside M2's.
     let result_dir = std::env::var_os("ESI_RESULT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("results-m3"));
     let paths = earthsci_integrator::conformance::default_paths(&repo(), result_dir);
-    write_result(&base, &paths).unwrap();
+    write_result(base, &paths).unwrap();
     let mut notes = Vec::new();
     for check in &case.checks {
         match check {
             Check::Invariance { variants } => {
-                let runs: Vec<(Variant, RunResult)> = variants
+                let runs: Vec<_> = variants
                     .iter()
                     .enumerate()
                     .map(|(k, v)| {
                         let v = Variant::from_json(v);
-                        (v, run(&c, v, &format!("v{k}")))
+                        (v, lane_result(&c, v, &format!("v{k}")))
                     })
                     .collect();
                 for (v, r) in &runs[1..] {
@@ -163,8 +192,8 @@ fn check_case(id: &str) {
                 notes.push(format!("invariance over {} variants", runs.len()));
             }
             Check::ScopeAgreement { against, rtol } => {
-                let other = run(&case_json(against), Variant::default(), "base");
-                match scope_agreement(&base, &other, *rtol) {
+                let other = baseline(&case_json(against));
+                match scope_agreement(base, other, *rtol) {
                     Outcome::Pass(m) => notes.push(format!("scope_agreement with {against}: {m}")),
                     o => panic!("{id}: scope_agreement with {against}: {o:?}"),
                 }
@@ -229,7 +258,7 @@ fn lanes_equal_the_whole_domain_program() {
         ),
     ] {
         let c = case_json(id);
-        let lanes = run_as(&c, v, "lanes", false);
+        let lanes = lane_result(&c, v, "lanes");
         let whole = run_as(&c, v, "whole", true);
         if let Err(e) = bitwise_same(&lanes, &whole) {
             panic!("{id}: lane programs differ from the whole-domain program: {e}");

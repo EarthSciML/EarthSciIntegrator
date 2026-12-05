@@ -64,9 +64,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
+        id: julia
         with:
           version: ${{ matrix.version }}
-      - uses: julia-actions/cache@v3
+      - name: Julia cache key
+        id: julia-cache-key
+        env:
+          JULIA_VERSION: ${{ steps.julia.outputs.julia-version }}
+          PROJECTS: ${{ hashFiles('julia/EarthSciIntegrator.jl/Project.toml', 'julia/EarthSciIntegrator.jl/test/Project.toml') }}
+        run: |
+          prefix="integrator-julia-v1-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore Julia depot
+        uses: actions/cache/restore@v6
+        id: julia-depot
+        with:
+          path: &julia-depot |
+            ~/.julia/artifacts
+            ~/.julia/packages
+            ~/.julia/registries
+            ~/.julia/compiled
+            ~/.julia/scratchspaces
+          key: ${{ steps.julia-cache-key.outputs.key }}
+          restore-keys: ${{ steps.julia-cache-key.outputs.prefix }}-
       # The tests validate the result files they write against
       # spec/schemas/result.schema.json with Python's jsonschema.
       - uses: actions/setup-python@v7
@@ -81,6 +102,12 @@ jobs:
         run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
         env:
           JULIA_NUM_THREADS: "4"
+      - name: Save Julia depot
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.julia-depot.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: *julia-depot
+          key: ${{ steps.julia-cache-key.outputs.key }}
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7

@@ -34,6 +34,7 @@ using LinearAlgebra: dot
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256
+import TOML
 import EarthSciAST
 import EarthSciASTDiff
 import ForwardDiff
@@ -133,6 +134,7 @@ include("planner/groups.jl")
 include("planner/held.jl")
 include("planner/settings.jl")
 include("planner/planner.jl")
+include("planner/cache.jl")
 
 # Executing a plan (spec/operator-interface.md §8): operators built from the
 # plan's derived documents, run by the schedule interpreter above.
@@ -160,7 +162,7 @@ export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_
 export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
 export plan_problem, build_plan_run, PlannedOperator
-export plan, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
+export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
 
 end

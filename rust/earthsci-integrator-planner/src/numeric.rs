@@ -16,6 +16,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Write a block of workspace inputs, checking bit identity only while the
+/// cached result could still be reused. The matching prefix is already in place.
+fn update_inputs(dst: &mut [f64], values: impl Iterator<Item = f64>, same: &mut bool) {
+    let mut pairs = dst.iter_mut().zip(values);
+    if *same {
+        let Some((slot, x)) = pairs.find(|(slot, x)| slot.to_bits() != x.to_bits()) else {
+            return;
+        };
+        *slot = x;
+        *same = false;
+    }
+    for (slot, x) in pairs {
+        *slot = x;
+    }
+}
+
 /// A forcing set's buffers by data-fed parameter (spec/plan.md §4.1), each
 /// column-major over the parameter's declared shape (one value for a
 /// scalar), with a process-unique id: the set of buffers a program's
@@ -890,7 +906,8 @@ impl Program {
     /// [`Program::eval_with_set`], with states the DOF order does not hold
     /// set too: each `(offset, values)` writes `values` into the program's
     /// `u` from `offset` (a runtime's input, such as the shifts of
-    /// spec/methods.md §16.2). Every other such state is 0.
+    /// spec/methods.md §16.2). Empty blocks are ignored. Every other such
+    /// state is 0.
     pub fn eval_with_extra<R>(
         &self,
         u: impl Fn(usize) -> f64,
@@ -915,22 +932,19 @@ impl Program {
         });
         let mut same = s.valid && s.t.to_bits() == t.to_bits() && s.epoch == fs.epoch();
         for &(start, off, len) in &self.map {
-            for k in 0..len {
-                let x = u(start + k);
-                same &= s.u[off + k].to_bits() == x.to_bits();
-                s.u[off + k] = x;
-            }
+            update_inputs(
+                &mut s.u[off..off + len],
+                (start..start + len).map(&u),
+                &mut same,
+            );
         }
-        for (i, slot) in s.p.iter_mut().enumerate() {
-            let x = p(i);
-            same &= slot.to_bits() == x.to_bits();
-            *slot = x;
-        }
+        let np = s.p.len();
+        update_inputs(&mut s.p, (0..np).map(p), &mut same);
         for &(off, xs) in extra {
-            for (k, &x) in xs.iter().enumerate() {
-                same &= s.u[off + k].to_bits() == x.to_bits();
-                s.u[off + k] = x;
+            if xs.is_empty() {
+                continue;
             }
+            update_inputs(&mut s.u[off..off + xs.len()], xs.iter().copied(), &mut same);
         }
         s.t = t;
         s.epoch = fs.epoch();
@@ -1382,12 +1396,16 @@ impl BandBinding {
 /// projections and expressions with no reuse use the usual evaluator directly.
 const BAND_CACHE_SLOTS: usize = 1 << 16;
 
+/// Per index name a cached expression reads: its position in the binding,
+/// its range's low end and the stride of its values in the cache.
+type CacheReads = Vec<(usize, i64, usize)>;
+
 /// A column index or guard, optionally cached by the index names it reads.
 struct BandIndexValues<'e> {
     expr: &'e Expr,
     /// Per name it reads: its position in the binding, its range's low end
     /// and the stride of its values in `values`.
-    reads: Vec<(usize, i64, usize)>,
+    reads: CacheReads,
     values: Vec<Option<f64>>,
 }
 
@@ -1411,7 +1429,7 @@ impl<'e> BandIndexValues<'e> {
         expr: &Expr,
         binding: &BandBinding,
         remaining: usize,
-    ) -> Option<(Vec<(usize, i64, usize)>, usize)> {
+    ) -> Option<(CacheReads, usize)> {
         // A reference's body is read through the operator registry, so an
         // expression holding one is taken to read every name.
         let free = (!has_reference(expr)).then(|| earthsci_ast::free_variables(expr));
@@ -1739,6 +1757,24 @@ pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_inputs_compare_float_bits_across_blocks() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_1234);
+        let mut first = [nan, -0.0];
+        let mut same = true;
+        update_inputs(&mut first, [nan, -0.0].into_iter(), &mut same);
+        assert!(same);
+
+        update_inputs(&mut first, [nan, 0.0].into_iter(), &mut same);
+        assert!(!same);
+        assert_eq!(first.map(f64::to_bits), [nan, 0.0].map(f64::to_bits));
+
+        let mut next = [0.0; 2];
+        update_inputs(&mut next, [-0.0, nan].into_iter(), &mut same);
+        assert!(!same);
+        assert_eq!(next.map(f64::to_bits), [-0.0, nan].map(f64::to_bits));
+    }
 
     /// The check values of spec/plan.md §5.5.1, the forcing stream's
     /// included.

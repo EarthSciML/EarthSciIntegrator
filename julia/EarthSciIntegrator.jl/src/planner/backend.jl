@@ -842,14 +842,23 @@ function cell_blocks_with_operators(a::OperatorArtifacts, axes, sizes)
     return blocks
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op)
     m, axes = ctx.model, ctx.axes
     # The cells are the run config's horizontal and vertical axes (§5.4, D123).
     cax = cell_axes(axes)
-    references = any(band_has_references, a.band_dicts)
-    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv; cell_axes = references ? nothing : cax)
-    blocks = references && !(cls in (:empty, :block_diagonal)) ? cell_blocks_with_operators(a, cax, m.sizes) : nothing
+    # EarthSciASTDiff's `detect_structure` and `plan_factorization` each lay
+    # out the cells (`cell_blocks`), which evaluates every band point; they
+    # are laid out once here, and the class and the plan both read them. An
+    # operator the schedule runs only frozen has no Jacobian to factor, so
+    # its cells are never laid out: its class is read without the cell axes
+    # (D151, D195).
+    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
+    blocks = nothing
+    if !frozen_only && cax !== nothing && !(cls in (:empty, :block_diagonal))
+        blocks = any(band_has_references, a.band_dicts) ? cell_blocks_with_operators(a, cax, m.sizes) :
+            EarthSciASTDiff.cell_blocks(a.entries, a.sv, cax)
+    end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),

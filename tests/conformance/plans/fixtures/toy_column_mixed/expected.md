@@ -14,7 +14,7 @@ and top faces. `q` (`x × lev`) relaxes to `n[i,k,1]/100`, `Ts` (`x × soil`) to
 K, "ku": K, "other": ["bin", "comp", "soil"]}` with `K` 1 for `mix` and 0 for `land`. `structure.column.other` lists
 the model's other axes (D191): the runtime's column storage keeps a state's elements along them inside a level (`r`'s
 bins and components beside `n`'s bins), or in the column's border for a state without a vertical axis (`Ts`, `Tsk`).
-`phys` is pointwise.
+`phys` is pointwise and runs only frozen in every case. Its `structure.class` is `general` and it has no factorization block (D195).
 
 ## mixed
 
