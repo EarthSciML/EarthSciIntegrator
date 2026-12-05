@@ -555,7 +555,7 @@ mod tests {
                 if lanes == 1 {
                     assert!(prepared.is_none());
                     assert!(actual
-                        .prepare_scatter(&mut cache, || unreachable_points())
+                        .prepare_scatter(&mut cache, unreachable_points)
                         .is_none());
                     continue;
                 }
@@ -598,7 +598,7 @@ mod tests {
         let mut cache = ReducedScatter::default();
         let mut uncertified = SparseBlockMatrix::<f32>::uniform(2, 6);
         assert!(uncertified
-            .prepare_scatter(&mut cache, || panic_points())
+            .prepare_scatter(&mut cache, panic_points)
             .is_none());
         fn panic_points() -> std::iter::Empty<(usize, usize, usize)> {
             panic!("no fixed layout")

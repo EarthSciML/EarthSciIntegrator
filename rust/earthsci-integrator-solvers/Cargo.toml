@@ -14,3 +14,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 [[bench]]
 name = "column_scatter"
 harness = false
+
+[[bench]]
+name = "reduced_scatter"
+harness = false
