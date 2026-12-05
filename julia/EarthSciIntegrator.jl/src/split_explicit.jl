@@ -78,13 +78,16 @@ function build_split(body, prob, id, pools)
             throw(ConfigError("split_explicit $id: $name is not a term operator"))
         return prob.operators[name]
     end
+    if any(key -> !isempty(get(body, key, [])), SPLIT_SAMPLE_KEYS) && !all(o -> o isa PlannedOperator, values(prob.operators))
+        throw(ConfigError("split_explicit $id: observed sampling requires planned operators"))
+    end
     N = prob.N
     check_split_roles(body, name -> writes(term(name), N)) do message, keys...
         throw(ConfigError("split_explicit $id ($(join(keys, '/'))): $message"))
     end
     slow_spec = Dict{String, Any}("leaf" => split_names(body, "slow"), "alg" => "ForwardEuler", "dt" => "step")
     haskey(body, "frozen") && (slow_spec["frozen"] = body["frozen"])
-    slow = build_leaf(slow_spec, prob, "$id.slow", pools)
+    slow = build_leaf(slow_spec, prob, "$id.slow", pools; split = true)
     fast = LeafNode[]
     fast_dofs = Int[]
     for name in split_names(body, "fast")
@@ -95,9 +98,8 @@ function build_split(body, prob, id, pools)
         if vertical == "implicit" && (r === nothing || !isdisjoint(r, w))
             spec["alg"] = "Theta"
             spec["theta"] = (1 + epssm) / 2
-            op isa PlannedOperator && op.column !== nothing && (spec["linsolve"] = "banded")
         end
-        push!(fast, build_leaf(spec, prob, "$id.fast.$name", pools))
+        push!(fast, build_leaf(spec, prob, "$id.fast.$name", pools; split = true))
         append!(fast_dofs, w)
     end
     function operators(part, binds, defaults)

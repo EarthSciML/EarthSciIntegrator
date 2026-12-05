@@ -122,6 +122,14 @@ end
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held) =
     PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held)
 
+struct SplitSamples
+    lagged::Vector{Int}
+    carried::Vector{Int}
+    averaged::Vector{Int}
+    started::Vector{Int}
+    prior::Any                       # the lagged-values document (FrozenDocs), or nothing
+end
+
 """
     HeldInputs
 
@@ -136,15 +144,7 @@ mutable struct HeldInputs
     forcing::Any                     # the run's `ForcingRuntime`, or `nothing`
     fs::Any                          # its `EpochSetRef`
     initial::Union{Nothing, Vector{Vector{Float64}}}
-    split::Any                       # a SplitSamples policy, or nothing
-end
-
-struct SplitSamples
-    lagged::Vector{Int}
-    carried::Vector{Int}
-    averaged::Vector{Int}
-    started::Vector{Int}
-    prior::Any                       # the lagged-values document (FrozenDocs), or nothing
+    split::Union{Nothing, SplitSamples}
 end
 
 """Run a leaf invocation with its own held inputs, restoring any enclosing scope."""
@@ -1183,7 +1183,7 @@ function plan_problem(
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
     L = canonical_layout(first_rhs; skip = held_of(first(names)))
-    # §6.8 (D132): the map and limit documents, by (name, kind).
+    # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
         e["kind"] in ("map", "limit", "held", "lagged") || continue
@@ -1348,7 +1348,9 @@ function plan_problem(
         # state.
         held = nothing
         if !isempty(held_of(n))
-            hd = observed[(n, "held")]
+            hd = get(observed, (n, "held")) do
+                throw(ConfigError("operator '$n': the plan lists no held-values document"))
+            end
             held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing, nothing)
             if n in split_only
                 held.split = split_sample_policy(held, plan["operators"][n], n, observed, L, pnames)
