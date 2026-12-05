@@ -4,9 +4,8 @@
 //! (§5.1–§5.4, §5.8) and the accumulation of `ū0` and `p̄` (§6).
 //!
 //! The reverse pass runs macro steps last first. For each it restores the
-//! checkpoint at the macro step's start (spec/tape.md §4: M1 checkpoints
-//! every macro step in memory), replays the step from the tape recording
-//! every invocation's stage values, and then applies the adjoint of each
+//! checkpoint at the macro step's start (spec/tape.md §4), replays the step
+//! from the tape to recover the stage values, and applies the adjoint of each
 //! invocation in reverse execution order. The reverse of `sequence`,
 //! `strang` and `subcycle` is that reversal (§5.2–§5.4); `bind_dt`
 //! parameters are tape constants and get no cotangent (§5.8).
@@ -39,13 +38,7 @@ impl<T: Scalar> RunSpec<T> {
             .ok_or_else(|| Error::Config("the run config has no adjoint functional".into()))?;
         let mut j = 0.0;
         for &tau in &f.times {
-            let u = run
-                .checkpoints
-                .iter()
-                .find(|c| c.t == tau)
-                .map(|c| &c.u)
-                .ok_or_else(|| Error::Run(format!("no state at observation time {tau}")))?;
-            j += f.phi(u);
+            j += f.phi(&run.checkpoint_at_time(tau)?.u);
         }
         if f.integral {
             j += run.integral;
@@ -64,7 +57,8 @@ impl<T: Scalar> RunSpec<T> {
         let mut lam = vec![0.0f64; n];
         let mut pbar = vec![0.0f64; p.len()];
         let index = run.tape.index();
-        let ncp = run.checkpoints.len();
+        let ncp = run.checkpoint_count();
+        let functional = self.functional_value(run)?;
         // Parameters bound by bind_dt get no cotangent (§5.8).
         let mut bound = vec![false; p.len()];
         for l in &self.schedule.leaves {
@@ -81,17 +75,17 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         };
+        let mut t1 = run.checkpoints.last().expect("a run has checkpoints").t;
         for k in (0..ncp - 1).rev() {
-            let cp = &run.checkpoints[k];
-            let t1 = run.checkpoints[k + 1].t;
+            let cp = run.checkpoint(k)?.into_owned();
             add_obs(&mut lam, t1);
             let (t0, delta) = match index.get(k.to_string().as_str()) {
                 Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
                 _ => return Err(Error::Run(format!("adjoint: no macro record {k}"))),
             };
-            let mut u = cp.u.clone();
-            let mut persist = cp.leaves.clone();
-            let mut every = cp.every.clone();
+            let mut u = cp.u;
+            let mut persist = cp.leaves;
+            let mut every = cp.every;
             let mut recs = Vec::new();
             self.macro_step(
                 k,
@@ -206,6 +200,7 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+            t1 = cp.t;
         }
         add_obs(&mut lam, self.tspan.0);
         let u0 = if self.wrt_u0 { lam } else { vec![0.0; n] };
@@ -215,7 +210,7 @@ impl<T: Scalar> RunSpec<T> {
             .map(|(&g, &w)| if w { g } else { 0.0 })
             .collect();
         Ok(Gradient {
-            functional: self.functional_value(run)?,
+            functional,
             u0,
             p: pg,
         })

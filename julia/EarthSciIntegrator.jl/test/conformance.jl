@@ -69,7 +69,7 @@ function check_order(case, run, chk)
         else
             cfg -> (cfg["step"]["dt"] = dt; cfg)
         end
-        r = forward!(build_case(case; modify))
+        r = forward!(build_case(case; modify); history = true)
         r.retcode == "Success" || return record!(id, "order", false, "run at dt = $dt ended with $(r.retcode)")
         push!(errs, maxabs(r.u .- target))
     end
@@ -425,7 +425,7 @@ function run_case(case)
         return
     end
     return @testset "$id" begin
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         run.retcode == "Success" || return
         grad = run.functional === nothing ? nothing : gradient(run)

@@ -30,6 +30,6 @@ One operator `chemistry` selected by component (`Chem`, `Emis`), advanced by `Ts
 
 `derived/chemistry.jacobian.esm` (§6.2) has `Chem`'s equations in the same order and the same declaration of `wet`, which the band coefficient of `(q, q)` reads; no band coefficient reads the `const` tables, so they appear only in the right-hand-side document.
 
-**Validation (§8).** `[{"check": "rhs_sum", "passed": true}, {"check": "band_model", "operator": "chemistry", "passed": true}, {"check": "non_empty", "operator": "chemistry", "passed": true}]`.
+**Validation (§8; no `band_model` entry, D188).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": "chemistry", "passed": true}]`.
 
 **Settings.** `time` `{"start": 0, "end": 3600}`; the root is the leaf `chemistry`, `Tsit5` with `dt_scope` `global` and the default control; `step` `{"hit": []}`; `partition` `{"halo": {"cell": 0}, "ranks": [1, 1], "shards": {"root": 1}, "tiles": [1, 1]}`; `precision` all `f64`.

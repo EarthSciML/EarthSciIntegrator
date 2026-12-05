@@ -455,7 +455,7 @@ fn split_checkpoint_preserves_the_held_tendency() {
         None,
     )
     .unwrap();
-    let result = spec.forward(&y0, &[]).unwrap();
+    let result = spec.forward_with_history(&y0, &[]).unwrap();
     let mut from = result.checkpoints[1].clone();
     let to = &result.checkpoints[2];
     spec.macro_step(
@@ -3377,5 +3377,320 @@ fn planned_stage_map_refusals() {
         };
         let err = e.to_string();
         assert!(err.contains(code) && err.contains(at), "{err}");
+    }
+}
+
+/// D186: a model whose fast pressure `p` and slow scalar `q` are each
+/// relaxed toward a reference by an operator `rel`, `-γ(p - p_r)` and
+/// `-γ_q q`, listed in `frozen_first`: evaluated once at `y^n` and added to
+/// the first stage's slow tendency only. WRF's `relax_bdy_dry` writes the
+/// column mass's lateral-boundary relaxation into `mu_tend` on
+/// `rk_step == 1` only, and `rk_tendency` zeroes `mu_tend` in every stage.
+/// `mode` is where `rel` is listed: `frozen_first`, `frozen` (every stage)
+/// or `slow` (re-evaluated at each predictor).
+fn planned_frozen_first_case(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+    let (w, c, k, g, s0, h, gam, pr, gq) = (3.0, 0.7, 0.4, 0.25, 2.0, 5.0, 4.0, 0.2, 3.0);
+    let (dt, steps) = (0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-frozen-first"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[{"lhs":dx("u"),"rhs":mul(json!(-w), json!("Fp.p"))}]},
+            "Fp":{"variables":{"p":var(0.5),"pt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":json!("pt")},
+                {"lhs":"pt","rhs":add(add(json!("A.g"), json!("B.f")), json!("R.rp"))}]},
+            "A":{"variables":{"g":{"type":"unknown"}},"equations":[
+                {"lhs":"g","rhs":sub(mul(json!(w), json!("Fu.u")), mul(json!(c), json!("Fp.p")))}]},
+            "B":{"variables":{"f":{"type":"unknown"}},"equations":[{"lhs":"f","rhs":mul(json!(h), json!("S.q"))}]},
+            "R":{"variables":{"rp":{"type":"unknown"},"rq":{"type":"unknown"}},"equations":[
+                {"lhs":"rp","rhs":mul(json!(-gam), sub(json!("Fp.p"), json!(pr)))},
+                {"lhs":"rq","rhs":mul(json!(-gq), json!("S.q"))}]},
+            "S":{"variables":{"q":var(0.05),"qt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":json!("qt")},
+                {"lhs":"qt","rhs":add(sub(add(mul(json!(-k), json!("q")), mul(json!(g), json!("Fp.p"))), json!(s0)), json!("R.rq"))}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":["s","b"],"fast":["fu","fp"],"alg":"WRF_RK3","substeps":4,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":0.1}}});
+    match mode {
+        "slow" => body["slow"] = json!(["s", "b", "rel"]),
+        m => body[m] = json!(["rel"]),
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"A"}},
+                     "s":{"select":{"components":"S"}},"b":{"select":{"components":"B"}},
+                     "rel":{"select":{"components":"R"}}},
+        "inline":["Fp","S"],
+        "step":{"dt":dt},
+        "schedule":{"split_explicit": body}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// Which stages [`frozen_first_scheme`] adds the relaxation to.
+#[derive(Clone, Copy, PartialEq)]
+enum RelaxIn {
+    /// D186: frozen at `y^n`, stage 1 only.
+    FirstStage,
+    /// Frozen at `y^n`, every stage (`frozen`).
+    EveryStage,
+    /// At each stage's predictor (`slow`).
+    Slow,
+}
+
+fn frozen_first_scheme(at: RelaxIn) -> (f64, f64, f64) {
+    let (w, c, k, g, s0, h, gam, pr, gq) = (3.0, 0.7, 0.4, 0.25, 2.0, 5.0, 4.0, 0.2, 3.0);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 0.05f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (cp, cq) = (-gam * (pn - pr), -gq * qn);
+        let (mut us, mut ps, mut qs) = (un, pn, qn);
+        let dts = dt / ns as f64;
+        for (stage, (dk, mk, tau)) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut rq = -k * qs + g * ps - s0;
+            let mut rp = h * qs;
+            match at {
+                RelaxIn::FirstStage if stage == 0 => {
+                    rp += cp;
+                    rq += cq;
+                }
+                RelaxIn::FirstStage => {}
+                RelaxIn::EveryStage => {
+                    rp += cp;
+                    rq += cq;
+                }
+                RelaxIn::Slow => {
+                    rp += -gam * (ps - pr);
+                    rq += -gq * qs;
+                }
+            }
+            let (mut uu, mut pp) = (un, pn);
+            for _ in 0..mk {
+                uu += tau * (-w * pp);
+                pp = (pp + tau * (w * uu - (1.0 - th) * c * pp + rp)) / (1.0 + th * tau * c);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * rq;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+#[test]
+fn planned_frozen_first() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_frozen_first");
+    let input = planned_frozen_first_case(&dir, "frozen_first");
+    let (pj, got) = run_planned(&input);
+    let body = &pj["schedule"]["split_explicit"];
+    assert_eq!(body["frozen_first"], json!(["rel"]), "{}", pj["schedule"]);
+    let want = frozen_first_scheme(RelaxIn::FirstStage);
+    let worst = worst_of(&got, want);
+    let every = frozen_first_scheme(RelaxIn::EveryStage);
+    let d_every = (every.0 - want.0)
+        .abs()
+        .max((every.1 - want.1).abs())
+        .max((every.2 - want.2).abs());
+    eprintln!(
+        "planned frozen_first: max rel diff {worst:e}; adding it to every stage moves the state by {d_every:e}"
+    );
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(d_every > 1e-3, "{d_every:e}");
+}
+
+/// The scheme's other two placements, run with the same operator listed
+/// in `frozen` and in `slow`, which validates the scheme written out.
+#[test]
+fn planned_frozen_first_against_frozen_and_slow() {
+    for (mode, at) in [("frozen", RelaxIn::EveryStage), ("slow", RelaxIn::Slow)] {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("split_planned_frozen_first_{mode}"));
+        let input = planned_frozen_first_case(&dir, mode);
+        let (_, got) = run_planned(&input);
+        let worst = worst_of(&got, frozen_first_scheme(at));
+        assert!(worst <= 1e-12, "{mode}: {worst:e}");
+    }
+}
+
+#[test]
+fn planned_frozen_first_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("split_planned_frozen_first_refusals");
+    let input = planned_frozen_first_case(&dir, "frozen_first");
+    let rc: serde_json::Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    // (the node's other key and its value, the frozen_first list, the code,
+    // the pointer, and a fragment of the message)
+    let cases = [
+        (
+            None,
+            json!(["rel", "s"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/1",
+            "both frozen_first and slow",
+        ),
+        (
+            None,
+            json!(["rel", "fu"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/1",
+            "both frozen_first and fast",
+        ),
+        (
+            Some(("frozen", json!(["rel"]))),
+            json!(["rel"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/0",
+            "both frozen_first and frozen",
+        ),
+        (
+            Some(("scalar", json!(["s"]))),
+            json!(["rel", "s"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/1",
+            "both frozen_first and scalar",
+        ),
+        (
+            Some(("finish_last", json!(["rel"]))),
+            json!(["rel"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/0",
+            "both frozen_first and finish_last",
+        ),
+        (
+            Some(("implicit_after", json!([{"op": "rel", "after": "fp"}]))),
+            json!(["rel"]),
+            "split_explicit_invalid",
+            "/split_explicit/frozen_first/0",
+            "both frozen_first and implicit_after",
+        ),
+        // operatorRefs are unique items, so the schema refuses a repeat.
+        (
+            None,
+            json!(["rel", "rel"]),
+            "run_config_invalid",
+            "frozen_first",
+            "does not validate",
+        ),
+        (
+            None,
+            json!(["nope"]),
+            "operator_undefined",
+            "/split_explicit/frozen_first/0",
+            "nope",
+        ),
+    ];
+    for (other, first, code, at, msg) in cases {
+        let mut rc = rc.clone();
+        if let Some((key, value)) = &other {
+            rc["schedule"]["split_explicit"][key] = value.clone();
+            if *key == "scalar" {
+                rc["schedule"]["split_explicit"]["slow"] = json!(["b"]);
+            }
+        }
+        rc["schedule"]["split_explicit"]["frozen_first"] = first.clone();
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+        let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+            panic!("frozen_first {first} with {other:?} is refused");
+        };
+        let err = e.to_string();
+        assert!(
+            err.contains(code) && err.contains(at) && err.contains(msg),
+            "{other:?} {first}: {err}"
+        );
+    }
+}
+
+#[test]
+fn planned_frozen_first_refuses_an_operator_with_held_inputs_elsewhere() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_frozen_first_held");
+    let input = planned_frozen_first_case(&dir, "frozen_first");
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let split = rc["schedule"].take();
+    let leaf = json!({"leaf": "rel", "alg": "ForwardEuler", "dt": "step"});
+    rc["schedule"] = json!({"sequence": [&split, &leaf]});
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(&input, &Options::default(), &AstDiffBands).unwrap();
+
+    // The relaxation operator now reads B.f, owned by b and held in the
+    // regular leaf. The split node cannot reuse that held version of rel.
+    let model_path = dir.join("model.esm");
+    let mut model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["models"]["R"]["equations"][1]["rhs"]["args"][1] = json!("B.f");
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+
+    for (split_index, sequence) in [[&split, &leaf], [&leaf, &split]].into_iter().enumerate() {
+        rc["schedule"]["sequence"] = json!(sequence);
+        std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+        let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+            panic!("frozen_first cannot reuse an operator with held inputs");
+        };
+        let err = e.to_string();
+        let at = format!("/schedule/sequence/{split_index}/split_explicit/frozen_first/0");
+        assert!(
+            err.contains("split_explicit_invalid")
+                && err.contains(&at)
+                && err.contains("frozen_first operator rel has held inputs in another node"),
+            "{err}"
+        );
+    }
+}
+
+/// D186: the runtime refuses the same overlaps when handed a plan that
+/// bypasses the planner.
+#[test]
+fn planned_frozen_first_runtime_refusals() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("split_planned_frozen_first_runtime_refusals");
+    let input = planned_frozen_first_case(&dir, "frozen_first");
+    let p = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    p.write(&dir).unwrap();
+    let plan_path = dir.join("plan.json");
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    for (first, msg) in [
+        (json!(["rel", "s"]), "both frozen_first and slow"),
+        (json!(["rel", "rel"]), "twice"),
+    ] {
+        let mut pj = pj.clone();
+        pj["schedule"]["split_explicit"]["frozen_first"] = first;
+        std::fs::write(&plan_path, serde_json::to_vec(&pj).unwrap()).unwrap();
+        let err = match load_plan::<f64>(&dir).and_then(|lp| {
+            RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).map(|_| ())
+        }) {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("a plan with frozen_first {msg} is refused"),
+        };
+        assert!(err.contains(msg), "{err}");
     }
 }

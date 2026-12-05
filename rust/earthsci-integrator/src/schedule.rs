@@ -1,10 +1,9 @@
 //! The schedule interpreter (spec/run-config.md §4–§5, spec/tape.md).
 //!
 //! Builds a schedule from a run config against a toy problem, then runs it
-//! macro step by macro step, recording the tape and a checkpoint at every
-//! macro-step boundary. The same interpreter replays a run from its tape
-//! (controller off), which the adjoint and the frozen-tape finite
-//! differences use.
+//! macro step by macro step, optionally recording the tape and checkpoints.
+//! The same interpreter replays a run from its tape (controller off) for
+//! the adjoint and the frozen-tape finite differences.
 
 use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
@@ -12,7 +11,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
-use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
+use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
@@ -22,7 +21,9 @@ use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnV
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -495,13 +496,37 @@ impl<T: Scalar> Schedule<T> {
                     )));
                 }
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
+                let method = SolveMethod::from_json(&spec["method"], &id)?;
+                let mut info = info;
+                // A relax node evaluates its documents at the cells of the
+                // blocks still taking passes (spec/methods.md §15.9, D190):
+                // the cells of its `group` sets, else of its operator's
+                // block structure.
+                if let (Some(r), Some(crate::algebraic::Frozen(f))) =
+                    (method.relax.as_ref(), info.frozen.as_ref())
+                {
+                    let sets = if r.group.is_empty() {
+                        match op.cell_axes() {
+                            Some(Some(axes)) => axes,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        r.group.clone()
+                    };
+                    if !sets.is_empty() {
+                        info.relax_cells = f
+                            .relax_cells(op.as_any(), &info.dofs, &info.names, &sets)
+                            .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?
+                            .map(crate::algebraic::RelaxCellsRef);
+                    }
+                }
                 self.solves.push(SolveSpec {
                     id: id.clone(),
                     ops: vec![op],
                     initial,
                     pnames: pb.param_names.clone(),
                     info,
-                    method: SolveMethod::from_json(&spec["method"], &id)?,
+                    method,
                     warm_initial: warm == "initial",
                 });
                 SNode::Solve {
@@ -1473,6 +1498,56 @@ fn build_split<T: Scalar>(
             )));
         }
     }
+    // D186: the first stage's frozen operators, evaluated once at y^n and
+    // added to the first stage's slow tendency only (WRF's relax_bdy_dry
+    // on mu_tend, called on rk_step == 1); they may write fast states.
+    let frozen_first = if se.frozen_first.is_empty() {
+        None
+    } else {
+        let mut seen = BTreeSet::new();
+        for name in &se.frozen_first {
+            if pb.algebraic.contains_key(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first operator {name:?} is algebraic"
+                )));
+            }
+            let part = if se.slow.contains(name) {
+                "slow"
+            } else if se.fast.contains(name) {
+                "fast"
+            } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+                "scalar"
+            } else if se.finish_last.contains(name) {
+                "finish_last"
+            } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+                "frozen"
+            } else if se.implicit_after.iter().any(|entry| &entry.op == name) {
+                "implicit_after"
+            } else if !seen.insert(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first names {name:?} twice"
+                )));
+            } else {
+                continue;
+            };
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both frozen_first and {part}"
+            )));
+        }
+        let v = json!({"leaf": se.frozen_first, "alg": "ForwardEuler", "dt": "step"});
+        let leaf = build_leaf(&leaf_node(v)?, &format!("{id}.frozen_first"), pb, needs)?;
+        if let Some(op) = leaf
+            .ops
+            .iter()
+            .find(|op| !op.averaged().is_empty() || !op.started().is_empty() || op.holds())
+        {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: frozen_first operator {:?} has held inputs; it is evaluated at the step's start state and holds nothing",
+                op.name()
+            )));
+        }
+        Some(leaf)
+    };
     let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
     for (key, verb, when, expected, actual) in [
         (
@@ -1653,6 +1728,7 @@ fn build_split<T: Scalar>(
         .dofs
         .iter()
         .chain(scalar.iter().flat_map(|l| l.dofs.iter()))
+        .chain(frozen_first.iter().flat_map(|l| l.dofs.iter()))
         .copied()
         .filter(|j| !fast_dofs.contains(j))
         .collect();
@@ -1671,6 +1747,7 @@ fn build_split<T: Scalar>(
         scalar,
         scalar_last,
         finish_last,
+        frozen_first,
         implicit_after,
         scalar_binds,
         finish_binds,
@@ -1942,14 +2019,16 @@ fn imex_partition(
 }
 
 /// The `column` storage of a banded leaf (spec/operator-interface.md §4,
-/// §8.3, D131, D153) over its state vector `dofs`. Its columns hold the
-/// states the leaf's own operators `ops` write: some operator is a column
-/// operator over those (`column_variables`), and all of those agree. The other
-/// DOFs of the leaf, which only its frozen operators write (D145), are
-/// decoupled. The half-bandwidths are the largest distances below and above
-/// the diagonal, in level-major local indices, of the band entries of the
-/// operators the method differentiates inside the columns; their
-/// entries from a column row into a decoupled DOF are the couplings.
+/// §8.3, D131, D153, D191) over its state vector `dofs`. Its columns hold
+/// the states the leaf's own operators `ops` write: some operator is a
+/// column operator over those (`column_variables`), and all of those agree.
+/// A state with levels is in the columns' bands, its other axes inside each
+/// level; one without is in the columns' borders. The other DOFs of the
+/// leaf, which only its frozen operators write (D145), are decoupled. The
+/// half-bandwidths are the largest distances below and above the diagonal,
+/// in level-major local indices, of the band entries of the operators the
+/// method differentiates inside the bands; their entries from a column row
+/// into a decoupled DOF are the couplings.
 fn column_structure<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],
     dofs: &[usize],
@@ -1976,17 +2055,18 @@ fn column_structure<T: Scalar>(
     }
     let Some(c) = col else {
         return Err(refuse(
-            "no column operator whose axis (or a face set of it) every state the leaf's own \
-             operators write holds, over the same horizontal positions",
+            "no column operator over the states the leaf's own operators write: each must be \
+             whole, hold its axis (or a face set of it) at one dimension at most, and have the \
+             same horizontal index sets of the same extents, and one must hold the axis",
         ));
     };
     let leaf = |j: usize| dofs.binary_search(&j).ok();
     let vars: Vec<ColumnVar> = c
         .vars
         .iter()
-        .map(|&var| ColumnVar {
+        .map(|var| ColumnVar {
             start: leaf(var.start).expect("a column variable of the leaf"),
-            ..var
+            dims: var.dims.clone(),
         })
         .collect();
     let mut entries = Vec::new();
@@ -2001,23 +2081,22 @@ fn column_structure<T: Scalar>(
         }
     }
     let layout = ColumnLayout::new(dofs.len(), c.ncols, &vars, entries).map_err(|e| refuse(&e))?;
-    let legacy = match vars.first() {
-        Some(first)
-            if layout.decoupled().is_empty()
-                && vars
-                    .iter()
-                    .all(|v| v.nv == first.nv && v.stride == first.stride) =>
-        {
-            Structure::Column {
-                ncols: c.ncols,
-                n: vars.len(),
-                nv: first.nv,
-                stride: first.stride,
-                kl: layout.kl(),
-                ku: layout.ku(),
-            }
-        }
-        _ => Structure::Dense,
+    // D131's uniform structure, when the layout is one: no decoupled DOFs
+    // and every variable of one shape without other axes.
+    let uniform = ops
+        .iter()
+        .find_map(|o| o.column_over(&own))
+        .filter(|u| layout.decoupled().is_empty() && u.n == vars.len());
+    let legacy = match uniform {
+        Some(u) => Structure::Column {
+            ncols: u.ncols,
+            n: u.n,
+            nv: u.nv,
+            stride: u.stride,
+            kl: layout.kl(),
+            ku: layout.ku(),
+        },
+        None => Structure::Dense,
     };
     Ok((legacy, Arc::new(layout)))
 }
@@ -3039,6 +3118,16 @@ pub struct RunSpec<T: Scalar> {
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
+    /// Whether a forward run keeps its history: a checkpoint at every
+    /// macro-step boundary and the whole tape (spec/tape.md §4), which a
+    /// replay or the adjoint needs. Default `false`. Adjoint runs and
+    /// replays keep history automatically. Set this to `true` to record
+    /// history for later replay or inspection.
+    pub history: bool,
+    /// Store history with checkpoints in a temporary file in this existing
+    /// directory. The file lives as long as any clone of the result. The
+    /// tape is still kept in memory.
+    pub checkpoint_dir: Option<PathBuf>,
 }
 
 /// The result of a forward run or a replay.
@@ -3047,8 +3136,11 @@ pub struct ForwardRun<T> {
     /// `(t, u)` at each output time.
     pub outputs: Vec<(f64, Vec<T>)>,
     pub tape: Tape,
-    /// Checkpoints at every macro-step boundary, the end included.
+    /// In-memory checkpoints. For a run without history or with disk-backed
+    /// history, holds only the endpoints. Use [Self::checkpoint] for access
+    /// to all stored boundaries regardless of storage.
     pub checkpoints: Vec<Checkpoint<T>>,
+    disk_checkpoints: Option<FileCheckpoints>,
     pub accepted: u64,
     pub rejected: u64,
     pub rhs_calls: u64,
@@ -3057,10 +3149,113 @@ pub struct ForwardRun<T> {
     pub integral: f64,
 }
 
+impl<T> ForwardRun<T> {
+    /// Assemble a run from data already held in memory.
+    ///
+    /// Callers migrating from a `ForwardRun` struct literal can pass the same
+    /// fields here. Pass at least one checkpoint, with finite times in
+    /// nondecreasing order. The last checkpoint provides the final state.
+    ///
+    /// ```
+    /// use earthsci_integrator::schedule::ForwardRun;
+    /// use earthsci_integrator::tape::{Checkpoint, Tape};
+    /// use std::collections::HashMap;
+    ///
+    /// let initial = Checkpoint {
+    ///     macro_index: 0,
+    ///     t: 0.0,
+    ///     u: vec![1.0_f64],
+    ///     leaves: Vec::new(),
+    ///     p: Vec::new(),
+    ///     every: HashMap::new(),
+    /// };
+    /// let run = ForwardRun::from_memory(
+    ///     vec![(initial.t, initial.u.clone())],
+    ///     Tape::default(),
+    ///     vec![initial],
+    ///     0,
+    ///     0,
+    ///     0,
+    ///     0.0,
+    /// )?;
+    /// assert_eq!(run.final_state(), &[1.0]);
+    /// # Ok::<(), earthsci_integrator::Error>(())
+    /// ```
+    pub fn from_memory(
+        outputs: Vec<(f64, Vec<T>)>,
+        tape: Tape,
+        checkpoints: Vec<Checkpoint<T>>,
+        accepted: u64,
+        rejected: u64,
+        rhs_calls: u64,
+        integral: f64,
+    ) -> Result<Self, Error> {
+        if checkpoints.is_empty() {
+            return Err(Error::Run(
+                "a forward run needs at least one checkpoint".into(),
+            ));
+        }
+        if checkpoints.iter().any(|cp| !cp.t.is_finite())
+            || checkpoints.windows(2).any(|pair| pair[0].t > pair[1].t)
+        {
+            return Err(Error::Run(
+                "checkpoint times must be finite and nondecreasing".into(),
+            ));
+        }
+        Ok(Self {
+            outputs,
+            tape,
+            checkpoints,
+            disk_checkpoints: None,
+            accepted,
+            rejected,
+            rhs_calls,
+            integral,
+        })
+    }
+}
+
 impl<T: Scalar> ForwardRun<T> {
     /// The end state.
     pub fn final_state(&self) -> &[T] {
         &self.checkpoints.last().expect("a run has checkpoints").u
+    }
+
+    /// Number of stored checkpoints, including endpoints.
+    pub fn checkpoint_count(&self) -> usize {
+        self.disk_checkpoints
+            .as_ref()
+            .map_or(self.checkpoints.len(), |file| file.boundaries.len())
+    }
+
+    /// Read the checkpoint at the given zero-based position in storage.
+    pub fn checkpoint(&self, index: usize) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        if let Some(file) = &self.disk_checkpoints {
+            return file.read(index).map(Cow::Owned);
+        }
+        self.checkpoints
+            .get(index)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| Error::Run(format!("checkpoint {index} is out of bounds")))
+    }
+
+    pub(crate) fn checkpoint_at_time(&self, t: f64) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        let compare = |time: f64| time.partial_cmp(&t).unwrap_or_else(|| time.total_cmp(&t));
+        let index = match &self.disk_checkpoints {
+            Some(file) => file.boundaries.binary_search_by(|&(time, _)| compare(time)),
+            None => self.checkpoints.binary_search_by(|cp| compare(cp.t)),
+        };
+        self.checkpoint(index.map_err(|_| Error::Run(format!("no state at observation time {t}")))?)
+    }
+
+    fn save_checkpoint(&mut self, checkpoint: Checkpoint<T>, endpoint: bool) -> Result<(), Error> {
+        if let Some(file) = &mut self.disk_checkpoints {
+            file.push(&checkpoint)?;
+        }
+        if endpoint || self.disk_checkpoints.is_none() {
+            self.checkpoints.push(checkpoint);
+        }
+        Ok(())
     }
 }
 
@@ -3388,6 +3583,20 @@ impl<T: Scalar> RunSpec<T> {
                     .values()
                     .flat_map(|l| l.forcing_refresh_times().iter().copied()),
             )
+            .chain(
+                schedule
+                    .maps
+                    .iter()
+                    .map(|m| &m.op)
+                    .chain(
+                        schedule
+                            .splits
+                            .iter()
+                            .flat_map(|s| &s.stage_maps)
+                            .map(|m| &m.op),
+                    )
+                    .flat_map(|op| op.forcing_refresh_times().iter().copied()),
+            )
             .filter(|&x| x > tspan.0 && x <= tspan.1)
             .collect();
         extra.sort_by(f64::total_cmp);
@@ -3497,6 +3706,8 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             wrt_u0,
             wrt_p,
+            history: false,
+            checkpoint_dir: None,
         })
     }
 
@@ -3560,10 +3771,21 @@ impl<T: Scalar> RunSpec<T> {
         self.problem.u0.iter().map(|&x| T::from_f64(x)).collect()
     }
 
-    /// Runs forward from `u0` with parameters `p`, recording the tape and
-    /// a checkpoint at every macro-step boundary.
+    /// Runs forward from `u0` with parameters `p`. Records the full tape and
+    /// checkpoints for an adjoint run or when history is explicitly enabled.
     pub fn forward(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false)
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+        )
+    }
+
+    /// Runs forward and keeps the tape and checkpoints for later replay.
+    pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
+        self.run(u0, p, None, false, true)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -3571,7 +3793,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false)
+        self.run(u0, p, Some(tape), false, true)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -3580,7 +3802,7 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true)
+        self.run(u0, p, Some(tape), true, true)
     }
 
     fn run(
@@ -3589,10 +3811,17 @@ impl<T: Scalar> RunSpec<T> {
         p: &[f64],
         tape: Option<&Tape>,
         tight_newton: bool,
+        history: bool,
     ) -> Result<ForwardRun<T>, Error> {
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
+        let disk_checkpoints = self
+            .checkpoint_dir
+            .as_deref()
+            .map(FileCheckpoints::open)
+            .transpose()?;
+        let history = history || disk_checkpoints.is_some();
         if output.is_some() && u0.len() != self.problem.n {
             return Err(Error::Config(
                 "initial state does not match the planned output layout".into(),
@@ -3609,72 +3838,74 @@ impl<T: Scalar> RunSpec<T> {
         let mut out = ForwardRun {
             outputs: vec![(t0, u.clone())],
             tape: Tape::default(),
-            checkpoints: vec![Checkpoint {
+            checkpoints: Vec::new(),
+            disk_checkpoints,
+            accepted: 0,
+            rejected: 0,
+            rhs_calls: 0,
+            integral: 0.0,
+        };
+        out.save_checkpoint(
+            Checkpoint {
                 macro_index: 0,
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
                 p: p.to_vec(),
                 every: HashMap::new(),
-            }],
-            accepted: 0,
-            rejected: 0,
-            rhs_calls: 0,
-            integral: 0.0,
-        };
+            },
+            true,
+        )?;
         let index = tape.map(|tp| tp.index());
-        let mut bounds = self.bounds.clone();
-        let mut reasons: Vec<String> = self.reasons.iter().map(|r| r.to_string()).collect();
-        if self.limits.is_some() {
-            if let Some(tp) = tape {
-                // A replay holds the recorded macro steps (spec/tape.md §3).
-                for r in &tp.records {
-                    if let TapeRecord::Macro { t, reason, .. } = r {
-                        if *t != t0 {
-                            bounds.push(*t);
-                        }
-                        reasons.push(reason.clone());
+        // A replay with limits holds the macro steps recorded on the tape.
+        let replay_grid = tape.filter(|_| self.limits.is_some()).map(|tp| {
+            let mut bounds = vec![t0];
+            let mut reasons = Vec::new();
+            for r in &tp.records {
+                if let TapeRecord::Macro { t, reason, .. } = r {
+                    if *t != t0 {
+                        bounds.push(*t);
                     }
+                    reasons.push(reason.as_str());
                 }
-                bounds.push(self.tspan.1);
             }
-        }
+            bounds.push(self.tspan.1);
+            (bounds, reasons)
+        });
+        let (bounds, reasons) = replay_grid.as_ref().map_or(
+            (self.bounds.as_slice(), self.reasons.as_slice()),
+            |(bounds, reasons)| (bounds.as_slice(), reasons.as_slice()),
+        );
         let mut every_last: HashMap<String, f64> = HashMap::new();
         // The parameters, as maps with parameter targets leave them (D146).
         let mut pcur: Vec<f64> = p.to_vec();
         let mut k = 0;
+        let mut ta = bounds.first().copied().unwrap_or(t0);
         loop {
             let p: &[f64] = &pcur;
             // step.after (D138): the leading solve nodes run inside the
             // macro step, before the limits give its end.
             let mut lead: Option<(usize, f64)> = None;
-            if let (Some(lim), None) = (&self.limits, tape) {
-                if bounds.len() == k + 1 {
-                    let ta = bounds[k];
-                    if ta == self.tspan.1 {
-                        break;
-                    }
-                    let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
-                        .first()
-                        .copied()
-                        .unwrap_or(self.tspan.1);
-                    if lim.after > 0 {
-                        lead = Some((lim.after, tau));
-                    } else {
-                        let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
-                        bounds.push(if isstop { tau } else { ta + h });
-                        reasons.push(reason);
-                    }
+            let (tb, reason) = if let (Some(lim), None) = (&self.limits, tape) {
+                if ta == self.tspan.1 {
+                    break;
                 }
-            }
-            if lead.is_none() && k + 1 >= bounds.len() {
-                break;
-            }
-            let ta = bounds[k];
-            let tb = if lead.is_some() {
-                f64::NAN
+                let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
+                    .first()
+                    .copied()
+                    .unwrap_or(self.tspan.1);
+                if lim.after > 0 {
+                    lead = Some((lim.after, tau));
+                    (f64::NAN, None)
+                } else {
+                    let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                    (if isstop { tau } else { ta + h }, Some(Cow::Owned(reason)))
+                }
             } else {
-                bounds[k + 1]
+                let Some(&tb) = bounds.get(k + 1) else {
+                    break;
+                };
+                (tb, reasons.get(k).copied().map(Cow::Borrowed))
             };
             let delta = tb - ta;
             if let Some(ix) = &index {
@@ -3722,13 +3953,9 @@ impl<T: Scalar> RunSpec<T> {
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
             }
-            let (tb, delta) = match &mo.lead_step {
-                Some((t1, reason)) => {
-                    bounds.push(*t1);
-                    reasons.push(reason.clone());
-                    (*t1, t1 - ta)
-                }
-                None => (tb, delta),
+            let (tb, delta, reason) = match mo.lead_step {
+                Some((t1, reason)) => (t1, t1 - ta, Some(Cow::Owned(reason))),
+                None => (tb, delta, reason),
             };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
@@ -3744,21 +3971,36 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
             streams.sample(tb, &u)?;
-            out.tape.records.extend(mo.records);
-            out.tape.records.push(TapeRecord::Macro {
-                path: k.to_string(),
-                t: ta,
-                dt: delta,
-                reason: reasons[k].clone(),
-            });
-            out.checkpoints.push(Checkpoint {
-                macro_index: k + 1,
-                t: tb,
-                u: u.clone(),
-                leaves: persist.clone(),
-                p: pcur.clone(),
-                every: every_last.clone(),
-            });
+            if history {
+                out.tape.records.extend(mo.records);
+                out.tape.records.push(TapeRecord::Macro {
+                    path: k.to_string(),
+                    t: ta,
+                    dt: delta,
+                    reason: reason.expect("the macro step has a reason").into_owned(),
+                });
+            } else {
+                let (a, r) = Tape {
+                    records: mo.records,
+                }
+                .step_counts();
+                out.accepted += a;
+                out.rejected += r;
+            }
+            let endpoint = tb == self.tspan.1;
+            if history || endpoint {
+                out.save_checkpoint(
+                    Checkpoint {
+                        macro_index: k + 1,
+                        t: tb,
+                        u: u.clone(),
+                        leaves: persist.clone(),
+                        p: pcur.clone(),
+                        every: every_last.clone(),
+                    },
+                    endpoint,
+                )?;
+            }
             if (stream_only && tb == self.tspan.1)
                 || (!stream_only
                     && self
@@ -3768,11 +4010,14 @@ impl<T: Scalar> RunSpec<T> {
             {
                 out.outputs.push((tb, u.clone()));
             }
+            ta = tb;
             k += 1;
         }
-        let (a, r) = out.tape.step_counts();
-        out.accepted = a;
-        out.rejected = r;
+        if history {
+            let (a, r) = out.tape.step_counts();
+            out.accepted = a;
+            out.rejected = r;
+        }
         out.outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         if !stream_only && out.outputs.len() != self.output_times.len() + 1 {
             return Err(Error::Run(format!(

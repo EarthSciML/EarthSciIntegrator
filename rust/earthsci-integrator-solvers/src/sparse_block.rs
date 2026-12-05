@@ -1,6 +1,8 @@
 //! Sparse Jacobian storage and pivoted LU for independent leaf blocks.
 
-use crate::linalg::CellBlockLayout;
+use crate::linalg::{
+    has_row_scaling, lost_division, row_scale, CellBlockLayout, RowRange, SolveBuffer,
+};
 use crate::reduction::BlockReduction;
 use crate::Scalar;
 use std::collections::HashMap;
@@ -193,6 +195,10 @@ impl<T: Scalar> SparseBlockMatrix<T> {
 /// Sparse factors of `P W = L U`. Rows pivot within their original cell block.
 #[derive(Debug, Clone)]
 pub struct SparseBlockLu<T> {
+    /// The row scales (D194), in leaf order.
+    rs: Vec<T>,
+    original: Option<SparseBlockMatrix<T>>,
+    solve_buffer: SolveBuffer<T>,
     perm: Vec<usize>,
     diag: Vec<T>,
     lower: Vec<Vec<(usize, T)>>,
@@ -202,6 +208,9 @@ pub struct SparseBlockLu<T> {
 impl<T: Scalar> SparseBlockLu<T> {
     pub(crate) fn new() -> Self {
         Self {
+            rs: Vec::new(),
+            original: None,
+            solve_buffer: SolveBuffer::default(),
             perm: Vec::new(),
             diag: Vec::new(),
             lower: Vec::new(),
@@ -210,15 +219,55 @@ impl<T: Scalar> SparseBlockLu<T> {
     }
 
     pub(crate) fn factor(&mut self, matrix: &SparseBlockMatrix<T>) -> bool {
+        if !self.factor_impl(matrix, true) {
+            self.original = None;
+            return has_row_scaling(&self.rs) && self.factor_impl(matrix, false);
+        }
+        if has_row_scaling(&self.rs) {
+            if let Some(original) = &mut self.original {
+                original.data.clone_from(&matrix.data);
+                original.columns.clone_from(&matrix.columns);
+                original.blocks.clone_from(&matrix.blocks);
+                original.implicit_zero = matrix.implicit_zero;
+            } else {
+                self.original = Some(matrix.clone());
+            }
+        } else {
+            self.original = None;
+        }
+        true
+    }
+
+    fn factor_impl(&mut self, matrix: &SparseBlockMatrix<T>, equilibrate: bool) -> bool {
         assert!(
             matrix.reduction().is_none(),
             "sparse_block_lu needs assembled columns"
         );
         let n = matrix.columns.len();
+        // Row equilibration (D194, crate::linalg).
+        self.rs.clear();
+        self.rs.resize(n, T::from_f64(1.0));
+        if equilibrate {
+            let mut amax = vec![RowRange::default(); n];
+            for col in &matrix.columns {
+                for (&r, &i) in col {
+                    amax[r].add(matrix.data[i]);
+                }
+            }
+            for (r, range) in self.rs.iter_mut().zip(amax) {
+                *r = row_scale(range);
+            }
+        }
+        let rs = &self.rs;
+        let scaled = has_row_scaling(rs);
         let mut columns: Vec<HashMap<usize, T>> = matrix
             .columns
             .iter()
-            .map(|col| col.iter().map(|(&r, &i)| (r, matrix.data[i])).collect())
+            .map(|col| {
+                col.iter()
+                    .map(|(&r, &i)| (r, matrix.data[i] * rs[r]))
+                    .collect()
+            })
             .collect();
         let mut row_columns = vec![Vec::new(); n];
         for (j, col) in columns.iter().enumerate() {
@@ -275,6 +324,9 @@ impl<T: Scalar> SparseBlockLu<T> {
                 } else {
                     value / diagonal
                 };
+                if scaled && value != T::zero() && multiple == T::zero() {
+                    return false;
+                }
                 lower.push((i, multiple));
                 for &(j, entry) in upper.iter() {
                     let a = columns[j].entry(i).or_insert_with(|| {
@@ -297,6 +349,44 @@ impl<T: Scalar> SparseBlockLu<T> {
     }
 
     pub(crate) fn solve(&self, b: &mut [T]) {
+        self.solve_impl(b, false);
+    }
+
+    pub(crate) fn solve_t(&self, b: &mut [T]) {
+        self.solve_impl(b, true);
+    }
+
+    fn solve_impl(&self, b: &mut [T], transpose: bool) {
+        self.solve_buffer.solve(
+            b,
+            self.original.is_some(),
+            |b, transpose| {
+                if transpose {
+                    self.solve_t_scaled(b)
+                } else {
+                    self.solve_scaled(b);
+                    true
+                }
+            },
+            |b, transpose| {
+                let mut original = Self::new();
+                if !original.factor_impl(self.original.as_ref().unwrap(), false) {
+                    return None;
+                }
+                let mut result = b.to_vec();
+                if transpose {
+                    original.solve_t_scaled(&mut result);
+                } else {
+                    original.solve_scaled(&mut result);
+                }
+                Some(result)
+            },
+            &self.rs,
+            transpose,
+        );
+    }
+
+    fn solve_scaled(&self, b: &mut [T]) {
         let mut x: Vec<T> = self.perm.iter().map(|&i| b[i]).collect();
         for (k, col) in self.lower.iter().enumerate() {
             let y = x[k];
@@ -314,9 +404,12 @@ impl<T: Scalar> SparseBlockLu<T> {
         b.copy_from_slice(&x);
     }
 
-    pub(crate) fn solve_t(&self, b: &mut [T]) {
+    fn solve_t_scaled(&self, b: &mut [T]) -> bool {
+        let mut exact = true;
         for (k, row) in self.upper.iter().enumerate() {
-            b[k] = b[k] / self.diag[k];
+            let result = b[k] / self.diag[k];
+            exact &= !lost_division(b[k], result);
+            b[k] = result;
             let y = b[k];
             for &(j, u) in row {
                 b[j] -= u * y;
@@ -333,6 +426,7 @@ impl<T: Scalar> SparseBlockLu<T> {
         for (&i, &value) in self.perm.iter().zip(&x) {
             b[i] = value;
         }
+        exact
     }
 }
 

@@ -15,7 +15,7 @@ mod common;
 use common::{band_values_file, compare_band_values, conformance, HandBands};
 use earthsci_integrator_planner::astdiff::{AstDiffBands, FlatView};
 use earthsci_integrator_planner::numeric::{self, Dofs};
-use earthsci_integrator_planner::{jcs, plan, validation, Options, PlanError, Planned};
+use earthsci_integrator_planner::{jcs, plan, validation, Options, PlanError, Planned, Validate};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -68,6 +68,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_subcycle_limit", "after"),
     ("toy_subcycle_limit", "before"),
     ("toy_subcycle_limit", "scalar"),
+    ("toy_freeze_relax", "frozen"),
+    ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
     ("box_state_scale", "state_scale"),
@@ -124,6 +126,11 @@ const CASES: &[(&str, &str)] = &[
     ("cell_block_leaf", "trbdf2_dense"),
     ("cell_block_wide", "rodas4"),
     ("cell_block_wide", "rodas4_dense"),
+    ("toy_column_mixed", "mixed"),
+    ("toy_column_mixed", "linearized"),
+    ("toy_column_mixed", "bordered"),
+    ("toy_column_mixed", "auto"),
+    ("toy_column_mixed", "single"),
     ("zero_side", "tsit5"),
     ("zero_side", "forward_euler"),
 ];
@@ -204,12 +211,16 @@ fn initial_state(p: &Planned, dofs: &Dofs) -> Vec<f64> {
 }
 
 fn planned(fixture: &str, case: &str) -> Planned {
-    plan(
-        &run_config(fixture, case),
-        &Options::default(),
-        &AstDiffBands,
-    )
-    .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+    planned_with(fixture, case, Validate::Structural)
+}
+
+fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
+    let options = Options {
+        validate,
+        ..Options::default()
+    };
+    plan(&run_config(fixture, case), &options, &AstDiffBands)
+        .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
 }
 
 fn plan_observed_shape_variant(
@@ -324,11 +335,11 @@ fn f64s() -> Value {
     serde_json::from_str(F64S).unwrap()
 }
 
-/// `validation` for operators `ops` (already in code-point order).
+/// `validation` for operators `ops` (already in code-point order): the
+/// structural checks only, whatever `validate` is (D188).
 fn validation(ops: &[&str]) -> Value {
     let mut v = vec![json!({"check": "rhs_sum", "passed": true})];
     for op in ops {
-        v.push(json!({"check": "band_model", "operator": op, "passed": true}));
         v.push(json!({"check": "non_empty", "operator": op, "passed": true}));
     }
     Value::Array(v)
@@ -415,13 +426,14 @@ fn every_case_is_listed() {
     assert_eq!(found, listed, "CASES must list every fixture case");
 }
 
-/// Every case plans; its plan validates; its derived documents load and
-/// flatten with EarthSciAST; and the plan equals its golden.
+/// Every case plans, passing the numerical check of its bands under
+/// `validate: "full"` (D188); its plan validates; its derived documents load
+/// and flatten with EarthSciAST; and the plan equals its golden.
 #[test]
 fn every_case() {
     let schema = plan_schema();
     for (fixture, case) in CASES {
-        let p = planned(fixture, case);
+        let p = planned_with(fixture, case, Validate::Full);
         let plan_json = p.plan_json();
         let errors: Vec<String> = schema
             .iter_errors(&plan_json)
@@ -981,9 +993,10 @@ fn hand_bands_agree() {
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` is too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
-    // `toy_column_staggered`'s face set (D153), and none for
-    // `cell_block_leaf`'s and `cell_block_wide`'s sums over bins (D179),
-    // and none for `held_lifted_observed`'s sum over sections (D187).
+    // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
+    // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums
+    // over bins (D179), and none for `held_lifted_observed`'s sum over
+    // sections (D187).
     for (fixture, case) in CASES.iter().filter(|(f, _)| {
         !matches!(
             *f,
@@ -992,6 +1005,7 @@ fn hand_bands_agree() {
                 | "argument_bands"
                 | "toy_column_imex"
                 | "toy_column_staggered"
+                | "toy_column_mixed"
                 | "cell_block_leaf"
                 | "cell_block_wide"
                 | "held_lifted_observed"
@@ -1595,7 +1609,7 @@ fn toy_column_staggered() {
         same(&o["locality"], &json!({"class": "column"}), "locality");
         same(
             &o["structure"]["column"],
-            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1}),
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1, "other": ["soil"]}),
             "column",
         );
         same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
@@ -1605,6 +1619,36 @@ fn toy_column_staggered() {
             "phys writes",
         );
     }
+}
+
+/// A column operator lists the model's other axes (D191), which a banded
+/// leaf's columns keep inside a level or in a border; with no horizontal
+/// axis, `x` is one. A stiff leaf of column operators resolves an omitted
+/// `linsolve` to `banded` whatever its states' shapes.
+#[test]
+fn toy_column_mixed() {
+    for (case, other) in [
+        ("mixed", json!(["bin", "comp", "soil"])),
+        ("bordered", json!(["bin", "comp", "soil"])),
+        ("single", json!(["bin", "comp", "soil", "x"])),
+    ] {
+        let p = planned("toy_column_mixed", case);
+        for (name, kl) in [("mix", 1), ("land", 0)] {
+            let o = p.operator_json(name);
+            same(&o["locality"], &json!({"class": "column"}), "locality");
+            same(
+                &o["structure"]["column"],
+                &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": kl, "ku": kl, "other": other}),
+                "column",
+            );
+        }
+    }
+    let p = planned("toy_column_mixed", "auto");
+    same(
+        &p.resolved_schedule["linsolve"],
+        &json!({"banded": {}}),
+        "linsolve",
+    );
 }
 
 /// A pointwise leaf over states of mixed shapes whose operator has a
@@ -2027,6 +2071,40 @@ fn toy_photostationary_cells() {
     );
 }
 
+/// D188: production planning makes the structural checks only. Under
+/// `validate: "full"` the numerical check of the bands runs too; its
+/// outcome goes to the report and the plan is the same.
+#[test]
+fn validate_full_adds_the_band_check_to_the_report_only() {
+    let path = run_config("assembly_inline", "frozen");
+    let structural = plan(&path, &Options::default(), &AstDiffBands).unwrap();
+    let full = plan(
+        &path,
+        &Options {
+            validate: Validate::Full,
+            ..Options::default()
+        },
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(canon(&structural.plan_json()), canon(&full.plan_json()));
+    let operators = |p: &Planned| p.report["validation"]["operators"].clone();
+    assert_eq!(operators(&structural), json!({}));
+    let checked = operators(&full);
+    // pbl runs only frozen (D151) and has no Jacobian to check.
+    assert!(checked["pbl"].is_null(), "{checked}");
+    for op in ["radiation", "microphysics"] {
+        assert_eq!(
+            checked[op]["band_model"].as_array().unwrap().len(),
+            3,
+            "{op}"
+        );
+    }
+    assert_eq!(Validate::parse("full"), Some(Validate::Full));
+    assert_eq!(Validate::parse("structural"), Some(Validate::Structural));
+    assert_eq!(Validate::parse("partial"), None);
+}
+
 /// D151: an operator the schedule runs only frozen gets no Jacobian
 /// document, no `band_model` check and no band values; its stiffness, where
 /// rules 1–3 do not classify it, is `nonstiff` from source `frozen`. The
@@ -2061,10 +2139,7 @@ fn frozen_only_operator_has_no_jacobian() {
             [("non_empty".to_string(), "\"pbl\"".to_string())],
             "{case}"
         );
-        assert!(p
-            .validation
-            .iter()
-            .any(|v| v["check"] == "band_model" && v["operator"] == "radiation"));
+        assert!(!p.validation.iter().any(|v| v["check"] == "band_model"));
         let u0 = vec![1.0; p.dofs().n];
         assert!(p
             .band_jacobian_at("pbl", &u0, 0.0, &numeric::Forcing::empty())
