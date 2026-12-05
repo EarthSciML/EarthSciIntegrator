@@ -36,6 +36,33 @@ pub struct Options {
     /// The caller's run interval, in the run config's `time` form
     /// (spec/run-config.md §1.1); it overrides every other source.
     pub time: Option<Value>,
+    /// Which of pass 8's checks run (spec/plan.md §8.1, D187).
+    pub validate: Validate,
+}
+
+/// Which of pass 8's checks the planner runs (spec/plan.md §8.1, D187).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Validate {
+    /// The structural checks, `rhs_sum` and `non_empty`: production
+    /// planning.
+    #[default]
+    Structural,
+    /// `validate: "full"`: the structural checks and `band_model`, the band
+    /// Jacobian against central finite differences of the right-hand side
+    /// (§8.2), a debugging aid. Its outcome goes to `plan.report.json`; the
+    /// plan is the same.
+    Full,
+}
+
+impl Validate {
+    /// `"structural"` or `"full"`, the option's spelling.
+    pub fn parse(s: &str) -> Option<Validate> {
+        match s {
+            "structural" => Some(Validate::Structural),
+            "full" => Some(Validate::Full),
+            _ => None,
+        }
+    }
 }
 
 /// An operator's derived documents (§6), as written.
@@ -1383,13 +1410,19 @@ fn plan_read(
                 ),
             ));
         }
-        // D151: an operator run only frozen has no Jacobian to check.
-        let Some(jac_doc) = jac_docs.get(name) else {
-            planned
-                .validation
-                .push(json!({"check": "non_empty", "operator": name, "passed": true}));
+        planned
+            .validation
+            .push(json!({"check": "non_empty", "operator": name, "passed": true}));
+        // D187: `band_model` runs only under `validate: "full"`, and the
+        // plan's `validation` never lists it. D151: an operator run only
+        // frozen has no Jacobian to check.
+        let Some(jac_doc) = jac_docs
+            .get(name)
+            .filter(|_| options.validate == Validate::Full)
+        else {
             continue;
         };
+        trace(&format!("band_model {name}"));
         numbers.op(name, op, &planned.structures[name], jac_doc)?;
         numbers.states()?;
         let (base, samples) = numbers.states.as_ref().expect("set above");
@@ -1442,12 +1475,6 @@ fn plan_read(
                 })?;
             measured.push(r.to_json());
         }
-        planned
-            .validation
-            .push(json!({"check": "band_model", "operator": name, "passed": true}));
-        planned
-            .validation
-            .push(json!({"check": "non_empty", "operator": name, "passed": true}));
         // No `time_band_model` here: the check of the time-derivative
         // document is made by planners that differentiate exactly in t
         // (Julia's ForwardDiff); a planner without that skips it (§8.1, D107).

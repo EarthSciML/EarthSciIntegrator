@@ -65,6 +65,7 @@ fn planned_with(
     let tspan = &case["tspan"];
     let options = Options {
         time: Some(json!({"start": tspan[0], "end": tspan[1]})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))

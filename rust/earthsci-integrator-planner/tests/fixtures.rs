@@ -15,7 +15,7 @@ mod common;
 use common::{band_values_file, compare_band_values, conformance, HandBands};
 use earthsci_integrator_planner::astdiff::{AstDiffBands, FlatView};
 use earthsci_integrator_planner::numeric::{self, Dofs};
-use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned};
+use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned, Validate};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -203,12 +203,16 @@ fn initial_state(p: &Planned, dofs: &Dofs) -> Vec<f64> {
 }
 
 fn planned(fixture: &str, case: &str) -> Planned {
-    plan(
-        &run_config(fixture, case),
-        &Options::default(),
-        &AstDiffBands,
-    )
-    .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+    planned_with(fixture, case, Validate::Structural)
+}
+
+fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
+    let options = Options {
+        validate,
+        ..Options::default()
+    };
+    plan(&run_config(fixture, case), &options, &AstDiffBands)
+        .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
 }
 
 fn canon(v: &Value) -> String {
@@ -226,11 +230,11 @@ fn f64s() -> Value {
     serde_json::from_str(F64S).unwrap()
 }
 
-/// `validation` for operators `ops` (already in code-point order).
+/// `validation` for operators `ops` (already in code-point order): the
+/// structural checks only, whatever `validate` is (D187).
 fn validation(ops: &[&str]) -> Value {
     let mut v = vec![json!({"check": "rhs_sum", "passed": true})];
     for op in ops {
-        v.push(json!({"check": "band_model", "operator": op, "passed": true}));
         v.push(json!({"check": "non_empty", "operator": op, "passed": true}));
     }
     Value::Array(v)
@@ -317,13 +321,14 @@ fn every_case_is_listed() {
     assert_eq!(found, listed, "CASES must list every fixture case");
 }
 
-/// Every case plans; its plan validates; its derived documents load and
-/// flatten with EarthSciAST; and the plan equals its golden.
+/// Every case plans, passing the numerical check of its bands under
+/// `validate: "full"` (D187); its plan validates; its derived documents load
+/// and flatten with EarthSciAST; and the plan equals its golden.
 #[test]
 fn every_case() {
     let schema = plan_schema();
     for (fixture, case) in CASES {
-        let p = planned(fixture, case);
+        let p = planned_with(fixture, case, Validate::Full);
         let plan_json = p.plan_json();
         let errors: Vec<String> = schema
             .iter_errors(&plan_json)
@@ -1927,6 +1932,40 @@ fn toy_photostationary_cells() {
     );
 }
 
+/// D187: production planning makes the structural checks only. Under
+/// `validate: "full"` the numerical check of the bands runs too; its
+/// outcome goes to the report and the plan is the same.
+#[test]
+fn validate_full_adds_the_band_check_to_the_report_only() {
+    let path = run_config("assembly_inline", "frozen");
+    let structural = plan(&path, &Options::default(), &AstDiffBands).unwrap();
+    let full = plan(
+        &path,
+        &Options {
+            validate: Validate::Full,
+            ..Options::default()
+        },
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(canon(&structural.plan_json()), canon(&full.plan_json()));
+    let operators = |p: &Planned| p.report["validation"]["operators"].clone();
+    assert_eq!(operators(&structural), json!({}));
+    let checked = operators(&full);
+    // pbl runs only frozen (D151) and has no Jacobian to check.
+    assert!(checked["pbl"].is_null(), "{checked}");
+    for op in ["radiation", "microphysics"] {
+        assert_eq!(
+            checked[op]["band_model"].as_array().unwrap().len(),
+            3,
+            "{op}"
+        );
+    }
+    assert_eq!(Validate::parse("full"), Some(Validate::Full));
+    assert_eq!(Validate::parse("structural"), Some(Validate::Structural));
+    assert_eq!(Validate::parse("partial"), None);
+}
+
 /// D151: an operator the schedule runs only frozen gets no Jacobian
 /// document, no `band_model` check and no band values; its stiffness, where
 /// rules 1–3 do not classify it, is `nonstiff` from source `frozen`. The
@@ -1961,10 +2000,7 @@ fn frozen_only_operator_has_no_jacobian() {
             [("non_empty".to_string(), "\"pbl\"".to_string())],
             "{case}"
         );
-        assert!(p
-            .validation
-            .iter()
-            .any(|v| v["check"] == "band_model" && v["operator"] == "radiation"));
+        assert!(!p.validation.iter().any(|v| v["check"] == "band_model"));
         let u0 = vec![1.0; p.dofs().n];
         assert!(p
             .band_jacobian_at("pbl", &u0, 0.0, &numeric::Forcing::empty())

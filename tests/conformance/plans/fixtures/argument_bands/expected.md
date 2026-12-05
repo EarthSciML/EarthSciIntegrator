@@ -15,7 +15,7 @@ It covers argument bands and face sets (spec/plan.md §5.2.1–§5.2.3, D105, D1
 
 **Partition.** `ranks` and `tiles` `[1, 1]`; `halo` `{"lat": 0, "lon": 1}`; `shards` `{"root.1": 1}` (the pointwise `Tsit5` leaf has `dt_scope` `cell`).
 
-**Validation.** `rhs_sum`; `band_model` and `non_empty` for `chemistry` and `transport`, all passed.
+**Validation.** `rhs_sum`; `non_empty` for `chemistry` and `transport`, all passed (no `band_model` entry, D187).
 
 **Derived documents.** `rhs` and `jacobian` for both operators. Every document declares the five index sets. The operator references stay references: each right-hand-side document carries in `Col.operators` the definitions its terms reach.
 

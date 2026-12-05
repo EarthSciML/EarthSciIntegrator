@@ -300,7 +300,9 @@ const PLAN_FILES = String[]
 
     @testset "fixture $fixture/$case" for (fixture, case) in fixture_cases()
         key = "$fixture/$case"
-        d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"))
+        # `validate = "full"` (D187): the band-value files need ForwardDiff's
+        # values, which only the numerical checks compute.
+        d = EarthSciIntegrator.plan(joinpath(PFIX, fixture, "$case.run.json"); validate = "full")
         dir = mktempdir()
         write_plan(d, dir; bandvalues = true)
         text = read(joinpath(dir, "plan.json"), String)
@@ -431,13 +433,11 @@ const PLAN_FILES = String[]
                 end
             end
         end
-        # §8: the validation entries, and the band-value files (§8.2).
+        # §8: the validation entries, the structural checks only whatever
+        # `validate` is (D187), and the band-value files (§8.2).
         @test p["validation"] == vcat(
             Any[Dict("check" => "rhs_sum", "passed" => true)],
-            Any[
-                Dict("check" => c, "operator" => o, "passed" => true) for o in ops
-                    for c in (o in fonly ? ("non_empty",) : ("band_model", "non_empty"))
-            ]
+            Any[Dict("check" => "non_empty", "operator" => o, "passed" => true) for o in ops]
         )
         for o in ops
             o in fonly && (@test !isfile(joinpath(dir, "validation", "$o.bandvalues.json")); continue)
@@ -595,7 +595,7 @@ const PLAN_FILES = String[]
     # document, no `band_model` check and no band values; its stiffness, where
     # rules 1–3 do not classify it, is `nonstiff` from source `frozen`.
     @testset "an operator run only frozen has no Jacobian ($case)" for case in ("frozen", "frozen_auto")
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"))
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"); validate = "full")
         dir = mktempdir()
         write_plan(d, dir; bandvalues = true)
         p = JSON.parsefile(joinpath(dir, "plan.json"))
@@ -636,6 +636,25 @@ const PLAN_FILES = String[]
         d0 = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "together.run.json"))
         without_rc(x) = (p = Dict{String, Any}(JSON.parse(EarthSciIntegrator.plan_json(x))); p["inputs"] = filter(kv -> kv[1] != "run_config", p["inputs"]); p)
         @test without_rc(d) == without_rc(d0)
+    end
+
+    # D187: production planning runs the structural checks only. The
+    # numerical checks of the bands run with `validate = "full"`, which
+    # changes the report and not the plan.
+    @testset "validate" begin
+        cfg = joinpath(PFIX, "toy_robertson", "rodas4.run.json")
+        d = EarthSciIntegrator.plan(cfg)
+        @test d.ctx.backend.validate == "structural"
+        @test !haskey(d.ctx.backend.report, "band_model") && isempty(d.ctx.backend.bandvalues)
+        full = EarthSciIntegrator.plan(cfg; validate = "full")
+        @test haskey(full.ctx.backend.report["band_model"], "kinetics")
+        @test haskey(full.ctx.backend.bandvalues, "kinetics")
+        @test EarthSciIntegrator.plan_json(full) == EarthSciIntegrator.plan_json(d)
+        @test EarthSciIntegrator.plan(cfg; backend = DiffBackend(validate = "full")).ctx.backend.validate == "full"
+        @test_throws ArgumentError EarthSciIntegrator.plan(cfg; validate = "partial")
+        dir = mktempdir()
+        write_plan(d, dir; bandvalues = true)
+        @test isempty(readdir(joinpath(dir, "validation")))
     end
 
     @testset "validation refuses" begin
