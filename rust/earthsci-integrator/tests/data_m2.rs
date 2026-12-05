@@ -263,3 +263,55 @@ fn initial_state_reads_data_with_algebraic_equation() {
     // Decay.u (S_i = 1 + i/4) and Alg.z's default, in canonical order.
     assert_eq!(lp.problem.u0, [0.0, 1.0, 1.25, 1.5]);
 }
+
+/// A data-fed parameter read only by a map operator's source (spec/plan.md
+/// §4.1, D189) is on the run's forcing timeline: the map writes the data,
+/// `S_i = 1 + i/4`, not NaN (its document's evaluation once failed with "no
+/// record in effect" because the runtime registered the forcing slots of the
+/// term and limit documents only, and a failed map writes non-finite
+/// targets).
+#[test]
+fn map_source_reads_data() {
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay.esm")).unwrap()).unwrap();
+    doc["data_sources"]["Scale"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/scale.nc"));
+    doc["data_sources"]["Rate"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/rate_{date:%Y%m%d}.nc"));
+    let v = &mut doc["models"]["Decay"]["variables"];
+    v["s2"] = v["s"].clone();
+    v["so"] = json!({"type": "unknown", "units": "1", "shape": ["x"]});
+    v["z"] = json!({"type": "unknown", "units": "1", "shape": ["x"], "default": 0.0});
+    let eqs = doc["models"]["Decay"]["equations"].as_array_mut().unwrap();
+    eqs.push(json!({"lhs": "so", "rhs": "Decay.s2"}));
+    eqs.push(json!({"lhs": {"op": "D", "args": ["z"], "wrt": "t"},
+                    "rhs": {"op": "*", "args": [0.0, "Decay.z"]}}));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("map_source.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (case, plan_dir, data) = planned_with("map_source_reads_data", &model, |rc| {
+        rc["operators"]["init_z"] = json!({"map": {"Decay.z": "Decay.so"}});
+        let leaf = rc["schedule"].clone();
+        rc["schedule"] = json!({"sequence": [{"map": "init_z"}, leaf]});
+        // A sequence root lands on the hourly output times by its step.
+        rc["step"]["dt"] = json!(3600);
+    });
+    let plan_json: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    assert!(plan_json["forcing"]["Decay.s2"].is_object(), "{}", plan_json["forcing"]);
+    let _ = case;
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    let spec = earthsci_integrator::schedule::RunSpec::<f64>::with_problem(
+        lp.problem,
+        &lp.run_config,
+        lp.tspan,
+        None,
+    )
+    .unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    // The states in canonical order, Decay.u then Decay.z; z is held.
+    let (_, u) = run.outputs.last().unwrap();
+    assert_eq!(&u[3..], [1.0, 1.25, 1.5]);
+}

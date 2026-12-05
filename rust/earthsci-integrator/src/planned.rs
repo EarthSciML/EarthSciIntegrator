@@ -1837,9 +1837,12 @@ fn load_plan_from<T: Scalar>(
             time_prog,
         });
     }
+    // The map and limit documents' programs, built before the forcing
+    // timeline so that a data-fed parameter only they read (a map's source,
+    // spec/plan.md §4.1, D189) has its slot, and so its records.
     let mut limit_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
-        if kind != "limit" {
+        if kind != "limit" && kind != "map" {
             continue;
         }
         let (_, prog) = src
