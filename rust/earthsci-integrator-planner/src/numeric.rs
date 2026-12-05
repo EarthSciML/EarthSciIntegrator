@@ -1361,12 +1361,16 @@ impl BandBinding {
 /// projections and expressions with no reuse use the usual evaluator directly.
 const BAND_CACHE_SLOTS: usize = 1 << 16;
 
+/// Per index name a cached expression reads: its position in the binding,
+/// its range's low end and the stride of its values in the cache.
+type CacheReads = Vec<(usize, i64, usize)>;
+
 /// A column index or guard, optionally cached by the index names it reads.
 struct BandIndexValues<'e> {
     expr: &'e Expr,
     /// Per name it reads: its position in the binding, its range's low end
     /// and the stride of its values in `values`.
-    reads: Vec<(usize, i64, usize)>,
+    reads: CacheReads,
     values: Vec<Option<f64>>,
 }
 
@@ -1390,7 +1394,7 @@ impl<'e> BandIndexValues<'e> {
         expr: &Expr,
         binding: &BandBinding,
         remaining: usize,
-    ) -> Option<(Vec<(usize, i64, usize)>, usize)> {
+    ) -> Option<(CacheReads, usize)> {
         // A reference's body is read through the operator registry, so an
         // expression holding one is taken to read every name.
         let free = (!has_reference(expr)).then(|| earthsci_ast::free_variables(expr));

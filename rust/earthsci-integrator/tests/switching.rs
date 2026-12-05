@@ -412,7 +412,7 @@ fn zero_side(case: &str, alg: Option<&str>) -> (Vec<f64>, Outcome) {
         .unwrap_or_else(|e| panic!("zero_side/{case}{tag}: run spec: {e}"));
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
     let fwd = spec
-        .forward(&u0, &p)
+        .forward_with_history(&u0, &p)
         .unwrap_or_else(|e| panic!("zero_side/{case}{tag}: forward: {e}"));
     let end = &fwd.outputs.last().unwrap().1;
     let xs = js.iter().map(|&j| end[j]).collect();
@@ -486,7 +486,7 @@ fn zero_start_resolves_outgoing_modes_before_checking_sliding() {
     let dofs = names.map(|name| lp.state_dofs[name][0]);
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
-    let fwd = spec.forward(&u0, &p).unwrap();
+    let fwd = spec.forward_with_history(&u0, &p).unwrap();
     let u = &fwd.outputs.last().unwrap().1;
     // The outgoing y mode makes x cross rather than slide. The active
     // comparison of s wins over the frozen one. NaN keeps its old side.
