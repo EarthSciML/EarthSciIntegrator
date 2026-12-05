@@ -196,16 +196,26 @@ and flattened once, and the problem is built as its program (EarthSciAST's
 than loading and lowering the document again. A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
-function build_plan_document(path::AbstractString, opname::AbstractString, tspan; json = nothing, arrays = false, threads::Int = 1)
+function build_plan_document(
+        path::AbstractString, opname::AbstractString, tspan; json = nothing, flat = nothing, arrays = false, threads::Int = 1
+    )
+    # `json` holds verified source for a deferred build or a document the
+    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
+    # `flat` the document at `path` already loaded and flattened.
+    flat === nothing || return build_flat_document(path, opname, tspan, flat, arrays, threads)
+    f = with_plan_document_error(path, opname) do
+        EarthSciAST.flatten(json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json))
+    end
+    return build_flat_document(path, opname, tspan, f, arrays, threads)
+end
+
+"""[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
+function build_flat_document(path::AbstractString, opname::AbstractString, tspan, flat, arrays::Bool, threads::Int)
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
-    # `json` holds verified source for a deferred build or a document the
-    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2).
     prob, prog, u0 = with_plan_document_error(path, opname) do
-        file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
-        flat = EarthSciAST.flatten(file)
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
@@ -1120,7 +1130,8 @@ function plan_problem(
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
         return path, h, bytes
     end
-    function doc(op, kind)
+    # Each derived document is built once (§8.1), whichever reader asks first.
+    function build_doc(op, kind)
         path, h, _ = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
         cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
@@ -1132,6 +1143,13 @@ function plan_problem(
         workers > 1 && (key *= ":threads=$workers")
         d = get!(() -> build_plan_document(path, op, tspan; arrays, threads = workers), cache, (key, tspan))
         return _with(d; path)
+    end
+    docs = Dict{Tuple{String, String}, PlanDocument}()
+    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
+    read_docjson(op, kind) = JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm"))
+    function discover_rhs(n)
+        rhsjson = read_docjson(n, "rhs")
+        return rhsjson, discover(rhsjson)
     end
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
@@ -1150,6 +1168,9 @@ function plan_problem(
     # A cached plan promises to populate the caller's document cache eagerly.
     candidates = !eager_jacobians && cache === nothing && !arrays ? explicit_jacobian_candidates(root) : Set{String}()
     deferred = Dict{String, Any}()
+    # The deferral check also discovers switching sites. Keep the RHS JSON
+    # only if those sites need it later to build switching documents.
+    early_switching = Dict{String, Tuple{Any, Vector{Site}}}()
     function jacdoc(n)
         entry = plan["operators"][n]
         rel = "derived/$n.jacobian.esm"
@@ -1166,13 +1187,20 @@ function plan_problem(
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
             src = String(bytes)
+            flat = with_plan_document_error(path, n) do
+                EarthSciAST.flatten(EarthSciAST.load_string(src; base_path = dirname(abspath(path))))
+            end
             defer = with_plan_document_error(path, n) do
-                deferable_jacobian(src, rhs[n], entry)
+                rhsjson, found = discover_rhs(n)
+                early_switching[n] = (isempty(found) ? nothing : rhsjson, found)
+                isempty(found) && deferable_jacobian(flat, rhs[n], entry)
             end
             if defer
                 deferred[n] = (path, src)
                 return nothing
             end
+            # Built now, from the document the check loaded.
+            return docs[(n, "jacobian")] = build_plan_document(path, n, tspan; flat, arrays)
         end
         return doc(n, "jacobian")
     end
@@ -1262,19 +1290,7 @@ function plan_problem(
     sites = Tuple{Site, Int}[]
     siteindex = SiteIndex()
     nslots = 0
-    swfound = Dict{String, Any}()
-    unlocated = Set{String}()
-    for n in names
-        first_kind(n) == "rhs" || continue
-        docjson = JSON.parsefile(joinpath(dir, "derived/$n.rhs.esm"))
-        found = discover(docjson)
-        isempty(found) && continue
-        # An operator with held inputs has no switching documents: an
-        # adaptive leaf that advances it is refused when it is built.
-        if !isempty(held_of(n))
-            push!(unlocated, n)
-            continue
-        end
+    function switching_docs(n, rhsjson, found, plan_docs)
         mine = Pair{Int, Site}[]
         for s in found
             hit = find_site(siteindex, s)
@@ -1289,11 +1305,6 @@ function plan_problem(
         end
         # Two of the document's sites may be cells of one found before.
         unique!(first, sort!(mine; by = first))
-        swfound[n] = (docjson, mine)
-    end
-    function switching_docs(n, plan_docs)
-        haskey(swfound, n) || return nothing
-        docjson, mine = swfound[n]
         function bj(d, kind; threads = 1)
             label = joinpath(dir, "derived/$n.$kind.esm")
             return try
@@ -1320,17 +1331,18 @@ function plan_problem(
             end
             return ShiftedDoc(sd, shifts, remap)
         end
-        g = bj(switching_document(docjson, mine), "rhs")
+        g = bj(switching_document(rhsjson, mine), "rhs")
         gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
         r, j, tdoc = plan_docs
-        srhs = shifted(docjson, "rhs", r)
-        sjac = j === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.jacobian.esm")), "jacobian", j)
-        stime = tdoc === nothing ? nothing : shifted(JSON.parsefile(joinpath(dir, "derived/$n.time_derivative.esm")), "time_derivative", tdoc)
+        srhs = shifted(rhsjson, "rhs", r)
+        sjac = j === nothing ? nothing : shifted(read_docjson(n, "jacobian"), "jacobian", j)
+        stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
         return SwitchingDocs(
             gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
         )
     end
     ops = Dict{String, AbstractOperator}()
+    residual_json = Dict{String, Any}()
     u0 = nothing
     # Every state's index sets, for the `cell_block` storage of a block solver
     # leaf (spec/operator-interface.md §8.3, D179): read from the first
@@ -1369,16 +1381,28 @@ function plan_problem(
             j === nothing || (j = with_held(j, held, n))
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
         end
-        # A column operator's index-set names, for the `column` storage of a
-        # banded leaf (spec/operator-interface.md §8.3, D131).
-        dj = haskey(plan["operators"][n]["structure"], "column") ?
-            JSON.parsefile(joinpath(dir, "derived/$n.$(first_kind(n)).esm")) : nothing
         if haskey(deferred, n)
             path, src = deferred[n]
             j = deferred_document(path, src, n, tspan, L, pnames)
         end
+        # Use the current operator's parse for switching and for its column
+        # index sets. Only a residual needed by the algebraic reader is kept.
+        column = haskey(plan["operators"][n]["structure"], "column")
+        rhsjson, found = if first_kind(n) == "rhs"
+            haskey(early_switching, n) ? pop!(early_switching, n) : discover_rhs(n)
+        elseif column
+            resjson = read_docjson(n, "residual")
+            residual_json[n] = resjson
+            resjson, Site[]
+        else
+            nothing, Site[]
+        end
+        # An operator with held inputs has no switching documents: an
+        # adaptive leaf that advances it is refused when it is built.
+        unlocated = !isempty(found) && held !== nothing
+        sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhsjson, found, (r, j, tdoc))
         op = planned_operator(
-            n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated, shapes
+            n, plan["operators"][n], L, r, j, tdoc, sw; docjson = column ? rhsjson : nothing, held, unlocated, shapes
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -1398,8 +1422,8 @@ function plan_problem(
     algebraic = Dict{String, Any}()
     for n in names
         first_kind(n) == "residual" || continue
-        docjson = JSON.parsefile(joinpath(dir, "derived/$n.residual.esm"))
-        info = algebraic_info(n, plan["operators"][n], L, pnames, docjson)
+        resjson = haskey(residual_json, n) ? pop!(residual_json, n) : read_docjson(n, "residual")
+        info = algebraic_info(n, plan["operators"][n], L, pnames, resjson)
         fz = haskey(plan["derived"], "derived/$n.frozen_residual.esm") ?
             frozen_docs(n, plan["operators"][n], L, pnames, doc, info.dofs) : nothing
         ext = Dict{String, Vector{Int}}(z => L.extents[z] for z in unique(info.names))
@@ -1408,7 +1432,7 @@ function plan_problem(
         vj = haskey(entry, "vjp") ? Any[param_product(n, "vjp", entry, L, pnames, doc)] : Any[]
         fv = haskey(entry, "frozen_vjp") ?
             Any[param_product(n, "frozen_vjp", entry, canonical_layout(doc(n, "frozen_residual")), pnames, doc)] : Any[]
-        info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, docjson, info), docjson, ext, vj, fv)
+        info = AlgebraicInfo(info.dofs, info.names, info.lower, info.upper, fz, solve_blocks(n, entry, L, resjson, info), resjson, ext, vj, fv)
         algebraic[n] = info
     end
     # §6.8 (D132): the map operators and the limits.
@@ -1736,9 +1760,7 @@ end
 
 # Prove that skipping the compiled document cannot hide a different input
 # signature. More general documents fall back to the normal eager builder.
-function deferable_jacobian(src, r, entry)
-    isempty(discover(JSON.parsefile(r.path))) || return false
-    flat = EarthSciAST.flatten(EarthSciAST.load_string(src))
+function deferable_jacobian(flat, r, entry)
     ext(v) = Int[Int(flat.index_sets[x].size) for x in something(v.shape, String[])]
     params = Dict(s.name => s.default for s in EarthSciAST.parameters(r.prog))
     for (n, v) in flat.parameters

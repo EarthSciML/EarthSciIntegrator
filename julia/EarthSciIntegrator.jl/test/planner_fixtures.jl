@@ -357,6 +357,62 @@ const PLAN_FILES = String[]
             Tuple{String, Int, Int}[], call("in_table", Dict("k" => "i"))
         )
         @test EarthSciIntegrator.band_points(L, [guarded]; operators = ops) == [(1, 1, 1, 2), (1, 2, 2, 1)]
+        # A column index or guard is evaluated once per value of the names it
+        # reads; every point still gets what evaluating it there gives.
+        function one_by_one(b, ops)
+            out = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+            ccells = EarthSciIntegrator.box_cells([(lo, hi) for (_, lo, hi) in b.contracted])
+            for cell in EarthSciIntegrator.box_cells(b.rows), cc in ccells
+                bind = Dict{String, Float64}(r => cell[d] for (d, r) in enumerate(b.row_idx) if r isa String)
+                for (j, (n, _, _)) in enumerate(b.contracted)
+                    bind[n] = cc[j]
+                end
+                ev(x) = EarthSciIntegrator.eval_value(EarthSciIntegrator.index_expr(x), bind, ops)
+                b.guard === nothing || ev(b.guard) != 0 || continue
+                push!(out, (cell, cc, Int[Int(round(ev(x))) for x in b.col_idx]))
+            end
+            return out
+        end
+        ops["shift"] = Dict("params" => ["k"], "body" => op("+", "k", 1))
+        memo_bands = [
+            # A fixed row index, an offset and a column index that reads two
+            # names, under a guard that reads one.
+            BandEntry(
+                "a", "a", [(1, 5), (2, 2), (1, 3)], Union{String, Int}["k", 2, "c"],
+                Any[op("+", op("*", op("-", "k", 1), 3), "c"), op("+", "k", -1), 4], Tuple{String, Int, Int}[], op(">=", "k", 2)
+            ),
+            # A contracted name, and a name bound by two row dimensions (the
+            # last binding wins).
+            BandEntry("a", "a", [(1, 3), (2, 4)], Union{String, Int}["i", "i"], Any["j", op("+", "i", 0)], [("j", 1, 2)]),
+            # A reference, read as reading every name.
+            BandEntry("a", "a", [(1, 4), (1, 2)], Union{String, Int}["i", "m"], Any[call("shift", Dict("k" => "i")), "m"]),
+        ]
+        for b in memo_bands
+            walked = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+            EarthSciIntegrator.walk_band_points(b, ops) do cell, cc, col
+                push!(walked, (collect(cell), collect(cc), col))
+                return true
+            end
+            @test !isempty(walked) && walked == one_by_one(b, ops)
+        end
+        large = BandEntry(
+            "a", "b", [(1, 512)], Union{String, Int}["i"],
+            Any[op("+", "i", "j"), call("lookup", Dict("k" => op("-", "j", 1)))],
+            [("j", 1, 512), ("k", 1, 2)], op(">=", "j", 2)
+        )
+        binding = EarthSciIntegrator.BandBinding(large)
+        budget = EarthSciIntegrator.BAND_CACHE_SLOTS
+        @test isempty(EarthSciIntegrator.BandIndexValues(large.col_idx[1], binding, budget).values)
+        @test length(EarthSciIntegrator.BandIndexValues(large.guard, binding, budget).values) == 512
+        # The lookup would fail at j = 1 if the guard were applied late,
+        # and at j = 4 if the walk continued after the visitor stopped.
+        walked = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+        complete = EarthSciIntegrator.walk_band_points(large, ops) do cell, cc, col
+            push!(walked, (cell, cc, col))
+            return length(walked) < 2
+        end
+        @test !complete
+        @test walked == [([1], [2, 1], [3, 2]), ([1], [3, 1], [4, 1])]
         # A state over an empty index set has no DOF.
         L0 = EarthSciIntegrator.DofLayout(Dict("a" => 0, "e" => 3, "z" => 3), Dict("a" => [3], "e" => [0], "z" => Int[]), ["a[1]", "a[2]", "a[3]", "z"])
         @test EarthSciIntegrator.state_dofs(L0, ["e"]) == Int[]
