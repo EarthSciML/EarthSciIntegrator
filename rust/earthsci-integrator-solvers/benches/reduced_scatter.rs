@@ -63,6 +63,31 @@ fn coordinates() -> Vec<(usize, usize, usize)> {
     points
 }
 
+fn add_indexed(matrix: &mut MatrixStorage<f64>, points: &[(usize, usize, usize)], field: &[f64]) {
+    for &(k, r, c) in points {
+        matrix.add(r, c, field[k]);
+    }
+}
+
+fn add_prepared(
+    matrix: &mut MatrixStorage<f64>,
+    points: &[(usize, usize, usize)],
+    cache: &mut ReducedScatter,
+    field: &[f64],
+) {
+    let MatrixStorage::SparseBlock(matrix) = matrix else {
+        unreachable!()
+    };
+    let mut run = matrix
+        .prepare_scatter(cache, || points.iter().copied())
+        .unwrap();
+    run.for_each_run(|source, dst| {
+        for (out, k) in dst.iter_mut().zip(source..) {
+            *out += field[k];
+        }
+    });
+}
+
 fn main() {
     let points = coordinates();
     let nfields = LEVELS + 2 * NODES + 1;
@@ -122,6 +147,19 @@ fn main() {
         points.len(),
         start.elapsed().as_secs_f64() * 1e3
     );
+
+    // Check each input against zeroed matrices while reusing the prepared offsets.
+    for (i, field) in values.iter().enumerate() {
+        indexed.clear();
+        prepared.clear();
+        add_indexed(&mut indexed, &points, field);
+        add_prepared(&mut prepared, &points, &mut cache, field);
+        assert_eq!(indexed.data().len(), prepared.data().len());
+        for (slot, (a, b)) in indexed.data().iter().zip(prepared.data()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "input {i}, matrix slot {slot}");
+        }
+    }
+
     let repeats = 24;
     println!("pair indexed_ms prepared_ms speedup");
     for round in 0..7 {
@@ -137,31 +175,14 @@ fn main() {
             for j in 0..repeats {
                 let field = &values[j % 2];
                 if variant == 0 {
-                    for &(k, r, c) in black_box(points.as_slice()) {
-                        m.add(r, c, field[k]);
-                    }
+                    add_indexed(m, black_box(points.as_slice()), field);
                 } else {
-                    let MatrixStorage::SparseBlock(matrix) = m else {
-                        unreachable!()
-                    };
-                    let mut run = matrix
-                        .prepare_scatter(&mut cache, || points.iter().copied())
-                        .unwrap();
-                    run.for_each_run(|source, dst| {
-                        for (out, k) in dst.iter_mut().zip(source..) {
-                            *out += field[k];
-                        }
-                    });
+                    add_prepared(m, &points, &mut cache, field);
                 }
                 black_box(m.data());
             }
             times[variant] = start.elapsed().as_secs_f64() * 1e3 / repeats as f64;
         }
-        assert!(indexed
-            .data()
-            .iter()
-            .zip(prepared.data())
-            .all(|(a, b)| a.to_bits() == b.to_bits()));
         println!(
             "{round} {:.4} {:.4} {:.2}",
             times[0],

@@ -24,7 +24,7 @@ use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rose
 use earthsci_integrator_solvers::scalar::eps_f64;
 use earthsci_integrator_solvers::{NormFn, RhsFn};
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The leaf's method.
 #[derive(Debug, Clone)]
@@ -538,7 +538,8 @@ impl<T: Scalar> LeafSpec<T> {
             .lock()
             .ok()
             .and_then(|mut v| v.pop())
-            .unwrap_or_else(|| BoundWork::new(self.ops.len()));
+            .filter(|w| w.matches(self))
+            .unwrap_or_else(|| BoundWork::new(self));
         w.state.clear();
         if self.is_partial() {
             w.state.extend_from_slice(background);
@@ -1804,31 +1805,58 @@ pub struct Bound<'a, T: Scalar> {
 /// The model-state buffers of a [`Bound`], kept by its leaf across
 /// invocations.
 pub struct BoundWork<T> {
+    n_model: usize,
+    /// The restriction used by the argument buffers and Jacobian offsets.
+    /// `None` denotes the full model state.
+    leaf_dofs: Option<Vec<usize>>,
     /// The model state: the background, with the leaf's DOFs set by each call.
     state: Vec<T>,
     /// A model-state output; only the leaf's DOFs of it are read.
     out: Vec<T>,
     /// Model-state `u`-shaped arguments, zero outside the leaf's DOFs.
     args: Vec<Vec<T>>,
-    /// Per operator, what its `jac_over` keeps for this leaf.
+    /// Per operator, the cached Jacobian storage and offsets for this leaf.
     jac: Vec<OperatorJacWork<T>>,
 }
 
-#[derive(Default)]
 struct OperatorJacWork<T> {
+    /// Retain the allocation identity across invocations.
+    operator: Weak<dyn Operator<T>>,
     indexed: JacOverScratch<T>,
     column: Option<ColumnPoints>,
     reduced: ReducedScatter,
 }
 
 impl<T: Scalar> BoundWork<T> {
-    fn new(nops: usize) -> Self {
+    fn new(leaf: &LeafSpec<T>) -> Self {
         BoundWork {
+            n_model: leaf.n_model,
+            leaf_dofs: leaf.is_partial().then(|| leaf.dofs.clone()),
             state: Vec::new(),
             out: Vec::new(),
             args: Vec::new(),
-            jac: (0..nops).map(|_| OperatorJacWork::default()).collect(),
+            jac: leaf
+                .ops
+                .iter()
+                .map(|op| OperatorJacWork {
+                    operator: Arc::downgrade(op),
+                    indexed: JacOverScratch::default(),
+                    column: None,
+                    reduced: ReducedScatter::default(),
+                })
+                .collect(),
         }
+    }
+
+    fn matches(&self, leaf: &LeafSpec<T>) -> bool {
+        self.n_model == leaf.n_model
+            && self.leaf_dofs.as_deref() == leaf.is_partial().then_some(leaf.dofs.as_slice())
+            && self.jac.len() == leaf.ops.len()
+            && self
+                .jac
+                .iter()
+                .zip(&leaf.ops)
+                .all(|(work, op)| std::ptr::addr_eq(work.operator.as_ptr(), Arc::as_ptr(op)))
     }
 }
 
@@ -2049,8 +2077,8 @@ impl<T: Scalar> Bound<'_, T> {
     }
 
     /// `out = Σ_{k ∈ part} J_k(u)` in the leaf's matrix storage. Planned
-    /// operators can cache column offsets. The fallback calls `jac` for
-    /// the whole state or `jac_over` for the leaf's DOFs.
+    /// operators cache offsets for column and certified sparse storage. The
+    /// fallback calls `jac` for the whole state or `jac_over` for the leaf's DOFs.
     fn lift_jac(&self, part: Part, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let _scope = self.scope();
         out.clear();
@@ -2365,5 +2393,79 @@ mod tests {
             op.jac(&mut indexed, &u, p, t);
         }
         assert_eq!(cached.data(), indexed.data());
+    }
+
+    #[test]
+    fn reduced_jacobian_follows_leaf_changes() {
+        use crate::planned::{load_plan_files, LoadedPlan};
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use earthsci_integrator_solvers::reduction::BlockReduction;
+        use earthsci_integrator_solvers::tableau::tableau;
+        use serde_json::json;
+
+        fn plan_with_coupling(source: &str) -> LoadedPlan<f64> {
+            let state = json!({"type":"unknown","default":1.0});
+            let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
+            let model = json!({
+                "esm":"1.3.0","metadata":{"name":"change-coupling"},
+                "solver":{"time_span":{"start":0,"end":0.2}},
+                "models":{"Test":{"variables":{"u":state,"v":state,"w":state,"x":state},"equations":[
+                    {"lhs":dt("u"),"rhs":source},
+                    {"lhs":dt("v"),"rhs":{"op":"*","args":[-1,"v"]}},
+                    {"lhs":dt("w"),"rhs":{"op":"*","args":[-1,"w"]}},
+                    {"lhs":dt("x"),"rhs":{"op":"*","args":[-1,"x"]}}
+                ]}}
+            });
+            let config = json!({
+                "esm_integrator":"0.1.0","model":"model.esm",
+                "operators":{"term":{"select":{"components":"Test"}}},
+                "schedule":{"leaf":"term","alg":"TRBDF2"},"step":{"dt":0.1}
+            });
+            let plan = plan_in_memory(
+                "case.run.json",
+                &serde_json::to_vec(&config).unwrap(),
+                &serde_json::to_vec(&model).unwrap(),
+                &Options::default(),
+                &AstDiffBands,
+            )
+            .unwrap();
+            load_plan_files(&plan.files().unwrap()).unwrap()
+        }
+
+        let plan = plan_with_coupling("v");
+        let replacement = plan_with_coupling("w").problem.operator("term").unwrap();
+        let mut spec =
+            RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let u = spec.u0();
+        let p = &spec.problem.p;
+        let t = spec.tspan.0;
+        let h = spec.macro_dt;
+        let leaf = &mut spec.schedule.leaves[0];
+        assert!(!leaf.is_partial());
+        let pattern = Arc::new(BlockReduction::from_pattern(4, [(0, 1), (0, 2)]).unwrap());
+        let method =
+            Implicit::from_tableau(tableau("TRBDF2").unwrap(), None, false, false).unwrap();
+        let matrix = method.reduced_block_workspace(u.len(), pattern, false).jac;
+        let assemble = |leaf: &LeafSpec<f64>, matrix: &MatrixStorage<f64>| {
+            let bound = leaf.bound(&u);
+            bound.set_step(t, h);
+            let mut jac = matrix.clone();
+            bound.jac(&mut jac, &leaf.gather(&u), p, t);
+            (jac.get(0, 1), jac.get(0, 2))
+        };
+
+        assert_eq!(assemble(leaf, &matrix), (1.0, 0.0));
+        leaf.ops[0] = replacement.clone();
+        assert_eq!(assemble(leaf, &matrix), (0.0, 1.0));
+        leaf.ops.push(replacement);
+        assert_eq!(assemble(leaf, &matrix), (0.0, 2.0));
+
+        let pattern = Arc::new(BlockReduction::from_pattern(3, [(0, 1), (0, 2)]).unwrap());
+        let matrix = method.reduced_block_workspace(3, pattern, false).jac;
+        leaf.dofs = vec![0, 1, 2];
+        assert_eq!(assemble(leaf, &matrix), (0.0, 2.0));
+        leaf.dofs[1..].copy_from_slice(&[2, 3]);
+        assert_eq!(assemble(leaf, &matrix), (2.0, 0.0));
     }
 }
