@@ -45,7 +45,7 @@
 //! previous step's diabatic heating back out of θ there, with the column
 //! mass of the last stage's start.
 //!
-//! An `implicit_after` entry (D184) names an operator `G` and the fast
+//! An `implicit_after` entry (D185) names an operator `G` and the fast
 //! operator `F` it follows. In every substep, right after `F`'s step, the
 //! states `G` writes (some of `F`'s) take one backward-Euler step of the
 //! substep under `G` alone, and then each of the entry's `reform` states
@@ -94,7 +94,7 @@ pub struct SplitSpec<T: Scalar> {
     /// no fast operator does, ascending.
     pub slow_only: Vec<usize>,
     /// The operators applied by backward Euler after a fast operator's
-    /// step, in every substep (D184), in written order.
+    /// step, in every substep (D185), in written order.
     pub implicit_after: Vec<ImplicitAfterSpec<T>>,
     /// `ns`, even.
     pub substeps: usize,
@@ -103,7 +103,7 @@ pub struct SplitSpec<T: Scalar> {
     pub holds_any: bool,
 }
 
-/// One `implicit_after` entry (D184).
+/// One `implicit_after` entry (D185).
 pub struct ImplicitAfterSpec<T: Scalar> {
     /// The index in [`SplitSpec::fast`] of the operator it follows.
     pub after: usize,
@@ -139,7 +139,7 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 }
 
 impl<T: Scalar> SplitSpec<T> {
-    /// D184: one backward-Euler step of the substep under the entry's
+    /// D185: one backward-Euler step of the substep under the entry's
     /// operator alone, over the states it writes, from the state the
     /// followed operator `f` left; then the entry's `reform` states formed
     /// again from `f`'s step, `r = r⁰ + τ (θ F(ŷ) + (1 − θ) F(y⁰) + R)|_r`,
@@ -269,7 +269,7 @@ impl<T: Scalar> SplitSpec<T> {
             b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, held);
             b.frozen_sum()
         };
-        // D184: an implicit_after operator's inputs are held, lagged and
+        // D185: an implicit_after operator's inputs are held, lagged and
         // carried as the fast operators' are.
         let fast_ops = self
             .fast
@@ -393,7 +393,7 @@ impl<T: Scalar> SplitSpec<T> {
                     }
                 }
                 for (fi, (f, fp)) in self.fast.iter().zip(fast_persist.iter_mut()).enumerate() {
-                    // D184: the state before this operator's step, which a
+                    // D185: the state before this operator's step, which a
                     // re-formed state starts from.
                     let reforms = self
                         .implicit_after

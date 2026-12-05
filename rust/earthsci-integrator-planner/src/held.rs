@@ -410,7 +410,7 @@ pub(crate) fn held_input_policies(
                         continue;
                     };
                     let mut policy = HoldPolicy::default();
-                    // D184: an implicit_after operator is advanced inside the
+                    // D185: an implicit_after operator is advanced inside the
                     // substeps, as a fast operator is, and holds as one.
                     let in_substeps = path.starts_with(&fast_at)
                         || crate::schedule::in_part(&path, &ptr(&at, "implicit_after"));

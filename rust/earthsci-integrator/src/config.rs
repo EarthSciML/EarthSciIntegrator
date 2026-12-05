@@ -290,7 +290,7 @@ pub struct SplitExplicitNode {
     /// stage's substeps, from the last stage's predictor (D183).
     pub finish_last: Vec<String>,
     /// The operators applied by backward Euler inside a fast operator's
-    /// substep, after its step (D184).
+    /// substep, after its step (D185).
     pub implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings, overridden by each operator's own bindings.
     pub bind_dt: Option<BTreeMap<String, String>>,
@@ -300,7 +300,7 @@ pub struct SplitExplicitNode {
     pub finish_bind_dt: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// One `implicit_after` entry of a `split_explicit` node (D184): the
+/// One `implicit_after` entry of a `split_explicit` node (D185): the
 /// operator `op` takes one backward-Euler step of the substep over the
 /// states it writes, right after the fast operator `after` has taken its
 /// step, and then the `reform` states of `after` are formed again from
@@ -373,7 +373,7 @@ struct SplitBody {
     #[serde(default)]
     finish_last: Option<OperatorRefs>,
     /// The operators applied by backward Euler inside a fast operator's
-    /// substep, after its step (D184).
+    /// substep, after its step (D185).
     #[serde(default)]
     implicit_after: Vec<ImplicitAfter>,
     /// Default scalar bindings.

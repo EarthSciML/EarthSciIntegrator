@@ -883,7 +883,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             format!("{o} is both finish_last and {other} (spec/run-config.md §4.11)"),
         ));
     }
-    // D184: an implicit_after operator follows one fast operator, is none of
+    // D185: an implicit_after operator follows one fast operator, is none of
     // the node's other parts, writes only states that operator writes, and
     // the states it re-forms are that operator's and not its own.
     let after_ptr = ptr(&at, "implicit_after");
@@ -1031,7 +1031,7 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
                 },
             );
         }
-        // D184: an implicit_after operator takes backward-Euler steps.
+        // D185: an implicit_after operator takes backward-Euler steps.
         if b.get("implicit_after")
             .and_then(Value::as_array)
             .is_some_and(|es| {
@@ -1088,7 +1088,7 @@ pub fn split_ops(n: &Node) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    // D184: each implicit_after entry's operator, at `<entry>/op`.
+    // D185: each implicit_after entry's operator, at `<entry>/op`.
     let at = ptr(&body, "implicit_after");
     for (i, e) in b
         .get("implicit_after")
@@ -2223,7 +2223,7 @@ pub fn write(
             if let Some(a) = b.get("step_start") {
                 body.insert("step_start".into(), a.clone());
             }
-            // D184: the operators applied by backward Euler after a fast
+            // D185: the operators applied by backward Euler after a fast
             // operator's step, as written.
             if let Some(e) = b.get("implicit_after") {
                 body.insert("implicit_after".into(), e.clone());

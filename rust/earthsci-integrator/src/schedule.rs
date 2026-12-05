@@ -1336,7 +1336,7 @@ fn build_split<T: Scalar>(
     let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
     let theta = 0.5 * (1.0 + se.epssm);
     let mut fast = Vec::new();
-    // The θ of each fast operator's step: 0 for a forward step (D184 reads
+    // The θ of each fast operator's step: 0 for a forward step (D185 reads
     // it to re-form states after an implicit_after operator).
     let mut fast_theta = Vec::new();
     let mut fast_dofs = std::collections::BTreeSet::new();
@@ -1533,7 +1533,7 @@ fn build_split<T: Scalar>(
             finish_binds.insert(name.clone(), binds);
         }
     }
-    // D184: the operators applied by backward Euler inside a fast
+    // D185: the operators applied by backward Euler inside a fast
     // operator's substep, right after its step, and the states of that
     // operator formed again from its step at the state they leave.
     let mut implicit_after = Vec::new();

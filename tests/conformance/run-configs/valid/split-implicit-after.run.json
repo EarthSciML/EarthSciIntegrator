@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "WRF's real-data damp_opt = 3 as a split_explicit implicit_after entry (D184): the W'' damping applied by backward Euler right after the acoustic-w operator's vertically implicit step in every substep, and phi'' re-formed from the damped W''. Component names follow EqWeFiC's dry split coupling.",
+  "description": "WRF's real-data damp_opt = 3 as a split_explicit implicit_after entry (D185): the W'' damping applied by backward Euler right after the acoustic-w operator's vertically implicit step in every substep, and phi'' re-formed from the damped W''. Component names follow EqWeFiC's dry split coupling.",
   "model": "eqwefic_split.esm",
   "operators": {
     "dyn_slow": {"select": {"components": ["Eos", "Pg", "Vmf", "Adv", "Geo", "Pgb", "Rot"]}},

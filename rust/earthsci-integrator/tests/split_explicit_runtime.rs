@@ -2720,7 +2720,7 @@ fn planned_finish_last_refuses_algebraic_operator() {
 }
 
 // ---------------------------------------------------------------------------
-// D184: `implicit_after`, an operator applied by backward Euler inside every
+// D185: `implicit_after`, an operator applied by backward Euler inside every
 // substep right after a fast operator's step, and states of that operator
 // re-formed from its step at the state it leaves (WRF's damp_opt = 3:
 // advance_w solves the vertically implicit system for W'', damps W'' by
@@ -2804,7 +2804,7 @@ fn planned_after_case_held(
 /// How [`after_scheme`] applies the damping in each substep.
 #[derive(Clone, Copy, PartialEq)]
 enum Damp {
-    /// D184: backward Euler after the (w, ph) θ-step, ph re-formed from
+    /// D185: backward Euler after the (w, ph) θ-step, ph re-formed from
     /// the damped w (WRF's advance_w with damp_opt = 3).
     AfterReform,
     /// Backward Euler after the θ-step, ph left as the θ-step made it.
@@ -2893,7 +2893,7 @@ fn worst_after(got: &[(String, f64)], want: [f64; 4]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// D184, planned end to end: the damping applied by backward Euler after
+/// D185, planned end to end: the damping applied by backward Euler after
 /// the vertically implicit step, and ph re-formed from the damped w,
 /// matches the scheme written out to round-off; leaving ph as the θ-step
 /// made it, or putting the damping inside the θ-step, are different
@@ -2923,7 +2923,7 @@ fn planned_implicit_after() {
     }
 }
 
-/// D184 with a held input in the backward-Euler operator: the held value
+/// D185 with a held input in the backward-Euler operator: the held value
 /// is the stage predictor's, evaluated once per stage like the fast
 /// operators' (D176).
 #[test]
@@ -2942,7 +2942,7 @@ fn planned_implicit_after_held() {
     assert!(d > 1e-6, "{d:e}");
 }
 
-/// D184 without `reform`: only the damped states change after the step.
+/// D185 without `reform`: only the damped states change after the step.
 #[test]
 fn planned_implicit_after_without_reform() {
     let dir =
