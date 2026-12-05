@@ -175,7 +175,7 @@ end
             Dict("w" => state(0.4), "ph" => state(-0.3), "wt" => observed, "pht" => observed, "mapped" => observed),
             eq(deriv("w"), "wt"), eq("wt", expr("+", "A.fw", "Dm.f")),
             eq(deriv("ph"), "pht"), eq("pht", "A.fph"),
-            eq("mapped", expr("+", "ph", expr("*", 0.1, "S.q"), expr("*", 0.01, "t"))
+            eq("mapped", expr("+", "ph", expr("*", 0.1, "S.q"), expr("*", 0.01, "t")))
         ),
         "A" => comp(Dict("fw" => observed, "fph" => observed), eq("fw", expr("*", -1, "W.ph")), eq("fph", expr("*", 2, "W.w"))),
         "Dm" => comp(
@@ -196,9 +196,7 @@ end
         "shift" => Dict("map" => Dict("W.ph" => "W.mapped"))
     )
     after = [Dict("op" => "damp", "after" => "fast", "reform" => ["W.ph"])]
-    body = Dict{
-        String, Any,
-    }(
+    body = Dict{String, Any}(
         "slow" => "slow", "fast" => "fast", "alg" => "WRF_RK3", "substeps" => ns,
         "hold" => ["S.qh"], "implicit_after" => after, "stage_map" => ["clip", "shift"]
     )
