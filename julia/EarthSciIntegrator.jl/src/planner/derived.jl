@@ -190,7 +190,7 @@ function _rhs_document(
                 comp = component_model!(models, component_of(o))
                 comp["variables"][last_segment(o)] = frozen_declaration(m, o)
                 lhs = Dict{String, Any}("op" => "D", "args" => Any[o], "wrt" => "t")
-                push!(comp["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => zero_rhs(m, o)))
+                push!(comp["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => frozen_zero(m, o)))
                 continue
             end
             o in live || continue
@@ -342,7 +342,7 @@ number form by [`document_bytes`](@ref) (§2.2).
 """
 function jacobian_document(rhs::EarthSciAST.FlattenedSystem, entries::AbstractVector; data_sources = nothing)
     doc, fields = EarthSciASTDiff.evaluation_document(
-        rhs, collect(EarthSciASTDiff.JacEntry, entries); cse = true, cse_min_nodes = 12, data_sources
+        diff_flat(rhs), collect(EarthSciASTDiff.JacEntry, entries); cse = true, cse_min_nodes = 12, data_sources
     )
     fields == ["J_$k" for k in eachindex(entries)] || error(
         "EarthSciASTDiff's evaluation document has band fields $fields, " *

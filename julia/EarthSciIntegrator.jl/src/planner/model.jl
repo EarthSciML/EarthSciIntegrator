@@ -86,6 +86,32 @@ end
 is_solved(m, n) = n in m.solved
 
 """
+The flattened input to EarthSciASTDiff. Spell `broadcast` as its equivalent
+scalar operator (§4.3.4 of esm-spec) for shape inference and differentiation:
+EarthSciASTDiff treats the explicit spelling as opaque. Keep the original
+equations for right-hand-side documents and the sum check.
+"""
+function diff_flat(flat::EarthSciAST.FlattenedSystem)
+    memo = IdDict{OpExpr, ASTExpr}()
+    function lower(e)
+        e isa OpExpr || return e
+        return get!(memo, e) do
+            node = EarthSciAST.map_children(lower, e)
+            return node.op == "broadcast" && node.fn !== nothing ?
+                EarthSciAST.reconstruct(node; op = node.fn, fn = nothing) : node
+        end
+    end
+    equations = flat.equations
+    for (i, eq) in enumerate(flat.equations)
+        lhs, rhs = lower(eq.lhs), lower(eq.rhs)
+        lhs === eq.lhs && rhs === eq.rhs && continue
+        equations === flat.equations && (equations = copy(equations))
+        equations[i] = Equation(lhs, rhs; _comment = eq._comment)
+    end
+    return equations === flat.equations ? flat : EarthSciAST.FlattenedSystem(flat; equations)
+end
+
+"""
     undeclared_axes(flat) -> Dict{String, Vector{String}}
 
 [`PlanModel`](@ref)'s `undeclared_axes`: EarthSciASTDiff's band context over
@@ -94,7 +120,7 @@ the flattened model, restricted to observeds declared without a shape.
 function undeclared_axes(flat)
     out = Dict{String, Vector{String}}()
     all(v -> v.shape !== nothing, values(flat.observed_variables)) && return out
-    ctx = EarthSciASTDiff._ctx(EarthSciASTDiff.sysview(flat))
+    ctx = EarthSciASTDiff._ctx(EarthSciASTDiff.sysview(diff_flat(flat)))
     for (n, a) in ctx.axes
         v = get(flat.observed_variables, n, nothing)
         (v !== nothing && v.shape === nothing) && (out[n] = String.(a))
