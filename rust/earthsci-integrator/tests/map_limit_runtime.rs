@@ -34,7 +34,7 @@ fn run_fixture(fixture: &str, case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
     let run = spec
-        .forward(&spec.u0(), &spec.problem.p)
+        .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
     (run, spec)
 }
@@ -179,7 +179,9 @@ fn every_node() {
         .unwrap();
     let lp = load_plan::<f64>(&out).unwrap();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
     let (mut u, mut last) = (0.0f64, 0.0f64);
     for k in 0..8 {
         let tb = 0.5 * (k + 1) as f64;
@@ -380,7 +382,9 @@ fn subcycle_expression_limit_after_solve() {
     let lp = load_plan::<f64>(&out).unwrap();
     let x = lp.state_dofs["Box.x"].clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
     assert_eq!(subs(&run), vec![1]);
     let mut perturbed = spec.u0();
     for i in &x {

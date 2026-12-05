@@ -5,7 +5,7 @@
 
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::conformance::{check_fd, check_invariant, check_replay, Outcome};
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::Error;
 use serde_json::{json, Value};
@@ -175,7 +175,7 @@ fn tape_paths_follow_the_schedule() {
         None,
     );
     let s = spec(&r, (0.0, 0.02), None);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     let paths: Vec<&str> = fwd.tape.records.iter().map(|r| r.path()).collect();
     assert_eq!(
         &paths[..7],
@@ -294,7 +294,7 @@ fn domain_reject_clip_and_return_codes() {
             Some(grad_all("u", "saveat")),
         );
         let s = spec(&r, (0.0, 2.0), Some(&[1.0, 1.5, 2.0]));
-        let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+        let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
         assert!(fwd.final_state()[0] >= 0.0);
         let clips: usize = fwd
             .tape
@@ -522,7 +522,7 @@ fn tsit5_step_counts_match_ordinarydiffeq_first_step_on_a_stop() {
             None,
         );
         let s = spec(&r, (0.0, 6.3), Some(saveat));
-        let f = s.forward(&s.u0(), &s.problem.p).unwrap();
+        let f = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
         // The first attempt is accepted and lands on the first stop.
         match &f.tape.records[0] {
             TapeRecord::Leaf { steps, .. } => assert_eq!(steps[0], [0.0, saveat[0]]),
@@ -594,7 +594,7 @@ fn dtmin_and_stop_steps() {
         "{e}"
     );
     let s = spec(&r, (0.0, 2.0), Some(&[0.1001, 2.0]));
-    let f = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let f = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     assert_eq!((f.accepted, f.rejected), (12, 0));
     match &f.tape.records[0] {
         TapeRecord::Leaf { steps, .. } => assert!(steps[1][1] < 1e-3, "{steps:?}"),
@@ -737,7 +737,7 @@ fn fixed_boundaries_snap_to_tstops() {
     assert_eq!(s.bounds[3].to_bits(), 0.3f64.to_bits());
     assert_eq!(s.bounds[4].to_bits(), (4.0 * 0.1f64).to_bits());
     assert_eq!(s.bounds[10], 1.0);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     let ts: Vec<f64> = fwd.outputs.iter().map(|o| o.0).collect();
     assert_eq!(ts, vec![0.0, 0.3]);
     assert_eq!(fwd.outputs[1].1, fwd.checkpoints[3].u);
@@ -801,7 +801,7 @@ fn unnamed_node_paths_are_positional() {
     let s = spec(&r, (0.0, 0.01), None);
     let ids: Vec<String> = s.schedule.algs().into_iter().map(|a| a.0).collect();
     assert_eq!(ids, vec!["root.0.0", "root.1.subcycle"]);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     let paths: Vec<&str> = fwd.tape.records.iter().map(|r| r.path()).collect();
     assert_eq!(
         paths,
@@ -860,7 +860,7 @@ fn replay_mismatches_are_errors() {
         None,
     );
     let s = spec(&r, (0.0, 1.0), None);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     s.replay(&s.u0(), &s.problem.p, &fwd.tape).unwrap();
     let set_clip =
         |k: usize, j: usize| edit_leaf(&fwd.tape, &move |_, _, _, c| *c = vec![(k, vec![j])]);
@@ -882,7 +882,7 @@ fn replay_mismatches_are_errors() {
         None,
     );
     let s = spec(&r, (0.0, 1.0), None);
-    let fwd = s.forward(&s.u0(), &s.problem.p).unwrap();
+    let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
     mismatch(
         &s,
         &edit_leaf(&fwd.tape, &|_, _, _, c| *c = vec![(0, vec![0])]),
@@ -924,7 +924,9 @@ fn replay_mismatches_are_errors() {
         (0.0, 1.0),
         None,
     );
-    let fo = other.forward(&other.u0(), &other.problem.p).unwrap();
+    let fo = other
+        .forward_with_history(&other.u0(), &other.problem.p)
+        .unwrap();
     mismatch(&s, &fo.tape, "another step.dt's tape");
 }
 
@@ -932,15 +934,15 @@ fn replay_mismatches_are_errors() {
 /// checkpoint and no tape records, and reports the same steps and end state
 /// as one with history. An adjoint run keeps its history regardless.
 #[test]
-fn a_run_without_history_keeps_two_checkpoints_and_no_tape() {
+fn forward_defaults_to_no_history_except_for_an_adjoint() {
     let leaf =
         json!({"leaf": "decay", "alg": "Tsit5", "control": {"reltol": 1e-6, "abstol": 1e-8}});
     let r = rc("toy:forced_decay", leaf.clone(), 0.1, None);
     let full = spec(&r, (0.0, 1.0), None);
-    let a = full.forward(&full.u0(), &full.problem.p).unwrap();
-    let mut lean = spec(&r, (0.0, 1.0), None);
-    lean.history = false;
-    let b = lean.forward(&lean.u0(), &lean.problem.p).unwrap();
+    let a = full
+        .forward_with_history(&full.u0(), &full.problem.p)
+        .unwrap();
+    let b = full.forward(&full.u0(), &full.problem.p).unwrap();
     assert_eq!(a.checkpoints.len(), 11);
     assert!(a.accepted > 10);
     assert_eq!(
@@ -954,10 +956,85 @@ fn a_run_without_history_keeps_two_checkpoints_and_no_tape() {
     assert!(b.checkpoints[1].bitwise_eq(a.checkpoints.last().unwrap()));
 
     let r = rc("toy:forced_decay", leaf, 0.1, Some(grad_all("u", "saveat")));
-    let mut adj = spec(&r, (0.0, 1.0), None);
-    adj.history = false;
+    let adj = spec(&r, (0.0, 1.0), None);
     let c = adj.forward(&adj.u0(), &adj.problem.p).unwrap();
     assert_eq!(c.checkpoints.len(), 11);
     assert!(!c.tape.records.is_empty());
     adj.gradient(&c, &adj.problem.p).unwrap();
+}
+
+#[test]
+fn construct_forward_run_from_memory() {
+    let leaf = json!({"leaf": "decay", "alg": "RK4", "dt": "step"});
+    let r = rc(
+        "toy:forced_decay",
+        leaf,
+        0.25,
+        Some(grad_all("u", "saveat")),
+    );
+    let adj = spec(&r, (0.0, 1.0), Some(&[0.5, 1.0]));
+    let p = &adj.problem.p;
+    let original = adj.forward(&adj.u0(), p).unwrap();
+    let from_memory = |checkpoints| {
+        ForwardRun::from_memory(
+            original.outputs.clone(),
+            original.tape.clone(),
+            checkpoints,
+            original.accepted,
+            original.rejected,
+            original.rhs_calls,
+            original.integral,
+        )
+    };
+    let restored = from_memory(original.checkpoints.clone()).unwrap();
+    assert_eq!(restored.checkpoint_count(), original.checkpoint_count());
+    assert_eq!(restored.final_state(), original.final_state());
+    let expected = adj.gradient(&original, p).unwrap();
+    let restored = adj.gradient(&restored, p).unwrap();
+    assert_eq!(restored.functional, expected.functional);
+    assert_eq!(restored.u0, expected.u0);
+    assert_eq!(restored.p, expected.p);
+
+    assert!(from_memory(Vec::new()).is_err());
+    let mut checkpoints = original.checkpoints;
+    checkpoints.reverse();
+    assert!(from_memory(checkpoints).is_err());
+}
+
+#[test]
+fn disk_backed_checkpoints_produce_the_same_adjoint_and_replay() {
+    let leaf =
+        json!({"leaf": "decay", "alg": "Tsit5", "control": {"reltol": 1e-6, "abstol": 1e-8}});
+    let r = rc("toy:forced_decay", leaf, 0.1, Some(grad_all("u", "saveat")));
+    let mut adj = spec(&r, (0.0, 1.0), Some(&[0.2, 0.7, 1.0]));
+    let u0 = adj.u0();
+    let p = adj.problem.p.clone();
+    let memory = adj.forward(&u0, &p).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    adj.checkpoint_dir = Some(dir.path().join("missing"));
+    let err = adj.forward(&u0, &p).unwrap_err();
+    assert!(err.to_string().contains("cannot create checkpoints"));
+
+    adj.checkpoint_dir = Some(dir.path().into());
+    let disk = adj.forward(&u0, &p).unwrap();
+    assert_eq!(disk.checkpoints.len(), 2);
+    assert_eq!(disk.checkpoint_count(), memory.checkpoints.len());
+    assert!(disk.checkpoint(disk.checkpoint_count()).is_err());
+    for (i, cp) in memory.checkpoints.iter().enumerate().rev() {
+        assert!(disk.checkpoint(i).unwrap().bitwise_eq(cp));
+    }
+    assert_eq!(disk.outputs, memory.outputs);
+    assert_eq!(disk.tape, memory.tape);
+    assert_eq!(disk.final_state(), memory.final_state());
+
+    let replay = adj.replay(&u0, &p, &disk.tape).unwrap();
+    assert_eq!(replay.checkpoint_count(), disk.checkpoint_count());
+    assert_eq!(replay.final_state(), memory.final_state());
+    let expected = adj.gradient(&memory, &p).unwrap();
+    let copy = disk.clone();
+    drop(disk);
+    let actual = adj.gradient(&copy, &p).unwrap();
+    assert_eq!(actual.functional, expected.functional);
+    assert_eq!(actual.u0, expected.u0);
+    assert_eq!(actual.p, expected.p);
 }

@@ -14,7 +14,7 @@ pub enum ControllerKind {
 
 /// The controller's error history, part of a leaf's persistent state
 /// (spec/methods.md §8.6) and of checkpoints (spec/tape.md §4).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ControllerState {
     /// `E_old` of the PI controller.
     pub eold: f64,

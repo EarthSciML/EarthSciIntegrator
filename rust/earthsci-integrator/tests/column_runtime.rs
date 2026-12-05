@@ -56,7 +56,7 @@ fn run_fixture(fx: &str, case: &str, linsolve: Option<Value>) -> ForwardRun<f64>
     let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
-    spec.forward(&spec.u0(), &spec.problem.p)
+    spec.forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"))
 }
 

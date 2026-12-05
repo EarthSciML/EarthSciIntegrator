@@ -10,7 +10,7 @@ using Test
         ESI.write_plan(ESI.plan(joinpath(fixture, "remap.run.json")), dir)
         run, pp = ESI.build_plan_run(dir; saveat = [0.25, 0.5, 0.625])
         p0 = copy(run.p)
-        ESI.forward!(run)
+        ESI.forward!(run; history = true)
         @test run.retcode == "Success"
         mdofs = ESI.layout_dofs(pp, ["Box.mass"])
         cdofs = ESI.layout_dofs(pp, ["Box.count"])

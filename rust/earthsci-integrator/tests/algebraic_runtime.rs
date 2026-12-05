@@ -41,7 +41,7 @@ fn run_config(config: &Path, dir: &Path) -> Result<(ForwardRun<f64>, Dofs), Erro
     let lp = load_plan::<f64>(dir).unwrap();
     let dofs = lp.state_dofs.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let run = spec.forward(&spec.u0(), &spec.problem.p)?;
+    let run = spec.forward_with_history(&spec.u0(), &spec.problem.p)?;
     Ok((run, dofs))
 }
 

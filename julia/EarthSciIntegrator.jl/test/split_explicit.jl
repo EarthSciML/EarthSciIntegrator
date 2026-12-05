@@ -111,7 +111,7 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
             out = joinpath(dir, mode)
             write_plan(draft, out)
             run, _ = build_plan_run(out)
-            forward!(run)
+            forward!(run; history = true)
             @test run.retcode == "Success"
             @test run.u ≈ reference(mode == "implicit") rtol = 2.0e-12
             @test replay(run)[1] == run.u
@@ -136,7 +136,7 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
         out = joinpath(dir, "nested")
         write_plan(plan(input), out)
         run, _ = build_plan_run(out)
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         @test run.u ≈ reference(false; macro_step = 2dt, scalar_correction = correction) rtol = 2.0e-12
         @test replay(run)[1] == run.u
@@ -251,7 +251,7 @@ end
             out = joinpath(dir, vertical)
             write_plan(draft, out)
             run, _ = build_plan_run(out)
-            forward!(run)
+            forward!(run; history = true)
             @test run.retcode == "Success"
             @test run.u ≈ reference(θ) rtol = 2.0e-12
             @test replay(run)[1] == run.u
@@ -271,7 +271,7 @@ end
             out = joinpath(dir, "first_$vertical")
             write_plan(draft, out)
             run, _ = build_plan_run(out)
-            forward!(run)
+            forward!(run; history = true)
             @test run.retcode == "Success"
             @test run.u ≈ reference(θ; frozen_first = true) rtol = 2.0e-12
             @test replay(run)[1] == run.u

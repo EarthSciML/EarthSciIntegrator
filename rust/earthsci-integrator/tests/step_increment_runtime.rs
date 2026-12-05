@@ -29,7 +29,7 @@ fn remap_reads_the_net_change_of_each_cell() {
     )
     .unwrap();
     let p = &spec.problem.p;
-    let result = spec.forward(&spec.u0(), p).unwrap();
+    let result = spec.forward_with_history(&spec.u0(), p).unwrap();
     let mut mass = [1.0; 4];
     let mut count = [3.0; 4];
     for ((_, output), h) in result.outputs.iter().skip(1).zip([0.25, 0.25, 0.125]) {

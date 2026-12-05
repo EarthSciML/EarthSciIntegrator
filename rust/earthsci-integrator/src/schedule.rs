@@ -1,10 +1,9 @@
 //! The schedule interpreter (spec/run-config.md §4–§5, spec/tape.md).
 //!
 //! Builds a schedule from a run config against a toy problem, then runs it
-//! macro step by macro step, recording the tape and a checkpoint at every
-//! macro-step boundary. The same interpreter replays a run from its tape
-//! (controller off), which the adjoint and the frozen-tape finite
-//! differences use.
+//! macro step by macro step, optionally recording the tape and checkpoints.
+//! The same interpreter replays a run from its tape (controller off) for
+//! the adjoint and the frozen-tape finite differences.
 
 use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
@@ -12,7 +11,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
-use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
+use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
@@ -24,6 +23,7 @@ use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -3120,12 +3120,14 @@ pub struct RunSpec<T: Scalar> {
     pub wrt_p: Vec<bool>,
     /// Whether a forward run keeps its history: a checkpoint at every
     /// macro-step boundary and the whole tape (spec/tape.md §4), which a
-    /// replay or the adjoint needs. Default `true`. With `false` a forward
-    /// run without an adjoint keeps only the initial and the latest
-    /// checkpoint and no tape records (D192); the step counts are still
-    /// reported. A fixed macro-step schedule and saved outputs retain their
-    /// own storage.
+    /// replay or the adjoint needs. Default `false`. Adjoint runs and
+    /// replays keep history automatically. Set this to `true` to record
+    /// history for later replay or inspection.
     pub history: bool,
+    /// Store history with checkpoints in a temporary file in this existing
+    /// directory. The file lives as long as any clone of the result. The
+    /// tape is still kept in memory.
+    pub checkpoint_dir: Option<PathBuf>,
 }
 
 /// The result of a forward run or a replay.
@@ -3134,8 +3136,11 @@ pub struct ForwardRun<T> {
     /// `(t, u)` at each output time.
     pub outputs: Vec<(f64, Vec<T>)>,
     pub tape: Tape,
-    /// Checkpoints at every macro-step boundary, the end included.
+    /// In-memory checkpoints. For a run without history or with disk-backed
+    /// history, holds only the endpoints. Use [Self::checkpoint] for access
+    /// to all stored boundaries regardless of storage.
     pub checkpoints: Vec<Checkpoint<T>>,
+    disk_checkpoints: Option<FileCheckpoints>,
     pub accepted: u64,
     pub rejected: u64,
     pub rhs_calls: u64,
@@ -3144,10 +3149,113 @@ pub struct ForwardRun<T> {
     pub integral: f64,
 }
 
+impl<T> ForwardRun<T> {
+    /// Assemble a run from data already held in memory.
+    ///
+    /// Callers migrating from a `ForwardRun` struct literal can pass the same
+    /// fields here. Pass at least one checkpoint, with finite times in
+    /// nondecreasing order. The last checkpoint provides the final state.
+    ///
+    /// ```
+    /// use earthsci_integrator::schedule::ForwardRun;
+    /// use earthsci_integrator::tape::{Checkpoint, Tape};
+    /// use std::collections::HashMap;
+    ///
+    /// let initial = Checkpoint {
+    ///     macro_index: 0,
+    ///     t: 0.0,
+    ///     u: vec![1.0_f64],
+    ///     leaves: Vec::new(),
+    ///     p: Vec::new(),
+    ///     every: HashMap::new(),
+    /// };
+    /// let run = ForwardRun::from_memory(
+    ///     vec![(initial.t, initial.u.clone())],
+    ///     Tape::default(),
+    ///     vec![initial],
+    ///     0,
+    ///     0,
+    ///     0,
+    ///     0.0,
+    /// )?;
+    /// assert_eq!(run.final_state(), &[1.0]);
+    /// # Ok::<(), earthsci_integrator::Error>(())
+    /// ```
+    pub fn from_memory(
+        outputs: Vec<(f64, Vec<T>)>,
+        tape: Tape,
+        checkpoints: Vec<Checkpoint<T>>,
+        accepted: u64,
+        rejected: u64,
+        rhs_calls: u64,
+        integral: f64,
+    ) -> Result<Self, Error> {
+        if checkpoints.is_empty() {
+            return Err(Error::Run(
+                "a forward run needs at least one checkpoint".into(),
+            ));
+        }
+        if checkpoints.iter().any(|cp| !cp.t.is_finite())
+            || checkpoints.windows(2).any(|pair| pair[0].t > pair[1].t)
+        {
+            return Err(Error::Run(
+                "checkpoint times must be finite and nondecreasing".into(),
+            ));
+        }
+        Ok(Self {
+            outputs,
+            tape,
+            checkpoints,
+            disk_checkpoints: None,
+            accepted,
+            rejected,
+            rhs_calls,
+            integral,
+        })
+    }
+}
+
 impl<T: Scalar> ForwardRun<T> {
     /// The end state.
     pub fn final_state(&self) -> &[T] {
         &self.checkpoints.last().expect("a run has checkpoints").u
+    }
+
+    /// Number of stored checkpoints, including endpoints.
+    pub fn checkpoint_count(&self) -> usize {
+        self.disk_checkpoints
+            .as_ref()
+            .map_or(self.checkpoints.len(), |file| file.boundaries.len())
+    }
+
+    /// Read the checkpoint at the given zero-based position in storage.
+    pub fn checkpoint(&self, index: usize) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        if let Some(file) = &self.disk_checkpoints {
+            return file.read(index).map(Cow::Owned);
+        }
+        self.checkpoints
+            .get(index)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| Error::Run(format!("checkpoint {index} is out of bounds")))
+    }
+
+    pub(crate) fn checkpoint_at_time(&self, t: f64) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        let compare = |time: f64| time.partial_cmp(&t).unwrap_or_else(|| time.total_cmp(&t));
+        let index = match &self.disk_checkpoints {
+            Some(file) => file.boundaries.binary_search_by(|&(time, _)| compare(time)),
+            None => self.checkpoints.binary_search_by(|cp| compare(cp.t)),
+        };
+        self.checkpoint(index.map_err(|_| Error::Run(format!("no state at observation time {t}")))?)
+    }
+
+    fn save_checkpoint(&mut self, checkpoint: Checkpoint<T>, endpoint: bool) -> Result<(), Error> {
+        if let Some(file) = &mut self.disk_checkpoints {
+            file.push(&checkpoint)?;
+        }
+        if endpoint || self.disk_checkpoints.is_none() {
+            self.checkpoints.push(checkpoint);
+        }
+        Ok(())
     }
 }
 
@@ -3598,7 +3706,8 @@ impl<T: Scalar> RunSpec<T> {
             functional,
             wrt_u0,
             wrt_p,
-            history: true,
+            history: false,
+            checkpoint_dir: None,
         })
     }
 
@@ -3662,10 +3771,21 @@ impl<T: Scalar> RunSpec<T> {
         self.problem.u0.iter().map(|&x| T::from_f64(x)).collect()
     }
 
-    /// Runs forward from `u0` with parameters `p`, recording the tape and
-    /// a checkpoint at every macro-step boundary.
+    /// Runs forward from `u0` with parameters `p`. Records the full tape and
+    /// checkpoints for an adjoint run or when history is explicitly enabled.
     pub fn forward(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false)
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+        )
+    }
+
+    /// Runs forward and keeps the tape and checkpoints for later replay.
+    pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
+        self.run(u0, p, None, false, true)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -3673,7 +3793,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false)
+        self.run(u0, p, Some(tape), false, true)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -3682,7 +3802,7 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true)
+        self.run(u0, p, Some(tape), true, true)
     }
 
     fn run(
@@ -3691,14 +3811,17 @@ impl<T: Scalar> RunSpec<T> {
         p: &[f64],
         tape: Option<&Tape>,
         tight_newton: bool,
+        history: bool,
     ) -> Result<ForwardRun<T>, Error> {
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
-        // Without history (D192) the checkpoints are the initial and the
-        // latest boundary and the tape holds no records. A replay and an
-        // adjoint run always keep it.
-        let history = self.history || tape.is_some() || self.functional.is_some();
+        let disk_checkpoints = self
+            .checkpoint_dir
+            .as_deref()
+            .map(FileCheckpoints::open)
+            .transpose()?;
+        let history = history || disk_checkpoints.is_some();
         if output.is_some() && u0.len() != self.problem.n {
             return Err(Error::Config(
                 "initial state does not match the planned output layout".into(),
@@ -3715,19 +3838,24 @@ impl<T: Scalar> RunSpec<T> {
         let mut out = ForwardRun {
             outputs: vec![(t0, u.clone())],
             tape: Tape::default(),
-            checkpoints: vec![Checkpoint {
+            checkpoints: Vec::new(),
+            disk_checkpoints,
+            accepted: 0,
+            rejected: 0,
+            rhs_calls: 0,
+            integral: 0.0,
+        };
+        out.save_checkpoint(
+            Checkpoint {
                 macro_index: 0,
                 t: t0,
                 u: u.clone(),
                 leaves: persist.clone(),
                 p: p.to_vec(),
                 every: HashMap::new(),
-            }],
-            accepted: 0,
-            rejected: 0,
-            rhs_calls: 0,
-            integral: 0.0,
-        };
+            },
+            true,
+        )?;
         let index = tape.map(|tp| tp.index());
         // A replay with limits holds the macro steps recorded on the tape.
         let replay_grid = tape.filter(|_| self.limits.is_some()).map(|tp| {
@@ -3858,16 +3986,21 @@ impl<T: Scalar> RunSpec<T> {
                 .step_counts();
                 out.accepted += a;
                 out.rejected += r;
-                out.checkpoints.truncate(1);
             }
-            out.checkpoints.push(Checkpoint {
-                macro_index: k + 1,
-                t: tb,
-                u: u.clone(),
-                leaves: persist.clone(),
-                p: pcur.clone(),
-                every: every_last.clone(),
-            });
+            let endpoint = tb == self.tspan.1;
+            if history || endpoint {
+                out.save_checkpoint(
+                    Checkpoint {
+                        macro_index: k + 1,
+                        t: tb,
+                        u: u.clone(),
+                        leaves: persist.clone(),
+                        p: pcur.clone(),
+                        every: every_last.clone(),
+                    },
+                    endpoint,
+                )?;
+            }
             if (stream_only && tb == self.tspan.1)
                 || (!stream_only
                     && self

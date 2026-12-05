@@ -23,7 +23,7 @@ xgrad(q, over = "final", how = "sum") = Dict{String, Any}(
 
 function run_xcase(c)
     return @testset "$(c["id"])" begin
-        run = forward!(build_case(c))
+        run = forward!(build_case(c); history = true)
         @test run.retcode == "Success"
         for chk in c["checks"]
             CHECKS[chk["check"]](c, run, chk)
@@ -217,7 +217,7 @@ const ADAPTIVE_EXPLICIT = ["Heun", "RK4", "BS3", "Tsit5", "SSPRK43"]
                         "domain" => Dict("nonnegative" => "all", "on_violation" => "clip")
                     ), Dict("dt" => 2), [0, 2.0]
                 )
-            )
+            ); history = true
         )
         line = first(split(EarthSciIntegrator.tape_string(run.tape), '\n'))
         d = JSON.parse(line)
@@ -234,7 +234,7 @@ const ADAPTIVE_EXPLICIT = ["Heun", "RK4", "BS3", "Tsit5", "SSPRK43"]
                         "domain" => Dict("nonnegative" => "all", "on_violation" => "clip")
                     ), Dict("dt" => 0.5), [0, 0.5]
                 )
-            )
+            ); history = true
         )
         @test !occursin("clips", EarthSciIntegrator.tape_string(r2.tape))
     end
@@ -347,8 +347,15 @@ end
         "disk", "toy:van_der_pol/nonstiff", Dict("leaf" => "oscillator", "alg" => "RK4", "dt" => 0.1),
         Dict("dt" => 0.25), [0.0, 1.0]
     )
-    run = forward!(build_case(c))
+    lean = forward!(build_case(c))
+    run = forward!(build_case(c); history = true)
     original = run.checkpoints
+    @test isempty(lean.tape.records) && isempty(lean.tape.index)
+    @test isempty(lean.every_at)
+    @test [cp.t for cp in lean.checkpoints] == [0.0, 1.0]
+    @test (lean.accepted, lean.rejected, lean.nf) == (run.accepted, run.rejected, run.nf)
+    @test lean.outputs == run.outputs
+    @test lean.u == run.u
     mktempdir() do dir
         cd(dir) do
             mkpath("checkpoints")
@@ -379,5 +386,15 @@ end
         index = EarthSciIntegrator.FileCheckpoints(saved.path, Int64[])
         @test_throws "short write to checkpoint file" EarthSciIntegrator.save_checkpoint!(index, short, first(original))
         @test isempty(index)
+
+        adjoint = deepcopy(c)
+        adjoint["run_config"]["adjoint"] = xgrad("y", "saveat")
+        adjoint["saveat"] = [0.25, 0.75, 1.0]
+        adj = forward!(build_case(adjoint))
+        expected = gradient(adj)
+        @test length(adj.checkpoints) == length(original)
+        @test !isempty(adj.tape.records)
+        forward!(adj; checkpoint_dir = dir)
+        @test gradient(adj) == expected
     end
 end
