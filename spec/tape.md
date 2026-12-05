@@ -52,9 +52,11 @@ A checkpoint is taken at a macro-step boundary and holds everything needed to re
 - per `solve` node, the warm start (M4b);
 - the macro step index and time.
 
-Restart (architecture §11) uses the same contents. At M1 the adjoint checkpoints every macro step in memory; the planner's checkpoint schedule (D34) replaces this at M4.
+Restart (architecture §11) uses the same checkpoint contents. Adjoint runs currently record a checkpoint at every macro-step boundary. The planner's checkpoint schedule (D34) replaces this cadence at M4.
 
-A forward run that will be neither replayed nor differentiated MAY be run without history (D192). It keeps only the initial and latest checkpoints and discards each macro step's tape records after counting its accepted and rejected steps. A schedule driven by state-dependent step limits keeps only its current boundary and reason. Storage for an already resolved fixed-step schedule and for saved outputs follows their own lifetimes. Step counts, outputs, streamed records and the end state are unchanged. A run whose config has an `adjoint` block, and every replay, keeps the whole history regardless. In the Rust runtime set `RunSpec::history = false` to disable history.
+Forward-only runs default to keeping just the initial and final checkpoints and discard each macro step's tape records after counting its accepted and rejected steps (D192). A schedule driven by state-dependent step limits keeps only its current boundary and reason during the run. Fixed-step schedules and saved outputs follow their own lifetimes. For later replay or inspection, set `RunSpec::history = true` in Rust or pass `history=true` to Julia's `forward!`. Adjoint runs record the full history automatically. Rust replays also record the full history.
+
+By default the full history is stored in memory. To stream the checkpoints to disk, set `RunSpec::checkpoint_dir` to an existing directory in native Rust, or pass `checkpoint_dir` to Julia's `forward!`. Both options enable history and write the checkpoint payloads to a run-local scratch file. The tape and checkpoint index stay in memory. In Rust, `ForwardRun::checkpoint_count()` and `ForwardRun::checkpoint(index)` work with either storage mode, and the scratch file is released when the last copy of the result is dropped. In Julia, index `run.checkpoints` as usual, and keep the scratch directory available until the run's checkpoints are no longer needed. Julia removes the file on normal process exit.
 
 ## 5. Serialized form
 

@@ -181,7 +181,7 @@ using LinearAlgebra: I
         @test run.retcode == "Unstable"
         # Adaptive: the step is rejected and the controller shrinks it.
         cfg = base("Rodas4"; control = Dict("dt0" => h, "reltol" => 1.0e-3))
-        run = forward!(build_run(cfg; tspan = (0, 0.5), p))
+        run = forward!(build_run(cfg; tspan = (0, 0.5), p); history = true)
         @test run.rejected >= 1
         @test first(r for r in run.tape.records if r isa LeafRecord).steps[1][2] < h
     end

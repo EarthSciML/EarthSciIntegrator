@@ -13,7 +13,7 @@ using Test
     MP.write_plan(MP.plan(joinpath(PFIX, "map_parameter", "lagged.run.json")), out)
     run, pp = MP.build_plan_run(out)
     p0 = copy(run.p)
-    MP.forward!(run)
+    MP.forward!(run; history = true)
     @test run.retcode == "Success"
     a, c, h = 0.5, 2.0, 0.25
     u, k = 1.0, 1.0

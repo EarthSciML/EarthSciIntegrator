@@ -178,7 +178,9 @@ fn expression_limit_reads_the_current_forcing_record() {
     });
     let lp = load_plan_with::<f64>(&dir, &data).unwrap();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
     let first = run
         .tape
         .records
@@ -371,7 +373,9 @@ fn map_source_reads_data() {
         None,
     )
     .unwrap();
-    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
     assert_eq!(
         run.checkpoints.iter().map(|cp| cp.t).collect::<Vec<_>>(),
         [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]

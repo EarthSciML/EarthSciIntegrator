@@ -297,7 +297,9 @@ mod zarr {
             injected: AtomicBool::new(false),
         });
         let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-        let result = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let result = spec
+            .forward_with_history(&spec.u0(), &spec.problem.p)
+            .unwrap();
         assert!(saw.load(Ordering::Relaxed));
         assert_eq!(
             result.outputs.iter().map(|x| x.0).collect::<Vec<_>>(),
@@ -417,7 +419,9 @@ mod zarr {
         let p = f.plan();
         let lp = load_plan::<f64>(&p).unwrap();
         let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let result = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        assert!(result.tape.records.is_empty());
+        assert_eq!(result.checkpoint_count(), 2);
         let expected = read(&f.0.join("expected.json"));
         let output = &read(&p.join("plan.json"))["output"];
         verify_records(&f.0.join("results.zarr"), &expected["records"], output);

@@ -77,7 +77,7 @@ end
 function _cell_block_run(case; kwargs...)
     return _with_cell_block_plan(case; kwargs...) do out
         run, _ = CB.build_plan_run(out)
-        CB.forward!(run)
+        CB.forward!(run; history = true)
         run
     end
 end

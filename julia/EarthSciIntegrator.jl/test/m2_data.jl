@@ -187,7 +187,7 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         run, pp = build_plan_run(dir)
         @test collect(keys(pp.plan["forcing"])) == ["Decay.F_k"]
         @test pp.forcing.names == ["Decay.F_k"]
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         @test run.bounds == [79200.0; saveat]
         z = EarthSciIntegrator.layout_dofs(pp, ["Decay.z"])
@@ -470,7 +470,7 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         )
         run = build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
         @test run.tstops == B[2:end]
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         @test isempty(crossed(run, B))
         # Without forcing_refresh in step.hit the run is refused, as the
