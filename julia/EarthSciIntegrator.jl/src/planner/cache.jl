@@ -116,7 +116,7 @@ function plan_build_identity()
         )
         proj = joinpath(dir, "Project.toml")
         isfile(proj) || continue
-        for (name, uuid) in get(Base.TOML.parsefile(proj), "deps", Dict{String, Any}())
+        for (name, uuid) in get(TOML.parsefile(proj), "deps", Dict{String, Any}())
             push!(todo, Base.PkgId(Base.UUID(uuid), name))
         end
     end

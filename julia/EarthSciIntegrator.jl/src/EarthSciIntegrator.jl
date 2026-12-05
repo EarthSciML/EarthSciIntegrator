@@ -34,6 +34,7 @@ using LinearAlgebra: dot
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256
+import TOML
 import EarthSciAST
 import EarthSciASTDiff
 import ForwardDiff
