@@ -770,7 +770,7 @@ pub fn check_schedule(
                             format!("l1_by {x} is not an index set of the flattened model"),
                         ));
                     }
-                    let sh = info.array_shapes.get(o).cloned().unwrap_or_default();
+                    let sh = observed_shape(info, o);
                     if !sh.iter().any(|y| y == x) {
                         return Err(refuse(
                             codes::NAME_WRONG_KIND,
@@ -882,7 +882,11 @@ pub fn check_schedule(
                         ));
                     }
                 }
-                let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                let sh = if info.is_observed(v) {
+                    observed_shape(info, v)
+                } else {
+                    info.array_shapes.get(v).cloned().unwrap_or_default()
+                };
                 if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
                     return Err(refuse(
                         codes::SOLVE_SCALE_INVALID,
@@ -978,7 +982,7 @@ fn check_relax(
                     }
                     let v = mp[z].as_str().unwrap_or_default();
                     need_observed(info, v, at.clone(), &format!("the relax {part} of {z}"))?;
-                    let sh = info.shapes.get(v).cloned().unwrap_or_default();
+                    let sh = observed_shape(info, v);
                     if !sh.is_empty() && Some(&sh) != info.shapes.get(z.as_str()) {
                         return Err(refuse(
                             codes::SOLVE_RELAX_INVALID,
@@ -1591,7 +1595,7 @@ pub fn resolve_l1_by(info: &ModelInfo, method: &mut Value) {
     ) else {
         return;
     };
-    let sh = info.array_shapes.get(&o).cloned().unwrap_or_default();
+    let sh = observed_shape(info, &o);
     let stride: i64 = sh
         .iter()
         .take_while(|y| **y != x)
@@ -1844,12 +1848,18 @@ pub fn frozen_state(k: usize) -> String {
     format!("{}.frozen_{k}", crate::derived::FROZEN_COMPONENT)
 }
 
-/// The shape of observed `o` (empty when it has none).
+/// The shape of observed `o`: its declared shape, or for an observed
+/// declared without one the index sets its definition spans
+/// ([`ModelInfo::undeclared_axes`]: a 0-D component's coefficient lifted
+/// over a column by its couplings); empty for a scalar. A held or frozen
+/// observed's state is declared with it (§5.4.1, §6.5), so an undeclared
+/// array observed is held cell by cell, not as one scalar.
 pub fn observed_shape(info: &ModelInfo, o: &str) -> Vec<String> {
     info.flat
         .observed_variables
         .get(o)
         .and_then(|v| v.shape.clone())
+        .or_else(|| info.undeclared_axes.get(o).cloned())
         .unwrap_or_default()
 }
 

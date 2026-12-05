@@ -67,6 +67,41 @@
     @test close(u, [T, q])
 
 
+    # D187: the fixture `held_lifted_observed`, whose leaf `transfer` holds
+    # Mtc.kg, an observed declared without a shape that its couplings lift
+    # over x by y. Its held state is that array, not one scalar. Given the
+    # held K = c0 (1 + a), the step is linear, so the linearized step is
+    # backward Euler of each cell's relaxation, then Mtc's ForwardEuler step.
+    @testset "held observed declared without a shape (D187)" begin
+        out = mktempdir()
+        d = EarthSciIntegrator.plan(joinpath(PFIX, "held_lifted_observed", "split.run.json"))
+        EarthSciIntegrator.write_plan(d, out)
+        p = JSON.parsefile(joinpath(out, "plan.json"))
+        @test p["operators"]["transfer"]["held"] == ["Mtc.kg"]
+        run, _ = EarthSciIntegrator.build_plan_run(out)
+        forward!(run)
+        u = run.outputs[end][2]
+        c0, h = 0.5, 1.0
+        a = [1.0 0.5; 2.0 1.5; 0.25 3.0]
+        g = [3.0, 1.0, 2.0]
+        age = 1.0
+        n = round(Int, (p["time"]["end"] - p["time"]["start"]) / h)
+        for _ in 1:n
+            for i in 1:3
+                w = [h * c0 * (1 + a[i, j]) / (1 + h * c0 * (1 + a[i, j])) for j in 1:2]
+                gi = (g[i] + w[1] * a[i, 1] + w[2] * a[i, 2]) / (1 + w[1] + w[2])
+                for j in 1:2
+                    a[i, j] = (1 - w[j]) * a[i, j] + w[j] * gi
+                end
+                g[i] = gi
+            end
+            age += h * (-c0 * age)
+        end
+        # Host.a (column-major), Host.g, Mtc.age.
+        @test close(u, [vec(a); g; age])
+        @test length(u) == 10
+    end
+
     @testset "refresh held inputs before the first Euler stage" begin
         mktempdir() do dir
             source = joinpath(PFIX, "held_inputs")
