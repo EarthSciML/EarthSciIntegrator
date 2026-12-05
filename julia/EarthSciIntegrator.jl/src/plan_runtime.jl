@@ -189,18 +189,23 @@ than loading and lowering the document again. A build failure is a
 function build_plan_document(
         path::AbstractString, opname::AbstractString, tspan; json = nothing, flat = nothing, arrays = false, threads::Int = 1
     )
+    # `json` holds verified source for a deferred build or a document the
+    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
+    # `flat` the document at `path` already loaded and flattened.
+    flat === nothing || return build_flat_document(path, opname, tspan, flat, arrays, threads)
+    f = with_plan_document_error(path, opname) do
+        EarthSciAST.flatten(json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json))
+    end
+    return build_flat_document(path, opname, tspan, f, arrays, threads)
+end
+
+"""[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
+function build_flat_document(path::AbstractString, opname::AbstractString, tspan, flat, arrays::Bool, threads::Int)
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
-    # `json` holds verified source for a deferred build or a document the
-    # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
-    # `flat` the document at `path` already loaded and flattened.
     prob, prog, u0 = with_plan_document_error(path, opname) do
-        if flat === nothing
-            file = json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json)
-            flat = EarthSciAST.flatten(file)
-        end
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
@@ -1105,10 +1110,6 @@ function plan_problem(
     end
     # Each derived document is built once (§8.1), whichever of its readers
     # asks first, and parsed as JSON once for the readers of its JSON.
-    docs = Dict{Tuple{String, String}, PlanDocument}()
-    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
-    parsed = Dict{String, Any}()
-    docjson(op, kind) = get!(() -> JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm")), parsed, "$op.$kind")
     function build_doc(op, kind)
         path, h, _ = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
@@ -1122,6 +1123,10 @@ function plan_problem(
         d = get!(() -> build_plan_document(path, op, tspan; arrays, threads = workers), cache, (key, tspan))
         return _with(d; path)
     end
+    docs = Dict{Tuple{String, String}, PlanDocument}()
+    doc(op, kind) = get!(() -> build_doc(op, kind), docs, (String(op), String(kind)))
+    parsed = Dict{String, Any}()
+    docjson(op, kind) = get!(() -> JSON.parsefile(joinpath(dir, "derived/$op.$kind.esm")), parsed, "$op.$kind")
     # An algebraic operator's first document is its residual document
     # (spec/plan.md §6.4), evaluated as a right-hand side.
     first_kind(n) = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
