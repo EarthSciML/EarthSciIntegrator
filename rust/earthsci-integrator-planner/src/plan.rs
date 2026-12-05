@@ -648,7 +648,8 @@ fn plan_read(
         let op = ops.get_mut(name).expect("held operators are operators");
         op.locality = locality::operator_locality(locs.iter(), &axes);
         let (_, reads) = operators::dof_sets(&hinfo, op.terms.iter().map(|&i| &terms[i]));
-        op.forcing = hinfo.forcing_among(&reads);
+        // Keep forcing from the original model: the held-values document
+        // still reads data through the definitions omitted from these reads.
         op.reads = reads;
         let mut all = vec![Vec::new(); terms.len()];
         for (&i, b) in op.terms.iter().zip(tb) {

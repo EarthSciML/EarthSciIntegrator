@@ -1219,7 +1219,7 @@ function check_forcing_refresh(ctx, step::AbstractDict)
     isempty(m.forcing) && return nothing
     hit = get(step, "hit", nothing)
     hit !== nothing && "forcing_refresh" in hit && return nothing
-    for o in sort!(collect(keys(ctx.ops))), n in forcing_among(m, ctx.ops[o].reads)
+    for o in sort!(collect(keys(ctx.ops))), n in operator_forcing_reads(m, ctx.ops[o], get(ctx.held, o, nothing))
         m.forcing[n].cadence == "discrete" || continue
         refuse(
             "forcing_refresh_not_hit", hit === nothing ? "/step" : "/step/hit",

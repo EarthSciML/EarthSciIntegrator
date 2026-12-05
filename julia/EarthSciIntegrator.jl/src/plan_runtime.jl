@@ -1155,10 +1155,11 @@ function plan_problem(
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
     L = canonical_layout(first_rhs; skip = held_of(first(names)))
-    # §6.8 (D132): the map and limit documents, by (name, kind).
+    # The map, limit and held-values documents, by (name, kind).
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
-        e["kind"] in ("map", "limit") || continue
+        e["kind"] in ("map", "limit", "held") || continue
+        e["kind"] == "held" && !(e["operator"] in names) && continue
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
     defaults = Dict{String, Float64}()
@@ -1194,13 +1195,13 @@ function plan_problem(
         mflat = EarthSciAST.flatten(mfile)
         operator_readers = Set{String}(x for n in names for x in get(plan["operators"][n], "forcing", Any[]))
         readers = copy(operator_readers)
-        # Every forcing slot has its planned shape. The limit documents also
-        # contribute their own readers, even if no term operator reads them.
+        # Every forcing slot has its planned shape. The limit and held-values
+        # documents also contribute readers when the RHS does not read them.
         shapes = forcing_shapes(mflat, plan["forcing"])
-        function check_slots(n, d, is_limit)
+        function check_slots(n, d, auxiliary)
             for s in EarthSciAST.forcing_slots(d.prog)
                 s.kind === :array_parameter && continue
-                ((is_limit || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
+                ((auxiliary || s.name in operator_readers) && haskey(shapes, s.name)) || throw(
                     ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which has no matching forcing entry in the plan")
                 )
                 collect(Int, s.shape) == shapes[s.name] || throw(
@@ -1214,7 +1215,7 @@ function plan_problem(
             check_slots(n, d, false)
         end
         for ((n, kind), d) in observed
-            kind == "limit" && check_slots(n, d, true)
+            kind in ("limit", "held") && check_slots(n, d, true)
         end
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
@@ -1319,8 +1320,13 @@ function plan_problem(
         # state.
         held = nothing
         if !isempty(held_of(n))
-            hd = doc(n, "held")
-            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), F, EpochSetRef(), nothing)
+            hd = get(observed, (n, "held")) do
+                throw(ConfigError("operator '$n': the plan lists no held-values document"))
+            end
+            reads_data = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(hd.prog))
+            reads_data && F === nothing &&
+                throw(ConfigError("operator '$n': $(basename(hd.path)) reads forcing absent from the plan"))
+            held = HeldInputs(held_of(n), observed_eval(n, "held", hd, L, pnames), reads_data ? F : nothing, EpochSetRef(), nothing)
             r = with_held(r, held, n)
             j === nothing || (j = with_held(j, held, n))
             tdoc === nothing || (tdoc = with_held(tdoc, held, n))
@@ -1337,7 +1343,9 @@ function plan_problem(
             n, plan["operators"][n], L, r, j, tdoc, switching_docs(n, (r, j, tdoc)); docjson = dj, held, unlocated = n in unlocated, shapes
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
-        haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
+        if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
+            op = _with_forcing(op, F)
+        end
         push!(ops, n => op)
     end
     # §8.4.5: use the first operator's derived document to detect and
@@ -1369,6 +1377,7 @@ function plan_problem(
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
     for ((n, kind), d) in observed
+        kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
         if kind == "map"
             entry = plan["operators"][n]

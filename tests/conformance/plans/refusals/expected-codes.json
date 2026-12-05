@@ -107,6 +107,10 @@
     "code": "forcing_without_scale",
     "at": "/model"
   },
+  "freeze-not-observed": {
+    "code": "freeze_invalid",
+    "at": "/schedule/freeze/0"
+  },
   "limit-expr-array-faq": {
     "code": "limit_expr_invalid",
     "at": "/schedule/limits/0/expr"

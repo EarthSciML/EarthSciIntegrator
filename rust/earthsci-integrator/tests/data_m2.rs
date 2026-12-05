@@ -110,6 +110,59 @@ fn buffers_at_t0_are_esm_problems() {
 }
 
 #[test]
+fn frozen_observed_reads_data_at_each_step_start() {
+    use earthsci_integrator::schedule::RunSpec;
+
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay.esm")).unwrap()).unwrap();
+    for (_, src) in doc["data_sources"].as_object_mut().unwrap() {
+        let url = src["source"]["url_template"].as_str().unwrap();
+        src["source"]["url_template"] = json!(toys.join(url).to_string_lossy());
+    }
+    let decay = &mut doc["models"]["Decay"];
+    decay["variables"]["G"] = json!({"type": "unknown", "units": "1/s", "shape": ["x"]});
+    decay["equations"][1]["rhs"]["values"][0]["expr"] = json!({
+        "op": "-", "args": [{"op": "*", "args": [
+            {"op": "index", "args": ["Decay.G", "i"]},
+            {"op": "index", "args": ["Decay.u", "i"]}
+        ]}]
+    });
+    decay["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": "G",
+        "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+            "expr": {"op": "*", "args": [
+                {"op": "index", "args": ["Decay.s", "i"]},
+                {"op": "index", "args": ["Decay.F_k", 1, "i"]}
+            ]}
+        }
+    }));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("data_decay_frozen.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (_, plan_dir, data) = planned_with("data_decay_frozen", &model, |rc| {
+        rc["step"] = json!({"dt": 3600, "hit": ["forcing_refresh"]});
+        rc["schedule"] = json!({
+            "leaf": "decay", "alg": "BackwardEuler", "implicit_solve": "linearized",
+            "dt": "step", "control": {"dt_scope": "global"}, "freeze": ["Decay.G"]
+        });
+    });
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    assert_eq!(spec.refresh_times, [82800.0, 86400.0, 90000.0, 93600.0]);
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let final_state = &run.checkpoints.last().unwrap().u;
+    for (i, &s) in [1.0, 1.25, 1.5].iter().enumerate() {
+        let expected = (22..26).fold(1.0, |u, h| {
+            let k = 1e-4 * (1.0 + i as f64 / 2.0 + (h % 5) as f64 / 4.0);
+            u / (1.0 + 3600.0 * s * k)
+        });
+        assert!((final_state[i] - expected).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn expression_limit_reads_the_current_forcing_record() {
     use earthsci_integrator::schedule::RunSpec;
     use earthsci_integrator::tape::TapeRecord;
