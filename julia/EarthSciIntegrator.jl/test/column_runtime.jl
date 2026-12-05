@@ -194,9 +194,9 @@ const CR = EarthSciIntegrator
         # A later band pivot fails in column 0, after its band has been
         # overwritten. Column 1 still uses the Schur complement.
         for (dofs, block) in (
-                ((0, 2, 4), [1.0 1.0 2.0; 2.0 2.0 5.0; 3.0 6.0 4.0]),
-                ((1, 3, 5), [4.0 1.0 2.0; 1.0 5.0 1.0; 3.0 2.0 6.0]),
-            ),
+                    ((0, 2, 4), [1.0 1.0 2.0; 2.0 2.0 5.0; 3.0 6.0 4.0]),
+                    ((1, 3, 5), [4.0 1.0 2.0; 1.0 5.0 1.0; 3.0 2.0 6.0]),
+                ),
                 (i, r) in enumerate(dofs), (j, c) in enumerate(dofs)
             push!(entries, (r, c, block[i, j]))
         end
