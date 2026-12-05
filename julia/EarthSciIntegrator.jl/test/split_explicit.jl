@@ -252,7 +252,7 @@ end
             run, _ = build_plan_run(out)
             forward!(run)
             @test run.retcode == "Success"
-            @test run.u ≈ reference(θ) rtol = 2e-12
+            @test run.u ≈ reference(θ) rtol = 2.0e-12
             @test replay(run)[1] == run.u
         end
         for (key, value, code, pointer) in (
