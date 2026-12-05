@@ -191,7 +191,10 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test run.retcode == "Success"
         @test run.bounds == [79200.0; saveat]
         z = EarthSciIntegrator.layout_dofs(pp, ["Decay.z"])
-        @test run.u[z] == [(1.0e-4 * (1 + i / 2 + 1 / 4)) * 3600 for i in 0:2]
+        for (start, finish) in zip(run.checkpoints, Iterators.drop(run.checkpoints, 1))
+            hour = floor(Int, start.t / 3600)
+            @test finish.u[z] == [(1.0e-4 * (1 + i / 2 + (hour % 5) / 4)) * 3600 for i in 0:2]
+        end
         @test first(EarthSciIntegrator.replay(run)) == run.u
         empty!(rc["step"]["hit"])
         err = try

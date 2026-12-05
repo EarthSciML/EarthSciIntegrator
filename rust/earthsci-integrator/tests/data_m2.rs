@@ -377,7 +377,10 @@ fn map_source_reads_data() {
         [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
     );
     // The states in canonical order, Decay.u then Decay.z; z is held.
-    let (_, u) = run.outputs.last().unwrap();
-    let expected = [0.0, 1.0, 2.0].map(|i| (1.0e-4 * (1.0 + i / 2.0 + 0.25)) * 3600.0);
-    assert_eq!(&u[3..], expected);
+    for interval in run.checkpoints.windows(2) {
+        let hour = (interval[0].t / 3600.0) as u64;
+        let phase = (hour % 5) as f64 / 4.0;
+        let expected = [0.0, 1.0, 2.0].map(|i| (1.0e-4 * (1.0 + i / 2.0 + phase)) * 3600.0);
+        assert_eq!(&interval[1].u[3..], expected, "record at hour {hour}");
+    }
 }
