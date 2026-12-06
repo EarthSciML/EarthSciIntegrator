@@ -278,6 +278,9 @@ pub struct SplitExplicitNode {
     pub frozen: Option<Value>,
     /// The observeds `hold` names (D176).
     pub hold: Vec<String>,
+    /// The `hold` entries read as held in the first stage only and as zero
+    /// in the later stages (D197).
+    pub hold_first: Vec<String>,
     /// The observeds `lag` names (D177).
     pub lag: Vec<String>,
     /// The observeds `carry` names (D177).
@@ -357,6 +360,10 @@ struct SplitBody {
     /// runtime reads those from the plan.
     #[serde(default)]
     hold: Vec<String>,
+    /// The `hold` entries the fast operators read in the first stage only
+    /// (D197): zero in the later stages.
+    #[serde(default)]
+    hold_first: Vec<String>,
     /// The observeds the fast operators take a substep late (D177). The
     /// planner turns them into the operators' lagged inputs; the runtime
     /// reads those from the plan.
@@ -654,6 +661,7 @@ impl Node {
                     epssm,
                     frozen: b.frozen,
                     hold: b.hold,
+                    hold_first: b.hold_first,
                     lag: b.lag,
                     carry: b.carry,
                     scalar: b.scalar.map(|s| s.names()).unwrap_or_default(),

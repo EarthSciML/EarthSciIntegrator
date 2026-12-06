@@ -157,6 +157,10 @@ function split_held_inputs!(ctx, n)
         push!(named[key], o)
         push!(all_named, o)
     end
+    # D197: hold_first marks hold entries read in the first stage only.
+    for (o, at) in split_refs(n, "hold_first")
+        o in named["hold"] || invalid(at, "hold_first names $o, which hold does not name; hold_first marks hold entries read in the first stage only")
+    end
     fast = union(named["hold"], named["lag"], named["carry"])
     definitions(os) = (r for o in os for e in get(m.observed_rhs, o, ASTExpr[]) for r in referenced_names(m, e))
     for (o, at) in split_refs(n, "average")

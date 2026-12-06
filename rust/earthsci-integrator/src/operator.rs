@@ -342,6 +342,11 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Sets the held inputs named in `names` to zero for the calls that
+    /// follow, after `hold`; a no-op for an operator without them. A
+    /// `split_explicit` stage after the first does this for the node's
+    /// `hold_first` entries (D197).
+    fn zero_held(&self, _names: &[String]) {}
     /// Whether any held input is lagged or carried into a substep (D177).
     fn lags(&self) -> bool {
         false

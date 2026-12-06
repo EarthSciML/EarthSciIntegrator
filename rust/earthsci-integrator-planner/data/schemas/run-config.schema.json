@@ -452,6 +452,12 @@
               "items": {"type": "string"},
               "uniqueItems": true
             },
+            "hold_first": {
+              "description": "Observeds among `hold` that the fast operators read as held in the first stage only and as zero in the later stages (D197).",
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
             "lag": {
               "type": "array",
               "items": {"type": "string"},

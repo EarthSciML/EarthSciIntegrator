@@ -2402,6 +2402,10 @@ pub fn write(
             if let Some(h) = b.get("hold") {
                 body.insert("hold".into(), h.clone());
             }
+            // D197: the hold entries read in the first stage only.
+            if let Some(h) = b.get("hold_first") {
+                body.insert("hold_first".into(), h.clone());
+            }
             // D177: the observeds they take a substep late (the operators'
             // plan entries list them as `lagged`).
             if let Some(l) = b.get("lag") {

@@ -3695,3 +3695,138 @@ fn planned_frozen_first_runtime_refusals() {
         assert!(err.contains(msg), "{err}");
     }
 }
+
+/// D197: a model whose fast `u` reads a held observed `H.m = β q` of the
+/// slow scalar `q`, `du/dt = -w p + m`, with `H.m` in `hold` and, when
+/// `first`, in `hold_first`: held at the first stage's predictor `y^n` and
+/// read as zero in the later stages. WRF's `advance_mu_t` adds
+/// `c1h mu_tend` to every substep's vertical mass flux, and `mu_tend`
+/// carries the column mass's lateral relaxation in RK stage 1 only.
+fn planned_hold_first_case(dir: &std::path::Path, first: bool) -> std::path::PathBuf {
+    let (w, c, k, g, s0, beta) = (3.0, 0.7, 0.4, 0.25, 2.0, 1.5);
+    let (dt, steps) = (0.1, 6usize);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let dx = |name: &str| json!({"op":"D","args":[name],"wrt":"t"});
+    let var = |d: f64| json!({"type":"unknown","default":d});
+    let mul = |x: serde_json::Value, y: serde_json::Value| json!({"op":"*","args":[x,y]});
+    let add = |x: serde_json::Value, y: serde_json::Value| json!({"op":"+","args":[x,y]});
+    let sub = |x: serde_json::Value, y: serde_json::Value| json!({"op":"-","args":[x,y]});
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"split-hold-first"},
+        "solver":{"time_span":{"start":0,"end":dt * steps as f64}},
+        "models":{
+            "Fu":{"variables":{"u":var(1.0)},"equations":[
+                {"lhs":dx("u"),"rhs":add(mul(json!(-w), json!("Fp.p")), json!("H.m"))}]},
+            "Fp":{"variables":{"p":var(0.5),"pt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("p"),"rhs":json!("pt")},
+                {"lhs":"pt","rhs":json!("A.g")}]},
+            "A":{"variables":{"g":{"type":"unknown"}},"equations":[
+                {"lhs":"g","rhs":sub(mul(json!(w), json!("Fu.u")), mul(json!(c), json!("Fp.p")))}]},
+            "H":{"variables":{"m":{"type":"unknown"}},"equations":[{"lhs":"m","rhs":mul(json!(beta), json!("S.q"))}]},
+            "S":{"variables":{"q":var(0.05),"qt":{"type":"unknown"}},"equations":[
+                {"lhs":dx("q"),"rhs":json!("qt")},
+                {"lhs":"qt","rhs":sub(add(mul(json!(-k), json!("q")), mul(json!(g), json!("Fp.p"))), json!(s0))}]}
+        }
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let mut body = json!({"slow":["s"],"fast":["fu","fp"],"alg":"WRF_RK3","substeps":4,
+        "fast_alg":{"forward_backward":{"vertical":"implicit","epssm":0.1}},
+        "hold":["H.m"]});
+    if first {
+        body["hold_first"] = json!(["H.m"]);
+    }
+    let rc = json!({"esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"fu":{"select":{"components":"Fu"}},"fp":{"select":{"components":"A"}},
+                     "s":{"select":{"components":"S"}}},
+        "inline":["Fp","S"],
+        "step":{"dt":dt},
+        "schedule":{"split_explicit": body}});
+    let input = dir.join("case.run.json");
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    input
+}
+
+/// [`planned_hold_first_case`]'s scheme written out on the scalars: `m` is
+/// `β q*` at each stage's predictor, or with `first` only in the first
+/// stage (where `q* = q^n`) and zero in the other two.
+fn hold_first_scheme(first: bool) -> (f64, f64, f64) {
+    let (w, c, k, g, s0, beta) = (3.0, 0.7, 0.4, 0.25, 2.0, 1.5);
+    let (dt, ns, epssm, steps) = (0.1, 4usize, 0.1, 6usize);
+    let th = 0.5 * (1.0 + epssm);
+    let (mut u, mut p, mut q) = (1.0f64, 0.5f64, 0.05f64);
+    for _ in 0..steps {
+        let (un, pn, qn) = (u, p, q);
+        let (mut ps, mut qs) = (pn, qn);
+        let mut us = un;
+        let dts = dt / ns as f64;
+        for (stage, (dk, mk, tau)) in [
+            (dt / 3.0, 1, dt / 3.0),
+            (0.5 * dt, ns / 2, dts),
+            (dt, ns, dts),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rq = -k * qs + g * ps - s0;
+            let m = if first && stage > 0 { 0.0 } else { beta * qs };
+            let (mut uu, mut pp) = (un, pn);
+            for _ in 0..mk {
+                uu += tau * (-w * pp + m);
+                pp = (pp + tau * (w * uu - (1.0 - th) * c * pp)) / (1.0 + th * tau * c);
+            }
+            us = uu;
+            ps = pp;
+            qs = qn + dk * rq;
+        }
+        u = us;
+        p = ps;
+        q = qs;
+    }
+    (u, p, q)
+}
+
+#[test]
+fn planned_hold_first() {
+    for first in [true, false] {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("split_planned_hold_first_{first}"));
+        let input = planned_hold_first_case(&dir, first);
+        let (pj, got) = run_planned(&input);
+        let body = &pj["schedule"]["split_explicit"];
+        if first {
+            assert_eq!(body["hold_first"], json!(["H.m"]), "{}", pj["schedule"]);
+        }
+        let worst = worst_of(&got, hold_first_scheme(first));
+        let other = hold_first_scheme(!first);
+        let d = worst_of(&got, other);
+        eprintln!(
+            "planned hold_first = {first}: max rel diff {worst:e}; from the other scheme {d:e}"
+        );
+        assert!(worst <= 1e-12, "{first}: {worst:e}");
+        assert!(d > 1e-4, "{first}: {d:e}");
+    }
+}
+
+#[test]
+fn planned_hold_first_refusals() {
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split_planned_hold_first_refusals");
+    let input = planned_hold_first_case(&dir, true);
+    let mut rc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    rc["schedule"]["split_explicit"]["hold_first"] = json!(["Fp.pt"]);
+    std::fs::write(&input, serde_json::to_vec(&rc).unwrap()).unwrap();
+    let Err(e) = plan(&input, &Options::default(), &AstDiffBands) else {
+        panic!("a hold_first entry that hold does not name is refused");
+    };
+    let err = e.to_string();
+    assert!(
+        err.contains("split_explicit_invalid")
+            && err.contains("/split_explicit/hold_first/0")
+            && err.contains("which hold does not name"),
+        "{err}"
+    );
+}
