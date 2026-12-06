@@ -753,6 +753,21 @@ impl Program {
         #[allow(unused_imports)]
         use without_cell_program::RhsProgramExt as _;
 
+        // EarthSciAST's gather and scatter store only one stride per cell
+        // set. A repeated axis would address the wrong element.
+        let layout = self.prog.layout();
+        if layout.u.iter().chain(&layout.aux).any(|block| {
+            sets.iter().any(|set| {
+                block
+                    .sets
+                    .iter()
+                    .filter(|axis| *axis == set)
+                    .nth(1)
+                    .is_some()
+            })
+        }) {
+            return None;
+        }
         let compiled = Arc::new(self.prog.cell_program(sets, capacity).ok()?);
         Some(CellProgram(Box::new(move || {
             let program = Arc::clone(&compiled);

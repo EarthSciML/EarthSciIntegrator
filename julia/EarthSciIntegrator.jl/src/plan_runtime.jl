@@ -293,17 +293,17 @@ end
 """
     evaluate(f, d, u, p, t)
 
-Evaluate document `d` at the canonical state `u` (every other slot, band
-fields included, zero) and the model parameters `p`, with the forcing set
-`fs` (the program's default set when `nothing`, for a document that reads no
-data), then call `f(du)` on the program's output in its own slot order, and
-return what `f` returns.
+Evaluate document `d` at the canonical state `u`, the held inputs and any
+switching shifts. Other state slots are zero. Use the model parameters `p`
+and the forcing set `fs` (the program's default set when `nothing`), then
+call `f(du)` on the program's output in its own slot order and return what
+`f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
     _check_f64(u, p)
-    # A group of a subcycle (D196) evaluates a plain document only at its
+    # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
-    gc = d.held === nothing ? group_cell_program(d.prog) : nothing
+    gc = at_cells ? group_cell_program(d.prog) : nothing
     w = _acquire(d)
     try
         U, P = w.U, w.P
@@ -323,6 +323,9 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
             for (sl, v) in zip(slots, vals)
                 isempty(sl) || (U[sl] .= v)
             end
+        end
+        for (slot, at, n) in shifts, c in 0:(n - 1)
+            U[slot + c] = get(p, at + c, 0.0)
         end
         set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
         if gc === nothing
@@ -521,7 +524,8 @@ site, its first plan-wide slot, the slot of its function `g_K`'s first cell
 in the switching document `g`, and its cells; the number of the plan's
 parameters (`p` longer than that carries shifts); the right-hand-side,
 Jacobian and time-derivative documents with their comparisons shifted, where
-they have any; and the forcing sets each last evaluated with.
+they have any; and the forcing sets each last evaluated with. The blocks of
+`g` for the sites are kept in site order for group-local evaluation.
 """
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
@@ -535,6 +539,13 @@ struct SwitchingDocs
     rhs_fs::EpochSetRef
     jac_fs::EpochSetRef
     time_fs::EpochSetRef
+    blocks::Vector{EarthSciAST.TileBlock}
+end
+
+function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs)
+    by_base = Dict(b.base => b for b in EarthSciAST.tile_layout(g.prog).u)
+    blocks = EarthSciAST.TileBlock[by_base[gs] for (_, gs, _) in sites]
+    return SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks)
 end
 
 _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
@@ -554,24 +565,8 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
         if sd !== nothing
             d = sd.d
             fs = _doc_forcing(op, d, getfield(sw, Symbol(kind, :_fs)), t)
-            _check_f64(u, p)
-            w = _acquire(d)
-            try
-                U, P = w.U, w.P
-                fill!(U, 0.0)
-                @inbounds for i in eachindex(d.perm)
-                    U[d.perm[i]] = u[i]
-                end
-                @inbounds for j in eachindex(d.pidx)
-                    P[j] = p[d.pidx[j]]
-                end
-                for (slot, at, n) in sd.shifts, c in 0:(n - 1)
-                    U[slot + c] = at + c <= length(p) ? p[at + c] : 0.0
-                end
-                EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
-                return f(w.du[sd.remap])
-            finally
-                _release(d, w)
+            return evaluate(d, u, p, t, fs, sd.shifts) do du
+                f(du[sd.remap])
             end
         end
     end
@@ -579,15 +574,57 @@ function evaluate_kind(f, op, kind::Symbol, u, p, t)
     return evaluate(f, d, u, p, t, _doc_forcing(op, d, ref, t))
 end
 
-switches(op::PlannedOperator) = op.sw === nothing ? Int[] : Int[k for (slot, _, n) in op.sw.sites for k in slot:(slot + n - 1)]
+"""Restrict the monitored sites when the shifted documents can use just the group's shifts."""
+function switching_cells(sw::SwitchingDocs)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    group_cell_program(sw.g.prog) === nothing && return nothing
+    all(sd -> sd === nothing || group_cell_program(sd.d.prog) !== nothing, (sw.rhs, sw.jac, sw.time)) || return nothing
+    return gc
+end
+
+"""Visit the plan and program slots of the surfaces written by this evaluation of `g`."""
+function foreach_switching_point(f, sw::SwitchingDocs, gc)
+    if gc === nothing
+        for (slot, gs, n) in sw.sites, c in 0:(n - 1)
+            f(slot + c, gs + c)
+        end
+        return nothing
+    end
+    # The other cells of a cell program's output are unspecified.
+    sets = gc.programs.sets
+    for ((slot, gs, _), block) in zip(sw.sites, sw.blocks)
+        for cell in eachcol(gc.cells)
+            ranges = map(block.sets, block.storage) do set, storage
+                i = findfirst(==(set), sets)
+                i === nothing && return storage
+                coord = Int(cell[i])
+                return coord in storage ? (coord:coord) : (1:0)
+            end
+            for coords in Iterators.product(ranges...)
+                offset = sum((c - first(r)) * stride for (c, r, stride) in zip(coords, block.storage, block.strides); init = 0)
+                f(slot + offset, gs + offset)
+            end
+        end
+    end
+    return nothing
+end
+
+function switches(op::PlannedOperator)
+    slots = Int[]
+    op.sw === nothing && return slots
+    foreach_switching_point((slot, _) -> push!(slots, slot), op.sw, switching_cells(op.sw))
+    return slots
+end
 switch_zero_sides(op::PlannedOperator) = op.sw === nothing ? Pair{Int, Int8}[] :
     Pair{Int, Int8}[k => z for ((slot, _, n), z) in zip(op.sw.sites, op.sw.zero) for k in slot:(slot + n - 1)]
 function switching!(op::PlannedOperator, out, u, p, t)
     sw = op.sw
     sw === nothing && return out
-    return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t)) do du
-        for (slot, gs, n) in sw.sites, c in 0:(n - 1)
-            out[slot + c] = du[gs + c]
+    gc = switching_cells(sw)
+    return evaluate(sw.g, u, p, t, _doc_forcing(op, sw.g, sw.g_fs, t); at_cells = gc !== nothing) do du
+        foreach_switching_point(sw, gc) do slot, gs
+            out[slot] = du[gs]
         end
         out
     end
