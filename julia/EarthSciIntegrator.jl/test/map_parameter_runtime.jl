@@ -34,3 +34,19 @@ using Test
     MP.forward!(run)
     @test run.outputs[end][2] == u1
 end
+
+@testset "chained parameters feed select and map operators" begin
+    MP = EarthSciIntegrator
+    input = joinpath(REPO, "tests", "conformance", "run-configs", "valid", "chained-parameters.run.json")
+    mktempdir() do out
+        MP.write_plan(MP.plan(input), out)
+        run, pp = MP.build_plan_run(out)
+        MP.forward!(run)
+        @test run.retcode == "Success"
+        time, values = run.outputs[end]
+        @test time == 2.0
+        # Leaf.y advances by Init.a each step. The map then stores Init.a + Leaf.y.
+        @test values[pp.layout.offset["Leaf.y"] + 1] == 12.0
+        @test values[pp.layout.offset["Host.x"] + 1] == 18.0
+    end
+end

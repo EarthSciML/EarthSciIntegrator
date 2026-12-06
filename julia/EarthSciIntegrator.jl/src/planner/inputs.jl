@@ -72,6 +72,56 @@ end
 
 _load_error_message(e) = sprint(showerror, e)
 
+_is_parameter_map(e) = e isa EarthSciAST.CouplingVariableMap && e.transform == "param_to_var" && e.factor === nothing
+
+"""
+Resolve chained parameter maps before flattening. EarthSciAST 0.18 applies
+maps in written order, so a later edge can introduce a read of a parameter
+an earlier edge already removed. Keep the edge positions for provenance.
+"""
+function resolve_parameter_chains(file::EarthSciAST.EsmFile)
+    entries = EarthSciAST.expand_coupling_imports(file)
+    sources = Set{String}(e.from for e in entries if _is_parameter_map(e))
+    any(e -> _is_parameter_map(e) && e.to in sources, entries) || return file
+    decls = EarthSciAST._scoped_index(file)
+    direct = Dict{String, String}()
+    for e in entries
+        _is_parameter_map(e) || continue
+        d = EarthSciAST._resolve_declaration(decls, "", e.to)
+        d === nothing && continue
+        (d.kind === :parameter || (d.kind === :variable && d.decl.type == EarthSciAST.ParameterVariable)) || continue
+        get!(direct, e.to, e.from)
+    end
+    resolved = Dict{String, String}()
+    for target in sort!(collect(keys(direct)))
+        path = Set{String}()
+        source = target
+        while haskey(direct, source)
+            if haskey(resolved, source)
+                source = resolved[source]
+                break
+            end
+            source in path && refuse(
+                "model_flatten_failed", "/model", "cyclic param_to_var chain through $source has no surviving source"
+            )
+            push!(path, source)
+            source = direct[source]
+        end
+        for name in path
+            resolved[name] = source
+        end
+    end
+    normalized = entries
+    for (i, e) in enumerate(entries)
+        _is_parameter_map(e) && haskey(direct, e.to) || continue
+        from = get(resolved, e.from, e.from)
+        from == e.from && continue
+        normalized === entries && (normalized = copy(entries))
+        normalized[i] = EarthSciAST.CouplingVariableMap(from, e.to, e.transform; description = e.description, lifting = e.lifting)
+    end
+    return normalized === entries ? file : EarthSciAST.reconstruct(file; coupling = normalized)
+end
+
 """
     read_inputs(config_path) -> PlanInputs
 
@@ -141,7 +191,7 @@ function read_inputs(config_path::AbstractString)
     # expanded: they resolve against the merged registry `flatten` carries
     # (operator_refs.jl).
     flat = try
-        EarthSciAST.flatten(file)
+        EarthSciAST.flatten(resolve_parameter_chains(file))
     catch e
         e isa PlannerRefusal && rethrow()
         refuse("model_flatten_failed", "/model", "EarthSciAST refused to flatten $model: " * _load_error_message(e))

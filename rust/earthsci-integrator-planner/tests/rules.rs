@@ -41,6 +41,75 @@ fn refused(case: &str, model: Option<&Value>, rc: Value) -> (&'static str, Strin
     }
 }
 
+#[test]
+fn chained_parameter_maps_are_order_independent() {
+    let mut model: Value = serde_json::from_slice(
+        &std::fs::read(conformance().join("toys/chained_parameters.esm")).unwrap(),
+    )
+    .unwrap();
+    let mut config: Value = serde_json::from_slice(
+        &std::fs::read(conformance().join("run-configs/valid/chained-parameters.run.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    config["model"] = json!("model.esm");
+    let forward = run("chained_parameters", Some(&model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+    model["coupling"].as_array_mut().unwrap().reverse();
+    let reverse = run("chained_parameters_reverse", Some(&model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+
+    let library = json!({
+        "esm": "2.6.0",
+        "metadata": { "name": "chained_parameter_map" },
+        "coupling_roles": { "Host": {}, "Leaf": {} },
+        "coupling": [model["coupling"][0]],
+    });
+    let imported_case = "chained_parameters_imported";
+    std::fs::write(
+        dir(imported_case).join("chain.esm"),
+        serde_json::to_vec(&library).unwrap(),
+    )
+    .unwrap();
+    let mut imported_model = model.clone();
+    imported_model["coupling"].as_array_mut().unwrap().reverse();
+    imported_model["coupling"][1] = json!({
+        "type": "coupling_import",
+        "ref": "./chain.esm",
+        "bind": { "Host": "Host", "Leaf": "Leaf" },
+    });
+    let imported = run(imported_case, Some(&imported_model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+
+    for path in ["derived/leaf.rhs.esm", "derived/map.map.esm"] {
+        assert_eq!(forward[path], reverse[path], "{path}");
+        assert_eq!(forward[path], imported[path], "{path}");
+        let doc: Value = serde_json::from_slice(&forward[path]).unwrap();
+        earthsci_ast::esm_problem(
+            &doc,
+            (0.0, 2.0),
+            earthsci_ast::ProblemOptions {
+                compiler: Some(earthsci_ast::Compiler::Interpreter),
+                program_build: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+
+    model["coupling"][1]["from"] = json!("Leaf.p");
+    assert_eq!(
+        refused("chained_parameters_cycle", Some(&model), config),
+        (codes::MODEL_FLATTEN_FAILED, "/model".to_string())
+    );
+}
+
 fn robertson() -> String {
     conformance()
         .join("toys/robertson.esm")

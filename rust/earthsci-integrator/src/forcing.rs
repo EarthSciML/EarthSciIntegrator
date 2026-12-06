@@ -457,6 +457,12 @@ impl ModelData {
     pub fn load(path: &Path) -> Result<ModelData, String> {
         let file = earthsci_ast::load_path(path)
             .map_err(|e| format!("EarthSciAST load of {}: {e}", path.display()))?;
+        let file = match earthsci_integrator_planner::model::resolve_parameter_chains(&file)
+            .map_err(|e| e.to_string())?
+        {
+            std::borrow::Cow::Borrowed(_) => file,
+            std::borrow::Cow::Owned(normalized) => normalized,
+        };
         let doc = serde_json::to_value(&file)
             .map_err(|e| format!("serializing the loaded model: {e}"))?;
         let origin = earthsci_ast::time_origin(&file)

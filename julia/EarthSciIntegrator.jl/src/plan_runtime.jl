@@ -1273,7 +1273,7 @@ function plan_problem(
         isfile(mpath) || throw(ConfigError("the plan's model $(plan["inputs"]["model"]["path"]) is not at $mpath; pass its path as `model`"))
         bytes2hex(sha256(read(mpath))) == plan["inputs"]["model"]["sha256"] ||
             throw(ConfigError("the model at $mpath does not match the plan's hash (the plan is stale)"))
-        mfile = EarthSciAST.load_path(mpath)
+        mfile = resolve_parameter_chains(EarthSciAST.load_path(mpath))
         mflat = EarthSciAST.flatten(mfile)
         operator_readers = Set{String}(x for n in names for x in get(plan["operators"][n], "forcing", Any[]))
         readers = copy(operator_readers)

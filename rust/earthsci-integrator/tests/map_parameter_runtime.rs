@@ -56,3 +56,23 @@ fn lagged_parameter_follows_the_map() {
     let rep = spec.replay(&spec.u0(), &p0, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
 }
+
+#[test]
+fn chained_parameters_feed_select_and_map_operators() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/run-configs/valid/chained-parameters.run.json");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chained_parameters_runtime");
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(&fx, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+    let dofs = lp.state_dofs.clone();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let (time, values) = run.outputs.last().unwrap();
+    assert_eq!(*time, 2.0);
+    // Leaf.y advances by Init.a each step. The map then stores Init.a + Leaf.y.
+    assert_eq!(values[dofs["Leaf.y"][0]], 12.0);
+    assert_eq!(values[dofs["Host.x"][0]], 18.0);
+}

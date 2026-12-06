@@ -8,10 +8,12 @@ use crate::error::{codes, refuse, PlanError, Result};
 use crate::operator_refs::OperatorRefs;
 use crate::runconfig::RunConfig;
 use earthsci_ast::{
-    CouplingEntry, EsmFile, Expr, ExpressionNode, FlattenedSystem, VariableMapTransform,
+    CouplingEntry, EsmFile, Expr, ExpressionNode, FlattenedSystem, HasSubsystems,
+    VariableMapTransform, VariableType,
 };
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -502,6 +504,104 @@ pub fn file_reference(doc: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn declared_parameter(file: &EsmFile, name: &str) -> bool {
+    let path: Vec<_> = name.split('.').collect();
+    let Some((variable, [root, subsystems @ ..])) = path.split_last() else {
+        return false;
+    };
+    if let Some(model) = file.models.as_ref().and_then(|m| m.get(*root)) {
+        return model
+            .inline_subsystem_at(subsystems)
+            .and_then(|m| m.variables.get(*variable))
+            .is_some_and(|v| v.var_type == VariableType::Parameter);
+    }
+    file.reaction_systems
+        .as_ref()
+        .and_then(|systems| systems.get(*root))
+        .and_then(|system| system.inline_subsystem_at(subsystems))
+        .is_some_and(|system| system.parameters.contains_key(*variable))
+}
+
+fn parameter_map(entry: &CouplingEntry) -> Option<(&str, &str)> {
+    match entry {
+        CouplingEntry::VariableMap {
+            from,
+            to,
+            transform: VariableMapTransform::Named(kind),
+            factor: None,
+            ..
+        } if kind == "param_to_var" => Some((from, to)),
+        _ => None,
+    }
+}
+
+/// EarthSciAST 0.18 applies named maps in written order. A later edge can
+/// introduce a read of a parameter that an earlier edge has already removed.
+/// Use the surviving source before flattening, including for imported edges
+/// and the shape of a data-fed source. Keep edge positions for term provenance.
+pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
+    let Some(authored) = &file.coupling else {
+        return Ok(Cow::Borrowed(file));
+    };
+    let expanded = if authored
+        .iter()
+        .any(|edge| matches!(edge, CouplingEntry::CouplingImport { .. }))
+    {
+        earthsci_ast::expand_coupling_imports(file, &Default::default())
+            .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?
+    } else {
+        None
+    };
+    let entries = expanded.as_ref().unwrap_or(authored);
+    let mut direct = BTreeMap::new();
+    for (from, to) in entries.iter().filter_map(parameter_map) {
+        if declared_parameter(file, to) {
+            direct.entry(to).or_insert(from);
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for &target in direct.keys() {
+        let mut path = BTreeSet::new();
+        let mut source = target;
+        while let Some(&from) = direct.get(source) {
+            if let Some(&known) = resolved.get(source) {
+                source = known;
+                break;
+            }
+            if !path.insert(source) {
+                return Err(refuse(
+                    codes::MODEL_FLATTEN_FAILED,
+                    "/model",
+                    format!("cyclic param_to_var chain through {source} has no surviving source"),
+                ));
+            }
+            source = from;
+        }
+        resolved.extend(path.into_iter().map(|name| (name, source)));
+    }
+    let changes: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let (from, to) = parameter_map(entry)?;
+            let &source = resolved.get(from)?;
+            (direct.contains_key(to) && source != from).then(|| (index, source.to_string()))
+        })
+        .collect();
+    if changes.is_empty() {
+        return Ok(Cow::Borrowed(file));
+    }
+    let mut entries = expanded.unwrap_or_else(|| authored.clone());
+    for (index, source) in changes {
+        if let CouplingEntry::VariableMap { from, .. } = &mut entries[index] {
+            *from = source;
+        }
+    }
+    let mut normalized = file.clone();
+    normalized.coupling = Some(entries);
+    Ok(Cow::Owned(normalized))
+}
+
 /// Steps 3–6 once the model's bytes are read: loaded from `path` (`text`
 /// `None`), or from `text`, as EarthSciAST loads the file at `path`.
 fn read_loaded(
@@ -564,7 +664,7 @@ fn read_loaded(
     // removed op). Operator references are kept, never expanded: they
     // resolve against the merged registry `flatten` carries
     // (operator_refs.rs).
-    let flat = earthsci_ast::flatten(&file)
+    let flat = earthsci_ast::flatten(&resolve_parameter_chains(&file)?)
         .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
     let operators = OperatorRefs::new(&flat.template_registry);
 
