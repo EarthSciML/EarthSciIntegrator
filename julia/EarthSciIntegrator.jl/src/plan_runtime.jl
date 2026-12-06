@@ -301,6 +301,9 @@ return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
     _check_f64(u, p)
+    # A group of a subcycle (D196) evaluates a plain document only at its
+    # cells (spec/methods.md §18.5), when the document has a cell program.
+    gc = d.held === nothing ? group_cell_program(d.prog) : nothing
     w = _acquire(d)
     try
         U, P = w.U, w.P
@@ -321,7 +324,12 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
                 isempty(sl) || (U[sl] .= v)
             end
         end
-        EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p))
+        set = with_array_inputs(d.array_inputs, fs === nothing ? w.fs : fs, p)
+        if gc === nothing
+            EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
+        else
+            group_cells_rhs!(gc, w.du, U, w.aux, P, Float64(t), set)
+        end
         return f(w.du)
     finally
         _release(d, w)
@@ -344,12 +352,13 @@ mutable struct BandCache
     t::Float64
     fkey::NTuple{2, Int}
     held::Union{Nothing, Vector{Vector{Float64}}}
+    group::Any
     u::Vector{Float64}
     p::Vector{Float64}
     vals::Vector{Float64}
     const lock::ReentrantLock
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, Float64[], Float64[], Float64[], ReentrantLock())
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], Float64[], ReentrantLock())
 
 # A derivative can first be requested by several callers, including replay.
 # Publish only after a successful build; release the captured source afterwards.
@@ -656,8 +665,10 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
     held = op.held === nothing ? nothing : current_held(op.held)
+    group = get(task_local_storage(), :esi_group_cells, nothing)
     hit, res = lock(c.lock) do
-        c.valid && c.t === tt && c.fkey == fkey && c.held === held && bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
+        c.valid && c.t === tt && c.fkey == fkey && c.held === held && c.group === group &&
+            bitwise_same(c.u, u) && bitwise_same(c.p, p) ? (true, f(c.vals)) : (false, nothing)
     end
     hit && return res
     vals = evaluate_kind(op, :jac, u, p, tt) do du
@@ -666,7 +677,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     lock(c.lock) do
         resize!(c.u, length(u)) .= u
         resize!(c.p, length(p)) .= p
-        c.t, c.fkey, c.held, c.vals, c.valid = tt, fkey, held, vals, true
+        c.t, c.fkey, c.held, c.group, c.vals, c.valid = tt, fkey, held, group, vals, true
     end
     return f(vals)
 end
@@ -752,13 +763,15 @@ end
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
 function with_full_state(f, o::LeafOperator, x)
     _check_f64(x, o.background)
-    borrowed = lock(() -> isempty(o.pool) ? nothing : pop!(o.pool), o.lock)
+    group = get(task_local_storage(), :esi_group_cells, nothing)
+    pool, lk = group === nothing ? (o.pool, o.lock) : (group.programs.state_buffers, group.programs.lock)
+    borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
         place!(copyto!(full, o.background), o.leaf.dofs, x)
         return f(full)
     finally
-        lock(() -> push!(o.pool, full), o.lock)
+        lock(() -> push!(pool, full), lk)
     end
 end
 
@@ -859,9 +872,11 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     leaf = leaf_state(ops, prob.N, id)
     loc = leaf.loc
     L = first(ops).layout
-    vars = [x for x in sort!(collect(keys(L.offset))) if loc[L.offset[x] + 1] > 0]
+    # A leaf restricted to a group of a subcycle (D196) holds some elements
+    # of its variables: a variable is the leaf's when any of its DOFs is.
+    vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, _var_dofs(L, x))]
     st = if all(o -> o.blockable, ops)
-        block_structure(L, vars)
+        block_structure(L, vars, loc)
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
@@ -872,9 +887,10 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         )
         st = cb
     end
-    bg = copy(prob.u0)
+    bg = prob.u0
     bound = map(ops) do o
-        project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0]
+        # A restricted operator's points in another group's rows are dropped.
+        project() = NTuple{3, Int}[(k, loc[r], loc[c]) for (k, (_, r, c)) in enumerate(o.points) if loc[c] > 0 && loc[r] > 0]
         pts = o.points isa DeferredPoints ? DeferredPoints{3}(project) : project()
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
@@ -917,7 +933,9 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
     for x in vars
         o0, ext = L.offset[x], L.extents[x]
         r = (o0 + 1):(o0 + prod(ext; init = 1))
-        all(d -> loc[d] > 0, r) || return why
+        # A leaf restricted to a group (D196) holds some of a variable's
+        # elements; each is put in its cell's block.
+        any(d -> loc[d] > 0, r) || return why
         sh = shapes[x]
         at = Int[]
         for a in axes
@@ -929,6 +947,7 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
         cext === nothing && (cext = e)
         cext == e || return why
         for (f, c) in enumerate(cells(ext))
+            loc[o0 + f] > 0 || continue
             cell[loc[o0 + f]] = 1 + sum((c[at[i]] - 1) * prod(ext[at[1:(i - 1)]]; init = 1) for i in eachindex(at); init = 0)
         end
     end
@@ -1438,6 +1457,7 @@ function plan_problem(
     # §6.8 (D132): the map operators and the limits.
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
+    grouped_limits = grouped_limit_names(plan["schedule"])
     for ((n, kind), d) in observed
         kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
@@ -1461,7 +1481,8 @@ function plan_problem(
             feeds && F === nothing && throw(ConfigError("map operator '$n' reads forcing absent from the plan"))
             maps[n] = PlannedMap(n, ev, tdofs, ptargets, feeds ? F : nothing, EpochSetRef())
         else
-            length(ev.fdofs) == 1 && length(only(ev.fdofs)) == 1 ||
+            # A grouped subcycle's array limit (D196) holds a value per group.
+            length(ev.fdofs) == 1 && (length(only(ev.fdofs)) == 1 || n in grouped_limits) ||
                 throw(ConfigError("step limit '$n': derived/$n.limit.esm must evaluate one scalar observed"))
             if feeds
                 F === nothing && throw(ConfigError("step limit '$n' reads forcing absent from the plan"))
@@ -1905,6 +1926,25 @@ function block_structure(L::DofLayout, vars)
     exts = [L.extents[x] for x in vars]
     all(==(first(exts)), exts) || return DenseStructure()
     return BlockDiagonalStructure(prod(first(exts); init = 1), length(vars))
+end
+
+"""The DOFs of variable `x` of layout `L`, column-major."""
+_var_dofs(L::DofLayout, x) = (L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))
+
+"""
+[`block_structure`](@ref) of a leaf whose state is `loc` (each DOF's leaf
+index, 0 outside it): over whole variables as there, and over a group's
+elements of them (D196) when every variable has the same extents and holds
+the same elements, `ncells` their number.
+"""
+function block_structure(L::DofLayout, vars, loc)
+    all(x -> all(d -> loc[d] > 0, _var_dofs(L, x)), vars) && return block_structure(L, vars)
+    isempty(vars) && return DenseStructure()
+    exts = [L.extents[x] for x in vars]
+    all(==(first(exts)), exts) || return DenseStructure()
+    held = [findall(d -> loc[d] > 0, _var_dofs(L, x)) for x in vars]
+    all(==(first(held)), held) || return DenseStructure()
+    return BlockDiagonalStructure(length(first(held)), length(vars))
 end
 
 """

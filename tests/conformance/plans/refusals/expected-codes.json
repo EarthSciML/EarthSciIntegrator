@@ -251,9 +251,41 @@
     "code": "name_wrong_kind",
     "at": "/step/limits/0"
   },
+  "subcycle-after-map-bind-dt": {
+    "code": "step_after_invalid",
+    "at": "/schedule/after"
+  },
   "subcycle-after-not-solve": {
     "code": "step_after_invalid",
     "at": "/schedule/after"
+  },
+  "subcycle-group-coupled": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/subcycle/sequence/2"
+  },
+  "subcycle-group-coupled-freeze": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/subcycle/sequence/2"
+  },
+  "subcycle-group-coupled-limit": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/limits/0"
+  },
+  "subcycle-group-node": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/subcycle/sequence/1"
+  },
+  "subcycle-group-twice": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/group/1"
+  },
+  "subcycle-group-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/sequence/0/group/0"
+  },
+  "subcycle-tolerance-no-leaf": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/tolerance"
   },
   "term-selected-twice": {
     "code": "term_selected_twice",
@@ -306,6 +338,10 @@
   "unsupported-solve-pairing": {
     "code": "unsupported_solve_pairing",
     "at": "/schedule"
+  },
+  "unsupported-subcycle-adjoint": {
+    "code": "unsupported_subcycle_adjoint",
+    "at": "/schedule/sequence/0/group"
   },
   "validation-band-nonfinite": {
     "code": "validation_band_model_failed",

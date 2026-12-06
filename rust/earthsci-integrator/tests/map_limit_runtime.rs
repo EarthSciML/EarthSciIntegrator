@@ -408,6 +408,50 @@ fn subcycle_expression_limit_after_solve() {
     }
 }
 
+/// A map node among a subcycle's leading nodes (D196) on toy_subcycle_limit:
+/// each substep solves z, the map sets x to k = z + 0.01, and the limit
+/// xlim = 0.1/x, its minimum over the cells, is formed on the state the map
+/// leaves, so every substep but the last is 0.1/1.01 (the cell with z = 1);
+/// formed before the map it would read the decayed x instead.
+#[test]
+fn subcycle_limit_after_map() {
+    let z: [f64; 3] = [0.2367329038645632, 0.6823278038280195, 1.0];
+    let (run, spec) = run_fixture("toy_subcycle_limit", "after_map");
+    let l = 0.1 / (1.0 + 0.01);
+    let (mut a, mut dts) = (0.0f64, Vec::new());
+    while a != 1.0 {
+        let h = if l <= 1.0 - a { l } else { 1.0 - a };
+        let (h, isstop) = stop_rule(a, h, 1.0);
+        let b = if isstop { 1.0 } else { a + h };
+        dts.push(b - a);
+        a = b;
+    }
+    let mut leaf = Vec::new();
+    let mut map = Vec::new();
+    for r in &run.tape.records {
+        match r {
+            TapeRecord::Leaf { dt, .. } => leaf.push(*dt),
+            TapeRecord::Map { dt, .. } => map.push(*dt),
+            TapeRecord::Subcycle { n, .. } => assert_eq!(*n, dts.len()),
+            _ => {}
+        }
+    }
+    assert_eq!(leaf.len(), dts.len(), "{leaf:?}");
+    for (k, (got, want)) in leaf.iter().zip(&dts).enumerate() {
+        assert!((got - want).abs() < 1e-12, "substep {k}: {got} {want}");
+    }
+    // The map's records carry the substep it leads.
+    assert_eq!(map, leaf);
+    let x = &run.outputs.last().unwrap().1;
+    let h = *dts.last().unwrap();
+    for (i, zi) in z.iter().enumerate() {
+        let want = (zi + 0.01) * (1.0 - h * zi);
+        assert!((x[i] - want).abs() < 1e-12, "cell {i}: {} {want}", x[i]);
+    }
+    let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
 /// A leaf's `freeze` (D189) on toy_freeze_relax (spec/toy-problems.md §1.15):
 /// with the effective Henry's constant frozen, each linearized BackwardEuler
 /// step is backward Euler of the linear relaxation with heff at the step's

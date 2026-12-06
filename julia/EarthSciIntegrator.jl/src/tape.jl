@@ -51,13 +51,15 @@ struct MapRecord <: TapeRecord
     mask::Vector{Bool}
 end
 
-"""A `subcycle` invocation and its number of substeps."""
+"""A `subcycle` invocation and its number of substeps; with `group` or `tolerance` (D196), each group's, in group order (`groups`, empty otherwise)."""
 struct SubcycleRecord <: TapeRecord
     path::String
     t::Float64
     dt::Float64
     n::Int
+    groups::Vector{Int}
 end
+SubcycleRecord(path, t, dt, n) = SubcycleRecord(path, t, dt, n, Int[])
 
 """A macro step: its start, size, and the reason for the size (spec/run-config.md §5)."""
 struct MacroRecord <: TapeRecord
@@ -133,7 +135,8 @@ _jline(io::IO, r::MapRecord) = print(
 )
 _jline(io::IO, r::SubcycleRecord) = print(
     io, "{\"path\": ", _jstr(r.path), ", \"node\": \"subcycle\", \"t\": ",
-    _jnum(r.t), ", \"dt\": ", _jnum(r.dt), ", \"n\": ", r.n, "}"
+    _jnum(r.t), ", \"dt\": ", _jnum(r.dt), ", \"n\": ", r.n,
+    isempty(r.groups) ? "" : ", \"groups\": [" * join(r.groups, ", ") * "]", "}"
 )
 _jline(io::IO, r::MacroRecord) = print(
     io, "{\"path\": ", _jstr(r.path), ", \"node\": \"macro\", \"t\": ", _jnum(r.t),
@@ -182,7 +185,7 @@ function read_tape(io::IO)
         elseif node == "map"
             push!(tape, MapRecord(d["path"], _f(d["t"]), _f(d["dt"]), Bool.(d["mask"])))
         elseif node == "subcycle"
-            push!(tape, SubcycleRecord(d["path"], _f(d["t"]), _f(d["dt"]), Int(d["n"])))
+            push!(tape, SubcycleRecord(d["path"], _f(d["t"]), _f(d["dt"]), Int(d["n"]), Int.(get(d, "groups", Int[]))))
         elseif node == "macro"
             push!(tape, MacroRecord(d["path"], _f(d["t"]), _f(d["dt"]), d["reason"]))
         elseif node == "solve"

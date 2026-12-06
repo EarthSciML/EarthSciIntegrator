@@ -23,6 +23,7 @@
 //! - [`numeric`]: DOF order, sampled states, document evaluation and band
 //!   Jacobians (§5.5.1, §8).
 //! - [`validation`]: the Gershgorin bound (§5.4) and pass 8's checks (§8).
+//! - [`groups`]: subcycles with `group` or `tolerance` (§7.1, D196).
 //! - [`plan`]: the pipeline and the plan directory.
 //! - Native builds expose the plan cache (§11) through `plan_into`.
 //! - [`jcs`]: RFC 8785 canonical JSON (§2.1).
@@ -34,6 +35,7 @@ pub mod axes;
 mod cache;
 pub mod derived;
 pub mod error;
+pub mod groups;
 pub mod held;
 pub mod jcs;
 pub mod locality;

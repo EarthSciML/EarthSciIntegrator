@@ -124,10 +124,16 @@ function after_count(seq, id::String, what::String = "step.after")
     j = findfirst(c -> c.id == id, seq.children)
     j === nothing && throw(ConfigError("$what: $id is not a child of the sequence"))
     for c in seq.children[1:j]
-        c isa SolveNode || throw(ConfigError("$what: child $(c.id) of the sequence, at or before $id, is not a solve node"))
+        # A leading node: a solve, or a map that binds no step size (D196).
+        (c isa SolveNode || (c isa MapNode && isempty(c.bindings))) ||
+            throw(ConfigError("$what: child $(c.id) of the sequence, at or before $id, is not a solve node or a map node without bind_dt"))
     end
     return j
 end
+
+"""A leading node's record (a solve's or a map's) with the step's Δ `dt`, which is known only after it ran (D182, D196); another record as it is."""
+stamp_dt(r::TapeRecord, dt) = r
+stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask)
 
 """The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
 function limit_spec(list, prob::ToyProblem, what)
@@ -158,6 +164,24 @@ step that is not a stop and does not advance `t` (`t + h == t`), is
 `DtLessThanMin` (spec/methods.md §12).
 """
 function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float64, tail::String)
+    best, src = limit_value(prob, L, u, p, t; tail)
+    h, reason = best <= τ - t ? (best, src) : (τ - t, tail)
+    h, isstop = stop_rule(t, h, τ)
+    # A step too small to move the clock at `t` would never advance it.
+    !isstop && t + h == t &&
+        throw(RunFailure("DtLessThanMin", "step limit $reason gives h = $h, which does not advance t = $t"))
+    return h, reason, isstop
+end
+
+"""
+    limit_value(prob, L, u, p, t; tail = "") -> (value, reason)
+
+The smallest limit of `L` at `(u, p, t)` (entries in written order, `<`),
+floored at the resolution, and the entry that gave it (its name, or
+`"max"`); `(Inf, tail)` with no entries. A NaN limit is `DtNaN`, a
+non-positive one `DtLessThanMin`.
+"""
+function limit_value(prob::ToyProblem, L::LimitSpec, u, p, t::Float64; tail::String = "")
     best, src = Inf, tail
     uf, pf = map(_f64, u), map(_f64, p)
     for e in L.entries
@@ -168,16 +192,11 @@ function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float6
             best, src = v, s
         end
     end
-    if L.resolution !== nothing
+    if L.resolution !== nothing && isfinite(best)
         r = L.resolution
         best = max(r, r * floor(best / r))
     end
-    h, reason = best <= τ - t ? (best, src) : (τ - t, tail)
-    h, isstop = stop_rule(t, h, τ)
-    # A step too small to move the clock at `t` would never advance it.
-    !isstop && t + h == t &&
-        throw(RunFailure("DtLessThanMin", "step limit $reason gives h = $h, which does not advance t = $t"))
-    return h, reason, isstop
+    return best, src
 end
 
 const _TOP_KEYS = Set(
@@ -250,6 +269,11 @@ function build_run(
     for n in nodes
         # A subcycle's own resolution, or none, else step.resolution (D142).
         n isa AdaptiveSubcycleNode && (n.limits.resolution = n.resolution === nothing ? res : n.resolution === :none ? nothing : n.resolution)
+        if n isa GroupedSubcycleNode
+            for L in n.limits
+                L.resolution = n.resolution === nothing ? res : n.resolution === :none ? nothing : n.resolution
+            end
+        end
     end
     limits = nothing
     if haskey(step, "limits")
@@ -854,7 +878,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
                 b = isstop ? tb : a + h
                 for i in (n0 + 1):length(ctx.mode.tape.records)
                     r = ctx.mode.tape.records[i]
-                    r isa SolveRecord && (ctx.mode.tape.records[i] = SolveRecord(r.path, r.t, b - a, r.z, r.iterations, r.recover, r.active))
+                    ctx.mode.tape.records[i] = stamp_dt(r, b - a)
                 end
             else
                 n < recorded.n || throw(ReplayMismatchError("subcycle $path ended early on the tape"))
@@ -867,8 +891,8 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
                     next = invocation_path(ctx.k, s1, get(ctx.occ, s1, 0) + 1)
                     haskey(mode.tape, next) || throw(ReplayMismatchError("the tape has no record $next"))
                     r = mode.tape[next]
-                    (r isa SolveRecord && a < r.t < tb) ||
-                        throw(ReplayMismatchError("the tape record $next is not a solve at the next substep boundary"))
+                    (r isa Union{SolveRecord, MapRecord} && a < r.t < tb) ||
+                        throw(ReplayMismatchError("the tape record $next is not a solve or map at the next substep boundary"))
                     b = r.t
                 end
                 u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, b)
@@ -978,6 +1002,13 @@ function _forward!(run::Run, checkpoints, io, keep_history)
     run.pcur = nothing
     restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
+    for n in allnodes(run.root)
+        n isa GroupedSubcycleNode || continue
+        for (child, controllers) in zip(n.children, n.controllers)
+            empty!(controllers)
+            restore_frozen!(run, Dict(), frozen_operators(run, allnodes(child)))
+        end
+    end
     run.tape = Tape()
     run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
@@ -1034,10 +1065,10 @@ function _forward!(run::Run, checkpoints, io, keep_history)
                     push!(run.reasons, reason)
                 end
                 if lead > 0
-                    # The leading solves' records carry the macro step's Δ.
+                    # The leading nodes' records carry the macro step's Δ.
                     for i in (n0 + 1):length(run.tape.records)
                         r = run.tape.records[i]
-                        run.tape.records[i] = SolveRecord(r.path, r.t, tb - ta, r.z, r.iterations, r.recover, r.active)
+                        run.tape.records[i] = stamp_dt(r, tb - ta)
                     end
                 end
             else

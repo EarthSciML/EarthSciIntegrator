@@ -205,6 +205,9 @@ pub struct Domain {
     pub check_stages: Option<bool>,
 }
 
+/// A subcycle's `group` index sets and the planner's `group_dims` (D196).
+pub type SubcycleGroup = (Vec<String>, BTreeMap<String, Vec<usize>>);
+
 /// A schedule node (§4).
 #[derive(Debug, Clone)]
 pub enum Node {
@@ -227,6 +230,10 @@ pub enum Node {
         /// Under limits, the id of a child of its sequence after whose
         /// leading solves the limits are evaluated (D182).
         after: Option<String>,
+        /// Its `group` index sets and the planner's `group_dims` (D196).
+        group: Option<SubcycleGroup>,
+        /// Its `tolerance` (D196), as resolved.
+        tolerance: Option<Value>,
     },
     /// `every` (spec/run-config.md §4.9), `hold` none.
     Every {
@@ -454,6 +461,12 @@ struct SubNode {
     resolution: Option<Value>,
     #[serde(default)]
     after: Option<String>,
+    #[serde(default)]
+    group: Option<Vec<String>>,
+    #[serde(default)]
+    group_dims: Option<BTreeMap<String, Vec<usize>>>,
+    #[serde(default)]
+    tolerance: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -555,9 +568,17 @@ impl Node {
             }
             "subcycle" => {
                 let s: SubNode = serde_json::from_value(v.clone()).map_err(de)?;
-                if s.n.is_some() == s.limits.is_some() {
+                // D196: tolerance sizes the substeps with or without limits.
+                let adaptive = s.limits.is_some() || s.tolerance.is_some();
+                if s.n.is_some() == adaptive {
                     return Err(Error::Config(
-                        "subcycle needs exactly one of n and limits".into(),
+                        "subcycle needs exactly one of n and limits or tolerance".into(),
+                    ));
+                }
+                if s.group.is_some() != s.group_dims.is_some() {
+                    return Err(Error::Config(
+                        "subcycle group needs the planner's group_dims (spec/plan.md §7.1, D196)"
+                            .into(),
                     ));
                 }
                 if s.after.is_some() && s.limits.is_none() {
@@ -572,6 +593,8 @@ impl Node {
                     limits: s.limits,
                     resolution: s.resolution,
                     after: s.after,
+                    group: s.group.zip(s.group_dims),
+                    tolerance: s.tolerance,
                 })
             }
             "map" => {

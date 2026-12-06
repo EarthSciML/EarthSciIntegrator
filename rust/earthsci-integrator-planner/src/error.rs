@@ -91,6 +91,9 @@ pub mod codes {
     pub const UNSUPPORTED_SOLVE_OPTION: &str = "unsupported_solve_option";
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
     pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
+    pub const UNSUPPORTED_SUBCYCLE_ADJOINT: &str = "unsupported_subcycle_adjoint";
+    pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
+    pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
 
     /// Every code above, for the test that checks them against
     /// spec/planner-errors.json.
@@ -179,6 +182,9 @@ pub mod codes {
         UNSUPPORTED_SOLVE_OPTION,
         UNSUPPORTED_BOUND_REFERENCE,
         UNSUPPORTED_RELAX_ADJOINT,
+        UNSUPPORTED_SUBCYCLE_ADJOINT,
+        SUBCYCLE_GROUP_INVALID,
+        SUBCYCLE_GROUP_COUPLED,
     ];
 }
 

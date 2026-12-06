@@ -1416,13 +1416,13 @@ fn plan_read(
     }
     // §6.8 (D182): each expression limit's document, `D(frozen_1)` its
     // expression (the minimum over its cells for an array one).
-    for (n, e) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
+    for (n, e, group) in schedule::expr_limits(&planned.schedule, &planned.run_config) {
         let mut refs = BTreeSet::new();
-        let _ = schedule::expr_shape(&e, &info, &BTreeSet::new(), &mut refs);
+        let _ = schedule::limit_shape(&e, &info, &mut refs);
         let extra = vec![(
             crate::algebraic::frozen_state(1),
-            json!({"type": "unknown", "default": 0.0}),
-            schedule::expr_limit_rhs(&e, &info),
+            schedule::expr_limit_declaration(&e, &info, &group),
+            schedule::expr_limit_rhs(&e, &info, &group),
         )];
         let doc = derived::frozen_residual_document(&info, &n, &extra, &refs);
         planned.observed_docs.push((
@@ -1432,6 +1432,9 @@ fn plan_read(
             derived::to_bytes(&doc),
         ));
     }
+
+    // D196: the coupling test of each subcycle with `group`, in tree order.
+    check_group_coupling(&planned, &bands)?;
 
     // Pass 8: validation. `rhs_sum` is structural: it builds and evaluates
     // nothing (§8.1, D91).
@@ -1558,6 +1561,163 @@ fn plan_read(
         "warnings": warnings,
     });
     Ok(planned)
+}
+
+/// The coupling test (spec/plan.md §7.1, D196) of each subcycle with
+/// `group`, in tree order: its dependence bands are its child's nodes' in
+/// tree order (a leaf's operators' and then its frozen operators' term
+/// bands from pass 2 on the model as written, `term_bands`; a solve's band
+/// list, then its frozen residual document's structure; a map's map
+/// document's structure), then its limits' documents' structure in
+/// written order.
+fn check_group_coupling(planned: &Planned, term_bands: &[Vec<BandEntry>]) -> Result<()> {
+    use crate::groups::{check_coupling, child_writes, group_sets, Dependence};
+    let info = &planned.model;
+    let frozen_prefix = format!("{}.", derived::FROZEN_COMPONENT);
+    let doc_bands = |bytes: &[u8], what: &str| -> Result<Vec<BandEntry>> {
+        let doc: Value = serde_json::from_slice(bytes).map_err(internal)?;
+        let entries = astdiff::document_structure(doc)
+            .map_err(|m| refuse(codes::BAND_MODEL_FAILED, "/model", format!("{what}: {m}")))?;
+        Ok(entries
+            .iter()
+            .map(astdiff::structure_entry)
+            .filter(|b| b.row.starts_with(&frozen_prefix))
+            .collect())
+    };
+    let frozen_shapes = |obs: &[String]| -> BTreeMap<String, Vec<String>> {
+        obs.iter()
+            .enumerate()
+            .map(|(k, o)| {
+                (
+                    crate::algebraic::frozen_state(k + 1),
+                    crate::algebraic::observed_shape(info, o),
+                )
+            })
+            .collect()
+    };
+    let observed_doc = |kind: &str, o: &str| {
+        planned
+            .observed_docs
+            .iter()
+            .find(|(_, k, n, _)| *k == kind && n == o)
+            .map(|(_, _, _, b)| b.as_slice())
+    };
+    for n in planned.schedule.preorder() {
+        let Kind::Subcycle(child) = &n.kind else {
+            continue;
+        };
+        let group = group_sets(n);
+        if group.is_empty() {
+            continue;
+        }
+        let written = child_writes(child, &planned.operators, &planned.maps);
+        let mut deps = Vec::new();
+        for c in child.preorder() {
+            match &c.kind {
+                Kind::Leaf { ops, .. } => {
+                    let frozen = schedule::frozen_ops(c).into_iter().map(|(o, _)| o);
+                    let mut bands = Vec::new();
+                    for o in ops.iter().cloned().chain(frozen) {
+                        for &t in &planned.operators[&o].terms {
+                            bands.extend(term_bands[t].iter().filter(|b| !b.argument).cloned());
+                        }
+                    }
+                    deps.push(Dependence {
+                        pointer: c.pointer.clone(),
+                        bands,
+                        row_shapes: BTreeMap::new(),
+                    });
+                }
+                Kind::Solve => {
+                    let o = crate::algebraic::solve_op(c);
+                    let mut bands: Vec<BandEntry> = planned.structures[&o]
+                        .bands
+                        .iter()
+                        .map(astdiff::band_entry)
+                        .collect();
+                    if let Some((_, bytes)) = planned
+                        .documents
+                        .get(&o)
+                        .and_then(|d| d.extra.iter().find(|(k, _)| *k == "frozen_residual"))
+                    {
+                        bands.extend(doc_bands(
+                            bytes,
+                            &format!("operator {o}'s frozen residual document"),
+                        )?);
+                    }
+                    deps.push(Dependence {
+                        pointer: c.pointer.clone(),
+                        bands,
+                        row_shapes: frozen_shapes(&planned.operators[&o].frozen),
+                    });
+                }
+                Kind::Map => {
+                    let o = c.value["map"].as_str().unwrap_or_default();
+                    let sources: Vec<String> = planned.maps[o]["map"]
+                        .as_object()
+                        .map(|m| {
+                            m.values()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let bands = match observed_doc("map", o) {
+                        Some(b) => doc_bands(b, &format!("map {o}'s document"))?,
+                        None => vec![],
+                    };
+                    deps.push(Dependence {
+                        pointer: c.pointer.clone(),
+                        bands,
+                        row_shapes: frozen_shapes(&sources),
+                    });
+                }
+                _ => {}
+            }
+        }
+        for (i, l) in n
+            .value
+            .get("limits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let pointer = crate::error::ptr(&n.key_ptr("limits"), i);
+            let (name, row_shapes) = if let Some(o) = l.as_str() {
+                (o.to_string(), frozen_shapes(&[o.to_string()]))
+            } else if let (Some(name), Some(e)) =
+                (l.get("name").and_then(Value::as_str), l.get("expr"))
+            {
+                let shape =
+                    schedule::limit_shape(e, info, &mut BTreeSet::new()).unwrap_or_default();
+                let row = if shape.is_empty() {
+                    vec![]
+                } else {
+                    group.clone()
+                };
+                (
+                    name.to_string(),
+                    [(crate::algebraic::frozen_state(1), row)]
+                        .into_iter()
+                        .collect(),
+                )
+            } else {
+                continue;
+            };
+            let bands = match observed_doc("limit", &name) {
+                Some(b) => doc_bands(b, &format!("limit {name}'s document"))?,
+                None => vec![],
+            };
+            deps.push(Dependence {
+                pointer,
+                bands,
+                row_shapes,
+            });
+        }
+        check_coupling(n.id(), &group, &written, &deps, info)?;
+    }
+    Ok(())
 }
 
 /// The run config's `sampling_scale` (§5.5.1, D152): each key must be a
@@ -1857,6 +2017,9 @@ impl Planned {
             depends_on_t: names.iter().any(|o| self.structures[o].depends_on_t),
             coupled: matches!(&n.kind, Kind::Leaf { coupled: true, .. }),
             binds_leaf_dt: schedule::binds_leaf_step(n, &self.operators),
+            in_grouped_subcycle: self.schedule.preorder().into_iter().any(|s| {
+                crate::groups::is_grouped(s) && n.path.starts_with(&format!("{}.", s.path))
+            }),
             lanes_cover: schedule::lanes_uncovered(n, &self.operators, &self.model).is_none(),
             has_cells: crate::settings::leaf_states(n, &self.operators)
                 .iter()

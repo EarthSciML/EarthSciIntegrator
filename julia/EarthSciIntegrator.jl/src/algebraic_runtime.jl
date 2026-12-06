@@ -24,6 +24,10 @@ struct AlgebraicInfo
     extents::Dict{String, Vector{Int}}   # each unknown variable's extents
     vjp::Vector{Any}                 # the parameter products of the residual documents (spec/plan.md §6.6), ParamProduct
     fvjp::Vector{Any}                # the parameter products of the frozen residual document
+    # A solve restricted to a group of a subcycle (D196): each DOF's element
+    # within its variable, 0-based column-major; `nothing` when the DOFs are
+    # every element of each unknown in order.
+    elems::Union{Nothing, Vector{Int}}
 end
 AlgebraicInfo(dofs, names, lower, upper) = AlgebraicInfo(dofs, names, lower, upper, nothing, nothing)
 AlgebraicInfo(dofs, names, lower, upper, frozen) = AlgebraicInfo(dofs, names, lower, upper, frozen, nothing)
@@ -31,6 +35,23 @@ AlgebraicInfo(dofs, names, lower, upper, frozen, blocks) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, nothing, Dict{String, Vector{Int}}())
 AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents) =
     AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, Any[], Any[])
+AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp) =
+    AlgebraicInfo(dofs, names, lower, upper, frozen, blocks, doc, extents, vjp, fvjp, nothing)
+
+"""Each DOF's element within its unknown variable, 0-based column-major."""
+function element_offsets(info::AlgebraicInfo)
+    info.elems === nothing || return info.elems
+    first = Dict{String, Int}()
+    out = Int[]
+    for (i, z) in enumerate(info.names)
+        haskey(first, z) || (first[z] = i)
+        push!(out, i - first[z])
+    end
+    return out
+end
+
+"""The number of elements of unknown variable `z` (all of them, also when `info` holds a group's, D196)."""
+element_count(info::AlgebraicInfo, z) = info.elems === nothing ? count(==(z), info.names) : prod(info.extents[z]; init = 1)
 
 """
     FrozenDocs
@@ -134,13 +155,11 @@ element). A scale that is not positive and finite fails the invocation.
 function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
     d = ones(length(info.dofs))
     isempty(m.scale) && return d
-    first = Dict{String, Int}()
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-    end
+    eo = element_offsets(info)
     for (z, v) in m.scale
-        haskey(first, z) || continue
-        n = count(==(z), info.names)
+        pos = findall(==(z), info.names)
+        isempty(pos) && continue
+        n = element_count(info, z)
         vals = if v isa Real
             fill(Float64(v), n)
         else
@@ -157,11 +176,13 @@ function scale_values(info::AlgebraicInfo, m, p, pnames, obs, id)
             end
         end
         length(vals) == n || throw(ConfigError("solve node $id: the scale $v of $z has $(length(vals)) elements, $z $n"))
-        d[first[z]:(first[z] + n - 1)] = vals
+        for i in pos
+            d[i] = vals[eo[i] + 1]
+        end
     end
     bad = findfirst(x -> !(isfinite(x) && x > 0), d)
     bad === nothing || throw(
-        RunFailure("SolveFailure", "solve node $id: the scale of $(info.names[bad]) element $(bad - first[info.names[bad]] + 1) is $(d[bad]), not positive and finite (spec/methods.md §15.1)")
+        RunFailure("SolveFailure", "solve node $id: the scale of $(info.names[bad]) element $(eo[bad] + 1) is $(d[bad]), not positive and finite (spec/methods.md §15.1)")
     )
     return d
 end
@@ -420,16 +441,13 @@ one block per combination, in order of first appearance over the unknowns'
 positions. An unknown's elements are laid out first index fastest.
 """
 function _relax_groups(info::AlgebraicInfo, dims)
-    first = Dict{String, Int}()
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-    end
+    eo = element_offsets(info)
     key_of = Dict{Vector{Int}, Int}()
     blocks = Vector{Vector{Int}}()
     for (i, z) in enumerate(info.names)
         haskey(dims, z) || throw(ConfigError("solve: relax group_dims gives no positions for the unknown $z"))
         ext = get(info.extents, z, Int[])
-        rem = i - first[z]
+        rem = eo[i]
         idx = Int[]
         for e in ext
             push!(idx, rem % max(e, 1))
@@ -851,7 +869,13 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # convergence test on the unscaled one.
     G(z) = residual_at(ops, dofs, u, z, p, t) .* d
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
-    O(z) = frozen_values(F, _with_z(u, dofs, z), p, t)[m.relchange]
+    active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
+    function O(z)
+        values = frozen_values(F, _with_z(u, dofs, z), p, t)[m.relchange]
+        # Keep the indexing used by the l1_by norm.
+        active === nothing || (values[.!active] .= 0)
+        return values
+    end
     z = _proj(z0, l, h)
     g = G(z)
     r = _R(z, g, l, h)
@@ -998,11 +1022,7 @@ Per DOF of `info`, the frozen observed and element a `relax` part names for
 its unknown (§15.9), `nothing` where the part names none.
 """
 function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, sizes)
-    spans = Dict{String, Tuple{Int, Int}}()
-    for (i, z) in enumerate(info.names)
-        first, count = get(spans, z, (i, 0))
-        spans[z] = (first, count + 1)
-    end
+    eo = element_offsets(info)
     out = Union{Nothing, Tuple{Int, Int}}[]
     for (i, z) in enumerate(info.names)
         o = get(part, z, nothing)
@@ -1012,11 +1032,11 @@ function _relax_slots(info::AlgebraicInfo, F::FrozenDocs, part::AbstractDict, si
         end
         k = findfirst(==(o), F.names)
         k === nothing && throw(ConfigError("solve: the relax observed $o is not among the operator's frozen observeds (spec/plan.md §6.5)"))
-        first, count = spans[z]
+        count = element_count(info, z)
         n = sizes[k]
         (n == 1 || n == count) ||
             throw(ConfigError("solve: the relax observed $o of $z has $n elements, expected 1 or $count"))
-        push!(out, (k, n == 1 ? 1 : i - first + 1))
+        push!(out, (k, n == 1 ? 1 : eo[i] + 1))
     end
     return out
 end
@@ -1254,6 +1274,8 @@ struct SolveRecord <: TapeRecord
     active::Dict{String, NTuple{3, Vector{Int}}}
 end
 
+stamp_dt(r::SolveRecord, dt) = SolveRecord(r.path, r.t, dt, r.z, r.iterations, r.recover, r.active)
+
 function build_solve(spec::AbstractDict, prob::ToyProblem, id::String)
     name = String(spec["solve"])
     haskey(prob.operators, name) || throw(ConfigError("solve node $id names '$name', which $(prob.name) does not define"))
@@ -1273,14 +1295,11 @@ end
 """The active set of an outcome per bounded unknown variable, element positions 0-based within the variable (spec/tape.md §2)."""
 function active_sets(info::AlgebraicInfo, o::SolveOutcome)
     out = Dict{String, NTuple{3, Vector{Int}}}()
-    first = Dict{String, Int}()
-    for (i, z) in enumerate(info.names)
-        haskey(first, z) || (first[z] = i)
-    end
+    eo = element_offsets(info)
     for (set, k) in ((o.lower, 1), (o.upper, 2), (o.degenerate, 3)), i in set
         z = info.names[i]
         e = get!(out, z, (Int[], Int[], Int[]))
-        push!(e[k], i - first[z])
+        push!(e[k], eo[i])
     end
     return out
 end

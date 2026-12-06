@@ -159,6 +159,10 @@ pub struct LeafFacts {
     /// Whether the leaf's state variables have index sets, so that it has
     /// cells to step alone (D147); a leaf of scalars has none.
     pub has_cells: bool,
+    /// Whether it is inside a subcycle with `group` or `tolerance` (D196):
+    /// the subcycle's groups, not the leaf's cells, step alone, so its
+    /// default `dt_scope` is `global`.
+    pub in_grouped_subcycle: bool,
     /// For a leaf written `IMEXEuler` with `imex`: whether its implicit
     /// part is column operators, with any pointwise ones (D143).
     pub imex_implicit_columns: bool,
@@ -267,9 +271,15 @@ pub fn block_diagonal_storage(class: Class, uniform_shapes: bool, every_op_block
 /// The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97):
 /// `cell` for a leaf with `block_diagonal` storage, no `bind_dt: "leaf"`
 /// parameter, lanes that cover the model's states (D135) and cells at all
-/// (D147), `global` otherwise.
+/// (D147), outside a subcycle with `group` or `tolerance` (D196), `global`
+/// otherwise.
 pub fn default_dt_scope(facts: &LeafFacts) -> &'static str {
-    if block_storage(facts) && !facts.binds_leaf_dt && facts.lanes_cover && facts.has_cells {
+    if block_storage(facts)
+        && !facts.binds_leaf_dt
+        && facts.lanes_cover
+        && facts.has_cells
+        && !facts.in_grouped_subcycle
+    {
         "cell"
     } else {
         "global"
@@ -395,6 +405,7 @@ mod tests {
             lanes_cover: true,
             has_cells: true,
             imex_implicit_columns: false,
+            in_grouped_subcycle: false,
         }
     }
 

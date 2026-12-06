@@ -1,0 +1,74 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/subcycle_limit.esm",
+  "description": "As after, with the map node seed (x <- k, a state edit with no bind_dt) between the solve and the leaf and the subcycle's after naming it (D196): each substep solves z, sets x to k, takes its size from the expression limit xlim = 0.1/x, its minimum over the cells, on the state the map leaves, and then runs the leaf.",
+  "operators": {
+    "alg": {
+      "select": {
+        "variables": "Box.z"
+      }
+    },
+    "decay": {
+      "select": {
+        "variables": "Box.x"
+      }
+    },
+    "seed": {
+      "map": {
+        "Box.x": "Box.k"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {
+          "id": "z_solve",
+          "solve": "alg",
+          "unknowns": [
+            "Box.z"
+          ],
+          "method": {
+            "newton": {},
+            "converged": {
+              "residual": 1e-12
+            },
+            "maxiter": 50
+          }
+        },
+        {
+          "id": "seed",
+          "map": "seed"
+        },
+        {
+          "leaf": "decay",
+          "alg": "ForwardEuler",
+          "dt": "step",
+          "control": {
+            "dt_scope": "global"
+          }
+        }
+      ]
+    },
+    "limits": [
+      {
+        "name": "xlim",
+        "expr": {
+          "op": "/",
+          "args": [
+            0.1,
+            "Box.x"
+          ]
+        }
+      },
+      {
+        "max": 1
+      }
+    ],
+    "resolution": "none",
+    "after": "seed"
+  }
+}

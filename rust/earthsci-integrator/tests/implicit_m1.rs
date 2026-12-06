@@ -114,6 +114,7 @@ fn custom_block_jacobian_keeps_dense_storage_with_a_reduction() {
         operators: vec![Arc::new(Decay)],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
     };

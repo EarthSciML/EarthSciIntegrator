@@ -15,3 +15,7 @@ As `after` without the subcycle's `after`.
 ## scalar
 
 As `after` with the limit `zlim_scalar`, `0.1` over a `faq` with no output indices and `reduce` `"max"` of `index(Box.k, i)`: a scalar expression, so `D(frozen_1)` is the expression as written. **Derived.** as `after`, with `zlim_scalar.limit.esm` for `zlim.limit.esm`.
+
+## after_map
+
+As `after` with the map operator `seed` (`{"map": {"Box.x": "Box.k"}}`, no `bind_dt`) and its map node `seed` between `z_solve` and the leaf, the subcycle's `after` `seed` (a map node among the leading nodes, D196), `limits` `[{"expr": {"args": [0.1, "Box.x"], "op": "/"}, "name": "xlim"}, {"max": 1}]`, `resolution` `"none"`. **Derived.** as `after`, with `xlim.limit.esm` for `zlim.limit.esm` (`D(frozen_1)` the `faq` over `_l1` from `cell` with `reduce` `"min"` of `0.1 / index(Box.x, _l1)`) and `seed.map.esm` for the map.
