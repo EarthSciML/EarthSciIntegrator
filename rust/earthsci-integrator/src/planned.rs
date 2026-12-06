@@ -4549,11 +4549,11 @@ mod tests {
                         {"op": "ifelse", "args": [{"op": "<", "args": ["Z.x", 1.5]}, 2.0, 3.0]}]}}]
             }}
         });
-        let sites: Vec<_> = crate::switching::discover(&doc)
-            .into_iter()
-            .enumerate()
-            .collect();
+        let sites = crate::switching::discover(&doc);
         assert_eq!(sites.len(), 2);
+        // These plan-wide IDs put g_10 before g_2 in the program layout.
+        let ids = [1, 9];
+        let sites: Vec<_> = ids.into_iter().zip(sites).collect();
         let raw = |source: &Value| {
             build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
                 .unwrap()
@@ -4566,13 +4566,15 @@ mod tests {
         let shifted = crate::switching::with_shifts(&doc, &sites)
             .unwrap()
             .unwrap();
-        let shifts: Vec<_> = (0..2)
-            .map(|k| (crate::switching::shift_name(k), 4 * k, 4))
+        let shifts: Vec<_> = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (crate::switching::shift_name(k), 4 * i, 4))
             .collect();
         let shifted = bind(raw(&shifted)).shifted_of(&raw(&doc), &shifts).unwrap();
         let g = raw(&crate::switching::switching_document(&doc, &sites).unwrap());
         let sw = Switching {
-            sites: Switching::bind_sites(&g, &[(0, 0, 4), (1, 4, 4)]).unwrap(),
+            sites: Switching::bind_sites(&g, &[(ids[0], 0, 4), (ids[1], 4, 4)]).unwrap(),
             g: bind(g),
             zero: vec![1, 1],
             n_params: 0,
@@ -4580,6 +4582,7 @@ mod tests {
             jac: None,
             time: None,
         };
+        assert!(sw.sites[0].block > sw.sites[1].block);
         let shifted = sw.rhs.as_ref().unwrap();
         let u = [0.0, 1.0, 0.25, -1.0];
         let p = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY];
