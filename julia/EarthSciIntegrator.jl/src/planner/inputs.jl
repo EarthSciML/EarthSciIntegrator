@@ -84,13 +84,20 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
     sources = Set{String}(e.from for e in entries if _is_parameter_map(e))
     any(e -> _is_parameter_map(e) && e.to in sources, entries) || return file
     decls = EarthSciAST._scoped_index(file)
-    direct = Dict{String, String}()
-    for e in entries
+    direct = Dict{String, Tuple{Int, String}}()
+    last_named = Dict{String, Int}()
+    for (i, e) in enumerate(entries)
+        if e isa EarthSciAST.CouplingVariableMap && e.transform isa String
+            last_named[e.to] = i
+        end
         _is_parameter_map(e) || continue
         d = EarthSciAST._resolve_declaration(decls, "", e.to)
         d === nothing && continue
-        (d.kind === :parameter || (d.kind === :variable && d.decl.type == EarthSciAST.ParameterVariable)) || continue
-        get!(direct, e.to, e.from)
+        parameter = d.kind === :parameter ||
+            (d.kind === :variable && d.decl.type == EarthSciAST.ParameterVariable) ||
+            (d.kind === :species && d.decl.constant === true)
+        parameter || continue
+        get!(direct, e.to, (i, e.from))
     end
     resolved = Dict{String, String}()
     for target in sort!(collect(keys(direct)))
@@ -105,19 +112,40 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
                 "model_flatten_failed", "/model", "cyclic param_to_var chain through $source has no surviving source"
             )
             push!(path, source)
-            source = direct[source]
+            source = last(direct[source])
         end
         for name in path
             resolved[name] = source
         end
     end
     normalized = entries
+    late = Dict{String, String}()
     for (i, e) in enumerate(entries)
         _is_parameter_map(e) && haskey(direct, e.to) || continue
-        from = get(resolved, e.from, e.from)
+        from = e.from
+        # Only bypass a name that an earlier edge removed and that no later
+        # named map will rewrite. All other maps keep their written order.
+        while haskey(direct, from)
+            at, source = direct[from]
+            (at < i && last_named[from] <= i) || break
+            from = source
+        end
         from == e.from && continue
+        if e.lifting !== nothing && e.lifting != "pointwise"
+            # Keep the authored source for this lift's mask and shape checks.
+            # A unit-scale conversion fixes the dangling reference without
+            # re-promoting the already removed parameter or checking units.
+            late[e.from] = resolved[e.from]
+            continue
+        end
         normalized === entries && (normalized = copy(entries))
         normalized[i] = EarthSciAST.CouplingVariableMap(from, e.to, e.transform; description = e.description, lifting = e.lifting)
+    end
+    if !isempty(late)
+        normalized === entries && (normalized = copy(entries))
+        for target in sort!(collect(keys(late)))
+            push!(normalized, EarthSciAST.CouplingVariableMap(late[target], target, "conversion_factor"; factor = 1.0))
+        end
     end
     return normalized === entries ? file : EarthSciAST.reconstruct(file; coupling = normalized)
 end
