@@ -97,9 +97,11 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
     decls = EarthSciAST._scoped_index(file)
     direct = Dict{String, Tuple{Int, String}}()
     last_named = Dict{String, Int}()
+    mixed = Set{String}()
     for (i, e) in enumerate(entries)
         if e isa EarthSciAST.CouplingVariableMap && e.transform isa String
             last_named[e.to] = i
+            e.transform == "param_to_var" || push!(mixed, e.to)
         end
         _is_parameter_map(e) || continue
         d = EarthSciAST._resolve_declaration(decls, "", e.to)
@@ -142,6 +144,15 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
             from = source
         end
         from == e.from && continue
+        # A different named transform can change the value along this path.
+        # Leave that path to EarthSciAST's written-order substitution.
+        if !isempty(mixed)
+            name = e.from
+            while !(name in mixed) && haskey(direct, name)
+                name = last(direct[name])
+            end
+            name in mixed && continue
+        end
         nonpointwise = e.lifting !== nothing && e.lifting != "pointwise"
         if nonpointwise || _explicit_forcing_shape_conflict(decls, from, e.to)
             # Keep the authored source for this map's lift mask and shape checks.

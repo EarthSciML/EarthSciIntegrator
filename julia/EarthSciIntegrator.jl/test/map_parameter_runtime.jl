@@ -134,12 +134,27 @@ end
         @test rhs isa EarthSciAST.OpExpr && rhs.op == "*"
         @test rhs.args[1] == EarthSciAST.NumExpr(3.0)
         @test reads(rhs.args[2], "Scale.q")
+
+        doc["models"]["Relay"] = Dict("variables" => Dict("p" => Dict("type" => "parameter", "default" => 1.0)), "equations" => [])
+        doc["coupling"] = [
+            edge("Init.a", "Relay.p"), edge("Relay.p", "Host.p"),
+            edge("Scale.q", "Relay.p", "additive"; factor = 3.0), downstream,
+        ]
+        @test reads(leaf_rhs(doc), "Host.p")
     end
 
     @testset "constant species can pass through a map chain" begin
         doc = JSON.parsefile(fixture)
         doc["reaction_systems"] = Dict(
-            "Gas" => Dict("species" => Dict("N2" => Dict("constant" => true, "default" => 1.0)), "reactions" => [])
+            "Gas" => Dict(
+                "species" => Dict("N2" => Dict("constant" => true, "default" => 1.0), "N" => Dict("default" => 0.0)),
+                "parameters" => Dict("k" => Dict("default" => 0.1)),
+                "reactions" => [Dict(
+                    "id" => "loss", "rate" => "k",
+                    "substrates" => [Dict("species" => "N2", "stoichiometry" => 1)],
+                    "products" => [Dict("species" => "N", "stoichiometry" => 2)]
+                )]
+            )
         )
         doc["coupling"] = [edge("Init.a", "Gas.N2"), edge("Gas.N2", "Leaf.p")]
         @test reads(leaf_rhs(doc), "Init.a")
