@@ -21,7 +21,3 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.5.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.5.0" }
 
-# Use the EarthSciASTDiff 0.9.1 release commit until it is on crates.io.
-[patch.crates-io]
-earthsci-astdiff = { git = "https://github.com/EarthSciML/EarthSciASTDiff.git", rev = "13213129fe5f0feab8c58b3b60d8e00520203278" }
-

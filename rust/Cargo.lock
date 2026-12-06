@@ -705,7 +705,8 @@ dependencies = [
 [[package]]
 name = "earthsci-astdiff"
 version = "0.9.1"
-source = "git+https://github.com/EarthSciML/EarthSciASTDiff.git?rev=13213129fe5f0feab8c58b3b60d8e00520203278#13213129fe5f0feab8c58b3b60d8e00520203278"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21720b05bda875a36a5fc5f075d3722898c7477ccd820787cb8042f8689295de"
 dependencies = [
  "earthsci-ast",
  "indexmap",
