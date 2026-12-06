@@ -457,51 +457,6 @@ struct Scratch {
     valid: bool,
 }
 
-// EarthSciAST 0.18.0 does not supply an evaluation at cells. The inherent
-// method takes precedence over this extension when EarthSciAST provides it.
-// Keep the workspace behind a closure so we can compile with either API.
-#[allow(dead_code)]
-mod without_cell_program {
-    use super::{ForcingSet, RhsProgram};
-
-    pub(super) trait RhsProgramExt {
-        fn cell_program(
-            &self,
-            sets: &[String],
-            capacity: usize,
-        ) -> Result<Unavailable, &'static str>;
-    }
-
-    impl RhsProgramExt for RhsProgram {
-        fn cell_program(&self, _: &[String], _: usize) -> Result<Unavailable, &'static str> {
-            Err("EarthSciAST does not provide cell programs")
-        }
-    }
-
-    pub(super) struct Unavailable;
-
-    impl Unavailable {
-        pub(super) fn new_workspace(&self) -> Self {
-            unreachable!()
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub(super) fn eval_cells_into(
-            &self,
-            _: &[f64],
-            _: &[f64],
-            _: &[f64],
-            _: f64,
-            _: &ForcingSet,
-            _: &[i32],
-            _: &mut [f64],
-            _: &mut Self,
-        ) -> Result<(), &'static str> {
-            unreachable!()
-        }
-    }
-}
-
 type CellEval =
     dyn FnMut(&[f64], &[f64], f64, &ForcingSet, &[i32], &mut [f64]) -> Result<(), String> + Send;
 
@@ -750,9 +705,6 @@ impl Program {
     /// Compiles an evaluation at cells when supported by EarthSciAST and by
     /// this document. Otherwise the caller evaluates the whole document.
     pub fn cell_program(&self, sets: &[String], capacity: usize) -> Option<CellProgram> {
-        #[allow(unused_imports)]
-        use without_cell_program::RhsProgramExt as _;
-
         // EarthSciAST's gather and scatter store only one stride per cell
         // set. A repeated axis would address the wrong element.
         let layout = self.prog.layout();
