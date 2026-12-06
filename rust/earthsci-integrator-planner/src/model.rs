@@ -664,7 +664,7 @@ fn read_loaded(
     // removed op). Operator references are kept, never expanded: they
     // resolve against the merged registry `flatten` carries
     // (operator_refs.rs).
-    let flat = earthsci_ast::flatten(&resolve_parameter_chains(&file)?)
+    let flat = earthsci_ast::flatten(resolve_parameter_chains(&file)?.as_ref())
         .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
     let operators = OperatorRefs::new(&flat.template_registry);
 
