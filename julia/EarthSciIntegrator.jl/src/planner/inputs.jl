@@ -74,6 +74,17 @@ _load_error_message(e) = sprint(showerror, e)
 
 _is_parameter_map(e) = e isa EarthSciAST.CouplingVariableMap && e.transform == "param_to_var" && e.factor === nothing
 
+function _explicit_forcing_shape_conflict(decls, from, to)
+    source = EarthSciAST._resolve_declaration(decls, "", from)
+    (source === nothing || source.kind === :species || !EarthSciAST._is_data_fed(source.decl)) && return false
+    source_shape = source.decl.shape
+    source_shape === nothing && return false
+    target = EarthSciAST._resolve_declaration(decls, "", to)
+    (target === nothing || target.kind === :species) && return false
+    target_shape = target.decl.shape
+    return target_shape !== nothing && !isempty(target_shape) && source_shape != target_shape
+end
+
 """
 Resolve chained parameter maps before flattening. EarthSciAST 0.18 applies
 maps in written order, so a later edge can introduce a read of a parameter
@@ -131,8 +142,9 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
             from = source
         end
         from == e.from && continue
-        if e.lifting !== nothing && e.lifting != "pointwise"
-            # Keep the authored source for this lift's mask and shape checks.
+        nonpointwise = e.lifting !== nothing && e.lifting != "pointwise"
+        if nonpointwise || _explicit_forcing_shape_conflict(decls, from, e.to)
+            # Keep the authored source for this map's lift mask and shape checks.
             # A unit-scale conversion fixes the dangling reference without
             # re-promoting the already removed parameter or checking units.
             late[e.from] = resolved[e.from]

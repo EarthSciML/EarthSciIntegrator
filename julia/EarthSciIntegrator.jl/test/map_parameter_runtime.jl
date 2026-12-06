@@ -93,7 +93,7 @@ end
         end
     end
 
-    @testset "scalar data source keeps its shape through broadcast" begin
+    @testset "scalar data source keeps its authored shape" begin
         doc = JSON.parsefile(fixture)
         doc["index_sets"] = Dict("x" => Dict("kind" => "interval", "size" => 2))
         doc["data_sources"] = Dict("Supply" => Dict("kind" => "static", "source" => Dict("url_template" => "one.nc")))
@@ -108,12 +108,14 @@ end
             leaf["variables"][name]["shape"] = ["x"]
         end
         upstream, downstream = doc["coupling"]
-        downstream["lifting"] = "broadcast"
-        for chain in ([upstream, downstream], [downstream, upstream])
-            doc["coupling"] = chain
-            f = flat(doc)
-            @test isempty(f.parameters["Init.a"].shape)
-            @test reads(leaf_rhs(doc), "Init.a")
+        for lifting in (nothing, "broadcast")
+            lifting === nothing || (downstream["lifting"] = lifting)
+            for chain in ([upstream, downstream], [downstream, upstream])
+                doc["coupling"] = chain
+                f = flat(doc)
+                @test isempty(f.parameters["Init.a"].shape)
+                @test reads(leaf_rhs(doc), "Init.a")
+            end
         end
     end
 
