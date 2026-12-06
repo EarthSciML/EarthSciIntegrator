@@ -1107,10 +1107,8 @@ pub(crate) type TimeDocument = (Document, Vec<(usize, usize, usize)>);
 
 /// An operator's switching documents (spec/methods.md §16.2).
 pub(crate) struct Switching {
-    /// The switching document and, per site, `(first slot, program offset
-    /// of g_K, cells)`.
     g: Document,
-    sites: Vec<(usize, usize, usize)>,
+    sites: Vec<SwitchingSite>,
     /// Per site, the side its first comparison takes where `g = 0`, as
     /// written (spec/methods.md §16.3, D180).
     zero: Vec<i8>,
@@ -1123,7 +1121,38 @@ pub(crate) struct Switching {
     time: Option<Document>,
 }
 
+struct SwitchingSite {
+    /// First plan-wide surface slot and number of cells at this site.
+    slot: usize,
+    cells: usize,
+    /// Index of the switching function's block in the document layout.
+    block: usize,
+}
+
 impl Switching {
+    fn bind_sites(
+        g: &RhsProgram,
+        sites: &[(usize, usize, usize)],
+    ) -> Result<Vec<SwitchingSite>, String> {
+        let blocks: HashMap<_, _> = g
+            .layout()
+            .u
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+        sites
+            .iter()
+            .map(|&(k, slot, cells)| {
+                let name = crate::switching::function_name(k);
+                let block = *blocks
+                    .get(name.as_str())
+                    .ok_or_else(|| format!("its switching document has no {name}"))?;
+                Ok(SwitchingSite { slot, cells, block })
+            })
+            .collect()
+    }
+
     /// Limit the monitored sites when the shifted documents can use only
     /// this group's shift values. Otherwise keep the whole switching mode.
     fn scoped_cells(&self) -> Option<Scope> {
@@ -1139,14 +1168,10 @@ impl Switching {
     /// in the plan and in the switching document. A cell program leaves
     /// the other cells' outputs untouched.
     fn for_each_point(&self, scope: Option<&Scope>, mut f: impl FnMut(usize, usize)) {
+        let layout = self.g.prog.program().layout();
         if let Some((sets, cells)) = scope {
-            let layout = self.g.prog.program().layout();
-            for &(slot, base, _) in &self.sites {
-                let block = layout
-                    .u
-                    .iter()
-                    .find(|b| b.base == base)
-                    .expect("site block");
+            for site in &self.sites {
+                let block = &layout.u[site.block];
                 for cell in cells.chunks_exact(sets.len()) {
                     let mut offsets = vec![0];
                     for ((set, &(lo, hi)), &stride) in
@@ -1165,15 +1190,16 @@ impl Switching {
                             .collect();
                     }
                     for off in offsets {
-                        f(slot + off, base + off);
+                        f(site.slot + off, block.base + off);
                     }
                 }
             }
             return;
         }
-        for &(slot, off, n) in &self.sites {
-            for c in 0..n {
-                f(slot + c, off + c);
+        for site in &self.sites {
+            let block = &layout.u[site.block];
+            for c in 0..site.cells {
+                f(site.slot + c, block.base + c);
             }
         }
     }
@@ -1605,7 +1631,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 s.sites
                     .iter()
                     .zip(&s.zero)
-                    .flat_map(|(&(slot, _, n), &z)| (slot..slot + n).map(move |k| (k, z)))
+                    .flat_map(|(site, &z)| (site.slot..site.slot + site.cells).map(move |k| (k, z)))
                     .collect()
             })
             .unwrap_or_default()
@@ -2729,20 +2755,8 @@ fn load_plan_from<T: Scalar>(
                     })
                     .transpose()
                 };
-                let sites = sp
-                    .ks
-                    .iter()
-                    .map(|&(k, slot, n)| {
-                        let f = crate::switching::function_name(k);
-                        sp.g.state_layout()
-                            .iter()
-                            .find(|bl| bl.name == f)
-                            .map(|bl| (slot, bl.flat_offset, n))
-                            .ok_or_else(|| {
-                                refuse(name, rhs_path, format!("its switching document has no {f}"))
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let sites =
+                    Switching::bind_sites(&sp.g, &sp.ks).map_err(|e| refuse(name, rhs_path, e))?;
                 let g = doc(sp.g, rhs_path)?;
                 g.eval(&m.u0, &m.p, tspan.0, |_| ()).map_err(|e| {
                     refuse(
@@ -4531,14 +4545,15 @@ mod tests {
             "models": {"Z": {
                 "variables": {"x": {"type": "unknown", "shape": ["cell", "level"], "default": 0.0}},
                 "equations": [{"lhs": {"op": "D", "args": ["Z.x"], "wrt": "t"},
-                    "rhs": {"op": "ifelse", "args": [{"op": "<", "args": ["Z.x", 0.5]}, 1.0, 2.0]}}]
+                    "rhs": {"op": "ifelse", "args": [{"op": "<", "args": ["Z.x", 0.5]}, 1.0,
+                        {"op": "ifelse", "args": [{"op": "<", "args": ["Z.x", 1.5]}, 2.0, 3.0]}]}}]
             }}
         });
         let sites: Vec<_> = crate::switching::discover(&doc)
             .into_iter()
             .enumerate()
             .collect();
-        assert_eq!(sites.len(), 1);
+        assert_eq!(sites.len(), 2);
         let raw = |source: &Value| {
             build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
                 .unwrap()
@@ -4551,20 +4566,15 @@ mod tests {
         let shifted = crate::switching::with_shifts(&doc, &sites)
             .unwrap()
             .unwrap();
-        let shifted = bind(raw(&shifted))
-            .shifted_of(&raw(&doc), &[(crate::switching::shift_name(0), 0, 4)])
-            .unwrap();
-        let g = bind(raw(
-            &crate::switching::switching_document(&doc, &sites).unwrap()
-        ));
-        let (gs, _) = g
-            .prog
-            .block_range(&crate::switching::function_name(0))
-            .unwrap();
+        let shifts: Vec<_> = (0..2)
+            .map(|k| (crate::switching::shift_name(k), 4 * k, 4))
+            .collect();
+        let shifted = bind(raw(&shifted)).shifted_of(&raw(&doc), &shifts).unwrap();
+        let g = raw(&crate::switching::switching_document(&doc, &sites).unwrap());
         let sw = Switching {
-            g,
-            sites: vec![(0, gs, 4)],
-            zero: vec![1],
+            sites: Switching::bind_sites(&g, &[(0, 0, 4), (1, 4, 4)]).unwrap(),
+            g: bind(g),
+            zero: vec![1, 1],
             n_params: 0,
             rhs: Some(shifted),
             jac: None,
@@ -4575,9 +4585,7 @@ mod tests {
         let p = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY];
         let full = shifted.eval(&u, &p, 0.0, |du| du.to_vec()).unwrap();
         assert_eq!(full, [1.0, 1.0, 2.0, 1.0]);
-        let full_g =
-            sw.g.eval(&u, &p, 0.0, |du| du[gs..gs + 4].to_vec())
-                .unwrap();
+        let full_g = sw.g.eval(&u, &p, 0.0, |du| du.to_vec()).unwrap();
         for (cell, want) in [(2, [1, 3]), (1, [0, 2])] {
             let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([cell]));
             let du = shifted.eval(&u, &p, 0.0, |du| du.to_vec()).unwrap();
@@ -4591,19 +4599,33 @@ mod tests {
                 assert_eq!(du[0], 0.0);
                 assert_eq!(du[2], 0.0);
             }
+            let first = u.map(|x| x - 0.5);
+            let second = u.map(|x| x - 1.5);
+            let wanted_slots = [want[0], want[1], 4 + want[0], 4 + want[1]];
+            let mut bound = Vec::new();
+            sw.for_each_point(cell_scope().as_ref(), |slot, off| {
+                bound.push(slot);
+                let expected = if slot < 4 {
+                    first[slot]
+                } else {
+                    second[slot - 4]
+                };
+                assert_eq!(full_g[off], expected);
+            });
+            assert_eq!(bound, wanted_slots);
             let mut reported = Vec::new();
             let scope = sw.scoped_cells();
             sw.g.eval_with_scope(&u, &p, 0.0, scope.is_some(), |du| {
                 sw.for_each_point(scope.as_ref(), |slot, off| {
                     reported.push(slot);
-                    assert_eq!(du[off].to_bits(), full_g[slot].to_bits());
+                    assert_eq!(du[off].to_bits(), full_g[off].to_bits());
                 });
             })
             .unwrap();
             if scope.is_some() {
-                assert_eq!(reported, want);
+                assert_eq!(reported, wanted_slots);
             } else {
-                assert_eq!(reported, [0, 1, 2, 3]);
+                assert_eq!(reported, [0, 1, 2, 3, 4, 5, 6, 7]);
             }
         }
         // If a shifted document cannot use a cell program, it may still
@@ -4611,6 +4633,70 @@ mod tests {
         shifted.at_cells.lock().unwrap()[0].1 = None;
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(sw.scoped_cells().is_none());
+    }
+
+    #[test]
+    fn shifted_document_with_repeated_group_axis_falls_back() {
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "repeated-group-axis"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {"Z": {
+                "variables": {
+                    "a": {"type": "unknown", "shape": ["cell", "cell"], "default": 0.0},
+                    "r": {"type": "unknown", "shape": ["cell", "cell"]},
+                    "x": {"type": "unknown", "shape": ["cell"], "default": 0.0}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["Z.a"], "wrt": "t"},
+                     "rhs": {"op": "makearray", "args": [], "regions": [[[1, 2], [1, 2]]], "values": [0.0]}},
+                    {"lhs": "Z.r", "rhs": {"op": "ifelse", "args": [
+                        {"op": ">", "args": ["Z.a", 0.0]}, 2.0, 1.0
+                    ]}},
+                    {"lhs": {"op": "D", "args": ["Z.x"], "wrt": "t"},
+                     "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                             "ranges": {"i": [1, 2]}, "expr": {"op": "index", "args": ["Z.r", "i", "i"]}}}
+                ]
+            }}
+        });
+        let sites: Vec<_> = crate::switching::discover(&doc)
+            .into_iter()
+            .enumerate()
+            .collect();
+        assert_eq!(sites.len(), 1);
+        let raw = |source: &Value| {
+            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
+                .unwrap()
+                .1
+        };
+        let plan = raw(&doc);
+        let dofs = Dofs::from_shapes([("Z.a".into(), vec![2, 2]), ("Z.x".into(), vec![2])]);
+        let shifted = crate::switching::with_shifts(&doc, &sites)
+            .unwrap()
+            .unwrap();
+        let shifted = Document::new(
+            raw(&shifted),
+            &dofs,
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap()
+        .shifted_of(&plan, &[(crate::switching::shift_name(0), 0, 4)])
+        .unwrap();
+        // a[2, 2] is negative, whereas a[1, 2] is positive.
+        let u = [-1.0, -1.0, 1.0, -1.0, 0.0, 0.0];
+        let p = [0.0; 4];
+        let x = plan
+            .state_layout()
+            .iter()
+            .find(|b| b.name == "Z.x")
+            .unwrap()
+            .flat_offset;
+        let full = shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap();
+        assert_eq!(full, 1.0);
+        let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
+        assert_eq!(shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap(), full);
+        assert!(shifted.scope_cells().is_none());
     }
 
     #[test]
