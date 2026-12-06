@@ -60,6 +60,76 @@ end
 """The subcycle records of the tape, in order."""
 _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
 
+@testset "documents with held values or switching shifts at group cells" begin
+    state = Dict("type" => "unknown", "shape" => ["cell", "level"], "default" => 0.0)
+    rate(name, expr) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => expr)
+    function document(vars, equations)
+        return Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "group-inputs"),
+            "index_sets" => Dict(s => Dict("kind" => "interval", "size" => 2) for s in ("cell", "level")),
+            "models" => Dict("Z" => Dict("variables" => vars, "equations" => equations))
+        )
+    end
+    build(doc) = SG.build_plan_document("group.esm", "group", (0.0, 1.0); json = JSON.json(doc))
+    bind(d, L) = SG.bind_document(d, L, String[], "group")
+    cmp = Dict("op" => "<", "args" => Any["Z.x", 0.5])
+    sw_doc = document(Dict("x" => state), [rate("Z.x", Dict("op" => "ifelse", "args" => Any[cmp, 1.0, 2.0]))])
+    raw = build(sw_doc)
+    L = SG.canonical_layout(raw)
+    sites = [1 => only(SG.discover(sw_doc))]
+    shifted = bind(build(SG.with_shifts(sw_doc, sites)), L)
+    remap = similar(raw.perm, raw.nslots)
+    for (name, slot) in raw.slots
+        remap[slot] = shifted.slots[name]
+    end
+    sd = SG.ShiftedDoc(shifted, [(shifted.slots["SwitchingEval.shift_1[1,1]"], 1, 4)], remap)
+    g = bind(build(SG.switching_document(sw_doc, sites)), L)
+    gs = g.slots["SwitchingEval.g_1[1,1]"]
+    sw = SG.SwitchingDocs([(1, gs, 4)], Int8[1], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    op = (sw = sw, forcing = nothing)
+    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
+    hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
+    h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[3.0, 5.0, 7.0, 11.0]], nothing)
+    held = SG.with_held(hd, h, "group")
+    u, p = [0.0, 1.0, 0.25, -1.0], [Inf, Inf, -Inf]
+    full = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+    @test full == [1.0, 1.0, 2.0, 1.0]
+    full_g = SG.evaluate(du -> du[gs:(gs + 3)], g, u, Float64[], 0.0)
+    cps = SG.CellPrograms(["cell"])
+    for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
+        scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
+        task_local_storage(:esi_group_cells, scope) do
+            for d in (held, shifted)
+                fill!(only(d.pool).du, NaN)
+            end
+            dout = SG.evaluate(du -> du[held.perm], held, u, Float64[], 0.0)
+            sout = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+            @test SG.bitwise_same(dout[within], h.initial[1][within])
+            @test SG.bitwise_same(sout[within], full[within])
+            if isdefined(SG.EarthSciAST, :cell_program)
+                @test haskey(cps.progs, held.prog) && haskey(cps.progs, shifted.prog)
+                @test cps.progs[held.prog] === nothing || all(isnan, dout[outside])
+                @test cps.progs[shifted.prog] === nothing || all(isnan, sout[outside])
+            end
+            reported = Int[]
+            gc = SG.switching_cells(sw)
+            SG.evaluate(g, u, Float64[], 0.0; at_cells = gc !== nothing) do du
+                SG.foreach_switching_point(sw, gc) do slot, off
+                    push!(reported, slot)
+                    @test du[off] === full_g[slot]
+                end
+            end
+            @test reported == (gc === nothing ? collect(1:4) : within)
+        end
+    end
+    # A shifted document without a cell program may still read shifts at
+    # other cells. Keep all monitors even if g has a cell program.
+    cps.progs[shifted.prog] = nothing
+    task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
+        @test SG.switching_cells(sw) === nothing
+    end
+end
+
 @testset "subcycle groups (D196)" begin
     for case in ("limits", "faq", "tolerance")
         @testset "$case" begin
