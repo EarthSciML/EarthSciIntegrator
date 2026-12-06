@@ -2086,6 +2086,13 @@ fn build_split<T: Scalar>(
         .iter()
         .chain(implicit_after.iter().map(|e| &e.leaf))
         .any(|f| f.ops.iter().any(|o| o.holds()));
+    // D197: hold_first marks hold entries; the planner checks this, a
+    // hand-written plan is checked here.
+    if let Some(o) = se.hold_first.iter().find(|o| !se.hold.contains(o)) {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: hold_first names {o:?}, which hold does not name"
+        )));
+    }
     Ok(crate::split::SplitSpec {
         id: id.to_string(),
         slow,
@@ -2094,6 +2101,7 @@ fn build_split<T: Scalar>(
         scalar_last,
         finish_last,
         frozen_first,
+        hold_first: se.hold_first.clone(),
         implicit_after,
         scalar_binds,
         finish_binds,

@@ -182,6 +182,12 @@ fn split_hold(n: &Node) -> Vec<(String, String)> {
     split_list(n, "hold")
 }
 
+/// A `split_explicit` node's `hold_first` list (D197), with each entry's
+/// pointer.
+fn split_hold_first(n: &Node) -> Vec<(String, String)> {
+    split_list(n, "hold_first")
+}
+
 /// A `split_explicit` node's `lag` list (D177), with each entry's pointer.
 fn split_lag(n: &Node) -> Vec<(String, String)> {
     split_list(n, "lag")
@@ -383,6 +389,19 @@ pub(crate) fn held_input_policies(
                     }
                 }
                 let hold_set: BTreeSet<String> = hold.iter().map(|(o, _)| o.clone()).collect();
+                // D197: `hold_first` marks `hold` entries that the fast
+                // operators read as held in the first stage and as zero in
+                // the later ones; it adds no held input of its own.
+                if let Some((o, at)) = split_hold_first(n)
+                    .into_iter()
+                    .find(|(o, _)| !hold_set.contains(o))
+                {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        &at,
+                        format!("hold_first names {o}, which hold does not name; hold_first marks hold entries read in the first stage only (spec/run-config.md §4.11)"),
+                    ));
+                }
                 let lag_only: BTreeSet<String> = lag.iter().map(|(o, _)| o.clone()).collect();
                 let carry_only: BTreeSet<String> = carry.iter().map(|(o, _)| o.clone()).collect();
                 let average_set: BTreeSet<String> =

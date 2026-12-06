@@ -1872,6 +1872,29 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
+    fn zero_held(&self, names: &[String]) {
+        let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) else {
+            return;
+        };
+        if !h.names.iter().any(|o| names.contains(o)) {
+            return;
+        }
+        let id = Arc::as_ptr(h) as usize;
+        let Some(cur) = holds.get(id) else { return };
+        let zeroed: Vec<Vec<f64>> = h
+            .names
+            .iter()
+            .zip(cur.iter())
+            .map(|(o, v)| {
+                if names.contains(o) {
+                    vec![0.0; v.len()]
+                } else {
+                    v.clone()
+                }
+            })
+            .collect();
+        holds.set(id, Some(zeroed.into()));
+    }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
             let current = match h.sample(u, p, t) {

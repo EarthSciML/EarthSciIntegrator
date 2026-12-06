@@ -51,6 +51,12 @@
 //! column mass's lateral-boundary relaxation into `mu_tend` on
 //! `rk_step == 1` only, and `rk_tendency` zeroes `mu_tend` in every stage.
 //!
+//! The `hold_first` entries (D197) are `hold` entries that the fast
+//! operators read as held in the first stage and as zero in the later ones:
+//! WRF's `advance_mu_t` adds `c1h mu_tend` to the vertical mass flux of
+//! every substep, and `mu_tend` carries the column mass's lateral relaxation
+//! in RK stage 1 only.
+//!
 //! The `stage_map` maps (D184) are applied, in order, to every stage's
 //! result, after its scalar update and finishing operators, at the stage's
 //! end time `t^n + Δ_k`: WRF's `bound_tke` clips the TKE into
@@ -103,6 +109,9 @@ pub struct SplitSpec<T: Scalar> {
     /// The operators evaluated once at `y^n` whose tendency is added to the
     /// first stage's slow tendency only (D186).
     pub frozen_first: Option<LeafSpec<T>>,
+    /// The held inputs the fast operators read in the first stage only and
+    /// as zero in the later stages (D197).
+    pub hold_first: Vec<String>,
     /// Parameter bindings for each scalar operator.
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// Parameter bindings for each finishing operator.
@@ -438,6 +447,11 @@ impl<T: Scalar> SplitSpec<T> {
                 for (op, binds) in fast_ops.clone().filter(|(op, _)| op.holds()) {
                     let p = Self::bound_params(binds, cx, first_h);
                     op.hold(&ystar, &p, tk);
+                    // D197: the hold_first entries are zero after the
+                    // first stage.
+                    if k > 0 && !self.hold_first.is_empty() {
+                        op.zero_held(&self.hold_first);
+                    }
                 }
                 scope
             });
