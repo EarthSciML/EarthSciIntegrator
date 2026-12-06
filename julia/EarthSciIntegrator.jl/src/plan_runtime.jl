@@ -202,11 +202,15 @@ function build_plan_document(
     # `json` holds verified source for a deferred build or a document the
     # runtime rewrote to include its switching surfaces (spec/methods.md §16.2);
     # `flat` the document at `path` already loaded and flattened.
-    flat === nothing || return build_flat_document(path, opname, tspan, flat, arrays, threads)
-    f = with_plan_document_error(path, opname) do
-        EarthSciAST.flatten(json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json))
+    if flat === nothing
+        flat = with_plan_document_error(path, opname) do
+            EarthSciAST.flatten(json === nothing ? EarthSciAST.load_path(path) : EarthSciAST.load_string(json))
+        end
     end
-    return build_flat_document(path, opname, tspan, f, arrays, threads)
+    # The plan stores documents behind the PlanDocument interface. Compile the
+    # native program build when it runs, so inferring the plan does not infer
+    # every EarthSciAST build path the plan could take.
+    return Base.inferencebarrier(build_flat_document)(path, opname, tspan, flat, arrays, threads)::PlanDocument
 end
 
 """[`build_plan_document`](@ref) of the document at `path`, loaded and flattened as `flat`."""
