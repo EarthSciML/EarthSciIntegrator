@@ -104,6 +104,9 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
     cps = SG.CellPrograms(["cell"])
     for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
         scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
+        points = Tuple{Int, Int}[]
+        SG.foreach_switching_point((slot, off) -> push!(points, (slot, off)), sw, scope)
+        @test points == [(4 * i + j, gs[i + 1] + j - 1) for i in 0:1 for j in within]
         task_local_storage(:esi_group_cells, scope) do
             for d in (held, shifted)
                 fill!(only(d.pool).du, NaN)
