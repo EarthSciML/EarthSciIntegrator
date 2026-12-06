@@ -50,6 +50,8 @@ struct BlockRosenbrockWorkspace
     k1::Vector{Float64}
     k2::Vector{Float64}
     error::Vector{Float64}
+    row_scales::Vector{Float64}
+    row_ranges::Vector{Tuple{Float64, Float64}}
 end
 
 # A forward block solve owns its workspace until the leaf returns. Tangent
@@ -72,7 +74,10 @@ function workspace_jacobian(s::CellBlockStructure, workspace)
 end
 function workspace_factor(J::BlockJacobian, α, ctx, workspace)
     W = BlockJacobian(J.ncells, J.n, resize!(workspace.iteration_matrix, length(J.data)))
-    return lu_factor!(form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots; original_buffer = workspace.original_matrix)
+    return lu_factor!(
+        form_W!(W, J, α, ctx.mass), ctx.ls.pivot, workspace.permutation, workspace.inverse_pivots;
+        original_buffer = workspace.original_matrix, row_scales = workspace.row_scales, row_ranges = workspace.row_ranges,
+    )
 end
 function workspace_factor(J::CellBlockJacobian, α, ctx, workspace)
     W = CellBlockJacobian{Float64}(J.s, resize!(workspace.iteration_matrix, length(J.data)))
@@ -98,7 +103,8 @@ struct RosenbrockMethod <: AbstractMethod
     workspaces::ForwardWorkspacePool{BlockRosenbrockWorkspace}
 end
 
-new_workspace(::RosenbrockMethod) = BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 10)...)
+new_workspace(::RosenbrockMethod) =
+    BlockRosenbrockWorkspace(Float64[], Float64[], Int[], ntuple(_ -> Float64[], 11)..., Tuple{Float64, Float64}[])
 
 function RosenbrockMethod(tab::Tableau, workspaces = ForwardWorkspacePool{BlockRosenbrockWorkspace}())
     if tab.form === :rosenbrock23

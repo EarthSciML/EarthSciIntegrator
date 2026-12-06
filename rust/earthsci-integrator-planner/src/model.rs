@@ -572,10 +572,8 @@ fn parameter_map(entry: &CouplingEntry) -> Option<(&str, &str, Option<&str>)> {
     }
 }
 
-/// EarthSciAST 0.18 applies named maps in written order. A later edge can
-/// introduce a read of a parameter that an earlier edge has already removed.
-/// Repair such reads before flattening, including for imported edges. Preserve
-/// authored edge positions and keep non-pointwise edges' shape and lift policy.
+/// Resolve chained parameter maps while keeping authored substitution order,
+/// edge positions, and the shape and lift policy of non-pointwise edges.
 pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
     let Some(authored) = &file.coupling else {
         return Ok(Cow::Borrowed(file));
@@ -593,13 +591,16 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
     let mut direct = BTreeMap::new();
     let mut last_named = BTreeMap::new();
     let mut mixed_targets = BTreeSet::new();
+    let mut named_sources = BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         if let CouplingEntry::VariableMap {
+            from,
             to,
             transform: VariableMapTransform::Named(kind),
             ..
         } = entry
         {
+            named_sources.insert(from.as_str());
             last_named.insert(to.as_str(), index);
             if kind != "param_to_var" {
                 mixed_targets.insert(to.as_str());
@@ -677,13 +678,30 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
             changes.push((index, source.to_owned()));
         }
     }
-    if changes.is_empty() && late.is_empty() {
+    // EarthSciAST 0.19 resolves unscaled aliases ahead of the coupling pass.
+    // An explicit unit factor keeps the already-normalized maps in written
+    // order, so an intermediate data source is not substituted into a shape
+    // check and an earlier named transform does not see a later alias.
+    let ordered_bindings: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let (_, to, _) = parameter_map(entry)?;
+            (direct.contains_key(to) && named_sources.contains(to)).then_some(index)
+        })
+        .collect();
+    if changes.is_empty() && late.is_empty() && ordered_bindings.is_empty() {
         return Ok(Cow::Borrowed(file));
     }
     let mut entries = expanded.unwrap_or_else(|| authored.clone());
     for (index, source) in changes {
         if let CouplingEntry::VariableMap { from, .. } = &mut entries[index] {
             *from = source;
+        }
+    }
+    for index in ordered_bindings {
+        if let CouplingEntry::VariableMap { factor, .. } = &mut entries[index] {
+            *factor = Some(1.0);
         }
     }
     entries.extend(
@@ -1389,11 +1407,8 @@ mod tests {
             },
             map("Host.p", "Leaf.p")
         ]);
-        let file = earthsci_ast::load_string(&model.to_string()).unwrap();
-        assert!(matches!(
-            resolve_parameter_chains(&file).unwrap(),
-            Cow::Borrowed(_)
-        ));
+        let flat = flatten_chain(&model);
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Host.p"));
     }
 
     #[test]
