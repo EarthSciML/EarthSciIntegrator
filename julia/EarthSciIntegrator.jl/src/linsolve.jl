@@ -400,7 +400,10 @@ end
 
 lu_factor(W::BlockJacobian{T}, pivot::Bool; equilibrate = true) where {T} =
     lu_factor!(W, pivot, Int[], Vector{Base.promote_op(inv, T)}(); equilibrate)
-function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector; equilibrate = true, original_buffer = nothing) where {T}
+function lu_factor!(
+        W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::Vector;
+        equilibrate = true, original_buffer = nothing, row_scales = nothing, row_ranges = nothing,
+    ) where {T}
     nc, n = W.ncells, W.n
     a = W.data
     at(i, j) = (i * n + j) * nc          # 0-based (i, j) → offset of lane 0, minus 1
@@ -408,13 +411,15 @@ function lu_factor!(W::BlockJacobian{T}, pivot::Bool, perm::Vector{Int}, pinv::V
     resize!(pinv, nc)
     ok = true
     R = _scale_float(T)
-    rs = ones(R, (n * nc))
+    rs = row_scales === nothing ? Vector{R}(undef, n * nc) : resize!(row_scales, n * nc)
     if equilibrate
-        amax = fill(_NOROW, n * nc)
+        amax = row_ranges === nothing ? fill(_NOROW, n * nc) : fill!(resize!(row_ranges, n * nc), _NOROW)
         @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
             amax[i * nc + c] = _keeprange(amax[i * nc + c], a[at(i, j) + c])
         end
         map!(x -> _row_scale(R, x), rs, amax)
+    else
+        fill!(rs, one(R))
     end
     original = all(isone, rs) ? nothing : (_copy_W(W, original_buffer), pivot)
     if original !== nothing
