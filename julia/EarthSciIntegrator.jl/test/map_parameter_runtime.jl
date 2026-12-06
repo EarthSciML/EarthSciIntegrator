@@ -149,11 +149,13 @@ end
             "Gas" => Dict(
                 "species" => Dict("N2" => Dict("constant" => true, "default" => 1.0), "N" => Dict("default" => 0.0)),
                 "parameters" => Dict("k" => Dict("default" => 0.1)),
-                "reactions" => [Dict(
-                    "id" => "loss", "rate" => "k",
-                    "substrates" => [Dict("species" => "N2", "stoichiometry" => 1)],
-                    "products" => [Dict("species" => "N", "stoichiometry" => 2)]
-                )]
+                "reactions" => [
+                    Dict(
+                        "id" => "loss", "rate" => "k",
+                        "substrates" => [Dict("species" => "N2", "stoichiometry" => 1)],
+                        "products" => [Dict("species" => "N", "stoichiometry" => 2)]
+                    ),
+                ]
             )
         )
         doc["coupling"] = [edge("Init.a", "Gas.N2"), edge("Gas.N2", "Leaf.p")]
