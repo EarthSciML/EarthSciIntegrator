@@ -96,7 +96,6 @@ fn chained_parameter_maps_are_order_independent() {
             (0.0, 2.0),
             earthsci_ast::ProblemOptions {
                 compiler: Some(earthsci_ast::Compiler::Interpreter),
-                program_build: true,
                 ..Default::default()
             },
         )
