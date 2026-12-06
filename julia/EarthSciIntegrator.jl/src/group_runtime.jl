@@ -276,9 +276,9 @@ end
 Inside a group's run ([`GroupedSubcycleNode`](@ref)), the cell program of
 `prog` over the group sets with the group's cell, or `nothing`: outside a
 group, or for a program with no cell program over the sets (a rule that
-reads another cell along a set, a state the program writes that lacks a set),
-which is then evaluated over the whole domain, to the same values at the
-group's elements.
+reads another cell along a set, a state the program writes that lacks a set,
+or a state with a repeated group set). Those programs are evaluated over
+the whole domain.
 """
 function group_cell_program(prog)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
@@ -286,6 +286,12 @@ function group_cell_program(prog)
     cps = gc.programs
     entry = lock(cps.lock) do
         get!(cps.progs, prog) do
+            # EarthSciAST's cell copy keeps one stride per group set and
+            # would read or write the wrong slot if that set repeats.
+            layout = EarthSciAST.tile_layout(prog)
+            for blocks in (layout.u, layout.aux), block in blocks
+                any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
+            end
             try
                 (EarthSciAST.cell_program(prog, cps.sets), Any[])
             catch err

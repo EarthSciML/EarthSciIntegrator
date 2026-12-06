@@ -524,7 +524,8 @@ site, its first plan-wide slot, the slot of its function `g_K`'s first cell
 in the switching document `g`, and its cells; the number of the plan's
 parameters (`p` longer than that carries shifts); the right-hand-side,
 Jacobian and time-derivative documents with their comparisons shifted, where
-they have any; and the forcing sets each last evaluated with.
+they have any; and the forcing sets each last evaluated with. The blocks of
+`g` for the sites are kept in site order for group-local evaluation.
 """
 struct SwitchingDocs
     sites::Vector{NTuple{3, Int}}
@@ -538,6 +539,13 @@ struct SwitchingDocs
     rhs_fs::EpochSetRef
     jac_fs::EpochSetRef
     time_fs::EpochSetRef
+    blocks::Vector{EarthSciAST.TileBlock}
+end
+
+function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs)
+    by_base = Dict(b.base => b for b in EarthSciAST.tile_layout(g.prog).u)
+    blocks = EarthSciAST.TileBlock[by_base[gs] for (_, gs, _) in sites]
+    return SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks)
 end
 
 _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
@@ -584,10 +592,8 @@ function foreach_switching_point(f, sw::SwitchingDocs, gc)
         return nothing
     end
     # The other cells of a cell program's output are unspecified.
-    layout = EarthSciAST.tile_layout(sw.g.prog).u
     sets = gc.programs.sets
-    for (slot, gs, _) in sw.sites
-        block = layout[findfirst(b -> b.base == gs, layout)]
+    for ((slot, gs, _), block) in zip(sw.sites, sw.blocks)
         for cell in eachcol(gc.cells)
             ranges = map(block.sets, block.storage) do set, storage
                 i = findfirst(==(set), sets)

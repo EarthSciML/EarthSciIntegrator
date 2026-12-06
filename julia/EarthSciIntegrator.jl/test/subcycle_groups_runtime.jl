@@ -73,19 +73,25 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
     build(doc) = SG.build_plan_document("group.esm", "group", (0.0, 1.0); json = JSON.json(doc))
     bind(d, L) = SG.bind_document(d, L, String[], "group")
     cmp = Dict("op" => "<", "args" => Any["Z.x", 0.5])
-    sw_doc = document(Dict("x" => state), [rate("Z.x", Dict("op" => "ifelse", "args" => Any[cmp, 1.0, 2.0]))])
+    cmp2 = Dict("op" => ">", "args" => Any["Z.x", -0.5])
+    tail = Dict("op" => "ifelse", "args" => Any[cmp2, 2.0, 3.0])
+    sw_doc = document(Dict("x" => state), [rate("Z.x", Dict("op" => "ifelse", "args" => Any[cmp, 1.0, tail]))])
     raw = build(sw_doc)
     L = SG.canonical_layout(raw)
-    sites = [1 => only(SG.discover(sw_doc))]
+    # Program layout orders g_10 before g_2, unlike the plan's site order.
+    sites = [k => s for (k, s) in zip([2, 10], SG.discover(sw_doc))]
     shifted = bind(build(SG.with_shifts(sw_doc, sites)), L)
     remap = similar(raw.perm, raw.nslots)
     for (name, slot) in raw.slots
         remap[slot] = shifted.slots[name]
     end
-    sd = SG.ShiftedDoc(shifted, [(shifted.slots["SwitchingEval.shift_1[1,1]"], 1, 4)], remap)
+    shifts = [(shifted.slots["SwitchingEval.shift_$k[1,1]"], 4 * i - 3, 4) for (i, (k, _)) in enumerate(sites)]
+    sd = SG.ShiftedDoc(shifted, shifts, remap)
     g = bind(build(SG.switching_document(sw_doc, sites)), L)
-    gs = g.slots["SwitchingEval.g_1[1,1]"]
-    sw = SG.SwitchingDocs([(1, gs, 4)], Int8[1], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
+    @test gs[1] > gs[2]
+    gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
     op = (sw = sw, forcing = nothing)
     zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
     hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
@@ -94,7 +100,7 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
     u, p = [0.0, 1.0, 0.25, -1.0], [Inf, Inf, -Inf]
     full = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
     @test full == [1.0, 1.0, 2.0, 1.0]
-    full_g = SG.evaluate(du -> du[gs:(gs + 3)], g, u, Float64[], 0.0)
+    full_g = SG.evaluate(du -> [du[slot + i] for slot in gs for i in 0:3], g, u, Float64[], 0.0)
     cps = SG.CellPrograms(["cell"])
     for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
         scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
@@ -119,7 +125,7 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
                     @test du[off] === full_g[slot]
                 end
             end
-            @test reported == (gc === nothing ? collect(1:4) : within)
+            @test reported == (gc === nothing ? collect(1:8) : vcat(within, within .+ 4))
         end
     end
     # A shifted document without a cell program may still read shifts at
@@ -127,6 +133,22 @@ _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
     cps.progs[shifted.prog] = nothing
     task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
         @test SG.switching_cells(sw) === nothing
+    end
+
+    # A held state may repeat a group axis even though the evolved state
+    # carries it once. Reading the diagonal must still use both strides.
+    repeated = merge(state, Dict("shape" => ["cell", "cell"]))
+    diag = Dict(
+        "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+        "ranges" => Dict("i" => Dict("from" => "cell"), "j" => Dict("from" => "level")),
+        "expr" => Dict("op" => "index", "args" => ["Z.h", "i", "i"])
+    )
+    hd = bind(build(document(Dict("x" => state, "h" => repeated), [rate("Z.x", diag), rate("Z.h", zero)])), L)
+    h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[1.0, 2.0, 5.0, 7.0]], nothing)
+    repeated_held = SG.with_held(hd, h, "group")
+    task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
+        @test SG.group_cell_program(repeated_held.prog) === nothing
+        @test SG.evaluate(du -> du[repeated_held.perm], repeated_held, u, Float64[], 0.0) == [1.0, 7.0, 1.0, 7.0]
     end
 end
 
