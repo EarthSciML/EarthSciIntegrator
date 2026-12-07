@@ -795,7 +795,13 @@ pub fn imp_adjoint_step<T: Scalar>(
                 pc = sum_ascending(pcs, np);
             }
         }
-        ImplicitForm::Theta { theta } => {
+        ImplicitForm::Theta { linearized: true, .. } => {
+            unreachable!("the build refuses the adjoint of a linearized Theta step (D198)")
+        }
+        ImplicitForm::Theta {
+            theta,
+            linearized: false,
+        } => {
             let th = *theta;
             let (un, unew) = (&st.y[0], &st.y[1]);
             let mut om = lam.to_vec();

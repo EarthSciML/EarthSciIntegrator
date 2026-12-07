@@ -526,6 +526,69 @@ fn matches_the_hand_written_scheme() {
     }
 }
 
+/// D198: with `implicit_solve: "linearized"` each vertically implicit
+/// θ-step is one linear solve. The slice's operators are linear and
+/// autonomous, so it is the converged θ-step, and the hand-written scheme,
+/// to rounding, with one right-hand-side call per θ-step instead of a Newton
+/// iteration's. A forward substep makes one call in either mode (no
+/// first-same-as-last evaluation).
+#[test]
+fn linearized_theta_steps_match_the_hand_written_scheme_in_fewer_calls() {
+    let y0 = SL.smooth();
+    let (dt, ns, steps) = (0.2, 6, 5);
+    let calls = |v: serde_json::Value| {
+        let r = rc(v, dt);
+        let s = RunSpec::<f64>::with_problem(SL.problem(y0.clone()), &r, (0.0, dt * steps as f64), None)
+            .unwrap();
+        let fwd = s.forward(&y0, &[]).unwrap();
+        (fwd.outputs.last().unwrap().1.clone(), fwd.rhs_calls)
+    };
+    for frozen in [false, true] {
+        let conv = node(ns, "implicit", 0.1, frozen);
+        let mut lin = conv.clone();
+        lin["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+        let (got, n_lin) = calls(lin);
+        let (conv_y, n_conv) = calls(conv);
+        let mut want = y0.clone();
+        for _ in 0..steps {
+            want = hand_step(&SL, &want, dt, ns, Some(0.55), frozen);
+        }
+        let (e, ec) = (max_rel(&got, &want), max_rel(&got, &conv_y));
+        eprintln!("frozen {frozen}: linearized against hand {e:e}, against converged {ec:e}; calls {n_lin} against {n_conv}");
+        assert!(e < 1e-12 && ec < 1e-10, "frozen {frozen}: {e:e} {ec:e}");
+        // Per step: the slow operator 3 times, then (1 + ns/2 + ns) substeps
+        // each with one forward call and one θ-step call.
+        let substeps = (1 + ns / 2 + ns) as u64;
+        assert_eq!(n_lin, steps as u64 * (3 + 2 * substeps), "frozen {frozen}");
+        assert!(n_conv > n_lin);
+        // jacobian "stage": the slice's Jacobian is constant, so reusing the
+        // stage's first factorization changes nothing but the work.
+        let mut stage = node(ns, "implicit", 0.1, frozen);
+        stage["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+        stage["split_explicit"]["fast_alg"]["forward_backward"]["jacobian"] = json!("stage");
+        let (st, n_st) = calls(stage);
+        let es = max_rel(&st, &want);
+        eprintln!("frozen {frozen}: stage Jacobian against hand {es:e}");
+        assert!(es < 1e-12 && n_st == n_lin, "frozen {frozen}: {es:e} {n_st}");
+    }
+    // jacobian "stage" needs the linearized step.
+    let mut bad = node(ns, "implicit", 0.1, false);
+    bad["split_explicit"]["fast_alg"]["forward_backward"]["jacobian"] = json!("stage");
+    let refused = |bad: serde_json::Value| {
+        RunConfig::from_value(&json!({
+            "esm_integrator": "0.1.0", "model": "toy:acoustic_slice",
+            "schedule": bad, "step": {"dt": dt}
+        }))
+        .and_then(|c| c.schedule_node().map(|_| ()))
+        .is_err()
+    };
+    assert!(refused(bad));
+    // The option belongs to the implicit vertical.
+    let mut bad = node(ns, "explicit", 0.1, false);
+    bad["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+    assert!(refused(bad));
+}
+
 #[test]
 fn horizontal_forward_backward_limit_is_cs_tau_over_dx_one() {
     // One layer: no w, so the system is u_t = −p_x, p_t = −cs² u_x, and

@@ -94,6 +94,9 @@ pub enum ImplicitForm {
     },
     Theta {
         theta: f64,
+        /// `implicit_solve: "linearized"` (D198): one linearly implicit
+        /// step, `(I − hθJ(u_n, t_n)) Δ = h f(u_n, t_n)`.
+        linearized: bool,
     },
     ImexEuler {
         /// `implicit_solve: "linearized"` (D43).
@@ -146,7 +149,8 @@ const TIGHT_STALL: usize = 3;
 
 impl Implicit {
     /// Builds the method from a table. `theta` is the θ-method's leaf option;
-    /// `linearized` and `has_explicit` describe an IMEX Euler leaf.
+    /// `linearized` is the leaf's `implicit_solve: "linearized"` (an IMEX
+    /// Euler or θ-method leaf) and `has_explicit` describes an IMEX Euler leaf.
     pub fn from_tableau(
         t: &Tableau,
         theta: Option<f64>,
@@ -199,7 +203,7 @@ impl Implicit {
                 if !(0.0..=1.0).contains(&theta) {
                     return Err(format!("theta = {theta} is outside [0, 1]"));
                 }
-                ImplicitForm::Theta { theta }
+                ImplicitForm::Theta { theta, linearized }
             }
             (Family::Imex, Form::ImexEuler) => ImplicitForm::ImexEuler {
                 linearized,
@@ -214,7 +218,10 @@ impl Implicit {
         };
         // The θ-method is second order at θ = 1/2 (its table's note).
         let order = match &form {
-            ImplicitForm::Theta { theta } if *theta == 0.5 => 2,
+            ImplicitForm::Theta {
+                theta,
+                linearized: false,
+            } if *theta == 0.5 => 2,
             _ => t.order,
         };
         Ok(Implicit {
@@ -266,7 +273,7 @@ impl Implicit {
     pub fn w_gamma(&self) -> Option<f64> {
         match &self.form {
             ImplicitForm::Sdirk { gamma, .. } => Some(*gamma),
-            ImplicitForm::Theta { theta } => (*theta != 0.0).then_some(*theta),
+            ImplicitForm::Theta { theta, .. } => (*theta != 0.0).then_some(*theta),
             ImplicitForm::ImexEuler { .. } => Some(1.0),
         }
     }
@@ -373,6 +380,8 @@ impl Implicit {
             newton_iters: 0,
             newton_solves: 0,
             mass: None,
+            reuse: None,
+            factored: None,
         }
     }
 
@@ -389,6 +398,7 @@ impl Implicit {
         t: f64,
         h: f64,
     ) -> Option<f64> {
+        w.factored = None;
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
         w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
@@ -552,7 +562,7 @@ impl Implicit {
                     }
                 }
             }
-            ImplicitForm::Theta { theta } => {
+            ImplicitForm::Theta { theta, linearized } => {
                 let th = *theta;
                 if th == 0.0 {
                     // Forward Euler: no solve.
@@ -565,9 +575,58 @@ impl Implicit {
                     w.y[1].copy_from_slice(&w.unew);
                     return ImplicitOutcome::Done(None);
                 }
-                let Some(sigma) = self.factor(w, jac, Part::All, un, t, h) else {
-                    return ImplicitOutcome::Singular;
+                // D198: a linearized θ-step may reuse the factorization an
+                // earlier step of the same reuse group made with the same h.
+                let kept = match (w.reuse, w.factored) {
+                    (Some(g), Some((fg, hb, s)))
+                        if *linearized && fg == g && hb == h.to_bits() =>
+                    {
+                        Some(s)
+                    }
+                    _ => None,
                 };
+                let sigma = match kept {
+                    Some(s) => s,
+                    None => {
+                        let Some(sigma) = self.factor(w, jac, Part::All, un, t, h) else {
+                            return ImplicitOutcome::Singular;
+                        };
+                        if *linearized {
+                            w.factored = w.reuse.map(|g| (g, h.to_bits(), sigma));
+                        }
+                        sigma
+                    }
+                };
+                if *linearized {
+                    // (σI − J(u_n)) Δ = f(u_n)/θ, σ = 1/(hθ) (D198): the
+                    // θ-step's equation Δ = h((1 − θ) f(u_n) + θ f(u_n + Δ))
+                    // with f(u_n + Δ) replaced by f(u_n) + J Δ, everything at
+                    // t_n. One right-hand-side call, no convergence test.
+                    f(Part::All, &mut w.r, un, t);
+                    w.nf += 1;
+                    let inv = T::from_f64(1.0 / th);
+                    for x in w.r.iter_mut() {
+                        *x *= inv;
+                    }
+                    if let Some(m) = &w.mass {
+                        // An algebraic row (spec/methods.md §14.3), whose
+                        // W row is −J: 0 = g(u_n) + J Δ.
+                        let g = T::from_f64(th);
+                        for (x, &a) in w.r.iter_mut().zip(m.iter()) {
+                            if a {
+                                *x *= g;
+                            }
+                        }
+                    }
+                    w.lu.solve(&mut w.r);
+                    for j in 0..n {
+                        w.unew[j] = un[j] + w.r[j];
+                    }
+                    w.z[0].copy_from_slice(&w.r);
+                    w.y[0].copy_from_slice(un);
+                    w.y[1].copy_from_slice(&w.unew);
+                    return ImplicitOutcome::Done(None);
+                }
                 w.tau.copy_from_slice(un);
                 if th != 1.0 {
                     f(Part::All, &mut w.fs, un, t);
@@ -807,6 +866,13 @@ pub struct ImplicitWork<T> {
     /// Newton iterations and Newton solves, cumulative (statistics only).
     pub newton_iters: usize,
     pub newton_solves: usize,
+    /// The caller's reuse group for a linearized θ-step (D198): `Some(g)`
+    /// lets the step reuse the factorization an earlier step of group `g`
+    /// made with the same `h`, instead of forming `J` again.
+    pub reuse: Option<u64>,
+    /// The group, `h` (its bits) and `σ` of the factorization in `lu`,
+    /// when a linearized θ-step of a reuse group made it.
+    factored: Option<(u64, u64, f64)>,
 }
 
 #[cfg(test)]
@@ -874,6 +940,95 @@ mod tests {
                 Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), false, false).unwrap();
             let p = (run(&m, 0.02) / run(&m, 0.01)).log2();
             assert!((p - order).abs() < 0.2, "theta {th}: observed {p}");
+        }
+    }
+
+    /// One θ-step of a 2×2 system from `u0`, converged or linearized; the
+    /// step and the number of right-hand-side calls it made.
+    fn theta_step(
+        th: f64,
+        linearized: bool,
+        f: &mut PartRhsFn<'_, f64>,
+        jac: &mut PartJacFn<'_, f64>,
+        u0: &[f64],
+        h: f64,
+    ) -> (Vec<f64>, usize) {
+        let m = Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), linearized, false)
+            .unwrap();
+        let mut w = m
+            .workspace::<f64>(2, Structure::Dense, LinsolveKind::DenseLu)
+            .unwrap();
+        let mut nrm = |e: &[f64], _a: &[f64], _b: &[f64]| e[0].abs().max(e[1].abs()) / 1e-10;
+        let o = m.step(
+            &mut w,
+            f,
+            jac,
+            u0,
+            0.0,
+            h,
+            NewtonMode::Fixed,
+            false,
+            &mut { nrm },
+            &mut nrm,
+        );
+        assert_eq!(o, ImplicitOutcome::Done(None));
+        (w.unew.clone(), w.nf)
+    }
+
+    #[test]
+    fn linearized_theta_step_is_the_converged_one_for_an_affine_f() {
+        // f(u) = A u + b, autonomous and affine: the linearized θ-step (D198)
+        // solves the θ-step's equation exactly, with one call.
+        let a = [[-3.0, 40.0], [-40.0, -1.0]];
+        let b = [0.5, -2.0];
+        let mut f = |_p: Part, o: &mut [f64], u: &[f64], _t: f64| {
+            for i in 0..2 {
+                o[i] = a[i][0] * u[0] + a[i][1] * u[1] + b[i];
+            }
+        };
+        let mut jac = |_p: Part, m: &mut MatrixStorage<f64>, _u: &[f64], _t: f64| {
+            // Dense storage is column-major.
+            m.data_mut().copy_from_slice(&[a[0][0], a[1][0], a[0][1], a[1][1]]);
+        };
+        let u0 = [1.0, 0.25];
+        for th in [0.55, 1.0] {
+            let (lin, nl) = theta_step(th, true, &mut f, &mut jac, &u0, 0.1);
+            let (conv, nc) = theta_step(th, false, &mut f, &mut jac, &u0, 0.1);
+            assert_eq!(nl, 1);
+            assert!(nc >= 2, "theta {th}: the converged step made {nc} calls");
+            for i in 0..2 {
+                assert!(
+                    (lin[i] - conv[i]).abs() <= 1e-13 * conv[i].abs().max(1.0),
+                    "theta {th}: {lin:?} against {conv:?}"
+                );
+            }
+            // And it satisfies the θ-step's equation.
+            let (mut f0, mut f1) = ([0.0; 2], [0.0; 2]);
+            f(Part::All, &mut f0, &u0, 0.0);
+            f(Part::All, &mut f1, &lin, 0.1);
+            for i in 0..2 {
+                let r = lin[i] - u0[i] - 0.1 * ((1.0 - th) * f0[i] + th * f1[i]);
+                assert!(r.abs() < 1e-13, "theta {th}: residual {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn linearized_theta_step_is_one_newton_step_from_u_n() {
+        // f(u) = −u² (componentwise): (I − hθJ(u_n)) Δ = h f(u_n), by hand.
+        let mut f = |_p: Part, o: &mut [f64], u: &[f64], _t: f64| {
+            o[0] = -u[0] * u[0];
+            o[1] = -u[1] * u[1];
+        };
+        let mut jac = |_p: Part, m: &mut MatrixStorage<f64>, u: &[f64], _t: f64| {
+            m.data_mut().copy_from_slice(&[-2.0 * u[0], 0.0, 0.0, -2.0 * u[1]]);
+        };
+        let (u0, h, th) = ([1.0, 3.0], 0.2, 0.55);
+        let (got, n) = theta_step(th, true, &mut f, &mut jac, &u0, h);
+        assert_eq!(n, 1);
+        for i in 0..2 {
+            let want = u0[i] + h * (-u0[i] * u0[i]) / (1.0 + h * th * 2.0 * u0[i]);
+            assert!((got[i] - want).abs() < 1e-15, "{got:?}");
         }
     }
 

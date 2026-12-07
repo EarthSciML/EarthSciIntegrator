@@ -447,6 +447,10 @@ pub struct LeafCall<'a> {
     /// The index of the macro step the invocation is in (re-sharding,
     /// spec/partitioning.md §6.2).
     pub macro_step: usize,
+    /// A linearized θ-step's reuse group (D198): a step may reuse the
+    /// factorization an earlier step of the same group made with the same
+    /// step size. `None` factors at every step.
+    pub reuse_factor: Option<u64>,
 }
 
 /// Observe a model state immediately after an accepted interior stop.
@@ -780,7 +784,8 @@ impl<T: Scalar> LeafSpec<T> {
                 }
                 // Δq = (h(1−θ)) ψ(u_n) + θ (h ψ(u_{n+1})), the grouping of
                 // spec/adjoint.md §2.1.
-                ImplicitForm::Theta { theta } => {
+                // Linearized: the same grouping at u_n and u_n + Δ.
+                ImplicitForm::Theta { theta, .. } => {
                     let mut dq = 0.0;
                     if *theta != 1.0 {
                         dq += (h * (1.0 - theta)) * self.psi(&w.y[0]);
@@ -1356,6 +1361,7 @@ impl<T: Scalar> LeafSpec<T> {
                         |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
                     // Newton increments are never the signal's (§6.2).
                     let mut inc = |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, tol);
+                    w.reuse = call.reuse_factor;
                     let o = m.step(
                         w,
                         &mut fp,
