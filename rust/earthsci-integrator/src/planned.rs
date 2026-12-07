@@ -4722,7 +4722,7 @@ mod tests {
         let ids = [1, 9];
         let sites: Vec<_> = ids.into_iter().zip(sites).collect();
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
+            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None, Compiler::Native)
                 .unwrap()
                 .1
         };
@@ -4834,7 +4834,7 @@ mod tests {
             .collect();
         assert_eq!(sites.len(), 1);
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
+            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None, Compiler::Native)
                 .unwrap()
                 .1
         };
@@ -4959,7 +4959,7 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true));
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true), Compiler::Native);
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
