@@ -1,0 +1,35 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "every_map_clock",
+    "description": "Compare the clock and a state integrated alongside it at periodic map firings.",
+    "license": "MIT"
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "clock_time": {"type": "unknown", "units": "s", "default": -1},
+        "duration": {"type": "unknown", "units": "s", "default": -1},
+        "state_clock": {"type": "unknown", "units": "s", "default": 0},
+        "state_sample": {"type": "unknown", "units": "s", "default": -1},
+        "step_time": {"type": "unknown", "units": "s", "default": -1},
+        "wrapped_time": {"type": "unknown", "units": "s", "default": -1},
+        "time_observed": {"type": "unknown", "units": "s"},
+        "state_observed": {"type": "unknown", "units": "s"},
+        "duration_observed": {"type": "unknown", "units": "s"},
+        "dt": {"type": "parameter", "units": "s", "default": 1}
+      },
+      "equations": [
+        {"lhs": {"op": "D", "args": ["clock_time"], "wrt": "t"}, "rhs": 0},
+        {"lhs": {"op": "D", "args": ["duration"], "wrt": "t"}, "rhs": 0},
+        {"lhs": {"op": "D", "args": ["state_clock"], "wrt": "t"}, "rhs": 1},
+        {"lhs": {"op": "D", "args": ["state_sample"], "wrt": "t"}, "rhs": 0},
+        {"lhs": {"op": "D", "args": ["step_time"], "wrt": "t"}, "rhs": 0},
+        {"lhs": {"op": "D", "args": ["wrapped_time"], "wrt": "t"}, "rhs": 0},
+        {"lhs": "time_observed", "rhs": "t"},
+        {"lhs": "state_observed", "rhs": "state_clock"},
+        {"lhs": "duration_observed", "rhs": "dt"}
+      ]
+    }
+  }
+}

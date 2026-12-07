@@ -2770,6 +2770,8 @@ struct Exec<'a, 's, T: Scalar> {
     /// run's start, the end of none.
     every_last: HashMap<String, f64>,
     t_start: f64,
+    /// Maps in an `every` child see the state at the current firing.
+    min_map_time: f64,
 }
 
 /// What one macro step produced.
@@ -3296,6 +3298,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
+                let t = t0.max(self.min_map_time);
                 let params = increment_params.unwrap_or(&self.p);
                 let m = &self.sched.maps[*idx];
                 let dt = match m.bind {
@@ -3321,25 +3324,25 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 match self.recorded(&path)? {
                     Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, p, t0, dt, mk);
+                        m.op.apply_frozen(&mut out, u, p, t, dt, mk);
                         mask = mk.clone();
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
+                    None => m.op.apply(&mut out, u, p, t, dt, &mut mask),
                 }
                 // D146: parameter targets, from the same pre-map state.
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
-                    m.op.apply_params(&mut pn, u, p, t0, dt);
+                    m.op.apply_params(&mut pn, u, p, t, dt);
                     self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
                         map: *idx,
                         u_before: u.to_vec(),
-                        t: t0,
+                        t,
                         dt,
                         mask: mask.clone(),
                     });
@@ -3354,6 +3357,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 self.tape_out.push(TapeRecord::Map {
                     path,
+                    // The interval boundary serves subcycle replay.
                     t: t0,
                     dt,
                     mask,
@@ -3495,7 +3499,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             } => {
                 if next_firing(*period, *phase, t0) < t1 {
                     let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
-                    self.exec(child, u, a, t1, false)?;
+                    let min_map_time = self.min_map_time;
+                    self.min_map_time = min_map_time.max(t0);
+                    let result = self.exec(child, u, a, t1, false);
+                    self.min_map_time = min_map_time;
+                    result?;
                     self.every_last.insert(id.clone(), t1);
                 }
             }
@@ -4724,6 +4732,7 @@ impl<T: Scalar> RunSpec<T> {
             tight_newton,
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {

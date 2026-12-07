@@ -110,6 +110,23 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         ur, _, _ = ML.replay(run)
         @test ur == run.u
     end
+    @testset "maps sample at the current firing" begin
+        rc = joinpath(CONF, "run-configs", "valid", "every-map-clock.run.json")
+        out = mktempdir()
+        ML.write_plan(ML.plan(rc), out)
+        run, pp = ML.build_plan_run(out)
+        ML.forward!(run; history = true)
+        @test run.retcode == "Success"
+        t, u = run.outputs[end]
+        @test t == 96.0
+        # The last firing is at 77, in the step beginning at 72. The previous
+        # firing's step ended at 60, giving an accumulated dt of 24.
+        for (name, expected) in (("Box.clock_time", 72.0), ("Box.duration", 24.0), ("Box.state_sample", 72.0), ("Box.step_time", 84.0), ("Box.wrapped_time", 72.0))
+            @test only(u[ML.layout_dofs(pp, [name])]) == expected
+        end
+        ur, _, _ = ML.replay(run)
+        @test ur == run.u
+    end
     @testset "limits after a solve node (D138)" begin
         # toy_solve_limit (spec/toy-problems.md §1.13): lim = 0.1/(z + 0.01)
         # with z + z³ = 1, evaluated after the solve.

@@ -1,0 +1,27 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../toys/every_map_clock.esm",
+  "time": {"start": 0, "end": 96},
+  "operators": {
+    "capture": {
+      "map": {
+        "Box.clock_time": "Box.time_observed",
+        "Box.state_sample": "Box.state_observed",
+        "Box.duration": "Box.duration_observed"
+      },
+      "bind_dt": {"Box.dt": "node"}
+    },
+    "wrapped": {"map": {"Box.wrapped_time": "Box.time_observed"}},
+    "each_step": {"map": {"Box.step_time": "Box.time_observed"}},
+    "source": {"select": {"components": "Box"}}
+  },
+  "step": {"dt": 12},
+  "schedule": {
+    "sequence": [
+      {"every": {"map": "capture"}, "period": 24, "phase": 5},
+      {"every": {"sequence": [{"map": "wrapped"}]}, "period": 24, "phase": 5},
+      {"map": "each_step"},
+      {"leaf": "source", "alg": "ForwardEuler", "dt": "step"}
+    ]
+  }
+}

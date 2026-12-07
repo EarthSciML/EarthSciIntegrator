@@ -22,20 +22,20 @@ fn run_fixture(fixture: &str, case: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
         .join("map_limit_runtime")
         .join(fixture)
         .join(case);
-    let _ = std::fs::remove_dir_all(&dir);
-    plan(
-        &fx.join(format!("{case}.run.json")),
-        &Options::default(),
-        &AstDiffBands,
-    )
-    .and_then(|p| p.write(&dir))
-    .unwrap_or_else(|e| panic!("{case}: plan: {e}"));
-    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+    run_config(&fx.join(format!("{case}.run.json")), &dir)
+}
+
+fn run_config(rc: &Path, dir: &Path) -> (ForwardRun<f64>, RunSpec<f64>) {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", rc.display()));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
-        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+        .unwrap_or_else(|e| panic!("{}: run spec: {e}", rc.display()));
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
-        .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+        .unwrap_or_else(|e| panic!("{}: forward: {e}", rc.display()));
     (run, spec)
 }
 
@@ -195,6 +195,35 @@ fn every_node() {
     assert!((got - u).abs() <= 1e-14 * u, "{got} vs {u}");
     let rep = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
     assert_eq!(rep.outputs.last().unwrap().1, run.outputs.last().unwrap().1);
+}
+
+#[test]
+fn every_map_samples_at_the_current_firing() {
+    let rc = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/run-configs/valid/every-map-clock.run.json");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("map_limit_runtime/every_map_clock");
+    let (run, spec) = run_config(&rc, &dir);
+    let (t, u) = run.outputs.last().unwrap();
+    assert_eq!(*t, 96.0);
+    // The last periodic firing is at 77, in the step starting at 72.
+    // The previous firing's step ended at 60, giving an accumulated dt of 24.
+    for (name, expected) in [
+        ("Box.clock_time", 72.0),
+        ("Box.duration", 24.0),
+        ("Box.state_sample", 72.0),
+        ("Box.step_time", 84.0),
+        ("Box.wrapped_time", 72.0),
+    ] {
+        let i = spec
+            .problem
+            .variables
+            .iter()
+            .position(|v| v == name)
+            .unwrap();
+        assert_eq!(u[i], expected, "{name}");
+    }
+    let replay = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    assert_eq!(replay.outputs, run.outputs);
 }
 
 /// step.after (D138) on toy_solve_limit (spec/toy-problems.md §1.13): the
