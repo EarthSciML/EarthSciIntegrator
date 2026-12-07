@@ -4,7 +4,9 @@
 //! each operator's two derived documents. Every operator the schedule names
 //! is built from its entry `operators.<name>` and its documents, whose right
 //! -hand sides are EarthSciAST's public reentrant program
-//! (`rhs_program(esm_problem(path, tspan))`, native compiler, §8.1). The
+//! (`rhs_program_compiled(esm_problem(path, tspan), compiler)`, §8.1): a
+//! native problem whose program the run's compiler builds, `native` unless
+//! [`DataOptions::compiler`] says `xla`. The
 //! result is a [`ToyProblem`] (the runtime's problem type: operators,
 //! parameters, initial state, layout) plus the run config the schedule
 //! interpreter runs, made from the plan's resolved schedule and step.
@@ -27,8 +29,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    esm_problem, rhs_program, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
-    SlotKind,
+    esm_problem, rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions,
+    RhsProgram, SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
@@ -47,8 +49,9 @@ use std::sync::{Arc, Mutex};
 /// (spec/plan.md §6.2).
 const JACOBIAN_MODEL: &str = earthsci_integrator_planner::derived::JACOBIAN_MODEL;
 
-/// Build an EarthSciAST native program (§8.1). Shaped step inputs use the
-/// program's runtime array parameter slots. `base_path` anchors the
+/// Build an EarthSciAST program (§8.1): the document as a native problem,
+/// whose program `compiler` compiles (`native`, or `xla`). Shaped step inputs
+/// use the program's runtime array parameter slots. `base_path` anchors the
 /// document's relative references, as the directory of the file it was read
 /// from.
 fn build_input(
@@ -56,6 +59,7 @@ fn build_input(
     tspan: (f64, f64),
     runtime_array_parameters: bool,
     base_path: Option<std::path::PathBuf>,
+    compiler: Compiler,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
     let prob = esm_problem(
         input,
@@ -68,7 +72,8 @@ fn build_input(
         },
     )
     .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
-    let prog = rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))?;
+    let prog = rhs_program_compiled(&prob, compiler)
+        .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", compiler.as_str()))?;
     Ok((prob, prog))
 }
 
@@ -133,13 +138,16 @@ impl PlanFiles<'_> {
 struct PlanDocs<'a> {
     src: PlanFiles<'a>,
     parsed: RefCell<HashMap<String, Arc<Value>>>,
+    /// The compiler of every program built from the plan's documents.
+    compiler: Compiler,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>) -> Self {
+    fn new(src: PlanFiles<'a>, compiler: Compiler) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
+            compiler,
         }
     }
 
@@ -189,14 +197,20 @@ impl<'a> PlanDocs<'a> {
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
             (None, PlanFiles::Dir(dir, arrays)) => {
-                build_input(ProblemInput::Path(&dir.join(rel)), tspan, arrays, None)
+                build_input(
+                    ProblemInput::Path(&dir.join(rel)),
+                    tspan,
+                    arrays,
+                    None,
+                    self.compiler,
+                )
             }
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
     }
 
     /// In a split Jacobian, a shaped held state is a read-only input between
-    /// samples. Give the native compiler those inputs as runtime slots so
+    /// samples. Give the compiler those inputs as runtime slots so
     /// their expressions can be evaluated once per forcing epoch.
     fn build_split_jacobian(
         &self,
@@ -213,6 +227,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             true,
             self.src.base_path(rel),
+            self.compiler,
         ) {
             if held.iter().all(|name| {
                 prog.forcing_slots()
@@ -261,6 +276,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             self.src.array_inputs(),
             self.src.base_path(rel),
+            self.compiler,
         )
     }
 }
@@ -2210,7 +2226,7 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src);
+    let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     if names.is_empty() {
