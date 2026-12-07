@@ -5,7 +5,7 @@
 use earthsci_integrator::leaf::stop_rule;
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
-use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator::tape::{Tape, TapeRecord};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use std::path::Path;
@@ -205,6 +205,13 @@ fn every_map_samples_at_the_current_firing() {
     let (run, spec) = run_config(&rc, &dir);
     let (t, u) = run.outputs.last().unwrap();
     assert_eq!(*t, 96.0);
+    let index = |name: &str| {
+        spec.problem
+            .variables
+            .iter()
+            .position(|v| v == name)
+            .unwrap()
+    };
     // The last periodic firing is at 77, in the step starting at 72.
     // The previous firing's step ended at 60, giving an accumulated dt of 24.
     for (name, expected) in [
@@ -212,18 +219,50 @@ fn every_map_samples_at_the_current_firing() {
         ("Box.duration", 24.0),
         ("Box.state_sample", 72.0),
         ("Box.step_time", 84.0),
+        ("Box.subcycle_time", 78.0),
         ("Box.wrapped_time", 72.0),
     ] {
-        let i = spec
-            .problem
-            .variables
-            .iter()
-            .position(|v| v == name)
-            .unwrap();
-        assert_eq!(u[i], expected, "{name}");
+        assert_eq!(u[index(name)], expected, "{name}");
     }
-    let replay = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+    let tape = Tape::from_jsonl(&run.tape.to_jsonl()).unwrap();
+    let substeps: Vec<_> = tape
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TapeRecord::Map {
+                path,
+                t,
+                dt,
+                eval_time,
+                ..
+            } if path.starts_with("6/capture_substep_time") => Some((*t, *dt, *eval_time)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        substeps,
+        [
+            (60.0, 6.0, Some(72.0)),
+            (66.0, 6.0, Some(72.0)),
+            (72.0, 6.0, None),
+            (78.0, 6.0, None),
+        ]
+    );
+    let replay = spec.replay(&spec.u0(), &spec.problem.p, &tape).unwrap();
     assert_eq!(replay.outputs, run.outputs);
+    assert_eq!(replay.tape, tape);
+
+    let mut legacy = tape;
+    for record in &mut legacy.records {
+        if let TapeRecord::Map { eval_time, .. } = record {
+            *eval_time = None;
+        }
+    }
+    let legacy = Tape::from_jsonl(&legacy.to_jsonl()).unwrap();
+    let replay = spec.replay(&spec.u0(), &spec.problem.p, &legacy).unwrap();
+    let (_, u) = replay.outputs.last().unwrap();
+    assert_eq!(u[index("Box.clock_time")], 60.0);
+    assert_eq!(u[index("Box.wrapped_time")], 60.0);
 }
 
 /// step.after (D138) on toy_solve_limit (spec/toy-problems.md §1.13): the

@@ -3298,7 +3298,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
-                let t = t0.max(self.min_map_time);
                 let params = increment_params.unwrap_or(&self.p);
                 let m = &self.sched.maps[*idx];
                 let dt = match m.bind {
@@ -3306,7 +3305,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     BindKind::Macro => self.macro_dt,
                 };
                 let mut out = u.to_vec();
-                let mut mask = Vec::new();
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -3322,16 +3320,24 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     pb = q;
                     &pb
                 };
-                match self.recorded(&path)? {
-                    Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, p, t, dt, mk);
-                        mask = mk.clone();
+                let (eval_time, mask) = match self.recorded(&path)? {
+                    Some(TapeRecord::Map {
+                        eval_time, mask, ..
+                    }) => {
+                        m.op.apply_frozen(&mut out, u, p, eval_time.unwrap_or(t0), dt, mask);
+                        (*eval_time, mask.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, p, t, dt, &mut mask),
-                }
+                    None => {
+                        let t = t0.max(self.min_map_time);
+                        let mut mask = Vec::new();
+                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
+                        ((t.to_bits() != t0.to_bits()).then_some(t), mask)
+                    }
+                };
+                let t = eval_time.unwrap_or(t0);
                 // D146: parameter targets, from the same pre-map state.
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
@@ -3361,6 +3367,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     t: t0,
                     dt,
                     mask,
+                    eval_time,
                 });
             }
             SNode::Sequence {

@@ -133,7 +133,7 @@ end
 
 """A leading node's record (a solve's or a map's) with the step's Δ `dt`, which is known only after it ran (D182, D196); another record as it is."""
 stamp_dt(r::TapeRecord, dt) = r
-stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask)
+stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask, r.eval_time)
 
 """The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
 function limit_spec(list, prob::ToyProblem, what)
@@ -788,11 +788,11 @@ end
 
 function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
-    t = max(ta, ctx.min_map_time)
     Δ = tb - ta
     p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
+        t = max(ta, ctx.min_map_time)
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
         out = copy(u)               # entries the map does not write stay as they were
         apply!(node.op, out, mask, u, p, t, Δ)
@@ -803,10 +803,11 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
             run.pcur = pn
         end
         # The interval boundary serves subcycle replay.
-        push!(mode.tape, MapRecord(path, ta, Δ, mask))
+        push!(mode.tape, MapRecord(path, ta, Δ, mask, isequal(t, ta) ? nothing : t))
         return out
     else
         rec = tape_record(mode.tape, path, MapRecord, ta, tb)
+        t = something(rec.eval_time, ta)
         mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, t))
         isempty(param_writes(node.op)) ||
             throw(UnsupportedError("map $(opname(node.op)): replaying a map with parameter targets is not implemented in Julia (D146)"))

@@ -12,6 +12,7 @@
       "bind_dt": {"Box.dt": "node"}
     },
     "wrapped": {"map": {"Box.wrapped_time": "Box.time_observed"}},
+    "leading": {"map": {"Box.subcycle_time": "Box.time_observed"}},
     "each_step": {"map": {"Box.step_time": "Box.time_observed"}},
     "source": {"select": {"components": "Box"}}
   },
@@ -20,6 +21,15 @@
     "sequence": [
       {"every": {"map": "capture"}, "period": 24, "phase": 5},
       {"every": {"sequence": [{"map": "wrapped"}]}, "period": 24, "phase": 5},
+      {
+        "every": {
+          "subcycle": {"sequence": [{"id": "capture_substep_time", "map": "leading"}]},
+          "limits": [{"max": 6}],
+          "after": "capture_substep_time"
+        },
+        "period": 24,
+        "phase": 5
+      },
       {"map": "each_step"},
       {"leaf": "source", "alg": "ForwardEuler", "dt": "step"}
     ]
