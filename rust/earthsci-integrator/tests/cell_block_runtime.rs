@@ -139,6 +139,41 @@ fn land_cell_blocks_use_horizontal_axes_with_atmospheric_vertical_axis() {
 }
 
 #[test]
+fn wide_explicit_land_operator_and_horizontal_coupling() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/land_cell_block");
+    let mut model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("case.run.json"));
+    let layers = 2048;
+    model["index_sets"]["soil"]["size"] = json!(layers);
+    config["schedule"]["sequence"][0]["alg"] = json!("ForwardEuler");
+
+    let input = write_inputs("wide-explicit-land", &model, &config);
+    let plan_land = |input: &Path| {
+        plan(input, &Options::default(), &AstDiffBands)
+            .unwrap()
+            .structures["land"]
+            .clone()
+    };
+    let structure = plan_land(&input);
+    assert_eq!(structure.class, "cell_block");
+    let block = structure.block.unwrap().json;
+    let pattern = block["pattern"].as_array().unwrap();
+    assert_eq!(pattern.len(), 2 * layers - 1);
+    assert_eq!(block["lu_pattern"], block["pattern"]);
+    assert_eq!(block["ordering"], json!((1..=layers).collect::<Vec<_>>()));
+
+    model["models"]["M"]["equations"][0]["rhs"]["expr"] = json!({
+        "op": "index",
+        "args": ["s", {"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 3]}, "j", "k"]
+    });
+    let input = write_inputs("wide-explicit-horizontal", &model, &config);
+    let structure = plan_land(&input);
+    assert_eq!(structure.class, "general");
+    assert!(structure.block.is_none());
+}
+
+#[test]
 fn sparse_leaf_uses_scalar_unknowns_for_auto_selection() {
     let fx = fixture("cell_block_leaf");
     let mut model = read_json(&fx.join("model.esm"));

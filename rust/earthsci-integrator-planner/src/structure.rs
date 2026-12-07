@@ -5,14 +5,14 @@ use crate::axes::{Axes, Role};
 use crate::error::{PlanError, Result};
 use crate::locality::{band_reach, BandEntry, Class};
 use crate::model::ModelInfo;
-use crate::numeric::{band_has_references, walk_band_points};
+use crate::numeric::{band_has_references, cells, walk_band_points};
 use crate::operators::Operator;
 use crate::terms::Term;
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::Expr;
-use earthsci_astdiff::{CellBlocks, Ctx, FactorizationPlan, JacEntry, SysView};
+use earthsci_astdiff::{Ctx, JacEntry, SysView};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `structure.block` (§5.4): EarthSciASTDiff's factorization plan
 /// (`plan_factorization`), as `serialize_plan` writes it without its `type`
@@ -208,80 +208,214 @@ pub(crate) fn state_independent(expr: &Expr, state_dependent: &BTreeSet<String>)
         .all(|n| !state_dependent.contains(&intermediate_observed(n)))
 }
 
-/// Let EarthSciASTDiff lay out the cells and walk the ordinary bands. A
-/// false guard defers each reference-based band to the registry-aware walk.
-fn cell_blocks_with_operators(
+struct CellVariable {
+    extents: Vec<i64>,
+    cell_dims: Vec<usize>,
+    inner_dims: Vec<usize>,
+    offset: usize,
+}
+
+impl CellVariable {
+    fn local_element(&self, point: &[i64]) -> usize {
+        let mut index = self.offset;
+        let mut stride = 1;
+        for &dim in &self.inner_dims {
+            index += (point[dim] - 1) as usize * stride;
+            stride *= self.extents[dim] as usize;
+        }
+        index
+    }
+}
+
+type CellPattern = BTreeSet<(usize, usize)>;
+
+struct CellBlocks {
+    axes: Vec<String>,
+    vars: BTreeMap<String, CellVariable>,
+    size: usize,
+    pattern: CellPattern,
+}
+
+/// Check the guarded band points against the cell axes. A crossing can
+/// reject the layout without allocating a dense matrix. For pointwise
+/// operators, keep the distinct in-cell couplings for the factorization.
+fn cell_blocks(
     entries: &[JacEntry],
     sv: &SysView,
     ctx: &Ctx,
-    axes: &[String],
+    axes: Vec<String>,
     operators: &OperatorRegistry,
+    collect_pattern: bool,
 ) -> Result<Option<CellBlocks>> {
-    let mut plain = entries.to_vec();
-    for en in plain.iter_mut().filter(|en| band_has_references(en)) {
-        en.band.rows.clear();
-        en.band.ridx.clear();
-        en.band.contracted.clear();
-        en.band.guard = Some(Expr::Integer(0));
-    }
-    let Some(mut blocks) = earthsci_astdiff::cell_blocks(&plain, sv, ctx, axes)
-        .map_err(|e| PlanError::Internal(format!("cell_blocks: {}", e.0)))?
-    else {
-        return Ok(None);
-    };
-
-    let elements: HashMap<_, _> = blocks
-        .elements
-        .iter()
-        .enumerate()
-        .map(|(i, (v, cell))| ((v.as_str(), cell.clone()), i))
-        .collect();
-    for en in entries.iter().filter(|en| band_has_references(en)) {
-        let row = sv.variables[&en.u]
-            .shape
-            .as_ref()
-            .expect("cell block shape");
-        let col = sv.variables[&en.v]
-            .shape
-            .as_ref()
-            .expect("cell block shape");
-        let cell_dims: Vec<_> = axes
-            .iter()
-            .map(|axis| {
-                let r = row.iter().position(|d| d == axis).expect("cell block axis");
-                let c = col.iter().position(|d| d == axis).expect("cell block axis");
-                (r, c)
-            })
-            .collect();
-        let col_extents: Vec<_> = col.iter().map(|d| ctx.index_sets[d]).collect();
-        let local_cell = |shape: &[String], cell: &[i64]| {
-            shape
-                .iter()
-                .zip(cell)
-                .filter_map(|(d, &i)| (!axes.contains(d)).then_some(i))
-                .collect::<Vec<_>>()
+    let names: BTreeSet<_> = entries.iter().flat_map(|en| [&en.u, &en.v]).collect();
+    let mut vars = BTreeMap::new();
+    let mut size = 0;
+    for name in names {
+        let Some(shape) = sv.variables.get(name).and_then(|v| v.shape.as_ref()) else {
+            return Ok(None);
         };
-        let same_cell = walk_band_points(en, operators, true, |r, _, c| {
-            if c.len() != col.len() {
+        let mut cell_dims = Vec::with_capacity(axes.len());
+        for axis in &axes {
+            let mut dims = shape.iter().enumerate().filter(|(_, d)| *d == axis);
+            match (dims.next(), dims.next()) {
+                (Some((dim, _)), None) => cell_dims.push(dim),
+                _ => return Ok(None),
+            }
+        }
+        let inner_dims: Vec<_> = (0..shape.len())
+            .filter(|d| !cell_dims.contains(d))
+            .collect();
+        let extents: Vec<_> = shape
+            .iter()
+            .map(|d| {
+                ctx.index_sets.get(d).copied().ok_or_else(|| {
+                    PlanError::Internal(format!("cell_blocks: unknown index set `{d}`"))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let count = inner_dims
+            .iter()
+            .map(|&d| extents[d] as usize)
+            .product::<usize>();
+        vars.insert(
+            name.clone(),
+            CellVariable {
+                extents,
+                cell_dims,
+                inner_dims,
+                offset: size,
+            },
+        );
+        size += count;
+    }
+    let mut pattern = CellPattern::new();
+    for en in entries {
+        let (row, col) = (&vars[&en.u], &vars[&en.v]);
+        let mut visit = |r: &[i64], c: &[i64]| {
+            if c.len() != col.extents.len() {
                 return false;
             }
-            if c.iter().zip(&col_extents).any(|(&i, &n)| i < 1 || i > n) {
+            if c.iter().zip(&col.extents).any(|(&i, &n)| i < 1 || i > n) {
                 return true;
             }
-            if cell_dims.iter().any(|&(ri, ci)| r[ri] != c[ci]) {
+            if row
+                .cell_dims
+                .iter()
+                .zip(&col.cell_dims)
+                .any(|(&i, &j)| r[i] != c[j])
+            {
                 return false;
             }
-            let i = elements[&(en.u.as_str(), local_cell(row, r))];
-            let j = elements[&(en.v.as_str(), local_cell(col, c))];
-            blocks.pattern[i][j] = true;
+            if collect_pattern {
+                let (i, j) = (row.local_element(r), col.local_element(c));
+                if i != j {
+                    pattern.insert((i, j));
+                }
+            }
             true
-        })
-        .map_err(|e| PlanError::Internal(format!("cell_blocks: {e}")))?;
+        };
+        let same_cell = if band_has_references(en) {
+            walk_band_points(en, operators, true, |r, _, c| visit(r, c))
+                .map_err(|e| PlanError::Internal(format!("cell_blocks: {e}")))?
+        } else {
+            earthsci_astdiff::points::all_points(&en.band, &mut |r, _, _, c| Ok(visit(r, c)))
+                .map_err(|e| PlanError::Internal(format!("cell_blocks: {}", e.0)))?
+        };
         if !same_cell {
             return Ok(None);
         }
     }
-    Ok(Some(blocks))
+    Ok(Some(CellBlocks {
+        axes,
+        vars,
+        size,
+        pattern,
+    }))
+}
+
+/// Match EarthSciASTDiff's Markowitz order, breaking ties by natural index.
+/// Only the remaining neighbors of the pivot can change degree or add fill.
+fn sparse_markowitz(size: usize, pattern: &CellPattern) -> (Vec<usize>, CellPattern) {
+    let mut rows = vec![BTreeSet::new(); size];
+    let mut columns = vec![BTreeSet::new(); size];
+    for &(i, j) in pattern {
+        rows[i].insert(j);
+        columns[j].insert(i);
+    }
+    let cost = |r: &BTreeSet<usize>, c: &BTreeSet<usize>| r.len() as u128 * c.len() as u128;
+    let mut candidates: BTreeSet<_> = (0..size)
+        .map(|i| (cost(&rows[i], &columns[i]), i))
+        .collect();
+    let mut ordering = Vec::with_capacity(size);
+    let mut fill = CellPattern::new();
+    while let Some((_, pivot)) = candidates.pop_first() {
+        ordering.push(pivot);
+        let right = std::mem::take(&mut rows[pivot]);
+        let below = std::mem::take(&mut columns[pivot]);
+        for &i in right.union(&below) {
+            candidates.remove(&(cost(&rows[i], &columns[i]), i));
+        }
+        for &j in &right {
+            columns[j].remove(&pivot);
+        }
+        for &i in &below {
+            rows[i].remove(&pivot);
+            for &j in &right {
+                if i != j && rows[i].insert(j) {
+                    columns[j].insert(i);
+                    fill.insert((i, j));
+                }
+            }
+        }
+        for &i in right.union(&below) {
+            candidates.insert((cost(&rows[i], &columns[i]), i));
+        }
+    }
+    (ordering, fill)
+}
+
+impl CellBlocks {
+    fn into_block(self) -> Block {
+        let (ordering, fill) = sparse_markowitz(self.size, &self.pattern);
+        let mut position = vec![0; self.size];
+        for (i, &natural) in ordering.iter().enumerate() {
+            position[natural] = i + 1;
+        }
+        let mut pattern: Vec<_> = self
+            .pattern
+            .iter()
+            .map(|&(i, j)| [position[i], position[j]])
+            .collect();
+        // W = I − γJ always has the diagonal.
+        pattern.extend((1..=self.size).map(|i| [i, i]));
+        pattern.sort_unstable();
+        let mut lu_pattern = pattern.clone();
+        lu_pattern.extend(fill.into_iter().map(|(i, j)| [position[i], position[j]]));
+        lu_pattern.sort_unstable();
+        let vars: Vec<_> = self.vars.keys().cloned().collect();
+        let mut elements = Vec::with_capacity(self.size);
+        for (name, variable) in self.vars {
+            let ranges: Vec<_> = variable
+                .inner_dims
+                .iter()
+                .map(|&d| (1, variable.extents[d]))
+                .collect();
+            elements.extend(
+                cells(&ranges)
+                    .into_iter()
+                    .map(|indices| json!([name, indices])),
+            );
+        }
+        let json = json!({
+            "vars": vars,
+            "cell_axes": self.axes,
+            "elements": ordering.iter().map(|&i| &elements[i]).collect::<Vec<_>>(),
+            "ordering": ordering.iter().map(|&i| i + 1).collect::<Vec<_>>(),
+            "pattern": pattern,
+            "lu_pattern": lu_pattern,
+        });
+        Block { vars, json }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,10 +435,7 @@ fn structure_from(
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
-    // EarthSciASTDiff's `detect_structure_with` and `plan_factorization_with`
-    // each lay out the cells (`cell_blocks`), which evaluates every band
-    // point. They are laid out once here and both the class and the
-    // factorization plan read them (§5.4).
+    // The class and factorization use the same cell layout (§5.4).
     let base = earthsci_astdiff::detect_structure(&bands, &ctx);
     // D195: an operator run only frozen has no Jacobian to factor.
     let custom_blocks = if !frozen_only && !matches!(base, "empty" | "block_diagonal") {
@@ -329,11 +460,15 @@ fn structure_from(
         }
         if cell_axes.is_empty() {
             None
-        } else if bands.iter().any(band_has_references) {
-            cell_blocks_with_operators(&bands, sv, &ctx, &cell_axes, &operators)?
         } else {
-            earthsci_astdiff::cell_blocks(&bands, sv, &ctx, &cell_axes)
-                .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?
+            cell_blocks(
+                &bands,
+                sv,
+                &ctx,
+                cell_axes,
+                &operators,
+                locality == Class::Pointwise,
+            )?
         }
     } else {
         None
@@ -360,24 +495,21 @@ fn structure_from(
                 .is_some_and(|d| reads_t(earthsci_ast::free_variables(d)))
         });
 
-    let block =
-        if locality == Class::Pointwise && (class == "block_diagonal" || class == "cell_block") {
-            let plan = if let Some(blocks) = custom_blocks {
-                FactorizationPlan::CellBlock(earthsci_astdiff::cell_block_lu(&blocks))
-            } else {
-                earthsci_astdiff::plan_factorization(&bands, sv, &ctx, Some(&class))
-                    .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
-                    .ok_or_else(|| {
-                        PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
-                    })?
-            };
+    let block = match (locality, custom_blocks) {
+        (Class::Pointwise, Some(blocks)) => Some(blocks.into_block()),
+        (Class::Pointwise, None) if class == "block_diagonal" => {
+            let plan = earthsci_astdiff::plan_factorization(&bands, sv, &ctx, Some(&class))
+                .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
+                .ok_or_else(|| {
+                    PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
+                })?;
             let plan = earthsci_astdiff::serialize_plan(&plan);
             Some(block_of(plan.clone()).ok_or_else(|| {
                 PlanError::Internal(format!("serialize_plan gave no block LU: {plan}"))
             })?)
-        } else {
-            None
-        };
+        }
+        _ => None,
+    };
 
     let reaches: Vec<_> = pattern
         .iter()
@@ -524,6 +656,45 @@ mod tests {
                    "lu_pattern": [[1, 1], [2, 2]]})
         );
         assert_eq!(block_of(json!({"type": "column_block"})), None);
+    }
+
+    #[test]
+    fn sparse_cell_order_and_fill_match_dense_reference() {
+        let n = 4;
+        let off_diagonal: Vec<_> = (0..n)
+            .flat_map(|i| (0..n).filter(move |&j| i != j).map(move |j| (i, j)))
+            .collect();
+        for mask in 0..(1 << off_diagonal.len()) {
+            let pattern: CellPattern = off_diagonal
+                .iter()
+                .enumerate()
+                .filter_map(|(bit, &pair)| (mask & (1 << bit) != 0).then_some(pair))
+                .collect();
+            let matrix: Vec<Vec<_>> = (0..n)
+                .map(|i| {
+                    (0..n)
+                        .map(|j| i == j || pattern.contains(&(i, j)))
+                        .collect()
+                })
+                .collect();
+            let (order, fill) = sparse_markowitz(n, &pattern);
+            let expected = earthsci_astdiff::markowitz_ordering(&matrix);
+            assert_eq!(order.iter().map(|&i| i + 1).collect::<Vec<_>>(), expected);
+            let permuted: Vec<Vec<_>> = order
+                .iter()
+                .map(|&i| order.iter().map(|&j| matrix[i][j]).collect())
+                .collect();
+            let actual: Vec<Vec<_>> = order
+                .iter()
+                .map(|&i| {
+                    order
+                        .iter()
+                        .map(|&j| matrix[i][j] || fill.contains(&(i, j)))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(actual, earthsci_astdiff::lu_fill(&permuted));
+        }
     }
 
     #[test]
