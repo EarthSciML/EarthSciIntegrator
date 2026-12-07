@@ -125,6 +125,9 @@ pub struct SplitSpec<T: Scalar> {
     pub implicit_after: Vec<ImplicitAfterSpec<T>>,
     /// `ns`, even.
     pub substeps: usize,
+    /// D198: the linearized θ-steps form and factor their Jacobian once per
+    /// stage, at the stage's first substep, and reuse it in its others.
+    pub stage_jacobian: bool,
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D176).
     pub holds_any: bool,
@@ -474,6 +477,7 @@ impl<T: Scalar> SplitSpec<T> {
             let holds = StageHoldScope::current();
             let _average = (!averaging.is_empty()).then(AverageScope::enter);
             let mut y = yn.clone();
+            let stage_group = std::cell::Cell::new(0u64);
             for s in 0..mk {
                 let ta = t0 + s as f64 * tau;
                 let tb = if s + 1 == mk {
@@ -495,6 +499,15 @@ impl<T: Scalar> SplitSpec<T> {
                         op.lag(&y, &p, ta, s == 0);
                     }
                 }
+                // D198: one reuse group per stage and fast operator.
+                let group = self.stage_jacobian.then(|| {
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    if s == 0 {
+                        let g = NEXT.fetch_add(self.fast.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        stage_group.set(g);
+                    }
+                    stage_group.get()
+                });
                 for (fi, (f, fp)) in self.fast.iter().zip(fast_persist.iter_mut()).enumerate() {
                     // D185: a θ-step re-forms from its initial state. A
                     // forward step can reuse the result it already formed.
@@ -515,6 +528,7 @@ impl<T: Scalar> SplitSpec<T> {
                         record_stages: false,
                         tight_newton: cx.tight_newton,
                         macro_step: cx.macro_step,
+                        reuse_factor: group.map(|g| g + fi as u64),
                     };
                     let out = f.invoke_global(&mut y, fp, &call, Some(&r))?;
                     calls += out.rhs_calls;
