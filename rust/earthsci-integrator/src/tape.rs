@@ -78,6 +78,9 @@ pub enum TapeRecord {
         dt: f64,
         /// The map's recorded discrete decisions.
         mask: Vec<u8>,
+        /// Evaluation time when it differs from the interval start `t`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eval_time: Option<f64>,
     },
     Macro {
         path: String,
@@ -223,14 +226,27 @@ impl TapeRecord {
                 },
             ) => path == path2 && b(t, t2) && b(dt, dt2) && n == n2 && groups == groups2,
             (
-                R::Map { path, t, dt, mask },
+                R::Map {
+                    path,
+                    t,
+                    dt,
+                    mask,
+                    eval_time,
+                },
                 R::Map {
                     path: path2,
                     t: t2,
                     dt: dt2,
                     mask: mask2,
+                    eval_time: eval_time2,
                 },
-            ) => path == path2 && b(t, t2) && b(dt, dt2) && mask == mask2,
+            ) => {
+                path == path2
+                    && b(t, t2)
+                    && b(dt, dt2)
+                    && mask == mask2
+                    && eval_time.map(f64::to_bits) == eval_time2.map(f64::to_bits)
+            }
             (
                 R::Macro {
                     path,
@@ -653,6 +669,7 @@ mod tests {
                     t: 0.0,
                     dt: 0.1,
                     mask: vec![],
+                    eval_time: Some(0.1 / 3.0),
                 },
                 TapeRecord::Subcycle {
                     path: "0/root.2".into(),

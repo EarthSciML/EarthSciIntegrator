@@ -49,7 +49,9 @@ struct MapRecord <: TapeRecord
     t::Float64
     dt::Float64
     mask::Vector{Bool}
+    eval_time::Union{Nothing, Float64}
 end
+MapRecord(path, t, dt, mask) = MapRecord(path, t, dt, mask, nothing)
 
 """A `subcycle` invocation and its number of substeps; with `group` or `tolerance` (D196), each group's, in group order (`groups`, empty otherwise)."""
 struct SubcycleRecord <: TapeRecord
@@ -129,10 +131,14 @@ function _jline(io::IO, r::LeafRecord)
     end
     return print(io, "}")
 end
-_jline(io::IO, r::MapRecord) = print(
-    io, "{\"path\": ", _jstr(r.path), ", \"node\": \"map\", \"t\": ", _jnum(r.t),
-    ", \"dt\": ", _jnum(r.dt), ", \"mask\": [", join(map(_jbool, r.mask), ", "), "]}"
-)
+function _jline(io::IO, r::MapRecord)
+    print(
+        io, "{\"path\": ", _jstr(r.path), ", \"node\": \"map\", \"t\": ", _jnum(r.t),
+        ", \"dt\": ", _jnum(r.dt), ", \"mask\": [", join(map(_jbool, r.mask), ", "), "]"
+    )
+    r.eval_time === nothing || print(io, ", \"eval_time\": ", _jnum(r.eval_time))
+    return print(io, "}")
+end
 _jline(io::IO, r::SubcycleRecord) = print(
     io, "{\"path\": ", _jstr(r.path), ", \"node\": \"subcycle\", \"t\": ",
     _jnum(r.t), ", \"dt\": ", _jnum(r.dt), ", \"n\": ", r.n,
@@ -183,7 +189,8 @@ function read_tape(io::IO)
             end
             push!(tape, rec)
         elseif node == "map"
-            push!(tape, MapRecord(d["path"], _f(d["t"]), _f(d["dt"]), Bool.(d["mask"])))
+            eval_time = haskey(d, "eval_time") ? _f(d["eval_time"]) : nothing
+            push!(tape, MapRecord(d["path"], _f(d["t"]), _f(d["dt"]), Bool.(d["mask"]), eval_time))
         elseif node == "subcycle"
             push!(tape, SubcycleRecord(d["path"], _f(d["t"]), _f(d["dt"]), Int(d["n"]), Int.(get(d, "groups", Int[]))))
         elseif node == "macro"

@@ -133,7 +133,7 @@ end
 
 """A leading node's record (a solve's or a map's) with the step's Δ `dt`, which is known only after it ran (D182, D196); another record as it is."""
 stamp_dt(r::TapeRecord, dt) = r
-stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask)
+stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask, r.eval_time)
 
 """The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
 function limit_spec(list, prob::ToyProblem, what)
@@ -567,8 +567,10 @@ mutable struct ExecCtx{M}
     mode::M
     increment_params::Union{Nothing, AbstractVector}
     sample::Union{Nothing, Function}
+    # A map cannot read a time before an enclosing every invocation started.
+    min_map_time::Float64
 end
-ExecCtx(k, Δ, occ, mode, increments = nothing) = ExecCtx(k, Δ, occ, mode, increments, nothing)
+ExecCtx(k, Δ, occ, mode, increments = nothing, sample = nothing) = ExecCtx(k, Δ, occ, mode, increments, sample, -Inf)
 
 """Forward mode: controllers on, records written to `tape`."""
 struct ForwardMode
@@ -790,23 +792,26 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
     p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
+        t = max(ta, ctx.min_map_time)
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
         out = copy(u)               # entries the map does not write stay as they were
-        apply!(node.op, out, mask, u, p, ta, Δ)
+        apply!(node.op, out, mask, u, p, t, Δ)
         # D146: parameter targets, from the same pre-map state.
         if !isempty(param_writes(node.op))
             pn = copy(_params(run, mode))
-            apply_params!(node.op, pn, u, p, ta, Δ)
+            apply_params!(node.op, pn, u, p, t, Δ)
             run.pcur = pn
         end
-        push!(mode.tape, MapRecord(path, ta, Δ, mask))
+        # The interval boundary serves subcycle replay.
+        push!(mode.tape, MapRecord(path, ta, Δ, mask, isequal(t, ta) ? nothing : t))
         return out
     else
         rec = tape_record(mode.tape, path, MapRecord, ta, tb)
-        mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, ta))
+        t = something(rec.eval_time, ta)
+        mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, t))
         isempty(param_writes(node.op)) ||
             throw(UnsupportedError("map $(opname(node.op)): replaying a map with parameter targets is not implemented in Julia (D146)"))
-        return apply_frozen(node.op, u, p, ta, Δ, rec.mask)
+        return apply_frozen(node.op, u, p, t, Δ, rec.mask)
     end
 end
 
@@ -826,7 +831,7 @@ function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, 
             for (j, source, slot) in inc.read[i]
                 p[j] = history[source][slot]
             end
-            call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p)
+            call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
         end
         u = advance!(run, call, child, u, ta, tb)
         push!(history, u[inc.capture[i]] .- before)
@@ -854,7 +859,8 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::Float64)
     next_firing(node, ta) < tb || return u
     a = get(run.every_last, node.id, run.tspan[1])
-    u = advance!(run, ctx, node.child, u, a, tb)
+    child_ctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, ctx.increment_params, ctx.sample, max(ctx.min_map_time, ta))
+    u = advance!(run, child_ctx, node.child, u, a, tb)
     run.every_last[node.id] = tb
     return u
 end
