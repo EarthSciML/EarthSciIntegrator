@@ -506,6 +506,59 @@ pub(crate) struct Document {
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
+    /// `<operator>/<kind>`, for the opt-in evaluation profile (`ESI_PROFILE`).
+    pub(crate) label: String,
+}
+
+/// Opt-in wall-clock profile of document evaluations, by label: set
+/// `ESI_PROFILE=1` and the totals are printed to stderr at exit.
+mod eval_profile {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    type Table = Mutex<BTreeMap<String, (u64, f64)>>;
+
+    fn table() -> Option<&'static Table> {
+        static T: OnceLock<Option<Table>> = OnceLock::new();
+        T.get_or_init(|| {
+            std::env::var_os("ESI_PROFILE").map(|_| {
+                extern "C" fn dump() {
+                    if let Some(t) = table() {
+                        let t = t.lock().unwrap();
+                        let total: f64 = t.values().map(|v| v.1).sum();
+                        eprintln!("ESI_PROFILE: {total:.3} s in document evaluations");
+                        let mut rows: Vec<_> = t.iter().collect();
+                        rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+                        for (k, (n, secs)) in rows {
+                            eprintln!(
+                                "  {k:40} {n:8} calls {secs:10.3} s {:9.3} ms/call",
+                                1e3 * secs / *n as f64
+                            );
+                        }
+                    }
+                }
+                extern "C" {
+                    fn atexit(f: extern "C" fn()) -> i32;
+                }
+                unsafe { atexit(dump) };
+                Mutex::new(BTreeMap::new())
+            })
+        })
+        .as_ref()
+    }
+
+    pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
+        let Some(t) = table() else { return f() };
+        let start = Instant::now();
+        let r = f();
+        let dt = start.elapsed().as_secs_f64();
+        let mut t = t.lock().unwrap();
+        let e = t.entry(label.to_string()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += dt;
+        r
+    }
 }
 
 /// A [`CellScope`]'s sets and its cells' 1-based indices on them (`[D, n]`,
@@ -907,6 +960,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            label: String::new(),
         })
     }
 
@@ -981,13 +1035,31 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let fs = self.prog.forcing_set(self.timeline.at(t))?;
-        self.prog
-            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
+        eval_profile::time(&self.label, || {
+            let fs = self.prog.forcing_set(self.timeline.at(t))?;
+            self.prog
+                .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
+        })
     }
 
     /// [`Document::eval`] with the option to read the whole output in a scope.
     fn eval_with_scope<T: Scalar, R>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        at_cells: bool,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let label = if at_cells && cell_scope().is_some() {
+            format!("{}@cells", self.label)
+        } else {
+            self.label.clone()
+        };
+        eval_profile::time(&label, || self.eval_with_scope_inner(u, p, t, at_cells, g))
+    }
+
+    fn eval_with_scope_inner<T: Scalar, R>(
         &self,
         u: &[T],
         p: &[f64],
@@ -2794,6 +2866,10 @@ fn load_plan_from<T: Scalar>(
                 let doc = |prog: RhsProgram, path: &str| {
                     Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
                         .map_err(|e| refuse(name, path, e))
+                        .map(|mut d| {
+                            d.label = format!("{name}/switch");
+                            d
+                        })
                 };
                 let shifts: Vec<(String, usize, usize)> = sp
                     .ks
@@ -2841,11 +2917,14 @@ fn load_plan_from<T: Scalar>(
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
         let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
+        rhs.label = format!("{name}/rhs");
         let mut jacobian = match (jac_prog, jac_path) {
-            (Some(jp), Some(path)) => Some(
-                Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
-                    .map_err(|e| refuse(name, path, e))?,
-            ),
+            (Some(jp), Some(path)) => Some({
+                let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, path, e))?;
+                d.label = format!("{name}/jac");
+                d
+            }),
             _ => None,
         };
         // §5.4.1, §6.9 (D165): the held inputs, held first at the initial
@@ -2866,8 +2945,9 @@ fn load_plan_from<T: Scalar>(
             let hprog = sample_programs
                 .remove(hp.as_str())
                 .expect("held program was built before the forcing timeline");
-            let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
+            let mut values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
+            values.label = format!("{name}/held");
             let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, hp, e))?;
             // D177: a split_explicit fast operator's lagged observeds.
@@ -2908,10 +2988,13 @@ fn load_plan_from<T: Scalar>(
                         let prog = sample_programs
                             .remove(path.as_str())
                             .expect("sample program was built before the forcing timeline");
-                        Some(
-                            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
-                                .map_err(|e| refuse(name, path, e))?,
-                        )
+                        Some({
+                            let mut d =
+                                Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
+                                    .map_err(|e| refuse(name, path, e))?;
+                            d.label = format!("{name}/{kind}");
+                            d
+                        })
                     } else {
                         None
                     };
@@ -2933,8 +3016,9 @@ fn load_plan_from<T: Scalar>(
                 let lprog = sample_programs
                     .remove(lp.as_str())
                     .expect("lagged program was built before the forcing timeline");
-                let ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
+                let mut ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, lp, e))?;
+                ldoc.label = format!("{name}/lagged");
                 state = state
                     .with_lag(&lagged, &carried, ldoc)
                     .map_err(|e| refuse(name, lp, e))?;
@@ -2995,6 +3079,7 @@ fn load_plan_from<T: Scalar>(
             (Some(tp), Some(path)) => {
                 let mut d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
+                d.label = format!("{name}/time");
                 if let Some(state) = &held {
                     let offs = state
                         .offsets_in(&d.prog)
@@ -3398,8 +3483,9 @@ impl PlannedFrozen {
             }
             _ => OperatorRegistry::default(),
         };
-        let resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
+        let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, rpath, e))?;
+        resid.label = format!("{name}/resid");
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
             let x = format!(
@@ -3429,8 +3515,9 @@ impl PlannedFrozen {
                 let (_, jprog) = files
                     .build_program(jp, tspan)
                     .map_err(|e| refuse(name, jp, e))?;
-                let jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
+                let mut jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
                     .map_err(|e| refuse(name, jp, e))?;
+                jac.label = format!("{name}/resid_jac");
                 let zpos: HashMap<usize, usize> = zdofs
                     .iter()
                     .enumerate()
@@ -3687,6 +3774,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            label: format!("{}(copy)", self.label),
         })
     }
 }
@@ -4026,8 +4114,9 @@ impl PlannedProduct {
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
         let lv = program_dofs(&prog, |_| false);
-        let doc = Document::new(prog, &lv, params, forcing, timeline.clone())
+        let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
+        doc.label = format!("{name}/product");
         // An input or output variable, by its unscoped name (EarthSciASTDiff
         // declares it in the model `VjpEval`).
         let var = |v: &str| -> Result<String, Error> {
