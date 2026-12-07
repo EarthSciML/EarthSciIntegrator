@@ -752,40 +752,42 @@ function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
     for en in ext.rec_rows
         push!(recurrence_rows[en.u], en)
     end
-    independent = Dict{String, Bool}()
-    function band_linear(band)
-        names = EarthSciAST.free_variables(band.coef)
+    names = Set{String}()
+    function record_band!(band)
+        union!(names, EarthSciAST.free_variables(band.coef))
         for index in band.cidx
             union!(names, EarthSciAST.free_variables(index))
         end
         band.guard === nothing || union!(names, EarthSciAST.free_variables(band.guard))
-        return all(names) do name
-            n = intermediate_observed(name)
-            get!(() -> state_independent(m, (n,)), independent, n)
-        end
+        return nothing
     end
 
-    # `nothing` means there is no path from the column to an unheld state.
-    memo = Dict{String, Union{Nothing, Bool}}()
-    function column_linearity(column)
+    # Collect all bands on paths to an unheld state before walking the
+    # observed definitions, so shared dependencies are visited once.
+    memo = Dict{String, Bool}()
+    function reaches_state(column)
         rows = get(recurrence_rows, column, nothing)
-        rows === nothing && return column in m.held ? nothing : true
+        rows === nothing && return !(column in m.held)
         return get!(memo, column) do
-            paths = nothing
+            reachable = false
             for en in rows
                 en.v == column && continue
-                inner = column_linearity(en.v)
-                inner === nothing && continue
-                paths = something(paths, true) && inner && band_linear(en.band)
+                reaches_state(en.v) || continue
+                record_band!(en.band)
+                reachable = true
             end
-            paths === nothing && return nothing
-            return paths && all(en -> en.v != column || band_linear(en.band), rows)
+            if reachable
+                for en in rows
+                    en.v == column && record_band!(en.band)
+                end
+            end
+            return reachable
         end
     end
-    return all(ext.rows) do en
-        inner = column_linearity(en.v)
-        inner === nothing || (inner && band_linear(en.band))
+    for en in ext.rows
+        reaches_state(en.v) && record_band!(en.band)
     end
+    return state_independent(m, Set{String}(intermediate_observed(n) for n in names))
 end
 
 function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)

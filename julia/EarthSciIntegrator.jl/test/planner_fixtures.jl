@@ -82,19 +82,37 @@ end
 
     @testset "frozen recurrence linearity" begin
         document = JSON.parse(model)
-        row = document["models"]["M"]["equations"][end]["rhs"]
+        component = document["models"]["M"]
+        row = component["equations"][end]["rhs"]
         at_z = Dict("op" => "index", "args" => ["z", "i"])
-        lag = Dict("op" => "index", "args" => ["rate", Dict("op" => "-", "args" => ["i", 1])])
-        at_start = Dict("op" => "<=", "args" => ["i", 1])
-        config["schedule"] = frozen_schedule
         at_a = Dict("op" => "index", "args" => ["a", "i"])
+        at_start = Dict("op" => "<=", "args" => ["i", 1])
+        prev_i = Dict("op" => "-", "args" => ["i", 1])
+        function recurrence(input, name, scale)
+            lag = Dict("op" => "index", "args" => [name, prev_i])
+            memory = Dict("op" => "*", "args" => [scale, lag])
+            tail = Dict("op" => "+", "args" => [input, memory])
+            return Dict("op" => "ifelse", "args" => [at_start, input, tail])
+        end
+        config["schedule"] = frozen_schedule
         mktempdir() do dir
             path = joinpath(dir, "test.run.json")
             write(path, JSON.json(config))
             for (scale, linear) in ((0.5, true), (at_a, false))
-                memory = Dict("op" => "*", "args" => [scale, lag])
-                tail = Dict("op" => "+", "args" => [at_z, memory])
-                row["expr"] = Dict("op" => "ifelse", "args" => [at_start, at_z, tail])
+                row["expr"] = recurrence(at_z, "rate", scale)
+                write(joinpath(dir, "model.esm"), JSON.json(document))
+                plan = EarthSciIntegrator.plan(path)
+                @test plan.ctx.ops["table"].structure["linear_in_u"] == linear
+            end
+
+            # A lag coefficient also matters when another recurrence reads its row.
+            component["variables"]["upstream"] = Dict("type" => "unknown", "shape" => ["bin"])
+            upstream = deepcopy(row)
+            push!(component["equations"], Dict("lhs" => "upstream", "rhs" => upstream))
+            at_upstream = Dict("op" => "index", "args" => ["upstream", "i"])
+            row["expr"] = recurrence(at_upstream, "rate", 0.25)
+            for (scale, linear) in ((0.5, true), (at_a, false))
+                upstream["expr"] = recurrence(at_z, "upstream", scale)
                 write(joinpath(dir, "model.esm"), JSON.json(document))
                 plan = EarthSciIntegrator.plan(path)
                 @test plan.ctx.ops["table"].structure["linear_in_u"] == linear
