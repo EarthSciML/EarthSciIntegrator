@@ -131,6 +131,55 @@ const _CB_WIDE = [[[l + 3 * g for g in 0:15]; [48 + l, 51 + l]] for l in 1:3]
     @test u != run.outputs[1][2]
 end
 
+@testset "land cell blocks with an atmospheric vertical axis" begin
+    input = joinpath(CONF, "plans", "runtime", "land_cell_block", "case.run.json")
+    mktempdir() do out
+        CB.write_plan(CB.plan(input), out)
+        plan = JSON.parsefile(joinpath(out, "plan.json"))
+        @test plan["operators"]["land"]["structure"]["block"]["cell_axes"] == ["x", "y"]
+        run, _ = CB.build_plan_run(out)
+        land = first(_cb_leaves(run.root))
+        @test land.linsolve.kind === :block_lu
+        @test CB.structure(land.ops).blocks == [[cell, cell + 6] for cell in 1:6]
+        CB.forward!(run; history = true)
+        @test run.retcode == "Success"
+        @test run.outputs[end][2][1:12] ≈ fill(0.25, 12)
+    end
+end
+
+@testset "wide explicit land operator and horizontal coupling" begin
+    fx = joinpath(CONF, "plans", "runtime", "land_cell_block")
+    model = JSON.parsefile(joinpath(fx, "model.esm"))
+    config = JSON.parsefile(joinpath(fx, "case.run.json"))
+    layers = 2048
+    model["index_sets"]["soil"]["size"] = layers
+    config["schedule"]["sequence"][1]["alg"] = "ForwardEuler"
+    mktempdir() do dir
+        input = joinpath(dir, "case.run.json")
+        out = joinpath(dir, "plan")
+        write(input, JSON.json(config))
+        function plan_land()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            CB.write_plan(CB.plan(input), out)
+            return JSON.parsefile(joinpath(out, "plan.json"))["operators"]["land"]["structure"]
+        end
+        structure = plan_land()
+        @test structure["class"] == "cell_block"
+        block = structure["block"]
+        @test length(block["pattern"]) == 2 * layers - 1
+        @test block["lu_pattern"] == block["pattern"]
+        @test block["ordering"] == collect(1:layers)
+
+        model["models"]["M"]["equations"][1]["rhs"]["expr"] = Dict(
+            "op" => "index",
+            "args" => ["s", Dict("op" => "min", "args" => [Dict("op" => "+", "args" => ["i", 1]), 3]), "j", "k"]
+        )
+        structure = plan_land()
+        @test structure["class"] == "general"
+        @test !haskey(structure, "block")
+    end
+end
+
 @testset "sparse block LU with pivoting, fill and a mass mask" begin
     s = CB.cell_block_layout(5, [[1, 3, 5], [2, 4]])
     J = CB.SparseBlockJacobian{Float64}(s, 5)

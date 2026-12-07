@@ -52,7 +52,9 @@ fn run_config(
     let out = input.with_file_name("plan");
     planned.write(&out).unwrap();
     let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
-    let linsolve = lp.run_config.schedule["linsolve"].clone();
+    let schedule = &lp.run_config.schedule;
+    let first_leaf = schedule.get("sequence").map_or(schedule, |s| &s[0]);
+    let linsolve = first_leaf["linsolve"].clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
     let blocks = spec.schedule.leaves[0]
@@ -118,6 +120,57 @@ fn cell_block_leaf() {
             );
         }
     }
+}
+
+#[test]
+fn land_cell_blocks_use_horizontal_axes_with_atmospheric_vertical_axis() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/land_cell_block");
+    let model = read_json(&fx.join("model.esm"));
+    let config = read_json(&fx.join("case.run.json"));
+    let (run, blocks, chosen) = run_config("land-cell-block", &model, &config);
+    assert_eq!(chosen, json!({"block_lu": {"pivot": true, "refine": 0}}));
+    let expected: Vec<_> = (0..6).map(|cell| vec![cell, cell + 6]).collect();
+    assert_eq!(blocks, Some(expected));
+    // The two soil layers start equal and halve at each backward Euler step.
+    assert!(run.final_state()[..12]
+        .iter()
+        .all(|s| (s - 0.25).abs() < 1e-12));
+}
+
+#[test]
+fn wide_explicit_land_operator_and_horizontal_coupling() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/land_cell_block");
+    let mut model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("case.run.json"));
+    let layers = 2048;
+    model["index_sets"]["soil"]["size"] = json!(layers);
+    config["schedule"]["sequence"][0]["alg"] = json!("ForwardEuler");
+
+    let input = write_inputs("wide-explicit-land", &model, &config);
+    let plan_land = |input: &Path| {
+        plan(input, &Options::default(), &AstDiffBands)
+            .unwrap()
+            .structures["land"]
+            .clone()
+    };
+    let structure = plan_land(&input);
+    assert_eq!(structure.class, "cell_block");
+    let block = structure.block.unwrap().json;
+    let pattern = block["pattern"].as_array().unwrap();
+    assert_eq!(pattern.len(), 2 * layers - 1);
+    assert_eq!(block["lu_pattern"], block["pattern"]);
+    assert_eq!(block["ordering"], json!((1..=layers).collect::<Vec<_>>()));
+
+    model["models"]["M"]["equations"][0]["rhs"]["expr"] = json!({
+        "op": "index",
+        "args": ["s", {"op": "min", "args": [{"op": "+", "args": ["i", 1]}, 3]}, "j", "k"]
+    });
+    let input = write_inputs("wide-explicit-horizontal", &model, &config);
+    let structure = plan_land(&input);
+    assert_eq!(structure.class, "general");
+    assert!(structure.block.is_none());
 }
 
 #[test]

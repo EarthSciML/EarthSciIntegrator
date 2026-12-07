@@ -1,0 +1,17 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "time": {"start": 0, "end": 2},
+  "axes": {"horizontal": ["x", "y"], "vertical": "lev"},
+  "operators": {
+    "land": {"select": {"variables": ["M.s"]}},
+    "atmosphere": {"select": {"variables": ["M.w"]}}
+  },
+  "step": {"dt": 1},
+  "schedule": {
+    "sequence": [
+      {"leaf": ["land"], "alg": "BackwardEuler", "dt": "step"},
+      {"leaf": ["atmosphere"], "alg": "ForwardEuler", "dt": "step"}
+    ]
+  }
+}
