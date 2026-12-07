@@ -845,8 +845,6 @@ end
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op)
     m, axes = ctx.model, ctx.axes
-    # The cells are the run config's horizontal and vertical axes (§5.4, D123).
-    cax = cell_axes(axes)
     # EarthSciASTDiff's `detect_structure` and `plan_factorization` each lay
     # out the cells (`cell_blocks`), which evaluates every band point; they
     # are laid out once here, and the class and the plan both read them. An
@@ -855,9 +853,12 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     # (D151, D195).
     cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
     blocks = nothing
-    if !frozen_only && cax !== nothing && !(cls in (:empty, :block_diagonal))
-        blocks = any(band_has_references, a.band_dicts) ? cell_blocks_with_operators(a, cax, m.sizes) :
-            EarthSciASTDiff.cell_blocks(a.entries, a.sv, cax)
+    if !frozen_only && !(cls in (:empty, :block_diagonal))
+        cax = cell_axes(axes, a)
+        if cax !== nothing
+            blocks = any(band_has_references, a.band_dicts) ? cell_blocks_with_operators(a, cax, m.sizes) :
+                EarthSciASTDiff.cell_blocks(a.entries, a.sv, cax)
+        end
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
@@ -879,7 +880,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
     if loc === :pointwise && cls in (:block_diagonal, :cell_block)
         factorization = blocks === nothing ?
-            EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls, cell_axes = cax) :
+            EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls) :
             EarthSciASTDiff._cell_block_plan(blocks)
         p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
@@ -1313,9 +1314,12 @@ function derived_files(b::DiffBackend)
 end
 derived_files(::PlanBackend) = nothing
 
-"""The cell axes the structure reads (§5.4, D123): the horizontal axes in order, then the vertical one; `nothing` when there are none."""
-function cell_axes(axes::Axes)
+"""The cell axes the structure reads (§5.4): the horizontal axes in order, then the vertical one if any band endpoint uses it or one of its face sets; `nothing` when there are none."""
+function cell_axes(axes::Axes, a::OperatorArtifacts)
     c = String[axes.horizontal...]
-    axes.vertical === nothing || push!(c, axes.vertical)
+    if axes.vertical !== nothing
+        uses_vertical(name) = any(d -> cell_axis(axes, d) == axes.vertical, something(a.sv.variables[name].shape, ()))
+        any(en -> uses_vertical(en.u) || uses_vertical(en.v), a.entries) && push!(c, axes.vertical)
+    end
     return isempty(c) ? nothing : c
 end

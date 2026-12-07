@@ -52,7 +52,9 @@ fn run_config(
     let out = input.with_file_name("plan");
     planned.write(&out).unwrap();
     let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{case}: load: {e}"));
-    let linsolve = lp.run_config.schedule["linsolve"].clone();
+    let schedule = &lp.run_config.schedule;
+    let first_leaf = schedule.get("sequence").map_or(schedule, |s| &s[0]);
+    let linsolve = first_leaf["linsolve"].clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
     let blocks = spec.schedule.leaves[0]
@@ -118,6 +120,22 @@ fn cell_block_leaf() {
             );
         }
     }
+}
+
+#[test]
+fn land_cell_blocks_use_horizontal_axes_with_atmospheric_vertical_axis() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/land_cell_block");
+    let model = read_json(&fx.join("model.esm"));
+    let config = read_json(&fx.join("case.run.json"));
+    let (run, blocks, chosen) = run_config("land-cell-block", &model, &config);
+    assert_eq!(chosen, json!({"block_lu": {"pivot": true, "refine": 0}}));
+    let expected: Vec<_> = (0..6).map(|cell| vec![cell, cell + 6]).collect();
+    assert_eq!(blocks, Some(expected));
+    // The two soil layers start equal and halve at each backward Euler step.
+    assert!(run.final_state()[..12]
+        .iter()
+        .all(|s| (s - 0.25).abs() < 1e-12));
 }
 
 #[test]

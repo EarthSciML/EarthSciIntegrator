@@ -301,28 +301,42 @@ fn structure_from(
 ) -> Result<Structure> {
     let ctx = earthsci_astdiff::ctx_of(sv)
         .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
-    // The cells are the run config's horizontal and vertical axes (§5.4, D123).
-    let mut cax: Vec<String> = axes.horizontal.clone();
-    cax.extend(axes.vertical.iter().cloned());
-    let cell_axes = (!cax.is_empty()).then_some(cax.as_slice());
     // EarthSciASTDiff's `detect_structure_with` and `plan_factorization_with`
     // each lay out the cells (`cell_blocks`), which evaluates every band
     // point. They are laid out once here and both the class and the
     // factorization plan read them (§5.4).
     let base = earthsci_astdiff::detect_structure(&bands, &ctx);
-    let custom_blocks = match cell_axes {
-        // D195: an operator run only frozen has no Jacobian to factor, so
-        // its cells are never laid out.
-        _ if frozen_only => None,
-        Some(axes) if !matches!(base, "empty" | "block_diagonal") => {
-            if bands.iter().any(band_has_references) {
-                cell_blocks_with_operators(&bands, sv, &ctx, axes, &operators)?
-            } else {
-                earthsci_astdiff::cell_blocks(&bands, sv, &ctx, axes)
-                    .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?
+    // D195: an operator run only frozen has no Jacobian to factor.
+    let custom_blocks = if !frozen_only && !matches!(base, "empty" | "block_diagonal") {
+        // The horizontal axes define the cell. A vertical axis that no band
+        // endpoint uses (including through a face set) adds no cell dimension.
+        let mut cell_axes = axes.horizontal.clone();
+        if let Some(vertical) = &axes.vertical {
+            let uses_vertical = |name: &str| {
+                sv.variables
+                    .get(name)
+                    .and_then(|v| v.shape.as_ref())
+                    .is_some_and(|shape| {
+                        shape.iter().any(|d| axes.cell_axis(d) == vertical.as_str())
+                    })
+            };
+            if bands
+                .iter()
+                .any(|en| uses_vertical(&en.u) || uses_vertical(&en.v))
+            {
+                cell_axes.push(vertical.clone());
             }
         }
-        _ => None,
+        if cell_axes.is_empty() {
+            None
+        } else if bands.iter().any(band_has_references) {
+            cell_blocks_with_operators(&bands, sv, &ctx, &cell_axes, &operators)?
+        } else {
+            earthsci_astdiff::cell_blocks(&bands, sv, &ctx, &cell_axes)
+                .map_err(|e| PlanError::Internal(format!("detect_structure: {}", e.0)))?
+        }
+    } else {
+        None
     };
     // `detect_structure_with` with no column axis: the base class, or
     // `cell_block` when the cells hold every coupling.
@@ -351,18 +365,11 @@ fn structure_from(
             let plan = if let Some(blocks) = custom_blocks {
                 FactorizationPlan::CellBlock(earthsci_astdiff::cell_block_lu(&blocks))
             } else {
-                earthsci_astdiff::plan_factorization_with(
-                    &bands,
-                    sv,
-                    &ctx,
-                    Some(&class),
-                    None,
-                    cell_axes,
-                )
-                .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
-                .ok_or_else(|| {
-                    PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
-                })?
+                earthsci_astdiff::plan_factorization(&bands, sv, &ctx, Some(&class))
+                    .map_err(|e| PlanError::Internal(format!("plan_factorization: {}", e.0)))?
+                    .ok_or_else(|| {
+                        PlanError::Internal("plan_factorization gave no block_diagonal plan".into())
+                    })?
             };
             let plan = earthsci_astdiff::serialize_plan(&plan);
             Some(block_of(plan.clone()).ok_or_else(|| {
