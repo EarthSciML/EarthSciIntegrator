@@ -26,6 +26,101 @@ function with_observed_shape_variant(f, edit, fixture, case)
     end
 end
 
+@testset "frozen-only bands retain nested contraction sites" begin
+    # The table's bracket condition reads a[j], but its derivative is zero.
+    # A frozen-only operator reports the structural site alongside the
+    # ordinary and clamped table accesses, in the structure pass's order.
+    model = raw"""
+      {"esm":"2.4.0","metadata":{"name":"frozen_table","description":"Table contraction","license":"MIT"},
+       "index_sets":{"bin":{"kind":"interval","size":3}},
+       "models":{"M":{
+         "variables":{"a":{"type":"unknown","shape":["bin"],"default":1.0},
+                      "u":{"type":"unknown","shape":["bin"],"default":1.0},
+                      "z":{"type":"unknown","shape":["bin"],"default":1.0},
+                      "rate":{"type":"unknown","shape":["bin"]}},
+         "equations":[
+           {"lhs":{"op":"D","args":["a"],"wrt":"t"},"rhs":"a"},
+           {"lhs":{"op":"D","args":["u"],"wrt":"t"},"rhs":"rate"},
+           {"lhs":{"op":"D","args":["z"],"wrt":"t"},"rhs":"z"},
+           {"lhs":"rate","rhs":{"op":"faq","output_idx":["i"],"args":[],
+             "ranges":{"i":{"from":"bin"}},"expr":{"op":"faq","output_idx":[],"reduce":"+",
+               "args":["a","z"],"ranges":{"j":{"from":"bin"}},"expr":{"op":"ifelse","args":[
+                 {"op":"<=","args":[{"op":"index","args":["a","j"]},1]},
+                 {"op":"index","args":["z","j"]},{"op":"index","args":["z",3]}
+               ]}}}}
+         ]}}}
+    """
+    config = JSON.parse(
+        raw"""
+          {"esm_integrator":"0.1.0","model":"model.esm","time":{"start":0,"end":2},
+           "operators":{"table":{"select":{"variables":["M.u"]}},
+                        "active":{"select":{"variables":["M.a","M.z"]}}},
+           "step":{"dt":1},"schedule":{"leaf":"active","alg":"ForwardEuler","dt":"step","frozen":["table"]}}
+        """
+    )
+    frozen_schedule = config["schedule"]
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), model)
+        path = joinpath(dir, "test.run.json")
+        write(path, JSON.json(config))
+        plan = EarthSciIntegrator.plan(path)
+        structure = plan.ctx.ops["table"].structure
+        @test structure["class"] == "general"
+        @test !structure["linear_in_u"]
+        @test [(b["col"], b["col_idx"], get(b, "contracted", [])) for b in structure["bands"]] ==
+            [("M.a", ["j_j"], [["j_j", 1, 3]]), ("M.z", ["j_j"], [["j_j", 1, 3]]), ("M.z", [3], [])]
+        @test !haskey(first(plan.derived), "derived/table.jacobian.esm")
+
+        active = copy(frozen_schedule)
+        delete!(active, "frozen")
+        config["schedule"] = Dict("sequence" => [active, Dict("leaf" => "table", "alg" => "ForwardEuler", "dt" => "step")])
+        write(path, JSON.json(config))
+        plan = EarthSciIntegrator.plan(path)
+        @test [b["col"] for b in plan.ctx.ops["table"].structure["bands"]] == ["M.z", "M.z"]
+        @test haskey(first(plan.derived), "derived/table.jacobian.esm")
+    end
+
+    @testset "frozen recurrence linearity" begin
+        document = JSON.parse(model)
+        component = document["models"]["M"]
+        row = component["equations"][end]["rhs"]
+        at_z = Dict("op" => "index", "args" => ["z", "i"])
+        at_a = Dict("op" => "index", "args" => ["a", "i"])
+        at_start = Dict("op" => "<=", "args" => ["i", 1])
+        prev_i = Dict("op" => "-", "args" => ["i", 1])
+        function recurrence(input, name, scale)
+            lag = Dict("op" => "index", "args" => [name, prev_i])
+            memory = Dict("op" => "*", "args" => [scale, lag])
+            tail = Dict("op" => "+", "args" => [input, memory])
+            return Dict("op" => "ifelse", "args" => [at_start, input, tail])
+        end
+        config["schedule"] = frozen_schedule
+        mktempdir() do dir
+            path = joinpath(dir, "test.run.json")
+            write(path, JSON.json(config))
+            for (scale, linear) in ((0.5, true), (at_a, false))
+                row["expr"] = recurrence(at_z, "rate", scale)
+                write(joinpath(dir, "model.esm"), JSON.json(document))
+                plan = EarthSciIntegrator.plan(path)
+                @test plan.ctx.ops["table"].structure["linear_in_u"] == linear
+            end
+
+            # A lag coefficient also matters when another recurrence reads its row.
+            component["variables"]["upstream"] = Dict("type" => "unknown", "shape" => ["bin"])
+            upstream = deepcopy(row)
+            push!(component["equations"], Dict("lhs" => "upstream", "rhs" => upstream))
+            at_upstream = Dict("op" => "index", "args" => ["upstream", "i"])
+            row["expr"] = recurrence(at_upstream, "rate", 0.25)
+            for (scale, linear) in ((0.5, true), (at_a, false))
+                upstream["expr"] = recurrence(at_z, "upstream", scale)
+                write(joinpath(dir, "model.esm"), JSON.json(document))
+                plan = EarthSciIntegrator.plan(path)
+                @test plan.ctx.ops["table"].structure["linear_in_u"] == linear
+            end
+        end
+    end
+end
+
 @testset "observed shapes inferred from their definitions" begin
     function broadcast_coefficient(model, config)
         eq = only(e for e in model["models"]["Mtc"]["equations"] if e["lhs"] == "kg")
