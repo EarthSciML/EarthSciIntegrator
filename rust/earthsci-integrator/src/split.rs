@@ -109,9 +109,6 @@ pub struct SplitSpec<T: Scalar> {
     /// The operators evaluated once at `y^n` whose tendency is added to the
     /// first stage's slow tendency only (D186).
     pub frozen_first: Option<LeafSpec<T>>,
-    /// The held inputs the fast operators read in the first stage only and
-    /// as zero in the later stages (D197).
-    pub hold_first: Vec<String>,
     /// Parameter bindings for each scalar operator.
     pub scalar_binds: BTreeMap<String, Vec<(usize, BindKind)>>,
     /// Parameter bindings for each finishing operator.
@@ -281,11 +278,23 @@ impl<T: Scalar> SplitSpec<T> {
         cx: &StepCtx<'_>,
         persist: &mut LeafPersist,
     ) -> Result<u64, Error> {
+        self.step_with_hold_first(u, t0, t1, cx, persist, &[])
+    }
+
+    pub(crate) fn step_with_hold_first(
+        &self,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        cx: &StepCtx<'_>,
+        persist: &mut LeafPersist,
+        hold_first: &[String],
+    ) -> Result<u64, Error> {
         let held = RefCell::new(HeldFrozen {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
-        let outcome = self.step_stages(u, t0, t1, cx, &held);
+        let outcome = self.step_stages(u, t0, t1, cx, &held, hold_first);
         let mut held = held.into_inner();
         if outcome.is_ok() {
             held.commit();
@@ -301,6 +310,7 @@ impl<T: Scalar> SplitSpec<T> {
         t1: f64,
         cx: &StepCtx<'_>,
         held: &RefCell<HeldFrozen>,
+        hold_first: &[String],
     ) -> Result<u64, Error> {
         let delta = t1 - t0;
         let n = u.len();
@@ -439,7 +449,7 @@ impl<T: Scalar> SplitSpec<T> {
             // The fast operators' held inputs at the stage's predictor y*,
             // once per stage (D176): the substeps' leaves read these and
             // take none of their own.
-            let _stage = self.holds_any.then(|| {
+            let _stage = if self.holds_any {
                 let holds = StepHolds::default();
                 let scope = StageHoldScope::enter(holds.clone());
                 let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&holds));
@@ -447,14 +457,20 @@ impl<T: Scalar> SplitSpec<T> {
                 for (op, binds) in fast_ops.clone().filter(|(op, _)| op.holds()) {
                     let p = Self::bound_params(binds, cx, first_h);
                     op.hold(&ystar, &p, tk);
-                    // D197: the hold_first entries are zero after the
-                    // first stage.
-                    if k > 0 && !self.hold_first.is_empty() {
-                        op.zero_held(&self.hold_first);
+                    // D197: these inputs are zero after the first stage.
+                    if k > 0
+                        && !hold_first.is_empty()
+                        && op
+                            .hold_first_inputs()
+                            .is_some_and(|inputs| inputs.iter().any(|o| hold_first.contains(o)))
+                    {
+                        op.zero_held(hold_first)?;
                     }
                 }
-                scope
-            });
+                Some(scope)
+            } else {
+                None
+            };
             let holds = StageHoldScope::current();
             let _average = (!averaging.is_empty()).then(AverageScope::enter);
             let mut y = yn.clone();

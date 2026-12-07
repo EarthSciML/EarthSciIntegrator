@@ -49,7 +49,8 @@ impl RunConfig {
         Ok(rc)
     }
 
-    /// The schedule as a node tree.
+    /// The schedule as a node tree. Use [`crate::schedule::Schedule::from_value`]
+    /// to build a schedule that uses `hold_first`.
     pub fn schedule_node(&self) -> Result<Node, Error> {
         if self.schedule.as_str() == Some("auto") {
             return Err(Error::Unimplemented(
@@ -278,9 +279,6 @@ pub struct SplitExplicitNode {
     pub frozen: Option<Value>,
     /// The observeds `hold` names (D176).
     pub hold: Vec<String>,
-    /// The `hold` entries read as held in the first stage only and as zero
-    /// in the later stages (D197).
-    pub hold_first: Vec<String>,
     /// The observeds `lag` names (D177).
     pub lag: Vec<String>,
     /// The observeds `carry` names (D177).
@@ -502,9 +500,36 @@ struct MapNode {
     uses_increment: Option<Vec<IncrementBinding>>,
 }
 
+pub(crate) struct ParsedSchedule {
+    pub root: Node,
+    /// Nonempty `hold_first` lists by structural path, before id validation.
+    pub hold_first: BTreeMap<String, Vec<String>>,
+}
+
 impl Node {
     /// Parses a node; exactly one combinator key identifies its kind.
+    /// Use [`crate::schedule::Schedule::from_value`] for `hold_first`.
     pub fn from_value(v: &Value) -> Result<Node, Error> {
+        let parsed = Self::parse_schedule(v)?;
+        if !parsed.hold_first.is_empty() {
+            return Err(Error::Config(
+                "hold_first requires Schedule::from_value or RunSpec::with_problem".into(),
+            ));
+        }
+        Ok(parsed.root)
+    }
+
+    pub(crate) fn parse_schedule(v: &Value) -> Result<ParsedSchedule, Error> {
+        let mut hold_first = BTreeMap::new();
+        let root = Self::parse_at(v, "root", &mut hold_first)?;
+        Ok(ParsedSchedule { root, hold_first })
+    }
+
+    fn parse_at(
+        v: &Value,
+        path: &str,
+        hold_first: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<Node, Error> {
         let obj = v
             .as_object()
             .ok_or_else(|| Error::Config(format!("schedule node is not an object: {v}")))?;
@@ -562,7 +587,8 @@ impl Node {
                 let kids = s.sequence.or(s.strang).unwrap_or_default();
                 let children = kids
                     .iter()
-                    .map(Node::from_value)
+                    .enumerate()
+                    .map(|(i, child)| Self::parse_at(child, &format!("{path}.{i}"), hold_first))
                     .collect::<Result<Vec<_>, _>>()?;
                 if is_seq {
                     Ok(Node::Sequence { id: s.id, children })
@@ -595,7 +621,11 @@ impl Node {
                 }
                 Ok(Node::Subcycle {
                     id: s.id,
-                    child: Box::new(Node::from_value(&s.subcycle)?),
+                    child: Box::new(Self::parse_at(
+                        &s.subcycle,
+                        &format!("{path}.subcycle"),
+                        hold_first,
+                    )?),
                     n: s.n,
                     limits: s.limits,
                     resolution: s.resolution,
@@ -622,7 +652,11 @@ impl Node {
                 }
                 Ok(Node::Every {
                     id: e.id,
-                    child: Box::new(Node::from_value(&e.every)?),
+                    child: Box::new(Self::parse_at(
+                        &e.every,
+                        &format!("{path}.every"),
+                        hold_first,
+                    )?),
                     period: e.period,
                     phase: e.phase,
                 })
@@ -652,6 +686,15 @@ impl Node {
                         "split_explicit: epssm = {epssm} is outside [0, 1]"
                     )));
                 }
+                if !b.hold_first.is_empty() {
+                    let id = c.id.as_deref().unwrap_or(path);
+                    if let Some(o) = b.hold_first.iter().find(|o| !b.hold.contains(o)) {
+                        return Err(Error::Config(format!(
+                            "split_explicit {id}: hold_first names {o:?}, which hold does not name"
+                        )));
+                    }
+                    hold_first.insert(path.to_string(), b.hold_first);
+                }
                 Ok(Node::SplitExplicit(Box::new(SplitExplicitNode {
                     id: c.id,
                     slow: b.slow.names(),
@@ -661,7 +704,6 @@ impl Node {
                     epssm,
                     frozen: b.frozen,
                     hold: b.hold,
-                    hold_first: b.hold_first,
                     lag: b.lag,
                     carry: b.carry,
                     scalar: b.scalar.map(|s| s.names()).unwrap_or_default(),

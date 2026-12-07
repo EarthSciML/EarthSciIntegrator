@@ -3788,12 +3788,25 @@ fn hold_first_scheme(first: bool) -> (f64, f64, f64) {
 
 #[test]
 fn planned_hold_first() {
-    for first in [true, false] {
+    for (first, nested) in [(false, false), (true, false), (true, true)] {
         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("split_planned_hold_first_{first}"));
+            .join(format!("split_planned_hold_first_{first}_{nested}"));
         let input = planned_hold_first_case(&dir, first);
+        if nested {
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+            config["schedule"] = json!({
+                "id": "outer", "subcycle": config["schedule"].take(), "n": 1
+            });
+            std::fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
+        }
         let (pj, got) = run_planned(&input);
-        let body = &pj["schedule"]["split_explicit"];
+        let schedule = if nested {
+            &pj["schedule"]["subcycle"]
+        } else {
+            &pj["schedule"]
+        };
+        let body = &schedule["split_explicit"];
         if first {
             assert_eq!(body["hold_first"], json!(["H.m"]), "{}", pj["schedule"]);
         }
@@ -3805,7 +3818,100 @@ fn planned_hold_first() {
         );
         assert!(worst <= 1e-12, "{first}: {worst:e}");
         assert!(d > 1e-4, "{first}: {d:e}");
+        if nested {
+            let lp = earthsci_integrator::planned::load_plan::<f64>(&dir).unwrap();
+            let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+            let u0 = spec.u0();
+            let p = &spec.problem.p;
+            let forward = spec.forward_with_history(&u0, p).unwrap();
+            let replay = spec.replay(&u0, p, &forward.tape).unwrap();
+            assert_eq!(replay.outputs, forward.outputs);
+        }
     }
+}
+
+#[test]
+fn hold_first_refuses_legacy_operator_with_held_inputs() {
+    use earthsci_integrator::schedule::{Needs, Schedule};
+    use earthsci_integrator::Error;
+    use std::sync::Mutex;
+
+    // A custom operator written for the original hold interface.
+    #[derive(Default)]
+    struct LegacyFast(Mutex<f64>);
+
+    impl Operator<f64> for LegacyFast {
+        fn name(&self) -> &str {
+            "fast"
+        }
+        fn structure(&self) -> Structure {
+            Structure::Dense
+        }
+        fn depends_on_t(&self) -> bool {
+            false
+        }
+        fn linear_in_u(&self) -> bool {
+            true
+        }
+        fn writes(&self) -> Vec<usize> {
+            vec![0]
+        }
+        fn holds(&self) -> bool {
+            true
+        }
+        fn hold(&self, u: &[f64], _p: &[f64], _t: f64) {
+            *self.0.lock().unwrap() = u[1];
+        }
+        fn rhs(&self, out: &mut [f64], _u: &[f64], _p: &[f64], _t: f64) {
+            out[0] += *self.0.lock().unwrap();
+        }
+        fn jvp_u(&self, _out: &mut [f64], _u: &[f64], _p: &[f64], _t: f64, _v: &[f64]) {}
+        fn vjp_u(&self, _out: &mut [f64], _u: &[f64], _p: &[f64], _t: f64, _w: &[f64]) {}
+    }
+
+    let problem = ToyProblem {
+        name: "custom_held".into(),
+        n: 2,
+        param_names: vec![],
+        p: vec![],
+        u0: vec![1.0, 2.0],
+        tspan: (0.0, 1.0),
+        variables: vec!["x".into(), "y".into()],
+        cells: None,
+        operators: vec![
+            Arc::new(LegacyFast::default()),
+            Arc::new(Lin {
+                name: "slow".into(),
+                rows: vec![(1, vec![])],
+            }),
+        ],
+        maps: vec![],
+        invariants: vec![],
+        extents: Default::default(),
+        algebraic: Default::default(),
+        limits: Default::default(),
+    };
+    let mut config = rc(
+        json!({"split_explicit": {
+            "slow": "slow", "fast": "fast", "alg": "WRF_RK3", "substeps": 2,
+            "fast_alg": {"forward_backward": {"vertical": "explicit"}}, "hold": ["M.h"]
+        }}),
+        1.0,
+    );
+    let spec = RunSpec::with_problem(problem, &config, (0.0, 1.0), None).unwrap();
+    let out = spec.forward(&spec.u0(), &[]).unwrap();
+    assert_eq!(out.outputs.last().unwrap().1, [3.0, 2.0]);
+
+    config.schedule["split_explicit"]["hold_first"] = json!(["M.h"]);
+    let Err(Error::Config(message)) =
+        Schedule::from_value(&config.schedule, &spec.problem, Needs::default())
+    else {
+        panic!("a custom operator without hold_first support must be refused");
+    };
+    assert!(message.contains("operator fast has held inputs but does not support hold_first"));
+    assert!(
+        matches!(config.schedule_node(), Err(Error::Config(message)) if message.contains("Schedule::from_value"))
+    );
 }
 
 #[test]

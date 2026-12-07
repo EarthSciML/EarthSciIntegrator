@@ -1872,15 +1872,30 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             }
         }
     }
-    fn zero_held(&self, names: &[String]) {
-        let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) else {
-            return;
-        };
+    fn hold_first_inputs(&self) -> Option<&[String]> {
+        self.held.as_ref().map(|h| h.names.as_slice())
+    }
+    fn zero_held(&self, names: &[String]) -> Result<(), Error> {
+        let Some(h) = &self.held else { return Ok(()) };
         if !h.names.iter().any(|o| names.contains(o)) {
-            return;
+            return Ok(());
         }
+        let Some(holds) = StepScope::holds() else {
+            return Err(Error::Run(format!(
+                "operator {}: hold_first must run inside a split stage",
+                self.name
+            )));
+        };
         let id = Arc::as_ptr(h) as usize;
-        let Some(cur) = holds.get(id) else { return };
+        let cur = holds.get(id).ok_or_else(|| {
+            let fault = <Self as Operator<T>>::fault(self)
+                .map(|fault| format!(" ({fault})"))
+                .unwrap_or_default();
+            Error::Run(format!(
+                "operator {}: hold_first has no stage sample{fault}",
+                self.name
+            ))
+        })?;
         let zeroed: Vec<Vec<f64>> = h
             .names
             .iter()
@@ -1894,6 +1909,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             })
             .collect();
         holds.set(id, Some(zeroed.into()));
+        Ok(())
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
@@ -2181,7 +2197,7 @@ fn load_plan_from<T: Scalar>(
             "planned Zarr sinks require loading from the filesystem".into(),
         ));
     }
-    let schedule = Node::from_value(&plan["schedule"])?;
+    let schedule = Node::parse_schedule(&plan["schedule"])?.root;
     let mut increment_params = BTreeSet::new();
     schedule.increment_parameters(&mut increment_params);
     if !increment_params.is_empty() && plan.get("checkpoint_schedule").is_some() {
