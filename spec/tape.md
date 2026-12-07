@@ -25,7 +25,7 @@ Invocation order within a macro step is the execution order. Paths and order are
 | `leaf`, `coupled` | `t`, `Δ`; for a `coupled` node with algebraic operators, the unknowns its consistent initialization converged to and the iterations it took (spec/methods.md §14.4); the accepted steps as a list of `(t_n, h_n)`; counts of accepted and rejected steps; the return code. Under `dt_scope: cell` per-cell counts and codes instead of steps, and under `shard` per-shard steps and compositions (spec/partitioning.md §11). For SDIRK and IMEX leaves, nothing about Newton iterations: the adjoint differentiates the converged stages (spec/adjoint.md §4.3). |
 | `subcycle` | the number of substeps and, under `limits`, each substep's size and the limit that set it. With `group` or `tolerance` (D196), also `groups`, the number of substeps each group took, in group order (spec/methods.md §18.4; one entry without `group`); the number of substeps is their sum. The records of the nodes inside are those of each group's kept substeps, group by group; a rejected substep pair's, and the single substep a pair is compared with, are not on the tape. |
 | `every` | whether it fired, and Δₑ when it did (spec/run-config.md §4.9). |
-| `map` | the mask of discrete decisions the map recorded (operator-interface.md §7). |
+| `map` | the mask of discrete decisions the map recorded (operator-interface.md §7) and its evaluation time if it differs from the interval start (run-config.md §4.9). |
 | `solve` | the converged unknowns and the `recover` actions taken (M4b); with a bounded unknown, the active set (below). |
 | macro step | `t`, `Δ`, and the reason string for Δ (spec/run-config.md §5): under a fixed `step.dt`, `step.dt`, or `tstop` when the step was shortened to a tstop. Every record, a `subcycle`'s, an `every`'s and a macro step's included, follows the records of the invocations inside it. |
 
@@ -70,6 +70,7 @@ For tests and debugging, an implementation can write its tape as JSON Lines, one
 ```
 
 - A `solve` record carries the converged unknowns `z` in the plan's DOF order, the iterations of the attempt that converged, the `recover` actions taken in order, each named by its key (`underrelax`, `scale_param`, `revert_warm_start`, `method`; D125), and `active` (§2), each bound's element indices 0-based within the unknown.
+- A `map` record's `t` gives the invocation's interval start, which an adaptive subcycle can read as its substep boundary. When the map evaluates at a different time, the record carries `eval_time`. Replay uses `eval_time` when present and `t` when it is absent, including in tapes written before maps under `every` used the current invocation's time.
 
 - Numbers are written in shortest round-trip form, so a tape read back is bitwise the tape written. JSON numbers cannot hold NaN or infinities, so these are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`; `"NaN"` reads back as the canonical quiet NaN.
 - The macro-step record follows the invocations of its step.

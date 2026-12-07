@@ -205,13 +205,13 @@ end
         "operators" => operators, "schedule" => Dict("split_explicit" => body)
     )
 
-    function reference(θ; frozen_first = false)
+    function reference(θ; frozen_first = false, hold_first = false)
         q, ph, w = 0.05, -0.3, 0.4
         for k in 0:(steps - 1)
             qn, pn, wn = q, ph, w
             for (stage, (dk, count)) in enumerate(((dt / 3, 1), (dt / 2, ns ÷ 2), (dt, ns)))
                 rq = -0.5q + w - 4
-                qheld = q
+                qheld = hold_first && stage > 1 ? 0.0 : q
                 ph, w = pn, wn
                 h = dk / count
                 first = frozen_first && stage == 1 ? -3 * (wn + qn) : 0.0
@@ -277,10 +277,28 @@ end
             @test replay(run)[1] == run.u
         end
 
+        # D197: hold_first reads S.qh as held in stage 1 and as zero after.
+        hf = deepcopy(config)
+        hf["schedule"]["split_explicit"]["hold_first"] = ["S.qh"]
+        for (vertical, θ) in (("implicit", 0.6), ("explicit", 0.0))
+            hf["schedule"]["split_explicit"]["fast_alg"] = Dict("forward_backward" => Dict("vertical" => vertical, "epssm" => 0.2))
+            write(input, JSON.json(hf))
+            draft = plan(input)
+            @test plan_dict(draft)["schedule"]["split_explicit"]["hold_first"] == ["S.qh"]
+            out = joinpath(dir, "hold_first_$vertical")
+            write_plan(draft, out)
+            run, _ = build_plan_run(out)
+            forward!(run; history = true)
+            @test run.retcode == "Success"
+            @test run.u ≈ reference(θ; hold_first = true) rtol = 2.0e-12
+            @test !(run.u ≈ reference(θ))
+        end
+
         for (key, value, code, pointer) in (
                 ("stage_map", ["fast"], "operator_kind_mismatch", "/schedule/split_explicit/stage_map/0"),
                 ("implicit_after", [Dict("op" => "damp", "after" => "fast", "reform" => ["W.w"])], "split_explicit_invalid", "/schedule/split_explicit/implicit_after/0/reform/0"),
                 ("frozen_first", "damp", "split_explicit_invalid", "/schedule/split_explicit/frozen_first"),
+                ("hold_first", ["W.mapped"], "split_explicit_invalid", "/schedule/split_explicit/hold_first/0"),
             )
             bad = deepcopy(config)
             bad["schedule"]["split_explicit"][key] = value

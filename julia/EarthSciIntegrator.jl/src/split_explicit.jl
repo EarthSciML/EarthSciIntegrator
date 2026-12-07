@@ -83,6 +83,7 @@ struct SplitNode <: Node
     scalar_last::Vector{Tuple{AbstractOperator, Bindings}}
     finish_last::Vector{Tuple{AbstractOperator, Bindings}}
     frozen_first::Union{Nothing, LeafNode}
+    hold_first::Vector{String}           # D197: hold entries zero after stage 1
     stage_maps::Vector{Tuple{AbstractMapOperator, Bindings}}
     implicit_after::Vector{Vector{SplitImplicitAfter}}
     reform_fast::Vector{Bool}
@@ -96,7 +97,7 @@ split_dofs(l::LeafNode, N) = l.state === nothing ? (1:N) : l.state.dofs
 
 function build_split(body, prob, id, pools)
     keys_allowed = (
-        SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "frozen", "frozen_first", "alg", "substeps", "fast_alg", "bind_dt",
+        SPLIT_OPERATOR_PARTS..., SPLIT_SAMPLE_KEYS..., "hold_first", "frozen", "frozen_first", "alg", "substeps", "fast_alg", "bind_dt",
         "scalar_bind_dt", "finish_bind_dt", "stage_map", "stage_map_bind_dt", "implicit_after", "implicit_after_bind_dt",
     )
     for key in keys(body)
@@ -191,7 +192,11 @@ function build_split(body, prob, id, pools)
         append!(slow_writes, writes(op, N))
     end
     slow_only = sort!(setdiff(slow_writes, fast_dofs))
-    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, first, maps, after, reform_fast, sort!(fast_dofs), slow_only)
+    hold_first = String.(split_names(body, "hold_first"))
+    for o in hold_first
+        o in split_names(body, "hold") || throw(ConfigError("split_explicit $id: hold_first names $o, which hold does not name"))
+    end
+    return SplitNode(id, Int(body["substeps"]), slow, fast, scalar, last, finish, first, hold_first, maps, after, reform_fast, sort!(fast_dofs), slow_only)
 end
 
 function split_implicit_result!(label, step, y, dofs, a)
@@ -301,6 +306,14 @@ function _split_step(node, yn, p, t, Δ, macro_dt)
             end
         end
         held = split_predictor_samples(node, predictor, p, tk, (t + τ) - t, macro_dt)
+        # D197: the hold_first entries are zero after the first stage.
+        if k > 1 && !isempty(node.hold_first)
+            for (h, (values, _)) in held
+                for (i, o) in enumerate(h.names)
+                    o in node.hold_first && (values[i] = zero(values[i]))
+                end
+            end
+        end
         lag = IdDict()
         y = copy(yn)
         for j in 1:count

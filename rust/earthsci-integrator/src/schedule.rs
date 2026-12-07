@@ -572,6 +572,8 @@ pub struct Schedule<T: Scalar> {
     pub limits: Vec<LimitSpec>,
     /// The `split_explicit` nodes (D175).
     pub splits: Vec<crate::split::SplitSpec<T>>,
+    /// First-stage-only held inputs in `splits` order (D197).
+    split_hold_first: Vec<Vec<String>>,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -587,6 +589,30 @@ pub struct Needs {
 impl<T: Scalar> Schedule<T> {
     /// Builds the schedule of `node` against problem `pb`.
     pub fn build(node: &Node, pb: &ToyProblem<T>, needs: Needs) -> Result<Self, Error> {
+        Self::build_with_hold_first(node, pb, needs, BTreeMap::new())
+    }
+
+    /// Parses and builds a JSON schedule against `pb`, including `hold_first`.
+    pub fn from_value(
+        value: &serde_json::Value,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+    ) -> Result<Self, Error> {
+        if value.as_str() == Some("auto") {
+            return Err(Error::Unimplemented(
+                "schedule \"auto\" needs the planner (M2)".into(),
+            ));
+        }
+        let parsed = Node::parse_schedule(value)?;
+        Self::build_with_hold_first(&parsed.root, pb, needs, parsed.hold_first)
+    }
+
+    fn build_with_hold_first(
+        node: &Node,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+        hold_first: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, Error> {
         let mut s = Schedule {
             root: SNode::Map {
                 id: String::new(),
@@ -597,6 +623,7 @@ impl<T: Scalar> Schedule<T> {
             solves: Vec::new(),
             limits: Vec::new(),
             splits: Vec::new(),
+            split_hold_first: Vec::new(),
             restrict: None,
         };
         if needs.adjoint {
@@ -608,7 +635,7 @@ impl<T: Scalar> Schedule<T> {
                 ));
             }
         }
-        let root = s.build_node(node, "root", pb, needs, false)?;
+        let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
@@ -622,6 +649,7 @@ impl<T: Scalar> Schedule<T> {
         pb: &ToyProblem<T>,
         needs: Needs,
         in_sequence: bool,
+        hold_first: &BTreeMap<String, Vec<String>>,
     ) -> Result<SNode, Error> {
         if node.uses_increment().is_some() {
             if self.restrict.is_some() {
@@ -648,8 +676,10 @@ impl<T: Scalar> Schedule<T> {
             }
             Node::SplitExplicit(se) => {
                 let id = id_or(&se.id);
-                let spec = build_split(se, &id, pb, needs)?;
+                let names = hold_first.get(path).cloned().unwrap_or_default();
+                let spec = build_split(se, &id, pb, needs, &names)?;
                 self.splits.push(spec);
+                self.split_hold_first.push(names);
                 SNode::SplitExplicit {
                     id,
                     idx: self.splits.len() - 1,
@@ -770,7 +800,9 @@ impl<T: Scalar> Schedule<T> {
                 let kids = children
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| self.build_node(c, &format!("{path}.{i}"), pb, needs, sequence))
+                    .map(|(i, c)| {
+                        self.build_node(c, &format!("{path}.{i}"), pb, needs, sequence, hold_first)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 if sequence {
                     let increments = SequenceIncrements::build(children, &kids, self, pb)?;
@@ -796,8 +828,14 @@ impl<T: Scalar> Schedule<T> {
                     Some(v) if v.as_f64() == Some(0.0) => 0.0,
                     Some(v) => parse_duration(v)?,
                 };
-                let child =
-                    Box::new(self.build_node(child, &format!("{path}.every"), pb, needs, false)?);
+                let child = Box::new(self.build_node(
+                    child,
+                    &format!("{path}.every"),
+                    pb,
+                    needs,
+                    false,
+                    hold_first,
+                )?);
                 SNode::Every {
                     id,
                     child,
@@ -828,6 +866,7 @@ impl<T: Scalar> Schedule<T> {
                         tolerance.as_ref(),
                         pb,
                         needs,
+                        hold_first,
                     );
                 }
                 if let Some(l) = limits {
@@ -851,6 +890,7 @@ impl<T: Scalar> Schedule<T> {
                         pb,
                         needs,
                         false,
+                        hold_first,
                     )?);
                     // D182: its leading solves, as step.after's (D138).
                     let after = match after {
@@ -881,6 +921,7 @@ impl<T: Scalar> Schedule<T> {
                     pb,
                     needs,
                     false,
+                    hold_first,
                 )?);
                 SNode::Subcycle { id, child, n }
             }
@@ -904,6 +945,7 @@ impl<T: Scalar> Schedule<T> {
         tolerance: Option<&serde_json::Value>,
         pb: &ToyProblem<T>,
         needs: Needs,
+        hold_first: &BTreeMap<String, Vec<String>>,
     ) -> Result<SNode, Error> {
         if needs.adjoint {
             return Err(Error::Unimplemented(format!(
@@ -961,7 +1003,14 @@ impl<T: Scalar> Schedule<T> {
         for (g, member) in members.into_iter().enumerate() {
             let first_leaf = self.leaves.len();
             self.restrict = member.map(Arc::new);
-            let built = self.build_node(child, &format!("{path}.subcycle"), pb, needs, false);
+            let built = self.build_node(
+                child,
+                &format!("{path}.subcycle"),
+                pb,
+                needs,
+                false,
+                hold_first,
+            );
             self.restrict = None;
             let child = built?;
             let leaves: Vec<usize> = (first_leaf..self.leaves.len()).collect();
@@ -1679,6 +1728,7 @@ fn build_split<T: Scalar>(
     id: &str,
     pb: &ToyProblem<T>,
     needs: Needs,
+    hold_first: &[String],
 ) -> Result<crate::split::SplitSpec<T>, Error> {
     use serde_json::json;
     if needs.adjoint {
@@ -2080,12 +2130,29 @@ fn build_split<T: Scalar>(
         .collect();
     slow_only.sort_unstable();
     slow_only.dedup();
-    // D176: the fast operators' held inputs are taken at each stage's
-    // predictor.
-    let holds_any = fast
+    let fast_ops = fast
         .iter()
         .chain(implicit_after.iter().map(|e| &e.leaf))
-        .any(|f| f.ops.iter().any(|o| o.holds()));
+        .flat_map(|f| &f.ops);
+    let holders = fast_ops.filter(|op| op.holds());
+    let holds_any = holders.clone().next().is_some();
+    if !hold_first.is_empty() {
+        let mut inputs = BTreeSet::new();
+        for op in holders {
+            let names = op.hold_first_inputs().ok_or_else(|| {
+                Error::Config(format!(
+                    "split_explicit {id}: operator {} has held inputs but does not support hold_first",
+                    op.name()
+                ))
+            })?;
+            inputs.extend(names.iter());
+        }
+        if let Some(o) = hold_first.iter().find(|o| !inputs.contains(o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: hold_first names {o:?}, which no fast operator holds"
+            )));
+        }
+    }
     Ok(crate::split::SplitSpec {
         id: id.to_string(),
         slow,
@@ -2770,6 +2837,8 @@ struct Exec<'a, 's, T: Scalar> {
     /// run's start, the end of none.
     every_last: HashMap<String, f64>,
     t_start: f64,
+    /// Maps in an `every` child see the state at the current firing.
+    min_map_time: f64,
 }
 
 /// What one macro step produced.
@@ -3292,7 +3361,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     tight_newton: self.tight_newton,
                 };
                 let persist = &mut self.persist[self.sched.leaves.len() + idx];
-                self.rhs_calls += sp.step(u, t0, t1, &cx, persist)?;
+                let hold_first = self
+                    .sched
+                    .split_hold_first
+                    .get(*idx)
+                    .map_or(&[][..], Vec::as_slice);
+                self.rhs_calls += sp.step_with_hold_first(u, t0, t1, &cx, persist, hold_first)?;
             }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
@@ -3303,7 +3377,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     BindKind::Macro => self.macro_dt,
                 };
                 let mut out = u.to_vec();
-                let mut mask = Vec::new();
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -3319,27 +3392,35 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     pb = q;
                     &pb
                 };
-                match self.recorded(&path)? {
-                    Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, p, t0, dt, mk);
-                        mask = mk.clone();
+                let (eval_time, mask) = match self.recorded(&path)? {
+                    Some(TapeRecord::Map {
+                        eval_time, mask, ..
+                    }) => {
+                        m.op.apply_frozen(&mut out, u, p, eval_time.unwrap_or(t0), dt, mask);
+                        (*eval_time, mask.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, p, t0, dt, &mut mask),
-                }
+                    None => {
+                        let t = t0.max(self.min_map_time);
+                        let mut mask = Vec::new();
+                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
+                        ((t.to_bits() != t0.to_bits()).then_some(t), mask)
+                    }
+                };
+                let t = eval_time.unwrap_or(t0);
                 // D146: parameter targets, from the same pre-map state.
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
-                    m.op.apply_params(&mut pn, u, p, t0, dt);
+                    m.op.apply_params(&mut pn, u, p, t, dt);
                     self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
                         map: *idx,
                         u_before: u.to_vec(),
-                        t: t0,
+                        t,
                         dt,
                         mask: mask.clone(),
                     });
@@ -3354,9 +3435,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 self.tape_out.push(TapeRecord::Map {
                     path,
+                    // The interval boundary serves subcycle replay.
                     t: t0,
                     dt,
                     mask,
+                    eval_time,
                 });
             }
             SNode::Sequence {
@@ -3495,7 +3578,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             } => {
                 if next_firing(*period, *phase, t0) < t1 {
                     let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
-                    self.exec(child, u, a, t1, false)?;
+                    let min_map_time = self.min_map_time;
+                    self.min_map_time = min_map_time.max(t0);
+                    let result = self.exec(child, u, a, t1, false);
+                    self.min_map_time = min_map_time;
+                    result?;
                     self.every_last.insert(id.clone(), t1);
                 }
             }
@@ -3973,8 +4060,7 @@ impl<T: Scalar> RunSpec<T> {
                 .as_ref()
                 .is_some_and(|a| a.wrt.iter().any(|w| w.starts_with("params:"))),
         };
-        let node = rc.schedule_node()?;
-        let mut schedule = Schedule::build(&node, &problem, needs)?;
+        let mut schedule = Schedule::from_value(&rc.schedule, &problem, needs)?;
         if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
             return Err(Error::Unimplemented(
                 "the adjoint through an every node is not implemented in the Rust runtime".into(),
@@ -4724,6 +4810,7 @@ impl<T: Scalar> RunSpec<T> {
             tight_newton,
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {

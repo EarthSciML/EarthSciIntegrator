@@ -17,7 +17,7 @@
 //! architecture §3.2 pass 3): the leaf advances only those DOFs, and every
 //! other state is a constant of the leaf ([`crate::leaf::Bound`]).
 
-use crate::Scalar;
+use crate::{Error, Scalar};
 
 /// The layout and Jacobian structure (§2) and the matrix storage `jac`
 /// accumulates into (§4) live in the solvers crate, beside the linear
@@ -342,6 +342,21 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// the calls that follow; a no-op without held inputs. A leaf calls it
     /// at the start of each of its steps, before its frozen operators.
     fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// The held input names, when the operator supports `hold_first` (D197).
+    /// Return all held input names and implement [`Self::zero_held`] to opt
+    /// into this policy. Operators that do not hold inputs need neither hook.
+    fn hold_first_inputs(&self) -> Option<&[String]> {
+        None
+    }
+    /// Sets the operator's held inputs named in `names` to zero for the
+    /// calls that follow, after `hold` in each split stage after the first.
+    /// The list may also include inputs held by other operators.
+    fn zero_held(&self, _names: &[String]) -> Result<(), Error> {
+        Err(Error::Config(format!(
+            "operator {} does not implement hold_first",
+            self.name()
+        )))
+    }
     /// Whether any held input is lagged or carried into a substep (D177).
     fn lags(&self) -> bool {
         false

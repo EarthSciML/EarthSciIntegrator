@@ -867,60 +867,161 @@ function check_full_locality(op::PlanOperator, bands, m::PlanModel, axes::Axes)
     return nothing
 end
 
-# Keep EarthSciASTDiff's cell layout and the ordinary bands' pattern.
-# A false guard defers each reference-based band to the registry-aware walk.
-function cell_blocks_with_operators(a::OperatorArtifacts, axes, sizes)
-    referenced = findall(band_has_references, a.band_dicts)
-    plain = copy(a.entries)
-    for i in referenced
-        en = plain[i]
-        band = EarthSciASTDiff._rebuild(
-            en.band; rows = empty(en.band.rows), ridx = empty(en.band.ridx),
-            contracted = empty(en.band.contracted), guard = EarthSciAST.IntExpr(0)
-        )
-        plain[i] = EarthSciASTDiff.JacEntry(en.u, en.v, band)
+struct CellBandVariable
+    extents::Vector{Int}
+    cell_dims::Vector{Int}
+    inner_dims::Vector{Int}
+    offset::Int
+end
+
+function local_element(variable::CellBandVariable, point)
+    index, stride = variable.offset + 1, 1
+    for d in variable.inner_dims
+        index += (point[d] - 1) * stride
+        stride *= variable.extents[d]
     end
-    blocks = EarthSciASTDiff.cell_blocks(plain, a.sv, axes)
-    blocks === nothing && return nothing
-    elements = Dict((v, cell) => i for (i, (v, cell)) in enumerate(blocks.elements))
-    for i in referenced
-        band = a.bands[i]
-        row = a.sv.variables[band.row].shape
-        col = a.sv.variables[band.col].shape
-        cell_dims = [(findfirst(==(axis), row), findfirst(==(axis), col)) for axis in axes]
-        col_extents = Int[sizes[d] for d in col]
-        row_other = findall(d -> d ∉ axes, row)
-        col_other = findall(d -> d ∉ axes, col)
-        same_cell = walk_band_points(band, a.rhs.flat.template_registry) do r, _, c
-            length(c) == length(col) || return false
-            all(d -> 1 <= c[d] <= col_extents[d], eachindex(c)) || return true
-            all(((ri, ci),) -> r[ri] == c[ci], cell_dims) || return false
-            ri = elements[(band.row, r[row_other])]
-            ci = elements[(band.col, c[col_other])]
-            blocks.pattern[ri, ci] = true
+    return index
+end
+
+# Check the guarded band points before any factorization. For a pointwise
+# operator, keep just the distinct off-diagonal couplings in the cell.
+function sparse_cell_blocks(a::OperatorArtifacts, axes, collect_pattern)
+    names = sort!(unique([n for en in a.entries for n in (en.u, en.v)]))
+    sizes = EarthSciASTDiff._ctx(a.sv).index_sets
+    vars = Dict{String, CellBandVariable}()
+    size = 0
+    for name in names
+        variable = get(a.sv.variables, name, nothing)
+        (variable === nothing || variable.shape === nothing) && return nothing
+        shape = variable.shape
+        cell_dims = Int[]
+        for axis in axes
+            dims = findall(==(axis), shape)
+            length(dims) == 1 || return nothing
+            push!(cell_dims, only(dims))
+        end
+        inner_dims = setdiff(eachindex(shape), cell_dims)
+        extents = Int[sizes[d] for d in shape]
+        vars[name] = CellBandVariable(extents, cell_dims, inner_dims, size)
+        size += prod(d -> extents[d], inner_dims; init = 1)
+    end
+    pattern = Set{Tuple{Int, Int}}()
+    for (k, en) in enumerate(a.entries)
+        row, col = vars[en.u], vars[en.v]
+        function visit(r, _, c)
+            length(c) == length(col.extents) || return false
+            all(d -> 1 <= c[d] <= col.extents[d], eachindex(c)) || return true
+            all(d -> r[row.cell_dims[d]] == c[col.cell_dims[d]], eachindex(axes)) || return false
+            if collect_pattern
+                i, j = local_element(row, r), local_element(col, c)
+                i == j || push!(pattern, (i, j))
+            end
             return true
+        end
+        same_cell = if band_has_references(a.band_dicts[k])
+            walk_band_points(visit, a.bands[k], a.rhs.flat.template_registry)
+        else
+            EarthSciASTDiff._all_points(visit, en.band)
         end
         same_cell || return nothing
     end
-    return blocks
+    return (; axes, names, vars, size, pattern)
+end
+
+# The leaves store each index's current Markowitz cost. Internal nodes
+# store the cheapest descendant, with ties resolved by natural index.
+function update_pivot_cost!(tree, at, value)
+    tree[at] = value
+    while at > 1
+        at ÷= 2
+        tree[at] = min(tree[2 * at], tree[2 * at + 1])
+    end
+    return
+end
+
+function sparse_markowitz(size, pattern)
+    rows = [Set{Int}() for _ in 1:size]
+    columns = [Set{Int}() for _ in 1:size]
+    for (i, j) in pattern
+        push!(rows[i], j)
+        push!(columns[j], i)
+    end
+    cost(i) = (widemul(length(rows[i]), length(columns[i])), i)
+    capacity = nextpow(2, max(size, 1))
+    absent = (typemax(Int128), typemax(Int))
+    candidates = fill(absent, 2 * capacity - 1)
+    for i in 1:size
+        candidates[capacity + i - 1] = cost(i)
+    end
+    for i in (capacity - 1):-1:1
+        candidates[i] = min(candidates[2 * i], candidates[2 * i + 1])
+    end
+    ordering = Int[]
+    lu_fill = Set{Tuple{Int, Int}}()
+    for _ in 1:size
+        _, pivot = candidates[1]
+        push!(ordering, pivot)
+        update_pivot_cost!(candidates, capacity + pivot - 1, absent)
+        right, below = rows[pivot], columns[pivot]
+        for j in right
+            delete!(columns[j], pivot)
+        end
+        for i in below
+            delete!(rows[i], pivot)
+            for j in right
+                if i != j && j ∉ rows[i]
+                    push!(rows[i], j)
+                    push!(columns[j], i)
+                    push!(lu_fill, (i, j))
+                end
+            end
+        end
+        for i in union(right, below)
+            update_pivot_cost!(candidates, capacity + i - 1, cost(i))
+        end
+    end
+    return ordering, lu_fill
+end
+
+# Keep the same ordering, element list and sorted nonzero pairs as
+# EarthSciASTDiff's dense cell-block plan.
+function sparse_cell_block_plan(blocks)
+    ordering, fill = sparse_markowitz(blocks.size, blocks.pattern)
+    position = invperm(ordering)
+    permute(pairs) = [(position[i], position[j]) for (i, j) in pairs]
+    pattern = permute(blocks.pattern)
+    append!(pattern, [(i, i) for i in 1:blocks.size]) # W = I − γJ
+    elements = Any[]
+    for name in blocks.names
+        var = blocks.vars[name]
+        for cell in CartesianIndices(Tuple(var.extents[var.inner_dims]))
+            push!(elements, Any[name, collect(Int, Tuple(cell))])
+        end
+    end
+    return Dict{String, Any}(
+        "vars" => blocks.names, "cell_axes" => blocks.axes, "elements" => elements[ordering],
+        "ordering" => ordering, "pattern" => [Any[p...] for p in sort!(pattern)],
+        "lu_pattern" => [Any[p...] for p in sort!(vcat(pattern, permute(fill)))]
+    )
 end
 
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
-    # The cells are the run config's horizontal and vertical axes (§5.4, D123).
-    cax = cell_axes(axes)
-    # EarthSciASTDiff's `detect_structure` and `plan_factorization` each lay
-    # out the cells (`cell_blocks`), which evaluates every band point; they
-    # are laid out once here, and the class and the plan both read them. An
-    # operator the schedule runs only frozen has no Jacobian to factor, so
-    # its cells are never laid out: its class is read without the cell axes
-    # (D151, D195).
+    if is_algebraic(op)
+        # §6.4: an algebraic operator's class and radius from its residual
+        # document's bands, which are also its pattern.
+        op.locality, op.radius = classify_bands(a.bands, m.shapes, axes, m.sizes)
+        op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
+    end
+    loc = need_locality(op)
+    # The class and factorization use the same cell layout. An operator
+    # run only frozen has no Jacobian to factor (D151, D195).
     cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
     blocks = nothing
-    if !frozen_only && cax !== nothing && !(cls in (:empty, :block_diagonal))
-        blocks = any(band_has_references, a.band_dicts) ? cell_blocks_with_operators(a, cax, m.sizes) :
-            EarthSciASTDiff.cell_blocks(a.entries, a.sv, cax)
+    if !frozen_only && !(cls in (:empty, :block_diagonal))
+        cax = cell_axes(axes, a)
+        cax === nothing || (blocks = sparse_cell_blocks(a, cax, loc === :pointwise))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
@@ -929,30 +1030,19 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         "depends_on_t" => depends_on_t(m, op),
         "bands" => Any[a.band_dicts...]
     )
-    if is_algebraic(op)
-        # §6.4: an algebraic operator's class and radius from its residual
-        # document's bands, which are also its pattern.
-        op.locality, op.radius = classify_bands(a.bands, m.shapes, axes, m.sizes)
-        op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
-    end
-    loc = need_locality(op)
     is_algebraic(op) || frozen_only || check_full_locality(op, a.bands, m, axes)
     # The footprint and the bandwidth read the pattern the locality and radius
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
-    if loc === :pointwise && cls in (:block_diagonal, :cell_block)
-        factorization = blocks === nothing ?
-            EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls, cell_axes = cax) :
-            EarthSciASTDiff._cell_block_plan(blocks)
+    if loc === :pointwise && cls === :cell_block
+        s["block"] = sparse_cell_block_plan(blocks)
+    elseif loc === :pointwise && cls === :block_diagonal
+        factorization = EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls)
         p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
             "vars" => Any[p["block_vars"]...], "ordering" => Any[p["ordering"]...],
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
         )
-        if cls === :cell_block
-            s["block"]["cell_axes"] = p["cell_axes"]
-            s["block"]["elements"] = p["elements"]
-        end
     elseif loc === :column
         # Only bands into the operator's own states set the bandwidth: a
         # state it only reads is held during its step (D143).
@@ -1376,9 +1466,12 @@ function derived_files(b::DiffBackend)
 end
 derived_files(::PlanBackend) = nothing
 
-"""The cell axes the structure reads (§5.4, D123): the horizontal axes in order, then the vertical one; `nothing` when there are none."""
-function cell_axes(axes::Axes)
+"""The cell axes the structure reads (§5.4): the horizontal axes in order, then the vertical one if any band endpoint uses it or one of its face sets; `nothing` when there are none."""
+function cell_axes(axes::Axes, a::OperatorArtifacts)
     c = String[axes.horizontal...]
-    axes.vertical === nothing || push!(c, axes.vertical)
+    if axes.vertical !== nothing
+        uses_vertical(name) = any(d -> cell_axis(axes, d) == axes.vertical, something(a.sv.variables[name].shape, ()))
+        any(en -> uses_vertical(en.u) || uses_vertical(en.v), a.entries) && push!(c, axes.vertical)
+    end
     return isempty(c) ? nothing : c
 end

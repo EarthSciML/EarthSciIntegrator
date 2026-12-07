@@ -51,6 +51,12 @@
 //! column mass's lateral-boundary relaxation into `mu_tend` on
 //! `rk_step == 1` only, and `rk_tendency` zeroes `mu_tend` in every stage.
 //!
+//! The `hold_first` entries (D197) are `hold` entries that the fast
+//! operators read as held in the first stage and as zero in the later ones:
+//! WRF's `advance_mu_t` adds `c1h mu_tend` to the vertical mass flux of
+//! every substep, and `mu_tend` carries the column mass's lateral relaxation
+//! in RK stage 1 only.
+//!
 //! The `stage_map` maps (D184) are applied, in order, to every stage's
 //! result, after its scalar update and finishing operators, at the stage's
 //! end time `t^n + Δ_k`: WRF's `bound_tke` clips the TKE into
@@ -272,11 +278,23 @@ impl<T: Scalar> SplitSpec<T> {
         cx: &StepCtx<'_>,
         persist: &mut LeafPersist,
     ) -> Result<u64, Error> {
+        self.step_with_hold_first(u, t0, t1, cx, persist, &[])
+    }
+
+    pub(crate) fn step_with_hold_first(
+        &self,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        cx: &StepCtx<'_>,
+        persist: &mut LeafPersist,
+        hold_first: &[String],
+    ) -> Result<u64, Error> {
         let held = RefCell::new(HeldFrozen {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
-        let outcome = self.step_stages(u, t0, t1, cx, &held);
+        let outcome = self.step_stages(u, t0, t1, cx, &held, hold_first);
         let mut held = held.into_inner();
         if outcome.is_ok() {
             held.commit();
@@ -292,6 +310,7 @@ impl<T: Scalar> SplitSpec<T> {
         t1: f64,
         cx: &StepCtx<'_>,
         held: &RefCell<HeldFrozen>,
+        hold_first: &[String],
     ) -> Result<u64, Error> {
         let delta = t1 - t0;
         let n = u.len();
@@ -430,7 +449,7 @@ impl<T: Scalar> SplitSpec<T> {
             // The fast operators' held inputs at the stage's predictor y*,
             // once per stage (D176): the substeps' leaves read these and
             // take none of their own.
-            let _stage = self.holds_any.then(|| {
+            let _stage = if self.holds_any {
                 let holds = StepHolds::default();
                 let scope = StageHoldScope::enter(holds.clone());
                 let _step = StepScope::enter(Some(StepSpan { start: tk, h: dk }), Some(&holds));
@@ -438,9 +457,20 @@ impl<T: Scalar> SplitSpec<T> {
                 for (op, binds) in fast_ops.clone().filter(|(op, _)| op.holds()) {
                     let p = Self::bound_params(binds, cx, first_h);
                     op.hold(&ystar, &p, tk);
+                    // D197: these inputs are zero after the first stage.
+                    if k > 0
+                        && !hold_first.is_empty()
+                        && op
+                            .hold_first_inputs()
+                            .is_some_and(|inputs| inputs.iter().any(|o| hold_first.contains(o)))
+                    {
+                        op.zero_held(hold_first)?;
+                    }
                 }
-                scope
-            });
+                Some(scope)
+            } else {
+                None
+            };
             let holds = StageHoldScope::current();
             let _average = (!averaging.is_empty()).then(AverageScope::enter);
             let mut y = yn.clone();
