@@ -914,6 +914,33 @@ impl HeldState {
     }
 }
 
+/// `u` as `f64` values when `T` is `f64`.
+fn as_f64s<T: Scalar>(u: &[T]) -> Option<&[f64]> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`.
+        Some(unsafe { std::slice::from_raw_parts(u.as_ptr().cast::<f64>(), u.len()) })
+    } else {
+        None
+    }
+}
+
+/// [`Program::eval_with_extra`] at the canonical state `u`, copying whole
+/// blocks when `u` holds `f64` values.
+fn eval_state<T: Scalar, R>(
+    prog: &Program,
+    u: &[T],
+    p: impl Fn(usize) -> f64,
+    t: f64,
+    fs: &ForcingSet,
+    extra: &[(usize, &[f64])],
+    g: impl FnOnce(&[f64]) -> R,
+) -> Result<R, String> {
+    match as_f64s(u) {
+        Some(u) => prog.eval_slice_with_extra(u, p, t, fs, extra, g),
+        None => prog.eval_with_extra(|j| u[j].to_f64(), p, t, fs, extra, g),
+    }
+}
+
 impl Document {
     fn new(
         prog: RhsProgram,
@@ -1037,8 +1064,7 @@ impl Document {
         };
         eval_profile::time(&self.label, || {
             let fs = self.prog.forcing_set(self.timeline.at(t))?;
-            self.prog
-                .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
+            eval_state(&self.prog, u, pv, t, &fs, extra, g)
         })
     }
 
@@ -1106,7 +1132,7 @@ impl Document {
                     if let Some((sc, cells)) = scoped() {
                         return self.eval_scoped(&sc, &cells, u, pv, t, &set, &[], g);
                     }
-                    return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &set, g);
+                    return eval_state(&self.prog, u, pv, t, &set, &[], g);
                 }
             };
             let extra: Vec<(usize, &[f64])> = offs
@@ -1117,15 +1143,13 @@ impl Document {
             if let Some((sc, cells)) = scoped() {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
             }
-            return self
-                .prog
-                .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, g);
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
             if let Some((sc, cells)) = scoped() {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
             }
-            return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &fs, g);
+            return eval_state(&self.prog, u, pv, t, &fs, &[], g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout.
@@ -1155,8 +1179,7 @@ impl Document {
         if let Some((sc, cells)) = scoped() {
             return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
         }
-        self.prog
-            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, remap)
+        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
     }
 
     /// This document as the shifted version of the plan document `plan`

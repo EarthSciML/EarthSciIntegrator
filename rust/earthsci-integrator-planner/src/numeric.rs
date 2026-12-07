@@ -18,6 +18,49 @@ use std::sync::{Arc, Mutex};
 
 /// Write a block of workspace inputs, checking bit identity only while the
 /// cached result could still be reused. The matching prefix is already in place.
+/// The blocks of `map` (canonical start, program offset, length) clipped to
+/// the program ranges `reads` (offset, length; ascending): every element a
+/// program that reads only `reads` can see. All of `map` when `reads` is
+/// `None`.
+fn read_map(
+    map: &[(usize, usize, usize)],
+    reads: Option<&[(usize, usize)]>,
+) -> Vec<(usize, usize, usize)> {
+    let Some(reads) = reads else {
+        return map.to_vec();
+    };
+    let mut out = Vec::new();
+    for &(start, off, len) in map {
+        for &(r0, rl) in reads {
+            let lo = off.max(r0);
+            let hi = (off + len).min(r0 + rl);
+            if lo < hi {
+                out.push((start + (lo - off), lo, hi - lo));
+            }
+        }
+    }
+    out
+}
+
+/// The bit patterns of `x`.
+fn bits(x: &[f64]) -> &[u64] {
+    // SAFETY: f64 and u64 have the same size and alignment, and every bit
+    // pattern is a valid u64.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u64>(), x.len()) }
+}
+
+/// [`update_inputs`] from a slice: `dst` takes `src`, and `same` is
+/// cleared unless every element was already equal bit for bit.
+fn update_slice(dst: &mut [f64], src: &[f64], same: &mut bool) {
+    if *same {
+        if bits(dst) == bits(src) {
+            return;
+        }
+        *same = false;
+    }
+    dst.copy_from_slice(src);
+}
+
 fn update_inputs(dst: &mut [f64], values: impl Iterator<Item = f64>, same: &mut bool) {
     let mut pairs = dst.iter_mut().zip(values);
     if *same {
@@ -487,6 +530,10 @@ pub struct Program {
     /// Each canonical state's block: (canonical start, program offset,
     /// length). Every state of the DOF order has one.
     map: Vec<(usize, usize, usize)>,
+    /// The part of `map` the program reads ([`RhsProgram::state_reads`]),
+    /// clipped to the ranges it reads: what [`Program::eval_with_extra`]
+    /// copies in. Equal to `map` when the program may read all of `u`.
+    read_map: Vec<(usize, usize, usize)>,
     /// Each observed [`Program::observed`] reports: its flattened name and
     /// its probe state's block (program offset, length). `None` unless the
     /// program was built by [`Program::with_observed`].
@@ -584,6 +631,7 @@ impl Program {
                 None => return Err(format!("the program has no state {name}")),
             }
         }
+        let read_map = read_map(&map, prog.state_reads().as_deref());
         Ok(Program {
             prog,
             p,
@@ -591,6 +639,7 @@ impl Program {
             sets: Mutex::new(Vec::new()),
             blocks,
             map,
+            read_map,
             observed: None,
             pool: Mutex::new(Vec::new()),
         })
@@ -884,11 +933,67 @@ impl Program {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        self.eval_packed(
+            |s, same| {
+                for &(start, off, len) in &self.read_map {
+                    update_inputs(&mut s[off..off + len], (start..start + len).map(&u), same);
+                }
+            },
+            p,
+            t,
+            fs,
+            extra,
+            g,
+        )
+    }
+
+    /// [`Program::eval_with_extra`] with the canonical state as a slice:
+    /// `u[j]` is canonical DOF `j`. The same evaluation, copying each block
+    /// as a whole.
+    pub fn eval_slice_with_extra<R>(
+        &self,
+        u: &[f64],
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        self.eval_packed(
+            |s, same| {
+                for &(start, off, len) in &self.read_map {
+                    update_slice(&mut s[off..off + len], &u[start..start + len], same);
+                }
+            },
+            p,
+            t,
+            fs,
+            extra,
+            g,
+        )
+    }
+
+    /// The evaluation behind [`Program::eval_with_extra`]: `pack(u, same)`
+    /// writes the canonical state's blocks into the program's `u`, clearing
+    /// `same` when a value changes.
+    fn eval_packed<R>(
+        &self,
+        pack: impl FnOnce(&mut [f64], &mut bool),
+        p: impl Fn(usize) -> f64,
+        t: f64,
+        fs: &ForcingSet,
+        extra: &[(usize, &[f64])],
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let popped = self.pool.lock().expect("workspace pool").pop();
         let mut s = popped.unwrap_or_else(|| {
             let n = self.prog.n_states();
+            let mut ws = self.prog.new_workspace();
+            // `du` is this scratch's own, zero when allocated, and only the
+            // program writes it: the rows it never writes stay zero.
+            ws.set_keep_unwritten(true);
             Scratch {
-                ws: self.prog.new_workspace(),
+                ws,
                 u: vec![0.0; n],
                 p: vec![0.0; self.p.len()],
                 du: vec![0.0; n],
@@ -898,13 +1003,7 @@ impl Program {
             }
         });
         let mut same = s.valid && s.t.to_bits() == t.to_bits() && s.epoch == fs.epoch();
-        for &(start, off, len) in &self.map {
-            update_inputs(
-                &mut s.u[off..off + len],
-                (start..start + len).map(&u),
-                &mut same,
-            );
-        }
+        pack(&mut s.u, &mut same);
         let np = s.p.len();
         update_inputs(&mut s.p, (0..np).map(p), &mut same);
         for &(off, xs) in extra {
