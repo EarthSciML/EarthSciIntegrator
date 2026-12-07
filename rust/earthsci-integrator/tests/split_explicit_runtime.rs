@@ -299,7 +299,8 @@ fn node(ns: usize, vertical: &str, epssm: f64, frozen: bool) -> serde_json::Valu
 fn run(sl: &Slice, u0: &[f64], node: serde_json::Value, dt: f64, tf: f64) -> Vec<f64> {
     let r = rc(node, dt);
     let s = RunSpec::<f64>::with_problem(sl.problem(u0.to_vec()), &r, (0.0, tf), None).unwrap();
-    let fwd = s.forward(u0, &[]).unwrap();
+    let fwd = s.forward_with_history(u0, &[]).unwrap();
+    earthsci_integrator::conformance::check_resume(&s, &fwd).unwrap();
     fwd.outputs.last().unwrap().1.clone()
 }
 
@@ -840,7 +841,10 @@ fn planned_model_matches_the_hand_written_scheme() {
     assert_eq!(lp.problem.operator("fu").unwrap().reads().unwrap().len(), 3);
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = &out.outputs.last().unwrap().1;
 
     // The scheme on the scalars of one cell.
@@ -1259,7 +1263,10 @@ fn planned_hold() {
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = &out.outputs.last().unwrap().1;
 
     let th = 0.5 * (1.0 + epssm);
@@ -1436,7 +1443,10 @@ fn run_planned_lag(
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = out.outputs.last().unwrap().1.clone();
     (pj, names.into_iter().zip(got).collect())
 }
@@ -1900,7 +1910,10 @@ fn run_planned(input: &std::path::Path) -> (serde_json::Value, Vec<(String, f64)
     let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = out.outputs.last().unwrap().1.clone();
     (pj, names.into_iter().zip(got).collect())
 }

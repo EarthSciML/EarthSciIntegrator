@@ -3177,6 +3177,10 @@ fn load_plan_from<T: Scalar>(
         }
         rc["output"] = plan["output"].clone();
     }
+    // The resolved restart (spec/plan.md §7.3, D198).
+    if !plan["restart"].is_null() {
+        rc["restart"] = plan["restart"].clone();
+    }
     let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {
         problem,

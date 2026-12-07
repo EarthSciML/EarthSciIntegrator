@@ -855,9 +855,100 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
         }
     }
     let (acc, _) = fwd.tape.step_counts();
+    let resumed = match check_resume(spec, fwd) {
+        Ok(n) => n,
+        Err(e) => return Outcome::Fail(e),
+    };
     Outcome::Pass(format!(
-        "{nmacro} macro steps, {acc} accepted steps, end state bitwise equal; checkpoints reproduced with the controller on"
+        "{nmacro} macro steps, {acc} accepted steps, end state bitwise equal; checkpoints reproduced with the controller on; resumed from {resumed} checkpoints bitwise"
     ))
+}
+
+/// A run resumed from a checkpoint of `fwd`, a forward run of `spec` with
+/// history, is the rest of `fwd` bitwise (spec/tape.md §6, D198): every
+/// later checkpoint, the tape from there on, the outputs after it and the
+/// step counts. Tries up to five checkpoints spread over the run, the
+/// first and last interior ones included. Returns how many it tried.
+pub fn check_resume<T: crate::Scalar>(
+    spec: &RunSpec<T>,
+    fwd: &ForwardRun<T>,
+) -> Result<usize, String> {
+    let n = fwd.checkpoint_count();
+    if n < 3 {
+        return Ok(0);
+    }
+    let interior = n - 2;
+    let picks: Vec<usize> = if interior <= 5 {
+        (1..=interior).collect()
+    } else {
+        (0..5).map(|j| 1 + j * (interior - 1) / 4).collect()
+    };
+    for &i in &picks {
+        let cp = fwd.checkpoint(i).map_err(|e| e.to_string())?;
+        let r = spec
+            .forward_from_with_history(&cp)
+            .map_err(|e| format!("resume at macro step {}: {e}", cp.macro_index))?;
+        let at = |m: &str| {
+            format!(
+                "resumed at macro step {} (t = {}): {m}",
+                cp.macro_index, cp.t
+            )
+        };
+        if r.checkpoint_count() != n - i {
+            return Err(at("a different number of checkpoints"));
+        }
+        for j in 0..n - i {
+            let (a, b) = (
+                r.checkpoint(j).map_err(|e| e.to_string())?,
+                fwd.checkpoint(i + j).map_err(|e| e.to_string())?,
+            );
+            if !a.bitwise_eq(&b) {
+                return Err(at(&format!("checkpoint {} differs", b.macro_index)));
+            }
+        }
+        // The tape after macro step i - 1's record.
+        let prev = (cp.macro_index - 1).to_string();
+        let from = fwd
+            .tape
+            .records
+            .iter()
+            .position(|x| matches!(x, crate::tape::TapeRecord::Macro { path, .. } if *path == prev))
+            .map_or(0, |p| p + 1);
+        let tail = &fwd.tape.records[from..];
+        if r.tape.records.len() != tail.len()
+            || !r
+                .tape
+                .records
+                .iter()
+                .zip(tail)
+                .all(|(a, b)| a.bitwise_eq(b))
+        {
+            return Err(at("the tape differs"));
+        }
+        let (acc, rej) = Tape {
+            records: tail.to_vec(),
+        }
+        .step_counts();
+        if (r.accepted, r.rejected) != (acc, rej) {
+            return Err(at("the step counts differ"));
+        }
+        let same = |a: &(f64, Vec<T>), b: &(f64, Vec<T>)| {
+            a.0.to_bits() == b.0.to_bits()
+                && a.1.len() == b.1.len()
+                && a.1
+                    .iter()
+                    .zip(&b.1)
+                    .all(|(x, y)| x.to_bits_u64() == y.to_bits_u64())
+        };
+        let later: Vec<_> = fwd.outputs.iter().filter(|o| o.0 > cp.t).collect();
+        if r.outputs.len() != later.len() + 1
+            || !same(&r.outputs[0], &(cp.t, cp.u.clone()))
+            || !r.outputs[1..].iter().zip(&later).all(|(a, b)| same(a, b))
+        {
+            return Err(at("the outputs differ"));
+        }
+    }
+    Ok(picks.len())
 }
 
 /// Default paths relative to the repository root.

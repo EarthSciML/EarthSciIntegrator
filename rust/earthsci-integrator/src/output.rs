@@ -104,8 +104,8 @@ mod filesystem {
     use super::*;
     use earthsci_integrator_planner::output::Sink;
     use earthsciio::{
-        RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar, TimeMode, TypedArray,
-        WriteCoord, ZarrGroupStore, ZarrStreamWriter,
+        read_output_manifest, RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar,
+        TimeMode, TypedArray, WriteCoord, ZarrGroupStore, ZarrStreamWriter,
     };
     use ndarray::{ArrayViewD, IxDyn, ShapeBuilder};
     use serde_json::{json, Map, Value};
@@ -270,6 +270,21 @@ mod filesystem {
         Ok(())
     }
 
+    fn fields(s: &Sink, names: &[String]) -> Vec<Field> {
+        s.variables
+            .iter()
+            .map(|(name, v)| {
+                let start = names.partition_point(|n| n < name);
+                let end = names.partition_point(|n| n <= name);
+                Field {
+                    node: v.node.clone(),
+                    dofs: start..end,
+                    shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
+                }
+            })
+            .collect()
+    }
+
     impl<'a> Streams<'a> {
         pub(crate) fn open(
             output: Option<&'a Output>,
@@ -317,27 +332,119 @@ mod filesystem {
                     }
                 };
                 let writer = open().map_err(|e| failure(s, time, e, ""))?;
-                let fields = s
-                    .variables
-                    .iter()
-                    .map(|(name, v)| {
-                        let start = names.partition_point(|n| n < name);
-                        let end = names.partition_point(|n| n <= name);
-                        Field {
-                            node: v.node.clone(),
-                            dofs: start..end,
-                            shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
-                        }
-                    })
-                    .collect();
                 active.push(Stream {
                     sink: s,
                     writer,
-                    fields,
+                    fields: fields(s, names),
                     committed: 0,
                 });
             }
             Ok(Self { active })
+        }
+
+        /// Reopens the streams of a run resumed at `time` (D198): each keeps
+        /// its records up to `time` (its own initial record and its sink
+        /// times at or before `time`), truncating any a killed run wrote
+        /// after it, and appends from there. `recorded`, a restart file's
+        /// positions, must agree.
+        pub(crate) fn resume(
+            output: Option<&'a Output>,
+            names: &[String],
+            time: f64,
+            recorded: Option<&[crate::restart::SinkPosition]>,
+        ) -> Result<Self, Error> {
+            let mut active = vec![];
+            let Some(output) = output else {
+                return Ok(Self { active });
+            };
+            check_destinations(&output.sinks).map_err(Error::Config)?;
+            for s in &output.sinks {
+                let committed = 1 + s.times.iter().filter(|&&t| t <= time).count();
+                if let Some(rec) = recorded {
+                    let found = rec
+                        .iter()
+                        .find(|r| r.path == s.path && r.group == s.group)
+                        .map(|r| r.records);
+                    if found != Some(committed as u64) {
+                        return Err(failure(
+                            s,
+                            time,
+                            format!(
+                                "the restart file records {found:?} records for this stream, the run {committed}"
+                            ),
+                            "",
+                        ));
+                    }
+                }
+                let dest = s.destination();
+                let open = || -> Result<(Writer, u64), Box<dyn std::error::Error>> {
+                    if !dest.join(CLAIM).exists() {
+                        return Err(format!(
+                            "no output stream of this integrator at {} to resume",
+                            dest.display()
+                        )
+                        .into());
+                    }
+                    let store = Arc::new(FilesystemStore::new(&s.path)?);
+                    let base = dest.to_string_lossy();
+                    if s.group.is_empty() {
+                        let w = ZarrStreamWriter::resume(
+                            store.clone(),
+                            &base,
+                            Role::Single,
+                            Region::default(),
+                            Some(time),
+                        )?;
+                        let n = read_output_manifest(store.as_ref())?["n_records"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        Ok((Writer::Root(w), n))
+                    } else {
+                        let group = ZarrGroupStore::open(store, &s.group)?;
+                        let w = ZarrStreamWriter::resume(
+                            group.clone(),
+                            &base,
+                            Role::Single,
+                            Region::default(),
+                            Some(time),
+                        )?;
+                        let n = read_output_manifest(group.as_ref())?["n_records"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        Ok((Writer::Group(w), n))
+                    }
+                };
+                let (writer, n) = open().map_err(|e| failure(s, time, e, ""))?;
+                if n != committed as u64 {
+                    return Err(failure(
+                        s,
+                        time,
+                        format!(
+                            "the store holds {n} records up to the restart, the run {committed}"
+                        ),
+                        "",
+                    ));
+                }
+                active.push(Stream {
+                    sink: s,
+                    writer,
+                    fields: fields(s, names),
+                    committed,
+                });
+            }
+            Ok(Self { active })
+        }
+
+        /// Each stream's record count (D198).
+        pub(crate) fn positions(&self) -> Vec<crate::restart::SinkPosition> {
+            self.active
+                .iter()
+                .map(|s| crate::restart::SinkPosition {
+                    path: s.sink.path.clone(),
+                    group: s.sink.group.clone(),
+                    records: s.committed as u64,
+                })
+                .collect()
         }
 
         fn prefix(&self) -> String {
@@ -417,6 +524,17 @@ impl Streams {
             ));
         }
         Ok(Self)
+    }
+    pub(crate) fn resume(
+        output: Option<&Output>,
+        names: &[String],
+        time: f64,
+        _: Option<&[crate::restart::SinkPosition]>,
+    ) -> Result<Self, Error> {
+        Self::open(output, names, time)
+    }
+    pub(crate) fn positions(&self) -> Vec<crate::restart::SinkPosition> {
+        Vec::new()
     }
     pub(crate) fn sample<T: Scalar>(&mut self, _: f64, _: &[T]) -> Result<(), Error> {
         Ok(())

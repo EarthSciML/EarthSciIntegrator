@@ -52,7 +52,9 @@ A checkpoint is taken at a macro-step boundary and holds everything needed to re
 - per `solve` node, the warm start (M4b);
 - the macro step index and time.
 
-Restart (architecture §11) uses the same checkpoint contents. Adjoint runs currently record a checkpoint at every macro-step boundary. The planner's checkpoint schedule (D34) replaces this cadence at M4.
+Under `dt_scope: global` nothing else crosses a macro-step boundary: a leaf's first-same-as-last value and its divided-difference history are invalid at entry to every invocation (spec/methods.md §3.3, §5.5), a `split_explicit` node's held, lagged, carried, averaged and `step_start` values live within one of its steps (spec/methods.md §17), and a switching site's mode is set at each invocation's start (D180). So a run resumed from a checkpoint is the rest of the uninterrupted run, bit for bit; the conformance check `replay` resumes from up to five checkpoints of each case and compares every later checkpoint, the tape, the outputs and the step counts (D198).
+
+Restart (architecture §11) uses the same checkpoint contents, written to disk as a restart file (§6). Adjoint runs currently record a checkpoint at every macro-step boundary. The planner's checkpoint schedule (D34) replaces this cadence at M4.
 
 Forward-only runs default to keeping just the initial and final checkpoints and discard each macro step's tape records after counting its accepted and rejected steps (D192). A schedule driven by state-dependent step limits keeps only its current boundary and reason during the run. Fixed-step schedules and saved outputs follow their own lifetimes. For later replay or inspection, set `RunSpec::history = true` in Rust or pass `history=true` to Julia's `forward!`. Adjoint runs record the full history automatically. Rust replays also record the full history.
 
@@ -77,3 +79,22 @@ For tests and debugging, an implementation can write its tape as JSON Lines, one
 - The form is for comparison and diagnosis. Implementations need not hold the tape in this form in memory.
 - Cross-language comparison of tapes is by path and count, not by value: step sizes agree across languages only to tolerance (D10).
 - A `dt_scope: cell` leaf's record (spec/partitioning.md §11) writes `"steps": []`: it records per-cell counts in `cells`, not steps. Readers MUST accept an empty `steps` list, and with `cells` present MUST NOT read it as a leaf that took no step.
+
+## 6. Restart files
+
+A restart file (spec/run-config.md §7.3, D198) is a checkpoint written to disk at a restart time, with what a resumed run needs besides it. It is one MessagePack map with named fields (Rust `rmp_serde::to_vec_named`), version 1:
+
+| Field | Contents |
+|---|---|
+| `format`, `version` | `"earthsci-integrator-restart"`, `1`. A reader refuses any other. |
+| `esm_integrator` | The spec version of the run that wrote it. |
+| `element_type` | `"f32"` or `"f64"`, the state's element type; a run of another type refuses the file. |
+| `tspan` | $[t_0, t_f]$, which must be the resuming run's bit for bit. |
+| `macro_dt` | The fixed macro step, NaN under `step.limits`, which must be the resuming run's bit for bit. |
+| `algs` | Each leaf's node id and method, in schedule order, which must be the resuming run's. |
+| `times` | The restart times of the run that wrote it. Under `step.limits` those up to the file's time must be the resuming run's, since they are tstops. |
+| `checkpoint` | The checkpoint of §4 at the restart time: the index $k$ of the macro step that starts there and its time, the state, each leaf's persistent state, the parameters and each `every` node's last firing. Under `dt`, the resuming run's boundary $k$ must be that time bit for bit. |
+| `accepted`, `rejected`, `rhs_calls` | The run's counts up to the restart time, which the resumed run continues. |
+| `sinks` | Per output stream, its store `path`, `group` and `records`, the records committed at the restart time (the initial one included), which must equal the resumed run's own count. |
+
+Every number is binary64 or the state's element type and is written exactly, so a checkpoint read back is bitwise the one written. A restart file is read by the implementation that wrote it: step sizes agree across languages only to tolerance (D10).
