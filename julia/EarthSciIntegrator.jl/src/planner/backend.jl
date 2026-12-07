@@ -488,8 +488,8 @@ function refuse_failing_term(b::DiffBackend, ctx, terms::AbstractVector{Term})
     return nothing
 end
 
-"""The operator's artifacts, building its right-hand-side document and bands on first use."""
-function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
+"""The operator's artifacts. Pass 4 selects the band mode on first use."""
+function artifacts!(b::DiffBackend, ctx, op::PlanOperator; coefficients::Bool = true)
     bind!(b, ctx)
     haskey(b.ops, op.name) && return b.ops[op.name]
     # §5.4.1: an operator with held observeds sees the model with them as
@@ -498,7 +498,7 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     d = DerivedDocument(is_algebraic(op) ? residual_document(ctx.model, op.name, op) : rhs_document(om, op.name, op.terms))
     entries = try
         # A band into a held observed is a constant of the step (§5.4.1).
-        filter!(en -> !(String(en.v) in om.held), document_bands(d.flat, "operator $(op.name)"))
+        filter!(en -> !(String(en.v) in om.held), document_bands(d.flat, "operator $(op.name)"; coefficients))
     catch e
         (e isa PlannerRefusal && e.code == "band_model_failed") || rethrow()
         # Pass 2 read the terms' structure only; a term whose full mode
@@ -731,11 +731,72 @@ counts as the observed it stands for.
 """
 function linear_in_u(m::PlanModel, entries)
     names = Set{String}(intermediate_observed(n) for en in entries for n in EarthSciAST.free_variables(en.band.coef))
+    return state_independent(m, names)
+end
+
+function state_independent(m::PlanModel, names)
     any(n -> is_state(m, n), names) && return false
     for o in live_observeds(m, names), r in get(m.observed_rhs, o, ASTExpr[])
         any(n -> is_state(m, n), EarthSciAST.free_variables(r)) && return false
     end
     return true
+end
+
+"""
+Linearity from the local derivatives before recurrence composition (§5.4).
+A path through a recurrence is linear if its incoming bands and the lag
+bands along the path are state-independent.
+"""
+function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
+    recurrence_rows = Dict(r.name => EarthSciASTDiff.JacEntry[] for r in ext.recurrences)
+    for en in ext.rec_rows
+        push!(recurrence_rows[en.u], en)
+    end
+    independent = Dict{String, Bool}()
+    function band_linear(band)
+        names = EarthSciAST.free_variables(band.coef)
+        for index in band.cidx
+            union!(names, EarthSciAST.free_variables(index))
+        end
+        band.guard === nothing || union!(names, EarthSciAST.free_variables(band.guard))
+        return all(names) do name
+            n = intermediate_observed(name)
+            get!(() -> state_independent(m, (n,)), independent, n)
+        end
+    end
+
+    # `nothing` means there is no path from the column to an unheld state.
+    memo = Dict{String, Union{Nothing, Bool}}()
+    function column_linearity(column)
+        rows = get(recurrence_rows, column, nothing)
+        rows === nothing && return column in m.held ? nothing : true
+        return get!(memo, column) do
+            paths = nothing
+            for en in rows
+                en.v == column && continue
+                inner = column_linearity(en.v)
+                inner === nothing && continue
+                paths = something(paths, true) && inner && band_linear(en.band)
+            end
+            paths === nothing && return nothing
+            return paths && all(en -> en.v != column || band_linear(en.band), rows)
+        end
+    end
+    return all(ext.rows) do en
+        inner = column_linearity(en.v)
+        inner === nothing || (inner && band_linear(en.band))
+    end
+end
+
+function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
+    ext = try
+        EarthSciASTDiff.extended_bands(sv)
+    catch e
+        e isa InterruptException && rethrow()
+        refuse_failing_term(b, ctx, op.terms)
+        refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate operator $(op.name): " * sprint(showerror, e))
+    end
+    return pattern_linearity(ctx.model, ext)
 end
 
 """`true` when the operator's right-hand-side document references `t` in a state equation or in the definition of an observed it keeps (§5.4)."""
@@ -843,7 +904,7 @@ function cell_blocks_with_operators(a::OperatorArtifacts, axes, sizes)
 end
 
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
-    a = artifacts!(b, ctx, op)
+    a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
     # The cells are the run config's horizontal and vertical axes (§5.4, D123).
     cax = cell_axes(axes)
@@ -862,7 +923,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),
-        "linear_in_u" => linear_in_u(m, a.entries),
+        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.entries)),
         "depends_on_t" => depends_on_t(m, op),
         "bands" => Any[a.band_dicts...]
     )
@@ -873,7 +934,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
     end
     loc = need_locality(op)
-    is_algebraic(op) || check_full_locality(op, a.bands, m, axes)
+    is_algebraic(op) || frozen_only || check_full_locality(op, a.bands, m, axes)
     # The footprint and the bandwidth read the pattern the locality and radius
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
