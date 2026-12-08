@@ -1367,9 +1367,9 @@ impl Loop<'_> {
         // reads only what the factorization has finished with: in groups of
         // pivots, each group one call over the entries and rows it touches.
         let piv: Vec<(usize, &[usize], &[usize])> = red.pivots().collect();
-        let gsize = theta_group();
+        let cuts = pivot_groups(&piv);
         let mut acc = vec![zeros(b, nc)?, bad_l, no];
-        for grp in piv.chunks(gsize) {
+        for grp in cuts.iter().map(|r| &piv[r.clone()]) {
             let mut slots: Vec<usize> = Vec::new();
             let mut xr: Vec<usize> = Vec::new();
             for &(prow, next, below) in grp {
@@ -1461,9 +1461,11 @@ impl Loop<'_> {
         let mut bad = pred(b, false).map_err(xe)?;
         bad = or(&bad, &any(weak_l)?.and(&over).map_err(xe)?)?;
         bad = or(&bad, &any(bad_l)?)?;
-        // The back substitution, pivot by pivot in reverse, in groups.
-        let rev: Vec<_> = piv.iter().rev().copied().collect();
-        for grp in rev.chunks(gsize) {
+        // The back substitution, pivot by pivot in reverse, in the same
+        // groups taken in reverse.
+        for r in cuts.iter().rev() {
+            let grp: Vec<_> = piv[r.clone()].iter().rev().copied().collect();
+            let grp = &grp[..];
             let mut slots: Vec<usize> = Vec::new();
             let mut xr: Vec<usize> = Vec::new();
             for &(prow, next, _) in grp {
@@ -1609,15 +1611,47 @@ fn call(
     (0..k).map(|i| gte(&w, 2 + i)).collect()
 }
 
-/// How many pivots of a θ-step's elimination one [`call`] takes
-/// (`ESI_XLA_THETA_GROUP`, default 8): fewer calls cost less loop overhead,
-/// more pivots per call let XLA recompute more.
-fn theta_group() -> usize {
-    std::env::var("ESI_XLA_THETA_GROUP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&g: &usize| g > 0)
-        .unwrap_or(8)
+/// About how much work one [`call`] of a θ-step's elimination takes: a
+/// pivot counts one plus its `below·(next + 1)` updates (the count
+/// [`BlockReduction::cost`] sums). Inside a call XLA still fuses each value
+/// into its consumers and recomputes its dependency cone (D204), so the work
+/// per call bounds that recomputation, while fewer calls cost less loop
+/// overhead. 32 is about 8 pivots of a 40-level column's acoustic reduction
+/// (cost 358 over 123 pivots), the fastest there of 1, 8 and 1000 pivots per
+/// call; a pivot with more work than this takes a call alone. Grouping
+/// changes no result: every update is the same operation in the same order.
+const THETA_CALL_WORK: usize = 32;
+
+/// Overrides [`THETA_CALL_WORK`] when nonzero; for tests only.
+static THETA_WORK_PROBE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets [`THETA_WORK_PROBE`] (0 restores [`THETA_CALL_WORK`]); for tests only.
+#[doc(hidden)]
+pub fn set_theta_call_work(work: usize) {
+    THETA_WORK_PROBE.store(work, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The pivots `piv` cut into consecutive runs of about
+/// [`THETA_CALL_WORK`] work each.
+fn pivot_groups(piv: &[(usize, &[usize], &[usize])]) -> Vec<std::ops::Range<usize>> {
+    let budget = match THETA_WORK_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => THETA_CALL_WORK,
+        w => w,
+    };
+    let mut out = Vec::new();
+    let (mut start, mut work) = (0, 0usize);
+    for (k, &(_, next, below)) in piv.iter().enumerate() {
+        let w = 1 + below.len() * (next.len() + 1);
+        if k > start && work + w > budget {
+            out.push(start..k);
+            (start, work) = (k, 0);
+        }
+        work += w;
+    }
+    if start < piv.len() {
+        out.push(start..piv.len());
+    }
+    out
 }
 
 /// `parts` concatenated (one part as it is).
@@ -2151,4 +2185,80 @@ fn substep_body(sl: &SplitLowering, shape: &Shape, ix: &InnerIx) -> Result<XlaCo
     out.extend(forcing);
     let root = b.tuple(&out).map_err(xe)?;
     b.build(&root).map_err(xe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_ast::xla_runtime::client;
+    use earthsci_integrator_solvers::linalg::{row_scale as host_row_scale, RowRange};
+    use xla::ElementType;
+
+    /// [`row_scale`] equals the host's `linalg::row_scale` bit for bit over
+    /// magnitudes spanning every normal binade, zero, infinity and NaN.
+    /// Subnormals are left out: XLA:CPU flushes them to zero, so an emitted
+    /// program never sees one (a difference from the host, which keeps
+    /// them, in every document and not only here).
+    #[test]
+    fn row_scale_matches_host() {
+        let mut vals = vec![
+            0.0,
+            1.0,
+            2.0,
+            1.999_999_999_999_999_8,
+            0.5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for e in -1022..=1023 {
+            let p = 2f64.powi(e);
+            vals.extend([p, p * 1.5, p * (2.0 - f64::EPSILON)]);
+        }
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut r = |n: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as usize) % n
+        };
+        let (mut mx, mut mn) = (Vec::new(), Vec::new());
+        for _ in 0..20000 {
+            let (a, b) = (vals[r(vals.len())], vals[r(vals.len())]);
+            let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+            mx.push(hi);
+            // The row's smallest nonzero magnitude, infinite when none.
+            mn.push(if lo > 0.0 { lo } else { f64::INFINITY });
+        }
+        let nc = mx.len();
+        let b = XlaBuilder::new("row_scale");
+        let xp = b
+            .parameter(0, ElementType::F64, &[nc as i64], "mx")
+            .unwrap();
+        let np = b
+            .parameter(1, ElementType::F64, &[nc as i64], "mn")
+            .unwrap();
+        let comp = b.build(&row_scale(&b, &xp, &np, nc).unwrap()).unwrap();
+        let cl = client().unwrap();
+        let exe = cl.compile(&comp).unwrap();
+        let xb = cl.buffer_from_host_buffer(&mx, &[nc], None).unwrap();
+        let nb = cl.buffer_from_host_buffer(&mn, &[nc], None).unwrap();
+        let o = exe.execute_b(&[&xb, &nb]).unwrap();
+        let mut got = vec![0.0f64; nc];
+        o[0][0].copy_raw_to_host_sync(&mut got, 0).unwrap();
+        for i in 0..nc {
+            let want = host_row_scale::<f64>(RowRange {
+                max: mx[i],
+                min: mn[i],
+            });
+            assert_eq!(
+                want.to_bits(),
+                got[i].to_bits(),
+                "row_scale(max {:e}, min {:e}): host {want:e}, xla {:e}",
+                mx[i],
+                mn[i],
+                got[i]
+            );
+        }
+    }
 }

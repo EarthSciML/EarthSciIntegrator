@@ -27,7 +27,8 @@ use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::xla_step::{
-    host_replays, plan_steps, run_host, set_split_layout_probe, StepBackend, StepKind,
+    host_replays, plan_steps, run_host, set_split_layout_probe, set_theta_call_work, StepBackend,
+    StepKind,
 };
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -389,6 +390,24 @@ fn split_layout_probes() {
         check(&id, load(&id, rc, Some(&model), (0.0, 0.6)));
     }
     set_split_layout_probe(0);
+}
+
+/// The θ-step's elimination one pivot per call and in one call: the
+/// grouping changes no result. Other tests may run meanwhile; theirs do not
+/// change either.
+#[test]
+fn theta_call_grouping() {
+    for work in [1usize, usize::MAX] {
+        set_theta_call_work(work);
+        let node = json!({"slow": ["horizontal", "chemistry"], "fast": ["vertical"],
+            "alg": "WRF_RK3", "substeps": 6, "fast_alg": fast_alg("implicit")});
+        let id = format!("work{}.theta", if work == 1 { "1" } else { "max" });
+        check(
+            &id,
+            load(&id, column_rc(node), Some(&column_model()), (0.0, 0.5)),
+        );
+    }
+    set_theta_call_work(0);
 }
 
 // ---------------------------------------------------------------------------

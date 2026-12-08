@@ -1049,7 +1049,7 @@ mod xla_split;
 pub use lowered::{forward, StepProgram};
 #[cfg(feature = "xla")]
 #[doc(hidden)]
-pub use xla_split::set_split_layout_probe;
+pub use xla_split::{set_split_layout_probe, set_theta_call_work};
 
 #[cfg(feature = "xla")]
 mod lowered {
