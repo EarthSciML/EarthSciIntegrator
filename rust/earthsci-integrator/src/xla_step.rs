@@ -1047,6 +1047,9 @@ pub(crate) use lowered::{HeldLowering, LagLowering, MapLowering, OpLowering, Sam
 mod xla_split;
 #[cfg(feature = "xla")]
 pub use lowered::{forward, StepProgram};
+#[cfg(feature = "xla")]
+#[doc(hidden)]
+pub use xla_split::set_split_layout_probe;
 
 #[cfg(feature = "xla")]
 mod lowered {
@@ -1069,6 +1072,7 @@ mod lowered {
     /// One document as a fragment, its states bound to three slots: the
     /// model state (0), the operator's held values (1, concatenated in
     /// their order) and a zero vector (2, `zero_len` long).
+    #[derive(Clone)]
     pub(crate) struct OpLowering {
         pub name: String,
         /// The document's program; built with the `xla` compiler, so it has
@@ -1144,44 +1148,85 @@ mod lowered {
         p: &XlaOp,
         t: &XlaOp,
     ) -> Result<Vec<earthsci_ast::simulate_array::tape::xla_emit::DuBlock>, String> {
-        let zero = b
-            .c0(0.0f64)
-            .and_then(|z| z.broadcast(&[op.zero_len.max(1) as i64]))
-            .map_err(xe)?;
-        let placeholder;
         let h = match held {
             Some(h) => h.clone(),
-            None => {
-                placeholder = b.c1(&[0.0f64]).map_err(xe)?;
-                placeholder
-            }
+            None => placeholder(b)?,
         };
+        let forcing = forcing_input(b, op, &op.forcing, &h)?;
+        let zero = zero_slot(b, op)?;
+        emit_slots(b, op, vec![y.clone(), h, zero], forcing, p, t)
+    }
+
+    /// A one-element slot for a binding that places nothing in it.
+    pub(crate) fn placeholder(b: &XlaBuilder) -> Result<XlaOp, String> {
+        b.c1(&[0.0f64]).map_err(xe)
+    }
+
+    /// The zero slot (2) of `op`.
+    pub(crate) fn zero_slot(b: &XlaBuilder, op: &OpLowering) -> Result<XlaOp, String> {
+        b.c0(0.0f64)
+            .and_then(|z| z.broadcast(&[op.zero_len.max(1) as i64]))
+            .map_err(xe)
+    }
+
+    /// `op`'s forcing input: its constant base with each `(offset in src,
+    /// length, offset in the forcing)` of `pieces` placed from `src`;
+    /// `None` when its document loads no forcing.
+    pub(crate) fn forcing_input(
+        b: &XlaBuilder,
+        op: &OpLowering,
+        pieces: &[(usize, usize, usize)],
+        src: &XlaOp,
+    ) -> Result<Option<XlaOp>, String> {
+        let Some(len) = op.fragment().forcing_len() else {
+            return Ok(None);
+        };
+        let base = if op.forcing_base.iter().any(|&x| x != 0.0) {
+            b.c1(&op.forcing_base).map_err(xe)?
+        } else {
+            b.c0(0.0f64)
+                .and_then(|z| z.broadcast(&[len as i64]))
+                .map_err(xe)?
+        };
+        Ok(Some(place(b, base, pieces, src)?))
+    }
+
+    /// `f` with each `(offset in src, length, offset in f)` of `pieces`
+    /// set from `src`.
+    pub(crate) fn place(
+        b: &XlaBuilder,
+        mut f: XlaOp,
+        pieces: &[(usize, usize, usize)],
+        src: &XlaOp,
+    ) -> Result<XlaOp, String> {
+        for &(ho, n, fo) in pieces {
+            let v = src
+                .slice_in_dim1(ho as i64, (ho + n) as i64, 0)
+                .map_err(xe)?;
+            let at = b.c0(fo as i32).map_err(xe)?;
+            f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+        }
+        Ok(f)
+    }
+
+    /// `op`'s document emitted with its binding's slots `slots` and its
+    /// forcing input `forcing`; its checks go to the open fault frame.
+    pub(crate) fn emit_slots(
+        b: &XlaBuilder,
+        op: &OpLowering,
+        slots: Vec<XlaOp>,
+        forcing: Option<XlaOp>,
+        p: &XlaOp,
+        t: &XlaOp,
+    ) -> Result<Vec<earthsci_ast::simulate_array::tape::xla_emit::DuBlock>, String> {
         let frag = op.fragment();
-        let forcing = match frag.forcing_len() {
-            None => None,
-            Some(len) => {
-                let mut f = if op.forcing_base.iter().any(|&x| x != 0.0) {
-                    b.c1(&op.forcing_base).map_err(xe)?
-                } else {
-                    b.c0(0.0f64)
-                        .and_then(|z| z.broadcast(&[len as i64]))
-                        .map_err(xe)?
-                };
-                for &(ho, n, fo) in &op.forcing {
-                    let v = h.slice_in_dim1(ho as i64, (ho + n) as i64, 0).map_err(xe)?;
-                    let at = b.c0(fo as i32).map_err(xe)?;
-                    f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
-                }
-                Some(f)
-            }
-        };
         let p = frag_params(b, p, op)?;
         let fo = frag
             .emit(
                 b,
                 &op.binding,
                 FragmentArgs {
-                    slots: &[y.clone(), h, zero],
+                    slots: &slots,
                     p,
                     t: t.clone(),
                     forcing,
@@ -2053,7 +2098,9 @@ mod lowered {
                     let kind = match &steps[0].kind {
                         StepKind::Compute { leaf, .. } => format!("leaf {}", plan.leaves[*leaf].id),
                         StepKind::Skip => "skip".into(),
-                        StepKind::Split { split, .. } => format!("split {}", plan.splits[*split].id),
+                        StepKind::Split { split, .. } => {
+                            format!("split {}", plan.splits[*split].id)
+                        }
                         StepKind::Map { map, .. } => format!("map {}", plan.maps[*map].id),
                     };
                     let e = by_kind.entry(kind).or_default();

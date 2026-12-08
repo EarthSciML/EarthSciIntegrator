@@ -26,7 +26,9 @@ use earthsci_ast::Compiler;
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
-use earthsci_integrator::xla_step::{host_replays, plan_steps, run_host, StepBackend, StepKind};
+use earthsci_integrator::xla_step::{
+    host_replays, plan_steps, run_host, set_split_layout_probe, StepBackend, StepKind,
+};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -335,6 +337,15 @@ fn split_lag_and_carry() {
 /// substeps (D178).
 #[test]
 fn split_scalar_average() {
+    let (rc, model) = scalar_case();
+    check(
+        "lag.scalar",
+        load("lag.scalar", rc, Some(&model), (0.0, 0.6)),
+    );
+}
+
+/// [`lag_case`] with a scalar operator whose input is averaged.
+fn scalar_case() -> (Value, Value) {
     let (mut rc, mut model) = lag_case(json!(["Fp.cc"]), Value::Null, Value::Null, 0.0);
     model["models"]["Fu"]["variables"]["uf"] = json!({"type": "unknown"});
     model["models"]["Fu"]["equations"]
@@ -350,10 +361,34 @@ fn split_scalar_average() {
     rc["operators"]["sc"] = json!({"select": {"components": "T"}});
     rc["schedule"]["split_explicit"]["scalar"] = json!("sc");
     rc["schedule"]["split_explicit"]["average"] = json!(["Fu.uf"]);
-    check(
-        "lag.scalar",
-        load("lag.scalar", rc, Some(&model), (0.0, 0.6)),
-    );
+    (rc, model)
+}
+
+/// The substep loop's layout changes no result: every fast leaf in one
+/// group (so a leaf updates part of its group's vector), every document
+/// reading the assembled full state instead of its slots, and a θ-step's
+/// Jacobian layers gathered from its assembled output. Other
+/// tests may run under these switches meanwhile; their results do not
+/// change either.
+#[test]
+fn split_layout_probes() {
+    for bits in [1u8, 2, 3, 4] {
+        set_split_layout_probe(bits);
+        let node = json!({"slow": ["horizontal", "chemistry"], "fast": ["vertical"],
+            "alg": "WRF_RK3", "substeps": 6, "fast_alg": fast_alg("implicit")});
+        let id = format!("probe{bits}.theta");
+        check(
+            &id,
+            load(&id, column_rc(node), Some(&column_model()), (0.0, 0.5)),
+        );
+        let (rc, model) = lag_case(json!(["Fp.cc"]), json!(["Fp.pm1"]), json!(["Fp.rc"]), 0.8);
+        let id = format!("probe{bits}.carry");
+        check(&id, load(&id, rc, Some(&model), (0.0, 0.6)));
+        let (rc, model) = scalar_case();
+        let id = format!("probe{bits}.scalar");
+        check(&id, load(&id, rc, Some(&model), (0.0, 0.6)));
+    }
+    set_split_layout_probe(0);
 }
 
 // ---------------------------------------------------------------------------
