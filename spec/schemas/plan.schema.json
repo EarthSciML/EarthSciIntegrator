@@ -22,10 +22,14 @@
       "minProperties": 1,
       "propertyNames": {"$ref": "run-config.schema.json#/$defs/operatorName"},
       "additionalProperties": {
-        "description": "A map operator (kind map) or any other; chosen by kind, so a defect is reported against its own kind's schema only.",
+        "description": "A map operator (kind map), a mapped algebraic operator (kind mapped, D200) or any other; chosen by kind, so a defect is reported against its own kind's schema only.",
         "if": {"required": ["kind"], "properties": {"kind": {"const": "map"}}},
         "then": {"$ref": "#/$defs/mapOperatorPlan"},
-        "else": {"$ref": "#/$defs/operatorPlan"}
+        "else": {
+          "if": {"required": ["kind"], "properties": {"kind": {"const": "mapped"}}},
+          "then": {"$ref": "#/$defs/mappedOperatorPlan"},
+          "else": {"$ref": "#/$defs/operatorPlan"}
+        }
       }
     },
     "output": {
@@ -223,6 +227,26 @@
         "map": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}},
         "writes": {"$ref": "#/$defs/sortedNames"},
         "bind_dt": {"$ref": "run-config.schema.json#/$defs/bindDt"}
+      }
+    },
+    "mappedOperatorPlan": {
+      "description": "An algebraic operator whose unknowns map nodes provide in this run instead of a solve (spec/plan.md §5.9.8, D200): its sorted mapped unknowns and its residuals, which the run does not solve; it has no derived documents.",
+      "type": "object",
+      "required": ["kind", "mapped", "residuals"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "mapped"},
+        "mapped": {"$ref": "#/$defs/sortedNames"},
+        "residuals": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "origin"],
+            "additionalProperties": false,
+            "properties": {"id": {"type": "string"}, "origin": {"type": "string"}}
+          }
+        }
       }
     },
     "operatorPlan": {

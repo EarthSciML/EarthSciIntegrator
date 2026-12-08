@@ -110,6 +110,8 @@ const CASES: &[(&str, &str)] = &[
     ("step_increment", "leaf"),
     ("step_increment", "remap"),
     ("map_parameter", "lagged"),
+    ("mapped_unknown", "solved"),
+    ("mapped_unknown", "mapped"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),
     ("picard_pairing", "picard"),
