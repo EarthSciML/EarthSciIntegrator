@@ -294,6 +294,15 @@ pub enum UnitOutcome {
 pub struct LeafWork<T> {
     m: MethodWork<T>,
     fsal: Vec<T>,
+    /// A partial leaf's state vector over one invocation, and its value at
+    /// the invocation's start ([`LeafSpec::invoke_global_sampled`]).
+    x: Vec<T>,
+    x0: Vec<T>,
+    /// The leaf's DOFs as runs ([`dof_runs`]), for the gather and scatter
+    /// of `x`, with the address and length of the `dofs` they are of
+    /// (compared as [`BoundWork::matches`] does).
+    runs: Vec<(usize, usize, usize)>,
+    runs_of: (usize, usize),
 }
 
 impl<T> LeafWork<T> {
@@ -522,6 +531,12 @@ impl<T: Scalar> LeafSpec<T> {
         self.dofs.iter().map(|&j| u[j]).collect()
     }
 
+    /// The leaf's state vector, as [`gather`](Self::gather), into `x`.
+    pub(crate) fn gather_into(&self, u: &[T], x: &mut Vec<T>) {
+        x.clear();
+        x.extend(self.dofs.iter().map(|&j| u[j]));
+    }
+
     /// Writes the leaf's state vector `x` into the model state `u`.
     pub fn scatter(&self, u: &mut [T], x: &[T]) {
         for (&j, &v) in self.dofs.iter().zip(x) {
@@ -537,6 +552,26 @@ impl<T: Scalar> LeafSpec<T> {
     /// invocation copies the background once and allocates nothing more
     /// sized to the model state.
     pub fn bound<'a>(&'a self, background: &[T]) -> Bound<'a, T> {
+        self.bound_with(Some(background), ModelState::Pooled)
+    }
+
+    /// The leaf's calls at the model state `state` itself: every call's
+    /// leaf state must be `state` at the leaf's DOFs (as
+    /// [`gather`](Self::gather) gives it), so the model state the operators
+    /// see is `state`, bit for bit, and nothing is copied.
+    pub(crate) fn bound_at<'a>(&'a self, state: &'a [T]) -> Bound<'a, T> {
+        self.bound_with(None, ModelState::Fixed(state))
+    }
+
+    /// The leaf's calls over the model state `model`, which is the
+    /// background: each call writes its leaf state into `model` at the
+    /// leaf's DOFs, and no other DOF of `model` changes. After the
+    /// invocation the caller writes the leaf's DOFs of `model` itself.
+    pub(crate) fn bound_shared<'a>(&'a self, model: &'a mut [T]) -> Bound<'a, T> {
+        self.bound_with(None, ModelState::Shared(RefCell::new(model)))
+    }
+
+    fn bound_with<'a>(&'a self, background: Option<&[T]>, model: ModelState<'a, T>) -> Bound<'a, T> {
         let mut w = self
             .bound_work
             .lock()
@@ -544,16 +579,22 @@ impl<T: Scalar> LeafSpec<T> {
             .and_then(|mut v| v.pop())
             .filter(|w| w.matches(self))
             .unwrap_or_else(|| BoundWork::new(self));
-        w.state.clear();
         if self.is_partial() {
-            w.state.extend_from_slice(background);
+            if let Some(background) = background {
+                w.state.clear();
+                w.state.extend_from_slice(background);
+            }
             w.out.resize(self.n_model, T::zero());
         }
+        let mut frozen = std::mem::take(&mut w.frozen);
+        frozen.clear();
+        let frozen = RefCell::new(frozen);
         Bound {
             leaf: self,
             w: RefCell::new(Some(w)),
+            model,
             step: Cell::new(None),
-            frozen: RefCell::new(Vec::new()),
+            frozen,
             stage_constant: None,
             holds: self
                 .ops
@@ -937,7 +978,9 @@ impl<T: Scalar> LeafSpec<T> {
                 // accepted state after its clip, if it was clipped. The
                 // history resets only at an invocation's start and after a
                 // skipped tiny stop step.
-                iw.prev_u.copy_from_slice(u);
+                if matches!(&self.method, LeafMethod::Imp(m, _) if m.reads_prev()) {
+                    iw.prev_u.copy_from_slice(u);
+                }
                 iw.prev_t = t;
                 iw.has_prev = true;
             }
@@ -1073,14 +1116,32 @@ impl<T: Scalar> LeafSpec<T> {
             let bg: &[T] = &[];
             let mut w = self.take_work(u.len())?;
             w.m.reset_nf();
-            let out = self.invoke_with(&mut w, u, bg, persist, call, stage_constant, sample);
+            let out = self.invoke_with(
+                &mut w,
+                u,
+                Background::Copy(bg),
+                persist,
+                call,
+                stage_constant,
+                sample,
+            );
             self.put_work(w);
             return out;
         }
-        // `u` is the background until the leaf's state is written back.
-        let mut x = self.gather(u);
-        let mut w = self.take_work(x.len())?;
+        let mut w = self.take_work(self.dofs.len())?;
         w.m.reset_nf();
+        let at = (self.dofs.as_ptr() as usize, self.dofs.len());
+        if w.runs_of != at
+            || w.runs.is_empty()
+            || (cfg!(debug_assertions) && w.runs != dof_runs(&self.dofs))
+        {
+            w.runs = dof_runs(&self.dofs);
+            w.runs_of = at;
+        }
+        // `u` is the background until the leaf's state is written back.
+        let mut x = std::mem::take(&mut w.x);
+        x.resize(self.dofs.len(), T::zero());
+        take_runs(&mut x, &w.runs, u);
         let out = if let Some(sample) = sample {
             let mut v = u.to_vec();
             let mut scatter = |t, state: &[T]| {
@@ -1090,17 +1151,53 @@ impl<T: Scalar> LeafSpec<T> {
             self.invoke_with(
                 &mut w,
                 &mut x,
-                u,
+                Background::Copy(u),
                 persist,
                 call,
                 stage_constant,
                 Some(&mut scatter),
             )
+        } else if call.record_stages {
+            self.invoke_with(
+                &mut w,
+                &mut x,
+                Background::Copy(u),
+                persist,
+                call,
+                stage_constant,
+                None,
+            )
         } else {
-            self.invoke_with(&mut w, &mut x, u, persist, call, stage_constant, None)
+            // The calls write their leaf states into `u` itself, which
+            // leaves every other DOF as it is; its leaf DOFs are restored
+            // if the invocation fails, and set to the result otherwise.
+            let mut x0 = std::mem::take(&mut w.x0);
+            x0.clear();
+            x0.extend_from_slice(&x);
+            let out = self.invoke_with(
+                &mut w,
+                &mut x,
+                Background::Shared(u),
+                persist,
+                call,
+                stage_constant,
+                None,
+            );
+            if out.is_err() {
+                put_runs(u, &w.runs, &x0);
+            }
+            w.x0 = x0;
+            out
         };
-        self.put_work(w);
-        let mut out = out?;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                w.x = x;
+                self.put_work(w);
+                return Err(e);
+            }
+        };
+        let mut out = out;
         for (_, s) in &mut out.stop_states {
             let mut v = u.to_vec();
             self.scatter(&mut v, s);
@@ -1111,7 +1208,9 @@ impl<T: Scalar> LeafSpec<T> {
         if call.record_stages {
             out.background = Some(u.to_vec());
         }
-        self.scatter(u, &x);
+        put_runs(u, &w.runs, &x);
+        w.x = x;
+        self.put_work(w);
         Ok(out)
     }
 
@@ -1179,6 +1278,10 @@ impl<T: Scalar> LeafSpec<T> {
                     })),
                 },
                 fsal: vec![T::zero(); n],
+                x: Vec::new(),
+                x0: Vec::new(),
+                runs: Vec::new(),
+                runs_of: (0, 0),
             },
         })
     }
@@ -1197,14 +1300,17 @@ impl<T: Scalar> LeafSpec<T> {
         &self,
         lw: &mut LeafWork<T>,
         u: &mut [T],
-        background: &[T],
+        background: Background<'_, T>,
         persist: &mut LeafPersist,
         call: &LeafCall<'_>,
         stage_constant: Option<&[T]>,
         mut sample: Option<&mut StopSample<'_, T>>,
     ) -> Result<LeafOutcome<T>, Error> {
-        let LeafWork { m: w, fsal } = lw;
-        let mut b = self.bound(background);
+        let LeafWork { m: w, fsal, .. } = lw;
+        let mut b = match background {
+            Background::Copy(bg) => self.bound(bg),
+            Background::Shared(model) => self.bound_shared(model),
+        };
         b.stage_constant = stage_constant;
         // The held frozen tendencies, carried across invocations (D145).
         // A step attempt's firings stay pending until the step is accepted.
@@ -1362,6 +1468,7 @@ impl<T: Scalar> LeafSpec<T> {
                     // Newton increments are never the signal's (§6.2).
                     let mut inc = |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, tol);
                     w.reuse = call.reuse_factor;
+                    w.keep_stages = call.record_stages || self.integrand.is_some();
                     let o = m.step(
                         w,
                         &mut fp,
@@ -1796,6 +1903,8 @@ pub struct Bound<'a, T: Scalar> {
     pub leaf: &'a LeafSpec<T>,
     /// The buffers, returned to the leaf's pool when the invocation ends.
     w: RefCell<Option<BoundWork<T>>>,
+    /// Where a partial leaf's calls find the model state.
+    model: ModelState<'a, T>,
     /// The step the calls belong to ([`set_step`](Bound::set_step)), which
     /// chooses the forcing they take (operator-interface.md §8.4.1).
     step: Cell<Option<StepSpan>>,
@@ -1808,6 +1917,29 @@ pub struct Bound<'a, T: Scalar> {
     holds: Option<StepHolds>,
 }
 
+/// The background of one invocation of a partial leaf
+/// ([`LeafSpec::invoke_with`]).
+enum Background<'a, T> {
+    /// Copied into the leaf's pooled model state.
+    Copy(&'a [T]),
+    /// The caller's model state, which the calls write their leaf states
+    /// into ([`LeafSpec::bound_shared`]).
+    Shared(&'a mut [T]),
+}
+
+/// Where the calls of a partial leaf's [`Bound`] find the model state.
+enum ModelState<'a, T> {
+    /// [`BoundWork::state`]: a copy of the background, its leaf DOFs set
+    /// by each call.
+    Pooled,
+    /// The caller's model state, as it is: each call's leaf state is that
+    /// state at the leaf's DOFs ([`LeafSpec::bound_at`]).
+    Fixed(&'a [T]),
+    /// The caller's model state, its leaf DOFs set by each call
+    /// ([`LeafSpec::bound_shared`]).
+    Shared(RefCell<&'a mut [T]>),
+}
+
 /// The model-state buffers of a [`Bound`], kept by its leaf across
 /// invocations.
 pub struct BoundWork<T> {
@@ -1815,6 +1947,8 @@ pub struct BoundWork<T> {
     /// The restriction used by the argument buffers and Jacobian offsets.
     /// `None` denotes the full model state.
     leaf_dofs: Option<Vec<usize>>,
+    /// The address and length of the leaf's `dofs` it was built for.
+    dofs_at: (usize, usize),
     /// `leaf_dofs` as contiguous runs `(model DOF, leaf index, length)`.
     runs: Vec<(usize, usize, usize)>,
     /// The model state: the background, with the leaf's DOFs set by each call.
@@ -1823,6 +1957,10 @@ pub struct BoundWork<T> {
     out: Vec<T>,
     /// Model-state `u`-shaped arguments, zero outside the leaf's DOFs.
     args: Vec<Vec<T>>,
+    /// The storage of [`Bound::frozen`], and a scratch tendency for
+    /// [`Bound::freeze`].
+    frozen: Vec<T>,
+    frozen_k: Vec<T>,
     /// Per operator, the cached Jacobian storage and offsets for this leaf.
     jac: Vec<OperatorJacWork<T>>,
 }
@@ -1840,6 +1978,7 @@ impl<T: Scalar> BoundWork<T> {
         BoundWork {
             n_model: leaf.n_model,
             leaf_dofs: leaf.is_partial().then(|| leaf.dofs.clone()),
+            dofs_at: (leaf.dofs.as_ptr() as usize, leaf.dofs.len()),
             runs: if leaf.is_partial() {
                 dof_runs(&leaf.dofs)
             } else {
@@ -1848,6 +1987,8 @@ impl<T: Scalar> BoundWork<T> {
             state: Vec::new(),
             out: Vec::new(),
             args: Vec::new(),
+            frozen: Vec::new(),
+            frozen_k: Vec::new(),
             jac: leaf
                 .ops
                 .iter()
@@ -1861,9 +2002,25 @@ impl<T: Scalar> BoundWork<T> {
         }
     }
 
+    /// Whether the buffers were built for the leaf's current DOFs. A
+    /// release build compares the `dofs` vector's address and length,
+    /// which catches a leaf given new DOFs; a debug build compares the
+    /// DOFs themselves, which also catches one whose DOFs were changed in
+    /// place. Comparing every DOF on every invocation cost a pass over a
+    /// model-sized list.
+    fn same_dofs(&self, leaf: &LeafSpec<T>) -> bool {
+        let want = leaf.is_partial().then_some(leaf.dofs.as_slice());
+        if cfg!(debug_assertions) {
+            self.leaf_dofs.as_deref() == want
+        } else {
+            self.leaf_dofs.is_some() == want.is_some()
+                && self.dofs_at == (leaf.dofs.as_ptr() as usize, leaf.dofs.len())
+        }
+    }
+
     fn matches(&self, leaf: &LeafSpec<T>) -> bool {
         self.n_model == leaf.n_model
-            && self.leaf_dofs.as_deref() == leaf.is_partial().then_some(leaf.dofs.as_slice())
+            && self.same_dofs(leaf)
             && self.jac.len() == leaf.ops.len()
             && self
                 .jac
@@ -1875,7 +2032,8 @@ impl<T: Scalar> BoundWork<T> {
 
 impl<T: Scalar> Drop for Bound<'_, T> {
     fn drop(&mut self) {
-        if let Some(w) = self.w.get_mut().take() {
+        if let Some(mut w) = self.w.get_mut().take() {
+            w.frozen = std::mem::take(self.frozen.get_mut());
             if let Ok(mut v) = self.leaf.bound_work.lock() {
                 v.push(w);
             }
@@ -1921,7 +2079,7 @@ pub fn fires_in(period: f64, phase: f64, a: f64, b: f64) -> bool {
 /// `v[dofs[i]] ← x[i]`.
 /// `dofs` (ascending) as maximal runs of consecutive DOFs: `(first DOF,
 /// its index in dofs, length)`.
-fn dof_runs(dofs: &[usize]) -> Vec<(usize, usize, usize)> {
+pub(crate) fn dof_runs(dofs: &[usize]) -> Vec<(usize, usize, usize)> {
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for (i, &j) in dofs.iter().enumerate() {
         match runs.last_mut() {
@@ -1974,7 +2132,18 @@ impl<T: Scalar> Bound<'_, T> {
         if leaf.frozen.is_empty() {
             return;
         }
-        let mut c = vec![T::zero(); u.len()];
+        let mut c = std::mem::take(&mut *self.frozen.borrow_mut());
+        c.clear();
+        c.resize(u.len(), T::zero());
+        let mut ck = std::mem::take(
+            &mut self
+                .w
+                .borrow_mut()
+                .as_mut()
+                .expect("a bound leaf has its buffers")
+                .frozen_k,
+        );
+        ck.resize(u.len(), T::zero());
         let mut hf = held.borrow_mut();
         let HeldFrozen { held, pending } = &mut *hf;
         held.resize(leaf.frozen.len(), None);
@@ -1991,7 +2160,6 @@ impl<T: Scalar> Bound<'_, T> {
                 Some((period, phase)) => held[k].is_none() || fires_in(period, phase, t, t + h),
             };
             if fires {
-                let mut ck = vec![T::zero(); u.len()];
                 self.lift(&mut ck, u, true, &[], |o, uu, _| op.rhs(o, uu, p, t));
                 if every.is_some() {
                     pending[k] = Some(ck.iter().map(|x| x.to_f64()).collect());
@@ -2006,6 +2174,9 @@ impl<T: Scalar> Bound<'_, T> {
             }
         }
         *self.frozen.borrow_mut() = c;
+        if let Some(w) = self.w.borrow_mut().as_mut() {
+            w.frozen_k = ck;
+        }
     }
 
     /// Evaluates the held inputs (spec/plan.md §5.4.1, D165) of the leaf's
@@ -2023,6 +2194,12 @@ impl<T: Scalar> Bound<'_, T> {
     /// when the leaf has none.
     pub fn frozen_sum(&self) -> Vec<T> {
         self.frozen.borrow().clone()
+    }
+
+    /// Exchanges the frozen operators' sum with `v`: the sum without a
+    /// copy, when the bound leaf has no further use for it.
+    pub(crate) fn swap_frozen(&self, v: &mut Vec<T>) {
+        std::mem::swap(&mut *self.frozen.borrow_mut(), v);
     }
 
     /// The step of the calls on the calling thread, for the duration of one
@@ -2050,13 +2227,13 @@ impl<T: Scalar> Bound<'_, T> {
         g: impl FnOnce(&[T], &[&[T]], Option<&mut [T]>),
     ) {
         let _scope = self.scope();
-        let out = out.map(|(o, zero)| {
-            if zero {
-                o.iter_mut().for_each(|x| *x = T::zero());
-            }
-            o
-        });
         if !self.leaf.is_partial() {
+            let out = out.map(|(o, zero)| {
+                if zero {
+                    o.iter_mut().for_each(|x| *x = T::zero());
+                }
+                o
+            });
             return g(u, xs, out);
         }
         let n = self.leaf.n_model;
@@ -2072,16 +2249,41 @@ impl<T: Scalar> Bound<'_, T> {
             runs,
             ..
         } = w;
-        put_runs(state, runs, u);
+        let mut shared;
+        let st: &[T] = match &self.model {
+            ModelState::Pooled => {
+                put_runs(state, runs, u);
+                state
+            }
+            ModelState::Fixed(m) => {
+                debug_assert!(runs.iter().all(|&(j, i, n)| m[j..j + n]
+                    .iter()
+                    .zip(&u[i..i + n])
+                    .all(|(a, b)| a.to_f64().to_bits() == b.to_f64().to_bits())));
+                m
+            }
+            ModelState::Shared(m) => {
+                shared = m.borrow_mut();
+                put_runs(&mut shared, runs, u);
+                &shared
+            }
+        };
         for (a, x) in args.iter_mut().zip(xs) {
             put_runs(a, runs, x);
         }
         let xm: Vec<&[T]> = args[..xs.len()].iter().map(|a| &a[..]).collect();
         match out {
-            None => g(state, &xm, None),
-            Some(o) => {
-                put_runs(of, runs, o);
-                g(state, &xm, Some(&mut of[..]));
+            None => g(st, &xm, None),
+            Some((o, zero)) => {
+                // A zeroed output is zeroed in the model state directly.
+                if zero {
+                    for &(m, _, n) in runs.iter() {
+                        of[m..m + n].iter_mut().for_each(|x| *x = T::zero());
+                    }
+                } else {
+                    put_runs(of, runs, o);
+                }
+                g(st, &xm, Some(&mut of[..]));
                 take_runs(o, runs, of);
             }
         }
@@ -2129,9 +2331,20 @@ impl<T: Scalar> Bound<'_, T> {
         }
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
-        let model_u = if partial {
-            put_runs(&mut w.state, &w.runs, u);
-            w.state.as_slice()
+        let mut shared;
+        let model_u: &[T] = if partial {
+            match &self.model {
+                ModelState::Pooled => {
+                    put_runs(&mut w.state, &w.runs, u);
+                    w.state.as_slice()
+                }
+                ModelState::Fixed(m) => m,
+                ModelState::Shared(m) => {
+                    shared = m.borrow_mut();
+                    put_runs(&mut shared, &w.runs, u);
+                    &shared
+                }
+            }
         } else {
             u
         };

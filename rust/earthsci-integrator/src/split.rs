@@ -131,6 +131,69 @@ pub struct SplitSpec<T: Scalar> {
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D176).
     pub holds_any: bool,
+    /// Step workspaces kept across steps, one per step in flight.
+    pub work: std::sync::Mutex<Vec<SplitWork<T>>>,
+}
+
+/// The buffers of one step, kept across steps so that a step allocates
+/// nothing sized to the model state.
+#[derive(Default)]
+pub struct SplitWork<T> {
+    /// `y^n`.
+    yn: Vec<T>,
+    /// The first and second stages' states, which are the second and
+    /// third stages' predictors; the third stage advances the caller's
+    /// state in place.
+    a: Vec<T>,
+    b: Vec<T>,
+    /// The averaged inputs' state (D178).
+    z: Vec<T>,
+    /// The stage's slow tendency over the model state.
+    r: Vec<T>,
+    /// The frozen sum, over the slow leaf's DOFs.
+    frozen: Vec<T>,
+    /// The frozen_first tendency, over its leaf's DOFs (D186).
+    first: Vec<T>,
+    /// A leaf state and a leaf right-hand side.
+    x: Vec<T>,
+    rs: Vec<T>,
+    /// A stage map's output (D184).
+    map_out: Vec<T>,
+    /// The node's DOF sets as runs, built at its first step.
+    runs: Option<SplitRuns>,
+}
+
+/// DOF lists as maximal runs `(first model DOF, index in the list, length)`
+/// ([`crate::leaf::dof_runs`]), so the stage updates copy and add slices.
+struct SplitRuns {
+    slow: Vec<(usize, usize, usize)>,
+    fast: Vec<Vec<(usize, usize, usize)>>,
+    slow_only: Vec<(usize, usize, usize)>,
+    scalar: Vec<(usize, usize, usize)>,
+    scalar_last: Vec<(usize, usize, usize)>,
+    finish_last: Vec<(usize, usize, usize)>,
+}
+
+/// The first DOF of `runs` at which `v` is not finite.
+fn first_nonfinite<T: Scalar>(v: &[T], runs: &[(usize, usize, usize)]) -> Option<usize> {
+    runs.iter().find_map(|&(j, _, n)| {
+        if v[j..j + n].iter().all(|x| x.is_finite()) {
+            None
+        } else {
+            v[j..j + n].iter().position(|x| !x.is_finite()).map(|q| j + q)
+        }
+    })
+}
+
+/// The leaf state of `leaf` at the model state `state`: `state` itself for
+/// a leaf over every DOF, else its gather into `x`.
+fn leaf_state<'b, T: Scalar>(leaf: &LeafSpec<T>, state: &'b [T], x: &'b mut Vec<T>) -> &'b [T] {
+    if leaf.is_partial() {
+        leaf.gather_into(state, x);
+        x
+    } else {
+        state
+    }
 }
 
 /// A map applied to each stage's result (D184).
@@ -219,7 +282,7 @@ impl<T: Scalar> SplitSpec<T> {
         }
         let tau = call.t1 - call.t0;
         let eval = |state: &[T], t: f64| -> Vec<T> {
-            let b = f.bound(state);
+            let b = f.bound_at(state);
             b.set_step(call.t0, tau);
             let x = f.gather(state);
             let mut out = vec![T::zero(); x.len()];
@@ -315,9 +378,64 @@ impl<T: Scalar> SplitSpec<T> {
         held: &RefCell<HeldFrozen>,
         hold_first: &[String],
     ) -> Result<u64, Error> {
+        let mut w = self
+            .work
+            .lock()
+            .ok()
+            .and_then(|mut v| v.pop())
+            .unwrap_or_default();
+        let out = self.step_stages_in(&mut w, u, t0, t1, cx, held, hold_first);
+        if out.is_err() {
+            // The last stage advances `u` in place: a failed step leaves
+            // it at y^n, as it found it.
+            u.copy_from_slice(&w.yn);
+        }
+        if let Ok(mut v) = self.work.lock() {
+            v.push(w);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_stages_in(
+        &self,
+        w: &mut SplitWork<T>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        cx: &StepCtx<'_>,
+        held: &RefCell<HeldFrozen>,
+        hold_first: &[String],
+    ) -> Result<u64, Error> {
         let delta = t1 - t0;
         let n = u.len();
-        let yn = u.to_vec();
+        let SplitWork {
+            yn,
+            a,
+            b: bbuf,
+            z,
+            r,
+            frozen,
+            first: first_buf,
+            x,
+            rs,
+            map_out,
+            runs,
+        } = w;
+        let runs = &*runs.get_or_insert_with(|| {
+            let of = |l: Option<&LeafSpec<T>>| l.map_or_else(Vec::new, |l| crate::leaf::dof_runs(&l.dofs));
+            SplitRuns {
+                slow: crate::leaf::dof_runs(&self.slow.dofs),
+                fast: self.fast.iter().map(|f| crate::leaf::dof_runs(&f.dofs)).collect(),
+                slow_only: crate::leaf::dof_runs(&self.slow_only),
+                scalar: of(self.scalar.as_ref()),
+                scalar_last: of(self.scalar_last.as_ref()),
+                finish_last: of(self.finish_last.as_ref()),
+            }
+        });
+        yn.clear();
+        yn.extend_from_slice(u);
+        let yn: &[T] = yn;
         let mut calls = 0u64;
         // Fast leaves are fixed-step and have no frozen tendencies, so
         // they do not need any checkpoint state across split invocations.
@@ -329,24 +447,27 @@ impl<T: Scalar> SplitSpec<T> {
             .collect();
         // The frozen sum, once at y^n (D145), with the frozen every
         // entries' held tendencies carried across steps.
-        let frozen = {
-            let b = self.slow.bound(&yn);
+        {
+            let b = self.slow.bound_at(yn);
             b.set_step(t0, delta);
-            b.freeze(&self.slow.gather(&yn), cx.p, t0, delta, held);
-            b.frozen_sum()
-        };
+            let xs = leaf_state(&self.slow, yn, x);
+            b.freeze(xs, cx.p, t0, delta, held);
+            b.swap_frozen(frozen);
+        }
+        let frozen: &[T] = frozen;
         // D186: the first stage's frozen tendency, once at y^n, over the
         // model state.
         let first = match &self.frozen_first {
             None => None,
             Some(ff) => {
-                let b = ff.bound(&yn);
+                let b = ff.bound_at(yn);
                 b.set_step(t0, delta);
-                let x = ff.gather(&yn);
-                let mut rs = vec![T::zero(); x.len()];
-                b.rhs(&mut rs, &x, cx.p, t0);
+                let xs = leaf_state(ff, yn, x);
+                first_buf.clear();
+                first_buf.resize(xs.len(), T::zero());
+                b.rhs(first_buf, xs, cx.p, t0);
                 calls += 1;
-                Some(rs)
+                Some(&*first_buf)
             }
         };
         // D185: an implicit_after operator's inputs are held, lagged and
@@ -381,15 +502,31 @@ impl<T: Scalar> SplitSpec<T> {
             );
             for op in &starting {
                 let p = Self::operator_params(&self.scalar_binds, op.name(), cx, delta);
-                op.start_step(&yn, &p, t0);
+                op.start_step(yn, &p, t0);
             }
             scope
         });
-        let mut ystar = yn.clone();
-        let mut r = vec![T::zero(); n];
+        r.clear();
+        r.resize(n, T::zero());
         let all_stages = stages(delta, self.substeps);
         for (k, (dk, mk, tau, ck)) in all_stages.into_iter().enumerate() {
             let tk = t0 + ck;
+            // The stage's predictor y* (y^n, then the stage before's
+            // state), and the buffer it advances from y^n. The last stage
+            // advances `u`, which still holds y^n.
+            let (ystar, y): (&[T], &mut [T]) = match k {
+                0 => {
+                    a.clear();
+                    a.extend_from_slice(yn);
+                    (yn, &mut a[..])
+                }
+                1 => {
+                    bbuf.clear();
+                    bbuf.extend_from_slice(yn);
+                    (&a[..], &mut bbuf[..])
+                }
+                _ => (&bbuf[..], &mut *u),
+            };
             // D181: the last stage's scalar operators replace the others.
             let stage_scalar = if k + 1 == all_stages.len() && self.scalar_last.is_some() {
                 self.scalar_last.as_ref()
@@ -409,17 +546,32 @@ impl<T: Scalar> SplitSpec<T> {
                 .collect();
             // R = slow(y*) + frozen, over the model state.
             {
-                let b = self.slow.bound(&ystar);
+                let b = self.slow.bound_at(ystar);
                 b.set_step(tk, dk);
-                let x = self.slow.gather(&ystar);
-                let mut rs = vec![T::zero(); x.len()];
-                b.rhs(&mut rs, &x, cx.p, tk);
+                let xs = leaf_state(&self.slow, ystar, x);
+                rs.clear();
+                rs.resize(xs.len(), T::zero());
+                b.rhs(rs, xs, cx.p, tk);
                 calls += 1;
                 r.iter_mut().for_each(|v| *v = T::zero());
-                for (i, &j) in self.slow.dofs.iter().enumerate() {
-                    let c = frozen.get(i).copied().unwrap_or_else(T::zero);
-                    r[j] = rs[i] + c;
-                    if !r[j].is_finite() {
+                for &(j, i, len) in &runs.slow {
+                    let (rj, ri) = (&mut r[j..j + len], &rs[i..i + len]);
+                    match frozen.get(i..i + len) {
+                        Some(c) => {
+                            for ((o, &a), &c) in rj.iter_mut().zip(ri).zip(c) {
+                                *o = a + c;
+                            }
+                        }
+                        // Past the frozen sum (none): `+ 0`, as it was.
+                        None => {
+                            for (q, (o, &a)) in rj.iter_mut().zip(ri).enumerate() {
+                                *o = a + frozen.get(i + q).copied().unwrap_or_else(T::zero);
+                            }
+                        }
+                    }
+                }
+                if let Some(j) = first_nonfinite(r, &runs.slow) {
+                    {
                         let faults: String = self
                             .slow
                             .ops
@@ -459,7 +611,7 @@ impl<T: Scalar> SplitSpec<T> {
                 let first_h = (t0 + tau) - t0;
                 for (op, binds) in fast_ops.clone().filter(|(op, _)| op.holds()) {
                     let p = Self::bound_params(binds, cx, first_h);
-                    op.hold(&ystar, &p, tk);
+                    op.hold(ystar, &p, tk);
                     // D197: these inputs are zero after the first stage.
                     if k > 0
                         && !hold_first.is_empty()
@@ -476,7 +628,12 @@ impl<T: Scalar> SplitSpec<T> {
             };
             let holds = StageHoldScope::current();
             let _average = (!averaging.is_empty()).then(AverageScope::enter);
-            let mut y = yn.clone();
+            // D178: the averaged inputs' state, the stage's predictor with
+            // the fast states the substeps leave (set after each one).
+            if !averaging.is_empty() {
+                z.clear();
+                z.extend_from_slice(ystar);
+            }
             let stage_group = std::cell::Cell::new(0u64);
             for s in 0..mk {
                 let ta = t0 + s as f64 * tau;
@@ -496,7 +653,7 @@ impl<T: Scalar> SplitSpec<T> {
                     let _step = StepScope::enter(Some(span), holds.as_ref());
                     for (op, binds) in &lagged {
                         let p = Self::bound_params(binds, cx, span.h);
-                        op.lag(&y, &p, ta, s == 0);
+                        op.lag(y, &p, ta, s == 0);
                     }
                 }
                 // D198: one reuse group per stage and fast operator.
@@ -515,7 +672,7 @@ impl<T: Scalar> SplitSpec<T> {
                         .implicit_after
                         .iter()
                         .find(|e| e.after == fi && !e.reform.is_empty());
-                    let mut reform_base = reform.filter(|e| e.theta != 0.0).map(|_| y.clone());
+                    let mut reform_base = reform.filter(|e| e.theta != 0.0).map(|_| y.to_vec());
                     let call = LeafCall {
                         p: cx.p,
                         t0: ta,
@@ -530,7 +687,7 @@ impl<T: Scalar> SplitSpec<T> {
                         macro_step: cx.macro_step,
                         reuse_factor: group.map(|g| g + fi as u64),
                     };
-                    let out = f.invoke_global(&mut y, fp, &call, Some(&r))?;
+                    let out = f.invoke_global(y, fp, &call, Some(&r[..]))?;
                     calls += out.rhs_calls;
                     if out.retcode != Retcode::Success {
                         return Err(Error::Run(format!(
@@ -539,7 +696,7 @@ impl<T: Scalar> SplitSpec<T> {
                         )));
                     }
                     if reform.is_some_and(|e| e.theta == 0.0) {
-                        reform_base = Some(y.clone());
+                        reform_base = Some(y.to_vec());
                     }
                     for (e, ep) in self.implicit_after.iter().zip(after_persist.iter_mut()) {
                         if e.after != fi {
@@ -549,9 +706,9 @@ impl<T: Scalar> SplitSpec<T> {
                             e,
                             f,
                             ep,
-                            &mut y,
+                            y,
                             reform_base.as_deref(),
-                            &r,
+                            r,
                             &call,
                             s,
                             tk,
@@ -564,7 +721,7 @@ impl<T: Scalar> SplitSpec<T> {
                     let _step = StepScope::enter(Some(span), holds.as_ref());
                     for (op, binds) in &carried {
                         let p = Self::bound_params(binds, cx, span.h);
-                        op.carry(&y, &p, tb);
+                        op.carry(y, &p, tb);
                     }
                 }
                 // D178: the averaged inputs at the substep's end: the fast
@@ -574,13 +731,12 @@ impl<T: Scalar> SplitSpec<T> {
                 // refuses an averaged observed that reads a held, lagged or
                 // carried one, so nothing is held here.
                 if !averaging.is_empty() {
-                    let mut z = ystar.clone();
-                    for &j in self.fast.iter().flat_map(|f| &f.dofs) {
-                        z[j] = y[j];
+                    for &(j, _, len) in runs.fast.iter().flatten() {
+                        z[j..j + len].copy_from_slice(&y[j..j + len]);
                     }
                     let _step = StepScope::enter(Some(span), None);
                     for (op, p) in &averaging {
-                        op.accumulate(&z, p, tb);
+                        op.accumulate(z, p, tb);
                     }
                 }
             }
@@ -597,15 +753,25 @@ impl<T: Scalar> SplitSpec<T> {
                     }
                 }
                 let _scope = StageHoldScope::enter(avg);
-                let b = sc.bound(&ystar);
+                let b = sc.bound_at(ystar);
                 b.set_step(tk, dk);
-                let x = sc.gather(&ystar);
-                let mut rs = vec![T::zero(); x.len()];
-                b.rhs_with_params(&mut rs, &x, scalar_params.iter(), tk);
+                let xs = leaf_state(sc, ystar, x);
+                rs.clear();
+                rs.resize(xs.len(), T::zero());
+                b.rhs_with_params(rs, xs, scalar_params.iter(), tk);
                 calls += 1;
-                for (i, &j) in sc.dofs.iter().enumerate() {
-                    r[j] += rs[i];
-                    if !r[j].is_finite() {
+                let sc_runs = if k + 1 == all_stages.len() && self.scalar_last.is_some() {
+                    &runs.scalar_last
+                } else {
+                    &runs.scalar
+                };
+                for &(j, i, len) in sc_runs {
+                    for (o, &a) in r[j..j + len].iter_mut().zip(&rs[i..i + len]) {
+                        *o += a;
+                    }
+                }
+                if let Some(j) = first_nonfinite(r, sc_runs) {
+                    {
                         let faults: String = sc
                             .ops
                             .iter()
@@ -621,37 +787,43 @@ impl<T: Scalar> SplitSpec<T> {
                     }
                 }
             }
-            for &j in &self.slow_only {
-                y[j] = yn[j] + T::from_f64(dk) * r[j];
-                if !y[j].is_finite() {
-                    return Err(Error::Run(format!(
-                        "split_explicit {}: nonfinite slow state at DOF {j} in the stage from t = {tk}",
-                        self.id
-                    )));
+            let dkt = T::from_f64(dk);
+            for &(j, _, len) in &runs.slow_only {
+                for ((o, &a), &b) in y[j..j + len].iter_mut().zip(&yn[j..j + len]).zip(&r[j..j + len]) {
+                    *o = a + dkt * b;
                 }
+            }
+            if let Some(j) = first_nonfinite(y, &runs.slow_only) {
+                return Err(Error::Run(format!(
+                    "split_explicit {}: nonfinite slow state at DOF {j} in the stage from t = {tk}",
+                    self.id
+                )));
             }
             // D183: on the last stage, the finishing operators at the
             // stage's predictor y*, their increment Δ_k F added once.
             if k + 1 == all_stages.len() {
                 if let Some(fl) = &self.finish_last {
-                    let b = fl.bound(&ystar);
+                    let b = fl.bound_at(ystar);
                     b.set_step(tk, dk);
-                    let x = fl.gather(&ystar);
-                    let mut rs = vec![T::zero(); x.len()];
+                    let xs = leaf_state(fl, ystar, x);
+                    rs.clear();
+                    rs.resize(xs.len(), T::zero());
                     let params = fl
                         .ops
                         .iter()
                         .map(|op| Self::operator_params(&self.finish_binds, op.name(), cx, dk));
-                    b.rhs_with_params(&mut rs, &x, params, tk);
+                    b.rhs_with_params(rs, xs, params, tk);
                     calls += 1;
-                    for (i, &j) in fl.dofs.iter().enumerate() {
-                        y[j] += T::from_f64(dk) * rs[i];
-                        if !y[j].is_finite() {
-                            return Err(Error::Run(format!(
-                                "split_explicit {}: nonfinite state at DOF {j} after the last stage's finishing operators",
-                                self.id
-                            )));
+                    for &(j, i, len) in &runs.finish_last {
+                        for (o, &a) in y[j..j + len].iter_mut().zip(&rs[i..i + len]) {
+                            *o += dkt * a;
                         }
+                    }
+                    if let Some(j) = first_nonfinite(y, &runs.finish_last) {
+                        return Err(Error::Run(format!(
+                            "split_explicit {}: nonfinite state at DOF {j} after the last stage's finishing operators",
+                            self.id
+                        )));
                     }
                 }
             }
@@ -669,13 +841,18 @@ impl<T: Scalar> SplitSpec<T> {
                     }
                     Cow::Owned(q)
                 };
-                let mut out = y.clone();
+                // The map writes only its writes; every other DOF passes
+                // through (MapOperator::writes), so only those are copied
+                // back.
+                map_out.clear();
+                map_out.extend_from_slice(y);
                 let mut mask = Vec::new();
                 // At a refresh boundary the map takes the stage's left-hand forcing.
                 let _step = StepScope::enter(Some(StepSpan { start: t0, h: dk }), None);
-                sm.op.apply(&mut out, &y, &p, t0 + dk, dk, &mut mask);
-                for j in sm.op.writes() {
-                    if !out[j].is_finite() {
+                sm.op.apply(map_out, y, &p, t0 + dk, dk, &mut mask);
+                let writes = sm.op.writes();
+                for &j in &writes {
+                    if !map_out[j].is_finite() {
                         return Err(Error::Run(format!(
                             "split_explicit {}: nonfinite state at DOF {j} after stage map {} in the stage from t = {tk}",
                             self.id,
@@ -683,11 +860,12 @@ impl<T: Scalar> SplitSpec<T> {
                         )));
                     }
                 }
-                y = out;
+                for j in writes {
+                    y[j] = map_out[j];
+                }
             }
-            ystar = y;
         }
-        u.copy_from_slice(&ystar);
+        // The last stage's state is in `u`.
         Ok(calls)
     }
 }

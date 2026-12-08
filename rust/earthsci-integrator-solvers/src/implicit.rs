@@ -380,9 +380,23 @@ impl Implicit {
             newton_iters: 0,
             newton_solves: 0,
             mass: None,
+            keep_stages: true,
             reuse: None,
             factored: None,
         }
+    }
+
+    /// Whether a step reads the previous accepted step's start
+    /// (`ImplicitWork::prev_u`): BackwardEuler's divided-difference
+    /// estimate (§5.5).
+    pub fn reads_prev(&self) -> bool {
+        matches!(
+            &self.form,
+            ImplicitForm::Sdirk {
+                estimate: SdirkEstimate::DividedDifference(_),
+                ..
+            }
+        )
     }
 
     /// Forms `J` of `part` at `(u, t)` and factors `M = σI − J` with
@@ -571,8 +585,10 @@ impl Implicit {
                     for j in 0..n {
                         w.unew[j] = un[j] + hh * w.fs[j];
                     }
-                    w.y[0].copy_from_slice(un);
-                    w.y[1].copy_from_slice(&w.unew);
+                    if w.keep_stages {
+                        w.y[0].copy_from_slice(un);
+                        w.y[1].copy_from_slice(&w.unew);
+                    }
                     return ImplicitOutcome::Done(None);
                 }
                 // D198: a linearized θ-step may reuse the factorization an
@@ -623,8 +639,10 @@ impl Implicit {
                         w.unew[j] = un[j] + w.r[j];
                     }
                     w.z[0].copy_from_slice(&w.r);
-                    w.y[0].copy_from_slice(un);
-                    w.y[1].copy_from_slice(&w.unew);
+                    if w.keep_stages {
+                        w.y[0].copy_from_slice(un);
+                        w.y[1].copy_from_slice(&w.unew);
+                    }
                     return ImplicitOutcome::Done(None);
                 }
                 w.tau.copy_from_slice(un);
@@ -656,9 +674,11 @@ impl Implicit {
                 for j in 0..n {
                     w.unew[j] = w.tau[j] + g * w.zc[j];
                 }
-                w.z[0].copy_from_slice(&w.zc);
-                w.y[0].copy_from_slice(un);
-                w.y[1].copy_from_slice(&w.unew);
+                if w.keep_stages {
+                    w.z[0].copy_from_slice(&w.zc);
+                    w.y[0].copy_from_slice(un);
+                    w.y[1].copy_from_slice(&w.unew);
+                }
                 ImplicitOutcome::Done(None)
             }
             ImplicitForm::ImexEuler {
@@ -668,7 +688,9 @@ impl Implicit {
                 let Some(sigma) = self.factor(w, jac, Part::Implicit, un, t, h) else {
                     return ImplicitOutcome::Singular;
                 };
-                w.y[0].copy_from_slice(un);
+                if w.keep_stages {
+                    w.y[0].copy_from_slice(un);
+                }
                 if *linearized {
                     // (σI − J_I(u_n)) Δ = f_E(u_n) + f_I(u_n), σ = 1/h (D43),
                     // with each part summed on its own and f_E first, as the
@@ -689,8 +711,10 @@ impl Implicit {
                     for j in 0..n {
                         w.unew[j] = un[j] + w.r[j];
                     }
-                    w.z[0].copy_from_slice(&w.r);
-                    w.y[1].copy_from_slice(&w.unew);
+                    if w.keep_stages {
+                        w.z[0].copy_from_slice(&w.r);
+                        w.y[1].copy_from_slice(&w.unew);
+                    }
                     return ImplicitOutcome::Done(None);
                 }
                 w.tau.copy_from_slice(un);
@@ -720,8 +744,10 @@ impl Implicit {
                 for j in 0..n {
                     w.unew[j] = w.tau[j] + w.zc[j];
                 }
-                w.z[0].copy_from_slice(&w.zc);
-                w.y[1].copy_from_slice(&w.unew);
+                if w.keep_stages {
+                    w.z[0].copy_from_slice(&w.zc);
+                    w.y[1].copy_from_slice(&w.unew);
+                }
                 ImplicitOutcome::Done(None)
             }
         }
@@ -866,6 +892,11 @@ pub struct ImplicitWork<T> {
     /// Newton iterations and Newton solves, cumulative (statistics only).
     pub newton_iters: usize,
     pub newton_solves: usize,
+    /// Whether a θ-method or IMEX Euler step records its stage states and
+    /// unknowns in `y` and `z` (`[u_n, u_{n+1}]` and `[Δ]`), which only
+    /// the adjoint's stage data and an integrand read; `true` unless the
+    /// caller says otherwise. An SDIRK step always fills them.
+    pub keep_stages: bool,
     /// The caller's reuse group for a linearized θ-step (D198): `Some(g)`
     /// lets the step reuse the factorization an earlier step of group `g`
     /// made with the same `h`, instead of forming `J` again.

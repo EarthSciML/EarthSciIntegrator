@@ -282,6 +282,11 @@ pub struct MapSpec<T: Scalar> {
     /// At a subcycle's group (D196): the group's DOFs, the only ones the
     /// map assigns; `None` assigns every target.
     pub only: Option<Vec<usize>>,
+    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
+    /// application changes.
+    pub writes: Vec<usize>,
+    /// The map's output buffer, kept across applications.
+    pub out: std::sync::Mutex<Vec<T>>,
 }
 
 /// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
@@ -781,10 +786,12 @@ impl<T: Scalar> Schedule<T> {
                 }
                 self.maps.push(MapSpec {
                     id: id.clone(),
+                    writes: m.writes(),
                     op: m,
                     bind: BindKind::Node,
                     binds,
                     only: self.restrict.as_ref().map(|r| r.iter().copied().collect()),
+                    out: Default::default(),
                 });
                 SNode::Map {
                     id,
@@ -2190,6 +2197,7 @@ fn build_split<T: Scalar>(
         substeps: se.substeps,
         stage_jacobian: se.stage_jacobian,
         holds_any,
+        work: Default::default(),
     })
 }
 
@@ -3399,7 +3407,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     BindKind::Leaf | BindKind::Node => delta,
                     BindKind::Macro => self.macro_dt,
                 };
-                let mut out = u.to_vec();
+                // Taken from the map's buffer and given back below; a map
+                // applied recursively (it is not) would find it empty.
+                let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
+                out.clear();
+                out.extend_from_slice(u);
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -3449,13 +3461,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     });
                 }
                 match &m.only {
-                    None => u.copy_from_slice(&out),
+                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
+                    None => {
+                        for &j in &m.writes {
+                            u[j] = out[j];
+                        }
+                    }
                     Some(only) => {
                         for &j in only {
                             u[j] = out[j];
                         }
                     }
                 }
+                *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
                 self.tape_out.push(TapeRecord::Map {
                     path,
                     // The interval boundary serves subcycle replay.
