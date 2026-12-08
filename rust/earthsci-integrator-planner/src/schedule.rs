@@ -1301,7 +1301,9 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
 /// Rule 5 (spec/plan.md §7.1, D84): every operator is advanced somewhere (a
 /// `leaf` or `coupled` node, or a `frozen` entry of one, names it), and no
 /// operator is named by two `leaf` or `coupled` nodes (`frozen` entries do
-/// not count toward "twice"). A default operator advanced nowhere is
+/// not count toward "twice"). An algebraic operator may be named by several
+/// `solve` nodes, each a re-solve (D201), but not by a `solve` node and
+/// another kind of node. A default operator advanced nowhere is
 /// reported at `/schedule`.
 fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
     // Rule 3 for map nodes (§5.1.5, D132): a map operator.
@@ -1350,6 +1352,9 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
     }
     let mut advanced: BTreeSet<String> = BTreeSet::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
+    // D201: the operators only `solve` nodes have named so far; another
+    // `solve` node may solve them again, any other node may not.
+    let mut solved: BTreeSet<String> = BTreeSet::new();
     for n in root.preorder() {
         if let Kind::Leaf { ops, .. } = &n.kind {
             for (i, op) in ops.iter().enumerate() {
@@ -1365,6 +1370,10 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
         }
         if matches!(n.kind, Kind::Solve) {
             let op = crate::algebraic::solve_op(n);
+            if solved.contains(&op) {
+                // D201: a re-solve at this node's point of the schedule.
+                continue;
+            }
             if first.insert(op.clone(), n.id().to_string()).is_some() {
                 return Err(refuse(
                     codes::OPERATOR_ADVANCED_TWICE,
@@ -1372,6 +1381,7 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
                     format!("{op} is advanced by two nodes"),
                 ));
             }
+            solved.insert(op.clone());
             advanced.insert(op);
         }
         // D181: `scalar_last` may list the node's scalar operators again.

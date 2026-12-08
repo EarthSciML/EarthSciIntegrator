@@ -135,6 +135,10 @@
     "code": "node_id_reserved",
     "at": "/schedule/sequence/0/id"
   },
+  "operator-coupled-and-solved": {
+    "code": "operator_advanced_twice",
+    "at": "/schedule/sequence/1/solve"
+  },
   "operator-kind-mismatch": {
     "code": "operator_kind_mismatch",
     "at": "/schedule/leaf"
@@ -206,6 +210,14 @@
   "solve-node": {
     "code": "operator_kind_mismatch",
     "at": "/schedule/solve"
+  },
+  "solve-nodes-frozen-differ": {
+    "code": "solve_nodes_inconsistent",
+    "at": "/schedule/sequence/1/method"
+  },
+  "solve-nodes-unknowns-differ": {
+    "code": "solve_nodes_inconsistent",
+    "at": "/schedule/sequence/1/unknowns"
   },
   "solve-pairing-ambiguous": {
     "code": "solve_pairing_ambiguous",
