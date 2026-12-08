@@ -315,6 +315,45 @@ mapped_operators(config) = [
         for (o, d) in sort!(collect(get(config, "operators", Dict{String, Any}())); by = first) if haskey(d, "mapped")
 ]
 
+"""The run config's operators with `seeded` (§5.9.9, D207), with their lists as written, in code-point order."""
+seeded_operators(config) = [
+    String(o) => String[String(z) for z in d["seeded"]]
+        for (o, d) in sort!(collect(get(config, "operators", Dict{String, Any}())); by = first) if haskey(d, "seeded")
+]
+
+"""
+    check_seeded(ctx, nodes, first_solve)
+
+§5.9.9's checks (D207), operators in code-point order: a seeded operator is
+solved by `solve` nodes, and each entry is one of their unknowns, listed
+once, that some map node writes.
+"""
+function check_seeded(ctx, nodes, first_solve)
+    m = ctx.model
+    written = Set{String}(
+        String(t) for n in nodes if n.kind == "map" for t in get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+    )
+    seen = Dict{String, String}()
+    for (o, list) in seeded_operators(ctx.config)
+        at = jptr("/operators", o, "seeded")
+        haskey(first_solve, o) || refuse(
+            "seeded_unknown_invalid", at,
+            "no solve node names operator $o; only the unknowns of an operator solve nodes solve can be seeded (D207)"
+        )
+        unknowns = node_unknowns(ctx, first_solve[o])
+        for (i, z) in enumerate(list)
+            zat = jptr(at, i - 1)
+            name_kind(m, z) === nothing && refuse("name_unresolved", zat, "seeded unknown $z is not a name of the flattened model")
+            is_solved(m, z) || refuse("name_wrong_kind", zat, "seeded unknown $z is not an algebraic unknown an algebraic equation reads")
+            z in unknowns || refuse("seeded_unknown_invalid", zat, "$z is not an unknown of operator $o's solve nodes")
+            haskey(seen, z) && refuse("seeded_unknown_invalid", zat, "$z is already seeded by operator $(seen[z])")
+            z in written || refuse("seeded_unknown_invalid", zat, "no map node of the schedule writes $z")
+            seen[z] = o
+        end
+    end
+    return
+end
+
 """
     check_mapped(ctx, nodes) -> Dict{String, String}
 
@@ -717,6 +756,7 @@ function check_algebraic_schedule(ctx, nodes)
             "algebraic unknown $z is read by an algebraic equation, and no solve or coupled node solves it"
         )
     end
+    check_seeded(ctx, nodes, first_solve)               # §5.9.9 (D207)
     for n in nodes
         (n.kind == "coupled" && is_solving(ctx, n)) || continue
         alg = get(n.spec, "alg", "auto")

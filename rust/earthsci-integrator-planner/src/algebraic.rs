@@ -608,6 +608,8 @@ pub fn check_schedule(
             format!("algebraic unknown {z} is read by an algebraic equation, and no solve or coupled node solves it"),
         ));
     }
+    // §5.9.9 (D207): the operators' `seeded` lists.
+    check_seeded(&nodes, &first_solve, ops, info, rc, maps)?;
     for n in &nodes {
         if !(matches!(n.kind, Kind::Leaf { coupled: true, .. }) && is_solving(n, ops)) {
             continue;
@@ -1149,17 +1151,7 @@ fn check_mapped(
     rc: &crate::runconfig::RunConfig,
     maps: &BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, String>> {
-    // The targets of the schedule's map nodes.
-    let written: BTreeSet<String> = nodes
-        .iter()
-        .filter(|n| matches!(n.kind, Kind::Map))
-        .filter_map(|n| n.value.get("map").and_then(Value::as_str))
-        .filter_map(|o| maps.get(o))
-        .filter_map(|e| e.get("writes").and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    let written = map_node_targets(nodes, maps);
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (o, list) in mapped_operators(rc) {
         let at = ptr(&ptr("/operators", &o), "mapped");
@@ -1236,6 +1228,101 @@ fn check_mapped(
         )?;
     }
     Ok(out)
+}
+
+/// The operators whose `seeded` lists name solved unknowns that map nodes
+/// may write between their solves (spec/plan.md §5.9.9, D207), with their
+/// lists as written, in code-point order of operator.
+pub fn seeded_operators(rc: &crate::runconfig::RunConfig) -> BTreeMap<String, Vec<String>> {
+    rc.at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(o, d)| {
+            let list = d.get("seeded")?.as_array()?;
+            Some((
+                o.clone(),
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// The targets of the schedule's map nodes (a `split_explicit` node's
+/// `stage_map` does not count: it writes states only).
+fn map_node_targets(nodes: &[&Node], maps: &BTreeMap<String, Value>) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter(|n| matches!(n.kind, Kind::Map))
+        .filter_map(|n| n.value.get("map").and_then(Value::as_str))
+        .filter_map(|o| maps.get(o))
+        .filter_map(|e| e.get("writes").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// §5.9.9's checks (D207), operators in code-point order: a seeded
+/// operator is solved by `solve` nodes, and each entry is one of their
+/// unknowns, listed once, that some map node writes.
+fn check_seeded(
+    nodes: &[&Node],
+    first_solve: &BTreeMap<String, &Node>,
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+    rc: &crate::runconfig::RunConfig,
+    maps: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let written = map_node_targets(nodes, maps);
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for (o, list) in seeded_operators(rc) {
+        let at = ptr(&ptr("/operators", &o), "seeded");
+        let Some(first) = first_solve.get(&o) else {
+            return Err(refuse(
+                codes::SEEDED_UNKNOWN_INVALID,
+                at,
+                format!("no solve node names operator {o}; only the unknowns of an operator solve nodes solve can be seeded (D207)"),
+            ));
+        };
+        let unknowns = node_unknowns(first, ops, info);
+        for (i, z) in list.iter().enumerate() {
+            let at = ptr(&at, i);
+            if !info.is_name(z) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("seeded unknown {z} is not a name of the flattened model"),
+                ));
+            }
+            if !info.solved.contains(z) {
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("seeded unknown {z} is not an algebraic unknown an algebraic equation reads"),
+                ));
+            }
+            let why = if !unknowns.contains(z) {
+                Some(format!(
+                    "{z} is not an unknown of operator {o}'s solve nodes"
+                ))
+            } else if let Some(prev) = seen.get(z) {
+                Some(format!("{z} is already seeded by operator {prev}"))
+            } else if !written.contains(z) {
+                Some(format!("no map node of the schedule writes {z}"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(refuse(codes::SEEDED_UNKNOWN_INVALID, at, why));
+            }
+            seen.insert(z.clone(), o.clone());
+        }
+    }
+    Ok(())
 }
 
 /// The maximum flow of §5.9.3's network.

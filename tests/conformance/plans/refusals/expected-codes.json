@@ -227,6 +227,22 @@
     "code": "unsupported_parameter_update",
     "at": "/model"
   },
+  "seeded-operator-unsolved": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/decay/seeded"
+  },
+  "seeded-unknown-other-operator": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_w/seeded/0"
+  },
+  "seeded-unknown-twice": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded/1"
+  },
+  "seeded-unknown-unwritten": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded/0"
+  },
   "selector-matches-nothing": {
     "code": "selector_matches_nothing",
     "at": "/operators/ghost/select"

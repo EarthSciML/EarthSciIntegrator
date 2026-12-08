@@ -28,6 +28,7 @@ Every choice in this chapter that can change a byte of the output is stated exac
 | A `loader_fields` entry that names no parameter of the flattened model (D87) | refused | `unsupported_forcing` |
 | **From M4b** (D132): `map` operators and `map` nodes, with their map documents (§6.8); observed step limits in `step.limits` or `subcycle.limits`, with their limit documents (§6.8) | planned | — |
 | **From M7** (D200): an algebraic operator's `mapped` unknowns, provided by `map` nodes instead of a solve (§5.9.8) | planned | `mapped_unknown_invalid` |
+| **From M7** (D207): an algebraic operator's `seeded` unknowns, which `map` nodes may write between its solves as the next solve's start (§5.9.9) | planned | `seeded_unknown_invalid` |
 | A `map` target that is an array parameter (a scalar parameter target is planned from M7, D146); a run config with `adjoint` whose schedule has a `map` node (the map document's Jacobian, for `map_vjp`, is not yet emitted) | refused | `unsupported_map_parameter_target`, `unsupported_map_adjoint` |
 | `split_explicit` in a run config with `adjoint` (D175), `crossing` updates (spec/run-config.md §8 rule 16) | refused | `unsupported_split_explicit`, `unsupported_crossing_update` |
 | A state with a model bound (`lb`, `ub`, U18) other than `lb` 0 alone (`lb` 0 alone puts the state in its leaf's `domain.nonnegative`, spec/run-config.md §4.2; D95) | refused | `unsupported_state_bounds` |
@@ -208,7 +209,7 @@ An operator is the set of its terms in term order. Its run-config `bind_dt`, if 
 
 #### 5.1.5 Map operators (M4b, D132)
 
-A run-config operator with `map` is a **map operator**. Its pairs are checked in code-point order of target, before selection's refusals: the target must resolve (`name_unresolved` at `/operators/<op>/map/<target>`) to a state variable (`name_wrong_kind`; a solved algebraic unknown is not one unless some operator's `mapped` lists it, D200, §5.9.8, whose own checks come later) or, from M7 (D146), to a scalar parameter that is neither data-fed (§4.1) nor bound by any `bind_dt` of the run config (`map_parameter_target_invalid`, rule 2, at the same pointer; an array parameter is `unsupported_map_parameter_target`, rule 16, checked first); the source must resolve to an observed (`name_unresolved`, `name_wrong_kind`, at the same pointer); and the source's shape (its declared shape, §6.1.1, `[]` when it has none and is scalar) must equal the target's (`map_shape_mismatch`, rule 2, at the same pointer). The plan entry of a map operator is `{"kind": "map", "map": {target: source, …}, "writes": [targets, sorted]}`, with `bind_dt` as the run config gives it; it has no terms, locality, reads or structure. A map operator is **advanced** where a `map` node names it (rule 5); a map operator no `map` node names is `operator_not_advanced` at `/operators/<op>`, and a `map` node may name only a map operator (`operator_kind_mismatch` at `P/map`), as a `leaf` may name only a term operator.
+A run-config operator with `map` is a **map operator**. Its pairs are checked in code-point order of target, before selection's refusals: the target must resolve (`name_unresolved` at `/operators/<op>/map/<target>`) to a state variable (`name_wrong_kind`; a solved algebraic unknown is not one unless some operator's `mapped` or `seeded` lists it, D200, §5.9.8, D207, §5.9.9, whose own checks come later) or, from M7 (D146), to a scalar parameter that is neither data-fed (§4.1) nor bound by any `bind_dt` of the run config (`map_parameter_target_invalid`, rule 2, at the same pointer; an array parameter is `unsupported_map_parameter_target`, rule 16, checked first); the source must resolve to an observed (`name_unresolved`, `name_wrong_kind`, at the same pointer); and the source's shape (its declared shape, §6.1.1, `[]` when it has none and is scalar) must equal the target's (`map_shape_mismatch`, rule 2, at the same pointer). The plan entry of a map operator is `{"kind": "map", "map": {target: source, …}, "writes": [targets, sorted]}`, with `bind_dt` as the run config gives it; it has no terms, locality, reads or structure. A map operator is **advanced** where a `map` node names it (rule 5); a map operator no `map` node names is `operator_not_advanced` at `/operators/<op>`, and a `map` node may name only a map operator (`operator_kind_mismatch` at `P/map`), as a `leaf` may name only a term operator.
 
 ### 5.2 Pass 2: locality
 
@@ -427,6 +428,16 @@ An algebraic operator with `mapped` (spec/run-config.md §3.1) is a **mapped ope
 Then, in the checks of §5.9.2, an unknown a `mapped` lists counts as provided for `algebraic_unknown_unsolved`, and a solving node that solves it is `algebraic_unknown_solved_twice` at the node's pointer.
 
 **The plan.** A mapped operator has no derived documents, no locality, structure or validation entry, and no place in the resolved schedule. Its plan entry is `{"kind": "mapped", "mapped": [unknowns, sorted], "residuals": [{"id", "origin"}, …]}`, its residuals in flattened equation order without unknowns. A runtime builds nothing for it: no node names it.
+
+#### 5.9.9 Seeded unknowns (D207)
+
+An algebraic operator with `seeded` (spec/run-config.md §3.1) is solved by its `solve` nodes as any other; `map` nodes may also write its listed unknowns, each such write setting where the operator's next `solve` node starts under `warm_start: previous` (spec/methods.md §15.1). A listed unknown is a state of every derived document as any solved unknown is (§6.1.2), so a map writes it as it writes any state target (§6.8).
+
+**Checks.** They run with rule 20's (§7.1), after §5.9.2's walk over the solving nodes and its `algebraic_unknown_unsolved`. Operators with `seeded` are taken in code-point order, and for each:
+1. an operator that no `solve` node names (a term operator, a mapped operator, one only `coupled` nodes solve, or one no node solves) is `seeded_unknown_invalid` at `/operators/<op>/seeded`;
+2. each entry, in written order, at `/operators/<op>/seeded/<i>`: one that is not a name of the flattened model is `name_unresolved`; one that is not a solved unknown is `name_wrong_kind`; one that is not among the unknowns of the operator's first `solve` node (§5.9.2), one an earlier entry of this or of an earlier operator lists, or one that no `map` node of the schedule names as a target (a `split_explicit` node's `stage_map` does not count) is `seeded_unknown_invalid`.
+
+**The plan.** Nothing is added: the operator's entry, its documents and its `solve` nodes are those it has without `seeded`, and the map operators that write its unknowns list them in `writes` (§5.1.5).
 
 ## 6. Derived documents
 

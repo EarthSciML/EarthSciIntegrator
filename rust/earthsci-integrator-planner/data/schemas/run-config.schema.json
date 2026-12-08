@@ -167,6 +167,12 @@
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "#/$defs/qualifiedName"}
+        },
+        "seeded": {
+          "description": "An algebraic operator's solved unknowns that map nodes may write between its solve nodes, setting where the next solve starts under warm_start previous (spec/run-config.md §3.1, D207): the operator is still solved.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/qualifiedName"}
         }
       }
     },
