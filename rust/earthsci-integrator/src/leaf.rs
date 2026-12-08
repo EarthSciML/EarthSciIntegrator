@@ -552,18 +552,46 @@ impl DofNames {
         unew: &[T],
         (step, t, h): (u64, f64, f64),
     ) -> Option<String> {
-        let i = unew.iter().position(|x| !x.is_finite())?;
-        let count = unew.iter().filter(|x| !x.is_finite()).count();
-        let dof = dofs.get(i).copied().unwrap_or(i);
-        let start = u.get(i).map_or_else(|| "?".to_string(), |x| format!("{x}"));
+        let bad: Vec<usize> = (0..unew.len()).filter(|&i| !unew[i].is_finite()).collect();
+        let &i = bad.first()?;
+        let dof = |i: usize| dofs.get(i).copied().unwrap_or(i);
+        let start = |i: usize| u.get(i).map_or_else(|| "?".to_string(), |x| format!("{x}"));
+        // The others, up to NONFINITE_LISTED in all, so that the states
+        // a non-finite tendency reached can be told apart.
+        let others: Vec<String> = bad
+            .iter()
+            .skip(1)
+            .take(NONFINITE_LISTED - 1)
+            .map(|&k| format!("{} ({})", self.describe(dof(k)), start(k)))
+            .collect();
+        let others = if others.is_empty() {
+            String::new()
+        } else {
+            let more = bad.len().saturating_sub(NONFINITE_LISTED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            format!(
+                "; also non-finite, with the value at the step's start: {}{more}",
+                others.join(", ")
+            )
+        };
         Some(format!(
-            "first non-finite state {} = {} (model DOF {dof}; {start} at the step's start; \
-             {count} non-finite in all), in step {step} of the invocation, from t = {t} with h = {h}",
-            self.describe(dof),
+            "first non-finite state {} = {} (model DOF {}; {} at the step's start; \
+             {} non-finite in all), in step {step} of the invocation, from t = {t} with h = {h}{others}",
+            self.describe(dof(i)),
             unew[i],
+            dof(i),
+            start(i),
+            bad.len(),
         ))
     }
 }
+
+/// How many non-finite entries [`DofNames::nonfinite`] names.
+const NONFINITE_LISTED: usize = 16;
 
 impl<T: Scalar> LeafSpec<T> {
     /// A fresh persistent state.
@@ -2486,6 +2514,20 @@ mod tests {
             .nonfinite(&[7, 8], &[1.0, 2.0], &[3.0, f64::NAN], (4, 0.5, 0.1))
             .unwrap();
         assert!(m.starts_with("first non-finite state c[2] = NaN (model DOF 8; 2 at the step's start; 1 non-finite in all), in step 4"), "{m}");
+        assert!(!m.contains("also non-finite"), "{m}");
+        let m = names
+            .nonfinite(
+                &[0, 7, 8],
+                &[1.0, 2.0, 3.0],
+                &[f64::NAN, 3.0, f64::INFINITY],
+                (1, 0.0, 0.1),
+            )
+            .unwrap();
+        assert!(m.starts_with("first non-finite state A[1, 1] = NaN"), "{m}");
+        assert!(
+            m.ends_with("; also non-finite, with the value at the step's start: c[2] (3)"),
+            "{m}"
+        );
         assert!(names
             .nonfinite(&[7], &[1.0], &[3.0], (1, 0.0, 0.1))
             .is_none());
