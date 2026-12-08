@@ -8,11 +8,9 @@
 //!
 //! - [`StepBackend`]: which stepper a [`RunSpec`] runs, the host's
 //!   ([`StepBackend::Host`], the default) or the lowered one
-//!   ([`StepBackend::XlaStep`]). Like the EarthSciAST compiler it is a
-//!   run-time option, in neither the run config nor the plan: it changes how
-//!   a step is computed, not what it is. `ESI_STEP_BACKEND=xla_step` selects
-//!   the lowered stepper for every [`RunSpec`] built in the process, which is
-//!   how `esm run` reaches it until its command line has a flag.
+//!   ([`StepBackend::XlaStep`]), chosen by the run config's top-level
+//!   `backend` (spec/run-config.md §7.5, D202), which the planner copies into
+//!   the plan; a planned run (`esm run`) takes it from there.
 //! - [`StepExec`] and [`erk_step`]: the method kernel, written ONCE against
 //!   a small backend trait and instantiated twice, on the host
 //!   ([`HostExec`], vectors are `Vec<f64>`) and in XLA (vectors are
@@ -84,8 +82,10 @@ pub fn host_replays() -> usize {
     HOST_REPLAYS.with(|c| c.get())
 }
 
-/// Which stepper a run uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Which stepper a run uses: the run config's `backend` (spec/run-config.md
+/// §7.5, D202).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepBackend {
     /// The schedule interpreter on the host (every document evaluated by
     /// the compiler the plan was loaded with).
@@ -94,16 +94,6 @@ pub enum StepBackend {
     /// The whole step lowered to one XLA program (`forward`, feature
     /// `xla`); needs operators built with the `xla` compiler.
     XlaStep,
-}
-
-impl StepBackend {
-    /// `ESI_STEP_BACKEND`: `xla_step` or `host` (the default when unset).
-    pub fn from_env() -> StepBackend {
-        match std::env::var("ESI_STEP_BACKEND").as_deref() {
-            Ok("xla_step") => StepBackend::XlaStep,
-            _ => StepBackend::Host,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

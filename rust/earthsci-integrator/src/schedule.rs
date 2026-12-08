@@ -3873,7 +3873,8 @@ pub struct RunSpec<T: Scalar> {
     pub checkpoint_dir: Option<PathBuf>,
     /// The stepper a forward run uses ([`crate::xla_step`]): the schedule
     /// interpreter (the default) or the whole step lowered to XLA. Set from
-    /// `ESI_STEP_BACKEND` when the spec is built.
+    /// the run config's `backend` (run-config §7.5, D202) when the spec is
+    /// built.
     pub backend: crate::xla_step::StepBackend,
 }
 
@@ -4456,7 +4457,7 @@ impl<T: Scalar> RunSpec<T> {
             wrt_p,
             history: false,
             checkpoint_dir: None,
-            backend: crate::xla_step::StepBackend::from_env(),
+            backend: rc.backend,
         })
     }
 
@@ -4572,7 +4573,7 @@ impl<T: Scalar> RunSpec<T> {
             return crate::xla_step::forward(self, u0, p);
             #[cfg(not(feature = "xla"))]
             return Err(Error::Config(
-                "ESI_STEP_BACKEND=xla_step needs earthsci-integrator built with the xla feature"
+                "backend \"xla_step\" needs earthsci-integrator built with the xla feature (run-config §7.5)"
                     .into(),
             ));
         }

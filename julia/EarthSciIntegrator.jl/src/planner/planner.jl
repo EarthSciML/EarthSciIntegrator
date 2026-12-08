@@ -334,6 +334,8 @@ function plan_dict(d::PlanDraft)
         "derived" => derived,
         "validation" => validation
     )
+    # The stepper (run-config §7.5, D202), copied when the run config names one.
+    haskey(ctx.config, "backend") && (out["backend"] = ctx.config["backend"])
     for (name, samples) in ctx.split_samples
         merge!(out["operators"][name], samples)
     end

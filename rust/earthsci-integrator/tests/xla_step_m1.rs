@@ -4,8 +4,10 @@
 //! (`xla`) compiler.
 //!
 //! Each case plans a conformance toy (spec/toy-problems.md) with the Rust
-//! planner, loads it with `DataOptions::compiler = xla`, and runs it twice,
-//! once per [`StepBackend`]. Plans go to `$CARGO_TARGET_TMPDIR/xla_step_m1`.
+//! planner, its run config naming `"backend": "xla_step"` (run-config §7.5,
+//! D202), loads it with `DataOptions::compiler = xla`, and runs it twice:
+//! with the backend the plan gives, and on the host for comparison. Plans
+//! go to `$CARGO_TARGET_TMPDIR/xla_step_m1`.
 //!
 //! The timing case is `#[ignore]`d: run it single-threaded on a pinned core,
 //! `taskset -c <core> cargo test ... --features xla --test xla_step_m1 -- --ignored --nocapture timing`.
@@ -79,7 +81,8 @@ fn scaled_advection(n: usize) -> String {
 }
 
 /// Plans `schedule` on the toy `model` over `tspan` with macro step
-/// `macro_dt`, and loads it with the `xla` compiler (or `compiler`).
+/// `macro_dt` and `"backend": "xla_step"`, and loads it with the `xla`
+/// compiler (or `compiler`). The spec's backend is the plan's.
 fn load(
     id: &str,
     model: &str,
@@ -89,16 +92,49 @@ fn load(
     saveat: Option<&[f64]>,
     compiler: Compiler,
 ) -> Result<RunSpec<f64>, String> {
+    let spec = load_with(
+        id,
+        model,
+        schedule,
+        macro_dt,
+        tspan,
+        saveat,
+        compiler,
+        Some("xla_step"),
+    )?;
+    assert_eq!(
+        spec.backend,
+        StepBackend::XlaStep,
+        "{id}: the run config's backend"
+    );
+    Ok(spec)
+}
+
+/// [`load`] with the run config's `backend` given (or omitted, `None`).
+#[allow(clippy::too_many_arguments)]
+fn load_with(
+    id: &str,
+    model: &str,
+    schedule: Value,
+    macro_dt: f64,
+    tspan: (f64, f64),
+    saveat: Option<&[f64]>,
+    compiler: Compiler,
+    backend: Option<&str>,
+) -> Result<RunSpec<f64>, String> {
     toys();
     let cases = work().join("cases");
     std::fs::create_dir_all(&cases).unwrap();
-    let rc = json!({
+    let mut rc = json!({
         "esm_integrator": earthsci_integrator::SPEC_VERSION,
         "model": format!("../toys/{model}"),
         "schedule": schedule,
         "step": {"dt": macro_dt},
         "operators": operators(model),
     });
+    if let Some(b) = backend {
+        rc["backend"] = json!(b);
+    }
     let rc_path = cases.join(format!("{id}.run.json"));
     std::fs::write(&rc_path, serde_json::to_vec_pretty(&rc).unwrap()).unwrap();
     let plan_dir = work().join("plans").join(id);
@@ -139,14 +175,22 @@ fn operators(model: &str) -> Value {
     }
 }
 
+/// Runs `spec` with `backend`: `XlaStep` is the backend its run config
+/// gave ([`load`]); `Host` overrides it for this run only, the comparison.
 fn run(
     spec: &mut RunSpec<f64>,
     backend: StepBackend,
     p: &[f64],
 ) -> Result<ForwardRun<f64>, String> {
+    let planned = spec.backend;
+    if backend == StepBackend::XlaStep {
+        assert_eq!(planned, StepBackend::XlaStep, "the run config's backend");
+    }
     spec.backend = backend;
     let u0 = spec.u0();
-    spec.forward(&u0, p).map_err(|e| e.to_string())
+    let out = spec.forward(&u0, p).map_err(|e| e.to_string());
+    spec.backend = planned;
+    out
 }
 
 /// The largest difference between two runs' outputs, in units in the last
@@ -527,7 +571,7 @@ fn refusals() {
     }
     // A history run is refused too.
     let leaf = json!({"leaf": "decay", "alg": "RK4", "dt": 0.1, "control": {"dt_scope": "global"}});
-    let mut spec = load(
+    let spec = load(
         "refuse.history",
         "forced_decay.esm",
         leaf,
@@ -537,11 +581,58 @@ fn refusals() {
         Compiler::Xla,
     )
     .unwrap();
-    spec.backend = StepBackend::XlaStep;
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
     let e = spec.forward_with_history(&u0, &p).unwrap_err().to_string();
     assert!(e.contains("forward only"), "{e}");
+}
+
+/// The run config's `backend` (run-config §7.5, D202) reaches the plan and
+/// the spec: omitted, it is not in the plan and the spec steps on the host;
+/// given, the plan copies it; an unknown value is refused by the schema.
+#[test]
+fn backend_key_reaches_the_plan_and_the_spec() {
+    let leaf = json!({"leaf": "decay", "alg": "RK4", "dt": 0.1, "control": {"dt_scope": "global"}});
+    for (id, backend, want) in [
+        ("backend.omitted", None, StepBackend::Host),
+        ("backend.host", Some("host"), StepBackend::Host),
+        ("backend.xla_step", Some("xla_step"), StepBackend::XlaStep),
+    ] {
+        let spec = load_with(
+            id,
+            "forced_decay.esm",
+            leaf.clone(),
+            0.1,
+            (0.0, 0.2),
+            None,
+            Compiler::Xla,
+            backend,
+        )
+        .unwrap();
+        assert_eq!(spec.backend, want, "{id}");
+        let plan: Value = serde_json::from_slice(
+            &std::fs::read(work().join("plans").join(id).join("plan.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.get("backend").and_then(Value::as_str),
+            backend,
+            "{id}: plan.json"
+        );
+    }
+    let Err(e) = load_with(
+        "backend.unknown",
+        "forced_decay.esm",
+        leaf,
+        0.1,
+        (0.0, 0.2),
+        None,
+        Compiler::Xla,
+        Some("gpu"),
+    ) else {
+        panic!("backend \"gpu\" was not refused");
+    };
+    assert!(e.contains("run_config_invalid"), "{e}");
 }
 
 /// Host against xla_step on a scaled advection_reaction (`ESI_M1_CELLS`

@@ -3375,6 +3375,9 @@ fn load_plan_from<T: Scalar>(
     if !plan["step"].is_null() {
         rc["step"] = plan["step"].clone();
     }
+    if !plan["backend"].is_null() {
+        rc["backend"] = plan["backend"].clone();
+    }
     if let Some(output) = output {
         if let Some(adjoint) = output.adjoint {
             rc["adjoint"] = adjoint;

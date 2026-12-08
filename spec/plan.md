@@ -95,6 +95,7 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 | `step` | The macro-step control, as resolved (§7.3). |
 | `partition` | Rank and tile grids, halo per horizontal axis, and shard counts per leaf (§7.4). |
 | `precision` | Every precision role for every leaf, by node id (§7.5). |
+| `backend` | Present exactly when the run config gives `backend`: its value, copied (spec/run-config.md §7.5, D202). |
 | `checkpoint_schedule` | Present exactly when the run config has `adjoint`; a placeholder until M4 (§7.6, D78). |
 | `derived` | Every derived document, by path, with its kind, operator and hash. |
 | `validation` | The checks of pass 8 that ran (§8). A plan is written only when every check passes, so each entry records `passed: true`; measured errors go to `plan.report.json`. |
