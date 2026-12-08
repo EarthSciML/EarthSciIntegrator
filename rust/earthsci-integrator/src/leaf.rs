@@ -170,6 +170,96 @@ pub struct DomainSpec {
     pub check_stages: bool,
 }
 
+/// A leaf's DOF list, with an identity that changes whenever the list does.
+///
+/// It reads as a `[usize]`. A change goes through [`LeafDofs::set`] or
+/// [`LeafDofs::modify`], each of which gives the list a fresh id drawn from
+/// a process-wide counter. Two lists with the same id therefore hold the
+/// same DOFs, so buffers built for a DOF list can check in O(1) that they
+/// still fit, where comparing the DOFs costs a pass over a model-sized list.
+/// A clone keeps its id, which stays sound because neither copy can change
+/// without taking a new one.
+#[derive(Debug, Clone)]
+pub struct LeafDofs {
+    dofs: Vec<usize>,
+    id: u64,
+}
+
+static NEXT_DOFS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_dofs_id() -> u64 {
+    NEXT_DOFS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl LeafDofs {
+    pub fn new(dofs: Vec<usize>) -> Self {
+        LeafDofs {
+            dofs,
+            id: next_dofs_id(),
+        }
+    }
+
+    /// The list's identity: equal ids mean equal lists.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        &self.dofs
+    }
+
+    /// Replace the list.
+    pub fn set(&mut self, dofs: Vec<usize>) {
+        self.dofs = dofs;
+        self.id = next_dofs_id();
+    }
+
+    /// Change the list in place.
+    pub fn modify<R>(&mut self, f: impl FnOnce(&mut Vec<usize>) -> R) -> R {
+        self.id = next_dofs_id();
+        f(&mut self.dofs)
+    }
+}
+
+impl From<Vec<usize>> for LeafDofs {
+    fn from(dofs: Vec<usize>) -> Self {
+        LeafDofs::new(dofs)
+    }
+}
+
+impl FromIterator<usize> for LeafDofs {
+    fn from_iter<I: IntoIterator<Item = usize>>(iter: I) -> Self {
+        LeafDofs::new(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a LeafDofs {
+    type Item = &'a usize;
+    type IntoIter = std::slice::Iter<'a, usize>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.dofs.iter()
+    }
+}
+
+impl std::ops::Deref for LeafDofs {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        &self.dofs
+    }
+}
+
+impl PartialEq for LeafDofs {
+    fn eq(&self, other: &Self) -> bool {
+        self.dofs == other.dofs
+    }
+}
+
+impl PartialEq<Vec<usize>> for LeafDofs {
+    fn eq(&self, other: &Vec<usize>) -> bool {
+        &self.dofs == other
+    }
+}
+
 /// A built leaf.
 pub struct LeafSpec<T: Scalar> {
     /// Node id.
@@ -179,7 +269,7 @@ pub struct LeafSpec<T: Scalar> {
     /// model-state indices. The leaf's state vector is the model state at
     /// these DOFs, in this order (operator-interface.md §1, §8.2): leaf
     /// index `i` is model DOF `dofs[i]`.
-    pub dofs: Vec<usize>,
+    pub dofs: LeafDofs,
     /// The length of the model state.
     pub n_model: usize,
     /// The leaf's uniform structure over its state vector. A block-diagonal
@@ -1947,8 +2037,8 @@ pub struct BoundWork<T> {
     /// The restriction used by the argument buffers and Jacobian offsets.
     /// `None` denotes the full model state.
     leaf_dofs: Option<Vec<usize>>,
-    /// The address and length of the leaf's `dofs` it was built for.
-    dofs_at: (usize, usize),
+    /// The id of the leaf's `dofs` it was built for ([`LeafDofs::id`]).
+    dofs_id: u64,
     /// `leaf_dofs` as contiguous runs `(model DOF, leaf index, length)`.
     runs: Vec<(usize, usize, usize)>,
     /// The model state: the background, with the leaf's DOFs set by each call.
@@ -1977,8 +2067,8 @@ impl<T: Scalar> BoundWork<T> {
     fn new(leaf: &LeafSpec<T>) -> Self {
         BoundWork {
             n_model: leaf.n_model,
-            leaf_dofs: leaf.is_partial().then(|| leaf.dofs.clone()),
-            dofs_at: (leaf.dofs.as_ptr() as usize, leaf.dofs.len()),
+            leaf_dofs: leaf.is_partial().then(|| leaf.dofs.to_vec()),
+            dofs_id: leaf.dofs.id(),
             runs: if leaf.is_partial() {
                 dof_runs(&leaf.dofs)
             } else {
@@ -2002,20 +2092,21 @@ impl<T: Scalar> BoundWork<T> {
         }
     }
 
-    /// Whether the buffers were built for the leaf's current DOFs. A
-    /// release build compares the `dofs` vector's address and length,
-    /// which catches a leaf given new DOFs; a debug build compares the
-    /// DOFs themselves, which also catches one whose DOFs were changed in
-    /// place. Comparing every DOF on every invocation cost a pass over a
-    /// model-sized list.
+    /// Whether the buffers were built for the leaf's current DOFs: the same
+    /// [`LeafDofs::id`], which changes with every change to the list. A
+    /// debug build also compares the DOFs themselves and asserts the two
+    /// checks agree.
     fn same_dofs(&self, leaf: &LeafSpec<T>) -> bool {
-        let want = leaf.is_partial().then_some(leaf.dofs.as_slice());
-        if cfg!(debug_assertions) {
-            self.leaf_dofs.as_deref() == want
-        } else {
-            self.leaf_dofs.is_some() == want.is_some()
-                && self.dofs_at == (leaf.dofs.as_ptr() as usize, leaf.dofs.len())
+        let same = self.leaf_dofs.is_some() == leaf.is_partial() && self.dofs_id == leaf.dofs.id();
+        if cfg!(debug_assertions) && same {
+            let want = leaf.is_partial().then_some(leaf.dofs.as_slice());
+            debug_assert_eq!(
+                self.leaf_dofs.as_deref(),
+                want,
+                "same LeafDofs id, different DOFs"
+            );
         }
+        same
     }
 
     fn matches(&self, leaf: &LeafSpec<T>) -> bool {
@@ -2720,9 +2811,9 @@ mod tests {
 
         let pattern = Arc::new(BlockReduction::from_pattern(3, [(0, 1), (0, 2)]).unwrap());
         let matrix = method.reduced_block_workspace(3, pattern, false).jac;
-        leaf.dofs = vec![0, 1, 2];
+        leaf.dofs.set(vec![0, 1, 2]);
         assert_eq!(assemble(leaf, &matrix), (0.0, 2.0));
-        leaf.dofs[1..].copy_from_slice(&[2, 3]);
+        leaf.dofs.modify(|d| d[1..].copy_from_slice(&[2, 3]));
         assert_eq!(assemble(leaf, &matrix), (2.0, 0.0));
     }
 }

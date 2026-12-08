@@ -1688,7 +1688,7 @@ fn build_leaf_at<T: Scalar>(
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
-        dofs,
+        dofs: dofs.into(),
         n_model: pb.n,
         structure,
         column_layout,
@@ -1869,7 +1869,7 @@ fn build_split<T: Scalar>(
     let scalar = build_scalar(&se.scalar, "scalar")?;
     let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
     if let Some(last) = &scalar_last {
-        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.to_vec()).unwrap_or_default();
         if last.dofs != sc_dofs {
             return Err(Error::Config(format!(
                 "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
