@@ -425,6 +425,7 @@ impl<T: Scalar> ScopePlan<T> {
             dae: None,
             frozen: Vec::new(),
             frozen_every: Vec::new(),
+            dof_names: leaf.dof_names.clone(),
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),

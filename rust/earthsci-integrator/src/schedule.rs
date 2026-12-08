@@ -1694,6 +1694,7 @@ fn build_leaf_at<T: Scalar>(
         dae,
         frozen,
         frozen_every,
+        dof_names: Arc::new(crate::leaf::DofNames::new(&pb.extents, &pb.variables)),
     })
 }
 
