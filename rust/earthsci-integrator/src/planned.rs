@@ -1388,6 +1388,69 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    /// Its right-hand side as an emission fragment bound to the model
+    /// state, for the whole-step XLA backend ([`crate::xla_step`]); or why
+    /// it cannot be.
+    #[cfg(feature = "xla")]
+    pub(crate) fn rhs_lowering(&self) -> Result<crate::xla_step::OpLowering, String> {
+        use earthsci_ast::simulate_array::tape::xla_emit::StateBinding;
+        if self.switching.is_some() {
+            return Err("switching surfaces".into());
+        }
+        if self.held.is_some() {
+            return Err("held inputs".into());
+        }
+        let doc = &self.rhs;
+        if doc.remap.is_some() || doc.held.is_some() || !doc.shifts.is_empty() {
+            return Err("a remapped, held or shifted document".into());
+        }
+        if !doc.array_inputs.slots.is_empty() {
+            return Err("array parameters fed from p".into());
+        }
+        let prog = doc.prog.program();
+        let frag = prog
+            .xla_fragment()
+            .ok_or("its document was not built by the xla compiler (DataOptions::compiler)")?;
+        if frag.forcing_len().is_some() {
+            return Err(format!(
+                "its document loads forcing ({})",
+                frag.forcing_layout()
+                    .iter()
+                    .map(|f| f.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        // Each program state at its canonical start in the model state.
+        let mut binding = StateBinding::new();
+        let map = doc.prog.state_map();
+        for blk in prog.state_layout() {
+            if let Some(&(start, _, _)) = map.iter().find(|m| m.1 == blk.flat_offset) {
+                binding.bind(blk.name.clone(), 0, start);
+            }
+        }
+        for r in frag.reads() {
+            if binding.get(&r).is_none() {
+                return Err(format!("it reads {r}, which is not a model state"));
+            }
+        }
+        let params = doc
+            .p_index
+            .iter()
+            .map(|s| match s {
+                ParamSource::P(k) => Ok(*k),
+                ParamSource::Fixed(x) => Err(*x),
+            })
+            .collect();
+        Ok(crate::xla_step::OpLowering {
+            name: self.name.clone(),
+            prog: doc.prog.clone(),
+            binding,
+            params,
+            writes: self.rhs_writes.clone(),
+        })
+    }
+
     fn leaf_points<'a>(
         &'a self,
         dofs: &'a [usize],

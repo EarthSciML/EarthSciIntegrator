@@ -36,6 +36,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The run window's instants.
 time = "0.3"
+# The whole-step XLA backend (feature `xla`, src/xla_step.rs): a fixed-step
+# explicit schedule lowered to one XLA program per run of steps, its
+# documents emitted into it as EarthSciAST emission fragments. Off by
+# default: it links the prebuilt `xla_extension` (see EarthSciAST's `xla`
+# feature for what that needs at build time).
+xla = { version = "0.5.4", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = "3"
@@ -50,3 +56,6 @@ default = ["esio"]
 # data directory. Off, a plan with `forcing` is refused when it is loaded,
 # and the crate has no dependency that cannot build for wasm32.
 esio = ["dep:earthsciio", "earthsci-ast/esio"]
+# The whole-step XLA backend ([`xla_step`]): EarthSciAST's `xla` compiler and
+# its emission fragments, and the `xla` crate the step program is built with.
+xla = ["dep:xla", "earthsci-ast/xla"]
