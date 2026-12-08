@@ -279,7 +279,7 @@ fn check_case(id: &str, mut spec: RunSpec<f64>) {
     // The kernel on the host takes the same steps.
     let plan = plan_steps(&spec).unwrap();
     let mut u = spec.u0();
-    run_host(&plan, &plan.steps, &mut u, &p).unwrap();
+    run_host(&spec, &plan, &plan.steps, &mut u, &p).unwrap();
     let last = &host.outputs.last().unwrap().1;
     assert!(
         u.iter().zip(last).all(|(a, b)| a.to_bits() == b.to_bits()),
@@ -444,7 +444,7 @@ fn k_independence() {
     }
     let seven = prog.download(&buf).unwrap();
     let mut host = u0.clone();
-    run_host(&plan, steps, &mut host, &p).unwrap();
+    run_host(&spec, &plan, steps, &mut host, &p).unwrap();
     for (name, v) in [("K=1", &one), ("K=7", &seven), ("host kernel", &host)] {
         if name == "host kernel" && !strict() {
             assert!(

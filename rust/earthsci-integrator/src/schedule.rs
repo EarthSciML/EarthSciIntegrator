@@ -592,6 +592,11 @@ pub struct Needs {
 }
 
 impl<T: Scalar> Schedule<T> {
+    /// The `hold_first` entries of split node `idx` (D197).
+    pub fn split_hold_first(&self, idx: usize) -> &[String] {
+        self.split_hold_first.get(idx).map_or(&[][..], Vec::as_slice)
+    }
+
     /// Builds the schedule of `node` against problem `pb`.
     pub fn build(node: &Node, pb: &ToyProblem<T>, needs: Needs) -> Result<Self, Error> {
         Self::build_with_hold_first(node, pb, needs, BTreeMap::new())
