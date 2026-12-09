@@ -9,7 +9,9 @@
 //! needs its model: `--model <path>` (default: the plan's `inputs.model.path`
 //! relative to the plan directory, when that file exists), and optionally
 //! `--cache-dir <dir>` and `--url <source>=<template>` (EarthSciAST's URL
-//! overrides, repeatable).
+//! overrides, repeatable). `--threads <n>` runs a `dt_scope` leaf's units
+//! and a grouped subcycle's groups on `n` threads (D99, D208), which
+//! changes no result.
 
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
@@ -19,10 +21,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
+    let mut threads = 1usize;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -30,6 +33,7 @@ fn main() {
             "--model" => data.model = Some(PathBuf::from(args.next().expect(usage))),
             "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
             "--history" => history = true,
+            "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -63,6 +67,7 @@ fn main() {
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     spec.history = history;
+    spec.set_threads(threads);
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
         Ok(r) => r,

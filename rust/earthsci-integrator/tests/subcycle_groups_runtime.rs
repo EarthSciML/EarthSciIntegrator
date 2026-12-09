@@ -384,3 +384,49 @@ fn cell_block_leaf_per_group() {
         );
     }
 }
+
+/// Plans `rc` into `dir` and runs it with the groups on `threads` threads.
+fn run_threads(rc: &Path, dir: &Path, threads: usize) -> (ForwardRun<f64>, RunSpec<f64>) {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{}: run spec: {e}", dir.display()));
+    spec.set_threads(threads);
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    (out, spec)
+}
+
+/// D208: the groups on several threads give the run on one, bit for bit:
+/// every output state and every tape record, its invocation path included.
+#[test]
+fn groups_on_threads_match_one_thread() {
+    for case in ["limits", "faq", "tolerance", "tolerance_whole"] {
+        let rc = fixtures()
+            .join("toy_subcycle_groups")
+            .join(format!("{case}.run.json"));
+        let (one, _) = run_threads(&rc, &scratch(&["threads", case, "1"]), 1);
+        for threads in [2, 3] {
+            let (many, _) =
+                run_threads(&rc, &scratch(&["threads", case, &threads.to_string()]), threads);
+            assert_eq!(one.outputs.len(), many.outputs.len(), "{case}");
+            for ((ta, ua), (tb, ub)) in one.outputs.iter().zip(&many.outputs) {
+                assert_eq!(ta.to_bits(), tb.to_bits(), "{case}");
+                assert!(
+                    ua.iter().zip(ub).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{case}, {threads} threads: the state at t = {ta} differs"
+                );
+            }
+            assert_eq!(one.tape.records.len(), many.tape.records.len(), "{case}");
+            for (a, b) in one.tape.records.iter().zip(&many.tape.records) {
+                assert!(a.bitwise_eq(b), "{case}, {threads} threads:\n{a:?}\n{b:?}");
+            }
+            assert_eq!(one.rhs_calls, many.rhs_calls, "{case}");
+        }
+    }
+}
+
