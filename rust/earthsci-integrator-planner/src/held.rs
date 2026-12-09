@@ -609,7 +609,10 @@ pub(crate) fn held_input_policies(
     // D209: each `tolerance.hold` entry is read by an operator of its
     // child's leaves (not only through another entry, which it then is not).
     for n in root.preorder() {
-        if let Some((o, at)) = tolerance_hold(n).iter().find(|(o, _)| !trial_used.contains(o)) {
+        if let Some((o, at)) = tolerance_hold(n)
+            .iter()
+            .find(|(o, _)| !trial_used.contains(o))
+        {
             return Err(refuse(
                 codes::SUBCYCLE_HOLD_INVALID,
                 at,

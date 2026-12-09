@@ -3464,7 +3464,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 t_start,
                 min_map_time,
             };
-            let n = ex.run_group(&groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1);
+            let n = ex.run_group(
+                &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
+            );
             let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
             *slots[g].lock().expect("group slot") = Some(Done {
                 n,

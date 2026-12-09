@@ -426,13 +426,6 @@ const _GROUP_QMIN = 0.2
 const _GROUP_QMAX = 10.0
 
 """
-Group `γ`'s substeps by step doubling (spec/methods.md §18.3): from `a`, the
-pair of one substep over `[a, b]` and two over its halves, accepted when the
-scaled RMS of their difference over the error elements is at most 1. The
-single substep runs on a scratch tape, and a rejected pair's records are
-removed; their changes to persistent state and run statistics are discarded.
-"""
-"""
     _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
 
 The size of a group's first step-doubling pair (spec/methods.md §18.3,
@@ -480,6 +473,13 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     end
 end
 
+"""
+Group `γ`'s substeps by step doubling (spec/methods.md §18.3): from `a`, the
+pair of one substep over `[a, b]` and two over its halves, accepted when the
+scaled RMS of their difference over the error elements is at most 1. The
+single substep runs on a scratch tape, and a rejected pair's records are
+removed; their changes to persistent state and run statistics are discarded.
+"""
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol

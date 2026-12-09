@@ -125,7 +125,10 @@ fn hold_entries_are_checked() {
             panic!("{test}: expected a refusal, got {:?}", result.err());
         };
         assert_eq!(err.code, "subcycle_hold_invalid", "{test}: {}", err.message);
-        assert_eq!(err.pointer, "/schedule/sequence/0/tolerance/hold/1", "{test}");
+        assert_eq!(
+            err.pointer, "/schedule/sequence/0/tolerance/hold/1",
+            "{test}"
+        );
     }
 }
 

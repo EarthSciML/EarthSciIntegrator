@@ -18,8 +18,7 @@
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
-    TrialHoldScope,
-    PlanForcing, StartScope, StepScope,
+    PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
