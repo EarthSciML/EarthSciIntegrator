@@ -507,6 +507,44 @@ impl<T: Scalar> LeafSpec<T> {
         buf
     }
 
+    /// A bound invocation for the right-hand-side evaluations of a grouped
+    /// subcycle's first-pair estimate (spec/methods.md §18.3, D211): over a
+    /// step from `t` of size `h`, with the leaf's held inputs and frozen
+    /// operators taken at the model state `u`, and its parameters bound for
+    /// a node of Δ `h`.
+    pub(crate) fn estimate_rhs<'a>(
+        &'a self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        h: f64,
+        macro_dt: f64,
+    ) -> EstimateRhs<'a, T> {
+        let call = LeafCall {
+            p,
+            t0: t,
+            t1: t + h,
+            delta: h,
+            macro_dt,
+            stops: &[],
+            no_reuse: &[],
+            replay: None,
+            record_stages: false,
+            tight_newton: false,
+            macro_step: 0,
+        };
+        let mut buf = p.to_vec();
+        let params = self.params(p, &mut buf, h, &call).to_vec();
+        let b = self.bound(u);
+        b.set_step(t, h);
+        let held = RefCell::new(HeldFrozen {
+            held: Vec::new(),
+            pending: Vec::new(),
+        });
+        b.freeze(&self.gather(u), &params, t, h, &held);
+        EstimateRhs { b, params }
+    }
+
     /// Whether the leaf advances only part of the model state: its
     /// operators' writes are not every DOF (operator-interface.md §1, §8.2).
     pub fn is_partial(&self) -> bool {
@@ -1800,6 +1838,27 @@ pub struct Bound<'a, T: Scalar> {
     stage_constant: Option<&'a [T]>,
     /// Held inputs belong to this invocation, including its rejected steps.
     holds: Option<StepHolds>,
+}
+
+/// A leaf's right-hand side for a grouped subcycle's first-pair estimate
+/// ([`LeafSpec::estimate_rhs`]).
+pub(crate) struct EstimateRhs<'a, T: Scalar> {
+    b: Bound<'a, T>,
+    params: Vec<f64>,
+}
+
+impl<T: Scalar> EstimateRhs<'_, T> {
+    /// Adds the leaf's right-hand side at the model state `u` and time `t`
+    /// into `out` at the leaf's DOFs.
+    pub(crate) fn add_rhs(&self, out: &mut [T], u: &[T], t: f64) {
+        let leaf = self.b.leaf;
+        let x = leaf.gather(u);
+        let mut f = vec![T::zero(); x.len()];
+        self.b.rhs(&mut f, &x, &self.params, t);
+        for (&j, &v) in leaf.dofs.iter().zip(&f) {
+            out[j] += v;
+        }
+    }
 }
 
 /// The model-state buffers of a [`Bound`], kept by its leaf across

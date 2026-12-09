@@ -138,6 +138,16 @@ An adaptive `subcycle` with `group` and `tolerance` (spec/run-config.md §4.8, s
 - Case `limits` (`group: ["cell"]`, `limits` `[{"name": "xlim", "expr": 0.1/Box.k}]`, `after: "z_solve"`, `resolution` `"none"`): each cell's substeps are $0.1/k_i$, $0.4224$ s at the first cell and $0.0025$ s at the second, the last ending at 1 by §10's stop rule; each cell's $x$, $z$ and substep count are those of a model of that cell alone under the same run config. Case `faq`: the same, the limit written as a `faq` over the cells with the output index $i$ (`reduce` `min`). Case `tolerance`: as `limits` with `tolerance` `{"reltol": 1e-3, "abstol": 1e-9}`, the limit capping each substep pair, again each cell as it is alone. Case `tolerance_whole`: no `group` and no `limits`, `tolerance` `{"reltol": 1e-4}`: one sequence of substep pairs for both cells.
 - Refusals (spec/plan.md §7.1, rule 23): the leaf over $w$ inside the subcycle (`subcycle-group-coupled`), the leaf over $v$ with `freeze: ["Box.x1"]` inside it (`subcycle-group-coupled-freeze`: the frozen observed's definition reads the first cell), and a limit over the `faq` maximum of $k$ over the cells (`subcycle-group-coupled-limit`) are `subcycle_group_coupled`.
 
+### 1.17 `regime_switch` (D209–D211)
+
+A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held over each step-doubling trial (spec/run-config.md §4.8, spec/methods.md §18.3). Fixture `toy_regime_switch`.
+
+- Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$ with the observed regime $\mathrm{on} = 1$ where $x > x_c$, else 0 ($s = 1$, $r = 3$, $x_c = 1$), so $x$ rises at 1 until it crosses $x_c$ (at $t = 1$ and $t = 0.5$), then at 4, and $x(2) = (5, 7)$; $y$, $y(0) = 1$, $y' = -k y$, $k = (2, 50)$. The observed $x_r = x / x_c$ is read by no operator. On $[0, 2]$ with `step.dt` 1.
+- Schedule: `subcycle` (id `trials`) over the ROS2 leaf over $x$ and $y$ (`dt` `step`), `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"`, `tolerance` `{"reltol": 1e-4, "abstol": 1e-8}`.
+- Case `hold`: `tolerance.hold` `["Box.on"]`. Each trial holds the regime at its first sample, so the substep and both halves of a trial that crosses $x_c$ use one regime: a trial is not rejected for the jump between the regimes, and the cell takes fewer substeps than case `nohold`, $x(2)$ within one substep's change of slope ($0.5 \times 3$) of the exact value; $y$ is the same as without the hold. With BackwardEuler for ROS2 at reltol $10^{-6}$, the order-1 child takes over four times the substeps (D210). With `limits` `[{"max": 1}]`, the first pair of the stiff cell is estimated from $f$ (D211).
+- Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
+- Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`) is `subcycle_hold_invalid` at the entry.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

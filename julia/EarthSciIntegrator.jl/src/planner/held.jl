@@ -30,6 +30,27 @@ function held_inputs(ctx, root::SNode)
     owners(o) = Set{String}(n for (n, c) in pairs if covers(c, component_of(o)))
     found = Dict{String, Tuple{Set{String}, String}}()
     order = String[]
+    # D209: a subcycle's `tolerance.hold` entries are observeds, each held by
+    # the leaves of its child, as a `freeze` entry, and read by some operator
+    # one of them advances.
+    trial = IdDict{Any, Set{String}}()
+    holds = Tuple{SNode, Vector{String}}[]
+    for n in allnodes(root)
+        n.kind == "subcycle" || continue
+        hold = String.(get(get(n.spec, "tolerance", Dict()), "hold", Any[]))
+        isempty(hold) && continue
+        push!(holds, (n, hold))
+        for (i, o) in enumerate(hold)
+            is_observed(m, o) || refuse(
+                "subcycle_hold_invalid", nptr(n, "tolerance", "hold", i - 1),
+                "tolerance.hold names $o, which is not an observed of the model; a subcycle's tolerance.hold names observeds (spec/run-config.md §4.8, D209)"
+            )
+        end
+        for d in allnodes(n)
+            is_leaflike(d) && union!(get!(() -> Set{String}(), trial, d), hold)
+        end
+    end
+    trial_used = Set{String}()
     function record(name, h, ptr)
         return if haskey(found, name)
             prev, at = found[name]
@@ -51,7 +72,8 @@ function held_inputs(ctx, root::SNode)
         end
         is_leaflike(n) || continue
         freeze = String.(get(n.spec, "freeze", Any[]))
-        isempty(pairs) && isempty(freeze) && continue
+        held_trial = get(trial, n, Set{String}())
+        isempty(pairs) && isempty(freeze) && isempty(held_trial) && continue
         advanced = Set{String}(String.(leaf_ops(n)))
         ptr = n.auto ? "/schedule" : n.ptr
         # D189: the node's `freeze` entries are observeds, each read by some
@@ -62,7 +84,7 @@ function held_inputs(ctx, root::SNode)
                 "freeze names $o, which is not an observed of the model; a leaf's freeze names observeds (spec/run-config.md §4.2, D189)"
             )
         end
-        frozen = Set{String}(freeze)
+        frozen = union(Set{String}(freeze), held_trial)
         used = Set{String}()
         for name in leaf_ops(n)
             op = get(ctx.ops, name, nothing)
@@ -79,6 +101,7 @@ function held_inputs(ctx, root::SNode)
                 if x in frozen
                     push!(h, x)
                     push!(used, x)
+                    x in held_trial && push!(trial_used, x)
                     continue
                 end
                 own = owners(x)
@@ -98,6 +121,12 @@ function held_inputs(ctx, root::SNode)
                 "freeze names $o, which no operator of the node reads (spec/run-config.md §4.2, D189)"
             )
         end
+    end
+    for (n, hold) in holds, (i, o) in enumerate(hold)
+        o in trial_used || refuse(
+            "subcycle_hold_invalid", nptr(n, "tolerance", "hold", i - 1),
+            "tolerance.hold names $o, which no operator of the subcycle's leaves reads (spec/run-config.md §4.8, D209)"
+        )
     end
     # A held observed must not start a state: every document builds the
     # same initial state from its `ic` equations (§6.1.2).

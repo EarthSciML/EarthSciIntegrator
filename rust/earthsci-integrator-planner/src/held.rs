@@ -177,6 +177,43 @@ fn leaf_freeze(n: &Node) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A subcycle's `tolerance.hold` list (D209), with each entry's pointer.
+fn tolerance_hold(n: &Node) -> Vec<(String, String)> {
+    let Some(list) = n
+        .value
+        .get("tolerance")
+        .and_then(|t| t.get("hold"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let at = ptr(&n.key_ptr("tolerance"), "hold");
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.as_str().map(|s| (s.to_string(), ptr(&at, i))))
+        .collect()
+}
+
+/// Per leaf node (by path), the `tolerance.hold` entries of the subcycles
+/// it is in (D209).
+fn trial_holds(root: &Node) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for n in root.preorder() {
+        let hold = tolerance_hold(n);
+        if hold.is_empty() {
+            continue;
+        }
+        for d in n.preorder() {
+            if matches!(d.kind, Kind::Leaf { .. }) {
+                out.entry(d.path.clone())
+                    .or_default()
+                    .extend(hold.iter().map(|(o, _)| o.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// A `split_explicit` node's `hold` list (D176), with each entry's pointer.
 fn split_hold(n: &Node) -> Vec<(String, String)> {
     split_list(n, "hold")
@@ -314,11 +351,26 @@ pub(crate) fn held_input_policies(
             || !split_average(n).is_empty()
             || !split_step_start(n).is_empty()
             || !leaf_freeze(n).is_empty()
+            || !tolerance_hold(n).is_empty()
     });
     if owners.pairs.is_empty() && !has_split_hold {
         return Ok(HeldInputs::default());
     }
     let defs = definitions(info);
+    // D209: a subcycle's `tolerance.hold` entries are observeds, each held
+    // by the leaves of its child, as a `freeze` entry, and read by some
+    // operator one of them advances.
+    let trial = trial_holds(root);
+    let mut trial_used: BTreeSet<String> = BTreeSet::new();
+    for n in root.preorder() {
+        if let Some((o, at)) = tolerance_hold(n).iter().find(|(o, _)| !info.is_observed(o)) {
+            return Err(refuse(
+                codes::SUBCYCLE_HOLD_INVALID,
+                at,
+                format!("tolerance.hold names {o}, which is not an observed of the model; a subcycle's tolerance.hold names observeds (spec/run-config.md §4.8, D209)"),
+            ));
+        }
+    }
     for n in root.preorder() {
         let mut policies = Vec::new();
         match &n.kind {
@@ -334,7 +386,9 @@ pub(crate) fn held_input_policies(
                         format!("freeze names {o}, which is not an observed of the model; a leaf's freeze names observeds (spec/run-config.md §4.2, D189)"),
                     ));
                 }
-                let frozen: BTreeSet<String> = freeze.iter().map(|(o, _)| o.clone()).collect();
+                let mut frozen: BTreeSet<String> = freeze.iter().map(|(o, _)| o.clone()).collect();
+                let held_trial = trial.get(&n.path).cloned().unwrap_or_default();
+                frozen.extend(held_trial.iter().cloned());
                 let mut used = BTreeSet::new();
                 for name in names {
                     let Some(op) = ops.get(name) else { continue };
@@ -343,6 +397,7 @@ pub(crate) fn held_input_policies(
                     }
                     let held = held_of(info, &defs, &owners, op, terms, &advanced, &frozen);
                     used.extend(held.intersection(&frozen).cloned());
+                    trial_used.extend(held.intersection(&held_trial).cloned());
                     policies.push((
                         name,
                         HoldPolicy {
@@ -549,6 +604,17 @@ pub(crate) fn held_input_policies(
                     out.insert(name.clone(), (policy, n.pointer.clone()));
                 }
             }
+        }
+    }
+    // D209: each `tolerance.hold` entry is read by an operator of its
+    // child's leaves (not only through another entry, which it then is not).
+    for n in root.preorder() {
+        if let Some((o, at)) = tolerance_hold(n).iter().find(|(o, _)| !trial_used.contains(o)) {
+            return Err(refuse(
+                codes::SUBCYCLE_HOLD_INVALID,
+                at,
+                format!("tolerance.hold names {o}, which no operator of the subcycle's leaves reads (spec/run-config.md §4.8, D209)"),
+            ));
         }
     }
     // A held observed must not start a state: every document builds the

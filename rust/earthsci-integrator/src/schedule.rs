@@ -7,6 +7,7 @@
 
 use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
+use crate::forcing::TrialHoldScope;
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
@@ -17,6 +18,7 @@ use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
+use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
@@ -75,8 +77,8 @@ pub enum SNode {
         limits: Option<usize>,
         /// As [`SNode::AdaptiveSubcycle`]'s.
         after: usize,
-        /// `tolerance.reltol`, with `tolerance`.
-        reltol: Option<f64>,
+        /// Its `tolerance`, when it has one.
+        tolerance: Option<GroupTolerance>,
     },
     /// `every` (spec/run-config.md §4.9): the child fires on the
     /// invocation that contains some `phase + k·period`, over the time since
@@ -122,6 +124,18 @@ pub struct GroupRun {
     /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
     /// with an integrand): such a subcycle's groups run one after another.
     pub writes: Option<Vec<usize>>,
+}
+
+/// A grouped subcycle's `tolerance` (spec/methods.md §18.3, D196).
+#[derive(Debug, Clone)]
+pub struct GroupTolerance {
+    pub reltol: f64,
+    /// The observeds `tolerance.hold` names, which every trial holds at
+    /// their first values in it (D209).
+    pub hold: Arc<[String]>,
+    /// The order `k` of the step-doubling controller: the lowest `order`
+    /// of the child's leaves' methods (D210).
+    pub order: u32,
 }
 
 /// The state elements a sequence snapshots and the parameter slots that read them.
@@ -998,6 +1012,20 @@ impl<T: Scalar> Schedule<T> {
                     }
                 };
                 let reltol = num("reltol", 1e-3)?;
+                let hold: Vec<String> = match tol.get("hold") {
+                    None => Vec::new(),
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(String::from).ok_or_else(|| {
+                                Error::Config(format!("subcycle {id}: tolerance.hold entry {v}"))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(v) => {
+                        return Err(Error::Config(format!("subcycle {id}: tolerance.hold {v}")))
+                    }
+                };
                 let abstol: Vec<f64> = match tol.get("abstol") {
                     Some(serde_json::Value::Object(m)) => pb
                         .variables
@@ -1006,7 +1034,7 @@ impl<T: Scalar> Schedule<T> {
                         .collect(),
                     _ => vec![num("abstol", 1e-6)?; pb.n],
                 };
-                (Some(reltol), abstol)
+                (Some((reltol, hold)), abstol)
             }
             None => (None, Vec::new()),
         };
@@ -1056,13 +1084,26 @@ impl<T: Scalar> Schedule<T> {
             )?,
             None => 0,
         };
+        // D210: the controller's order is the lowest of the child's leaves'
+        // methods' (every group's child holds the same leaves).
+        let tolerance = reltol.map(|(reltol, hold)| GroupTolerance {
+            reltol,
+            hold: Arc::from(hold),
+            order: groups[0]
+                .leaves
+                .iter()
+                .map(|&k| self.leaves[k].method.order())
+                .min()
+                .unwrap_or(1)
+                .max(1),
+        });
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
             sets: Arc::from(sets),
             groups,
             limits,
             after,
-            reltol,
+            tolerance,
         })
     }
 
@@ -3149,11 +3190,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
     /// doubling, each pair of half substeps compared with one whole one on
-    /// the group's error elements, sized by an I controller of order 1
-    /// (γ 0.9, qmin 0.2, qmax 10) and capped by the limits at the group.
-    /// A discarded run leaves no record on the tape and the persistent
-    /// state of the group's leaves as it found it. Returns the number of
-    /// substeps, two per accepted pair.
+    /// the group's error elements, sized by an I controller of the child's
+    /// order (D210; γ 0.9, qmin 0.2, qmax 10) from a first pair estimated
+    /// from the child's leaves (D211), and capped by the limits at the
+    /// group. Each trial holds the observeds `tolerance.hold` names at
+    /// their first values in it (D209). A discarded run leaves no record on
+    /// the tape and the persistent state of the group's leaves as it found
+    /// it. Returns the number of substeps, two per accepted pair.
     #[allow(clippy::too_many_arguments)]
     fn group_doubling(
         &mut self,
@@ -3161,7 +3204,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         after: usize,
         spec: Option<&LimitSpec>,
         g: usize,
-        reltol: f64,
+        tol: &GroupTolerance,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -3169,8 +3212,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         const GAMMA: f64 = 0.9;
         const QMIN: f64 = 0.2;
         const QMAX: f64 = 10.0;
+        let reltol = tol.reltol;
+        let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let (mut a, mut n) = (t0, 0usize);
-        let mut proposal = f64::INFINITY;
+        let mut proposal = f64::NAN;
         while a != t1 {
             let r0 = self.tape_out.len();
             let history = self.lead(&gr.child, after, u, a)?;
@@ -3194,6 +3239,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.occ = occ.clone();
                 this.p = params.clone();
             };
+            // D211: the first pair's size is estimated from the child's
+            // leaves at the state the leading nodes leave.
+            if proposal.is_nan() {
+                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
+            }
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
             loop {
@@ -3211,6 +3261,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     )));
                 }
                 let mark = self.tape_out.len();
+                // D209: the trial's held observeds, from its first step on.
+                let trial = (!tol.hold.is_empty()).then(|| TrialHoldScope::enter(tol.hold.clone()));
                 // One substep over [a, b], compared with and then discarded.
                 let mut y1 = y.clone();
                 self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
@@ -3224,6 +3276,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
+                drop(trial);
                 let mut sum = 0.0;
                 for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
                     let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
@@ -3239,7 +3292,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let q = if e == 0.0 {
                     1.0 / QMAX
                 } else {
-                    (e.sqrt() / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
+                    (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
                 if e <= 1.0 {
                     u.copy_from_slice(&y2);
@@ -3262,6 +3315,60 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         Ok(n)
     }
 
+    /// The size of a group's first step-doubling pair (spec/methods.md
+    /// §18.3, D211): the first step of spec/methods.md §9 over the group's
+    /// error elements, with the subcycle's tolerances and the child's
+    /// order, its right-hand side the sum of the child's leaves' at the
+    /// model state `u` with only the error elements changed, each leaf's
+    /// held inputs and frozen operators taken at `u` and its bound
+    /// parameters for a node of Δ `hmax`, the first pair's largest size.
+    fn first_pair(
+        &mut self,
+        gr: &GroupRun,
+        u: &[T],
+        a: f64,
+        hmax: f64,
+        reltol: f64,
+        order: u32,
+    ) -> f64 {
+        let sched = self.sched;
+        let p = self.p.clone();
+        let evals: Vec<_> = gr
+            .leaves
+            .iter()
+            .map(|&k| sched.leaves[k].estimate_rhs(u, &p, a, hmax, self.macro_dt))
+            .collect();
+        let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
+        let tol = Tolerances {
+            abstol: gr.abstol.clone(),
+            reltol,
+        };
+        let inp = InitDtInput {
+            u0: &u0,
+            t0: a,
+            dtmin: 0.0,
+            dtmax: hmax,
+            tol: &tol,
+            order,
+        };
+        let mut um = u.to_vec();
+        let mut fm = vec![T::zero(); u.len()];
+        let (h, nf) = initial_dt(&inp, &mut |out: &mut [T], x: &[T], t: f64| {
+            for (&j, &v) in gr.err.iter().zip(x) {
+                um[j] = v;
+            }
+            fm.fill(T::zero());
+            for e in &evals {
+                e.add_rhs(&mut fm, &um, t);
+            }
+            for (o, &j) in out.iter_mut().zip(&gr.err) {
+                *o = fm[j];
+            }
+        });
+        self.rhs_calls += (nf * evals.len()) as u64;
+        h
+    }
+
     /// Group `g` of a grouped subcycle from `t0` to `t1`, at the group's
     /// cells (spec/methods.md §18.5). Returns its number of substeps.
     #[allow(clippy::too_many_arguments)]
@@ -3272,7 +3379,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         sets: &Arc<[String]>,
         after: usize,
         limits: &Option<usize>,
-        reltol: Option<f64>,
+        tolerance: Option<&GroupTolerance>,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -3280,8 +3387,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let sched = self.sched;
         let spec = limits.map(|k| &sched.limits[k]);
         let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
-        match (reltol, spec) {
-            (Some(rt), _) => self.group_doubling(gr, after, spec, g, rt, u, t0, t1),
+        match (tolerance, spec) {
+            (Some(tol), _) => self.group_doubling(gr, after, spec, g, tol, u, t0, t1),
             (None, Some(spec)) => self.group_limited(gr, after, spec, g, u, t0, t1),
             (None, None) => unreachable!("checked by the caller"),
         }
@@ -3304,7 +3411,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         sets: &Arc<[String]>,
         after: usize,
         limits: &Option<usize>,
-        reltol: Option<f64>,
+        tolerance: Option<&GroupTolerance>,
         threads: usize,
         u: &mut [T],
         t0: f64,
@@ -3357,7 +3464,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 t_start,
                 min_map_time,
             };
-            let n = ex.run_group(&groups[g], g, sets, after, limits, reltol, &mut uu, t0, t1);
+            let n = ex.run_group(&groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1);
             let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
             *slots[g].lock().expect("group slot") = Some(Done {
                 n,
@@ -3935,7 +4042,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 groups,
                 limits,
                 after,
-                reltol,
+                tolerance,
             } => {
                 let path = self.path(id);
                 if self.replay.is_some() {
@@ -3943,7 +4050,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         "replay: subcycle {path} has group or tolerance, whose replay is not implemented (unsupported_subcycle_adjoint)"
                     )));
                 }
-                if reltol.is_none() && limits.is_none() {
+                if tolerance.is_none() && limits.is_none() {
                     return Err(Error::Config(format!(
                         "subcycle {id}: neither limits nor tolerance"
                     )));
@@ -3958,12 +4065,31 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some())
                 {
-                    self.groups_parallel(groups, sets, *after, limits, *reltol, threads, u, t0, t1)?
+                    self.groups_parallel(
+                        groups,
+                        sets,
+                        *after,
+                        limits,
+                        tolerance.as_ref(),
+                        threads,
+                        u,
+                        t0,
+                        t1,
+                    )?
                 } else {
                     let mut counts = Vec::with_capacity(groups.len());
                     for (g, gr) in groups.iter().enumerate() {
-                        counts
-                            .push(self.run_group(gr, g, sets, *after, limits, *reltol, u, t0, t1)?);
+                        counts.push(self.run_group(
+                            gr,
+                            g,
+                            sets,
+                            *after,
+                            limits,
+                            tolerance.as_ref(),
+                            u,
+                            t0,
+                            t1,
+                        )?);
                     }
                     counts
                 };

@@ -168,7 +168,9 @@ spec/methods.md §18, D196): per group, its child restricted to the group,
 its limits at the group, the error elements (the group's elements of the
 states its leaves write) and its leaves' controllers, which are the group's
 own; `after`, `resolution` as an adaptive subcycle's; `tol` the
-`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`.
+`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
+trial-held observeds (D209) and `order` the child's order, the least of its
+leaves' methods' (D210).
 """
 mutable struct GroupedSubcycleNode <: Node
     id::String
@@ -178,6 +180,8 @@ mutable struct GroupedSubcycleNode <: Node
     resolution::Any
     after::Int
     tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    hold::Vector{String}
+    order::Int
     errdofs::Vector{Vector{Int}}
     controllers::Vector{Dict{String, ControllerState}}
     cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
@@ -231,7 +235,9 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
             throw(ConfigError("subcycle $id: a leaf of its child writes outside group $γ; group runs on a plan's operators (D196)"))
         push!(errdofs, d)
     end
-    tol = nothing
+    tol, hold = nothing, String[]
+    leaves = [c for c in allnodes(kids[1]) if c isa LeafNode]
+    order = isempty(leaves) ? 1 : max(1, minimum(l -> l.tab.order, leaves))
     if haskey(spec, "tolerance")
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
@@ -244,8 +250,9 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
         tol = (reltol, abstol)
+        hold = String.(get(t, "hold", Any[]))
     end
-    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, errdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, hold, order, errdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
 end
 
 # ---------------------------------------------------------------------------
@@ -425,6 +432,54 @@ scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
 removed; their changes to persistent state and run statistics are discarded.
 """
+"""
+    _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
+
+The size of a group's first step-doubling pair (spec/methods.md §18.3,
+D211): the first step of spec/methods.md §9 over the error elements
+`tol.dofs`, with the subcycle's tolerances and the child's `order`, its
+right-hand side the sum of the child's leaves' at the model state with
+only the error elements changed, each leaf's other states, held inputs and
+frozen operators taken at `u` and its parameters bound for a node of Δ
+`hmax`, the first pair's largest size.
+"""
+function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
+    leaves = [l for l in allnodes(child) if l isa LeafNode]
+    return with_held_inputs() do
+        evals = map(leaves) do leaf
+            nb = filter(b -> b.second !== :leaf, leaf.bindings)
+            lb = filter(b -> b.second === :leaf, leaf.bindings)
+            pl = apply_bindings(apply_bindings(p, nb, 0.0, hmax, ctx.Δmacro), lb, hmax, 0.0, 0.0)
+            bound = with_background(leaf, u)
+            S = leaf.state
+            x = S === nothing ? copy(u) : u[S.dofs]
+            with_step_start(a) do
+                freeze!(bound.ops, x, pl, a, hmax)
+            end
+            (bound, S, pl)
+        end
+        function f!(out, x, t)
+            fill!(out, 0.0)
+            with_step_start(a) do
+                for (bound, S, pl) in evals
+                    xs = S === nothing ? x : x[S.dofs]
+                    fl = zeros(length(xs))
+                    eval_rhs!(fl, bound.ops, xs, pl, t)
+                    if S === nothing
+                        out .+= fl
+                    else
+                        out[S.dofs] .+= fl
+                    end
+                end
+            end
+            return out
+        end
+        h, nf = initial_step(f!, collect(Float64, u), a, order, tol, 0.0, hmax)
+        run.nf += nf * length(evals)
+        h
+    end
+end
+
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
@@ -432,13 +487,17 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     ctrls = node.controllers[γ]
     frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     a, n, hhat = ta, 0, NaN
+    expo = 1 / (node.order + 1)        # D210
     while a != tb
         n0 = length(tape.records)
         y, history = _lead(run, ctx, node, child, u, a)
         nlead = length(tape.records)
         p = _params(run, ctx.mode)
         Lv = first(limit_value(prob, L, y, p, a))
-        h = isnan(hhat) ? min(Lv, tb - a) : min(hhat, Lv, tb - a)
+        # D211: the first pair's size is estimated from the child's leaves
+        # at the state the leading nodes leave.
+        isnan(hhat) && (hhat = _first_pair(run, ctx, child, y, p, a, min(Lv, tb - a), tol, node.order))
+        h = min(hhat, Lv, tb - a)
         saved = Dict(k => copy(v) for (k, v) in ctrls)
         held = [copy(f.held) for f in frozen]
         occ, pcur = copy(ctx.occ), _pcopy(run)
@@ -464,20 +523,24 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
                 throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
             # y₁, one substep over [a, b], off the tape.
-            scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-            y1 = _rest(run, scratch, node, child, history, y, a, b)
-            restore_trial!()
-            # y₂, two substeps over [a, m] and [m, b], on the tape.
-            ym = _rest(run, ctx, node, child, history, y, a, m)
-            nm = length(tape.records)
-            ym, hist2 = _lead(run, ctx, node, child, ym, m)
-            nlead2 = length(tape.records)
-            y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
+            # D209: the trial's held observeds, from its first step on.
+            y1, y2, nm, nlead2 = with_trial_holds(node.hold) do
+                scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
+                y1 = _rest(run, scratch, node, child, history, y, a, b)
+                restore_trial!()
+                # y₂, two substeps over [a, m] and [m, b], on the tape.
+                ym = _rest(run, ctx, node, child, history, y, a, m)
+                nm = length(tape.records)
+                ym, hist2 = _lead(run, ctx, node, child, ym, m)
+                nlead2 = length(tape.records)
+                y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
+                y1, y2, nm, nlead2
+            end
             E = error_norm(y2 .- y1, y, y2, tol)
             if isfinite(E) && E <= 1
                 _solve_dt!(tape, n0, nlead, b - a)
                 _solve_dt!(tape, nm, nlead2, b - m)
-                q = E == 0 ? 1 / _GROUP_QMAX : clamp(sqrt(E) / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                q = E == 0 ? 1 / _GROUP_QMAX : clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
                 hhat = (b - a) / q
                 u, a, n = y2, b, n + 2
                 break
@@ -491,7 +554,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             resize!(run.pending_outputs, outputs)
             rejected_end = b
             if isfinite(E)
-                q = clamp(sqrt(E) / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                q = clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
                 hhat = (b - a) / q
             else
                 hhat = (b - a) * _GROUP_QMIN
