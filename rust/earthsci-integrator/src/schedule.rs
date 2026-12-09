@@ -3962,7 +3962,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     let mut counts = Vec::with_capacity(groups.len());
                     for (g, gr) in groups.iter().enumerate() {
-                        counts.push(self.run_group(gr, g, sets, *after, limits, *reltol, u, t0, t1)?);
+                        counts
+                            .push(self.run_group(gr, g, sets, *after, limits, *reltol, u, t0, t1)?);
                     }
                     counts
                 };

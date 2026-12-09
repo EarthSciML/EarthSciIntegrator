@@ -411,8 +411,11 @@ fn groups_on_threads_match_one_thread() {
             .join(format!("{case}.run.json"));
         let (one, _) = run_threads(&rc, &scratch(&["threads", case, "1"]), 1);
         for threads in [2, 3] {
-            let (many, _) =
-                run_threads(&rc, &scratch(&["threads", case, &threads.to_string()]), threads);
+            let (many, _) = run_threads(
+                &rc,
+                &scratch(&["threads", case, &threads.to_string()]),
+                threads,
+            );
             assert_eq!(one.outputs.len(), many.outputs.len(), "{case}");
             for ((ta, ua), (tb, ub)) in one.outputs.iter().zip(&many.outputs) {
                 assert_eq!(ta.to_bits(), tb.to_bits(), "{case}");
@@ -429,4 +432,3 @@ fn groups_on_threads_match_one_thread() {
         }
     }
 }
-
