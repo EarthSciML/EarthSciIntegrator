@@ -94,7 +94,7 @@ pub enum ImplicitForm {
     },
     Theta {
         theta: f64,
-        /// `implicit_solve: "linearized"` (D198): one linearly implicit
+        /// `implicit_solve: "linearized"` (D199): one linearly implicit
         /// step, `(I − hθJ(u_n, t_n)) Δ = h f(u_n, t_n)`.
         linearized: bool,
     },
@@ -105,6 +105,11 @@ pub enum ImplicitForm {
         has_explicit: bool,
     },
 }
+
+/// The relative difference in step size within which a linearized θ-step
+/// of a reuse group takes the factorization an earlier step of the group
+/// made (D199): rounding in the substeps' end times, not a different step.
+pub const REUSE_H_RTOL: f64 = 1e-9;
 
 /// How a Newton solve decides it has converged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,11 +596,17 @@ impl Implicit {
                     }
                     return ImplicitOutcome::Done(None);
                 }
-                // D198: a linearized θ-step may reuse the factorization an
+                // D199: a linearized θ-step may reuse the factorization an
                 // earlier step of the same reuse group made with the same h.
+                // The substeps of a stage have one nominal size, but each is
+                // formed as the difference of its end times, so their sizes
+                // differ in the last bits: the same h is a relative
+                // difference of at most REUSE_H_RTOL.
                 let kept = match (w.reuse, w.factored) {
                     (Some(g), Some((fg, hb, s)))
-                        if *linearized && fg == g && hb == h.to_bits() =>
+                        if *linearized
+                            && fg == g
+                            && (h - f64::from_bits(hb)).abs() <= REUSE_H_RTOL * h.abs() =>
                     {
                         Some(s)
                     }
@@ -614,7 +625,7 @@ impl Implicit {
                     }
                 };
                 if *linearized {
-                    // (σI − J(u_n)) Δ = f(u_n)/θ, σ = 1/(hθ) (D198): the
+                    // (σI − J(u_n)) Δ = f(u_n)/θ, σ = 1/(hθ) (D199): the
                     // θ-step's equation Δ = h((1 − θ) f(u_n) + θ f(u_n + Δ))
                     // with f(u_n + Δ) replaced by f(u_n) + J Δ, everything at
                     // t_n. One right-hand-side call, no convergence test.
@@ -897,7 +908,7 @@ pub struct ImplicitWork<T> {
     /// the adjoint's stage data and an integrand read; `true` unless the
     /// caller says otherwise. An SDIRK step always fills them.
     pub keep_stages: bool,
-    /// The caller's reuse group for a linearized θ-step (D198): `Some(g)`
+    /// The caller's reuse group for a linearized θ-step (D199): `Some(g)`
     /// lets the step reuse the factorization an earlier step of group `g`
     /// made with the same `h`, instead of forming `J` again.
     pub reuse: Option<u64>,
@@ -984,8 +995,8 @@ mod tests {
         u0: &[f64],
         h: f64,
     ) -> (Vec<f64>, usize) {
-        let m = Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), linearized, false)
-            .unwrap();
+        let m =
+            Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), linearized, false).unwrap();
         let mut w = m
             .workspace::<f64>(2, Structure::Dense, LinsolveKind::DenseLu)
             .unwrap();
@@ -1008,7 +1019,7 @@ mod tests {
 
     #[test]
     fn linearized_theta_step_is_the_converged_one_for_an_affine_f() {
-        // f(u) = A u + b, autonomous and affine: the linearized θ-step (D198)
+        // f(u) = A u + b, autonomous and affine: the linearized θ-step (D199)
         // solves the θ-step's equation exactly, with one call.
         let a = [[-3.0, 40.0], [-40.0, -1.0]];
         let b = [0.5, -2.0];
@@ -1019,7 +1030,8 @@ mod tests {
         };
         let mut jac = |_p: Part, m: &mut MatrixStorage<f64>, _u: &[f64], _t: f64| {
             // Dense storage is column-major.
-            m.data_mut().copy_from_slice(&[a[0][0], a[1][0], a[0][1], a[1][1]]);
+            m.data_mut()
+                .copy_from_slice(&[a[0][0], a[1][0], a[0][1], a[1][1]]);
         };
         let u0 = [1.0, 0.25];
         for th in [0.55, 1.0] {
@@ -1052,7 +1064,8 @@ mod tests {
             o[1] = -u[1] * u[1];
         };
         let mut jac = |_p: Part, m: &mut MatrixStorage<f64>, u: &[f64], _t: f64| {
-            m.data_mut().copy_from_slice(&[-2.0 * u[0], 0.0, 0.0, -2.0 * u[1]]);
+            m.data_mut()
+                .copy_from_slice(&[-2.0 * u[0], 0.0, 0.0, -2.0 * u[1]]);
         };
         let (u0, h, th) = ([1.0, 3.0], 0.2, 0.55);
         let (got, n) = theta_step(th, true, &mut f, &mut jac, &u0, h);
@@ -1061,6 +1074,74 @@ mod tests {
             let want = u0[i] + h * (-u0[i] * u0[i]) / (1.0 + h * th * 2.0 * u0[i]);
             assert!((got[i] - want).abs() < 1e-15, "{got:?}");
         }
+    }
+
+    /// The global error at t = 2 of the linearized θ-step with step `h` on
+    /// `f`, from `u0`, against `exact`.
+    fn run_linearized(
+        th: f64,
+        f: &mut PartRhsFn<'_, f64>,
+        jac: &mut PartJacFn<'_, f64>,
+        u0: f64,
+        exact: f64,
+        h: f64,
+    ) -> f64 {
+        let m = Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), true, false).unwrap();
+        let mut w = m
+            .workspace::<f64>(1, Structure::Dense, LinsolveKind::DenseLu)
+            .unwrap();
+        let mut u = vec![u0];
+        let n = (2.0 / h).round() as usize;
+        for i in 0..n {
+            let o = m.step(
+                &mut w,
+                f,
+                jac,
+                &u,
+                i as f64 * h,
+                h,
+                NewtonMode::Fixed,
+                false,
+                &mut norm,
+                &mut { norm },
+            );
+            assert_eq!(o, ImplicitOutcome::Done(None));
+            u.copy_from_slice(&w.unew);
+        }
+        (u[0] - exact).abs()
+    }
+
+    #[test]
+    fn linearized_theta_step_shows_its_order() {
+        // D199: the linearized θ-step declares the table's order (1) at
+        // every θ. Measured: on an autonomous nonlinear problem it is
+        // second order at θ = 1/2 (a one-stage Rosenbrock step with the
+        // exact Jacobian) and first order otherwise; with time frozen at
+        // t_n it is first order on a non-autonomous one even at θ = 1/2.
+        let observed = |th: f64, f: &mut PartRhsFn<'_, f64>, j: &mut PartJacFn<'_, f64>, u0, ex| {
+            let e1 = run_linearized(th, f, j, u0, ex, 0.02);
+            let e2 = run_linearized(th, f, j, u0, ex, 0.01);
+            (e1 / e2).log2()
+        };
+        // u' = −u³, u(0) = 1: u = 1/√(1 + 2t). (Not u' = −u², for which
+        // the step at θ = 1/2 is exact.)
+        let mut f = |_p: Part, o: &mut [f64], u: &[f64], _t: f64| o[0] = -u[0] * u[0] * u[0];
+        let mut j = |_p: Part, m: &mut MatrixStorage<f64>, u: &[f64], _t: f64| {
+            m.data_mut()[0] = -3.0 * u[0] * u[0]
+        };
+        for (th, order) in [(0.5, 2.0), (0.55, 1.0), (1.0, 1.0)] {
+            let m =
+                Implicit::from_tableau(tableau("Theta").unwrap(), Some(th), true, false).unwrap();
+            assert_eq!(m.order, 1, "theta {th}: the declared order");
+            let p = observed(th, &mut f, &mut j, 1.0, 1.0 / 5f64.sqrt());
+            assert!((p - order).abs() < 0.2, "theta {th}: observed {p}");
+        }
+        // forced_decay, non-autonomous: first order at θ = 1/2.
+        let p = observed(0.5, &mut forced, &mut forced_jac, 1.0, exact(2.0));
+        assert!(
+            (p - 1.0).abs() < 0.2,
+            "non-autonomous, theta 0.5: observed {p}"
+        );
     }
 
     #[test]

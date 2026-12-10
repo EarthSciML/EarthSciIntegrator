@@ -547,6 +547,11 @@ mod eval_profile {
         .as_ref()
     }
 
+    /// Whether `ESI_PROFILE` is set.
+    pub(super) fn enabled() -> bool {
+        table().is_some()
+    }
+
     pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let Some(t) = table() else { return f() };
         let start = Instant::now();
@@ -1076,6 +1081,10 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        if !eval_profile::enabled() {
+            return self.eval_with_scope_inner(u, p, t, at_cells, g);
+        }
+        // The label is formed only when the profile is on.
         let label = if at_cells && cell_scope().is_some() {
             format!("{}@cells", self.label)
         } else {

@@ -50,7 +50,16 @@
 //! DOFs, and stops at the first one that fails; the driver then replays
 //! the call's steps on the host ([`run_host`], the same kernel) from the
 //! state the call started from, which gives the host path's error (or its
-//! result, if the host disagrees and succeeds).
+//! result, if the host disagrees and succeeds). Every replay is reported
+//! on stderr, a warning line per replayed call and their number at the
+//! run's end, and counted by [`host_replays`].
+//!
+//! # Environment
+//!
+//! `ESI_XLA_STEP_KMAX` (default 4096) is the most steps one call of the
+//! program takes: it sets how the run's steps are batched into calls,
+//! which costs device memory for the per-step inputs, and not what they
+//! compute (D202).
 //!
 //! # Milestone M2: `split_explicit` and plan maps
 //!
@@ -64,7 +73,7 @@
 //! leaf's step and the averaged inputs' sums (D178) are formed; then the
 //! scalar operators, the slow-only update and, after the last stage, the
 //! `finish_last` increment (D183). A fast leaf takes a forward step, or a
-//! linearized θ-step (D198) whose block system is assembled into the
+//! linearized θ-step (D199) whose block system is assembled into the
 //! leaf's certified [`BlockReduction`] slots from its Jacobian document and
 //! row-equilibrated, factored and solved in XLA in the reduction's own
 //! elimination order, with the host's acceptance tests. A step whose final
@@ -466,7 +475,7 @@ fn check_split(spec: &RunSpec<f64>, idx: usize) -> Result<(), Error> {
         ),
         (
             sp.stage_jacobian,
-            "a per-stage Jacobian (D198, jacobian \"stage\")",
+            "a per-stage Jacobian (D199, jacobian \"stage\")",
         ),
     ];
     if let Some((_, what)) = node.iter().find(|c| c.0) {
@@ -2087,6 +2096,7 @@ mod lowered {
         // With the profile on and one step per call, the time per kind of
         // step.
         let mut by_kind: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+        let mut replays = 0usize;
         for (s, _) in plan.samples.iter().zip(&need).filter(|x| *x.1) {
             while done < s.after {
                 let end = (done + prog.kmax()).min(s.after);
@@ -2109,11 +2119,17 @@ mod lowered {
                 }
                 if let Some(f) = fault {
                     // Replay the call on the host from where it started: the
-                    // host path's error, or its result.
+                    // host path's error, or its result. Said on stderr
+                    // whether or not the profile is on: the run's result is
+                    // the host's for these steps, and the replay costs.
                     HOST_REPLAYS.with(|c| c.set(c.get() + 1));
-                    if profile {
-                        eprintln!("xla_step: fault at step {} of a call of {}", f, steps.len());
-                    }
+                    replays += 1;
+                    eprintln!(
+                        "xla_step: warning: a device fault at step {} of a call of {} steps from t = {}; replaying the call on the host",
+                        f,
+                        steps.len(),
+                        steps[0].t
+                    );
                     let mut v = prog.download(&buf).map_err(Error::Run)?;
                     run_host(spec, &plan, steps, &mut v, p)?;
                     buf = prog.upload(&v).map_err(Error::Run)?;
@@ -2135,7 +2151,7 @@ mod lowered {
         }
         if profile {
             eprintln!(
-                "xla_step: {calls} calls, integration {:.3} s",
+                "xla_step: {calls} calls, {replays} replayed on the host, integration {:.3} s",
                 run_start.elapsed().as_secs_f64()
             );
             for (kind, (n, secs)) in &by_kind {
@@ -2144,6 +2160,8 @@ mod lowered {
                     1e3 * secs / *n as f64
                 );
             }
+        } else if replays > 0 {
+            eprintln!("xla_step: {replays} of {calls} calls replayed on the host");
         }
         outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         if !stream_only && outputs.len() != spec.output_times.len() + 1 {

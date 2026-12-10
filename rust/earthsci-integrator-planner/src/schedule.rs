@@ -830,7 +830,7 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             format!("substeps = {ns}; it must be even, so that the second stage's ns/2 substeps span Δ/2"),
         ));
     }
-    // D198: a linearized θ-step needs the implicit vertical, and a
+    // D199: a linearized θ-step needs the implicit vertical, and a
     // stage Jacobian a linearized θ-step.
     let fb = body.get("fast_alg").and_then(|f| f.get("forward_backward"));
     let opt = |k: &str| fb.and_then(|f| f.get(k)).and_then(Value::as_str);
@@ -2214,7 +2214,7 @@ pub fn write(
                         .unwrap_or(json!("converged")),
                 );
             }
-            // D166, D198: a BackwardEuler or Theta leaf solved as one
+            // D166, D199: a BackwardEuler or Theta leaf solved as one
             // linearly implicit step says so.
             if s.alg == "BackwardEuler" || s.alg == "Theta" {
                 if let Some(x) = given("implicit_solve") {
@@ -2381,7 +2381,7 @@ pub fn write(
                 "vertical": fb.get("vertical").cloned().unwrap_or(json!("implicit")),
                 "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
             });
-            // D198: written only when given, so no existing golden changes.
+            // D199: written only when given, so no existing golden changes.
             for k in ["implicit_solve", "jacobian"] {
                 if let Some(x) = fb.get(k) {
                     fbr[k] = x.clone();

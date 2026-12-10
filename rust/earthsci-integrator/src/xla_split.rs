@@ -1131,7 +1131,7 @@ impl Loop<'_> {
 
     /// One linearized θ-step of a fast leaf from its values `un`, `fx` its
     /// tendency there (`f(u_n)` plus the slow tendency) over its DOFs
-    /// (`earthsci_integrator_solvers::implicit`, D198): `(σI − J(u_n)) Δ =
+    /// (`earthsci_integrator_solvers::implicit`, D199): `(σI − J(u_n)) Δ =
     /// f(u_n)/θ`, `σ = 1/(hθ)`, in the leaf's block reduction. Returns the
     /// new values and whether the host would not have accepted the solve as
     /// it is.
