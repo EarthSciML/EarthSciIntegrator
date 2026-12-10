@@ -1218,8 +1218,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
-    # D166: a BackwardEuler leaf solved as one linearly implicit step says so.
-    alg == "BackwardEuler" && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
+    # D166, D199: a BackwardEuler or Theta leaf solved as one linearly implicit step says so.
+    alg in ("BackwardEuler", "Theta") && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[
@@ -1531,7 +1531,12 @@ function resolve_split(ctx, n::SNode)
         haskey(body, part) && (out[part] = first.(split_refs(n, part)))
     end
     fb = split_fast_algorithm(body)
-    out["fast_alg"] = Dict("forward_backward" => Dict("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1)))
+    fbr = Dict{String, Any}("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1))
+    # D199: written only when given, so no existing golden changes.
+    for k in ("implicit_solve", "jacobian")
+        haskey(fb, k) && (fbr[k] = fb[k])
+    end
+    out["fast_alg"] = Dict("forward_backward" => fbr)
     if haskey(body, "frozen")
         out["frozen"] = Any[
             f isa AbstractString ? f : _frozen_entry(ctx.model, f, nptr(n, "split_explicit", "frozen", i - 1))

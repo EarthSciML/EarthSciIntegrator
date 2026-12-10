@@ -125,9 +125,13 @@ pub struct SplitSpec<T: Scalar> {
     pub implicit_after: Vec<ImplicitAfterSpec<T>>,
     /// `ns`, even.
     pub substeps: usize,
-    /// D198: the linearized θ-steps form and factor their Jacobian once per
+    /// D199: the linearized θ-steps form and factor their Jacobian once per
     /// stage, at the stage's first substep, and reuse it in its others.
     pub stage_jacobian: bool,
+    /// The next unused reuse group of this node's linearized θ-steps
+    /// (D199): each stage takes one group per fast operator, so no stage
+    /// reuses a factorization another stage of this node made.
+    pub next_group: std::sync::atomic::AtomicU64,
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D176).
     pub holds_any: bool,
@@ -656,11 +660,13 @@ impl<T: Scalar> SplitSpec<T> {
                         op.lag(y, &p, ta, s == 0);
                     }
                 }
-                // D198: one reuse group per stage and fast operator.
+                // D199: one reuse group per stage and fast operator.
                 let group = self.stage_jacobian.then(|| {
-                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     if s == 0 {
-                        let g = NEXT.fetch_add(self.fast.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        let g = self.next_group.fetch_add(
+                            self.fast.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         stage_group.set(g);
                     }
                     stage_group.get()

@@ -87,6 +87,52 @@ impl<T: Scalar> Operator<T> for Lin {
     }
 }
 
+/// A [`Lin`] that counts its Jacobian evaluations.
+struct CountJac {
+    lin: Lin,
+    jacs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T: Scalar> Operator<T> for CountJac {
+    fn name(&self) -> &str {
+        Operator::<T>::name(&self.lin)
+    }
+    fn structure(&self) -> Structure {
+        Operator::<T>::structure(&self.lin)
+    }
+    fn depends_on_t(&self) -> bool {
+        Operator::<T>::depends_on_t(&self.lin)
+    }
+    fn linear_in_u(&self) -> bool {
+        Operator::<T>::linear_in_u(&self.lin)
+    }
+    fn writes(&self) -> Vec<usize> {
+        Operator::<T>::writes(&self.lin)
+    }
+    fn reads(&self) -> Option<Vec<usize>> {
+        Operator::<T>::reads(&self.lin)
+    }
+    fn provides(&self, call: Call) -> bool {
+        Operator::<T>::provides(&self.lin, call)
+    }
+    fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        self.lin.rhs(out, u, p, t)
+    }
+    fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]) {
+        self.lin.jvp_u(out, u, p, t, v)
+    }
+    fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lin.vjp_u(out, u, p, t, w)
+    }
+    fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lin.vjp_p(out, u, p, t, w)
+    }
+    fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
+        self.jacs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lin.jac(out, u, p, t)
+    }
+}
+
 /// The slice: `nx` periodic columns of `nz` layers, lids at both ends.
 #[derive(Clone, Copy)]
 struct Slice {
@@ -526,7 +572,7 @@ fn matches_the_hand_written_scheme() {
     }
 }
 
-/// D198: with `implicit_solve: "linearized"` each vertically implicit
+/// D199: with `implicit_solve: "linearized"` each vertically implicit
 /// θ-step is one linear solve. The slice's operators are linear and
 /// autonomous, so it is the converged θ-step, and the hand-written scheme,
 /// to rounding, with one right-hand-side call per θ-step instead of a Newton
@@ -536,17 +582,35 @@ fn matches_the_hand_written_scheme() {
 fn linearized_theta_steps_match_the_hand_written_scheme_in_fewer_calls() {
     let y0 = SL.smooth();
     let (dt, ns, steps) = (0.2, 6, 5);
-    let calls = |v: serde_json::Value| {
+    // The run's end state, its right-hand-side calls and the number of
+    // times the θ-stepped operator's Jacobian was formed.
+    let counted = |v: serde_json::Value| {
         let r = rc(v, dt);
-        let s = RunSpec::<f64>::with_problem(SL.problem(y0.clone()), &r, (0.0, dt * steps as f64), None)
+        let jacs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut problem = SL.problem(y0.clone());
+        let v_at = problem
+            .operators
+            .iter()
+            .position(|o| o.name() == "acoustic_v")
             .unwrap();
+        problem.operators[v_at] = Arc::new(CountJac {
+            lin: SL.acoustic_v(),
+            jacs: jacs.clone(),
+        });
+        let s = RunSpec::<f64>::with_problem(problem, &r, (0.0, dt * steps as f64), None).unwrap();
         let fwd = s.forward(&y0, &[]).unwrap();
-        (fwd.outputs.last().unwrap().1.clone(), fwd.rhs_calls)
+        let nj = jacs.load(std::sync::atomic::Ordering::Relaxed);
+        (fwd.outputs.last().unwrap().1.clone(), fwd.rhs_calls, nj)
+    };
+    let calls = |v: serde_json::Value| {
+        let (y, n, _) = counted(v);
+        (y, n)
     };
     for frozen in [false, true] {
         let conv = node(ns, "implicit", 0.1, frozen);
         let mut lin = conv.clone();
-        lin["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+        lin["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+            json!("linearized");
         let (got, n_lin) = calls(lin);
         let (conv_y, n_conv) = calls(conv);
         let mut want = y0.clone();
@@ -564,12 +628,30 @@ fn linearized_theta_steps_match_the_hand_written_scheme_in_fewer_calls() {
         // jacobian "stage": the slice's Jacobian is constant, so reusing the
         // stage's first factorization changes nothing but the work.
         let mut stage = node(ns, "implicit", 0.1, frozen);
-        stage["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+        stage["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+            json!("linearized");
         stage["split_explicit"]["fast_alg"]["forward_backward"]["jacobian"] = json!("stage");
-        let (st, n_st) = calls(stage);
+        let (st, n_st, j_st) = counted(stage);
         let es = max_rel(&st, &want);
         eprintln!("frozen {frozen}: stage Jacobian against hand {es:e}");
-        assert!(es < 1e-12 && n_st == n_lin, "frozen {frozen}: {es:e} {n_st}");
+        assert!(
+            es < 1e-12 && n_st == n_lin,
+            "frozen {frozen}: {es:e} {n_st}"
+        );
+        // The work it saves: acoustic_v's Jacobian is formed (and the
+        // θ-step's matrix factored) once per θ-step with "substep", once
+        // per stage with "stage". A path that factored at every substep
+        // would fail here though its result and call count would not move.
+        let lin = {
+            let mut v = node(ns, "implicit", 0.1, frozen);
+            v["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+                json!("linearized");
+            v
+        };
+        let (_, _, j_lin) = counted(lin);
+        eprintln!("frozen {frozen}: Jacobians {j_lin} per substep, {j_st} per stage");
+        assert_eq!(j_lin, steps * substeps as usize, "frozen {frozen}");
+        assert_eq!(j_st, steps * 3, "frozen {frozen}");
     }
     // jacobian "stage" needs the linearized step.
     let mut bad = node(ns, "implicit", 0.1, false);

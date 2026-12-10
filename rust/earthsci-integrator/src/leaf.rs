@@ -546,7 +546,7 @@ pub struct LeafCall<'a> {
     /// The index of the macro step the invocation is in (re-sharding,
     /// spec/partitioning.md §6.2).
     pub macro_step: usize,
-    /// A linearized θ-step's reuse group (D198): a step may reuse the
+    /// A linearized θ-step's reuse group (D199): a step may reuse the
     /// factorization an earlier step of the same group made with the same
     /// step size. `None` factors at every step.
     pub reuse_factor: Option<u64>,
