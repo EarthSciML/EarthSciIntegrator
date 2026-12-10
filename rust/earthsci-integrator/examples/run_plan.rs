@@ -106,4 +106,8 @@ fn main() {
         }
     }
     println!("load {tl:.2} s, total {:.2} s", t0.elapsed().as_secs_f64());
+    let (na, ni, nj) = earthsci_integrator::algebraic::newton_stats();
+    if na > 0 {
+        println!("newton: {na} attempts, {ni} iterations, {nj} Jacobians");
+    }
 }

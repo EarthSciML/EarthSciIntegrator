@@ -567,6 +567,9 @@ pub struct SolveMethod {
     /// `newton.inexact`: a Newton–Krylov step with Eisenstat–Walker forcing
     /// (D126).
     pub inexact: bool,
+    /// `newton.chord` (D220): the Jacobian of the last iteration that
+    /// formed one, while the iteration contracts.
+    pub chord: bool,
     /// `linsolve` `gmres` (D136).
     pub gmres: Option<GmresOpts>,
     /// `step_scope` `block` (D172): each block of the linsolve takes its own
@@ -982,6 +985,7 @@ impl SolveMethod {
             maxiter: m.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
+            chord: m["newton"]["chord"].as_bool().unwrap_or(false),
             gmres: GmresOpts::parse(m.get("linsolve"))?,
             scale: m
                 .get("scale")
@@ -1014,6 +1018,7 @@ impl SolveMethod {
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
             inexact: mm["newton"]["inexact"].as_bool().unwrap_or(false),
+            chord: mm["newton"]["chord"].as_bool().unwrap_or(false),
             relax: None,
             accept: false,
             ..self.clone()
@@ -1036,12 +1041,31 @@ impl SolveMethod {
             recover: vec![],
             scale: BTreeMap::new(),
             inexact: false,
+            chord: false,
             gmres: None,
             per_block: false,
             relax: None,
             accept: false,
         }
     }
+}
+
+/// The process's counts of `newton` and `picard` work (D220): attempts,
+/// iterations, and the Jacobians they formed.
+static NEWTON_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// [`NEWTON_STATS`]: (attempts, iterations, Jacobians formed).
+pub fn newton_stats() -> (u64, u64, u64) {
+    let l = |k: usize| NEWTON_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
+}
+
+fn count(k: usize) {
+    NEWTON_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The outcome of a solve.
@@ -1479,6 +1503,10 @@ fn rel_met(o: &[f64], prev: &[f64], tol: f64, norm: Option<(usize, usize)>) -> b
 /// the change is measured from the previous iterate, so the starting
 /// iterate cannot meet it.
 #[allow(clippy::too_many_arguments)]
+/// The least contraction of `‖R‖∞` per iteration for which `newton.chord`
+/// keeps its Jacobian (D220).
+const CHORD_RATE: f64 = 0.5;
+
 fn attempt<T: Scalar>(
     r: &Residual<'_, T>,
     fz: Option<&dyn FrozenEval>,
@@ -1555,6 +1583,14 @@ fn attempt<T: Scalar>(
     };
     let mut delta = vec![m.dt0; ng];
     let mut ew: Option<(f64, f64)> = None;
+    // D220: under `newton.chord`, the Jacobian (scaled) the last formed,
+    // and whether the next iteration forms a new one.
+    let chord = m.chord && m.kind == MethodKind::Newton;
+    let mut kept: Option<Entries> = None;
+    let mut fresh = true;
+    if m.kind != MethodKind::Ptc {
+        count(0);
+    }
     // underrelax_frozen (D139): the relaxed frozen observeds Ō_{k−1}.
     let mut obar: Option<Vec<Vec<f64>>> = None;
     for k in 1..=m.maxiter {
@@ -1594,10 +1630,22 @@ fn attempt<T: Scalar>(
                 jb
             }
             (MethodKind::Picard, Some(f)) => f.jacobian(&r.state_f64(&z), p, r.t).map_err(fail)?,
+            _ if chord && !fresh => kept.clone().expect("a formed Jacobian"),
             _ => r.gz(&z, p),
         };
-        for ((row, _), v) in a.iter_mut() {
-            *v *= d[*row];
+        if m.kind != MethodKind::Ptc {
+            count(1);
+        }
+        if !chord || fresh {
+            if m.kind != MethodKind::Ptc {
+                count(2);
+            }
+            for ((row, _), v) in a.iter_mut() {
+                *v *= d[*row];
+            }
+            if chord {
+                kept = Some(a.clone());
+            }
         }
         // The residual the step solves: G, or G at the relaxed frozen
         // observeds (scaled as G is).
@@ -1737,10 +1785,14 @@ fn attempt<T: Scalar>(
                 );
                 g = gs(&z, p);
                 rr = reform(&z, &g, l, h);
+                let n_prev = n;
                 n = ninf(&rr);
                 if !n.is_finite() {
                     return Ok((z, false, k));
                 }
+                // D220: the next iteration keeps the Jacobian while a full
+                // step at least halves the residual.
+                fresh = alpha.iter().any(|&x| x != 1.0) || !(n <= CHORD_RATE * n_prev);
             }
         }
         if m.rel_change.is_none() {
