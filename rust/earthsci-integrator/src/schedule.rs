@@ -111,7 +111,8 @@ pub struct GroupRun {
     /// The group's 1-based indices on the group sets.
     pub cells: Arc<[i32]>,
     /// The error elements (spec/methods.md §18.3): the group's DOFs of the
-    /// states the child's leaves write, ascending, with their `abstol`.
+    /// states the child's leaves write, ascending, but those of the run's
+    /// pure outputs the plan names (D213), with their `abstol`.
     pub err: Vec<usize>,
     pub abstol: Vec<f64>,
     /// The leaves of `child`, whose persistent state a discarded substep
@@ -1177,7 +1178,7 @@ impl<T: Scalar> Schedule<T> {
             }
             None => (Vec::new(), vec![Vec::new()], vec![None]),
         };
-        let (reltol, abstol) = match tolerance {
+        let (reltol, abstol, uncontrolled) = match tolerance {
             Some(tol) => {
                 let num = |k: &str, d: f64| -> Result<f64, Error> {
                     match tol.get(k) {
@@ -1251,9 +1252,15 @@ impl<T: Scalar> Schedule<T> {
                         of,
                     })
                 };
-                (Some((reltol, hold, locate)), abstol)
+                // D213: the states the plan leaves out of the error
+                // elements, the run's pure outputs.
+                let uncontrolled = names("uncontrolled")?;
+                for n in &uncontrolled {
+                    variable_dofs(pb, n)?;
+                }
+                (Some((reltol, hold, locate)), abstol, uncontrolled)
             }
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), Vec::new()),
         };
         let mut groups = Vec::with_capacity(members.len());
         for (g, member) in members.into_iter().enumerate() {
@@ -1276,6 +1283,14 @@ impl<T: Scalar> Schedule<T> {
                 .collect();
             err.sort_unstable();
             err.dedup();
+            // D213: without the pure outputs, unless they are all of them.
+            if !uncontrolled.is_empty()
+                && err
+                    .iter()
+                    .any(|&j| !uncontrolled.contains(&pb.variables[j]))
+            {
+                err.retain(|&j| !uncontrolled.contains(&pb.variables[j]));
+            }
             let abstol = if abstol.is_empty() {
                 Vec::new()
             } else {
@@ -1851,6 +1866,20 @@ fn build_leaf_at<T: Scalar>(
     let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb)?;
     // Tolerances over the leaf's state vector.
     tol.abstol = dofs.iter().map(|&j| tol.abstol[j]).collect();
+    // D213: the states the plan leaves out of the leaf's error norm, its
+    // pure outputs; none when that would leave none in it.
+    if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
+        for n in names {
+            variable_dofs(pb, n)?;
+        }
+        let skip: Vec<bool> = dofs
+            .iter()
+            .map(|&j| names.iter().any(|n| *n == pb.variables[j]))
+            .collect();
+        if skip.iter().any(|&b| !b) {
+            tol.skip = skip;
+        }
+    }
     // Model DOFs as indices into the leaf's state vector.
     let loc = |j: usize| dofs.binary_search(&j).ok();
     let controller = if method.adaptive() {
@@ -2627,6 +2656,12 @@ fn scope_plan<T: Scalar>(
         method: x.method.clone(),
         dt_mode: x.dt_mode,
         abstol,
+        // D213: a species is a state, so its cells are all left out or none.
+        skip: if x.tol.skip.is_empty() {
+            Vec::new()
+        } else {
+            (0..n).map(|i| x.tol.skip[i * ncells]).collect()
+        },
         reltol: x.tol.reltol,
         controller: x.controller.clone(),
         dt0: x.dt0,
@@ -3076,7 +3111,7 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
     }
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
-        Tolerances { abstol, reltol },
+        Tolerances::new(abstol, reltol),
         kind,
         dur(&c.dt0)?,
         dur(&c.dtmin)?.unwrap_or(0.0),
@@ -3756,10 +3791,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             .map(|&k| sched.leaves[k].estimate_rhs(u, &p, a, hmax, self.macro_dt))
             .collect();
         let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
-        let tol = Tolerances {
-            abstol: gr.abstol.clone(),
-            reltol,
-        };
+        let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
             u0: &u0,
             t0: a,

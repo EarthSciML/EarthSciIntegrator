@@ -904,7 +904,11 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         # Every unit DOF (i, k) takes the leaf's abstol at species i; a
         # leaf's tolerance per variable is equal over its cells.
         abstol = Float64[leaf.tol.abstol[(i - 1) * nc + 1] for i in 1:n for _ in 1:m]
-        tol = Tolerances(leaf.tol.reltol, abstol, collect(1:(n * m)), s.kind === :shard ? CellRatios(m) : nothing)
+        # D213: a species the leaf leaves out of its error norm (a pure
+        # output) is left out at every cell of the unit.
+        ctl = Set(leaf.tol.dofs)
+        udofs = Int[(i - 1) * m + k for i in 1:n if ((i - 1) * nc + 1) in ctl for k in 1:m]
+        tol = Tolerances(leaf.tol.reltol, abstol, udofs, s.kind === :shard ? CellRatios(m) : nothing)
     end
     # The unit's nonnegative DOFs depend on its cells: [`unit_nonnegative!`](@ref)
     # sets them per unit.

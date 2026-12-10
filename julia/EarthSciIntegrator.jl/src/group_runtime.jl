@@ -252,6 +252,16 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
         tol = (reltol, abstol)
+        # D213: the states the plan leaves out of the error elements, the
+        # run's pure outputs; none when they would be all of them.
+        unc = String.(get(t, "uncontrolled", Any[]))
+        if !isempty(unc)
+            out = Set{Int}(j for n in unc for j in variable_dofs(prob, n))
+            for γ in eachindex(errdofs)
+                kept = Int[j for j in errdofs[γ] if !(j in out)]
+                isempty(kept) || (errdofs[γ] = kept)
+            end
+        end
         hold = String.(get(t, "hold", Any[]))
         # D212: the located regimes, their switching document and the
         # regime of each switching function.

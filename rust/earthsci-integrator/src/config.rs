@@ -192,6 +192,14 @@ pub struct Control {
     pub dt_scope: Option<String>,
     #[serde(default)]
     pub maxiters: Option<u64>,
+    /// The run config's opt-in to keep the run's pure outputs in the
+    /// leaf's error norm (D213); the planner reads it, a runtime does not.
+    #[serde(default)]
+    pub error_outputs: Option<bool>,
+    /// Written by the planner (spec/plan.md §7.1, D213): the leaf's states
+    /// left out of its error norm, the run's pure outputs.
+    #[serde(default)]
+    pub uncontrolled: Option<Vec<String>>,
 }
 
 /// `domain` (§4.2, spec/methods.md §11).
