@@ -2118,7 +2118,10 @@ impl<T: Scalar> Bound<'_, T> {
                         continue;
                     }
                     MatrixStorage::SparseBlock(matrix) => {
-                        if planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced) {
+                        // A guard cannot borrow `matrix` mutably.
+                        let reduced =
+                            planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced);
+                        if reduced {
                             continue;
                         }
                     }

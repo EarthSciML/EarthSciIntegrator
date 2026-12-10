@@ -181,22 +181,72 @@ function imex_refs(n::SNode)
     return refs
 end
 
-"""The bound parameters of a leaf: its own `bind_dt` and its operators'."""
+"""
+    leaf_bindings(n, ops) -> Vector{Tuple{String, String, String}}
+
+A leaf's or coupled node's bindings (spec/run-config.md §4.4), each
+(parameter, kind, pointer of the `bind_dt` that gives it): its own `bind_dt`,
+then each operator's it advances, in node order, then each operator's its
+`frozen` list names, in written order; keys of each `bind_dt` in code-point
+order.
+"""
 function leaf_bindings(n::SNode, ops)
-    b = Tuple{String, String, String}[]       # (parameter, kind, pointer)
-    if haskey(n.spec, "bind_dt")
-        for (p, k) in n.spec["bind_dt"]
-            push!(b, (String(p), String(k), nptr(n, "bind_dt")))
+    b = Tuple{String, String, String}[]
+    function add(bd, at)
+        bd === nothing && return
+        for p in sort!(String.(collect(keys(bd))))
+            push!(b, (p, String(bd[p]), at))
         end
+        return
     end
-    for o in leaf_ops(n)
+    add(get(n.spec, "bind_dt", nothing), nptr(n, "bind_dt"))
+    for o in vcat(leaf_ops(n), first.(frozen_refs(n)))
         op = get(ops, o, nothing)
-        (op === nothing || op.bind_dt === nothing) && continue
-        for (p, k) in op.bind_dt
-            push!(b, (String(p), String(k), jptr(op.pointer, "bind_dt")))
-        end
+        op === nothing || add(op.bind_dt, jptr(op.pointer, "bind_dt"))
     end
     return b
+end
+
+"""
+    check_rule_24(ctx, nodes)
+
+Rule 24 (spec/run-config.md §4.4), nodes in tree order: an operator with a
+`bind_dt` that a `solve` node solves, or that a `split_explicit` node names in
+`slow`, `fast`, `frozen` or `frozen_first` (`unsupported_operator_bind_dt`, at
+the operator's `bind_dt`); then a parameter that a leaf's or coupled node's
+bindings give two kinds (`bind_dt_conflict`, at the later binding's key).
+"""
+function check_rule_24(ctx, nodes)
+    binds(o) = (op = get(ctx.ops, o, nothing); op !== nothing && op.bind_dt !== nothing && !isempty(op.bind_dt))
+    for n in nodes
+        named = if n.kind == "solve"
+            _as_list(n.spec["solve"])
+        elseif is_split(n)
+            vcat(first.(split_refs(n, "slow")), first.(split_refs(n, "fast")), first.(frozen_refs(n)))
+        else
+            String[]
+        end
+        for o in named
+            binds(o) && refuse(
+                "unsupported_operator_bind_dt", jptr(ctx.ops[o].pointer, "bind_dt"),
+                "operator $o has a bind_dt, and node $(n.id) runs it where no step size is specified for it"
+            )
+        end
+        is_leaflike(n) || continue
+        seen = Dict{String, Tuple{String, String}}()
+        for (p, k, at) in leaf_bindings(n, ctx.ops)
+            if haskey(seen, p)
+                k0, at0 = seen[p]
+                k0 == k || refuse(
+                    "bind_dt_conflict", jptr(at, p),
+                    "node $(n.id) binds $p to \"$k0\" ($at0) and to \"$k\" ($at); its operators share one parameter vector"
+                )
+            else
+                seen[p] = (k, at)
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -769,6 +819,7 @@ function check_schedule(ctx, root::SNode)
         end
     end
     check_rule_19(ctx, nodes)
+    check_rule_24(ctx, nodes)
     check_increments(ctx, root)
     # Rule 23 (D196), right after rule 21.
     check_groups(ctx, nodes)
@@ -1233,7 +1284,9 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 for (i, f) in enumerate(spec["frozen"])
         ]
     end
-    haskey(spec, "bind_dt") && (out["bind_dt"] = Dict{String, Any}(String(k) => v for (k, v) in spec["bind_dt"]))
+    # Its own bindings and its operators' (spec/run-config.md §4.4).
+    bindings = leaf_bindings(n, ctx.ops)
+    isempty(bindings) || (out["bind_dt"] = Dict{String, Any}(p => k for (p, k, _) in bindings))
     if dae
         algs = node_algebraic_ops(ctx, n)
         meth = get(spec, "initialize", DEFAULT_INITIALIZE)

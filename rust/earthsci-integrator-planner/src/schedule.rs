@@ -302,7 +302,7 @@ pub struct CheckContext<'a> {
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
-/// spec/run-config.md §8 rules 3, 5–9, 12, 13 and 15, in rule order.
+/// spec/run-config.md §8 rules 3, 5–9, 12, 13, 15, 19 and 24, in rule order.
 pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     check_unsupported(root, cx)?;
     check_step_limits(cx)?;
@@ -321,6 +321,7 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
+    rule_24(root, cx)?;
     check_increments(root, &[], cx)?;
     // Rule 23's structural checks (D196), right after rule 21's.
     crate::groups::check(root, cx.info, cx.ops, cx.maps)
@@ -368,13 +369,7 @@ fn check_increments(n: &Node, earlier: &[Node], cx: &CheckContext) -> Result<()>
                     .get("bind_dt")
                     .and_then(|d| d.get(param))
                     .is_some(),
-                Kind::Leaf { ops, .. } => ops.iter().any(|o| {
-                    cx.ops[o]
-                        .bind_dt
-                        .as_ref()
-                        .and_then(|d| d.get(param))
-                        .is_some()
-                }),
+                Kind::Leaf { .. } => node_bindings(n, cx.ops).iter().any(|(q, _, _)| q == param),
                 _ => false,
             };
             if !seen.insert(param)
@@ -1877,36 +1872,134 @@ fn rule_13(root: &Node) -> Result<()> {
     Ok(())
 }
 
-/// Rule 15: an adaptive leaf that binds a parameter to its step gives
-/// `control.dt0`. The leaf's own `bind_dt` is checked first, then its
-/// operators', in leaf order.
-fn rule_15(root: &Node, cx: &CheckContext) -> Result<()> {
-    let binds_leaf = |b: Option<&Value>| {
-        b.and_then(Value::as_object)
-            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
+/// A leaf's or coupled node's bindings (spec/run-config.md §4.4): its own
+/// `bind_dt` (keys in code-point order), then each operator's it advances,
+/// in node order, then each operator's its `frozen` list names, in written
+/// order (keys in code-point order); each as (parameter, kind, pointer of
+/// the `bind_dt` that gives it). Empty for any other node.
+pub(crate) fn node_bindings(
+    n: &Node,
+    ops: &BTreeMap<String, Operator>,
+) -> Vec<(String, String, String)> {
+    let Kind::Leaf { ops: names, .. } = &n.kind else {
+        return Vec::new();
     };
-    for n in root.leaves() {
-        let Kind::Leaf { ops, .. } = &n.kind else {
-            continue;
+    let mut out = Vec::new();
+    let mut add = |b: Option<&Value>, at: String| {
+        let Some(m) = b.and_then(Value::as_object) else {
+            return;
         };
+        let mut keys: Vec<&String> = m.keys().collect();
+        keys.sort();
+        for k in keys {
+            let kind = m[k].as_str().unwrap_or_default().to_string();
+            out.push((k.clone(), kind, at.clone()));
+        }
+    };
+    add(n.value.get("bind_dt"), n.key_ptr("bind_dt"));
+    let frozen: Vec<String> = plain_frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    for o in names.iter().chain(&frozen) {
+        add(
+            ops.get(o).and_then(|op| op.bind_dt.as_ref()),
+            ptr(&ptr("/operators", o), "bind_dt"),
+        );
+    }
+    out
+}
+
+/// A leaf's or coupled node's resolved `bind_dt` (spec/plan.md §7.1): its
+/// bindings (rule 24 has refused two kinds for one parameter), or `None`.
+fn resolved_bindings(n: &Node, ops: &BTreeMap<String, Operator>) -> Option<Value> {
+    let mut m = Map::new();
+    for (p, k, _) in node_bindings(n, ops) {
+        m.insert(p, json!(k));
+    }
+    (!m.is_empty()).then_some(Value::Object(m))
+}
+
+/// Rule 15: an adaptive leaf that binds a parameter to its step gives
+/// `control.dt0`. The pointer is the first `"leaf"` binding's, in
+/// [`node_bindings`] order.
+fn rule_15(root: &Node, cx: &CheckContext) -> Result<()> {
+    for n in root.leaves() {
         if n.dt_given() || n.value.get("control").and_then(|c| c.get("dt0")).is_some() {
             continue;
         }
-        let mut at = None;
-        if binds_leaf(n.value.get("bind_dt")) {
-            at = Some(n.key_ptr("bind_dt"));
-        } else if let Some(op) = ops
-            .iter()
-            .find(|o| binds_leaf(cx.ops.get(*o).and_then(|op| op.bind_dt.as_ref())))
+        if let Some((_, _, at)) = node_bindings(n, cx.ops)
+            .into_iter()
+            .find(|(_, k, _)| k == "leaf")
         {
-            at = Some(ptr(&ptr("/operators", op), "bind_dt"));
-        }
-        if let Some(at) = at {
             return Err(refuse(
                 codes::BIND_DT_LEAF_WITHOUT_DT0,
                 at,
                 "an adaptive leaf binds a parameter to its step but gives no control.dt0",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Rule 24 (spec/run-config.md §4.4), nodes in tree order: an operator with
+/// a `bind_dt` that a `solve` node solves, or that a `split_explicit` node
+/// names in `slow`, `fast`, `frozen` or `frozen_first`
+/// (`unsupported_operator_bind_dt`, at the operator's `bind_dt`); then a
+/// parameter that a leaf's or coupled node's bindings give two kinds
+/// (`bind_dt_conflict`, at the later binding's key).
+fn rule_24(root: &Node, cx: &CheckContext) -> Result<()> {
+    for n in root.preorder() {
+        let named: Vec<String> = match &n.kind {
+            Kind::Solve => crate::operators::strings(n.value.get("solve"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Kind::SplitExplicit => {
+                let body = n.key_ptr("split_explicit");
+                let mut v: Vec<String> = split_ops(n)
+                    .into_iter()
+                    .filter(|(_, p)| {
+                        in_part(p, &ptr(&body, "slow")) || in_part(p, &ptr(&body, "fast"))
+                    })
+                    .map(|(o, _)| o)
+                    .collect();
+                v.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
+                v
+            }
+            _ => Vec::new(),
+        };
+        if let Some(o) = named.iter().find(|o| {
+            cx.ops
+                .get(*o)
+                .and_then(|op| op.bind_dt.as_ref())
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        }) {
+            let place = if matches!(n.kind, Kind::Solve) {
+                "a solve node"
+            } else {
+                "a split_explicit node's slow, fast, frozen or frozen_first operators"
+            };
+            return Err(refuse(
+                codes::UNSUPPORTED_OPERATOR_BIND_DT,
+                ptr(&ptr("/operators", o), "bind_dt"),
+                format!("operator {o} has a bind_dt, and node {} runs it where no step size is specified for it ({place})", n.id()),
+            ));
+        }
+        let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (p, k, at) in node_bindings(n, cx.ops) {
+            match seen.get(&p) {
+                Some((k0, at0)) if *k0 != k => {
+                    return Err(refuse(
+                        codes::BIND_DT_CONFLICT,
+                        ptr(&at, &p),
+                        format!("node {} binds {p} to \"{k0}\" ({at0}) and to \"{k}\" ({at}); its operators share one parameter vector", n.id()),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(p, (k, at));
+                }
+            }
         }
     }
     Ok(())
@@ -1967,17 +2060,7 @@ pub fn lanes_uncovered(
 }
 
 pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
-    let binds_leaf = |b: Option<&Value>| {
-        b.and_then(Value::as_object)
-            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
-    };
-    let Kind::Leaf { ops: names, .. } = &n.kind else {
-        return false;
-    };
-    binds_leaf(n.value.get("bind_dt"))
-        || names
-            .iter()
-            .any(|o| binds_leaf(ops.get(o).and_then(|op| op.bind_dt.as_ref())))
+    node_bindings(n, ops).iter().any(|(_, k, _)| k == "leaf")
 }
 
 /// Rule 19 (spec/partitioning.md §2.1, §6.2; D97, D104), nodes in tree
@@ -2241,8 +2324,9 @@ pub fn write(
                 }
                 out.insert("frozen".into(), Value::Array(list));
             }
-            if let Some(b) = given("bind_dt") {
-                out.insert("bind_dt".into(), b.clone());
+            // Its own bindings and its operators' (spec/run-config.md §4.4).
+            if let Some(b) = resolved_bindings(n, ops) {
+                out.insert("bind_dt".into(), b);
             }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
