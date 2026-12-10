@@ -115,6 +115,9 @@ pub struct GroupRun {
     /// pure outputs the plan names (D213), with their `abstol`.
     pub err: Vec<usize>,
     pub abstol: Vec<f64>,
+    /// The group's DOFs of the pure outputs left out of `err` (D213): not
+    /// in the norm, but a non-finite value there rejects the trial.
+    pub skipped: Vec<usize>,
     /// The leaves of `child`, whose persistent state a discarded substep
     /// restores.
     pub leaves: Vec<usize>,
@@ -1295,12 +1298,15 @@ impl<T: Scalar> Schedule<T> {
             err.sort_unstable();
             err.dedup();
             // D213: without the pure outputs, unless they are all of them.
+            let mut skipped = Vec::new();
             if !uncontrolled.is_empty()
                 && err
                     .iter()
                     .any(|&j| !uncontrolled.contains(&pb.variables[j]))
             {
-                err.retain(|&j| !uncontrolled.contains(&pb.variables[j]));
+                (skipped, err) = err
+                    .into_iter()
+                    .partition(|&j| uncontrolled.contains(&pb.variables[j]));
             }
             let abstol = if abstol.is_empty() {
                 Vec::new()
@@ -1313,6 +1319,7 @@ impl<T: Scalar> Schedule<T> {
                 cells: Arc::from(cells[g].clone()),
                 err,
                 abstol,
+                skipped,
                 leaves,
                 writes,
             });
@@ -3645,6 +3652,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     0.0
                 } else {
                     (sum / gr.err.len() as f64).sqrt()
+                };
+                // D213: a pure output is not in the norm, but a non-finite
+                // value of it rejects the trial as a non-finite E does.
+                let e = if gr
+                    .skipped
+                    .iter()
+                    .all(|&j| y1[j].to_f64().is_finite() && y2[j].to_f64().is_finite())
+                {
+                    e
+                } else {
+                    f64::NAN
                 };
                 let q = if e == 0.0 {
                     1.0 / QMAX

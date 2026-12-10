@@ -34,6 +34,9 @@ CellRatios(m::Integer) = CellRatios(zeros(m), zeros(m), false)
 `reltol` is a scalar; `abstol` holds one absolute tolerance per entry of the
 state vector; `dofs` are the (1-based, ascending) DOFs the leaf's operators
 write, over which the error norm and the first step sum (spec/methods.md §7, §9).
+`skipped` are the DOFs the leaf writes that it leaves out of them, its pure
+outputs (D213): a non-finite error or new value there still makes the error
+norm NaN.
 """
 struct Tolerances
     reltol::Float64
@@ -41,7 +44,9 @@ struct Tolerances
     dofs::Vector{Int}
     # A `dt_scope: shard` unit's [`CellRatios`](@ref); `nothing` otherwise.
     cells::Union{Nothing, CellRatios}
+    skipped::Vector{Int}
 end
+Tolerances(reltol, abstol, dofs, cells) = Tolerances(reltol, abstol, dofs, cells, Int[])
 Tolerances(reltol, abstol, dofs) = Tolerances(reltol, abstol, dofs, nothing)
 Tolerances(reltol, abstol) = Tolerances(reltol, abstol, collect(eachindex(abstol)))
 
@@ -55,6 +60,7 @@ A norm that is not the step's error estimate (a Newton increment's, the
 first step's) is this one; the estimate is [`estimate_norm`](@ref).
 """
 function error_norm(e, un, un1, tol::Tolerances)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     @inbounds for j in tol.dofs
@@ -64,6 +70,9 @@ function error_norm(e, un, un1, tol::Tolerances)
     end
     return sqrt(s / N)
 end
+
+# D213: whether the error and the new value are finite at every left-out DOF.
+_skipped_finite(e, un1, tol::Tolerances) = all(j -> isfinite(_f64(e[j])) && isfinite(_f64(un1[j])), tol.skipped)
 
 """
     estimate_norm(e, un, un1, tol) -> Float64
@@ -77,6 +86,7 @@ having an estimate.
 function estimate_norm(e, un, un1, tol::Tolerances)
     cr = tol.cells
     cr === nothing && return error_norm(e, un, un1, tol)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     cq = cr.sq

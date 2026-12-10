@@ -908,7 +908,9 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         # output) is left out at every cell of the unit.
         ctl = Set(leaf.tol.dofs)
         udofs = Int[(i - 1) * m + k for i in 1:n if ((i - 1) * nc + 1) in ctl for k in 1:m]
-        tol = Tolerances(leaf.tol.reltol, abstol, udofs, s.kind === :shard ? CellRatios(m) : nothing)
+        skp = Set(leaf.tol.skipped)
+        uskip = Int[(i - 1) * m + k for i in 1:n if ((i - 1) * nc + 1) in skp for k in 1:m]
+        tol = Tolerances(leaf.tol.reltol, abstol, udofs, s.kind === :shard ? CellRatios(m) : nothing, uskip)
     end
     # The unit's nonnegative DOFs depend on its cells: [`unit_nonnegative!`](@ref)
     # sets them per unit.
@@ -939,7 +941,7 @@ function unit_clone(ul::LeafNode)
     imex = ul.imex === nothing ? nothing : (resum(ul.imex[1]), resum(ul.imex[2]))
     tol = ul.tol
     if tol !== nothing && tol.cells !== nothing
-        tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)))
+        tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)), tol.skipped)
     end
     c = LeafNode(
         ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,

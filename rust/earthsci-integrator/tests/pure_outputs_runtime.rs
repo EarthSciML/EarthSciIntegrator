@@ -234,3 +234,73 @@ fn adaptive_leaves_are_bit_for_bit_without_them() {
         );
     }
 }
+
+/// `∫₀ᵗ w(s) x(s) y(s) ds` for the toy's exact solution at cell `c`, by
+/// Simpson's rule on each smooth piece (x has a kink where it crosses xc).
+fn exact_integral(c: usize, t: f64, w: impl Fn(f64) -> f64) -> f64 {
+    let (x0, k) = ([0.0, 0.5][c], [2.0, 50.0][c]);
+    let ts = 1.0 - x0;
+    let f = |s: f64| {
+        let x = if s < ts { x0 + s } else { 1.0 + 4.0 * (s - ts) };
+        w(s) * x * (-k * s).exp()
+    };
+    let simpson = |a: f64, b: f64| {
+        let n = 20_000;
+        let h = (b - a) / n as f64;
+        (0..n)
+            .map(|i| {
+                let s = a + i as f64 * h;
+                (f(s) + 4.0 * f(s + h / 2.0) + f(s + h)) * h / 6.0
+            })
+            .sum::<f64>()
+    };
+    if t <= ts {
+        simpson(0.0, t)
+    } else {
+        simpson(0.0, ts) + simpson(ts, t)
+    }
+}
+
+/// The pure outputs are integrated, not only left out: at every output
+/// time `acc = ∫ x·y` and `acc2 = ∫ acc = ∫ (t − s) x(s) y(s) ds`, against
+/// the integrals of the toy's exact solution, under step doubling and an
+/// adaptive leaf. The regime is sampled at every step (case `nohold`), so
+/// x is within 1e-2 of its exact value (spec/toy-problems.md §1.17).
+#[test]
+fn pure_outputs_integrate_x_times_y() {
+    let nohold: Value =
+        serde_json::from_slice(&std::fs::read(fixture().join("nohold.run.json")).unwrap()).unwrap();
+    let (m, mut rc) = with_outputs();
+    rc["schedule"] = nohold["schedule"].clone();
+    for (case, rc) in [
+        ("doubling", rc.clone()),
+        ("rodas4", adaptive(rc, "Rodas4", "global")),
+    ] {
+        let (out, spec, _) = run(&format!("integrals_{case}"), &m, rc);
+        let dofs = |name: &str| -> Vec<usize> {
+            spec.problem
+                .variables
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| *v == name)
+                .map(|(j, _)| j)
+                .collect()
+        };
+        let (acc, acc2) = (dofs("Box.acc"), dofs("Box.acc2"));
+        for (t, u) in &out.outputs {
+            for c in 0..2 {
+                let ea = exact_integral(c, *t, |_| 1.0);
+                let e2 = exact_integral(c, *t, |s| t - s);
+                let (ga, g2) = (u[acc[c]], u[acc2[c]]);
+                assert!(
+                    (ga - ea).abs() <= 1e-2 * ea.abs() + 1e-9,
+                    "{case}: acc at t = {t}, cell {c}: {ga} (exact {ea})"
+                );
+                assert!(
+                    (g2 - e2).abs() <= 1e-2 * e2.abs() + 1e-9,
+                    "{case}: acc2 at t = {t}, cell {c}: {g2} (exact {e2})"
+                );
+            }
+        }
+    }
+}

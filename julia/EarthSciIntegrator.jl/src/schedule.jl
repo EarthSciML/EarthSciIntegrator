@@ -995,16 +995,16 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
                 abstol[leafdofs(variable_dofs(prob, name))] .= Float64(v)
             end
         end
-        dofs = writes(opsum, N)
+        dofs, skipped = writes(opsum, N), Int[]
         # D213: the states the plan leaves out of the leaf's error norm, its
         # pure outputs; none when they would be all of them.
         unc = String.(get(ctrl, "uncontrolled", Any[]))
         if !isempty(unc)
             out = Set{Int}(j for n in unc for j in leafdofs(variable_dofs(prob, n)))
             kept = Int[j for j in dofs if !(j in out)]
-            isempty(kept) || (dofs = kept)
+            isempty(kept) || ((dofs, skipped) = (kept, Int[j for j in dofs if j in out]))
         end
-        tol = Tolerances(reltol, abstol, dofs)
+        tol = Tolerances(reltol, abstol, dofs, nothing, skipped)
     end
     controller = controller_kind(
         let c = get(ctrl, "controller", "auto")

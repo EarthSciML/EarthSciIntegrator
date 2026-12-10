@@ -87,7 +87,7 @@ function _po_same(a, b)
     for v in ("Box.x", "Box.y", "Box.avg")
         @test _po_history(ra, pa, v) == _po_history(rb, pb, v)
     end
-    @test length(ra.tape.records) == length(rb.tape.records)
+    return @test length(ra.tape.records) == length(rb.tape.records)
 end
 
 _po_first(p) = p["schedule"]["sequence"][1]
@@ -126,10 +126,55 @@ end
 # has shape (2,), which does not cover cell (3,)`), with or without the
 # pure outputs.
 @testset "adaptive leaves are bit for bit without them ($alg, $scope)" for (alg, scope) in
-        (("Tsit5", "global"), ("Rodas4", "global"), ("Kvaerno3", "global"))
+    (("Tsit5", "global"), ("Rodas4", "global"), ("Kvaerno3", "global"))
     ma, ra = _po_with_avg()
     mb, rb = _po_with_outputs()
     _, _, p = _po_run(mb, _po_adaptive(rb, alg, scope))
     @test _po_first(p)["control"]["uncontrolled"] == ["Box.acc", "Box.acc2"]
     _po_same((ma, _po_adaptive(ra, alg, scope)), (mb, _po_adaptive(rb, alg, scope)))
+end
+
+# ∫₀ᵗ w(s) x(s) y(s) ds for the toy's exact solution at cell `c`, by
+# Simpson's rule on each smooth piece (x has a kink where it crosses xc).
+function _po_exact(c, t, w)
+    x0, k = (0.0, 0.5)[c], (2.0, 50.0)[c]
+    ts = 1 - x0
+    f(s) = w(s) * (s < ts ? x0 + s : 1 + 4 * (s - ts)) * exp(-k * s)
+    function simpson(a, b)
+        n = 20_000
+        h = (b - a) / n
+        return sum((f(a + i * h) + 4 * f(a + i * h + h / 2) + f(a + i * h + h)) * h / 6 for i in 0:(n - 1))
+    end
+    return t <= ts ? simpson(0.0, t) : simpson(0.0, ts) + simpson(ts, t)
+end
+
+# The pure outputs are integrated, not only left out: at every output time
+# acc = ∫ x·y and acc2 = ∫ acc = ∫ (t − s) x(s) y(s) ds, against the
+# integrals of the toy's exact solution, under step doubling and an adaptive
+# leaf. The regime is sampled at every step (case `nohold`), so x is within
+# 1e-2 of its exact value (spec/toy-problems.md §1.17).
+@testset "pure outputs integrate x·y ($case)" for case in ("doubling", "rodas4")
+    m, rc = _po_with_outputs()
+    rc["schedule"] = JSON.parsefile(joinpath(PO_FIX, "nohold.run.json"))["schedule"]
+    case == "rodas4" && (rc = _po_adaptive(rc, "Rodas4", "global"))
+    run, pp, _ = _po_run(m, rc)
+    oa, o2 = pp.layout.offset["Box.acc"], pp.layout.offset["Box.acc2"]
+    for (t, u) in run.outputs, c in 1:2
+        ea, e2 = _po_exact(c, t, s -> 1.0), _po_exact(c, t, s -> t - s)
+        @test abs(u[oa + c] - ea) <= 1.0e-2 * abs(ea) + 1.0e-9
+        @test abs(u[o2 + c] - e2) <= 1.0e-2 * abs(e2) + 1.0e-9
+    end
+end
+
+# A left-out entry takes no part in the norm, but a non-finite error or new
+# value there makes it NaN, which rejects the step (spec/methods.md §7, D213).
+@testset "a non-finite pure output makes the norm NaN" begin
+    E = EarthSciIntegrator
+    tol = E.Tolerances(1.0e-3, [1.0e-6, 1.0e-9, 1.0], [1, 3], nothing, [2])
+    un, e = [1.0, 3.0, 5.0], [1.0e-3, 7.0, 0.5]
+    without = E.error_norm([1.0e-3, 0.5], [1.0, 5.0], [2.0, 5.0], E.Tolerances(1.0e-3, [1.0e-6, 1.0]))
+    @test E.error_norm(e, un, [2.0, 4.0, 5.0], tol) === without
+    for (e2, u2) in ((NaN, 4.0), (1.0, Inf), (Inf, 4.0))
+        @test isnan(E.error_norm([1.0e-3, e2, 0.5], un, [2.0, u2, 5.0], tol))
+    end
 end

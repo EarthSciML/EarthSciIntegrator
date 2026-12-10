@@ -91,6 +91,7 @@ function pure_outputs(ctx, root::SNode)
         end
         changed || return dead
     end
+    return
 end
 
 """The states a leaf or coupled node advances: its operators' writes and its frozen operators'."""
