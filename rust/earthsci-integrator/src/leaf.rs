@@ -389,10 +389,10 @@ pub struct LeafWork<T> {
     x: Vec<T>,
     x0: Vec<T>,
     /// The leaf's DOFs as runs ([`dof_runs`]), for the gather and scatter
-    /// of `x`, with the address and length of the `dofs` they are of
-    /// (compared as [`BoundWork::matches`] does).
+    /// of `x`, with the id ([`LeafDofs::id`]) of the DOF list they are of;
+    /// 0, which no list has, before they are first formed.
     runs: Vec<(usize, usize, usize)>,
-    runs_of: (usize, usize),
+    runs_of: u64,
 }
 
 impl<T> LeafWork<T> {
@@ -661,7 +661,11 @@ impl<T: Scalar> LeafSpec<T> {
         self.bound_with(None, ModelState::Shared(RefCell::new(model)))
     }
 
-    fn bound_with<'a>(&'a self, background: Option<&[T]>, model: ModelState<'a, T>) -> Bound<'a, T> {
+    fn bound_with<'a>(
+        &'a self,
+        background: Option<&[T]>,
+        model: ModelState<'a, T>,
+    ) -> Bound<'a, T> {
         let mut w = self
             .bound_work
             .lock()
@@ -1220,14 +1224,13 @@ impl<T: Scalar> LeafSpec<T> {
         }
         let mut w = self.take_work(self.dofs.len())?;
         w.m.reset_nf();
-        let at = (self.dofs.as_ptr() as usize, self.dofs.len());
-        if w.runs_of != at
-            || w.runs.is_empty()
-            || (cfg!(debug_assertions) && w.runs != dof_runs(&self.dofs))
-        {
+        // The runs are of this DOF list exactly when its id is theirs: a
+        // list changed in place keeps its address and length but not its id.
+        if w.runs_of != self.dofs.id() {
             w.runs = dof_runs(&self.dofs);
-            w.runs_of = at;
+            w.runs_of = self.dofs.id();
         }
+        debug_assert_eq!(w.runs, dof_runs(&self.dofs));
         // `u` is the background until the leaf's state is written back.
         let mut x = std::mem::take(&mut w.x);
         x.resize(self.dofs.len(), T::zero());
@@ -1371,7 +1374,7 @@ impl<T: Scalar> LeafSpec<T> {
                 x: Vec::new(),
                 x0: Vec::new(),
                 runs: Vec::new(),
-                runs_of: (0, 0),
+                runs_of: 0,
             },
         })
     }
@@ -2361,9 +2364,20 @@ impl<T: Scalar> Bound<'_, T> {
         for (a, x) in args.iter_mut().zip(xs) {
             put_runs(a, runs, x);
         }
-        let xm: Vec<&[T]> = args[..xs.len()].iter().map(|a| &a[..]).collect();
+        // The model-sized arguments, without allocating for the one or two
+        // a product call passes.
+        let small: [&[T]; 2];
+        let many: Vec<&[T]>;
+        let xm: &[&[T]] = if xs.len() <= 2 {
+            let arg = |k: usize| args.get(k).map_or(&[][..], |a| &a[..]);
+            small = [arg(0), arg(1)];
+            &small[..xs.len()]
+        } else {
+            many = args[..xs.len()].iter().map(|a| &a[..]).collect();
+            &many
+        };
         match out {
-            None => g(st, &xm, None),
+            None => g(st, xm, None),
             Some((o, zero)) => {
                 // A zeroed output is zeroed in the model state directly.
                 if zero {
@@ -2373,7 +2387,7 @@ impl<T: Scalar> Bound<'_, T> {
                 } else {
                     put_runs(of, runs, o);
                 }
-                g(st, &xm, Some(&mut of[..]));
+                g(st, xm, Some(&mut of[..]));
                 take_runs(o, runs, of);
             }
         }
@@ -2740,6 +2754,179 @@ mod tests {
             op.jac(&mut indexed, &u, p, t);
         }
         assert_eq!(cached.data(), indexed.data());
+    }
+
+    /// A plan of `A.u' = −u`, `A.v' = −2v` and `B.w' = −3w`, with the
+    /// leaves `a` (A) and `b` (B) in sequence, each forward Euler.
+    fn two_leaf_plan() -> RunSpec<f64> {
+        use crate::planned::load_plan_files;
+        use earthsci_integrator_planner::astdiff::AstDiffBands;
+        use earthsci_integrator_planner::{plan_in_memory, Options};
+        use serde_json::json;
+
+        let state = |x: f64| json!({"type":"unknown","default":x});
+        let dt = |name| json!({"op":"D","args":[name],"wrt":"t"});
+        let decay = |k: f64, name| json!({"op":"*","args":[-k, name]});
+        let model = json!({
+            "esm":"1.3.0","metadata":{"name":"two-leaves"},
+            "solver":{"time_span":{"start":0,"end":0.1}},
+            "models":{
+                "A":{"variables":{"u":state(1.0),"v":state(2.0)},"equations":[
+                    {"lhs":dt("u"),"rhs":decay(1.0, "u")},
+                    {"lhs":dt("v"),"rhs":decay(2.0, "v")}
+                ]},
+                "B":{"variables":{"w":state(3.0)},"equations":[
+                    {"lhs":dt("w"),"rhs":decay(3.0, "w")}
+                ]}
+            }
+        });
+        let config = json!({
+            "esm_integrator":"0.1.0","model":"model.esm",
+            "operators":{"a":{"select":{"components":"A"}},"b":{"select":{"components":"B"}}},
+            "schedule":{"sequence":[
+                {"leaf":"a","alg":"ForwardEuler","dt":"step"},
+                {"leaf":"b","alg":"ForwardEuler","dt":"step"}
+            ]},
+            "step":{"dt":0.1}
+        });
+        let plan = plan_in_memory(
+            "case.run.json",
+            &serde_json::to_vec(&config).unwrap(),
+            &serde_json::to_vec(&model).unwrap(),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let plan = load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+        RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap()
+    }
+
+    fn one_step_call(p: &[f64]) -> LeafCall<'_> {
+        LeafCall {
+            p,
+            t0: 0.0,
+            t1: 0.1,
+            delta: 0.1,
+            macro_dt: 0.1,
+            stops: &[],
+            no_reuse: &[],
+            replay: None,
+            record_stages: false,
+            tight_newton: false,
+            macro_step: 0,
+            reuse_factor: None,
+        }
+    }
+
+    #[test]
+    fn partial_leaf_follows_dofs_changed_in_place() {
+        // A partial leaf keeps its DOFs' runs in its pooled workspace; a
+        // DOF list changed in place keeps its address and length, so only
+        // its id tells the runs are stale.
+        let mut spec = two_leaf_plan();
+        let at = |name: &str| {
+            spec.problem
+                .variables
+                .iter()
+                .position(|v| v == name)
+                .unwrap()
+        };
+        let (iu, iv, iw) = (at("A.u"), at("A.v"), at("B.w"));
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let call = one_step_call(&p);
+        let leaf = &mut spec.schedule.leaves[0];
+        assert!(leaf.is_partial());
+        assert_eq!(leaf.dofs.as_slice(), &[iu.min(iv), iu.max(iv)]);
+        let mut u = u0.clone();
+        leaf.invoke_global(&mut u, &mut leaf.initial_persist(), &call, None)
+            .unwrap();
+        assert_eq!(u[iu], u0[iu] * (1.0 - 0.1));
+        assert_eq!(u[iv], u0[iv] * (1.0 - 0.2));
+        assert_eq!(u[iw], u0[iw]);
+        // Swap A.v for B.w in place: A's operator does not write B.w, so
+        // the leaf now advances A.u, holds B.w, and leaves A.v alone.
+        let k = leaf.dofs.iter().position(|&j| j == iv).unwrap();
+        leaf.dofs.modify(|d| {
+            d[k] = iw;
+            d.sort_unstable();
+        });
+        let mut u = u0.clone();
+        leaf.invoke_global(&mut u, &mut leaf.initial_persist(), &call, None)
+            .unwrap();
+        assert_eq!(u[iu], u0[iu] * (1.0 - 0.1));
+        assert_eq!(u[iv], u0[iv], "A.v is no longer the leaf's");
+        assert_eq!(u[iw], u0[iw]);
+    }
+
+    #[test]
+    fn failed_invocation_restores_its_share_of_the_background() {
+        // Without stage recording or a sampler, a partial leaf's calls
+        // write its state into the caller's `u` itself; an invocation that
+        // fails after stepping puts the leaf's DOFs back.
+        let spec = two_leaf_plan();
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let leaf = &spec.schedule.leaves[0];
+        assert!(leaf.is_partial());
+        // A replay whose clip list runs past its one step: the step is
+        // taken, then the invocation fails.
+        let steps = [[0.0, 0.1]];
+        let clips = [(3usize, Vec::new())];
+        let mut call = one_step_call(&p);
+        call.replay = Some((&steps, &clips));
+        let mut u = u0.clone();
+        let err = leaf.invoke_global(&mut u, &mut leaf.initial_persist(), &call, None);
+        assert!(err.is_err(), "{:?}", err.map(|o| o.retcode));
+        assert!(
+            u.iter().zip(&u0).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{u:?} against {u0:?}"
+        );
+        // The same replay without the stray clip succeeds and moves them.
+        call.replay = Some((&steps, &[]));
+        let mut u = u0.clone();
+        leaf.invoke_global(&mut u, &mut leaf.initial_persist(), &call, None)
+            .unwrap();
+        assert_ne!(u, u0);
+    }
+
+    #[test]
+    fn bound_at_evaluates_as_a_copied_background_does() {
+        // `bound_at` evaluates in the caller's model state without copying
+        // it; `bound` copies it into the leaf's buffers. Same result.
+        let spec = two_leaf_plan();
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let leaf = &spec.schedule.leaves[0];
+        let x = leaf.gather(&u0);
+        let (mut a, mut b) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        let bound = leaf.bound(&u0);
+        bound.set_step(0.0, 0.1);
+        bound.rhs(&mut a, &x, &p, 0.0);
+        drop(bound);
+        let at = leaf.bound_at(&u0);
+        at.set_step(0.0, 0.1);
+        at.rhs(&mut b, &x, &p, 0.0);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|&v| v != 0.0));
+    }
+
+    /// `bound_at` requires the leaf state of each call to be the model
+    /// state's at the leaf's DOFs; a debug build checks it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic]
+    fn bound_at_checks_its_leaf_state_in_a_debug_build() {
+        let spec = two_leaf_plan();
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let leaf = &spec.schedule.leaves[0];
+        let mut x = leaf.gather(&u0);
+        x[0] += 1.0;
+        let mut out = vec![0.0; x.len()];
+        let at = leaf.bound_at(&u0);
+        at.set_step(0.0, 0.1);
+        at.rhs(&mut out, &x, &p, 0.0);
     }
 
     #[test]
