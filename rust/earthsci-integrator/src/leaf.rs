@@ -2167,7 +2167,6 @@ pub fn fires_in(period: f64, phase: f64, a: f64, b: f64) -> bool {
     tf >= a && tf < b
 }
 
-/// `v[dofs[i]] ← x[i]`.
 /// `dofs` (ascending) as maximal runs of consecutive DOFs: `(first DOF,
 /// its index in dofs, length)`.
 pub(crate) fn dof_runs(dofs: &[usize]) -> Vec<(usize, usize, usize)> {

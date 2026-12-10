@@ -16,8 +16,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Write a block of workspace inputs, checking bit identity only while the
-/// cached result could still be reused. The matching prefix is already in place.
 /// The blocks of `map` (canonical start, program offset, length) clipped to
 /// the program ranges `reads` (offset, length; ascending): every element a
 /// program that reads only `reads` can see. All of `map` when `reads` is
@@ -61,6 +59,8 @@ fn update_slice(dst: &mut [f64], src: &[f64], same: &mut bool) {
     dst.copy_from_slice(src);
 }
 
+/// Write a block of workspace inputs, checking bit identity only while the
+/// cached result could still be reused. The matching prefix is already in place.
 fn update_inputs(dst: &mut [f64], values: impl Iterator<Item = f64>, same: &mut bool) {
     let mut pairs = dst.iter_mut().zip(values);
     if *same {
@@ -1823,6 +1823,24 @@ pub fn held_extra<'a>(offsets: &[usize], values: &'a [Vec<f64>]) -> Vec<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_map_clips_the_blocks_to_the_ranges_read() {
+        // Blocks (canonical start, program offset, length): a at program
+        // 0..4, b at 4..10 (canonical 20..26), c at 10..12.
+        let map = [(10, 0, 4), (20, 4, 6), (0, 10, 2)];
+        // May read everything: the whole map.
+        assert_eq!(read_map(&map, None), map.to_vec());
+        // Reads 2..6 (the end of a, the start of b) and 8..9 (inside b).
+        assert_eq!(
+            read_map(&map, Some(&[(2, 4), (8, 1)])),
+            vec![(12, 2, 2), (20, 4, 2), (24, 8, 1)]
+        );
+        // Reads none of c, all of a, and a range past the end.
+        assert_eq!(read_map(&map, Some(&[(0, 4), (12, 3)])), vec![(10, 0, 4)]);
+        // Reads nothing.
+        assert!(read_map(&map, Some(&[])).is_empty());
+    }
 
     #[test]
     fn cached_inputs_compare_float_bits_across_blocks() {
