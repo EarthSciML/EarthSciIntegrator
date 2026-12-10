@@ -280,10 +280,10 @@ pub struct SplitExplicitNode {
     /// The off-centring: θ = (1 + epssm)/2.
     pub epssm: f64,
     /// Whether the θ-steps are linearized (`implicit_solve: "linearized"`,
-    /// D198) rather than converged.
+    /// D199) rather than converged.
     pub linearized: bool,
     /// Whether a linearized θ-step's Jacobian is formed and factored once
-    /// per stage (`jacobian: "stage"`, D198) rather than at every substep.
+    /// per stage (`jacobian: "stage"`, D199) rather than at every substep.
     pub stage_jacobian: bool,
     pub frozen: Option<Value>,
     /// The observeds `hold` names (D176).
@@ -704,7 +704,8 @@ impl Node {
                 };
                 if linearized && !vertical_implicit {
                     return Err(Error::Config(
-                        "split_explicit: implicit_solve applies to vertical \"implicit\" only".into(),
+                        "split_explicit: implicit_solve applies to vertical \"implicit\" only"
+                            .into(),
                     ));
                 }
                 let stage_jacobian = match fb.jacobian.as_deref() {
@@ -718,7 +719,8 @@ impl Node {
                 };
                 if stage_jacobian && !linearized {
                     return Err(Error::Config(
-                        "split_explicit: jacobian \"stage\" needs implicit_solve \"linearized\"".into(),
+                        "split_explicit: jacobian \"stage\" needs implicit_solve \"linearized\""
+                            .into(),
                     ));
                 }
                 let epssm = fb.epssm.unwrap_or(DEFAULT_EPSSM);

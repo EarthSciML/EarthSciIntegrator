@@ -125,9 +125,13 @@ pub struct SplitSpec<T: Scalar> {
     pub implicit_after: Vec<ImplicitAfterSpec<T>>,
     /// `ns`, even.
     pub substeps: usize,
-    /// D198: the linearized θ-steps form and factor their Jacobian once per
+    /// D199: the linearized θ-steps form and factor their Jacobian once per
     /// stage, at the stage's first substep, and reuse it in its others.
     pub stage_jacobian: bool,
+    /// The next unused reuse group of this node's linearized θ-steps
+    /// (D199): each stage takes one group per fast operator, so no stage
+    /// reuses a factorization another stage of this node made.
+    pub next_group: std::sync::atomic::AtomicU64,
     /// Whether some fast operator has held inputs, which the node holds at
     /// each stage's predictor (D176).
     pub holds_any: bool,
@@ -159,13 +163,20 @@ pub struct SplitWork<T> {
     rs: Vec<T>,
     /// A stage map's output (D184).
     map_out: Vec<T>,
-    /// The node's DOF sets as runs, built at its first step.
+    /// The state an `implicit_after` entry's re-formed states start from
+    /// (D185).
+    reform_base: Vec<T>,
+    /// The node's DOF sets as runs, built at its first step and again
+    /// whenever one of its leaves' DOF lists has changed.
     runs: Option<SplitRuns>,
 }
 
 /// DOF lists as maximal runs `(first model DOF, index in the list, length)`
 /// ([`crate::leaf::dof_runs`]), so the stage updates copy and add slices.
 struct SplitRuns {
+    /// The ids ([`crate::leaf::LeafDofs::id`]) of the DOF lists these are
+    /// runs of, in [`SplitSpec::dof_ids`]'s order.
+    ids: Vec<u64>,
     slow: Vec<(usize, usize, usize)>,
     fast: Vec<Vec<(usize, usize, usize)>>,
     slow_only: Vec<(usize, usize, usize)>,
@@ -180,7 +191,10 @@ fn first_nonfinite<T: Scalar>(v: &[T], runs: &[(usize, usize, usize)]) -> Option
         if v[j..j + n].iter().all(|x| x.is_finite()) {
             None
         } else {
-            v[j..j + n].iter().position(|x| !x.is_finite()).map(|q| j + q)
+            v[j..j + n]
+                .iter()
+                .position(|x| !x.is_finite())
+                .map(|q| j + q)
         }
     })
 }
@@ -240,6 +254,20 @@ pub fn stages(delta: f64, ns: usize) -> [(f64, usize, f64, f64); 3] {
 }
 
 impl<T: Scalar> SplitSpec<T> {
+    /// The ids of the DOF lists of the slow, fast, scalar, scalar_last and
+    /// finish_last leaves, in that order (an absent leaf gives 0, which no
+    /// list has): what the step's [`SplitRuns`] are formed from.
+    fn dof_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let id = |l: Option<&LeafSpec<T>>| l.map_or(0, |l| l.dofs.id());
+        std::iter::once(self.slow.dofs.id())
+            .chain(self.fast.iter().map(|f| f.dofs.id()))
+            .chain([
+                id(self.scalar.as_ref()),
+                id(self.scalar_last.as_ref()),
+                id(self.finish_last.as_ref()),
+            ])
+    }
+
     /// D185: one backward-Euler step of the substep under the entry's
     /// operator alone, over the states it writes, from the state the
     /// followed operator `f` left; then the entry's `reform` states formed
@@ -420,13 +448,29 @@ impl<T: Scalar> SplitSpec<T> {
             x,
             rs,
             map_out,
+            reform_base: base_buf,
             runs,
         } = w;
+        // The runs fit while every leaf's DOF list keeps its id (a list
+        // changed in place takes a new one).
+        if runs
+            .as_ref()
+            .is_some_and(|r| !r.ids.iter().copied().eq(self.dof_ids()))
+        {
+            *runs = None;
+        }
         let runs = &*runs.get_or_insert_with(|| {
-            let of = |l: Option<&LeafSpec<T>>| l.map_or_else(Vec::new, |l| crate::leaf::dof_runs(&l.dofs));
+            let of = |l: Option<&LeafSpec<T>>| {
+                l.map_or_else(Vec::new, |l| crate::leaf::dof_runs(&l.dofs))
+            };
             SplitRuns {
+                ids: self.dof_ids().collect(),
                 slow: crate::leaf::dof_runs(&self.slow.dofs),
-                fast: self.fast.iter().map(|f| crate::leaf::dof_runs(&f.dofs)).collect(),
+                fast: self
+                    .fast
+                    .iter()
+                    .map(|f| crate::leaf::dof_runs(&f.dofs))
+                    .collect(),
                 slow_only: crate::leaf::dof_runs(&self.slow_only),
                 scalar: of(self.scalar.as_ref()),
                 scalar_last: of(self.scalar_last.as_ref()),
@@ -656,11 +700,13 @@ impl<T: Scalar> SplitSpec<T> {
                         op.lag(y, &p, ta, s == 0);
                     }
                 }
-                // D198: one reuse group per stage and fast operator.
+                // D199: one reuse group per stage and fast operator.
                 let group = self.stage_jacobian.then(|| {
-                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     if s == 0 {
-                        let g = NEXT.fetch_add(self.fast.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        let g = self.next_group.fetch_add(
+                            self.fast.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         stage_group.set(g);
                     }
                     stage_group.get()
@@ -672,7 +718,11 @@ impl<T: Scalar> SplitSpec<T> {
                         .implicit_after
                         .iter()
                         .find(|e| e.after == fi && !e.reform.is_empty());
-                    let mut reform_base = reform.filter(|e| e.theta != 0.0).map(|_| y.to_vec());
+                    let mut has_base = reform.is_some_and(|e| e.theta != 0.0);
+                    if has_base {
+                        base_buf.clear();
+                        base_buf.extend_from_slice(y);
+                    }
                     let call = LeafCall {
                         p: cx.p,
                         t0: ta,
@@ -696,7 +746,9 @@ impl<T: Scalar> SplitSpec<T> {
                         )));
                     }
                     if reform.is_some_and(|e| e.theta == 0.0) {
-                        reform_base = Some(y.to_vec());
+                        base_buf.clear();
+                        base_buf.extend_from_slice(y);
+                        has_base = true;
                     }
                     for (e, ep) in self.implicit_after.iter().zip(after_persist.iter_mut()) {
                         if e.after != fi {
@@ -707,7 +759,7 @@ impl<T: Scalar> SplitSpec<T> {
                             f,
                             ep,
                             y,
-                            reform_base.as_deref(),
+                            has_base.then_some(&base_buf[..]),
                             r,
                             &call,
                             s,
@@ -789,7 +841,11 @@ impl<T: Scalar> SplitSpec<T> {
             }
             let dkt = T::from_f64(dk);
             for &(j, _, len) in &runs.slow_only {
-                for ((o, &a), &b) in y[j..j + len].iter_mut().zip(&yn[j..j + len]).zip(&r[j..j + len]) {
+                for ((o, &a), &b) in y[j..j + len]
+                    .iter_mut()
+                    .zip(&yn[j..j + len])
+                    .zip(&r[j..j + len])
+                {
                     *o = a + dkt * b;
                 }
             }
