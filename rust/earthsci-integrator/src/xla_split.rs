@@ -168,20 +168,26 @@ struct SubOp {
 const SLOT_LAG: usize = 3;
 const SLOT_GROUP0: usize = 4;
 
-/// Debugging switches of the substep loop's layout, for tests: bit 0 puts
-/// every fast leaf in one group, bit 1 reads every document's state from
-/// the assembled full state, bit 2 gathers a θ-step's Jacobian layers from
-/// its assembled output. None changes a result.
-static LAYOUT_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    /// Debugging switches of the substep loop's layout, for tests: bit 0
+    /// puts every fast leaf in one group, bit 1 reads every document's
+    /// state from the assembled full state, bit 2 gathers a θ-step's
+    /// Jacobian layers from its assembled output. None changes a result.
+    ///
+    /// Per thread: a test sets it for the programs it compiles on its own
+    /// thread, and tests running in parallel on other threads never see it.
+    static LAYOUT_PROBE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
-/// Sets [`LAYOUT_PROBE`]; for tests only.
+/// Sets [`LAYOUT_PROBE`] for programs compiled on this thread; for tests
+/// only.
 #[doc(hidden)]
 pub fn set_split_layout_probe(bits: u8) {
-    LAYOUT_PROBE.store(bits, std::sync::atomic::Ordering::Relaxed);
+    LAYOUT_PROBE.with(|c| c.set(bits));
 }
 
 fn probe(bit: u8) -> bool {
-    LAYOUT_PROBE.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+    LAYOUT_PROBE.with(|c| c.get()) & bit != 0
 }
 
 /// Where a state block lives in the substep loop.
@@ -1622,19 +1628,23 @@ fn call(
 /// changes no result: every update is the same operation in the same order.
 const THETA_CALL_WORK: usize = 32;
 
-/// Overrides [`THETA_CALL_WORK`] when nonzero; for tests only.
-static THETA_WORK_PROBE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Overrides [`THETA_CALL_WORK`] when nonzero, for programs compiled on
+    /// this thread; for tests only.
+    static THETA_WORK_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-/// Sets [`THETA_WORK_PROBE`] (0 restores [`THETA_CALL_WORK`]); for tests only.
+/// Sets [`THETA_WORK_PROBE`] (0 restores [`THETA_CALL_WORK`]) for programs
+/// compiled on this thread; for tests only.
 #[doc(hidden)]
 pub fn set_theta_call_work(work: usize) {
-    THETA_WORK_PROBE.store(work, std::sync::atomic::Ordering::Relaxed);
+    THETA_WORK_PROBE.with(|c| c.set(work));
 }
 
 /// The pivots `piv` cut into consecutive runs of about
 /// [`THETA_CALL_WORK`] work each.
 fn pivot_groups(piv: &[(usize, &[usize], &[usize])]) -> Vec<std::ops::Range<usize>> {
-    let budget = match THETA_WORK_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+    let budget = match THETA_WORK_PROBE.with(|c| c.get()) {
         0 => THETA_CALL_WORK,
         w => w,
     };

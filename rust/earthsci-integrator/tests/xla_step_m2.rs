@@ -228,6 +228,45 @@ fn column_split_theta() {
     check("column.theta", spec);
 }
 
+/// A θ-step the host would solve differently raises the program's fault
+/// (D203), and its call is replayed on the host: the run's result is the
+/// host's. Anti-diffusion with `kz = −σ(1 − 1e-10)`, `σ = 1/(τθ)` at the
+/// second and third stages' substep `τ = Δt/6`, makes a boundary pivot of
+/// `σI − J` about `σ·1e-10` beside an entry of about `σ`: a multiplier near
+/// 1e10, past the block reduction's `MULTIPLIER` (1e8), which the host's
+/// reduction refuses and then solves with pivoted LU.
+#[test]
+fn theta_step_fault_is_replayed_on_the_host() {
+    let dt = 0.05;
+    let sigma = 1.0 / ((dt / 6.0) * 0.55);
+    let mut model = column_model();
+    model["models"]["Col"]["variables"]["kz"]["default"] = json!(-sigma * (1.0 - 1e-10));
+    let node = json!({"slow": ["horizontal", "chemistry"], "fast": ["vertical"],
+        "alg": "WRF_RK3", "substeps": 6, "fast_alg": fast_alg("implicit")});
+    let mut spec = load(
+        "column.theta_fault",
+        column_rc(node),
+        Some(&model),
+        (0.0, dt),
+    );
+    let host = run(&mut spec, StepBackend::Host).unwrap_or_else(|e| panic!("host: {e}"));
+    let before = host_replays();
+    let xla = run(&mut spec, StepBackend::XlaStep).unwrap_or_else(|e| panic!("xla_step: {e}"));
+    assert!(
+        host_replays() > before,
+        "the θ-step's check raised no fault"
+    );
+    assert_eq!(host.outputs.len(), xla.outputs.len());
+    for ((ta, a), (tb, b)) in host.outputs.iter().zip(&xla.outputs) {
+        assert_eq!(ta.to_bits(), tb.to_bits());
+        assert!(a.iter().all(|x| x.is_finite()));
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "at t = {ta}: the replayed run is not the host's"
+        );
+    }
+}
+
 /// The frozen sum (D145), the first stage's frozen tendency (D186) and the
 /// last stage's finishing increment (D183) around θ-steps.
 #[test]
@@ -368,9 +407,8 @@ fn scalar_case() -> (Value, Value) {
 /// The substep loop's layout changes no result: every fast leaf in one
 /// group (so a leaf updates part of its group's vector), every document
 /// reading the assembled full state instead of its slots, and a θ-step's
-/// Jacobian layers gathered from its assembled output. Other
-/// tests may run under these switches meanwhile; their results do not
-/// change either.
+/// Jacobian layers gathered from its assembled output. The switches are
+/// per thread, so tests running meanwhile do not see them.
 #[test]
 fn split_layout_probes() {
     for bits in [1u8, 2, 3, 4] {
@@ -393,8 +431,8 @@ fn split_layout_probes() {
 }
 
 /// The θ-step's elimination one pivot per call and in one call: the
-/// grouping changes no result. Other tests may run meanwhile; theirs do not
-/// change either.
+/// grouping changes no result. The override is per thread, so tests
+/// running meanwhile do not see it.
 #[test]
 fn theta_call_grouping() {
     for work in [1usize, usize::MAX] {
@@ -459,4 +497,89 @@ fn split_refusals() {
     let e = run(&mut spec, StepBackend::XlaStep).unwrap_err();
     eprintln!("refuse.dense: {e}");
     assert!(e.contains("no certified block reduction"), "{e}");
+}
+
+/// The column toy with `nx` columns (4 in the fixture): every range over x
+/// and the periodic wrap at column 4 rewritten to `nx`.
+fn scaled_column_model(nx: usize) -> Value {
+    let text = serde_json::to_string(&column_model()).unwrap();
+    let text = text
+        .replace("[1,4]", &format!("[1,{nx}]"))
+        .replace("[2,4]", &format!("[2,{nx}]"))
+        .replace("\"Col.A\",4,", &format!("\"Col.A\",{nx},"));
+    let mut m: Value = serde_json::from_str(&text).unwrap();
+    m["index_sets"]["x"]["size"] = json!(nx);
+    m
+}
+
+/// An in-repo benchmark of a lowered `split_explicit` step against the
+/// host stepper: the column toy's linearized θ-step split (as
+/// `column_split_theta`) over `ESI_M2_COLUMNS` columns (default 1024) of 6
+/// levels, `ESI_M2_STEPS` macro steps (default 40). Prints the best and the
+/// spread of `ESI_M2_REPS` runs (default 5) of each, and the compile time.
+/// Run it single-threaded on a pinned core:
+/// `taskset -c <core> cargo test ... --features xla --test xla_step_m2 -- --ignored --nocapture timing`.
+#[test]
+#[ignore]
+fn timing_column_split() {
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (nx, steps, reps) = (
+        env("ESI_M2_COLUMNS", 1024),
+        env("ESI_M2_STEPS", 40),
+        env("ESI_M2_REPS", 5),
+    );
+    let dt = 0.05;
+    let node = json!({"slow": ["horizontal", "chemistry"], "fast": ["vertical"],
+        "alg": "WRF_RK3", "substeps": 6, "fast_alg": fast_alg("implicit")});
+    let mut spec = load(
+        &format!("timing_{nx}"),
+        column_rc(node),
+        Some(&scaled_column_model(nx)),
+        (0.0, dt * steps as f64),
+    );
+    let time = |spec: &mut RunSpec<f64>, backend| {
+        let t = std::time::Instant::now();
+        let out = run(spec, backend).unwrap();
+        (t.elapsed().as_secs_f64(), out)
+    };
+    // Each xla_step run compiles its program, so its times include the
+    // compile, as a planned run's do.
+    let mut host_t = Vec::new();
+    let mut xla_t = Vec::new();
+    let mut last = None;
+    for _ in 0..reps {
+        let (th, h) = time(&mut spec, StepBackend::Host);
+        let (tx, x) = time(&mut spec, StepBackend::XlaStep);
+        host_t.push(th);
+        xla_t.push(tx);
+        last = Some((h, x));
+    }
+    let (h, x) = last.unwrap();
+    let rel = h
+        .outputs
+        .last()
+        .unwrap()
+        .1
+        .iter()
+        .zip(&x.outputs.last().unwrap().1)
+        .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+        .fold(0.0f64, f64::max);
+    let stats = |v: &[f64]| {
+        let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = v.iter().copied().fold(0.0f64, f64::max);
+        (lo, hi)
+    };
+    let ((hl, hh), (xl, xh)) = (stats(&host_t), stats(&xla_t));
+    eprintln!(
+        "timing: {nx} columns, {} DOFs, {steps} split steps, {reps} runs each; \
+         host {hl:.4}..{hh:.4} s, xla_step {xl:.4}..{xh:.4} s (each run compiles), \
+         best ratio {:.2}x; rel diff {rel:.1e}",
+        spec.problem.n,
+        hl / xl
+    );
 }

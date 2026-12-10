@@ -982,6 +982,15 @@ pub fn run_host(
     u: &mut Vec<f64>,
     p: &[f64],
 ) -> Result<(), Error> {
+    // Each split node's persistent state, carried from step to step as the
+    // schedule interpreter carries it. A lowered split keeps none across
+    // steps (its frozen `every` entries are refused), so a call replayed
+    // from its start state starts from the initial one.
+    let mut split_persist: Vec<_> = plan
+        .splits
+        .iter()
+        .map(|ls| spec.schedule.splits[ls.idx].slow.initial_persist())
+        .collect();
     for st in steps {
         let (leaf, times) = match &st.kind {
             StepKind::Compute { leaf, times } => (leaf, times),
@@ -989,15 +998,21 @@ pub fn run_host(
             StepKind::Split { split, times } => {
                 // The schedule interpreter's own step.
                 let sp = &spec.schedule.splits[plan.splits[*split].idx];
+                // The macro step the split step is in: the last bound at
+                // or before its start.
+                let macro_step = spec
+                    .bounds
+                    .partition_point(|&b| b <= st.t)
+                    .saturating_sub(1);
                 let cx = crate::split::StepCtx {
                     p,
                     macro_dt: times[2],
-                    macro_step: 0,
+                    macro_step,
                     tight_newton: false,
                 };
-                let mut persist = sp.slow.initial_persist();
+                let persist = &mut split_persist[*split];
                 let hold_first = spec.schedule.split_hold_first(plan.splits[*split].idx);
-                sp.step_with_hold_first(u, st.t, st.t + st.h, &cx, &mut persist, hold_first)?;
+                sp.step_with_hold_first(u, st.t, st.t + st.h, &cx, persist, hold_first)?;
                 continue;
             }
             StepKind::Map { map, times } => {
