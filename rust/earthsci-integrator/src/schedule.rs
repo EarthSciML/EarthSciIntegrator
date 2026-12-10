@@ -3686,20 +3686,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         mark: usize,
     ) -> Result<(f64, Regime), Error> {
         let tol = crate::leaf::landing_tol(a, b);
-        let (mut lo, mut hi) = (0.0, b - a);
-        let mut flo = located_phi(mon, ra);
-        let mut fhi = located_phi(mon, &rb);
+        let mut loc = crate::locate::SwitchLocator::new(
+            b - a,
+            tol,
+            located_phi(mon, ra),
+            located_phi(mon, &rb),
+            !mon.is_empty(),
+        );
         let mut rhi = rb;
-        let mut kept = 0i8;
-        for _ in 0..200 {
-            if hi - lo <= tol {
-                break;
-            }
-            let mut x = lo + (hi - lo) * (flo / (flo - fhi));
-            if !(x > lo && x < hi) {
-                x = 0.5 * (lo + hi);
-            }
-            x = x.max(lo + 0.25 * tol).min(hi - 0.25 * tol);
+        while let Some(x) = loc.next() {
             LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
@@ -3711,25 +3706,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.lead(&gr.child, after, &mut yx, bx)?;
             let r = l.eval(&yx, &self.p, bx)?;
             restore(self, mark);
-            let f = located_phi(mon, &r);
-            if l.changed(masks, ra, &r).iter().any(|&c| c) {
-                hi = x;
-                fhi = f;
+            let switched = l.changed(masks, ra, &r).iter().any(|&c| c);
+            loc.update(x, switched, located_phi(mon, &r));
+            if switched {
                 rhi = r;
-                if kept == -1 {
-                    flo *= 0.5;
-                }
-                kept = -1;
-            } else {
-                lo = x;
-                flo = f;
-                if kept == 1 {
-                    fhi *= 0.5;
-                }
-                kept = 1;
             }
         }
-        Ok((hi, rhi))
+        Ok((loc.hi(), rhi))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
