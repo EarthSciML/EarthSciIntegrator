@@ -87,14 +87,18 @@ A restart file (spec/run-config.md §7.3, D198) is a checkpoint written to disk 
 | Field | Contents |
 |---|---|
 | `format`, `version` | `"earthsci-integrator-restart"`, `1`. A reader refuses any other. |
-| `esm_integrator` | The spec version of the run that wrote it. |
+| `esm_integrator` | The spec version of the run that wrote it, which must be the reader's. |
 | `element_type` | `"f32"` or `"f64"`, the state's element type; a run of another type refuses the file. |
 | `tspan` | $[t_0, t_f]$, which must be the resuming run's bit for bit. |
 | `macro_dt` | The fixed macro step, NaN under `step.limits`, which must be the resuming run's bit for bit. |
 | `algs` | Each leaf's node id and method, in schedule order, which must be the resuming run's. |
 | `times` | The restart times of the run that wrote it. Under `step.limits` those up to the file's time must be the resuming run's, since they are tstops. |
+| `plan_sha256` | The plan's identity, or nil for a run built without a plan: the lowercase hex SHA-256 of `plan.json`'s content, as the runtime parsed it and wrote it back compactly, without `restart.from` and `inputs.run_config.sha256`, the two fields that differ between jobs of one run when only `from` is edited. It covers the model's hash, the resolved schedule with its methods and tolerances, the step, the outputs, the restart directory and times and every derived document's hash. It must be the resuming run's (`restart_run_mismatch`). |
+| `start_sha256` | The lowercase hex SHA-256 of the run's initial state and parameters as the caller gave them at $t_0$ (each list's length as a little-endian u64, then each element's bits as a little-endian u64), which must be the resuming run's (`restart_run_mismatch`). The checkpoint's parameters replace the run's only after this check. |
 | `checkpoint` | The checkpoint of §4 at the restart time: the index $k$ of the macro step that starts there and its time, the state, each leaf's persistent state, the parameters and each `every` node's last firing. Under `dt`, the resuming run's boundary $k$ must be that time bit for bit. |
 | `accepted`, `rejected`, `rhs_calls` | The run's counts up to the restart time, which the resumed run continues. |
 | `sinks` | Per output stream, its store `path`, `group` and `records`, the records committed at the restart time (the initial one included), which must equal the resumed run's own count. |
 
-Every number is binary64 or the state's element type and is written exactly, so a checkpoint read back is bitwise the one written. A restart file is read by the implementation that wrote it: step sizes agree across languages only to tolerance (D10).
+Every number is binary64 or the state's element type and is written exactly, so a checkpoint read back is bitwise the one written. Maps are written in key order (the checkpoint's `every` by node id), so the same checkpoint is always the same bytes.
+
+Before a restart file is written, every file and directory of each output stream is synced to disk, then the restart file is written under a temporary name, synced, renamed and its directory synced; so a restart file on disk never counts records that are not. EarthSciIO's writer does not sync, so the runtime walks each stream's directory itself. Should a stream still hold fewer records than the newest restart file counts (a store from before this rule, or a file system that lost writes), a run under `from: "latest"` warns and tries the next older restart file, down to the oldest; a store behind every restart file, or behind the file a `from` path names, is refused. A restart file is read by the implementation that wrote it: step sizes agree across languages only to tolerance (D10).

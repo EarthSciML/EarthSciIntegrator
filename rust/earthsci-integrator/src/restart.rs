@@ -29,6 +29,9 @@ pub struct RestartSpec {
     pub times: Vec<f64>,
     /// Where the run starts, when it resumes.
     pub from: Option<RestartFrom>,
+    /// The plan's identity (see [`plan_sha256`]), set by the runtime when
+    /// it loads a plan; `None` for a run config built without one.
+    pub plan_sha256: Option<String>,
 }
 
 /// Where a resumed run starts.
@@ -43,13 +46,14 @@ pub enum RestartFrom {
 
 impl RestartSpec {
     /// Reads the plan's `restart` object: `path` (absolute), `times`
-    /// (ascending) and an optional `from` (`"latest"` or an absolute path).
+    /// (ascending) and an optional `from` (`"latest"` or an absolute path),
+    /// with the `plan_sha256` the runtime adds when it loads the plan.
     pub fn from_plan(v: &Value) -> Result<Self, Error> {
         let bad = |m: &str| Error::Config(format!("plan restart: {m}"));
         let obj = v.as_object().ok_or_else(|| bad("expected an object"))?;
         if let Some(k) = obj
             .keys()
-            .find(|k| !["path", "times", "from"].contains(&k.as_str()))
+            .find(|k| !["path", "times", "from", "plan_sha256"].contains(&k.as_str()))
         {
             return Err(bad(&format!("unknown key {k:?}")));
         }
@@ -79,7 +83,17 @@ impl RestartSpec {
             }
             Some(other) => return Err(bad(&format!("from {other}"))),
         };
-        Ok(RestartSpec { path, times, from })
+        let plan_sha256 = match obj.get("plan_sha256") {
+            None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(other) => return Err(bad(&format!("plan_sha256 {other}"))),
+        };
+        Ok(RestartSpec {
+            path,
+            times,
+            from,
+            plan_sha256,
+        })
     }
 
     /// Whether `t` is a restart time, bit for bit.
@@ -97,6 +111,52 @@ impl RestartSpec {
             Some(RestartFrom::Latest) => Ok(list(&self.path)?.pop().map(|(_, p)| p)),
         }
     }
+}
+
+/// The identity of a plan for restart files (spec/tape.md §6): the hex
+/// SHA-256 of `plan.json`'s content without what may differ between the
+/// jobs of one run, `restart.from` and the run config's file hash
+/// (`inputs.run_config.sha256`, which changes with `from`). The rest is
+/// kept: the model's hash, the resolved schedule with its methods and
+/// tolerances, the step, the outputs, the restart directory and times, and
+/// each derived document's hash.
+pub fn plan_sha256(plan: &Value) -> String {
+    let mut plan = plan.clone();
+    if let Some(r) = plan.get_mut("restart").and_then(Value::as_object_mut) {
+        r.remove("from");
+        r.remove("plan_sha256");
+    }
+    if let Some(r) = plan
+        .pointer_mut("/inputs/run_config")
+        .and_then(Value::as_object_mut)
+    {
+        r.remove("sha256");
+    }
+    let bytes = serde_json::to_vec(&plan).expect("a JSON value serializes");
+    sha256_hex(&bytes)
+}
+
+/// The identity of a run's start (spec/tape.md §6): the hex SHA-256 of the
+/// bits of its initial state and parameters, which a caller gives the run.
+pub fn start_sha256<T: Scalar>(u0: &[T], p: &[f64]) -> String {
+    let mut bytes = Vec::with_capacity(16 + 8 * (u0.len() + p.len()));
+    bytes.extend((u0.len() as u64).to_le_bytes());
+    for x in u0 {
+        bytes.extend(x.to_bits_u64().to_le_bytes());
+    }
+    bytes.extend((p.len() as u64).to_le_bytes());
+    for x in p {
+        bytes.extend(x.to_bits().to_le_bytes());
+    }
+    sha256_hex(&bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// How many records an output stream holds after its sample at `t`.
@@ -129,6 +189,10 @@ pub struct RestartFile<T> {
     pub algs: Vec<(String, String)>,
     /// The restart times of the run that wrote it.
     pub times: Vec<f64>,
+    /// The plan's identity ([`plan_sha256`]), `None` for a run without a plan.
+    pub plan_sha256: Option<String>,
+    /// The initial state's and parameters' identity ([`start_sha256`]).
+    pub start_sha256: String,
     /// The checkpoint at the restart time (spec/tape.md §4).
     pub checkpoint: Checkpoint<T>,
     /// Accepted and rejected steps and right-hand-side calls before it.
@@ -201,7 +265,8 @@ pub fn write<T: Scalar>(dir: &Path, file: &RestartFile<T>) -> Result<PathBuf, Er
     Ok(target)
 }
 
-/// Reads a restart file and checks its format, version and element type.
+/// Reads a restart file and checks its format, version, spec version and
+/// element type.
 pub fn read<T: Scalar>(path: &Path) -> Result<RestartFile<T>, Error> {
     let err =
         |e: &dyn std::fmt::Display| Error::Config(format!("restart file {}: {e}", path.display()));
@@ -211,6 +276,13 @@ pub fn read<T: Scalar>(path: &Path) -> Result<RestartFile<T>, Error> {
         return Err(err(&format!(
             "format {} version {}; this implementation reads {FORMAT} version {VERSION}",
             file.format, file.version
+        )));
+    }
+    if file.esm_integrator != crate::SPEC_VERSION {
+        return Err(err(&format!(
+            "written under esm_integrator {}; this implementation is {}",
+            file.esm_integrator,
+            crate::SPEC_VERSION
         )));
     }
     if file.element_type != T::NAME {
@@ -251,6 +323,8 @@ mod tests {
             macro_dt: 0.1,
             algs: vec![("root".into(), "Euler".into())],
             times: vec![0.5, 1.0],
+            plan_sha256: Some("ab".into()),
+            start_sha256: start_sha256(&[1.0_f64], &[2.0]),
             checkpoint: cp(k),
             accepted: 7,
             rejected: 1,
@@ -271,6 +345,7 @@ mod tests {
             path: dir.clone(),
             times: vec![1.0],
             from: Some(RestartFrom::Latest),
+            plan_sha256: None,
         };
         let latest = spec.start_file().unwrap().unwrap();
         let back: RestartFile<f64> = read(&latest).unwrap();
@@ -278,6 +353,125 @@ mod tests {
         assert_eq!(back.sinks, file(10).sinks);
         assert_eq!((back.accepted, back.rejected, back.rhs_calls), (7, 1, 99));
         assert!(read::<f32>(&latest).is_err());
+        // Another spec version is refused.
+        let mut other = file(11);
+        other.esm_integrator = "0.0.0".into();
+        let path = write(&dir, &other).unwrap();
+        let err = read::<f64>(&path).unwrap_err().to_string();
+        assert!(err.contains("esm_integrator 0.0.0"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restart file of a run past its first steps: adaptive leaves'
+    /// controller histories, a shard-scoped leaf's units, composition and
+    /// signal, a leaf's held tendencies and two `every` nodes. It reads
+    /// back bitwise, and two files of the same checkpoint are the same
+    /// bytes whatever order its `every` map holds its nodes in.
+    #[test]
+    fn a_filled_checkpoint_round_trips_on_disk_byte_for_byte() {
+        use earthsci_integrator_solvers::controller::ControllerState;
+        let dir = std::env::temp_dir().join(format!("esi-restart-filled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctrl = |e: f64| ControllerState {
+            eold: e,
+            pid_eps: [e / 3.0, -e / 7.0],
+            accepted_any: true,
+        };
+        let unit = |c: f64| LeafPersist {
+            proposal: Some(c * 1e-3),
+            ..LeafPersist::new(Some(ctrl(c)))
+        };
+        let shard_leaf = LeafPersist {
+            proposal: Some(0.0125),
+            ctrl: Some(ctrl(0.7)),
+            units: vec![unit(0.1), unit(0.3)],
+            shards: vec![vec![0, 2], vec![1, 3]],
+            signal: vec![0.5, f64::EPSILON, -0.0, 1.0 / 3.0],
+            signal_step: Some(4),
+            recorded: vec![vec![0, 2], vec![1, 3]],
+            held: vec![],
+        };
+        let held_leaf = LeafPersist {
+            proposal: Some(1.0 / 7.0),
+            held: vec![Some(vec![-1.5e-300, 2.0_f64.sqrt()]), None],
+            ..LeafPersist::new(Some(ctrl(0.9)))
+        };
+        let every = |order: &[(&str, f64)]| {
+            let mut m = HashMap::new();
+            for (k, v) in order {
+                m.insert(k.to_string(), *v);
+            }
+            m
+        };
+        let cp = |every: HashMap<String, f64>| Checkpoint {
+            macro_index: 4,
+            t: 0.4,
+            u: vec![0.1_f64 + 0.2, -1e-310, 7.0],
+            leaves: vec![
+                shard_leaf.clone(),
+                held_leaf.clone(),
+                LeafPersist::new(None),
+            ],
+            p: vec![0.25, -3.0],
+            every,
+        };
+        let file = |cp: Checkpoint<f64>| RestartFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            esm_integrator: crate::SPEC_VERSION.into(),
+            element_type: "f64".into(),
+            tspan: (0.0, 1.0),
+            macro_dt: 0.1,
+            algs: vec![
+                ("chem".into(), "Rodas4".into()),
+                ("adv".into(), "SSPRK33".into()),
+            ],
+            times: vec![0.2, 0.4],
+            plan_sha256: Some("0123".into()),
+            start_sha256: "4567".into(),
+            checkpoint: cp,
+            accepted: 12,
+            rejected: 2,
+            rhs_calls: 140,
+            sinks: vec![],
+        };
+        let a = cp(every(&[("rad", 0.3), ("photolysis", 0.2)]));
+        let b = cp(every(&[("photolysis", 0.2), ("rad", 0.3)]));
+        let pa = write(&dir.join("a"), &file(a.clone())).unwrap();
+        let pb = write(&dir.join("b"), &file(b)).unwrap();
+        let bytes = std::fs::read(&pa).unwrap();
+        assert_eq!(bytes, std::fs::read(&pb).unwrap());
+        let at = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle);
+        assert!(at(b"photolysis").unwrap() < at(b"rad").unwrap());
+        let back: RestartFile<f64> = read(&pa).unwrap();
+        assert!(back.checkpoint.bitwise_eq(&a));
+        assert_eq!(back.checkpoint.leaves, a.leaves);
+        assert_eq!(back.algs, file(a.clone()).algs);
+        assert_eq!((back.accepted, back.rejected, back.rhs_calls), (12, 2, 140));
+        assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plan_identity_ignores_from_and_the_run_config_hash_only() {
+        let plan = serde_json::json!({
+            "inputs": {"run_config": {"path": "r.json", "sha256": "aa"}, "model": {"sha256": "bb"}},
+            "restart": {"path": "/r", "times": [1.0], "from": "latest"},
+            "schedule": {"leaf": "x", "reltol": 1e-3},
+        });
+        let mut same = plan.clone();
+        same["inputs"]["run_config"]["sha256"] = "cc".into();
+        same["restart"]["from"] = "/r/restart_0000000001.msgpack".into();
+        assert_eq!(plan_sha256(&plan), plan_sha256(&same));
+        let mut other = plan.clone();
+        other["schedule"]["reltol"] = 1e-4.into();
+        assert_ne!(plan_sha256(&plan), plan_sha256(&other));
+        let mut other = plan.clone();
+        other["inputs"]["model"]["sha256"] = "cc".into();
+        assert_ne!(plan_sha256(&plan), plan_sha256(&other));
+        assert_ne!(
+            start_sha256(&[1.0_f64], &[2.0]),
+            start_sha256(&[1.0_f64], &[2.5])
+        );
     }
 }

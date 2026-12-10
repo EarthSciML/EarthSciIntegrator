@@ -4,6 +4,34 @@ use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::{check_destinations, node_name, valid_group, Output};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Why the output streams could not be reopened at a restart (D198).
+pub(crate) enum ResumeError {
+    /// A store holds fewer records than the restart needs: records a
+    /// crashed machine never wrote to disk. An older restart may do.
+    /// Only the filesystem streams construct it.
+    #[cfg_attr(
+        not(all(feature = "zarr-output", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    Behind(Error),
+    /// Any other failure.
+    Failed(Error),
+}
+
+impl From<Error> for ResumeError {
+    fn from(e: Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<ResumeError> for Error {
+    fn from(e: ResumeError) -> Self {
+        match e {
+            ResumeError::Behind(e) | ResumeError::Failed(e) => e,
+        }
+    }
+}
+
 pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()))
 }
@@ -270,6 +298,44 @@ mod filesystem {
         Ok(())
     }
 
+    /// Removes the stream this integrator wrote at `s`'s destination, if
+    /// any: its arrays and manifest, then its claim. The group's own
+    /// `zarr.json`, which the writer rewrites, and any other node stay.
+    fn discard(s: &Sink) -> std::io::Result<()> {
+        let dest = s.destination();
+        if !dest.join(CLAIM).exists() {
+            return Ok(());
+        }
+        for name in s.nodes().filter(|&n| n != "zarr.json") {
+            let p = dest.join(name);
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(&p)?,
+                Ok(_) => fs::remove_file(&p)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        fs::remove_file(dest.join(CLAIM))
+    }
+
+    /// Syncs every file and directory under `dir` to disk.
+    fn sync_tree(dir: &std::path::Path) -> std::io::Result<()> {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d)? {
+                let e = e?;
+                let p = e.path();
+                if e.file_type()?.is_dir() {
+                    stack.push(p);
+                } else {
+                    fs::File::open(&p)?.sync_all()?;
+                }
+            }
+            fs::File::open(&d)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn fields(s: &Sink, names: &[String]) -> Vec<Field> {
         s.variables
             .iter()
@@ -286,16 +352,28 @@ mod filesystem {
     }
 
     impl<'a> Streams<'a> {
+        /// Creates the streams of a run that starts at `time`. With
+        /// `overwrite`, a stream this integrator already wrote at a
+        /// destination (one with its claim) is removed first: a run under
+        /// `restart.from: "latest"` that finds no restart file starts over
+        /// (D198), and a job killed before its first restart left its
+        /// records there. A destination it did not claim is still refused.
         pub(crate) fn open(
             output: Option<&'a Output>,
             names: &[String],
             time: f64,
+            overwrite: bool,
         ) -> Result<Self, Error> {
             let mut active = vec![];
             let Some(output) = output else {
                 return Ok(Self { active });
             };
             check_destinations(&output.sinks).map_err(Error::Config)?;
+            if overwrite {
+                for s in &output.sinks {
+                    discard(s).map_err(|e| failure(s, time, e, ""))?;
+                }
+            }
             for s in &output.sinks {
                 preflight(s).map_err(|e| failure(s, time, e, ""))?;
             }
@@ -352,7 +430,7 @@ mod filesystem {
             names: &[String],
             time: f64,
             recorded: Option<&[crate::restart::SinkPosition]>,
-        ) -> Result<Self, Error> {
+        ) -> Result<Self, ResumeError> {
             let mut active = vec![];
             let Some(output) = output else {
                 return Ok(Self { active });
@@ -373,7 +451,8 @@ mod filesystem {
                                 "the restart file records {found:?} records for this stream, the run {committed}"
                             ),
                             "",
-                        ));
+                        )
+                        .into());
                     }
                 }
                 let dest = s.destination();
@@ -416,14 +495,19 @@ mod filesystem {
                 };
                 let (writer, n) = open().map_err(|e| failure(s, time, e, ""))?;
                 if n != committed as u64 {
-                    return Err(failure(
+                    let e = failure(
                         s,
                         time,
                         format!(
                             "the store holds {n} records up to the restart, the run {committed}"
                         ),
                         "",
-                    ));
+                    );
+                    return Err(if n < committed as u64 {
+                        ResumeError::Behind(e)
+                    } else {
+                        ResumeError::Failed(e)
+                    });
                 }
                 active.push(Stream {
                     sink: s,
@@ -433,6 +517,18 @@ mod filesystem {
                 });
             }
             Ok(Self { active })
+        }
+
+        /// Syncs each stream's files to disk, so that the records a restart
+        /// file counts survive a crash of the machine, not only of the
+        /// process (D198). EarthSciIO's writer flushes to the file system
+        /// but does not sync.
+        pub(crate) fn sync(&self) -> Result<(), Error> {
+            for s in &self.active {
+                sync_tree(&s.sink.destination())
+                    .map_err(|e| failure(s.sink, f64::NAN, e, &self.prefix()))?;
+            }
+            Ok(())
         }
 
         /// Each stream's record count (D198).
@@ -517,7 +613,12 @@ pub(crate) struct Streams;
 
 #[cfg(not(all(feature = "zarr-output", not(target_arch = "wasm32"))))]
 impl Streams {
-    pub(crate) fn open(output: Option<&Output>, _: &[String], _: f64) -> Result<Self, Error> {
+    pub(crate) fn open(
+        output: Option<&Output>,
+        _: &[String],
+        _: f64,
+        _: bool,
+    ) -> Result<Self, Error> {
         if output.is_some() {
             return Err(Error::Unimplemented(
                 "planned Zarr sinks require the native zarr-output feature".into(),
@@ -530,8 +631,11 @@ impl Streams {
         names: &[String],
         time: f64,
         _: Option<&[crate::restart::SinkPosition]>,
-    ) -> Result<Self, Error> {
-        Self::open(output, names, time)
+    ) -> Result<Self, ResumeError> {
+        Ok(Self::open(output, names, time, false)?)
+    }
+    pub(crate) fn sync(&self) -> Result<(), Error> {
+        Ok(())
     }
     pub(crate) fn positions(&self) -> Vec<crate::restart::SinkPosition> {
         Vec::new()

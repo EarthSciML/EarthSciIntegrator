@@ -663,7 +663,11 @@ group, record time and recorded commit counts. Replay leaves the stores
 untouched. A run resumed from a restart file (below) reopens each stream at
 the restart time: it keeps the records up to it, truncates any later ones,
 checks the count against its own and the restart file's, and appends from
-there. MPI region writers are outside this append contract.
+there. A run under `restart.from: "latest"` that finds no restart file
+starts at $t_0$ and first removes the streams this integrator wrote at its
+sinks' destinations (each one's arrays, manifest and writer claim), so a job
+killed before its first restart can be resubmitted unchanged. MPI region
+writers are outside this append contract.
 
 #### Restart
 

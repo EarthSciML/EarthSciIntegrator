@@ -11,7 +11,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
-use crate::restart::{RestartFile, RestartSpec, SinkPosition};
+use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
 use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
@@ -4570,9 +4570,10 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Reads the restart file `path` and checks that this run wrote it
     /// (spec/tape.md §6): its interval, macro step, leaves and methods,
-    /// and, under `step.limits`, the restart times up to it, which are
-    /// tstops and so shape the macro steps before it.
-    fn read_restart(&self, path: &std::path::Path) -> Result<Start<T>, Error> {
+    /// under `step.limits` the restart times up to it, which are tstops
+    /// and so shape the macro steps before it, its plan (`plan_sha256`) and
+    /// its initial state and parameters (`start`).
+    fn read_restart(&self, path: &std::path::Path, start: Option<&str>) -> Result<Start<T>, Error> {
         let f: RestartFile<T> = crate::restart::read(path)?;
         let bad = |m: String| Error::Config(format!("restart file {}: {m}", path.display()));
         if f.tspan.0.to_bits() != self.tspan.0.to_bits()
@@ -4603,6 +4604,20 @@ impl<T: Scalar> RunSpec<T> {
                     "written with other restart times, which are tstops under step.limits".into(),
                 ));
             }
+        }
+        let ours = self.restart.as_ref().and_then(|r| r.plan_sha256.as_deref());
+        if f.plan_sha256.as_deref() != ours {
+            return Err(bad(format!(
+                "restart_run_mismatch: written under another plan (plan_sha256 {}, this run's {}): another model, schedule, tolerance, step, output or restart setting",
+                f.plan_sha256.as_deref().unwrap_or("none"),
+                ours.unwrap_or("none")
+            )));
+        }
+        if start.is_some_and(|s| s != f.start_sha256) {
+            return Err(bad(
+                "restart_run_mismatch: written by a run with another initial state or parameters"
+                    .into(),
+            ));
         }
         Ok(Start {
             cp: f.checkpoint,
@@ -4690,46 +4705,79 @@ impl<T: Scalar> RunSpec<T> {
         // A forward run whose restart names a `from` starts from that
         // restart file (D198); a replay never does.
         let restart = self.restart.as_ref().filter(|_| tape.is_none());
-        let start = match (start, restart) {
-            (Some(s), _) => Some(s),
-            (None, Some(r)) => match r.start_file()? {
-                Some(path) => Some(self.read_restart(&path)?),
-                None if r.from.is_none() && !crate::restart::list(&r.path)?.is_empty() => {
+        if start.is_some() && restart.is_some() {
+            return Err(Error::Config(
+                "a run with restart files resumes from them, not from an in-memory checkpoint"
+                    .into(),
+            ));
+        }
+        // The identity of the run's start, which its restart files carry.
+        let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
+        let outputs = output.filter(|_| tape.is_none());
+        let names = &self.problem.variables;
+        let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
+            self.check_start(&s.cp)?;
+            let streams =
+                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+            Ok((s.cp, s.counts, streams))
+        };
+        let fresh = |overwrite: bool| -> Result<_, Error> {
+            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            streams.sample(t0, u0)?;
+            let cp = Checkpoint {
+                macro_index: 0,
+                t: t0,
+                u: u0.to_vec(),
+                leaves: self.schedule.initial_persist(),
+                p: p.to_vec(),
+                every: HashMap::new(),
+            };
+            Ok((cp, [0; 3], streams))
+        };
+        let (initial, counts, mut streams) = match (start, restart) {
+            (Some(s), _) => resume(s)?,
+            (None, None) => fresh(false)?,
+            (None, Some(r)) => match &r.from {
+                None if !crate::restart::list(&r.path)?.is_empty() => {
                     return Err(Error::Config(format!(
                         "the restart directory {} already holds restart files; resume with restart.from or start in an empty directory",
                         r.path.display()
                     )))
                 }
-                None => None,
+                None => fresh(false)?,
+                Some(RestartFrom::File(path)) => {
+                    resume(self.read_restart(path, start_sha256.as_deref())?)?
+                }
+                // From the newest restart file, or at t0, over the streams
+                // a job killed before its first restart left (D198).
+                Some(RestartFrom::Latest) => {
+                    let files = crate::restart::list(&r.path)?;
+                    if files.is_empty() {
+                        fresh(true)?
+                    } else {
+                        let mut found = None;
+                        for (i, (_, path)) in files.iter().enumerate().rev() {
+                            match resume(self.read_restart(path, start_sha256.as_deref())?) {
+                                Ok(x) => {
+                                    found = Some(x);
+                                    break;
+                                }
+                                // A store behind the restart file: its records were
+                                // lost with the machine. The next older file may do.
+                                Err(crate::output::ResumeError::Behind(e)) if i > 0 => {
+                                    eprintln!(
+                                        "warning: not resuming from restart file {}: {e}; trying {}",
+                                        path.display(),
+                                        files[i - 1].1.display()
+                                    );
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        found.expect("the loop returns or finds a restart")
+                    }
+                }
             },
-            (None, None) => None,
-        };
-        let outputs = output.filter(|_| tape.is_none());
-        let (initial, counts, mut streams) = match start {
-            Some(s) => {
-                self.check_start(&s.cp)?;
-                let streams = crate::output::Streams::resume(
-                    outputs,
-                    &self.problem.variables,
-                    s.cp.t,
-                    s.sinks.as_deref(),
-                )?;
-                (s.cp, s.counts, streams)
-            }
-            None => {
-                let mut streams =
-                    crate::output::Streams::open(outputs, &self.problem.variables, t0)?;
-                streams.sample(t0, u0)?;
-                let cp = Checkpoint {
-                    macro_index: 0,
-                    t: t0,
-                    u: u0.to_vec(),
-                    leaves: self.schedule.initial_persist(),
-                    p: p.to_vec(),
-                    every: HashMap::new(),
-                };
-                (cp, [0; 3], streams)
-            }
         };
         let t_start = initial.t;
         let mut u = initial.u.clone();
@@ -4892,6 +4940,8 @@ impl<T: Scalar> RunSpec<T> {
                     every: every_last.clone(),
                 };
                 if let Some(r) = restart_now {
+                    // The records the file counts reach the disk first.
+                    streams.sync()?;
                     // The counts so far: under history they are the tape's.
                     let (accepted, rejected) = if history {
                         let (a, r) = out.tape.step_counts();
@@ -4910,6 +4960,8 @@ impl<T: Scalar> RunSpec<T> {
                             macro_dt: self.macro_dt,
                             algs: self.schedule.algs(),
                             times: r.times.clone(),
+                            plan_sha256: r.plan_sha256.clone(),
+                            start_sha256: start_sha256.clone().unwrap_or_default(),
                             checkpoint: cp.clone(),
                             accepted,
                             rejected,
