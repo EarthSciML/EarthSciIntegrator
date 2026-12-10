@@ -887,8 +887,10 @@ impl Document {
             ));
         }
         let array_inputs = Arc::new(ArrayInputs::new(prog.program(), params));
+        let prog = Arc::new(prog);
+        timeline.register(&prog);
         Ok(Document {
-            prog: Arc::new(prog),
+            prog,
             p_index,
             array_inputs,
             timeline,
@@ -2053,6 +2055,66 @@ pub struct LoadedPlan<T: Scalar> {
     /// epoch for a plan without `forcing`. Its refresh times are the
     /// `forcing_refresh` tstops.
     pub timeline: Arc<ForcingTimeline>,
+    /// The plan's initial state for other defaults (D218): `None` for a plan
+    /// held in memory.
+    pub initial: Option<InitialStates>,
+}
+
+/// A loaded plan's initial state with other `default`s of its variables
+/// (D218): EarthSciAST's initial state of the first operator's
+/// right-hand-side document (its defaults and `ic` equations, spec/
+/// operator-interface.md §8.2), with those defaults replaced, as a plan
+/// whose documents' defaults were edited would start.
+#[derive(Clone)]
+pub struct InitialStates {
+    path: std::path::PathBuf,
+    tspan: (f64, f64),
+    arrays: bool,
+    dofs: Arc<Dofs>,
+    /// Why it is refused: an `ic` equation reads data (§8.4.5).
+    refused: Option<String>,
+    doc: Arc<std::sync::OnceLock<Arc<Value>>>,
+}
+
+impl InitialStates {
+    /// The initial state in canonical order with each variable `"M.x"` of
+    /// `defaults` at the given `default` (a number, or nested arrays with
+    /// the first index outermost, as a document writes it). A name the
+    /// document does not declare with a default is passed over.
+    pub fn with_defaults(
+        &self,
+        defaults: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<f64>, Error> {
+        let cfg = |m: String| Error::Config(format!("{}: {m}", self.path.display()));
+        if let Some(why) = &self.refused {
+            return Err(Error::Unimplemented(why.clone()));
+        }
+        let doc = match self.doc.get() {
+            Some(d) => d.clone(),
+            None => {
+                let text = std::fs::read_to_string(&self.path).map_err(|e| cfg(e.to_string()))?;
+                let d: Value = serde_json::from_str(&text).map_err(|e| cfg(e.to_string()))?;
+                self.doc.get_or_init(|| Arc::new(d)).clone()
+            }
+        };
+        let mut doc = Arc::unwrap_or_clone(doc);
+        for (name, value) in defaults {
+            let var = name.split_once('.').and_then(|(m, v)| {
+                doc["models"][m]["variables"]
+                    .get_mut(v)
+                    .filter(|x| x.get("default").is_some())
+            });
+            // A variable this document does not declare cannot reach its
+            // initial state.
+            if let Some(var) = var {
+                var["default"] = value.clone();
+            }
+        }
+        let base = self.path.parent().map(Path::to_path_buf);
+        let (prob, _) =
+            build_input(ProblemInput::Json(&doc), self.tspan, self.arrays, base).map_err(cfg)?;
+        initial_state(&prob, &self.dofs).map_err(cfg)
+    }
 }
 
 fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
@@ -2160,6 +2222,38 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// says (operator-interface.md §8.4).
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
     load_plan_from(PlanFiles::Dir(dir, false), data)
+}
+
+/// [`load_plan_with`], every document reading its array parameters from
+/// run-time slots (EarthSciAST's `runtime_array_parameters`), so that the
+/// loaded plan can be run again with other array parameters, set by
+/// [`ForcingTimeline::set_array_parameter`] on its
+/// [`timeline`](LoadedPlan::timeline) (D218). The documents compute what
+/// they compute with the array parameters folded in, at the values set.
+pub fn load_plan_with_array_inputs<T: Scalar>(
+    dir: &Path,
+    data: &DataOptions,
+) -> Result<LoadedPlan<T>, Error> {
+    load_plan_from(PlanFiles::Dir(dir, true), data)
+}
+
+/// Marks the names a solve method's `scale` gives anywhere in `node` as
+/// fixed at load (D218).
+fn fix_scales(node: &Value, timeline: &ForcingTimeline) {
+    match node {
+        Value::Object(o) => {
+            if let Some(Value::Object(scale)) = o.get("method").and_then(|m| m.get("scale")) {
+                for (z, v) in scale {
+                    if let Some(name) = v.as_str() {
+                        timeline.fix(name, format!("the scale of {z}"));
+                    }
+                }
+            }
+            o.values().for_each(|v| fix_scales(v, timeline));
+        }
+        Value::Array(a) => a.iter().for_each(|v| fix_scales(v, timeline)),
+        _ => {}
+    }
 }
 
 /// [`load_plan`] of a plan held in memory: its files by their paths
@@ -2506,6 +2600,7 @@ fn load_plan_from<T: Scalar>(
 
     // The data (§8.4): the plan's model, its providers, the forcing epochs
     // and, when an `ic` equation reads data, the initial state at t0.
+    let mut ic_reads_data = false;
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0))
     } else {
@@ -2541,6 +2636,7 @@ fn load_plan_from<T: Scalar>(
         let first = built.first().expect("at least one operator");
         let ic_reads = earthsci_integrator_planner::model::ic_reads(first.rhs_prog.flattened());
         if forcing.keys().any(|name| ic_reads.contains(name)) {
+            ic_reads_data = true;
             // §8.4.5: the initial state of EarthSciAST's Problem of the first
             // operator's derived document with the model's providers,
             // permuted into canonical order. Its initial conditions include
@@ -2552,6 +2648,24 @@ fn load_plan_from<T: Scalar>(
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
         }
         Arc::new(timeline)
+    };
+    // A solve's scales are read from its residual document's defaults
+    // (spec/methods.md §15.1), not from the run-time slots.
+    fix_scales(&plan["schedule"], &timeline);
+    // D218: the initial state with other defaults, from the first
+    // operator's right-hand-side document.
+    let initial = match src {
+        PlanFiles::Dir(dir, arrays) => Some(InitialStates {
+            path: dir.join(&built.first().expect("at least one operator").rhs_path),
+            tspan,
+            arrays,
+            dofs: Arc::new(m.dofs.clone()),
+            refused: ic_reads_data.then(|| {
+                "the initial state with other defaults where an ic equation reads data".to_string()
+            }),
+            doc: Arc::default(),
+        }),
+        PlanFiles::Memory(..) => None,
     };
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
@@ -2622,6 +2736,8 @@ fn load_plan_from<T: Scalar>(
                                     .map(|i| Some(crate::algebraic::Bound::Param(i)))
                                     .collect()
                             } else {
+                                timeline
+                                    .fix(pn, format!("the bound of {z} of operator {}", b.name));
                                 crate::algebraic::array_default(&doc, pn, &ext)
                                     .map_err(|e| refuse(&b.name, &b.rhs_path, e))?
                                     .into_iter()
@@ -3221,6 +3337,7 @@ fn load_plan_from<T: Scalar>(
         tspan,
         state_dofs,
         timeline,
+        initial,
     })
 }
 

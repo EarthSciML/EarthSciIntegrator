@@ -23,7 +23,7 @@
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
-use earthsci_integrator_planner::numeric::Forcing;
+use earthsci_integrator_planner::numeric::{Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -502,6 +502,17 @@ pub struct ForcingTimeline {
     /// `k - 1`'s for one with one record, the limit from the left of its
     /// piecewise-constant values. Entry 0 is epoch 0's.
     at_boundary: Vec<Forcing>,
+    /// The run's array parameters: the programs of the plan's documents,
+    /// whose run-time slots take values set between runs (D218).
+    inputs: Arc<ArrayInputsRegistry>,
+}
+
+/// The programs of a plan's documents, and the array parameters a solve
+/// reads at load (a bound or scale), which therefore cannot be set.
+#[derive(Debug, Default)]
+struct ArrayInputsRegistry {
+    programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
+    fixed: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl ForcingTimeline {
@@ -511,7 +522,58 @@ impl ForcingTimeline {
             boundaries: vec![t0],
             epochs: vec![Forcing::empty()],
             at_boundary: vec![Forcing::empty()],
+            inputs: Arc::default(),
         }
+    }
+
+    /// Takes `prog`, a program of one of the plan's documents, among those
+    /// [`set_array_parameter`](Self::set_array_parameter) sets.
+    pub(crate) fn register(&self, prog: &Arc<Program>) {
+        self.inputs
+            .programs
+            .lock()
+            .expect("array inputs")
+            .push(Arc::downgrade(prog));
+    }
+
+    /// Marks the array parameter `name` as read when the plan was loaded,
+    /// for the reason `why`: it cannot be set.
+    pub(crate) fn fix(&self, name: &str, why: String) {
+        self.inputs
+            .fixed
+            .lock()
+            .expect("array inputs")
+            .entry(name.to_string())
+            .or_insert(why);
+    }
+
+    /// Sets the values of the array parameter `name`, column-major, for
+    /// every later evaluation of the plan's documents, in place of its
+    /// `default` (D218): the run-time option to run a loaded plan again
+    /// with other array parameters, as [`crate::schedule::RunSpec::forward`]
+    /// takes other scalar parameters and initial states. The documents read
+    /// array parameters from run-time slots only when the plan binds one by
+    /// `uses_increment` or the plan was loaded with
+    /// [`crate::planned::load_plan_with_array_inputs`]. Returns the number
+    /// of the documents' programs that read it; setting one that a solve
+    /// read when the plan was loaded (a bound or a scale) is an error, as is
+    /// a value of the wrong length.
+    pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
+        if let Some(why) = self.inputs.fixed.lock().expect("array inputs").get(name) {
+            return Err(format!(
+                "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
+            ));
+        }
+        let values: Arc<[f64]> = Arc::from(values);
+        let mut programs = self.inputs.programs.lock().expect("array inputs");
+        programs.retain(|p| p.strong_count() > 0);
+        let mut n = 0;
+        for p in programs.iter().filter_map(std::sync::Weak::upgrade) {
+            if p.set_array_parameter(name, &values)? {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
@@ -588,6 +650,7 @@ impl ForcingTimeline {
             boundaries,
             epochs,
             at_boundary,
+            inputs: Arc::default(),
         }
     }
 
