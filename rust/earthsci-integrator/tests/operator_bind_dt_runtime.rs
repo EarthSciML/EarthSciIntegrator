@@ -1,6 +1,7 @@
 //! An operator's `bind_dt` applies wherever the operator is advanced
 //! (spec/run-config.md §4.4): on a leaf that gives no `bind_dt` of its own,
-//! and on a leaf that names the operator in `frozen`.
+//! and on a leaf that names the operator in `frozen`; and `"node"` there is
+//! the Δ the node received, the substep inside a `subcycle`.
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::RunSpec;
@@ -63,5 +64,28 @@ fn an_operator_binding_reaches_the_leaf_that_freezes_it() {
     assert_eq!(out.len(), 3);
     for (x, _) in out {
         assert_eq!(x, 2.0);
+    }
+}
+
+/// `"node"` inside a subcycle (spec/run-config.md §4.4, §4.8) is the substep,
+/// 0.25/2: each forward Euler step of 0.0625 with `Relax.dt` = 0.125 halves
+/// 2 - x, four steps per macro step. Bound to the leaf's step, x would land on
+/// 2; bound to the macro step, 2 - x would shrink by 3/4 per step.
+#[test]
+fn an_operator_node_binding_inside_a_subcycle_is_the_substep() {
+    for case in ["subcycle", "coupled"] {
+        let out = run(case);
+        assert_eq!(out.len(), 3);
+        let mut y = 1.0_f64;
+        for (i, (x, yy)) in out.into_iter().enumerate() {
+            let k = i as i32 + 1;
+            assert_eq!(x, 2.0 - 2.0_f64.powi(1 - 4 * k), "{case}");
+            y *= if case == "subcycle" {
+                0.875
+            } else {
+                (1.0 - 0.0625 * 0.5_f64).powi(4)
+            };
+            assert!((yy - y).abs() <= 1e-14 * y, "{case}: {yy} vs {y}");
+        }
     }
 }

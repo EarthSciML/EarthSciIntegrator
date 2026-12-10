@@ -111,6 +111,8 @@ const CASES: &[(&str, &str)] = &[
     ("step_increment", "remap"),
     ("operator_bind_dt", "leaf"),
     ("operator_bind_dt", "frozen"),
+    ("operator_bind_dt", "subcycle"),
+    ("operator_bind_dt", "coupled"),
     ("map_parameter", "lagged"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),
