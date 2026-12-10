@@ -553,8 +553,7 @@ fn a_failed_split_step_leaves_the_state_at_its_start() {
             None,
             &mut Default::default(),
         )
-        .err()
-        .expect("the finishing operator's NaN fails the step");
+        .expect_err("the finishing operator's NaN fails the step");
     assert!(err.to_string().contains("finishing"), "{err}");
     assert!(
         u.iter().zip(&y0).all(|(a, b)| a.to_bits() == b.to_bits()),
