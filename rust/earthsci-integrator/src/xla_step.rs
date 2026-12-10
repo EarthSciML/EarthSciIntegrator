@@ -50,7 +50,16 @@
 //! DOFs, and stops at the first one that fails; the driver then replays
 //! the call's steps on the host ([`run_host`], the same kernel) from the
 //! state the call started from, which gives the host path's error (or its
-//! result, if the host disagrees and succeeds).
+//! result, if the host disagrees and succeeds). Every replay is reported
+//! on stderr, a warning line per replayed call and their number at the
+//! run's end, and counted by [`host_replays`].
+//!
+//! # Environment
+//!
+//! `ESI_XLA_STEP_KMAX` (default 4096) is the most steps one call of the
+//! program takes: it sets how the run's steps are batched into calls,
+//! which costs device memory for the per-step inputs, and not what they
+//! compute (D202).
 //!
 //! # What is refused, with the construct named
 //!
@@ -1439,6 +1448,7 @@ mod lowered {
         let mut buf = prog.upload(&u).map_err(Error::Run)?;
         let mut done = 0usize;
         let mut calls = 0usize;
+        let mut replays = 0usize;
         for (s, _) in plan.samples.iter().zip(&need).filter(|x| *x.1) {
             while done < s.after {
                 let end = (done + prog.kmax()).min(s.after);
@@ -1447,11 +1457,17 @@ mod lowered {
                 calls += 1;
                 if let Some(f) = fault {
                     // Replay the call on the host from where it started: the
-                    // host path's error, or its result.
+                    // host path's error, or its result. Said on stderr
+                    // whether or not the profile is on: the run's result is
+                    // the host's for these steps, and the replay costs.
                     HOST_REPLAYS.with(|c| c.set(c.get() + 1));
-                    if profile {
-                        eprintln!("xla_step: fault at step {} of a call of {}", f, steps.len());
-                    }
+                    replays += 1;
+                    eprintln!(
+                        "xla_step: warning: a device fault at step {} of a call of {} steps from t = {}; replaying the call on the host",
+                        f,
+                        steps.len(),
+                        steps[0].t
+                    );
                     let mut v = prog.download(&buf).map_err(Error::Run)?;
                     run_host(&plan, steps, &mut v, p)?;
                     buf = prog.upload(&v).map_err(Error::Run)?;
@@ -1473,9 +1489,11 @@ mod lowered {
         }
         if profile {
             eprintln!(
-                "xla_step: {calls} calls, integration {:.3} s",
+                "xla_step: {calls} calls, {replays} replayed on the host, integration {:.3} s",
                 run_start.elapsed().as_secs_f64()
             );
+        } else if replays > 0 {
+            eprintln!("xla_step: {replays} of {calls} calls replayed on the host");
         }
         outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         if !stream_only && outputs.len() != spec.output_times.len() + 1 {
