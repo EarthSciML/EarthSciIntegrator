@@ -5,7 +5,7 @@
 //! (D211).
 
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{first_pair_size, ForwardRun, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
@@ -214,4 +214,186 @@ fn first_pair_is_estimated() {
     assert!((y[1] - exact).abs() <= 1e-7, "y {y:?}");
     let c = counts(&out);
     assert!(c[0][1] >= 2 && c[0][1].is_multiple_of(2), "{c:?}");
+}
+
+/// D211: an estimate that is NaN, infinite or too small to halve gives the
+/// limit. A NaN in the first evaluation makes §9's estimate about one
+/// machine epsilon of the time, which has no representable midpoint.
+#[test]
+fn first_pair_falls_back_to_the_limit() {
+    use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
+    use earthsci_integrator_solvers::norm::Tolerances;
+    let tol = Tolerances {
+        abstol: vec![1e-8],
+        reltol: 1e-4,
+    };
+    let a = 1.5;
+    let u0 = [1.0f64];
+    let inp = InitDtInput {
+        u0: &u0,
+        t0: a,
+        dtmin: 0.0,
+        dtmax: 0.5,
+        tol: &tol,
+        order: 2,
+        small: 0.5e-6,
+    };
+    let (h, nf) = initial_dt(&inp, &mut |out: &mut [f64], _u: &[f64], _t| {
+        out[0] = f64::NAN
+    });
+    assert_eq!(nf, 1);
+    let b = a + h;
+    assert!(!(a < a + (b - a) / 2.0 && a + (b - a) / 2.0 < b), "{h}");
+    assert_eq!(first_pair_size(a, h, 0.5), 0.5);
+    for h in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        assert_eq!(first_pair_size(a, h, 0.5), 0.5, "{h}");
+    }
+    assert_eq!(first_pair_size(a, 0.01, 0.5), 0.01);
+}
+
+/// The step-doubling controller's order (D210) of `rc`'s subcycle.
+fn controller_order(test: &str, rc: Value, model: &Value) -> u32 {
+    let dir = scratch(&[test]);
+    let path = write_inputs(&dir.join("src"), rc, model);
+    let pdir = dir.join("plan");
+    let _ = std::fs::remove_dir_all(&pdir);
+    plan(&path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&pdir))
+        .unwrap_or_else(|e| panic!("{test}: plan: {e}"));
+    let lp = load_plan::<f64>(&pdir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let SNode::Sequence { children, .. } = &spec.schedule.root else {
+        panic!("{test}: the root is a sequence");
+    };
+    match &children[0] {
+        SNode::GroupedSubcycle {
+            tolerance: Some(t), ..
+        } => t.order,
+        other => panic!("{test}: {other:?}"),
+    }
+}
+
+/// D210: the controller takes the leaf's order only when the child is one
+/// leaf that lags nothing; a child split between two leaves, or a leaf that
+/// freezes an observed outside `tolerance.hold`, is first order.
+#[test]
+fn controller_order_is_structural() {
+    let (rc, model) = inputs("hold");
+    assert_eq!(controller_order("order_one_leaf", rc.clone(), &model), 2);
+    // BackwardEuler: its own order, 1.
+    let mut be = rc.clone();
+    let leaf = &mut be["schedule"]["sequence"][0]["subcycle"]["sequence"][0];
+    leaf["alg"] = json!("BackwardEuler");
+    leaf["implicit_solve"] = json!("linearized");
+    assert_eq!(controller_order("order_backward_euler", be, &model), 1);
+    // The regime frozen at each step's start (freeze, D189), not held over
+    // the trial: a lag.
+    let mut fr = rc.clone();
+    fr["schedule"]["sequence"][0]["tolerance"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hold");
+    fr["schedule"]["sequence"][0]["subcycle"]["sequence"][0]["freeze"] = json!(["Box.on"]);
+    assert_eq!(controller_order("order_freeze", fr, &model), 1);
+    // x and y on two leaves: a split substep.
+    let mut two = rc;
+    two["operators"] = json!({
+        "xdyn": {"select": {"variables": "Box.x"}},
+        "ydyn": {"select": {"variables": "Box.y"}}
+    });
+    let leaf = two["schedule"]["sequence"][0]["subcycle"]["sequence"][0].clone();
+    let (mut lx, mut ly) = (leaf.clone(), leaf);
+    lx["leaf"] = json!("xdyn");
+    ly["leaf"] = json!("ydyn");
+    two["schedule"]["sequence"][0]["subcycle"]["sequence"] = json!([lx, ly]);
+    assert_eq!(controller_order("order_two_leaves", two, &model), 1);
+}
+
+/// The Julia-generated runtime golden (`<case>.runtime.json`,
+/// tests/conformance/README.md): the output states, each subcycle's
+/// substeps per group and each leaf record's steps, which pin the first
+/// pair (D211), the controller (D210) and the held regime (D209).
+#[test]
+fn runtime_matches_the_julia_golden() {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-10 * a.abs().max(b.abs()) + 1e-20;
+    let num = |v: &Value| v.as_f64().unwrap();
+    for case in ["hold", "nohold"] {
+        let want: Value = serde_json::from_slice(
+            &std::fs::read(fixture().join(format!("{case}.runtime.json"))).unwrap(),
+        )
+        .unwrap();
+        let (rc, model) = inputs(case);
+        let (out, spec, _) = run_case(&format!("golden_{case}"), rc, &model);
+        let wo = want["outputs"].as_array().unwrap();
+        assert_eq!(out.outputs.len(), wo.len(), "{case}");
+        for ((t, u), w) in out.outputs.iter().zip(wo) {
+            assert_eq!(*t, num(&w["t"]), "{case}");
+            for (name, vals) in w["u"].as_object().unwrap() {
+                let got: Vec<f64> = spec
+                    .problem
+                    .variables
+                    .iter()
+                    .zip(u)
+                    .filter(|(v, _)| *v == name)
+                    .map(|(_, x)| *x)
+                    .collect();
+                let vals: Vec<f64> = vals.as_array().unwrap().iter().map(num).collect();
+                assert_eq!(got.len(), vals.len(), "{case} {name}");
+                for (g, w) in got.iter().zip(&vals) {
+                    assert!(near(*g, *w), "{case}: {name} at t = {t}: {g} (Julia {w})");
+                }
+            }
+        }
+        let subs: Vec<(String, Vec<usize>)> = out
+            .tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { path, groups, .. } => {
+                    Some((path.clone(), groups.clone().unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        let want_subs: Vec<(String, Vec<usize>)> = want["subcycles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["path"].as_str().unwrap().to_string(),
+                    serde_json::from_value(s["groups"].clone()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(subs, want_subs, "{case}: substeps per group");
+        let leaves: Vec<_> = out
+            .tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Leaf {
+                    path, t, dt, steps, ..
+                } => Some((path, *t, *dt, steps)),
+                _ => None,
+            })
+            .collect();
+        let wl = want["leaves"].as_array().unwrap();
+        assert_eq!(leaves.len(), wl.len(), "{case}: leaf records");
+        for ((path, t, dt, steps), w) in leaves.into_iter().zip(wl) {
+            assert_eq!(path, w["path"].as_str().unwrap(), "{case}");
+            assert!(
+                near(t, num(&w["t"])) && near(dt, num(&w["dt"])),
+                "{case} {path}: t {t} dt {dt}, Julia {w}"
+            );
+            let ws = w["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), ws.len(), "{case} {path}");
+            for (s, w) in steps.iter().zip(ws) {
+                assert!(
+                    near(s[0], num(&w[0])) && near(s[1], num(&w[1])),
+                    "{case} {path}: step {s:?}, Julia {w}"
+                );
+            }
+        }
+    }
 }

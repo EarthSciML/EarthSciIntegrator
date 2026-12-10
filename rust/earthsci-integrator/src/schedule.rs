@@ -133,8 +133,8 @@ pub struct GroupTolerance {
     /// The observeds `tolerance.hold` names, which every trial holds at
     /// their first values in it (D209).
     pub hold: Arc<[String]>,
-    /// The order `k` of the step-doubling controller: the lowest `order`
-    /// of the child's leaves' methods (D210).
+    /// The order `k` of the step-doubling controller (D210), as
+    /// `Schedule::child_order` gives it.
     pub order: u32,
     /// Its located regimes (`tolerance.locate`, D212), when it has some.
     pub locate: Option<GroupLocate>,
@@ -1301,19 +1301,13 @@ impl<T: Scalar> Schedule<T> {
             )?,
             None => 0,
         };
-        // D210: the controller's order is the lowest of the child's leaves'
-        // methods' (every group's child holds the same leaves).
+        // D210: the controller's order (every group's child has the same
+        // structure).
         let tolerance = reltol.map(|(reltol, hold, locate)| GroupTolerance {
             reltol,
+            order: self.child_order(child, &groups[0].child, after, &hold),
             hold: Arc::from(hold),
             locate,
-            order: groups[0]
-                .leaves
-                .iter()
-                .map(|&k| self.leaves[k].method.order())
-                .min()
-                .unwrap_or(1)
-                .max(1),
         });
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
@@ -1323,6 +1317,34 @@ impl<T: Scalar> Schedule<T> {
             after,
             tolerance,
         })
+    }
+
+    /// The order of a grouped subcycle's child for its step-doubling
+    /// controller (spec/methods.md §18.3, D210): its leaf's method's order
+    /// when, after its `after` leading nodes, the child is one leaf that
+    /// freezes no operator (`frozen`, D151) and no observed (`freeze`, D189)
+    /// but the trial-held ones (`hold`); otherwise 1, since a substep split
+    /// among several nodes, or lagging its leaf's own coefficients, is first
+    /// order whatever the leaf's method is. `cfg` is the child as the plan
+    /// writes it, `child` as built.
+    fn child_order(&self, cfg: &Node, child: &SNode, after: usize, hold: &[String]) -> u32 {
+        let rest: &[SNode] = match child {
+            SNode::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let cfg_rest: &[Node] = match cfg {
+            Node::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let ([SNode::Leaf { idx, .. }], [Node::Leaf(ln)]) = (rest, cfg_rest) else {
+            return 1;
+        };
+        let l = &self.leaves[*idx];
+        let freezes = ln.freeze.iter().flatten().any(|o| !hold.contains(o));
+        if freezes || !l.frozen.is_empty() {
+            return 1;
+        }
+        l.method.order().max(1)
     }
 
     /// The DOFs a grouped subcycle's child at a group writes (D208), or
@@ -3155,6 +3177,10 @@ struct Exec<'a, 's, T: Scalar> {
     t_start: f64,
     /// Maps in an `every` child see the state at the current firing.
     min_map_time: f64,
+    /// A group run on a thread (D208): the lowest index of a group that
+    /// failed, shared by the threads, and this group's index. A group after
+    /// a failed one stops at its next substep: its result is never merged.
+    stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
 }
 
 /// What one macro step produced.
@@ -3172,6 +3198,20 @@ pub struct MacroOut<T> {
     /// The parameters at its end, when a map with parameter targets changed
     /// them (D146).
     pub p: Option<Vec<f64>>,
+}
+
+/// The first pair's size from its estimate `h` (spec/methods.md §18.3,
+/// D211): `h`, or `hmax` when `[a, a + h]` has no representable midpoint
+/// strictly inside it (a NaN or infinite `h`, or one of about one machine
+/// epsilon of `a`, which a NaN in the estimate's first evaluation gives).
+pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
+    let b = a + h;
+    let mid = a + (b - a) / 2.0;
+    if a < mid && mid < b {
+        h
+    } else {
+        hmax
+    }
 }
 
 /// A record a group made with occurrence numbers from 0 (`local`, its
@@ -3393,6 +3433,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let (mut a, mut n) = (t0, 0usize);
         while a != t1 {
+            self.check_stop()?;
             let r0 = self.tape_out.len();
             let mut history = self.lead(&gr.child, after, u, a)?;
             let r1 = self.tape_out.len();
@@ -3447,6 +3488,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // the end of the trial that crossed.
         let mut pre_event: Option<(Regime, Regime)> = None;
         while a != t1 {
+            self.check_stop()?;
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -3514,6 +3556,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
             loop {
+                self.check_stop()?;
                 // Once a trial is rejected, the landing tolerance must not
                 // snap its shorter retry back to the same endpoint; an event
                 // trial ends where the location put it.
@@ -3739,6 +3782,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// model state `u` with only the error elements changed, each leaf's
     /// held inputs and frozen operators taken at `u` and its bound
     /// parameters for a node of Δ `hmax`, the first pair's largest size.
+    /// §9's `1e-6` floor is `1e-6 hmax` here, relative to the interval. An
+    /// estimate that is not finite, or too small to halve (a NaN in the
+    /// first evaluation gives about one machine epsilon of `a`), gives
+    /// `hmax`: the pair is tried at the limit and shrunk as a rejection is.
     fn first_pair(
         &mut self,
         gr: &GroupRun,
@@ -3767,6 +3814,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             dtmax: hmax,
             tol: &tol,
             order,
+            small: 1e-6 * hmax,
         };
         let mut um = u.to_vec();
         let mut fm = vec![T::zero(); u.len()];
@@ -3783,7 +3831,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         });
         self.rhs_calls += (nf * evals.len()) as u64;
-        h
+        first_pair_size(a, h, hmax)
+    }
+
+    /// A safe point of a group run on a thread (D208): an error once a group
+    /// before this one has failed. Nothing uses a stopped group's result,
+    /// since the merge returns the earlier group's error first.
+    fn check_stop(&self) -> Result<(), Error> {
+        match self.stop {
+            Some((first_failed, g))
+                if first_failed.load(std::sync::atomic::Ordering::Relaxed) < g =>
+            {
+                Err(Error::Run(format!(
+                    "group {g} stopped: an earlier group failed"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Group `g` of a grouped subcycle from `t0` to `t1`, at the group's
@@ -3820,7 +3884,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// tape records with their occurrence numbers continued from the
     /// groups before it, and its counts. The first error in group order is
     /// returned after the groups before it are merged, as a run one after
-    /// another leaves them.
+    /// another leaves them; the groups after a failed one stop at their
+    /// next substep (or are never started), since nothing merges them.
     #[allow(clippy::too_many_arguments)]
     fn groups_parallel(
         &mut self,
@@ -3846,6 +3911,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             integral: f64,
         }
         let next = AtomicUsize::new(0);
+        // The lowest index of a group that failed, or `usize::MAX`.
+        let first_failed = AtomicUsize::new(usize::MAX);
         let slots: Vec<Mutex<Option<Done<T>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
         let (sched, p, persist) = (self.sched, &self.p, &*self.persist);
         let (macro_index, macro_dt) = (self.macro_index, self.macro_dt);
@@ -3855,7 +3922,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let u0: &[T] = u;
         let work = || loop {
             let g = next.fetch_add(1, Ordering::Relaxed);
-            if g >= groups.len() {
+            // Groups are taken in order, so once one fails every group not
+            // yet taken comes after it.
+            if g >= groups.len() || first_failed.load(Ordering::Relaxed) < g {
                 break;
             }
             let mut uu = u0.to_vec();
@@ -3880,10 +3949,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 every_last: every_last.clone(),
                 t_start,
                 min_map_time,
+                stop: Some((&first_failed, g)),
             };
             let n = ex.run_group(
                 &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
             );
+            if n.is_err() {
+                first_failed.fetch_min(g, Ordering::Relaxed);
+            }
             let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
             *slots[g].lock().expect("group slot") = Some(Done {
                 n,
@@ -3903,10 +3976,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         });
         let mut counts = Vec::with_capacity(groups.len());
         for (gr, slot) in groups.iter().zip(slots) {
+            // Every group up to the first failed one ran to its end: the
+            // merge returns at that one, before any stopped or skipped group.
             let d = slot
                 .into_inner()
                 .expect("group slot")
-                .expect("every group ran");
+                .expect("every group before a failed one ran");
             let writes = gr.writes.as_ref().expect("checked by the caller");
             for &j in writes {
                 u[j] = d.u[j];
@@ -5599,6 +5674,7 @@ impl<T: Scalar> RunSpec<T> {
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
             min_map_time: f64::NEG_INFINITY,
+            stop: None,
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {

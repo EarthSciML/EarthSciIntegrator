@@ -261,17 +261,21 @@ end
 fix_dt_at_bounds(h, t, dtmin, dtmax) = max(min(dtmax, h), max(eps(t), dtmin))
 
 """
-    initial_step(f!, u0, p, t0, order, tol, dtmin, dtmax) -> h
+    initial_step(f!, u0, t0, order, tol, dtmin, dtmax; small = 1.0e-6) -> (h, nf)
 
 spec/methods.md §9, OrdinaryDiffEqCore `_ode_initdt_oop` in f64. `f!(out, u, t)`
 overwrites `out` with the leaf's right-hand side. Returns `(h, nf)` with `nf`
-the number of right-hand-side evaluations made.
+the number of right-hand-side evaluations made. `small` is the size below
+which `d0/d1` is not trusted (steps 2 and 6): `1e-6`, a time, for a leaf, as
+in OrdinaryDiffEqCore; a grouped subcycle's first pair scales it by its
+interval (§18.3, D211). A NaN in the second evaluation makes `h` NaN, as
+OrdinaryDiffEqCore's `max` and `min` propagate it (step 6).
 """
-function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64)
+function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64; small::Float64 = 1.0e-6)
     N = length(u0)
     D = tol.dofs                 # the DOFs the leaf writes (spec/methods.md §9 with §7)
     dtmin_ = nextfloat(max(dtmin, eps(t0)))
-    smalldt = max(dtmin_, 1.0e-6)
+    smalldt = max(dtmin_, small)
     sk = zeros(N)
     for j in D
         sk[j] = tol.abstol[j] + abs(_f64(u0[j])) * tol.reltol
@@ -300,6 +304,9 @@ function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmi
     nf += 1
     f1[D] == f0[D] && return max(dtmin_, 100 * h0), nf
     d2 = rms([(_f64(f1[j]) - _f64(f0[j])) / sk[j] for j in D]) / h0
+    # max(d1, NaN) is NaN, and so is the step (the Rust runtime's f64::max
+    # would drop it, so it returns NaN here explicitly).
+    isnan(d2) && return NaN, nf
     m = max(d1, d2)
     if m <= 1.0e-15
         h1 = max(smalldt, h0 * 0.001)
