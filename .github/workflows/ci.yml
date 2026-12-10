@@ -210,6 +210,9 @@ jobs:
           fi
           test -d "$dir/lib"
           echo "XLA_EXTENSION_DIR=$dir" >> "$GITHUB_ENV"
+          # The xla crate's build script sets an rpath only on its own
+          # links; this crate's test binaries find the library here.
+          echo "LD_LIBRARY_PATH=$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Whole-step XLA tests, bitwise against the host (no FMA3)
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2
         env:
