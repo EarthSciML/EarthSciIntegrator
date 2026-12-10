@@ -311,7 +311,14 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_3(root, cx)?;
     rule_5(root, cx)?;
     // Rule 19, then rule 18's checks that need no derivative (spec/plan.md §7.1).
-    crate::algebraic::check_schedule(root, cx.ops, cx.info, cx.rc.at("/adjoint").is_some())?;
+    crate::algebraic::check_schedule(
+        root,
+        cx.ops,
+        cx.info,
+        cx.rc.at("/adjoint").is_some(),
+        cx.rc,
+        cx.maps,
+    )?;
     rule_6(root, cx)?;
     rule_7(root)?;
     rule_8(root)?;
@@ -1428,7 +1435,9 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
             continue;
         }
         let op = &cx.ops[name];
-        if !advanced.contains(name) {
+        // D200: maps provide a mapped operator's unknowns; it is not solved.
+        let unsolved = cx.rc.at(&ptr(&ptr("/operators", name), "mapped")).is_some();
+        if !advanced.contains(name) && !unsolved {
             let at = if op.is_default {
                 "/schedule".to_string()
             } else {

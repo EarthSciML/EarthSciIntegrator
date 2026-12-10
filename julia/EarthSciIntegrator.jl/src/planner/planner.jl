@@ -31,6 +31,9 @@ mutable struct PlanContext
     # and the paths of the leaves inside a subcycle with group or tolerance.
     pass2_terms::Dict{String, Vector{Term}}
     grouped_leaves::Set{String}
+    # §5.9.8 (D200): the mapped algebraic operators' plan entries; they are
+    # not in `ops`.
+    mapped::Dict{String, Dict{String, Any}}
 end
 
 """The model as operator `name` sees it: with its held observeds as states (§5.4.1), or the model itself."""
@@ -50,7 +53,7 @@ function plan_context(inp::PlanInputs, backend::PlanBackend; tspan = nothing)
     return PlanContext(
         inp, inp.config, m, backend, axes, time, Term[], Dict{String, PlanOperator}(),
         Dict{String, Dict{String, Any}}(), String[], Dict{String, Vector{String}}(), Dict{String, PlanModel}(), Dict{String, Dict{String, Vector{String}}}(),
-        Dict{String, Vector{Term}}(), Set{String}()
+        Dict{String, Vector{Term}}(), Set{String}(), Dict{String, Dict{String, Any}}()
     )
 end
 
@@ -139,6 +142,15 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
         ctx.ops[o].structure = with_op_model(() -> operator_structure(backend, ctx, ctx.ops[o], o in fonly), ctx, o)
     end
     check_schedule(ctx, root)
+    # §5.9.8 (D200): a mapped operator is not solved; it leaves the operators
+    # and keeps only its plan entry.
+    for (o, list) in mapped_operators(config)
+        op = pop!(ctx.ops, o)
+        ctx.mapped[o] = Dict{String, Any}(
+            "kind" => "mapped", "mapped" => Any[sort(list)...],
+            "residuals" => Any[Dict{String, Any}("id" => r.id, "origin" => r.origin) for r in op.residuals]
+        )
+    end
     # §5.9: the pairing of each solving node, the algebraic operators' passes
     # 2–4 on their residual documents, rule 18's sign check.
     algebraic_structure!(ctx, root)
@@ -325,7 +337,8 @@ function plan_dict(d::PlanDraft)
         "time" => Dict{String, Any}("start" => ctx.time[1], "end" => ctx.time[2]),
         "operators" => merge(
             Dict{String, Any}(n => operator_json(ctx.model, op, get(d.stiffness, n, nothing), get(ctx.held, n, nothing)) for (n, op) in ctx.ops),
-            Dict{String, Any}(n => e for (n, e) in ctx.maps)
+            Dict{String, Any}(n => e for (n, e) in ctx.maps),
+            Dict{String, Any}(n => e for (n, e) in ctx.mapped)
         ),
         "schedule" => d.schedule,
         "step" => d.step,
