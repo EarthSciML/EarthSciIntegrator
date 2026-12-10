@@ -124,6 +124,10 @@ pub struct GroupRun {
     /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
     /// with an integrand): such a subcycle's groups run one after another.
     pub writes: Option<Vec<usize>>,
+    /// The wall time of the group's last invocation on threads, in
+    /// nanoseconds (0 before the first): the threads take the costliest
+    /// groups first (D216). A schedule's run time only, never a result.
+    pub cost: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A grouped subcycle's `tolerance` (spec/methods.md §18.3, D196).
@@ -1292,6 +1296,7 @@ impl<T: Scalar> Schedule<T> {
                 abstol,
                 leaves,
                 writes,
+                cost: Arc::default(),
             });
         }
         // D182: its leading solves, as step.after's (D138).
@@ -3833,6 +3838,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             rhs_calls: u64,
             integral: f64,
         }
+        // The groups are handed out costliest first by their last
+        // invocation's wall time (D216), in group order before the first and
+        // among equal costs; the merge below is in group order whatever
+        // order they ran in.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(groups[g].cost.load(Ordering::Relaxed)));
         let next = AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Done<T>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
         let (sched, p, persist) = (self.sched, &self.p, &*self.persist);
@@ -3842,10 +3853,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let every_last = &self.every_last;
         let u0: &[T] = u;
         let work = || loop {
-            let g = next.fetch_add(1, Ordering::Relaxed);
-            if g >= groups.len() {
+            let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
-            }
+            };
+            let started = std::time::Instant::now();
             let mut uu = u0.to_vec();
             let mut pp = persist.to_vec();
             let mut ex = Exec {
@@ -3873,6 +3884,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
             );
             let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
             *slots[g].lock().expect("group slot") = Some(Done {
                 n,
                 u: uu,
