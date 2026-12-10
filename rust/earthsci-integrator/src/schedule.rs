@@ -944,14 +944,23 @@ impl<T: Scalar> Schedule<T> {
                             .map(crate::algebraic::RelaxCellsRef);
                     }
                 }
+                let ops = vec![op];
+                // D217: a pointwise solve outside a subcycle's group may be
+                // evaluated on threads, a part of its cells each.
+                let team = self
+                    .restrict
+                    .is_none()
+                    .then(|| crate::algebraic::SolveTeam::of(&ops, &info.dofs))
+                    .flatten();
                 self.solves.push(SolveSpec {
                     id: id.clone(),
-                    ops: vec![op],
+                    ops,
                     initial,
                     pnames: pb.param_names.clone(),
                     info,
                     method,
                     warm_initial: warm == "initial",
+                    team,
                 });
                 SNode::Solve {
                     id,
@@ -3974,6 +3983,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         dofs: &d.info.dofs,
                         u: &uf,
                         t: t0,
+                        team: None,
                     };
                     let o = run_solve(
                         &r, &d.info, params, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
@@ -4257,6 +4267,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 dofs: &s.info.dofs,
                                 u: &uf,
                                 t: t0,
+                                team: None,
                             };
                             crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
                         } else {
@@ -4273,11 +4284,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         } else {
                             s.info.dofs.iter().map(|&j| uf[j]).collect()
                         };
+                        // D217: on the run's threads, outside any cell
+                        // scope of a subcycle's group.
+                        let threads = self
+                            .sched
+                            .group_threads
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let team = s
+                            .team
+                            .as_ref()
+                            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
+                            .map(|team| crate::algebraic::Team { team, threads });
                         let r = Residual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
                             u: &uf,
                             t: t0,
+                            team,
                         };
                         let o = run_solve(
                             &r, &s.info, params, &s.pnames, &s.method, &warm, &s.initial, id,

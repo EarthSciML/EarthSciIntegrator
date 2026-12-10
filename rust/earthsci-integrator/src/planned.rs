@@ -548,6 +548,11 @@ impl Drop for CellScope {
     }
 }
 
+/// Whether the calling thread is in a [`CellScope`] of some cells.
+pub(crate) fn in_cell_scope() -> bool {
+    CELL_SCOPE.with(|c| c.borrow().is_some())
+}
+
 /// The current scope's sets and cells, if any.
 fn cell_scope() -> Option<Scope> {
     CELL_SCOPE.with(|c| c.borrow().clone())
