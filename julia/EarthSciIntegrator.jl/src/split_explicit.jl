@@ -13,6 +13,13 @@ function check_split_roles(invalid, body, writes_of; state_dofs = name -> (name,
     ns = get(body, "substeps", nothing)
     (ns isa Integer && !(ns isa Bool) && ns > 0 && iseven(ns)) ||
         invalid("substeps must be a positive even integer so that ns/2 substeps span Δ/2", "substeps")
+    # D199: a linearized θ-step needs the implicit vertical, and a stage
+    # Jacobian a linearized θ-step.
+    fb = split_fast_algorithm(body)
+    get(fb, "implicit_solve", nothing) == "linearized" && get(fb, "vertical", nothing) == "explicit" &&
+        invalid("implicit_solve \"linearized\" applies to vertical \"implicit\" only", "fast_alg", "forward_backward", "implicit_solve")
+    get(fb, "jacobian", nothing) == "stage" && get(fb, "implicit_solve", nothing) != "linearized" &&
+        invalid("jacobian \"stage\" needs implicit_solve \"linearized\"", "fast_alg", "forward_backward", "jacobian")
     for part in ("slow", "fast")
         isempty(split_names(body, part)) && invalid("$part needs at least one operator", part)
     end
@@ -109,6 +116,15 @@ function build_split(body, prob, id, pools)
     vertical in ("implicit", "explicit") || throw(ConfigError("split_explicit $id: unknown vertical mode $vertical"))
     (epssm isa Real && !(epssm isa Bool) && 0 <= epssm <= 1) ||
         throw(ConfigError("split_explicit $id: epssm must be in [0, 1]"))
+    # D199: the linearized θ-step and the stage Jacobian are Rust's only so
+    # far; refuse them rather than run the converged θ-step in their place.
+    isolve, jacobian = get(fb, "implicit_solve", "converged"), get(fb, "jacobian", "substep")
+    isolve in ("converged", "linearized") ||
+        throw(ConfigError("split_explicit $id: implicit_solve $(repr(isolve)) (\"converged\" or \"linearized\")"))
+    jacobian in ("substep", "stage") ||
+        throw(ConfigError("split_explicit $id: jacobian $(repr(jacobian)) (\"substep\" or \"stage\")"))
+    isolve == "linearized" && vertical == "implicit" &&
+        throw(UnsupportedError("split_explicit $id: implicit_solve \"linearized\" is implemented in Rust only (D199)"))
     function term(name)
         haskey(prob.operators, name) && !haskey(prob.algebraic, name) ||
             throw(ConfigError("split_explicit $id: $name is not a term operator"))
