@@ -1267,8 +1267,11 @@ fn map_node_targets(nodes: &[&Node], maps: &BTreeMap<String, Value>) -> BTreeSet
 }
 
 /// §5.9.9's checks (D207), operators in code-point order: a seeded
-/// operator is solved by `solve` nodes, and each entry is one of their
-/// unknowns, listed once, that some map node writes.
+/// operator is solved by `solve` nodes, not all of them with
+/// `warm_start: initial`, and each entry is one of their unknowns, listed
+/// once, that some map node writes. Then the map nodes in tree order: a
+/// solve node of each operator whose seeded unknowns a map node writes runs
+/// after every run of it in the same invocation ([`seed_followed`]).
 fn check_seeded(
     nodes: &[&Node],
     first_solve: &BTreeMap<String, &Node>,
@@ -1288,6 +1291,17 @@ fn check_seeded(
                 format!("no solve node names operator {o}; only the unknowns of an operator solve nodes solve can be seeded (D207)"),
             ));
         };
+        let all_initial = nodes
+            .iter()
+            .filter(|n| matches!(n.kind, Kind::Solve) && solve_op(n) == o)
+            .all(|n| n.value.get("warm_start").and_then(Value::as_str) == Some("initial"));
+        if all_initial {
+            return Err(refuse(
+                codes::SEEDED_UNKNOWN_INVALID,
+                at,
+                format!("every solve node of operator {o} has warm_start initial, so none would start from a map's seed (D207)"),
+            ));
+        }
         let unknowns = node_unknowns(first, ops, info);
         for (i, z) in list.iter().enumerate() {
             let at = ptr(&at, i);
@@ -1322,7 +1336,63 @@ fn check_seeded(
             seen.insert(z.clone(), o.clone());
         }
     }
+    for (i, n) in nodes.iter().enumerate() {
+        if !matches!(n.kind, Kind::Map) {
+            continue;
+        }
+        let seeded: BTreeSet<&String> = n
+            .value
+            .get("map")
+            .and_then(Value::as_str)
+            .and_then(|m| maps.get(m))
+            .and_then(|e| e.get("writes"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|t| seen.get(t))
+            .collect();
+        for o in seeded {
+            if !seed_followed(nodes, i, o) {
+                return Err(refuse(
+                    codes::SEEDED_UNKNOWN_INVALID,
+                    n.key_ptr("map"),
+                    format!(
+                        "map node {} writes seeded unknowns of operator {o}, and no solve node of {o} runs after every run of it in the same invocation (D207)",
+                        n.id()
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether a `solve` node of operator `o` runs after every run of the map
+/// node `nodes[i]` in the same invocation (spec/plan.md §5.9.9, D207): one
+/// after it in tree order (`nodes` is in tree order), not inside an `every`
+/// node that does not hold the map node (it may not fire), and whose nearest
+/// common ancestor with the map node is not a `strang` node (the map's child
+/// of the strang runs again after the solve's).
+fn seed_followed(nodes: &[&Node], i: usize, o: &str) -> bool {
+    let m = nodes[i];
+    let inside = |a: &Node, n: &Node| n.path.starts_with(&format!("{}.", a.path));
+    nodes[i + 1..].iter().any(|s| {
+        if !(matches!(s.kind, Kind::Solve) && solve_op(s) == o) {
+            return false;
+        }
+        if nodes
+            .iter()
+            .any(|a| matches!(a.kind, Kind::Every(_)) && inside(a, s) && !inside(a, m))
+        {
+            return false;
+        }
+        let lca = nodes
+            .iter()
+            .filter(|a| inside(a, s) && inside(a, m))
+            .max_by_key(|a| a.path.len());
+        !lca.is_some_and(|a| matches!(a.kind, Kind::Strang(_)))
+    })
 }
 
 /// The maximum flow of §5.9.3's network.

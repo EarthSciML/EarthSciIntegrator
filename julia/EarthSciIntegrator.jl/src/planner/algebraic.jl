@@ -325,8 +325,11 @@ seeded_operators(config) = [
     check_seeded(ctx, nodes, first_solve)
 
 §5.9.9's checks (D207), operators in code-point order: a seeded operator is
-solved by `solve` nodes, and each entry is one of their unknowns, listed
-once, that some map node writes.
+solved by `solve` nodes, not all of them with `warm_start: initial`, and
+each entry is one of their unknowns, listed once, that some map node
+writes. Then the map nodes in tree order: a solve node of each operator
+whose seeded unknowns a map node writes runs after every run of it in the
+same invocation (`seed_followed`).
 """
 function check_seeded(ctx, nodes, first_solve)
     m = ctx.model
@@ -340,6 +343,10 @@ function check_seeded(ctx, nodes, first_solve)
             "seeded_unknown_invalid", at,
             "no solve node names operator $o; only the unknowns of an operator solve nodes solve can be seeded (D207)"
         )
+        all(n -> n.kind != "solve" || String(n.spec["solve"]) != o || get(n.spec, "warm_start", "previous") == "initial", nodes) && refuse(
+            "seeded_unknown_invalid", at,
+            "every solve node of operator $o has warm_start initial, so none would start from a map's seed (D207)"
+        )
         unknowns = node_unknowns(ctx, first_solve[o])
         for (i, z) in enumerate(list)
             zat = jptr(at, i - 1)
@@ -351,7 +358,39 @@ function check_seeded(ctx, nodes, first_solve)
             seen[z] = o
         end
     end
+    for (i, n) in enumerate(nodes)
+        n.kind == "map" || continue
+        writes = get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+        for o in sort!(unique!(String[seen[String(t)] for t in writes if haskey(seen, String(t))]))
+            seed_followed(nodes, i, o) || refuse(
+                "seeded_unknown_invalid", nptr(n, "map"),
+                "map node $(n.id) writes seeded unknowns of operator $o, and no solve node of $o runs after every run of it in the same invocation (D207)"
+            )
+        end
+    end
     return
+end
+
+"""
+    seed_followed(nodes, i, o) -> Bool
+
+Whether a `solve` node of operator `o` runs after every run of the map node
+`nodes[i]` in the same invocation (§5.9.9, D207): one after it in tree order
+(`nodes` is in tree order), not inside an `every` node that does not hold the
+map node (it may not fire), and whose nearest common ancestor with the map
+node is not a `strang` node (the map's child of the strang runs again after
+the solve's).
+"""
+function seed_followed(nodes, i, o)
+    m = nodes[i]
+    inside(a, n) = startswith(n.path, a.path * ".")
+    for s in nodes[(i + 1):end]
+        (s.kind == "solve" && String(s.spec["solve"]) == o) || continue
+        any(a -> a.kind == "every" && inside(a, s) && !inside(a, m), nodes) && continue
+        common = filter(a -> inside(a, s) && inside(a, m), nodes)
+        argmax(a -> length(a.path), common).kind == "strang" || return true
+    end
+    return false
 end
 
 """

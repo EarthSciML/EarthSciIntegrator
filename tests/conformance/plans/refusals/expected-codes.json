@@ -227,6 +227,18 @@
     "code": "unsupported_parameter_update",
     "at": "/model"
   },
+  "seeded-map-after-solve": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/sequence/3/map"
+  },
+  "seeded-map-every-solve": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/sequence/0/map"
+  },
+  "seeded-map-strang": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/strang/0/sequence/0/map"
+  },
   "seeded-operator-unsolved": {
     "code": "seeded_unknown_invalid",
     "at": "/operators/decay/seeded"
@@ -242,6 +254,10 @@
   "seeded-unknown-unwritten": {
     "code": "seeded_unknown_invalid",
     "at": "/operators/alg_z/seeded/0"
+  },
+  "seeded-warm-start-initial": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded"
   },
   "selector-matches-nothing": {
     "code": "selector_matches_nothing",
