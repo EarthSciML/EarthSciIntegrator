@@ -245,10 +245,13 @@ end
 # ---------------------------------------------------------------------------
 # Building nodes
 
+# `freeze` (D189) is the plan's: its held inputs reach the runtime as the
+# operators' `held`, and a grouped subcycle's controller reads the list
+# (D210).
 const _LEAF_KEYS = Set(
     [
         "leaf", "coupled", "initialize", "id", "alg", "theta", "implicit_solve", "dt", "control", "jacobian", "linsolve",
-        "imex", "domain", "frozen", "partition", "bind_dt", "uses_increment",
+        "imex", "domain", "frozen", "freeze", "partition", "bind_dt", "uses_increment",
     ]
 )
 const _COMBINATORS = ("leaf", "coupled", "sequence", "strang", "subcycle", "every", "split_explicit", "map", "solve")

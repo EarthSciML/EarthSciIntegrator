@@ -170,8 +170,7 @@ states its leaves write) and its leaves' controllers, which are the group's
 own; `after`, `resolution` as an adaptive subcycle's; `tol` the
 `(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
 trial-held observeds (D209), `locate` its located regimes (D212) or
-`nothing`, and `order` the child's order, the least of its leaves' methods'
-(D210).
+`nothing`, and `order` the child's order ([`_child_order`](@ref), D210).
 """
 mutable struct GroupedSubcycleNode <: Node
     id::String
@@ -202,6 +201,27 @@ function _leaf_dofs(n::Node, N, acc = Set{Int}())
     end
     foreach(c -> _leaf_dofs(c, N, acc), children(n))
     return acc
+end
+
+"""
+    _child_order(child, cspec, after, hold) -> Int
+
+The order of a grouped subcycle's child for its step-doubling controller
+(spec/methods.md §18.3, D210): its leaf's method's order when, after its
+`after` leading nodes, the child is one leaf that freezes no operator
+(`frozen`, D151) and no observed (`freeze`, D189) but the trial-held ones
+(`hold`); otherwise 1, since a substep split among several nodes, or lagging
+its leaf's own coefficients, is first order whatever the leaf's method is.
+`cspec` is the child as the plan writes it, `child` as built.
+"""
+function _child_order(child, cspec, after, hold)
+    rest = child isa SequenceNode ? child.children[(min(after, length(child.children)) + 1):end] : Node[child]
+    specs = haskey(cspec, "sequence") ? cspec["sequence"][(min(after, length(cspec["sequence"])) + 1):end] : Any[cspec]
+    (length(rest) == 1 && rest[1] isa LeafNode && length(specs) == 1) || return 1
+    leaf = rest[1]
+    freezes = any(o -> !(o in hold), String.(get(specs[1], "freeze", Any[])))
+    frozen = any(op -> op isa FrozenTendency, leaf.ops.ops)
+    return freezes || frozen ? 1 : max(1, leaf.tab.order)
 end
 
 """
@@ -238,8 +258,6 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         push!(errdofs, d)
     end
     tol, hold, locate = nothing, String[], nothing
-    leaves = [c for c in allnodes(kids[1]) if c isa LeafNode]
-    order = isempty(leaves) ? 1 : max(1, minimum(l -> l.tab.order, leaves))
     if haskey(spec, "tolerance")
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
@@ -268,6 +286,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
             locate = GroupLocate(prob.switching[id], located, of)
         end
     end
+    order = _child_order(kids[1], spec["subcycle"], after, hold)
     return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, hold, locate, order, errdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
 end
 
@@ -450,7 +469,9 @@ D211): the first step of spec/methods.md §9 over the error elements
 right-hand side the sum of the child's leaves' at the model state with
 only the error elements changed, each leaf's other states, held inputs and
 frozen operators taken at `u` and its parameters bound for a node of Δ
-`hmax`, the first pair's largest size.
+`hmax`, the first pair's largest size. §9's `1e-6` floor is `1e-6 hmax`
+here, relative to the interval. An estimate that is not finite, or too small
+to halve, gives `hmax`.
 """
 function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     leaves = [l for l in allnodes(child) if l isa LeafNode]
@@ -483,10 +504,24 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
             end
             return out
         end
-        h, nf = initial_step(f!, collect(Float64, u), a, order, tol, 0.0, hmax)
+        h, nf = initial_step(f!, collect(Float64, u), a, order, tol, 0.0, hmax; small = 1.0e-6 * hmax)
         run.nf += nf * length(evals)
-        h
+        _first_pair_size(a, h, hmax)
     end
+end
+
+"""
+    _first_pair_size(a, h, hmax) -> Float64
+
+The first pair's size from its estimate `h` (spec/methods.md §18.3, D211):
+`h`, or `hmax` when `[a, a + h]` has no representable midpoint strictly
+inside it (a NaN or infinite `h`, or one of about one machine epsilon of `a`,
+which a NaN in the estimate's first evaluation gives). The pair is then
+tried at the limit and shrunk as a rejection is.
+"""
+function _first_pair_size(a, h, hmax)
+    b = a + h
+    return a < a + (b - a) / 2 < b ? h : hmax
 end
 
 """
@@ -605,6 +640,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     # D212: a trial not located is tested for crossing at
                     # its end, after the leading nodes the next trial starts
                     # from.
+                    # What the leading nodes at b change besides the state,
+                    # to drop their run when no trial follows.
+                    occ_b, p_b = copy(ctx.occ), _pcopy(run)
+                    summary_b, outputs_b = (run.accepted, run.rejected, run.nf, run.q), length(run.pending_outputs)
                     rb0 = length(tape.records)
                     yb, hb = _lead(run, ctx, node, child, y2, b)
                     rb1 = length(tape.records)
@@ -639,8 +678,23 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     _solve_dt!(tape, n0, nlead, b - a)
                     _solve_dt!(tape, nm, nlead2, b - m)
                     hhat = (b - a) / q
-                    u, a, n = yb, b, n + 2
-                    carried = (yb, hb, rb0, rb1, rb)
+                    if b == tb
+                        # No trial follows in this invocation: the state at
+                        # tb is y₂, as without `locate`, and the run of the
+                        # leading nodes at tb is dropped (the next invocation
+                        # runs them at its own start).
+                        truncate_tape!(tape, rb0)
+                        empty!(ctx.occ)
+                        merge!(ctx.occ, occ_b)
+                        run.pcur = p_b === nothing ? nothing : copy(p_b)
+                        run.accepted, run.rejected, run.nf, run.q = summary_b
+                        resize!(run.pending_outputs, outputs_b)
+                        u = y2
+                    else
+                        u = yb
+                        carried = (yb, hb, rb0, rb1, rb)
+                    end
+                    a, n = b, n + 2
                     pre_event = nothing
                     break
                 end
@@ -669,21 +723,37 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
 end
 
 """
+    location_tol(a, b) -> Float64
+
+The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
+`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
+at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
+`4 eps(T)`, the resolution of the times there.
+"""
+function location_tol(a, b)
+    e = eps(max(abs(a), abs(b)))
+    return max(min(100 * e, 1.0e-8 * (b - a)), 4 * e)
+end
+
+"""
     _locate_regime(...) -> (hi, rhi)
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
 §18.6, D212, D214): the bracket `(lo, hi]` of trial sizes, at most
-`100 eps(max(|a|, |b|))` wide, such that the second run of a trial of size
+[`location_tol`](@ref) wide, such that the second run of a trial of size
 `lo` ends in the regime `ra` of its start and that of size `hi` does not.
 Each iterate runs the two halves from the state `y` the leading nodes left
 at `a` (their `history`) off the tape under the trial holds, then the
 leading nodes at its end, evaluates the switching document there and is
 discarded. `SwitchLocator` picks the iterates from `φ` over the
 monitors `mon`, the bracket kept by whether the regime changed. `rhi` is
-the regime at the `hi` iterate (`rb` while none switched).
+the regime at the `hi` iterate (`rb` while none switched). A bracket still
+wider than the tolerance after the locator's 200 iterates ends the run with
+`LocationFailure` (spec/methods.md §12).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
-    sl = SwitchLocator(b - a, 100 * eps(max(abs(a), abs(b))), located_phi(mon, ra), located_phi(mon, rb), !isempty(mon))
+    tol = location_tol(a, b)
+    sl = SwitchLocator(b - a, tol, located_phi(mon, ra), located_phi(mon, rb), !isempty(mon))
     rhi = rb
     while true
         x = locator_next(sl)
@@ -702,7 +772,14 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rb, y, histo
         locator_update!(sl, x, switched, located_phi(mon, r))
         switched && (rhi = r)
     end
-    return sl.hi[1], rhi
+    lo, hi = sl.lo[1], sl.hi[1]
+    hi - lo > tol && throw(
+        RunFailure(
+            "LocationFailure",
+            "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
+        )
+    )
+    return hi, rhi
 end
 
 """

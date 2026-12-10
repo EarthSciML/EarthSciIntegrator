@@ -146,7 +146,7 @@ A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held ove
 - Schedule: `subcycle` (id `trials`) over the ROS2 leaf over $x$ and $y$ (`dt` `step`), `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"`, `tolerance` `{"reltol": 1e-4, "abstol": 1e-8}`.
 - Case `hold`: `tolerance.hold` `["Box.on"]`. Each trial holds the regime at its first sample, so the substep and both halves of a trial that crosses $x_c$ use one regime: a trial is not rejected for the jump between the regimes, and the cell takes fewer substeps than case `nohold`, $x(2)$ within one substep's change of slope ($0.5 \times 3$) of the exact value; $y$ is the same as without the hold. With BackwardEuler for ROS2 at reltol $10^{-6}$, the order-1 child takes over four times the substeps (D210). With `limits` `[{"max": 1}]`, the first pair of the stiff cell is estimated from $f$ (D211).
 - Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
-- Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`) is `subcycle_hold_invalid` at the entry.
+- Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`), or `Box.on` in a subcycle over a leaf of `Box.y` alone when only another subcycle's leaf reads it (`subcycle-hold-read-elsewhere`), is `subcycle_hold_invalid` at the entry.
 
 ### 1.18 `regime_locate` (D212)
 
