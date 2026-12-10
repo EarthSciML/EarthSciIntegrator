@@ -619,7 +619,8 @@ function check_schedule(ctx, root::SNode)
         end
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
-    # at most one leaf or coupled node (a frozen entry does not count).
+    # at most one leaf or coupled node (a frozen entry does not count); several
+    # solve nodes may re-solve an algebraic operator (D201).
     advanced = Set{String}()
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
@@ -637,10 +638,15 @@ function check_schedule(ctx, root::SNode)
             "operator $o is advanced by no node of the schedule"
         )
     end
+    # D201: an algebraic operator may be named by several solve nodes, each a
+    # re-solve, but not by a solve node and another node.
     named = Set{String}()
+    solved = Set{String}()
     for n in nodes, (o, p) in operator_refs(n)
+        n.kind == "solve" && o in solved && continue
         o in named && refuse("operator_advanced_twice", p, "operator $o is advanced twice in one invocation")
         push!(named, o)
+        n.kind == "solve" && push!(solved, o)
     end
     # Rule 19 (spec/plan.md §7.1, §5.9.2), then rule 18's checks that need no derivative.
     check_algebraic_schedule(ctx, nodes)
