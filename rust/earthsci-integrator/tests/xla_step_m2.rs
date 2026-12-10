@@ -27,8 +27,8 @@ use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::xla_step::{
-    host_replays, plan_steps, run_host, set_split_layout_probe, set_theta_call_work, StepBackend,
-    StepKind,
+    compile, host_replays, needed_samples, plan_steps, run_host, set_split_layout_probe,
+    set_theta_call_work, StepBackend, StepKind,
 };
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -515,8 +515,9 @@ fn scaled_column_model(nx: usize) -> Value {
 /// An in-repo benchmark of a lowered `split_explicit` step against the
 /// host stepper: the column toy's linearized θ-step split (as
 /// `column_split_theta`) over `ESI_M2_COLUMNS` columns (default 1024) of 6
-/// levels, `ESI_M2_STEPS` macro steps (default 40). Prints the best and the
-/// spread of `ESI_M2_REPS` runs (default 5) of each, and the compile time.
+/// levels, `ESI_M2_STEPS` macro steps (default 40). Prints the fastest and
+/// slowest of `ESI_M2_REPS` runs (default 5) of each (the host's whole
+/// runs, xla_step's integration after one compile) and the compile time.
 /// Run it single-threaded on a pinned core:
 /// `taskset -c <core> cargo test ... --features xla --test xla_step_m2 -- --ignored --nocapture timing`.
 #[test]
@@ -542,43 +543,61 @@ fn timing_column_split() {
         Some(&scaled_column_model(nx)),
         (0.0, dt * steps as f64),
     );
-    let time = |spec: &mut RunSpec<f64>, backend| {
-        let t = std::time::Instant::now();
-        let out = run(spec, backend).unwrap();
-        (t.elapsed().as_secs_f64(), out)
-    };
-    // Each xla_step run compiles its program, so its times include the
-    // compile, as a planned run's do.
+    let p = spec.problem.p.clone();
+    let u0 = spec.u0();
+    // The host stepper, whole runs.
     let mut host_t = Vec::new();
-    let mut xla_t = Vec::new();
-    let mut last = None;
+    let mut host = None;
     for _ in 0..reps {
-        let (th, h) = time(&mut spec, StepBackend::Host);
-        let (tx, x) = time(&mut spec, StepBackend::XlaStep);
-        host_t.push(th);
-        xla_t.push(tx);
-        last = Some((h, x));
+        let t = std::time::Instant::now();
+        host = Some(run(&mut spec, StepBackend::Host).unwrap());
+        host_t.push(t.elapsed().as_secs_f64());
     }
-    let (h, x) = last.unwrap();
-    let rel = h
+    let host = host.unwrap();
+    // xla_step: one compile, then the integration alone, as the driver
+    // runs it (no fault is expected here).
+    let t = std::time::Instant::now();
+    let (plan, prog) = compile(&spec, p.len(), None).unwrap();
+    let need = needed_samples(&spec, &plan);
+    let build = t.elapsed().as_secs_f64();
+    let pb = prog.params(&p).unwrap();
+    let mut xla_t = Vec::new();
+    let mut last = Vec::new();
+    for _ in 0..reps {
+        let t = std::time::Instant::now();
+        let mut buf = prog.upload(&u0).unwrap();
+        let mut done = 0;
+        for (s, _) in plan.samples.iter().zip(&need).filter(|x| *x.1) {
+            while done < s.after {
+                let end = (done + prog.kmax()).min(s.after);
+                let (nb, fault) = prog.call(&buf, &pb, &plan.steps[done..end]).unwrap();
+                assert!(fault.is_none(), "a device fault in the benchmark");
+                buf = nb;
+                done = end;
+            }
+        }
+        last = prog.download(&buf).unwrap();
+        xla_t.push(t.elapsed().as_secs_f64());
+    }
+    let rel = host
         .outputs
         .last()
         .unwrap()
         .1
         .iter()
-        .zip(&x.outputs.last().unwrap().1)
+        .zip(&last)
         .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
         .fold(0.0f64, f64::max);
-    let stats = |v: &[f64]| {
+    let range = |v: &[f64]| {
         let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = v.iter().copied().fold(0.0f64, f64::max);
         (lo, hi)
     };
-    let ((hl, hh), (xl, xh)) = (stats(&host_t), stats(&xla_t));
+    let ((hl, hh), (xl, xh)) = (range(&host_t), range(&xla_t));
     eprintln!(
         "timing: {nx} columns, {} DOFs, {steps} split steps, {reps} runs each; \
-         host {hl:.4}..{hh:.4} s, xla_step {xl:.4}..{xh:.4} s (each run compiles), \
-         best ratio {:.2}x; rel diff {rel:.1e}",
+         host {hl:.4}..{hh:.4} s, xla_step {xl:.4}..{xh:.4} s, best ratio {:.2}x; \
+         build+compile {build:.2} s; rel diff {rel:.1e}",
         spec.problem.n,
         hl / xl
     );
