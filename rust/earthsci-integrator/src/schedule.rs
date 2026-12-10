@@ -138,6 +138,9 @@ pub struct GroupTolerance {
     pub order: u32,
     /// Its located regimes (`tolerance.locate`, D212), when it has some.
     pub locate: Option<GroupLocate>,
+    /// Which held inputs of each held operator `hold` names and which
+    /// located regime each is, found once for all its trials.
+    pub(crate) masks: Arc<crate::forcing::HoldMasks>,
 }
 
 /// The process's counts of located switches (spec/methods.md §18.6,
@@ -1303,18 +1306,25 @@ impl<T: Scalar> Schedule<T> {
         };
         // D210: the controller's order is the lowest of the child's leaves'
         // methods' (every group's child holds the same leaves).
-        let tolerance = reltol.map(|(reltol, hold, locate)| GroupTolerance {
-            reltol,
-            hold: Arc::from(hold),
-            locate,
-            order: groups[0]
-                .leaves
-                .iter()
-                .map(|&k| self.leaves[k].method.order())
-                .min()
-                .unwrap_or(1)
-                .max(1),
-        });
+        let tolerance = reltol.map(
+            |(reltol, hold, locate): (_, Vec<String>, Option<GroupLocate>)| {
+                let hold: Arc<[String]> = Arc::from(hold);
+                let located = locate.as_ref().map(|l| l.located.clone());
+                GroupTolerance {
+                    reltol,
+                    masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
+                    hold,
+                    locate,
+                    order: groups[0]
+                        .leaves
+                        .iter()
+                        .map(|&k| self.leaves[k].method.order())
+                        .min()
+                        .unwrap_or(1)
+                        .max(1),
+                }
+            },
+        );
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
             sets: Arc::from(sets),
@@ -3487,18 +3497,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<HashMap<String, Vec<f64>>> = Arc::new(match (loc, &regime) {
-                (Some(l), Some(r)) => l
-                    .located
-                    .iter()
-                    .cloned()
-                    .zip(r.values.iter().cloned())
-                    .collect(),
-                _ => HashMap::new(),
-            });
+            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
+                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
+                _ => Arc::from([]),
+            };
             let hold_scope = || {
                 (!tol.hold.is_empty())
-                    .then(|| TrialHoldScope::enter_with(tol.hold.clone(), preset.clone()))
+                    .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
             };
             // D211: the first pair's size is estimated from the child's
             // leaves at the state the leading nodes leave.
