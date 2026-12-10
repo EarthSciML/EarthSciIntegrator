@@ -2489,7 +2489,7 @@ fn load_plan_from<T: Scalar>(
     // spec/plan.md §4.1, D193) has its slot, and so its records.
     let mut limit_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
-        if kind != "limit" && kind != "map" {
+        if kind != "limit" && kind != "map" && kind != "switching" {
             continue;
         }
         let prog = files
@@ -3042,14 +3042,38 @@ fn load_plan_from<T: Scalar>(
     // document built as a frozen residual document.
     let mut maps: Vec<Arc<dyn crate::operator::MapOperator<T>>> = Vec::new();
     let mut limits: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    // §6.10 (D212): each subcycle's switching document, of its located
+    // regimes and then their switching functions.
+    let mut switching: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
     let mut observed: Vec<(&(String, String), &String)> = docs
         .iter()
-        .filter(|((_, k), _)| k == "map" || k == "limit")
+        .filter(|((_, k), _)| k == "map" || k == "limit" || k == "switching")
         .collect();
     observed.sort();
     for ((o, kind), path) in observed {
         let entry = &plan["operators"][o.as_str()];
-        let (targets, names): (Vec<String>, Vec<String>) = if kind == "map" {
+        let (targets, names): (Vec<String>, Vec<String>) = if kind == "switching" {
+            let node = find_node(&plan["schedule"], o)
+                .ok_or_else(|| refuse(o, path, "the schedule has no subcycle with this id"))?;
+            let tol = &node["tolerance"];
+            let strs = |k: &str| -> Vec<String> {
+                tol[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let mut names = strs("locate");
+            names.extend(
+                strs("switching")
+                    .iter()
+                    .enumerate()
+                    .map(|(k, r)| format!("{r} (switching function {})", k + 1)),
+            );
+            (vec![], names)
+        } else if kind == "map" {
             entry["writes"]
                 .as_array()
                 .into_iter()
@@ -3077,6 +3101,10 @@ fn load_plan_from<T: Scalar>(
             None,
             limit_programs.remove(path.as_str()),
         )?;
+        if kind == "switching" {
+            switching.insert(o.clone(), Arc::new(f));
+            continue;
+        }
         if kind == "map" {
             let mut tdofs = Vec::new();
             let mut ptargets = Vec::new();
@@ -3158,6 +3186,7 @@ fn load_plan_from<T: Scalar>(
         extents: m.dofs.states.clone(),
         algebraic,
         limits,
+        switching,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,
@@ -4507,6 +4536,21 @@ fn build_operator(
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
     })
+}
+
+/// The schedule node with id `id` (spec/plan.md §7.1), searching every
+/// object of the resolved schedule.
+fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
+    match v {
+        Value::Object(m) => {
+            if m.get("id").and_then(Value::as_str) == Some(id) {
+                return Some(v);
+            }
+            m.values().find_map(|x| find_node(x, id))
+        }
+        Value::Array(a) => a.iter().find_map(|x| find_node(x, id)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

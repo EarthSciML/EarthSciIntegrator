@@ -39,6 +39,7 @@ pub mod groups;
 pub mod held;
 pub mod jcs;
 pub mod locality;
+pub mod locate;
 pub mod model;
 pub mod numeric;
 pub mod operator_refs;

@@ -112,3 +112,52 @@ end
     run, pp, _ = _tt_run(c)
     @test abs(_tt_values(run, pp, "Box.y")[2] - exp(-100.0)) <= 1.0e-7
 end
+
+# toy_regime_locate (spec/toy-problems.md §1.18, D212): the regimes Box.on
+# (through an operator definition) and Box.fast (elementwise) located by
+# their switching functions.
+const TL_FIX = joinpath(PFIX, "toy_regime_locate")
+_tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
+_tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
+
+@testset "tolerance.locate plans a switching document" begin
+    _, _, p = _tt_run(_tl_config("locate"), _tl_model())
+    t = p["schedule"]["sequence"][1]["tolerance"]
+    @test t["locate"] == ["Box.on", "Box.fast"]
+    @test t["switching"] == ["Box.on", "Box.fast"]
+    @test p["derived"]["derived/trials.switching.esm"]["kind"] == "switching"
+    @test p["derived"]["derived/trials.switching.esm"]["operator"] == "trials"
+end
+
+@testset "tolerance.locate entries are checked" begin
+    for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
+        c = _tl_config("locate")
+        c["schedule"]["sequence"][1]["tolerance"]["hold"] = hold
+        c["schedule"]["sequence"][1]["tolerance"]["locate"] = locate
+        err = try
+            TT.plan(_tt_inputs(c, _tl_model()))
+            nothing
+        catch e
+            e
+        end
+        @test err isa TT.PlannerRefusal
+        @test err.code == "subcycle_locate_invalid"
+        @test err.at == "/schedule/sequence/0/tolerance/locate/1"
+    end
+end
+
+@testset "a located regime switches where it crosses" begin
+    loc, pp, _ = _tt_run(_tl_config("locate"), _tl_model())
+    held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
+    x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
+    @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
+    @test maximum(abs.(x .- [5.0, 7.0])) < maximum(abs.(xh .- [5.0, 7.0]))
+    k = [2.0, 50.0]
+    ts = log(2.0) ./ k
+    ex = 0.5 .* exp.(-2 .* k .* (2.0 .- ts))
+    y = _tt_values(loc, pp, "Box.y")
+    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+    # The same run again gives the same state, bit for bit.
+    again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
+    @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
+end

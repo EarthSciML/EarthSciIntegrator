@@ -95,6 +95,7 @@ pub mod codes {
     pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
     pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
     pub const SUBCYCLE_HOLD_INVALID: &str = "subcycle_hold_invalid";
+    pub const SUBCYCLE_LOCATE_INVALID: &str = "subcycle_locate_invalid";
 
     /// Every code above, for the test that checks them against
     /// spec/planner-errors.json.
@@ -187,6 +188,7 @@ pub mod codes {
         SUBCYCLE_GROUP_INVALID,
         SUBCYCLE_GROUP_COUPLED,
         SUBCYCLE_HOLD_INVALID,
+        SUBCYCLE_LOCATE_INVALID,
     ];
 }
 
