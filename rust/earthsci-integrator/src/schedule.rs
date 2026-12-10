@@ -300,6 +300,17 @@ impl GroupLocate {
     }
 }
 
+/// The location tolerance of a trial from `a` to `b` (spec/methods.md
+/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
+/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
+/// but no finer than `4 eps(T)`, the resolution of the times there. A
+/// trial short next to its time is so located to a fraction of itself, not
+/// to a fixed multiple of the time's resolution.
+pub fn location_tol(a: f64, b: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+}
+
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
 /// without monitors, NaN where one is NaN.
 fn located_phi(mon: &[(usize, usize, f64)], r: &Regime) -> f64 {
@@ -3610,6 +3621,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     // its end, after the leading nodes the next trial
                     // starts from.
                     if let (Some(l), Some(ra), None) = (loc, &regime, event) {
+                        // What the leading nodes at b change besides the
+                        // state, to drop their run when no trial follows.
+                        let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
                         let rb0 = self.tape_out.len();
                         let mut yb = y2.clone();
                         let hb = self.lead(&gr.child, after, &mut yb, b)?;
@@ -3663,12 +3677,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         if slides {
                             LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        u.copy_from_slice(&yb);
                         self.stamp_solves(r0..r1, b - a);
                         proposal = (b - a) / q;
+                        if b == t1 {
+                            // No trial follows in this invocation: the state
+                            // at t1 is y2, as without `locate`, and the run
+                            // of the leading nodes at t1 is dropped (the next
+                            // invocation runs them at its own start).
+                            self.tape_out.truncate(rb0);
+                            self.occ = occ_b;
+                            self.p = p_b;
+                            u.copy_from_slice(&y2);
+                        } else {
+                            u.copy_from_slice(&yb);
+                            carried = Some((hb, rb0, rb1, rb));
+                        }
                         a = b;
                         n += 2;
-                        carried = Some((hb, rb0, rb1, rb));
                         pre_event = None;
                         break;
                     }
@@ -3700,7 +3725,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Locates the switch of a trial from `a` to `b` that crossed
     /// (spec/methods.md §18.6, D212): the bracket `(lo, hi]` of trial
-    /// sizes, at most `100 eps(max(|a|, |b|))` wide, such that the second
+    /// sizes, at most [`location_tol`] wide, such that the second
     /// run of a trial of size `lo` ends in the regime `ra` of its start and
     /// that of size `hi` does not. Each iterate runs the two halves from
     /// the state `y` the leading nodes left at `a` (their `history`) under
@@ -3709,7 +3734,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// (`restore` to `mark`). The Illinois variant of regula falsi on `φ`
     /// over the monitors `mon`, the bracket kept by whether the regime
     /// changed; bisection without monitors. Returns `hi` and the regime at
-    /// its iterate (`rb` when no iterate switched).
+    /// its iterate (`rb` when no iterate switched). A bracket still wider
+    /// than the tolerance after 200 iterates ends the run with
+    /// `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
     fn locate_regime(
         &mut self,
@@ -3728,15 +3755,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, Regime), Error> {
-        let tol = crate::leaf::landing_tol(a, b);
+        let tol = location_tol(a, b);
         let (mut lo, mut hi) = (0.0, b - a);
         let mut flo = located_phi(mon, ra);
         let mut fhi = located_phi(mon, &rb);
         let mut rhi = rb;
         let mut kept = 0i8;
-        for _ in 0..200 {
+        for k in 0..=200 {
             if hi - lo <= tol {
                 break;
+            }
+            if k == 200 {
+                return Err(Error::Run(format!(
+                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after 200 iterates, wider than {tol} (spec/methods.md §18.6)",
+                    a + lo,
+                    a + hi
+                )));
             }
             let mut x = lo + (hi - lo) * (flo / (flo - fhi));
             if !(x > lo && x < hi) {

@@ -640,6 +640,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     # D212: a trial not located is tested for crossing at
                     # its end, after the leading nodes the next trial starts
                     # from.
+                    # What the leading nodes at b change besides the state,
+                    # to drop their run when no trial follows.
+                    occ_b, p_b = copy(ctx.occ), _pcopy(run)
+                    summary_b, outputs_b = (run.accepted, run.rejected, run.nf, run.q), length(run.pending_outputs)
                     rb0 = length(tape.records)
                     yb, hb = _lead(run, ctx, node, child, y2, b)
                     rb1 = length(tape.records)
@@ -674,8 +678,23 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     _solve_dt!(tape, n0, nlead, b - a)
                     _solve_dt!(tape, nm, nlead2, b - m)
                     hhat = (b - a) / q
-                    u, a, n = yb, b, n + 2
-                    carried = (yb, hb, rb0, rb1, rb)
+                    if b == tb
+                        # No trial follows in this invocation: the state at
+                        # tb is y₂, as without `locate`, and the run of the
+                        # leading nodes at tb is dropped (the next invocation
+                        # runs them at its own start).
+                        truncate_tape!(tape, rb0)
+                        empty!(ctx.occ)
+                        merge!(ctx.occ, occ_b)
+                        run.pcur = p_b === nothing ? nothing : copy(p_b)
+                        run.accepted, run.rejected, run.nf, run.q = summary_b
+                        resize!(run.pending_outputs, outputs_b)
+                        u = y2
+                    else
+                        u = yb
+                        carried = (yb, hb, rb0, rb1, rb)
+                    end
+                    a, n = b, n + 2
                     pre_event = nothing
                     break
                 end
@@ -704,11 +723,24 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
 end
 
 """
+    location_tol(a, b) -> Float64
+
+The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
+`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
+at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
+`4 eps(T)`, the resolution of the times there.
+"""
+function location_tol(a, b)
+    e = eps(max(abs(a), abs(b)))
+    return max(min(100 * e, 1.0e-8 * (b - a)), 4 * e)
+end
+
+"""
     _locate_regime(...) -> (hi, rhi)
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
 §18.6, D212): the bracket `(lo, hi]` of trial sizes, at most
-`100 eps(max(|a|, |b|))` wide, such that the second run of a trial of size
+[`location_tol`](@ref) wide, such that the second run of a trial of size
 `lo` ends in the regime `ra` of its start and that of size `hi` does not.
 Each iterate runs the two halves from the state `y` the leading nodes left
 at `a` (their `history`) off the tape under the trial holds, then the
@@ -716,15 +748,23 @@ leading nodes at its end, evaluates the switching document there and is
 discarded. The Illinois variant of regula falsi on `φ` over the monitors
 `mon`, the bracket kept by whether the regime changed; bisection without
 monitors. `rhi` is the regime at the `hi` iterate (`rb` while none switched).
+A bracket still wider than the tolerance after 200 iterates ends the run with
+`LocationFailure` (spec/methods.md §12).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
-    tol = 100 * eps(max(abs(a), abs(b)))
+    tol = location_tol(a, b)
     lo, hi = 0.0, b - a
     flo, fhi = located_phi(mon, ra), located_phi(mon, rb)
     rhi = rb
     kept = 0
-    for _ in 1:200
+    for k in 0:200
         hi - lo <= tol && break
+        k == 200 && throw(
+            RunFailure(
+                "LocationFailure",
+                "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after 200 iterates, wider than $tol (spec/methods.md §18.6)"
+            )
+        )
         x = lo + (hi - lo) * (flo / (flo - fhi))
         (x > lo && x < hi) || (x = 0.5 * (lo + hi))
         x = min(max(x, lo + 0.25 * tol), hi - 0.25 * tol)

@@ -162,6 +162,65 @@ end
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
 end
 
+# A located case with a leading solve: the algebraic z, z + z³ = x per
+# cell, solved at each substep's start (`after`).
+function _tl_with_leading_solve(case)
+    rc, model = _tl_config(case), _tl_model()
+    bx = model["models"]["Box"]
+    bx["variables"]["z"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    zi = Dict("op" => "index", "args" => ["z", "i"])
+    push!(
+        bx["equations"], Dict(
+            "lhs" => Dict(
+                "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                "expr" => Dict(
+                    "op" => "-", "args" => [
+                        Dict("op" => "+", "args" => [zi, Dict("op" => "^", "args" => [zi, 3])]),
+                        Dict("op" => "index", "args" => ["x", "i"]),
+                    ]
+                ),
+            ),
+            "rhs" => 0.0,
+        )
+    )
+    # The residual reads x, so `dyn` keeps to the differential terms (their
+    # provenance label is the component, the residual's its id).
+    rc["operators"]["dyn"]["select"]["terms"] = ["Box"]
+    rc["operators"]["alg"] = Dict("select" => Dict("terms" => ["Box.residual[1]"]))
+    sub = rc["schedule"]["sequence"][1]
+    leaf = sub["subcycle"]["sequence"][1]
+    sub["subcycle"]["sequence"] = Any[
+        Dict(
+            "id" => "z_solve", "solve" => "alg", "unknowns" => ["Box.z"],
+            "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50),
+        ),
+        leaf,
+    ]
+    sub["after"] = "z_solve"
+    return rc, model
+end
+
+# A trial accepted at the end of the subcycle's interval leaves the state of
+# its second run, as without `locate`: the leading nodes are not run at the
+# interval's end (the next invocation runs them at its start), and every
+# record of theirs is a substep's start, stamped with its length.
+@testset "leading nodes at the interval end ($case)" for case in ("locate", "hold")
+    rc, model = _tl_with_leading_solve(case)
+    run, pp, _ = _tt_run(rc, model)
+    substeps = sum(r.n for r in run.tape.records if r isa TT.SubcycleRecord)
+    solves = [r for r in run.tape.records if r isa TT.SolveRecord]
+    for r in solves
+        k = parse(Float64, first(split(r.path, '/')))
+        @test r.t < k + 1 && r.dt > 0 && r.t + r.dt <= k + 1 + 1.0e-12
+    end
+    # One run of the leading nodes per substep.
+    @test length(solves) == substeps
+    # At the end z is the value solved at the last substep's start, not
+    # re-solved at the final x.
+    x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
+    @test all(abs.(z .+ z .^ 3 .- x) .> 1.0e-6)
+end
+
 # The cross-language runtime golden (tests/conformance/README.md, "Runtime
 # goldens"): each case's output states, the subcycles' substep counts per
 # group and the leaf records' steps, which pin the first pair (D211), the

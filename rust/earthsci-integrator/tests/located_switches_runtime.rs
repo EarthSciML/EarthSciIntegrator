@@ -9,6 +9,7 @@
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -176,4 +177,82 @@ fn located_trials_on_threads_match_one_thread() {
         assert!(ua.iter().zip(ub).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     assert_eq!(one.rhs_calls, many.rhs_calls);
+}
+
+/// `case` with a leading solve: the algebraic `z`, `z + z³ = x` per cell,
+/// solved at each substep's start (`after`).
+fn with_leading_solve(case: &str) -> (Value, Value) {
+    let (mut rc, mut model) = inputs(case);
+    let bx = &mut model["models"]["Box"];
+    bx["variables"]["z"] = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
+    let zi = json!({"op": "index", "args": ["z", "i"]});
+    bx["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": {
+            "op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "-", "args": [
+                {"op": "+", "args": [zi, {"op": "^", "args": [zi, 3]}]},
+                {"op": "index", "args": ["x", "i"]}
+            ]}
+        },
+        "rhs": 0.0
+    }));
+    // The residual reads x, so `dyn` keeps to the differential terms (their
+    // provenance label is the component, the residual's its id).
+    rc["operators"]["dyn"]["select"]["terms"] = json!(["Box"]);
+    rc["operators"]["alg"] = json!({"select": {"terms": ["Box.residual[1]"]}});
+    let sub = &mut rc["schedule"]["sequence"][0];
+    let leaf = sub["subcycle"]["sequence"][0].clone();
+    sub["subcycle"]["sequence"] = json!([
+        {"id": "z_solve", "solve": "alg", "unknowns": ["Box.z"],
+         "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 50}},
+        leaf
+    ]);
+    sub["after"] = json!("z_solve");
+    (rc, model)
+}
+
+/// A trial accepted at the end of the subcycle's interval leaves the state
+/// of its second run, as without `locate`: the leading nodes are not run
+/// at the interval's end (the next invocation runs them at its start), and
+/// every record of theirs is a substep's start, stamped with its length.
+#[test]
+fn leading_nodes_at_the_interval_end() {
+    for case in ["locate", "hold"] {
+        let (rc, model) = with_leading_solve(case);
+        let (out, spec, _) = run_case(&format!("lead_{case}"), rc, &model);
+        let substeps: usize = out
+            .tape
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { n, .. } => Some(*n),
+                _ => None,
+            })
+            .sum();
+        let mut solves = 0;
+        for r in &out.tape.records {
+            let TapeRecord::Solve { path, t, dt, .. } = r else {
+                continue;
+            };
+            solves += 1;
+            let k: f64 = path.split('/').next().unwrap().parse().unwrap();
+            assert!(
+                *t < k + 1.0 && *dt > 0.0 && *t + *dt <= k + 1.0 + 1e-12,
+                "{case}: {path} at t = {t} with dt = {dt}"
+            );
+        }
+        // One run of the leading nodes per substep: each pair's start and
+        // midpoint.
+        assert_eq!(solves, substeps, "{case}");
+        // At each output time z is the value solved at the last substep's
+        // start, not re-solved at the output's x.
+        let x = last(&out, &spec, "Box.x");
+        let z = last(&out, &spec, "Box.z");
+        for (x, z) in x.iter().zip(&z) {
+            assert!(
+                (z + z * z * z - x).abs() > 1e-6,
+                "{case}: z {z} solved at x {x}"
+            );
+        }
+    }
 }
