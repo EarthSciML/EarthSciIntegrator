@@ -144,6 +144,11 @@ pub struct LeafNode {
     pub domain: Option<Domain>,
     #[serde(default)]
     pub frozen: Option<Value>,
+    /// Observeds held at the start of each of its steps (spec/run-config.md
+    /// §4.2, D189); the plan keeps it for a grouped subcycle's controller
+    /// order (D210).
+    #[serde(default)]
+    pub freeze: Option<Vec<String>>,
     #[serde(default)]
     pub partition: Option<Value>,
     #[serde(default)]

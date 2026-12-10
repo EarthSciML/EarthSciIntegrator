@@ -2234,6 +2234,11 @@ pub fn write(
             if let Some(b) = given("bind_dt") {
                 out.insert("bind_dt".into(), b.clone());
             }
+            // D189, D210: its `freeze`, as given; a grouped subcycle's
+            // controller reads it to find a lagged child.
+            if let Some(f) = given("freeze") {
+                out.insert("freeze".into(), f.clone());
+            }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
             }

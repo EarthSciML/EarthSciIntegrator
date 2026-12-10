@@ -621,6 +621,7 @@ A leaf or `coupled` node is written with exactly these keys:
 | `implicit_solve` | `BackwardEuler`, when given | as given (D166: `"linearized"` is one linearly implicit step, spec/methods.md §6) |
 | `theta` | `Theta` | as given |
 | `frozen`, `bind_dt` | when given | as given, durations in seconds |
+| `freeze` | when given | as given (D189; a grouped subcycle's controller reads it, spec/methods.md §18.3, D210) |
 
 `control` holds `reltol` (default 1e-3) and `abstol` (default 1e-6; a per-variable object as given) always; `dt_scope` always (§5.5.3; an explicit method's leaf takes the table's `dt_scope` for its class); and, for adaptive leaves only (no `dt`), `controller` (default `PI`) and `maxiters` (default 1000000), plus `dt0`, `dtmin` and `dtmax` when given (`dtmin`'s default, 0, is not a duration the schema admits, and means no minimum). A leaf with a `dt` (numeric, `"step"` or `"accumulated"`) has no `controller`, `dt0`, `dtmin` or `dtmax` in the resolved leaf, even when the run config gives them. A fixed-`dt` leaf's `maxiters` is written only when given (spec/methods.md §12: unlimited otherwise). `control` also holds `uncontrolled` (D213), the **pure outputs** (below) among the leaf's states (its operators' writes, its frozen operators' included) in code-point order, when there are some and they are not all of the leaf's states, and the run config's `control.error_outputs` is not `true`; `error_outputs` itself is not written. A leaf's `partition` key does not appear in the resolved leaf; it lands in `partition.shards` (§7.4).
 
