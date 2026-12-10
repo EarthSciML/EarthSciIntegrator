@@ -196,15 +196,13 @@ impl<'a> PlanDocs<'a> {
         let kept = self.parsed.borrow().get(rel).cloned();
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, arrays)) => {
-                build_input(
-                    ProblemInput::Path(&dir.join(rel)),
-                    tspan,
-                    arrays,
-                    None,
-                    self.compiler,
-                )
-            }
+            (None, PlanFiles::Dir(dir, arrays)) => build_input(
+                ProblemInput::Path(&dir.join(rel)),
+                tspan,
+                arrays,
+                None,
+                self.compiler,
+            ),
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
     }
@@ -546,6 +544,11 @@ mod eval_profile {
             })
         })
         .as_ref()
+    }
+
+    /// Whether `ESI_PROFILE` is set.
+    pub(super) fn enabled() -> bool {
+        table().is_some()
     }
 
     pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
@@ -1077,6 +1080,10 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        if !eval_profile::enabled() {
+            return self.eval_with_scope_inner(u, p, t, at_cells, g);
+        }
+        // The label is formed only when the profile is on.
         let label = if at_cells && cell_scope().is_some() {
             format!("{}@cells", self.label)
         } else {
@@ -4722,9 +4729,15 @@ mod tests {
         let ids = [1, 9];
         let sites: Vec<_> = ids.into_iter().zip(sites).collect();
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None, Compiler::Native)
-                .unwrap()
-                .1
+            build_input(
+                ProblemInput::Json(source),
+                (0.0, 1.0),
+                false,
+                None,
+                Compiler::Native,
+            )
+            .unwrap()
+            .1
         };
         let dofs = Dofs::from_shapes([("Z.x".into(), vec![2, 2])]);
         let timeline = Arc::new(ForcingTimeline::empty(0.0));
@@ -4834,9 +4847,15 @@ mod tests {
             .collect();
         assert_eq!(sites.len(), 1);
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None, Compiler::Native)
-                .unwrap()
-                .1
+            build_input(
+                ProblemInput::Json(source),
+                (0.0, 1.0),
+                false,
+                None,
+                Compiler::Native,
+            )
+            .unwrap()
+            .1
         };
         let plan = raw(&doc);
         let dofs = Dofs::from_shapes([("Z.a".into(), vec![2, 2]), ("Z.x".into(), vec![2])]);
