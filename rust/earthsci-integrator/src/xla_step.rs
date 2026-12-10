@@ -152,10 +152,10 @@ pub fn erk_step<E: StepExec>(e: &mut E, m: &ExplicitRk, u: &E::V) -> Result<E::V
         ErkForm::Butcher { a, b, .. } => {
             let s = m.stages;
             let mut k: Vec<E::V> = Vec::with_capacity(s);
-            for i in 0..s {
+            for (i, ai) in a.iter().enumerate().take(s) {
                 // U_i = u_n + Σ_{j<i} (h a_ij) K_j.
                 let mut cs = Vec::new();
-                for (j, &aij) in a[i].iter().enumerate().take(i) {
+                for (j, &aij) in ai.iter().enumerate().take(i) {
                     if aij != 0.0 {
                         cs.push((e.coef(&h, aij)?, j));
                     }
