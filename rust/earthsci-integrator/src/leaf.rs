@@ -138,6 +138,100 @@ impl LeafMethod {
     }
 }
 
+/// A Jacobian formed in a step-doubling trial (D219): the leaf and its
+/// storage, and the start point's state, time and parameters (before the
+/// step's `bind_dt` bindings), bit for bit.
+struct JacAt {
+    at: (usize, usize),
+    u: Vec<u64>,
+    t: u64,
+    p: Vec<u64>,
+}
+
+thread_local! {
+    /// The Jacobians formed in this thread's current group of
+    /// step-doubling trials with `reuse_jacobian` (D219), else `None`.
+    static JAC_REUSE: RefCell<Option<Vec<JacAt>>> = const { RefCell::new(None) };
+}
+
+/// A grouped subcycle's trials with `tolerance.reuse_jacobian` (D219),
+/// while it lives: a W-method leaf of the child forms its Jacobian once
+/// per start point (state, time and parameters, its step's size apart) and
+/// reuses it for every later step from that point, the halves of the trial
+/// and the retries after a rejection.
+pub(crate) struct JacReuseScope(Option<Vec<JacAt>>);
+
+impl JacReuseScope {
+    pub(crate) fn enter() -> Self {
+        JacReuseScope(JAC_REUSE.with(|c| c.replace(Some(Vec::new()))))
+    }
+}
+
+impl Drop for JacReuseScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        JAC_REUSE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The process's counts of Rosenbrock Jacobians in step-doubling trials
+/// with `reuse_jacobian` (D219): formed and reused.
+static JAC_REUSE_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// [`JAC_REUSE_STATS`]: (formed, reused).
+pub fn jacobian_reuse_stats() -> (u64, u64) {
+    let l = |k: usize| JAC_REUSE_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1))
+}
+
+/// Whether, in a [`JacReuseScope`], the Jacobian storage `at` (the leaf and
+/// its storage's addresses) holds the Jacobian at `(u, t, p)`; when it does
+/// not, records that it is about to.
+fn jac_formed_at<T: Scalar>(at: (usize, usize), u: &[T], t: f64, p: &[f64]) -> bool {
+    JAC_REUSE.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(formed) = c.as_mut() else {
+            return false;
+        };
+        let same = |j: &JacAt| {
+            j.t == t.to_bits()
+                && j.u.len() == u.len()
+                && j.p.len() == p.len()
+                && j.u.iter().zip(u).all(|(a, b)| *a == b.to_f64().to_bits())
+                && j.p.iter().zip(p).all(|(a, b)| *a == b.to_bits())
+        };
+        let stat = |k: usize| JAC_REUSE_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match formed.iter_mut().find(|j| j.at == at) {
+            Some(j) if same(j) => {
+                stat(1);
+                true
+            }
+            Some(j) => {
+                stat(0);
+                j.u.clear();
+                j.u.extend(u.iter().map(|x| x.to_f64().to_bits()));
+                j.p.clear();
+                j.p.extend(p.iter().map(|x| x.to_bits()));
+                j.t = t.to_bits();
+                false
+            }
+            None => {
+                stat(0);
+                formed.push(JacAt {
+                    at,
+                    u: u.iter().map(|x| x.to_f64().to_bits()).collect(),
+                    t: t.to_bits(),
+                    p: p.iter().map(|x| x.to_bits()).collect(),
+                });
+                false
+            }
+        }
+    })
+}
+
 /// How the leaf chooses its substeps (spec/run-config.md §4.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DtMode {
@@ -1352,7 +1446,20 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                 }
                 (LeafMethod::Ros(m, _), MethodWork::Ros(w)) => {
+                    // D219: in a step-doubling trial with `reuse_jacobian`,
+                    // the Jacobian already formed at this start point.
+                    let reused = call.replay.is_none()
+                        && jac_formed_at(
+                            (
+                                std::ptr::from_ref(self) as usize,
+                                std::ptr::from_ref(&w.jac) as usize,
+                            ),
+                            u,
+                            t,
+                            call.p,
+                        );
                     let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw {
+                        _ if reused => {}
                         Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
                         None => b.jac(o, uu, pb, tt),
                     };
