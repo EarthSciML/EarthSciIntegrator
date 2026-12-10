@@ -2903,7 +2903,13 @@ fn cell_block_structure<T: Scalar>(
     }
     blocks.retain(|b| !b.is_empty());
     let layout = CellBlockLayout::new(dofs.len(), blocks)?;
-    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    // Each DOF's place in the leaf, by a table: at a subcycle's group the
+    // band points are the whole operator's and most lie outside the leaf.
+    let mut place = vec![usize::MAX; dofs.last().map_or(0, |&j| j + 1)];
+    for (i, &j) in dofs.iter().enumerate() {
+        place[j] = i;
+    }
+    let leaf = |j: usize| place.get(j).copied().filter(|&i| i != usize::MAX);
     for (k, o) in ops.iter().enumerate() {
         if !in_w(k) {
             continue;
