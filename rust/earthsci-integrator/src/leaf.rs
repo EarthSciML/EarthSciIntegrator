@@ -1839,12 +1839,20 @@ impl<T: Scalar> LeafSpec<T> {
                 if singular || w.unew().iter().any(|x| !x.is_finite()) {
                     out.retcode = Retcode::Unstable;
                     if out.failure.is_none() {
-                        out.failure = self.dof_names.nonfinite(
-                            &self.dofs,
-                            u,
-                            w.unew(),
-                            (out.accepted + 1, t, h),
-                        );
+                        // A scope unit's leaf index i is model DOF
+                        // model_dofs[i], not its own dofs[i] (unit-local).
+                        let unit_dofs = self.unit.as_ref().map(|un| un.target.model_dofs());
+                        let dofs = unit_dofs.as_deref().unwrap_or(&self.dofs);
+                        let step = (out.accepted + 1, t, h);
+                        let nonfinite = self.dof_names.nonfinite(dofs, u, w.unew(), step);
+                        out.failure = match (singular, nonfinite) {
+                            (true, Some(m)) => Some(format!("singular matrix; {m}")),
+                            (true, None) => Some(format!(
+                                "singular matrix (every entry of the new state finite), in step {} of the invocation, from t = {t} with h = {h}",
+                                step.0
+                            )),
+                            (false, m) => m,
+                        };
                     }
                     break;
                 }
