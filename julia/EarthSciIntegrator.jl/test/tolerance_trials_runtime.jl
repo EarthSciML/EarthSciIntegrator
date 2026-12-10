@@ -112,3 +112,105 @@ end
     run, pp, _ = _tt_run(c)
     @test abs(_tt_values(run, pp, "Box.y")[2] - exp(-100.0)) <= 1.0e-7
 end
+
+# The cross-language runtime golden (tests/conformance/README.md, "Runtime
+# goldens"): each case's output states, the subcycles' substep counts per
+# group and the leaf records' steps, which pin the first pair (D211), the
+# controller (D210) and the held regime (D209). Julia writes it with
+# ESI_WRITE_RUNTIME_GOLDENS=1; the Rust suite compares its run with it.
+function _tt_runtime(case)
+    run, pp, _ = _tt_run(_tt_config(case))
+    vars = ["Box.x", "Box.y"]
+    outputs = [
+        Dict("t" => t, "u" => Dict(v => u[(pp.layout.offset[v] + 1):(pp.layout.offset[v] + prod(pp.layout.extents[v]))] for v in vars))
+            for (t, u) in run.outputs
+    ]
+    subcycles = [Dict("path" => r.path, "t" => r.t, "groups" => r.groups) for r in run.tape.records if r isa TT.SubcycleRecord]
+    leaves = [
+        Dict("path" => r.path, "t" => r.t, "dt" => r.dt, "steps" => [[s[1], s[2]] for s in r.steps])
+            for r in run.tape.records if r isa TT.LeafRecord
+    ]
+    return Dict("outputs" => outputs, "subcycles" => subcycles, "leaves" => leaves)
+end
+
+@testset "runtime golden $case" for case in ("hold", "nohold")
+    got = _tt_runtime(case)
+    path = joinpath(TT_FIX, "$case.runtime.json")
+    if get(ENV, "ESI_WRITE_RUNTIME_GOLDENS", "") == "1"
+        open(io -> JSON.print(io, got, 1), path, "w")
+    end
+    want = JSON.parsefile(path)
+    # Within roundoff: the languages' linear solves may round differently.
+    near(a, b) = abs(a - b) <= 1.0e-10 * max(abs(a), abs(b)) + 1.0e-20
+    @test length(got["outputs"]) == length(want["outputs"])
+    for (g, w) in zip(got["outputs"], want["outputs"])
+        @test g["t"] == w["t"]
+        for v in keys(w["u"])
+            @test all(near.(g["u"][v], Float64.(w["u"][v])))
+        end
+    end
+    @test [(s["path"], s["groups"]) for s in got["subcycles"]] == [(s["path"], Int.(s["groups"])) for s in want["subcycles"]]
+    @test length(got["leaves"]) == length(want["leaves"])
+    for (g, w) in zip(got["leaves"], want["leaves"])
+        @test g["path"] == w["path"]
+        @test near(g["t"], w["t"]) && near(g["dt"], w["dt"])
+        @test length(g["steps"]) == length(w["steps"])
+        @test all(all(near.(a, Float64.(b))) for (a, b) in zip(g["steps"], w["steps"]))
+    end
+end
+
+@testset "the first pair falls back to the limit" begin
+    # §9 with a NaN in the second evaluation is NaN (OrdinaryDiffEqCore's
+    # max propagates it); with one in the first it is about eps(t), which
+    # has no representable midpoint: the first pair is then the limit (D211).
+    tol = TT.Tolerances(1.0e-4, [1.0e-8], [1])
+    a = 1.5
+    h, nf = TT.initial_step((out, u, t) -> (out[1] = u[1] == 1.0 ? -u[1] : NaN), [1.0], a, 2, tol, 0.0, 0.5)
+    @test nf == 2 && isnan(h)
+    h, nf = TT.initial_step((out, u, t) -> (out[1] = NaN), [1.0], a, 2, tol, 0.0, 0.5; small = 0.5e-6)
+    @test nf == 1 && !(a < a + ((a + h) - a) / 2 < a + h)
+    @test TT._first_pair_size(a, h, 0.5) == 0.5
+    for h in (NaN, Inf, 0.0, -1.0)
+        @test TT._first_pair_size(a, h, 0.5) == 0.5
+    end
+    @test TT._first_pair_size(a, 0.01, 0.5) == 0.01
+    # `small` scales the near-steady estimate.
+    est(small) = first(TT.initial_step((out, u, t) -> (out[1] = 1.0e-20 * (1 + u[1])), [0.0], 0.0, 1, tol, 0.0, 1.0e9; small))
+    @test est(1.0e-6) ≈ 1.0e-4 rtol = 1.0e-12
+    @test est(1.0) ≈ 100.0 rtol = 1.0e-12
+end
+
+function _tt_order(config, model = _tt_model())
+    rc = _tt_inputs(config, model)
+    out = joinpath(dirname(rc), "plan")
+    mkpath(out)
+    TT.write_plan(TT.plan(rc), out)
+    run, _ = TT.build_plan_run(out)
+    return run.root.children[1].order
+end
+
+@testset "the controller's order is structural" begin
+    # D210: the leaf's order only when the child is one leaf that lags
+    # nothing; a split substep or a lagged input is first order.
+    c = _tt_config("hold")
+    @test _tt_order(c) == 2
+    be = deepcopy(c)
+    leaf = be["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+    leaf["alg"] = "BackwardEuler"
+    leaf["implicit_solve"] = "linearized"
+    @test _tt_order(be) == 1
+    fr = deepcopy(c)
+    delete!(fr["schedule"]["sequence"][1]["tolerance"], "hold")
+    fr["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["freeze"] = ["Box.on"]
+    @test _tt_order(fr) == 1
+    two = deepcopy(c)
+    two["operators"] = Dict(
+        "xdyn" => Dict("select" => Dict("variables" => "Box.x")),
+        "ydyn" => Dict("select" => Dict("variables" => "Box.y")),
+    )
+    l = two["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+    lx, ly = deepcopy(l), deepcopy(l)
+    lx["leaf"], ly["leaf"] = "xdyn", "ydyn"
+    two["schedule"]["sequence"][1]["subcycle"]["sequence"] = [lx, ly]
+    @test _tt_order(two) == 1
+end

@@ -34,6 +34,7 @@ function held_inputs(ctx, root::SNode)
     # the leaves of its child, as a `freeze` entry, and read by some operator
     # one of them advances.
     trial = IdDict{Any, Set{String}}()
+    trial_subs = IdDict{Any, Vector{Tuple{SNode, Vector{String}}}}()
     holds = Tuple{SNode, Vector{String}}[]
     for n in allnodes(root)
         n.kind == "subcycle" || continue
@@ -47,10 +48,13 @@ function held_inputs(ctx, root::SNode)
             )
         end
         for d in allnodes(n)
-            is_leaflike(d) && union!(get!(() -> Set{String}(), trial, d), hold)
+            is_leaflike(d) || continue
+            union!(get!(() -> Set{String}(), trial, d), hold)
+            push!(get!(() -> Tuple{SNode, Vector{String}}[], trial_subs, d), (n, hold))
         end
     end
-    trial_used = Set{String}()
+    # Per subcycle, the entries a leaf of its own child reads.
+    trial_used = IdDict{Any, Set{String}}()
     function record(name, h, ptr)
         return if haskey(found, name)
             prev, at = found[name]
@@ -101,7 +105,9 @@ function held_inputs(ctx, root::SNode)
                 if x in frozen
                     push!(h, x)
                     push!(used, x)
-                    x in held_trial && push!(trial_used, x)
+                    for (sub, hold) in get(trial_subs, n, ())
+                        x in hold && push!(get!(() -> Set{String}(), trial_used, sub), x)
+                    end
                     continue
                 end
                 own = owners(x)
@@ -122,8 +128,10 @@ function held_inputs(ctx, root::SNode)
             )
         end
     end
+    # Each entry is read by a leaf of its own subcycle's child, not only by
+    # one of another subcycle.
     for (n, hold) in holds, (i, o) in enumerate(hold)
-        o in trial_used || refuse(
+        o in get(trial_used, n, Set{String}()) || refuse(
             "subcycle_hold_invalid", nptr(n, "tolerance", "hold", i - 1),
             "tolerance.hold names $o, which no operator of the subcycle's leaves reads (spec/run-config.md §4.8, D209)"
         )

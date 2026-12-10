@@ -1535,8 +1535,15 @@ impl<T: Scalar> LeafSpec<T> {
 
         let dtmin = self.dtmin;
         let dtmax = self.dtmax.unwrap_or(t1 - t0);
-        // fix_dt_at_bounds: [max(dtmin, eps(t)), dtmax].
-        let fix = |h: f64, t: f64| h.min(dtmax).max(eps_f64(t).max(dtmin));
+        // fix_dt_at_bounds: [max(dtmin, eps(t)), dtmax]; a NaN stays NaN, as
+        // Julia's `min` and `max` keep it, and the attempt ends DtNaN.
+        let fix = |h: f64, t: f64| {
+            if h.is_nan() {
+                h
+            } else {
+                h.min(dtmax).max(eps_f64(t).max(dtmin))
+            }
+        };
         let ctrl = if adaptive {
             Some(self.controller.as_ref().ok_or_else(|| {
                 Error::Config(format!(
@@ -1562,6 +1569,7 @@ impl<T: Scalar> LeafSpec<T> {
                         dtmax: dtmax.min(stops.next_after(t0).0 - t0),
                         tol: &self.tol,
                         order: self.method.order(),
+                        small: 1e-6,
                     };
                     // Its evaluations at t0 and t0 + h belong to a first step
                     // from t0, which ends at the first stop at the latest

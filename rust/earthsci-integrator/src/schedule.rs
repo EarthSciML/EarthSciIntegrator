@@ -133,8 +133,8 @@ pub struct GroupTolerance {
     /// The observeds `tolerance.hold` names, which every trial holds at
     /// their first values in it (D209).
     pub hold: Arc<[String]>,
-    /// The order `k` of the step-doubling controller: the lowest `order`
-    /// of the child's leaves' methods (D210).
+    /// The order `k` of the step-doubling controller (D210), as
+    /// `Schedule::child_order` gives it.
     pub order: u32,
 }
 
@@ -1084,18 +1084,12 @@ impl<T: Scalar> Schedule<T> {
             )?,
             None => 0,
         };
-        // D210: the controller's order is the lowest of the child's leaves'
-        // methods' (every group's child holds the same leaves).
+        // D210: the controller's order (every group's child has the same
+        // structure).
         let tolerance = reltol.map(|(reltol, hold)| GroupTolerance {
             reltol,
+            order: self.child_order(child, &groups[0].child, after, &hold),
             hold: Arc::from(hold),
-            order: groups[0]
-                .leaves
-                .iter()
-                .map(|&k| self.leaves[k].method.order())
-                .min()
-                .unwrap_or(1)
-                .max(1),
         });
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
@@ -1105,6 +1099,34 @@ impl<T: Scalar> Schedule<T> {
             after,
             tolerance,
         })
+    }
+
+    /// The order of a grouped subcycle's child for its step-doubling
+    /// controller (spec/methods.md §18.3, D210): its leaf's method's order
+    /// when, after its `after` leading nodes, the child is one leaf that
+    /// freezes no operator (`frozen`, D151) and no observed (`freeze`, D189)
+    /// but the trial-held ones (`hold`); otherwise 1, since a substep split
+    /// among several nodes, or lagging its leaf's own coefficients, is first
+    /// order whatever the leaf's method is. `cfg` is the child as the plan
+    /// writes it, `child` as built.
+    fn child_order(&self, cfg: &Node, child: &SNode, after: usize, hold: &[String]) -> u32 {
+        let rest: &[SNode] = match child {
+            SNode::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let cfg_rest: &[Node] = match cfg {
+            Node::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let ([SNode::Leaf { idx, .. }], [Node::Leaf(ln)]) = (rest, cfg_rest) else {
+            return 1;
+        };
+        let l = &self.leaves[*idx];
+        let freezes = ln.freeze.iter().flatten().any(|o| !hold.contains(o));
+        if freezes || !l.frozen.is_empty() {
+            return 1;
+        }
+        l.method.order().max(1)
     }
 
     /// The DOFs a grouped subcycle's child at a group writes (D208), or
@@ -2956,6 +2978,20 @@ pub struct MacroOut<T> {
     pub p: Option<Vec<f64>>,
 }
 
+/// The first pair's size from its estimate `h` (spec/methods.md §18.3,
+/// D211): `h`, or `hmax` when `[a, a + h]` has no representable midpoint
+/// strictly inside it (a NaN or infinite `h`, or one of about one machine
+/// epsilon of `a`, which a NaN in the estimate's first evaluation gives).
+pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
+    let b = a + h;
+    let mid = a + (b - a) / 2.0;
+    if a < mid && mid < b {
+        h
+    } else {
+        hmax
+    }
+}
+
 /// A record a group made with occurrence numbers from 0 (`local`, its
 /// counts) gets the occurrence it has when the groups run one after
 /// another: the count `base` the groups before it reached, plus its own.
@@ -3322,6 +3358,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// model state `u` with only the error elements changed, each leaf's
     /// held inputs and frozen operators taken at `u` and its bound
     /// parameters for a node of Δ `hmax`, the first pair's largest size.
+    /// §9's `1e-6` floor is `1e-6 hmax` here, relative to the interval. An
+    /// estimate that is not finite, or too small to halve (a NaN in the
+    /// first evaluation gives about one machine epsilon of `a`), gives
+    /// `hmax`: the pair is tried at the limit and shrunk as a rejection is.
     fn first_pair(
         &mut self,
         gr: &GroupRun,
@@ -3350,6 +3390,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             dtmax: hmax,
             tol: &tol,
             order,
+            small: 1e-6 * hmax,
         };
         let mut um = u.to_vec();
         let mut fm = vec![T::zero(); u.len()];
@@ -3366,7 +3407,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         });
         self.rhs_calls += (nf * evals.len()) as u64;
-        h
+        first_pair_size(a, h, hmax)
     }
 
     /// Group `g` of a grouped subcycle from `t0` to `t1`, at the group's
