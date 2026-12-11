@@ -124,6 +124,69 @@ fn rejects_a_cadence_finer_than_the_landing_tolerance() {
     assert!(!f.0.join("results.zarr").exists());
 }
 
+/// The fixture with restart files every 0.1 (D198), on a macro step of 0.1.
+fn restart_config(rc: &Path) -> Value {
+    let mut config = read(rc);
+    config["step"] = serde_json::json!({"dt": 0.1, "hit": ["output", "restart"]});
+    config["restart"] = serde_json::json!({"path": "restart", "every": 0.1, "from": "latest"});
+    fs::write(rc, config.to_string()).unwrap();
+    config
+}
+
+#[test]
+fn plans_restart_times_and_refuses_them_off_the_step() {
+    let f = Fixture::new();
+    let rc = f.0.join("zarr.run.json");
+    let config = restart_config(&rc);
+    let restart = read(&f.plan().join("plan.json"))["restart"].clone();
+    assert_eq!(
+        restart,
+        serde_json::json!({
+            "path": f.0.canonicalize().unwrap().join("restart"),
+            "times": [0.1, 0.2, 0.3],
+            "from": "latest"
+        })
+    );
+    for (pointer, value, message) in [
+        (
+            "/step/hit",
+            serde_json::json!(["output"]),
+            "require restart in step.hit",
+        ),
+        (
+            "/restart/every",
+            serde_json::json!(0.15),
+            "tstop_off_fixed_step",
+        ),
+    ] {
+        let mut case = config.clone();
+        *case.pointer_mut(pointer).unwrap() = value;
+        fs::write(&rc, case.to_string()).unwrap();
+        let Err(error) = plan(&rc, &Options::default(), &AstDiffBands) else {
+            panic!("accepted bad value at {pointer}")
+        };
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let mut case = config.clone();
+    case["adjoint"] =
+        serde_json::json!({"functional": {"sum": "Air.T", "over": "final"}, "wrt": ["u0"]});
+    fs::write(&rc, case.to_string()).unwrap();
+    let error = plan(&rc, &Options::default(), &AstDiffBands).err().unwrap();
+    assert!(error.to_string().contains("adjoint"), "{error}");
+    // Without every, the restart time is t_f alone and needs no hit.
+    let mut case = config.clone();
+    case["restart"] = serde_json::json!({"path": "r", "from": "r/restart_0000000002.msgpack"});
+    case["step"] = serde_json::json!({"dt": 0.1, "hit": ["output"]});
+    fs::write(&rc, case.to_string()).unwrap();
+    let restart = read(&f.plan().join("plan.json"))["restart"].clone();
+    let dir = f.0.canonicalize().unwrap().join("r");
+    assert_eq!(restart["times"], serde_json::json!([0.3]));
+    assert_eq!(
+        restart["from"],
+        serde_json::json!(dir.join("restart_0000000002.msgpack"))
+    );
+}
+
 #[cfg(not(feature = "zarr-output"))]
 #[test]
 fn load_refuses_unavailable_zarr_feature() {
@@ -482,5 +545,341 @@ mod zarr {
         let region = Region::default();
         assert!(read_record(sea.clone(), "Sea.height", 1, &region).is_ok());
         assert!(read_record(sea, "Sea.height", 2, &region).is_err());
+    }
+
+    /// Every file under `root`, by relative path, with its bytes. An output
+    /// manifest's `created_at` is the wall-clock second of its last write
+    /// (EarthSciIO), which two uninterrupted runs differ in too: it is
+    /// blanked, and every other byte compared.
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let mut bytes = fs::read(&p).unwrap();
+                    if p.file_name().is_some_and(|n| n == "output_manifest.json") {
+                        let s = String::from_utf8(bytes).unwrap();
+                        let key = "\"created_at\":";
+                        let k = s.find(key).expect("a manifest's created_at") + key.len();
+                        let open = k + s[k..].find('"').unwrap() + 1;
+                        let close = open + s[open..].find('"').unwrap();
+                        bytes = format!("{}{}", &s[..open], &s[close..]).into_bytes();
+                    }
+                    out.insert(p.strip_prefix(root).unwrap().to_path_buf(), bytes);
+                }
+            }
+        }
+        out
+    }
+
+    /// An operator whose tendency doubles after `after`: a run that goes
+    /// wrong after a restart, whose later records must go.
+    struct PoisonAfter {
+        op: Arc<dyn Operator<f64>>,
+        after: f64,
+    }
+
+    impl Operator<f64> for PoisonAfter {
+        fn name(&self) -> &str {
+            self.op.name()
+        }
+        fn structure(&self) -> Structure {
+            self.op.structure()
+        }
+        fn depends_on_t(&self) -> bool {
+            self.op.depends_on_t()
+        }
+        fn linear_in_u(&self) -> bool {
+            self.op.linear_in_u()
+        }
+        fn writes(&self) -> Vec<usize> {
+            self.op.writes()
+        }
+        fn rhs(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64) {
+            self.op.rhs(out, u, p, t);
+            if t > self.after {
+                out.iter_mut().for_each(|x| *x *= 2.0);
+            }
+        }
+        fn jvp_u(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64, v: &[f64]) {
+            self.op.jvp_u(out, u, p, t, v);
+        }
+        fn vjp_u(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64, v: &[f64]) {
+            self.op.vjp_u(out, u, p, t, v);
+        }
+    }
+
+    fn restart_files(dir: &Path) -> Vec<usize> {
+        earthsci_integrator::restart::list(dir)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.0)
+            .collect()
+    }
+
+    #[test]
+    fn a_resumed_run_writes_the_uninterrupted_store_byte_for_byte() {
+        // Straight through, then moved aside: the second run writes the
+        // same paths, which the stores' manifests record.
+        let b = Fixture::new();
+        restart_config(&b.0.join("zarr.run.json"));
+        let plan_dir = b.plan();
+        let lp = load_plan::<f64>(&plan_dir).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let straight = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let restart = b.0.join("restart");
+        assert_eq!(restart_files(&restart), [1, 2, 3]);
+        fs::rename(b.0.join("results.zarr"), b.0.join("straight.zarr")).unwrap();
+        fs::rename(&restart, b.0.join("straight_restart")).unwrap();
+
+        // A job that goes wrong after the restart at 0.2 and is killed
+        // before its next restart: its wrong records at 0.3 are in the store.
+        let mut lp = load_plan::<f64>(&plan_dir).unwrap();
+        lp.problem.operators[0] = Arc::new(PoisonAfter {
+            op: lp.problem.operators[0].clone(),
+            after: 0.2,
+        });
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        fs::remove_file(restart.join(earthsci_integrator::restart::file_name(3))).unwrap();
+        assert_eq!(prefix(&b.0.join("results.zarr"), "grids/air"), 4);
+        assert_ne!(
+            tree(&b.0.join("straight.zarr")),
+            tree(&b.0.join("results.zarr"))
+        );
+
+        // The next job, the same plan: from the latest restart, 0.2.
+        let lp = load_plan::<f64>(&plan_dir).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let resumed = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        assert_eq!(resumed.outputs.first().unwrap().0, 0.2);
+        let bits = |u: &[f64]| u.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(resumed.final_state()), bits(straight.final_state()));
+        assert_eq!(
+            (resumed.accepted, resumed.rejected, resumed.rhs_calls),
+            (straight.accepted, straight.rejected, straight.rhs_calls)
+        );
+        let (ta, tb) = (
+            tree(&b.0.join("straight.zarr")),
+            tree(&b.0.join("results.zarr")),
+        );
+        let differ: Vec<_> = ta
+            .keys()
+            .chain(tb.keys())
+            .filter(|k| ta.get(*k) != tb.get(*k))
+            .map(|k| {
+                let s = |m: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+                    m.get(k).map(|b| String::from_utf8_lossy(b).into_owned())
+                };
+                format!("{}:\n  {:?}\n  {:?}", k.display(), s(&ta), s(&tb))
+            })
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "the stores differ:\n{}",
+            differ.join("\n")
+        );
+        // The restart files too: two from the job that went wrong, one from
+        // the job that resumed.
+        assert_eq!(restart_files(&restart), [1, 2, 3]);
+        assert_eq!(tree(&b.0.join("straight_restart")), tree(&restart));
+        let expected = read(&b.0.join("expected.json"));
+        let output = &read(&plan_dir.join("plan.json"))["output"];
+        verify_records(&b.0.join("results.zarr"), &expected["records"], output);
+
+        // A fresh run refuses a directory that holds restart files.
+        let rc = b.0.join("zarr.run.json");
+        let mut config = read(&rc);
+        config["restart"].as_object_mut().unwrap().remove("from");
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&b.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let err = spec
+            .forward(&spec.u0(), &spec.problem.p)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already holds restart files"), "{err}");
+    }
+
+    #[test]
+    fn a_restart_file_of_another_run_is_refused() {
+        let a = Fixture::new();
+        let rc = a.0.join("zarr.run.json");
+        let mut config = restart_config(&rc);
+        config["output"]["sinks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&a.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        // The same model on a longer interval, from the first run's file.
+        let file =
+            a.0.join("restart")
+                .join(earthsci_integrator::restart::file_name(1));
+        config["time"] = serde_json::json!({"start": 0, "end": 0.4});
+        config["restart"] = serde_json::json!({"path": "restart2", "every": 0.1, "from": file});
+        config["output"]["sinks"][0]["path"] = "results2.zarr".into();
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&a.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let err = spec
+            .forward(&spec.u0(), &spec.problem.p)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("written for the interval"), "{err}");
+    }
+
+    /// A job under `from: "latest"` killed before its first restart file
+    /// leaves streams and no restart: the next job, the same plan, starts
+    /// over at t0 and writes the uninterrupted run's stores (D198). Without
+    /// `every` the only restart is at the end of the run.
+    #[test]
+    fn a_job_killed_before_its_first_restart_is_resubmitted_unchanged() {
+        for every in [true, false] {
+            let b = Fixture::new();
+            let rc = b.0.join("zarr.run.json");
+            let mut config = restart_config(&rc);
+            if !every {
+                config["step"] = serde_json::json!({"dt": 0.1, "hit": ["output"]});
+                config["restart"] = serde_json::json!({"path": "restart", "from": "latest"});
+                fs::write(&rc, config.to_string()).unwrap();
+            }
+            let plan_dir = b.plan();
+            let run = |poison: bool| {
+                let mut lp = load_plan::<f64>(&plan_dir).unwrap();
+                if poison {
+                    lp.problem.operators[0] = Arc::new(PoisonAfter {
+                        op: lp.problem.operators[0].clone(),
+                        after: 0.0,
+                    });
+                }
+                let spec =
+                    RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+                spec.forward(&spec.u0(), &spec.problem.p).unwrap()
+            };
+            let restart = b.0.join("restart");
+            run(false);
+            fs::rename(b.0.join("results.zarr"), b.0.join("straight.zarr")).unwrap();
+            fs::rename(&restart, b.0.join("straight_restart")).unwrap();
+            // The killed job: wrong records in the stores, no restart file.
+            run(true);
+            fs::remove_dir_all(&restart).unwrap();
+            assert_ne!(
+                tree(&b.0.join("straight.zarr")),
+                tree(&b.0.join("results.zarr"))
+            );
+            run(false);
+            assert_eq!(
+                tree(&b.0.join("straight.zarr")),
+                tree(&b.0.join("results.zarr")),
+                "every: {every}"
+            );
+            assert_eq!(tree(&b.0.join("straight_restart")), tree(&restart));
+        }
+    }
+
+    /// A restart file whose plan or start differs only where the earlier
+    /// checks do not look, another leaf step or another initial state, is
+    /// refused (`restart_run_mismatch`, spec/tape.md §6).
+    #[test]
+    fn a_restart_file_of_another_plan_or_start_is_refused() {
+        let a = Fixture::new();
+        let rc = a.0.join("zarr.run.json");
+        let mut config = restart_config(&rc);
+        let lp = load_plan::<f64>(&a.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let files = tree(&a.0.join("restart"));
+
+        // The leaf's step, which the interval, macro step and methods
+        // do not show.
+        config["schedule"]["dt"] = 0.025.into();
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&a.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let err = spec
+            .forward(&spec.u0(), &spec.problem.p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("restart_run_mismatch") && err.contains("another plan"),
+            "{err}"
+        );
+
+        // The same plan from another initial state.
+        config["schedule"]["dt"] = 0.04.into();
+        fs::write(&rc, config.to_string()).unwrap();
+        let lp = load_plan::<f64>(&a.plan()).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        let mut u0 = spec.u0();
+        u0[0] += 1.0;
+        let err = spec.forward(&u0, &spec.problem.p).unwrap_err().to_string();
+        assert!(
+            err.contains("restart_run_mismatch") && err.contains("initial state"),
+            "{err}"
+        );
+        // Neither refusal touched the restart files.
+        assert_eq!(files, tree(&a.0.join("restart")));
+        // The same plan and start resumes.
+        spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    }
+
+    /// Stores behind the newest restart files, as a machine that crashed
+    /// before its writes reached the disk can leave them: `from: "latest"`
+    /// falls back to the newest restart file they reach (D198).
+    #[test]
+    fn a_store_behind_the_latest_restart_falls_back_to_an_older_one() {
+        use earthsciio::{Role, ZarrStreamWriter};
+        let b = Fixture::new();
+        restart_config(&b.0.join("zarr.run.json"));
+        let plan_dir = b.plan();
+        let run = || {
+            let lp = load_plan::<f64>(&plan_dir).unwrap();
+            let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+            spec.forward(&spec.u0(), &spec.problem.p)
+        };
+        run().unwrap();
+        let restart = b.0.join("restart");
+        let (store0, restart0) = (tree(&b.0.join("results.zarr")), tree(&restart));
+        // Keep only the records up to 0.1.
+        for name in ["grids/air", "grids/sea"] {
+            let dest = b.0.join("results.zarr").join(name);
+            let w = ZarrStreamWriter::resume(
+                group(&b.0.join("results.zarr"), name),
+                &dest.to_string_lossy(),
+                Role::Single,
+                Region::default(),
+                Some(0.1),
+            )
+            .unwrap();
+            w.close(&[]).unwrap();
+        }
+        assert_eq!(prefix(&b.0.join("results.zarr"), "grids/air"), 2);
+        let resumed = run().unwrap();
+        assert_eq!(resumed.outputs.first().unwrap().0, 0.1);
+        assert_eq!(store0, tree(&b.0.join("results.zarr")));
+        assert_eq!(restart0, tree(&restart));
+
+        // A store behind every restart file is refused.
+        for name in ["grids/air", "grids/sea"] {
+            let dest = b.0.join("results.zarr").join(name);
+            let w = ZarrStreamWriter::resume(
+                group(&b.0.join("results.zarr"), name),
+                &dest.to_string_lossy(),
+                Role::Single,
+                Region::default(),
+                Some(0.0),
+            )
+            .unwrap();
+            w.close(&[]).unwrap();
+        }
+        let err = run().unwrap_err().to_string();
+        assert!(err.contains("the store holds 1 records"), "{err}");
     }
 }

@@ -998,6 +998,7 @@
       }
     },
     "restart": {
+      "description": "Restart files for a forward run split across jobs (spec/run-config.md §7.3, D198): the directory they are written to, relative to the run config; the cadence of restart times, counted from model time zero (default: the end of the run alone), which needs 'restart' in step.hit; and 'latest' or a restart file to resume from.",
       "type": "object",
       "additionalProperties": false,
       "required": ["path"],

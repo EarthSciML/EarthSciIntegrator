@@ -34,6 +34,8 @@ ndarray = "0.17"
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Restart files' run identity (spec/tape.md §6).
+sha2 = "0.11"
 # The run window's instants.
 time = "0.3"
 

@@ -433,6 +433,7 @@ impl<T: Scalar> ScopePlan<T> {
             dae: None,
             frozen: Vec::new(),
             frozen_every: Vec::new(),
+            dof_names: leaf.dof_names.clone(),
         };
         u.unit = Some(crate::leaf::UnitState {
             target: Box::new(UnitTargetHandle { target }),
@@ -468,6 +469,8 @@ pub trait UnitTarget<T>: Send + Sync {
     /// Why the unit's operators failed since it was set, as
     /// `operator <name>: <reason>`.
     fn faults(&self) -> Vec<String>;
+    /// The model DOF of each of the unit's state indices, as last set.
+    fn model_dofs(&self) -> Vec<usize>;
 }
 
 impl<T: Send + Sync> UnitTarget<T> for UnitTargetHandle<T> {
@@ -491,6 +494,9 @@ impl<T: Send + Sync> UnitTarget<T> for UnitTargetHandle<T> {
             .iter()
             .map(|(o, e)| format!("operator {o}: {e}"))
             .collect()
+    }
+    fn model_dofs(&self) -> Vec<usize> {
+        self.target.lock().expect("unit target").model_dofs.clone()
     }
 }
 
@@ -937,6 +943,11 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         if merged.failure.is_none() && out.retcode != Retcode::Success {
             merged.retcode = out.retcode;
             let mut why = unit_name(plan.kind, i, cells);
+            // The unit leaf's own reason, its states named by model DOF.
+            if let Some(f) = &out.failure {
+                why.push_str(": ");
+                why.push_str(f);
+            }
             for f in &r.faults {
                 why.push_str("; ");
                 why.push_str(f);
