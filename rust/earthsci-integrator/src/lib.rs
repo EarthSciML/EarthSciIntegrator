@@ -26,6 +26,7 @@ mod locate;
 pub mod operator;
 mod output;
 pub mod planned;
+pub mod restart;
 pub mod schedule;
 pub mod scope;
 pub mod split;
