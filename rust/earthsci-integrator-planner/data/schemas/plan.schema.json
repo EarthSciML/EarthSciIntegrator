@@ -44,6 +44,17 @@
         "sinks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/outputSink"}}
       }
     },
+    "restart": {
+      "description": "The run config's restart, resolved (spec/plan.md §7.3, D198): the absolute directory of the restart files, the restart times in seconds (ascending, in (t0, tf]), and, when the run resumes, 'latest' or the absolute path of one restart file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "times"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "times": {"type": "array", "minItems": 1, "items": {"type": "number"}, "uniqueItems": true},
+        "from": {"type": "string", "minLength": 1}
+      }
+    },
     "forcing": {
       "description": "The model's used data-fed parameters (read by an operator or an ic equation), by flattened name (spec/plan.md §3, §4.1, D87). Present only when the model has one; a data-fed parameter nothing reads is not listed. The runtime supplies their values; the plan records what feeds each one, not where the data is.",
       "type": "object",
