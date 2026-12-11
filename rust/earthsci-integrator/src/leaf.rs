@@ -1555,9 +1555,25 @@ impl<T: Scalar> LeafSpec<T> {
     }
 
     /// A workspace for a state of length `n`: a pooled one, or a new one.
+    ///
+    /// A workspace carries nothing from one invocation to the next: every
+    /// buffer is written before it is read within an invocation, and the
+    /// first-same-as-last value and divided-difference history are invalid
+    /// at entry (spec/methods.md §3.3, §5.5). Which pooled workspace an
+    /// invocation gets depends on timing when invocations run on threads
+    /// (a grouped subcycle's groups, D208; cell and shard units, D99), so a
+    /// value carried in one would make the result depend on timing. Debug
+    /// builds fill a pooled workspace's first-same-as-last buffer with NaN
+    /// so that a read of a carried value shows.
     pub fn take_work(&self, n: usize) -> Result<LeafWork<T>, Error> {
         let pooled = self.work.lock().ok().and_then(|mut v| v.pop());
         Ok(match pooled {
+            #[cfg(debug_assertions)]
+            Some(mut w) if w.fsal.len() == n => {
+                w.fsal.fill(T::from_f64(f64::NAN));
+                w
+            }
+            #[cfg(not(debug_assertions))]
             Some(w) if w.fsal.len() == n => w,
             _ => LeafWork {
                 m: match &self.method {
