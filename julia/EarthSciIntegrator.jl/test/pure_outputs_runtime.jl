@@ -1,7 +1,7 @@
 # The run's pure outputs take no part in error control (D213;
 # spec/methods.md §7 and §18.3, spec/plan.md §7.1), as
 # rust/earthsci-integrator/tests/pure_outputs_runtime.rs tests them: on
-# toy_regime_switch (spec/toy-problems.md §1.17) with states added that
+# toy_regime_switch (spec/toy-problems.md §1.18) with states added that
 # nothing but outputs reads, the other states' trajectories are bit for bit
 # those without them, under a step-doubling subcycle and under adaptive
 # leaves; a state that reads itself is still controlled, and
@@ -152,7 +152,7 @@ end
 # acc = ∫ x·y and acc2 = ∫ acc = ∫ (t − s) x(s) y(s) ds, against the
 # integrals of the toy's exact solution, under step doubling and an adaptive
 # leaf. The regime is sampled at every step (case `nohold`), so x is within
-# 1e-2 of its exact value (spec/toy-problems.md §1.17).
+# 1e-2 of its exact value (spec/toy-problems.md §1.18).
 @testset "pure outputs integrate x·y ($case)" for case in ("doubling", "rodas4")
     m, rc = _po_with_outputs()
     rc["schedule"] = JSON.parsefile(joinpath(PO_FIX, "nohold.run.json"))["schedule"]
