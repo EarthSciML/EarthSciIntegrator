@@ -93,6 +93,7 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 | `forcing` | Present only when the model has used data-fed parameters (§4.1, D87): for each used one, by flattened name, its `shape` (index-set names, `[]` for a scalar), the `source` and `file_variable` its `loader_fields` entry names, its `cadence` (`const` or `discrete`) and its `records_per_sample` (1 or 2, §4.1). It records what feeds each parameter and how, never where the data is or which data was read: no URL, path, record time or file hash appears (a run's report records the data it read, D87). A data-fed parameter nothing reads is not listed, so the runtime builds no provider for it (spec/operator-interface.md §8.4.2). |
 | `schedule` | The **resolved** schedule (§7.1): the run-config grammar with no `"auto"` anywhere, every leaf's options explicit, every default operator named, and an `id` on every node. |
 | `step` | The macro-step control, as resolved (§7.3). |
+| `restart` | Present exactly when the run config has `restart` (D198): the restart directory as an absolute path, the restart times, and `from` when given (§7.3). |
 | `partition` | Rank and tile grids, halo per horizontal axis, and shard counts per leaf (§7.4). |
 | `precision` | Every precision role for every leaf, by node id (§7.5). |
 | `checkpoint_schedule` | Present exactly when the run config has `adjoint`; a placeholder until M4 (§7.6, D78). |
@@ -199,7 +200,7 @@ Architecture §3.2's inlining of an assembly component's observeds, for EqWeFiC'
 
 #### 5.1.4 Operators
 
-An operator is the set of its terms in term order, with the run config's `bind_dt` if it has one. At M2 every operator's `kind` is `rhs`. Default operators exist only when they have terms. The plan lists each term as an object:
+An operator is the set of its terms in term order. Its run-config `bind_dt`, if it has one, is written on the nodes that advance it (§7.1, spec/run-config.md §4.4), not on its plan entry. At M2 every operator's `kind` is `rhs`. Default operators exist only when they have terms. The plan lists each term as an object:
 
 ```json
 {"variable": "Chem.O3", "contribution": 1, "summand": 0, "provenance": "Transport", "locality": "stencil"}
@@ -556,7 +557,7 @@ An operator with both `averaged` and `step_start` observeds has two additional d
 
 ### 7.1 Schedule
 
-The planner refuses the unsupported constructs of §0.1 in the schedule (`split_explicit`, a `map` node when the run config has `adjoint` (`unsupported_map_adjoint`, at the node), a subcycle with `group` or `tolerance` when the run config has `adjoint` (`unsupported_subcycle_adjoint`, at its `group`, else its `tolerance`, D196), and a column leaf's `control.dt_scope` `cell` or `shard`, `unsupported_dt_scope` at `P/control/dt_scope`, §5.5.3) in tree order, then an observed in `step.limits`, entries in written order, then checks the run config against spec/run-config.md §8 rules 2, 3, 5–9, 12, 13, 15 and 19 in rule order (rule 19 for each node in tree order: `dt_scope_not_local`, then `dt_scope_bind_dt`, then `reshard_without_shard_scope`; the first two only against a `cell` or `shard` the run config gives, since an omitted or `"auto"` `dt_scope` on a leaf with a `bind_dt: "leaf"` parameter resolves to `global`, and the last against the `dt_scope` §5.5.3 resolves), with the codes of spec/planner-errors.json, and then writes the resolved tree. **Tree order** is depth first, a node before its children, children in written order. A name in a `subcycle`'s or `step`'s `limits` is resolved (`name_unresolved`; `name_wrong_kind` when it is not an observed, or is an array observed: a limit is a scalar) at its pointer (`/step/limits/<i>` for `step`'s), and gets a limit document (§6.8); before M4b it was then refused, `unsupported_step_limit`.
+The planner refuses the unsupported constructs of §0.1 in the schedule (`split_explicit`, a `map` node when the run config has `adjoint` (`unsupported_map_adjoint`, at the node), a subcycle with `group` or `tolerance` when the run config has `adjoint` (`unsupported_subcycle_adjoint`, at its `group`, else its `tolerance`, D196), and a column leaf's `control.dt_scope` `cell` or `shard`, `unsupported_dt_scope` at `P/control/dt_scope`, §5.5.3) in tree order, then an observed in `step.limits`, entries in written order, then checks the run config against spec/run-config.md §8 rules 2, 3, 5–9, 12, 13, 15, 19 and 24 in rule order (rule 24 for each node in tree order: `unsupported_operator_bind_dt` for the node's operators, a `solve` node's operator, then a `split_explicit` node's `slow`, `fast`, `frozen` and `frozen_first` entries in written order, at the first such operator's `/operators/<op>/bind_dt`, then `bind_dt_conflict` over a `leaf` or `coupled` node's bindings in their order below, at the first binding that gives a parameter another kind than an earlier one, `P/bind_dt/<param>` or `/operators/<op>/bind_dt/<param>`; rule 19 for each node in tree order: `dt_scope_not_local`, then `dt_scope_bind_dt`, then `reshard_without_shard_scope`; the first two only against a `cell` or `shard` the run config gives, since an omitted or `"auto"` `dt_scope` on a leaf with a `bind_dt: "leaf"` parameter resolves to `global`, and the last against the `dt_scope` §5.5.3 resolves), with the codes of spec/planner-errors.json, and then writes the resolved tree. **Tree order** is depth first, a node before its children, children in written order. A name in a `subcycle`'s or `step`'s `limits` is resolved (`name_unresolved`; `name_wrong_kind` when it is not an observed, or is an array observed: a limit is a scalar) at its pointer (`/step/limits/<i>` for `step`'s), and gets a limit document (§6.8); before M4b it was then refused, `unsupported_step_limit`.
 
 The planner refuses a run with both an adjoint and `uses_increment` before the other schedule feature refusals. The pointer is the first consumer's `P/uses_increment` in tree order. Following the other schedule checks, rule 21 checks each consumer in tree order, each binding in written order and each parameter key in code-point order. It checks the source first, then each parameter and state's name and kind, then the binding constraints. The names and shapes refer to the flattened model. The resolved schedule copies `uses_increment` as written, with `from` referring to the corresponding resolved node id.
 
@@ -574,7 +575,7 @@ A node's **pointer** is its JSON pointer in the run config: `/schedule` for the 
 
 **Rule 5** (D84): an operator is **advanced** at a place when a `leaf` or `coupled` node names it or a `frozen` entry of such a node names it. An operator advanced nowhere is `operator_not_advanced`, at `/operators/<op>`, or at `/schedule` for a default operator, which has no run-config key. An operator named by two `leaf` or `coupled` nodes is `operator_advanced_twice`, at the second such node's operator entry in tree order (`P/leaf/<i>` or `P/coupled/<i>`, `P/leaf` when the leaf names one operator as a string); a `strang` that runs a child twice is still one place, and a `frozen` entry does not count toward "twice".
 
-**Rule 15's pointer** is the binding's: the leaf's `/…/bind_dt` when the leaf gives the `"leaf"` binding, and `/operators/<op>/bind_dt` when it comes from an operator's `bind_dt`.
+**A node's bindings** (spec/run-config.md §4.4), in order: the node's own `bind_dt`, then the `bind_dt` of each operator in its `leaf` or `coupled` list, in order, then of each operator its `frozen` list names, in written order; each object's keys in code-point order. **Rule 15's pointer** is the first `"leaf"` binding's in that order: the leaf's `/…/bind_dt` when the leaf gives it, and `/operators/<op>/bind_dt` when it comes from an operator's `bind_dt`.
 
 **Rule 6** (`imex_partition_invalid`) is checked here, in rule order with the others, not when the leaf's settings are resolved, and only on leaves whose written `alg` is `IMEXEuler`. A bad partition is refused at the leaf's `P/imex`. **An `IMEXEuler` leaf without `imex`** is refused with the same code at the leaf's pointer: the schema does not require the key, and there is no default partition. A leaf whose `alg` is `"auto"` and resolves to `IMEXEuler` gets its partition from §5.5.3 and is not checked here. An `imex` key on a leaf whose written `alg` is not `IMEXEuler` (`"auto"` included) is ignored: it is not checked by rule 6 and does not appear in the resolved leaf.
 
@@ -600,7 +601,8 @@ A leaf or `coupled` node is written with exactly these keys:
 | `imex`, `implicit_solve` | `IMEXEuler` | `imex` as lists of operator names in leaf order, a locality name expanded to the leaf's operators of that class; `implicit_solve` given or `converged` |
 | `implicit_solve` | `BackwardEuler`, when given | as given (D166: `"linearized"` is one linearly implicit step, spec/methods.md §6) |
 | `theta` | `Theta` | as given |
-| `frozen`, `bind_dt` | when given | as given, durations in seconds |
+| `frozen` | when given | as given, durations in seconds |
+| `bind_dt` | when the node or an operator it names (in its list or in `frozen`) has one | the node's bindings (below, spec/run-config.md §4.4), one entry per parameter |
 
 `control` holds `reltol` (default 1e-3) and `abstol` (default 1e-6; a per-variable object as given) always; `dt_scope` always (§5.5.3; an explicit method's leaf takes the table's `dt_scope` for its class); and, for adaptive leaves only (no `dt`), `controller` (default `PI`) and `maxiters` (default 1000000), plus `dt0`, `dtmin` and `dtmax` when given (`dtmin`'s default, 0, is not a duration the schema admits, and means no minimum). A leaf with a `dt` (numeric, `"step"` or `"accumulated"`) has no `controller`, `dt0`, `dtmin` or `dtmax` in the resolved leaf, even when the run config gives them. A fixed-`dt` leaf's `maxiters` is written only when given (spec/methods.md §12: unlimited otherwise). A leaf's `partition` key does not appear in the resolved leaf; it lands in `partition.shards` (§7.4).
 
@@ -659,7 +661,33 @@ Each writer claims a fresh destination and flushes one-record time shards as
 the run advances. On an I/O error the already-committed records remain
 readable through each group's manifest. The error identifies the store,
 group, record time and recorded commit counts. Replay leaves the stores
-untouched. Resume and MPI region writers are outside this append contract.
+untouched. A run resumed from a restart file (below) reopens each stream at
+the restart time: it keeps the records up to it, truncates any later ones,
+checks the count against its own and the restart file's, and appends from
+there. A run under `restart.from: "latest"` that finds no restart file
+starts at $t_0$ and first removes the streams this integrator wrote at its
+sinks' destinations (each one's arrays, manifest and writer claim), so a job
+killed before its first restart can be resubmitted unchanged. MPI region
+writers are outside this append contract.
+
+#### Restart
+
+When a run config has `restart` (spec/run-config.md §7.3, D198), `plan.json`
+carries a `restart` object: `path`, the restart directory resolved against
+the run config's directory as a sink's path is (an absolute local path);
+`times`, the restart times, the multiples of `every` from model time zero in
+$(t_0, t_f]$ taken as output times are, or $[t_f]$ without `every`; and
+`from` when given, `"latest"` as written or the absolute path of a restart
+file resolved the same way. Rule 9 checks the restart times: with `every`,
+`step.hit` must include `restart` (`run_config_invalid` at `/step/hit`),
+checked right after the same check for sinks; and under a fixed `step.dt`
+each restart time must be on the fixed step (`tstop_off_fixed_step` at
+`/restart/every`), checked before the other tstops and whether or not the
+root lands on stops itself, since a restart is taken at a macro-step
+boundary. Successive restart times within one landing tolerance are
+`run_config_invalid` at `/restart/every`, and `restart` together with
+`adjoint` is `run_config_invalid` at `/restart`. The runtime makes the
+restart times tstops.
 
 ### 7.4 Partition
 
