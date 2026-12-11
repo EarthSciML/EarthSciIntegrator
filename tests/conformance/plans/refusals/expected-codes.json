@@ -135,6 +135,34 @@
     "code": "name_wrong_kind",
     "at": "/operators/decay/map/Box.u"
   },
+  "map-target-solved-unknown": {
+    "code": "name_wrong_kind",
+    "at": "/operators/z_pass/map/Box.z"
+  },
+  "mapped-operator-solved": {
+    "code": "mapped_unknown_invalid",
+    "at": "/schedule/sequence/1/solve"
+  },
+  "mapped-structurally-singular": {
+    "code": "solve_structurally_singular",
+    "at": "/operators/alg_z/mapped"
+  },
+  "mapped-term-operator": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/decay/mapped"
+  },
+  "mapped-unknown-not-read": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/alg_z/mapped/0"
+  },
+  "mapped-unknown-solved-twice": {
+    "code": "algebraic_unknown_solved_twice",
+    "at": "/schedule/sequence/1"
+  },
+  "mapped-unknown-unwritten": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/alg_z/mapped/0"
+  },
   "node-id-reserved": {
     "code": "node_id_reserved",
     "at": "/schedule/sequence/0/id"

@@ -543,8 +543,10 @@ const PLAN_FILES = String[]
         end
         # Map operators (D132) have no structure; their documents are checked below.
         maps = sort!([o for (o, e) in p["operators"] if e["kind"] == "map"])
+        # Mapped algebraic operators (D200) have neither structure nor documents.
+        mapped = [o for (o, e) in p["operators"] if e["kind"] == "mapped"]
         limits = sort!([String(x["operator"]) for (_, x) in p["derived"] if x["kind"] == "limit"])
-        ops = sort!([o for o in keys(p["operators"]) if !(o in maps)])
+        ops = sort!([o for o in keys(p["operators"]) if !(o in maps) && !(o in mapped)])
         # A stencil operator's footprint reads the pattern its radius reads
         # (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly
         # the radius, -l to u.
