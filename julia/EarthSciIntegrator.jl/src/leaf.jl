@@ -198,9 +198,21 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
+    # KPP's rule (spec/methods.md §8.7, D222): KPP's INTEGRATE starts every call
+    # afresh, from Hstart and with no rejection history, so every invocation does.
+    kpp_rule = adaptive && leaf.controller == KPP_CONTROLLER
+    if kpp_rule
+        cs.h = NaN
+        cs.accepted_any = false
+        cs.reject_last = false
+        cs.reject_more = false
+    end
     if adaptive && isnan(cs.h)
         if leaf.dt0 !== nothing
             cs.h = fix_dt_at_bounds(leaf.dt0, t, dtmin, dtmax)
+        elseif kpp_rule
+            # KPP's own Hstart without RCNTRL(3): MAX(Hmin, DeltaMin), DeltaMin = 1e-5.
+            cs.h = fix_dt_at_bounds(max(dtmin, 1.0e-5), t, dtmin, dtmax)
         else
             # dtmax capped at the first stop, as OrdinaryDiffEqCore's
             # _determine_initdt does (spec/methods.md §9), from the field in
@@ -345,7 +357,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
                 cs.accepted_any = true
                 hctrl = propose(hhat, tnew, dtmin, dtmax)
             else
-                hctrl = controller_reject(cs, leaf.controller, cc, h)
+                hctrl = controller_reject(cs, leaf.controller, cc, h, tab)
                 rec.rejected += 1
                 prev_accepted = false
                 continue

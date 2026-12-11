@@ -509,7 +509,12 @@ impl LeafPersist {
         let b = |x: f64| x.to_bits();
         let ob = |x: Option<f64>| x.map(f64::to_bits);
         let cs = |c: &Option<ControllerState>| {
-            c.map(|c| (b(c.eold), b(c.pid_eps[0]), b(c.pid_eps[1]), c.accepted_any))
+            c.map(|c| {
+                (
+                    (b(c.eold), b(c.pid_eps[0]), b(c.pid_eps[1])),
+                    (c.accepted_any, c.reject_last, c.reject_more),
+                )
+            })
         };
         ob(self.proposal) == ob(o.proposal)
             && cs(&self.ctrl) == cs(&o.ctrl)

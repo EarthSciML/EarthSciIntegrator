@@ -5,7 +5,7 @@
 
 using EarthSciIntegrator
 using EarthSciIntegrator: TABLEAUS, ControllerState, Tolerances, error_norm, controller_factor!, controller_accept!,
-    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, stop_rule, macro_bounds,
+    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, KPP_CONTROLLER, stop_rule, macro_bounds,
     UnsupportedError, ConfigError, LeafRecord, read_tape, tape_string
 using ForwardDiff
 using JSON
@@ -87,12 +87,30 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         cs.accepted_any = true
         q = controller_factor!(cs, PI_CONTROLLER, cc, 4.0, tab)
         @test !accepts(PI_CONTROLLER, cc, 4.0, q)
-        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
+        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1, tab) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
         @test controller_factor!(cs, PI_CONTROLLER, cc, 0.0, tab) == 1 / 10
         qi = controller_factor!(cs, I_CONTROLLER, cc, 2.0, tab)
         @test qi == max(1 / 10, min(5.0, 2.0^(1 / 5) / 0.9))
         φ = controller_factor!(cs, PID_CONTROLLER, cc, 0.5, tab)
         @test φ ≈ 1 + atan(2.0^(0.14 / 5) - 1)
+        # KPP's rule (spec/methods.md §8.7) on KPP_Rodas3 (ros_ELO = 3).
+        kt = TABLEAUS["KPP_Rodas3"]
+        kc = kt.controller
+        ks = ControllerState(kc)
+        fac(E) = min(6.0, max(0.2, 0.9 / E^(1 / 3)))
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.5, kt)
+        @test F == fac(0.5) && accepts(KPP_CONTROLLER, kc, 0.5, F)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.5, F, 0.6) == 0.6 * fac(0.5)
+        @test controller_factor!(ks, KPP_CONTROLLER, kc, 0.0, kt) == 6.0
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 8.0, kt)
+        @test !accepts(KPP_CONTROLLER, kc, 8.0, F)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == 0.1
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.01, kt)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0   # no growth after a rejection
+        @test !ks.reject_last && !ks.reject_more
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0 * fac(0.01)
         @test propose(0.3, 1.0, 0.0, 10.0) == (1.0 + 0.3) - 1.0
         @test propose(0.3, 1.0, 0.0, 0.2) == 0.2
         # Landing on stops (spec/methods.md §10).

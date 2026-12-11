@@ -65,6 +65,9 @@ struct Tableau
     divided_difference::Union{Nothing, Float64}
     controller::Union{Nothing, ControllerConstants}
     ordinarydiffeq_algorithm::Union{Nothing, String}
+    # KPP's step-size constants (FacMin, FacMax, FacRej, FacSafe, ros_ELO) of a
+    # KPP method's `kpp` entry, for controller "KPP" (spec/methods.md §8.7)
+    kpp::Union{Nothing, NTuple{5, Float64}}
 end
 
 _vec(x) = x === nothing ? nothing : Float64[Float64(v) for v in x]
@@ -122,6 +125,13 @@ function Tableau(d::AbstractDict)
         dd === nothing ? nothing : Float64(dd["constant"]), cc,
         let a = _get(d, "ordinarydiffeq_algorithm")
             a === nothing ? nothing : String(a)
+        end,
+        let k = _get(d, "kpp")
+            k === nothing ? nothing :
+                (
+                Float64(k["controller"]["fac_min"]), Float64(k["controller"]["fac_max"]),
+                Float64(k["controller"]["fac_rej"]), Float64(k["controller"]["fac_safe"]), Float64(k["elo"]),
+            )
         end
     )
 end

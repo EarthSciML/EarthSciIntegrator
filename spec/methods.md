@@ -141,7 +141,7 @@ After a rejected step the start point is unchanged, so the stored first stage st
 
 KPP's `ros_A`, `ros_C`, `ros_Gamma(1)`, `ros_Alpha`, `ros_Gamma`, `ros_M`, `ros_E` are this form's $A$, $C$, $\gamma$, $c$, $d$, $b$, $\tilde b$: KPP solves $(I/(h\gamma) - J)K_i = f(Y_i) + \sum_j (C_{ij}/h) K_j + h\gamma_i f_t$ (`rosenbrock.f90:575-627`). KPP's error norm is §7's. Its step-size rule differs: an I controller with exponent $1/$`ros_ELO`, safety 0.9, bounds $[0.2, 6]$, no growth after a rejection, and a factor 0.1 after two rejections in a row (`rosenbrock.f90:631-660`); the table records it under `kpp.controller`. By default a KPP leaf uses §8's controller with the constants in its `controller` field.
 
-KPP's own step-size rule becomes a run-config controller option, `controller: "KPP"`, at M7 for WRF-Chem parity (D58). Until then KPP methods run under the PI controller.
+KPP's own step-size rule is the run-config controller option `controller: "KPP"` (§8.7, D58, D222), for WRF-Chem parity; without it KPP methods run under §8's PI controller.
 
 ## 5. SDIRK and ESDIRK
 
@@ -324,7 +324,7 @@ $\beta$ defaults to (`beta1`, `beta2`, `pid_beta3`). Accept when $\phi \ge$ `pid
 - **Newton failure** (§5.2): $h \leftarrow h/\texttt{failfactor}$. The next attempt's Newton rate starts at 1, as every attempt's does (§5.2 step 4).
 - **Singular $W$** (§4.2): always a rejection, with the size the controller's rejection rule gives at $E = 2$.
 
-The controller's error history ($E_{\text{old}}$, the PID $\varepsilon$s) changes only on acceptance.
+The controller's error history ($E_{\text{old}}$, the PID $\varepsilon$s) changes only on acceptance. Under KPP's rule (§8.7) these rejections leave its rejection flags unchanged.
 
 ### 8.6 Proposal, bounds and state
 
@@ -333,6 +333,22 @@ The controller's error history ($E_{\text{old}}$, the PID $\varepsilon$s) change
   *Informative.* Under splitting every invocation ends on a stop, so a short landing step makes the next invocation start from a short proposal, which then grows by at most `qmax` per step. That costs extra steps in every macro step (in every cell under `dt_scope: cell`); D61 accepts the cost for parity with OrdinaryDiffEq.
 - **State.** Each leaf (each shard or cell, under `dt_scope: shard` or `cell`) keeps its proposal, $E_{\text{old}}$ or the PID history, and whether it has accepted a step. The Newton rate $\theta_{\text{prev}}$ is not part of it: it lives within one step attempt (§5.2 step 4, D63), and $\eta_{\text{old}}$ has no effect (§5.2 step 5). The state persists across the leaf's invocations and macro steps, and is part of checkpoints and restarts (architecture §10, §11). A fresh run starts it at the initial values above, with the first step from §9.
 - `dtmax` defaults to the length of the leaf's current interval; `dtmin` defaults to 0.
+
+### 8.7 KPP's rule (D222)
+
+`controller: "KPP"` is KPP 2.1's own step-size rule as WRF-Chem ships it (`WRF/chem/KPP/kpp/kpp-2.1/int/WRF_conform/rosenbrock.f90:559-690`), for leaves whose method is one of KPP's (a table with a `kpp` entry: KPP_Ros2, KPP_Ros3, KPP_Ros4, KPP_Rodas3, KPP_Rodas4); on any other method it is refused (`Config` at run setup). With the table's `kpp.controller` constants `fac_min`, `fac_max`, `fac_rej`, `fac_safe` (KPP's FacMin, FacMax, FacRej, FacSafe: 0.2, 6, 0.1, 0.9) and `kpp.elo` (ros_ELO):
+
+```math
+F = \min\!\big(\texttt{fac\_max},\ \max(\texttt{fac\_min},\ \texttt{fac\_safe}/E^{1/\texttt{elo}})\big), \qquad F = \texttt{fac\_max} \text{ if } E = 0 .
+```
+
+$F$ **multiplies** $h$. A step is accepted when $E \le 1$ (§8.1's other conditions apply).
+
+- **On acceptance**: the proposal is $hF$, and no more than $h$ when the previous attempt was rejected; both rejection flags clear. $h$ is the size §8.6 gives for a shortened step.
+- **On rejection** by the error estimate: $h \leftarrow hF$, or $h \leftarrow h \cdot \texttt{fac\_rej}$ when the two previous attempts were rejected too (KPP's `RejectMoreH`, from the third rejection in a row on). Then the "two previous rejected" flag takes the "previous rejected" flag's value and the "previous rejected" flag is set (KPP's `RejectMoreH = RejectLastH; RejectLastH = .TRUE.`). §8.5's rejections keep their sizes.
+- **Every invocation starts afresh.** WRF-Chem calls KPP's `INTEGRATE` once per grid cell and chemistry step, and each call starts at `Hstart` with no rejection history. So under this rule each invocation of the leaf (each cell's, under `dt_scope: cell`, and each group's, in a grouped subcycle) discards the persistent state of §8.6: its first attempt has size `dt0` (KPP's `Hstart`, `RCNTRL(3)`; WRF-Chem passes 0.6 s) or, without `dt0`, $\max(\texttt{dtmin}, 10^{-5})$ (KPP's `MAX(Hmin, DeltaMin)`), clamped by §8.6's bounds, not §9's estimate; both flags are clear and the leaf counts as not having accepted a step, so §8.6's shortened-step rule and §12's `dtmin` check treat the first attempt as the first of a run.
+- The proposal is rounded and clamped as in §8.6. *Deviation:* KPP does neither; the rounding changes $h$ by at most an ulp of $t$, and the bounds are KPP's `Hmin`, `Hmax` when `dtmin` and `dtmax` are KPP's.
+- *Informative.* KPP takes the error norm per grid cell over its `NVAR` species. A column leaf has the same norm per level under `dt_scope: cell` or inside a subcycle grouped by the column's level (run-config §4.8), and one norm over the whole column otherwise.
 
 ## 9. First step
 
@@ -408,6 +424,10 @@ A non-success code from any leaf ends the run with that code, naming the leaf (a
 **Decided 2026-10-24** (D63):
 
 9. **The Newton rate lives within one step attempt** (§5.2 step 4). $\theta_{\text{prev}}$ starts at 1 in every attempt and carries across its stages only, so the step is a function of $(u_n, h)$ and replays bitwise from the tape. OrdinaryDiffEq carries it across steps; the difference is in iteration counts and in converged stages at the Newton tolerance.
+
+**Decided 2026-12-10** (D222):
+
+10. **KPP's own rule** (§8.7) is `controller: "KPP"`, as D58 planned for M7. Its rejection flags are part of the controller state (checkpoints and the tape's persistent state), but every invocation starts them, the proposal and the accepted-step flag afresh, as KPP's `INTEGRATE` does per call.
 
 **Deviations from OrdinaryDiffEq, collected:** stage times of Kvaerno3/4 (§5.4); the explicit first stage of ESDIRK methods is evaluated, not reused from $z_s/h$ (§5.1); $u_{n+1} = u_n + \sum_i b_i z_i$ also for stiffly accurate methods (§5.1); the smoothed SDIRK error estimate (§5.5); no Jacobian reuse in SDIRK (§5.3); the Newton rate resets at every step attempt (§5.2, D63); the SDIRK initial guess (§5.2); Rosenbrock23's error estimate adds $h d\, f_t$ (§4.3, D62); a stop step shorter than $\epsilon(|t|)$ leaves the controller unchanged (§10, D61); non-finite error estimates reject (§7); the `DomainViolation` return code (§12); the grouping of stage sums and embedded estimates, and no fused multiply-adds (§3.1, §3.2, §4.1, §5.1); exact powers in the PI controller (§8.2).
 
