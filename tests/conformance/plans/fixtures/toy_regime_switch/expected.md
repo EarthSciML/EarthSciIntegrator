@@ -1,6 +1,6 @@
 # toy_regime_switch: expected plan contents
 
-spec/toy-problems.md §1.17 (`tests/conformance/toys/regime_switch.esm`): the rhs operator `dyn` over `Box.x` (`x' = s + r on`, the observed regime `on = ifelse(x > xc, 1, 0)` at each cell) and `Box.y` (`y' = -k y`), in a subcycle with `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"` and `tolerance` (spec/run-config.md §4.8; spec/methods.md §18.3; D196, D209-D211), whose child is the ROS2 leaf over `dyn` (`dt` `step`, `linsolve` `dense_lu`, `dt_scope` `global`). `step` `{"dt": 1, "hit": []}`.
+spec/toy-problems.md §1.18 (`tests/conformance/toys/regime_switch.esm`): the rhs operator `dyn` over `Box.x` (`x' = s + r on`, the observed regime `on = ifelse(x > xc, 1, 0)` at each cell) and `Box.y` (`y' = -k y`), in a subcycle with `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"` and `tolerance` (spec/run-config.md §4.8; spec/methods.md §18.3; D196, D209-D211), whose child is the ROS2 leaf over `dyn` (`dt` `step`, `linsolve` `dense_lu`, `dt_scope` `global`). `step` `{"dt": 1, "hit": []}`.
 
 ## hold
 
