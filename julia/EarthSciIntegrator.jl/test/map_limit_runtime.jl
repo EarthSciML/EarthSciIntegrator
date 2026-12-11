@@ -180,6 +180,36 @@ _sdm_step(u, Δ) = (u + 1.0 * Δ) * exp(-1 * 0.5 * Δ)
         end
         @test e isa ML.PlannerRefusal && (e.code, e.at) == ("step_after_invalid", "/step/after")
     end
+    @testset "an algebraic operator solved at several nodes (D201)" begin
+        # toy_resolve_decay (spec/toy-problems.md §1.17): 2z = x, x' = -z,
+        # ForwardEuler steps; each solve sets z = x/2 from the x it finds.
+        function _run(case)
+            out = mktempdir()
+            ML.write_plan(ML.plan(joinpath(PFIX, "toy_resolve_decay", "$case.run.json")), out)
+            run, pp = ML.build_plan_run(out)
+            ML.forward!(run; history = true)
+            return run, pp
+        end
+        for (case, x1, nsolve) in (("resolve", 0.5625, 4), ("subcycle", 0.586181640625, 8))
+            run, pp = _run(case)
+            @test run.retcode == "Success"
+            u = run.outputs[end][2]
+            @test only(u[ML.layout_dofs(pp, ["Box.x"])]) ≈ x1 atol = 1.0e-14
+            # The last solve saw the x the last leaf left.
+            @test only(u[ML.layout_dofs(pp, ["Box.z"])]) ≈ x1 / 2 atol = 1.0e-12
+            recs = [r for r in run.tape.records if r isa ML.SolveRecord]
+            @test length(recs) == nsolve
+            ur, _, _ = ML.replay(run)
+            @test ur == run.u
+        end
+        e = try
+            ML.plan(joinpath(CONF, "plans", "refusals", "solve-nodes-frozen-differ", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa ML.PlannerRefusal && (e.code, e.at) == ("solve_nodes_inconsistent", "/schedule/sequence/1/method")
+    end
     @testset "a subcycle sized by an expression limit after its solve (D182)" begin
         # toy_subcycle_limit (spec/toy-problems.md §1.14): zlim = 0.1/(z + 0.01),
         # its minimum over the cells, after the solve of z + z³ = c.
