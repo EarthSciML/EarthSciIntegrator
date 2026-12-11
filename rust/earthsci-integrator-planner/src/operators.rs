@@ -152,11 +152,21 @@ fn bound_by_bind_dt(rc: &RunConfig, p: &str) -> bool {
 /// The solved unknowns the run config's operators list in `mapped` (D200),
 /// as written; spec/plan.md §5.9.8 checks the lists.
 pub fn mapped_names(rc: &RunConfig) -> BTreeSet<String> {
+    listed_names(rc, "mapped")
+}
+
+/// The solved unknowns the run config's operators list in `seeded` (D207),
+/// as written; spec/plan.md §5.9.9 checks the lists.
+pub fn seeded_names(rc: &RunConfig) -> BTreeSet<String> {
+    listed_names(rc, "seeded")
+}
+
+fn listed_names(rc: &RunConfig, key: &str) -> BTreeSet<String> {
     rc.at("/operators")
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|ops| ops.values())
-        .filter_map(|op| op.get("mapped").and_then(Value::as_array))
+        .filter_map(|op| op.get(key).and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
         .map(str::to_string)
@@ -165,7 +175,7 @@ pub fn mapped_names(rc: &RunConfig) -> BTreeSet<String> {
 
 /// §5.1.5 (D132): each map operator of the run config, operators and then
 /// targets in code-point order: the target a state that is not a solved
-/// unknown (unless an operator's `mapped` lists it, D200), or a scalar parameter neither data-fed nor bound by a
+/// unknown (unless an operator's `mapped` or `seeded` lists it, D200, D207), or a scalar parameter neither data-fed nor bound by a
 /// `bind_dt` (D146; `unsupported_map_parameter_target` for an array
 /// parameter, `map_parameter_target_invalid` for the others), the source an
 /// observed (`name_unresolved`, `name_wrong_kind`) of the target's shape
@@ -177,7 +187,8 @@ pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>>
         return Ok(out);
     };
     let names: BTreeSet<&String> = declared.keys().collect();
-    let mapped = mapped_names(rc);
+    let mut listed = mapped_names(rc);
+    listed.extend(seeded_names(rc));
     for name in names {
         let op = &declared[name.as_str()];
         let Some(mp) = op.get("map").and_then(Value::as_object) else {
@@ -220,9 +231,9 @@ pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>>
                 }
             }
             let solved = info.solved.contains(tg.as_str());
-            if !param && (!info.is_state(tg) || (solved && !mapped.contains(tg.as_str()))) {
+            if !param && (!info.is_state(tg) || (solved && !listed.contains(tg.as_str()))) {
                 let what = if solved {
-                    "a solved algebraic unknown that no operator's mapped lists (D200)"
+                    "a solved algebraic unknown that no operator's mapped or seeded lists (D200, D207)"
                 } else {
                     "not a state"
                 };
