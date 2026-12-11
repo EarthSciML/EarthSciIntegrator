@@ -4,6 +4,34 @@ use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::{check_destinations, node_name, valid_group, Output};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Why the output streams could not be reopened at a restart (D198).
+pub(crate) enum ResumeError {
+    /// A store holds fewer records than the restart needs: records a
+    /// crashed machine never wrote to disk. An older restart may do.
+    /// Only the filesystem streams construct it.
+    #[cfg_attr(
+        not(all(feature = "zarr-output", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    Behind(Error),
+    /// Any other failure.
+    Failed(Error),
+}
+
+impl From<Error> for ResumeError {
+    fn from(e: Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<ResumeError> for Error {
+    fn from(e: ResumeError) -> Self {
+        match e {
+            ResumeError::Behind(e) | ResumeError::Failed(e) => e,
+        }
+    }
+}
+
 pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()))
 }
@@ -104,8 +132,8 @@ mod filesystem {
     use super::*;
     use earthsci_integrator_planner::output::Sink;
     use earthsciio::{
-        RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar, TimeMode, TypedArray,
-        WriteCoord, ZarrGroupStore, ZarrStreamWriter,
+        read_output_manifest, RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar,
+        TimeMode, TypedArray, WriteCoord, ZarrGroupStore, ZarrStreamWriter,
     };
     use ndarray::{ArrayViewD, IxDyn, ShapeBuilder};
     use serde_json::{json, Map, Value};
@@ -270,17 +298,82 @@ mod filesystem {
         Ok(())
     }
 
+    /// Removes the stream this integrator wrote at `s`'s destination, if
+    /// any: its arrays and manifest, then its claim. The group's own
+    /// `zarr.json`, which the writer rewrites, and any other node stay.
+    fn discard(s: &Sink) -> std::io::Result<()> {
+        let dest = s.destination();
+        if !dest.join(CLAIM).exists() {
+            return Ok(());
+        }
+        for name in s.nodes().filter(|&n| n != "zarr.json") {
+            let p = dest.join(name);
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(&p)?,
+                Ok(_) => fs::remove_file(&p)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        fs::remove_file(dest.join(CLAIM))
+    }
+
+    /// Syncs every file and directory under `dir` to disk.
+    fn sync_tree(dir: &std::path::Path) -> std::io::Result<()> {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d)? {
+                let e = e?;
+                let p = e.path();
+                if e.file_type()?.is_dir() {
+                    stack.push(p);
+                } else {
+                    fs::File::open(&p)?.sync_all()?;
+                }
+            }
+            fs::File::open(&d)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn fields(s: &Sink, names: &[String]) -> Vec<Field> {
+        s.variables
+            .iter()
+            .map(|(name, v)| {
+                let start = names.partition_point(|n| n < name);
+                let end = names.partition_point(|n| n <= name);
+                Field {
+                    node: v.node.clone(),
+                    dofs: start..end,
+                    shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
+                }
+            })
+            .collect()
+    }
+
     impl<'a> Streams<'a> {
+        /// Creates the streams of a run that starts at `time`. With
+        /// `overwrite`, a stream this integrator already wrote at a
+        /// destination (one with its claim) is removed first: a run under
+        /// `restart.from: "latest"` that finds no restart file starts over
+        /// (D198), and a job killed before its first restart left its
+        /// records there. A destination it did not claim is still refused.
         pub(crate) fn open(
             output: Option<&'a Output>,
             names: &[String],
             time: f64,
+            overwrite: bool,
         ) -> Result<Self, Error> {
             let mut active = vec![];
             let Some(output) = output else {
                 return Ok(Self { active });
             };
             check_destinations(&output.sinks).map_err(Error::Config)?;
+            if overwrite {
+                for s in &output.sinks {
+                    discard(s).map_err(|e| failure(s, time, e, ""))?;
+                }
+            }
             for s in &output.sinks {
                 preflight(s).map_err(|e| failure(s, time, e, ""))?;
             }
@@ -317,27 +410,137 @@ mod filesystem {
                     }
                 };
                 let writer = open().map_err(|e| failure(s, time, e, ""))?;
-                let fields = s
-                    .variables
-                    .iter()
-                    .map(|(name, v)| {
-                        let start = names.partition_point(|n| n < name);
-                        let end = names.partition_point(|n| n <= name);
-                        Field {
-                            node: v.node.clone(),
-                            dofs: start..end,
-                            shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
-                        }
-                    })
-                    .collect();
                 active.push(Stream {
                     sink: s,
                     writer,
-                    fields,
+                    fields: fields(s, names),
                     committed: 0,
                 });
             }
             Ok(Self { active })
+        }
+
+        /// Reopens the streams of a run resumed at `time` (D198): each keeps
+        /// its records up to `time` (its own initial record and its sink
+        /// times at or before `time`), truncating any a killed run wrote
+        /// after it, and appends from there. `recorded`, a restart file's
+        /// positions, must agree.
+        pub(crate) fn resume(
+            output: Option<&'a Output>,
+            names: &[String],
+            time: f64,
+            recorded: Option<&[crate::restart::SinkPosition]>,
+        ) -> Result<Self, ResumeError> {
+            let mut active = vec![];
+            let Some(output) = output else {
+                return Ok(Self { active });
+            };
+            check_destinations(&output.sinks).map_err(Error::Config)?;
+            for s in &output.sinks {
+                let committed = 1 + s.times.iter().filter(|&&t| t <= time).count();
+                if let Some(rec) = recorded {
+                    let found = rec
+                        .iter()
+                        .find(|r| r.path == s.path && r.group == s.group)
+                        .map(|r| r.records);
+                    if found != Some(committed as u64) {
+                        return Err(failure(
+                            s,
+                            time,
+                            format!(
+                                "the restart file records {found:?} records for this stream, the run {committed}"
+                            ),
+                            "",
+                        )
+                        .into());
+                    }
+                }
+                let dest = s.destination();
+                let open = || -> Result<(Writer, u64), Box<dyn std::error::Error>> {
+                    if !dest.join(CLAIM).exists() {
+                        return Err(format!(
+                            "no output stream of this integrator at {} to resume",
+                            dest.display()
+                        )
+                        .into());
+                    }
+                    let store = Arc::new(FilesystemStore::new(&s.path)?);
+                    let base = dest.to_string_lossy();
+                    if s.group.is_empty() {
+                        let w = ZarrStreamWriter::resume(
+                            store.clone(),
+                            &base,
+                            Role::Single,
+                            Region::default(),
+                            Some(time),
+                        )?;
+                        let n = read_output_manifest(store.as_ref())?["n_records"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        Ok((Writer::Root(w), n))
+                    } else {
+                        let group = ZarrGroupStore::open(store, &s.group)?;
+                        let w = ZarrStreamWriter::resume(
+                            group.clone(),
+                            &base,
+                            Role::Single,
+                            Region::default(),
+                            Some(time),
+                        )?;
+                        let n = read_output_manifest(group.as_ref())?["n_records"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        Ok((Writer::Group(w), n))
+                    }
+                };
+                let (writer, n) = open().map_err(|e| failure(s, time, e, ""))?;
+                if n != committed as u64 {
+                    let e = failure(
+                        s,
+                        time,
+                        format!(
+                            "the store holds {n} records up to the restart, the run {committed}"
+                        ),
+                        "",
+                    );
+                    return Err(if n < committed as u64 {
+                        ResumeError::Behind(e)
+                    } else {
+                        ResumeError::Failed(e)
+                    });
+                }
+                active.push(Stream {
+                    sink: s,
+                    writer,
+                    fields: fields(s, names),
+                    committed,
+                });
+            }
+            Ok(Self { active })
+        }
+
+        /// Syncs each stream's files to disk, so that the records a restart
+        /// file counts survive a crash of the machine, not only of the
+        /// process (D198). EarthSciIO's writer flushes to the file system
+        /// but does not sync.
+        pub(crate) fn sync(&self) -> Result<(), Error> {
+            for s in &self.active {
+                sync_tree(&s.sink.destination())
+                    .map_err(|e| failure(s.sink, f64::NAN, e, &self.prefix()))?;
+            }
+            Ok(())
+        }
+
+        /// Each stream's record count (D198).
+        pub(crate) fn positions(&self) -> Vec<crate::restart::SinkPosition> {
+            self.active
+                .iter()
+                .map(|s| crate::restart::SinkPosition {
+                    path: s.sink.path.clone(),
+                    group: s.sink.group.clone(),
+                    records: s.committed as u64,
+                })
+                .collect()
         }
 
         fn prefix(&self) -> String {
@@ -410,13 +613,32 @@ pub(crate) struct Streams;
 
 #[cfg(not(all(feature = "zarr-output", not(target_arch = "wasm32"))))]
 impl Streams {
-    pub(crate) fn open(output: Option<&Output>, _: &[String], _: f64) -> Result<Self, Error> {
+    pub(crate) fn open(
+        output: Option<&Output>,
+        _: &[String],
+        _: f64,
+        _: bool,
+    ) -> Result<Self, Error> {
         if output.is_some() {
             return Err(Error::Unimplemented(
                 "planned Zarr sinks require the native zarr-output feature".into(),
             ));
         }
         Ok(Self)
+    }
+    pub(crate) fn resume(
+        output: Option<&Output>,
+        names: &[String],
+        time: f64,
+        _: Option<&[crate::restart::SinkPosition]>,
+    ) -> Result<Self, ResumeError> {
+        Ok(Self::open(output, names, time, false)?)
+    }
+    pub(crate) fn sync(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    pub(crate) fn positions(&self) -> Vec<crate::restart::SinkPosition> {
+        Vec::new()
     }
     pub(crate) fn sample<T: Scalar>(&mut self, _: f64, _: &[T]) -> Result<(), Error> {
         Ok(())

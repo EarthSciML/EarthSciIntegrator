@@ -176,6 +176,24 @@ fn held_trials_on_threads_match_one_thread() {
     assert_eq!(one.rhs_calls, many.rhs_calls);
 }
 
+/// Restart files (D198): a trial's held values, the controller's state and
+/// the first pair's estimate last one invocation of the subcycle, so a
+/// checkpoint holds all a resumed run needs. Resumed from its macro steps'
+/// checkpoints, on one thread and on two, the held run is the uninterrupted
+/// one bit for bit.
+#[test]
+fn held_trials_resume_from_a_checkpoint() {
+    let (rc, model) = inputs("hold");
+    let dir = scratch(&["resume"]);
+    let path = write_inputs(&dir.join("src"), rc, &model);
+    for threads in [1, 2] {
+        let (out, spec, _) = run(&path, &dir.join(format!("t{threads}")), threads);
+        let resumed = earthsci_integrator::conformance::check_resume(&spec, &out)
+            .unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+        assert!(resumed > 0, "no interior checkpoint to resume from");
+    }
+}
+
 /// D210: the controller takes the child's order. Under a tight reltol the
 /// ROS2 child (order 2) is more accurate on y in far fewer substeps than
 /// the BackwardEuler one (order 1).
