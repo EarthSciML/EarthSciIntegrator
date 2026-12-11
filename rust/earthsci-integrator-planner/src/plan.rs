@@ -145,6 +145,8 @@ pub struct Planned {
     /// §7.3.
     pub step: Value,
     pub output: Option<crate::output::Output>,
+    /// §7.3 "Restart" (D198): the resolved restart store, times and start.
+    pub restart: Option<crate::output::Restart>,
     /// §7.4.
     pub partition: Value,
     /// §7.5.
@@ -1288,6 +1290,7 @@ fn plan_read(
     let inputs = settings::inputs(&rc, &info);
 
     let output = crate::output::resolve(&rc, &info, interval)?;
+    let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
         held: held.clone(),
         lagged: lagged.clone(),
@@ -1310,6 +1313,7 @@ fn plan_read(
         schedule: root,
         step,
         output,
+        restart,
         partition,
         precision,
         checkpoint_schedule,
@@ -2437,6 +2441,9 @@ impl Planned {
         out.insert("step".into(), self.step.clone());
         if let Some(output) = &self.output {
             out.insert("output".into(), json!(output));
+        }
+        if let Some(restart) = &self.restart {
+            out.insert("restart".into(), json!(restart));
         }
         out.insert("partition".into(), self.partition.clone());
         out.insert("precision".into(), self.precision.clone());

@@ -1,0 +1,11 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "An operator's bind_dt of \"node\" on a coupled node inside a subcycle: the coupled node's Δ is the substep, so each forward Euler step of size Δ/2 halves target - x.",
+  "model": "model.esm",
+  "operators": {
+    "relax": {"select": {"components": "Relax"}, "bind_dt": {"Relax.dt": "node"}},
+    "decay": {"select": {"components": "Decay"}}
+  },
+  "step": {"dt": 0.25},
+  "schedule": {"subcycle": {"coupled": ["relax", "decay"], "alg": "ForwardEuler", "dt": 0.0625}, "n": 2}
+}
