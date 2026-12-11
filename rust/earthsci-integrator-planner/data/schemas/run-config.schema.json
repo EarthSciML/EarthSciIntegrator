@@ -46,6 +46,7 @@
     },
     "partition": {"$ref": "#/$defs/partition"},
     "precision": {"$ref": "#/$defs/precision"},
+    "backend": {"$ref": "#/$defs/backend"},
     "adjoint": {"$ref": "#/$defs/adjoint"},
     "output": {"$ref": "#/$defs/output"},
     "restart": {"$ref": "#/$defs/restart"}
@@ -161,7 +162,13 @@
       "additionalProperties": false,
       "properties": {
         "select": {"$ref": "#/$defs/selector"},
-        "bind_dt": {"$ref": "#/$defs/bindDt"}
+        "bind_dt": {"$ref": "#/$defs/bindDt"},
+        "mapped": {
+          "description": "An algebraic operator's unknowns that map nodes provide in this run instead of a solve (spec/run-config.md §3.1, D200): the operator is not solved, and its residuals do not constrain them.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/qualifiedName"}
+        }
       }
     },
     "selector": {
@@ -861,6 +868,10 @@
       "maxItems": 2
     },
 
+    "backend": {
+      "description": "The stepper (§7.5, D202). 'host': the schedule runs on the host, each operator's documents evaluated by the loader's compiler. 'xla_step': the whole step is lowered to one XLA program per run of steps. Default 'host'.",
+      "enum": ["host", "xla_step"]
+    },
     "precision": {
       "description": "Precision roles (architecture §8, D18, D29). Keys are 'default', operator names or node ids.",
       "type": "object",
