@@ -87,6 +87,7 @@ pub mod codes {
     pub const SOLVE_NODES_INCONSISTENT: &str = "solve_nodes_inconsistent";
     pub const SOLVE_STRUCTURALLY_SINGULAR: &str = "solve_structurally_singular";
     pub const MAPPED_UNKNOWN_INVALID: &str = "mapped_unknown_invalid";
+    pub const SEEDED_UNKNOWN_INVALID: &str = "seeded_unknown_invalid";
     pub const SOLVE_PAIRING_AMBIGUOUS: &str = "solve_pairing_ambiguous";
     pub const DAE_METHOD_INVALID: &str = "dae_method_invalid";
     pub const UNSUPPORTED_SOLVE_PAIRING: &str = "unsupported_solve_pairing";
@@ -182,6 +183,7 @@ pub mod codes {
         SOLVE_NODES_INCONSISTENT,
         SOLVE_STRUCTURALLY_SINGULAR,
         MAPPED_UNKNOWN_INVALID,
+        SEEDED_UNKNOWN_INVALID,
         SOLVE_PAIRING_AMBIGUOUS,
         DAE_METHOD_INVALID,
         UNSUPPORTED_SOLVE_PAIRING,
