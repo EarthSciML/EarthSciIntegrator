@@ -172,6 +172,46 @@ end
     end
 end
 
+@testset "relax last_pass (D221)" begin
+    # Its observed joins the frozen observeds after the relax parts; a target
+    # that is not a state, one that is the node's unknown, and an observed of
+    # another shape are refused.
+    function planned_frozen(edit)
+        return with_observed_shape_variant(edit, "box_relax_last", "last") do path, dir
+            out = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(path), out)
+            JSON.parsefile(joinpath(out, "plan.json"))["operators"]["salt"]["frozen"]
+        end
+    end
+    @test planned_frozen((m, c) -> nothing) == ["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]
+    @test planned_frozen((m, c) -> (c["schedule"]["method"]["relax"]["last_pass"] = Dict("Salt.W" => "Salt.S"))) ==
+        ["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S"]
+    function refused(key, value, scalar_observed)
+        edit = function (model, config)
+            if scalar_observed
+                salt = model["models"]["Salt"]
+                salt["variables"]["one"] = Dict("type" => "unknown")
+                push!(salt["equations"], Dict("lhs" => "one", "rhs" => 1.0))
+            end
+            config["schedule"]["method"]["relax"]["last_pass"] = Dict(key => value)
+            return nothing
+        end
+        return with_observed_shape_variant(edit, "box_relax_last", "last") do path, _
+            err = try
+                EarthSciIntegrator.plan(path)
+                nothing
+            catch e
+                e
+            end
+            err isa PlannerRefusal ? (err.code, err.at) : err
+        end
+    end
+    @test refused("Salt.K", "Salt.L", false) == ("name_wrong_kind", "/schedule/method/relax/last_pass/Salt.K")
+    @test refused("Salt.E", "Salt.L", false) == ("name_wrong_kind", "/schedule/method/relax/last_pass/Salt.E")
+    @test refused("Salt.W", "Salt.T", false) == ("name_wrong_kind", "/schedule/method/relax/last_pass/Salt.W")
+    @test refused("Salt.W", "Salt.one", true) == ("solve_relax_invalid", "/schedule/method/relax/last_pass/Salt.W")
+end
+
 """
 Whether plan files validate against spec/schemas/plan.schema.json, by
 Python's jsonschema (which resolves its reference into the run-config

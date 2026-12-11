@@ -992,6 +992,40 @@ fn check_relax(
                     }
                 }
             }
+            // D221: last_pass takes states that are no algebraic unknown to
+            // observeds of the same shape.
+            if let Some(mp) = rx.get("last_pass").and_then(Value::as_object) {
+                let mut keys: Vec<&String> = mp.keys().collect();
+                keys.sort();
+                for y in keys {
+                    let at = ptr(&ptr(&at_r, "last_pass"), y);
+                    if !info.is_name(y) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax last_pass key {y} is not a name of the flattened model"),
+                        ));
+                    }
+                    if !info.is_state(y) || info.solved.contains(y.as_str()) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!("relax last_pass key {y} of node {} is not a state that no solve has as an unknown (spec/methods.md §15.9, D221)", n.id()),
+                        ));
+                    }
+                    let v = mp[y].as_str().unwrap_or_default();
+                    need_observed(info, v, at.clone(), &format!("the relax last_pass of {y}"))?;
+                    let sh = observed_shape(info, v);
+                    let want = info.shapes.get(y.as_str()).cloned().unwrap_or_default();
+                    if sh != want {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("the relax last_pass {v} of {y} has the shape {sh:?}, not {y}'s {want:?} (spec/methods.md §15.9, D221)"),
+                        ));
+                    }
+                }
+            }
             let mut sorted: Vec<&String> = zs.iter().collect();
             sorted.sort();
             // D174: the groups' index sets, each in every unknown's shape.
@@ -1752,7 +1786,8 @@ pub fn bounds_json(info: &ModelInfo, op: &Operator) -> Option<Value> {
 /// observed, the observeds its method's scale names (keys in code-point
 /// order), and the observeds its unknowns' bounds name (unknowns in
 /// code-point order, lb before ub), then a relax method's observeds
-/// (capacity, measure, snap, stop, keys in code-point order; D173); and how
+/// (capacity, measure, snap, stop, keys in code-point order; D173) and its
+/// last_pass observeds (targets in code-point order; D221); and how
 /// many of the first are picard's freeze.
 pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
     let meth = match &n.kind {
@@ -1829,7 +1864,32 @@ pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
             }
         }
     }
+    // D221: then its last_pass observeds, targets in code-point order.
+    for v in node_last_pass(n) {
+        add(&v);
+    }
     (out, nfreeze)
+}
+
+/// A `relax` solve node's `last_pass` observeds (D221), targets in
+/// code-point order; empty for another node. They are the node's own: an
+/// operator solved at several nodes (D201) lists every node's after the
+/// observeds the nodes share.
+pub fn node_last_pass(n: &Node) -> Vec<String> {
+    let Some(mp) = n
+        .value
+        .get("method")
+        .and_then(|m| m.get("relax"))
+        .and_then(|r| r.get("last_pass"))
+        .and_then(Value::as_object)
+    else {
+        return vec![];
+    };
+    let mut keys: Vec<&String> = mp.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .filter_map(|y| mp[y].as_str().map(str::to_string))
+        .collect()
 }
 
 /// Whether `name` is a parameter, or an observed that depends on no state

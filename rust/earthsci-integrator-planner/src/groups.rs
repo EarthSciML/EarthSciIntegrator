@@ -49,15 +49,27 @@ pub fn child_writes(
                     }
                 }
             }
-            Kind::Solve => out.extend(
-                n.value
-                    .get("unknowns")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string),
-            ),
+            Kind::Solve => {
+                out.extend(
+                    n.value
+                        .get("unknowns")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+                // D221: a relax method's last_pass targets.
+                if let Some(m) = n
+                    .value
+                    .get("method")
+                    .and_then(|m| m.get("relax"))
+                    .and_then(|r| r.get("last_pass"))
+                    .and_then(Value::as_object)
+                {
+                    out.extend(m.keys().cloned());
+                }
+            }
             Kind::Map => {
                 let o = n.value["map"].as_str().unwrap_or_default();
                 if let Some(Value::Object(m)) = maps.get(o).and_then(|e| e.get("map")) {

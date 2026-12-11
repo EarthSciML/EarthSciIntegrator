@@ -91,6 +91,8 @@ const CASES: &[(&str, &str)] = &[
     ("box_relax", "relax_accept"),
     ("box_relax_group", "grouped"),
     ("box_relax_group", "ungrouped"),
+    ("box_relax_last", "last"),
+    ("box_relax_last", "last_accept"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
     ("guess_start", "newton"),
@@ -327,6 +329,71 @@ fn relax_rejects_an_inferred_shape_that_differs_from_the_unknown() {
     };
     assert_eq!(refusal.code, "solve_relax_invalid");
     assert_eq!(refusal.pointer, "/schedule/method/relax/measure/Salt.E");
+}
+
+/// `last_pass` (D221): its observed joins the frozen observeds after the
+/// relax parts; a target that is not a state, one that is the node's
+/// unknown, and an observed of another shape are refused.
+#[test]
+fn relax_last_pass() {
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, _| {}).unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!(["Salt.L", "Salt.phi", "Salt.small", "Salt.full"])
+    );
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, config| {
+        config["schedule"]["method"]["relax"]["last_pass"] = json!({"Salt.W": "Salt.S"});
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!(["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S"])
+    );
+    let refused = |key: &str, value: &str, model_change: bool| {
+        let result = plan_observed_shape_variant("box_relax_last", "last", |model, config| {
+            if model_change {
+                let salt = &mut model["models"]["Salt"];
+                salt["variables"]["one"] = json!({"type": "unknown"});
+                salt["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"lhs": "one", "rhs": 1.0}));
+            }
+            config["schedule"]["method"]["relax"]["last_pass"] = json!({key: value});
+        });
+        let Err(PlanError::Refused(refusal)) = result else {
+            panic!("expected a refusal for last_pass {key}: {value}");
+        };
+        (refusal.code, refusal.pointer)
+    };
+    assert_eq!(
+        refused("Salt.K", "Salt.L", false),
+        (
+            "name_wrong_kind".into(),
+            "/schedule/method/relax/last_pass/Salt.K".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.E", "Salt.L", false),
+        (
+            "name_wrong_kind".into(),
+            "/schedule/method/relax/last_pass/Salt.E".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.W", "Salt.T", false),
+        (
+            "name_wrong_kind".into(),
+            "/schedule/method/relax/last_pass/Salt.W".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.W", "Salt.one", true),
+        (
+            "solve_relax_invalid".into(),
+            "/schedule/method/relax/last_pass/Salt.W".into()
+        )
+    );
 }
 
 fn canon(v: &Value) -> String {

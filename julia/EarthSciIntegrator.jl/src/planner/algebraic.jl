@@ -848,6 +848,27 @@ function check_relax(ctx, nodes)
                 )
             end
         end
+        # D221: last_pass takes states that are no algebraic unknown to
+        # observeds of the same shape.
+        lp = get(rx, "last_pass", nothing)
+        if lp isa AbstractDict
+            for y in sort!(String.(collect(keys(lp))))
+                at = nptr(n, key, "relax", "last_pass", y)
+                name_kind(m, y) === nothing && refuse("name_unresolved", at, "relax last_pass key $y is not a name of the flattened model")
+                (is_state(m, y) && !is_solved(m, y)) || refuse(
+                    "name_wrong_kind", at,
+                    "relax last_pass key $y of node $(n.id) is not a state that no solve has as an unknown (spec/methods.md §15.9, D221)"
+                )
+                v = String(lp[y])
+                need_kind(m, v, :observed, at, "the relax last_pass of $y")
+                sh = observed_shape(m, v)
+                want = get(m.shapes, y, String[])
+                sh == want || refuse(
+                    "solve_relax_invalid", at,
+                    "the relax last_pass $v of $y has the shape $(sh), not $y's $(want) (spec/methods.md §15.9, D221)"
+                )
+            end
+        end
         # D174: the groups' index sets, each in every unknown's shape.
         seen = Set{String}()
         for (i, x) in enumerate(get(rx, "group", Any[]))
@@ -1148,6 +1169,9 @@ function node_frozen(ctx, n)
             mp isa AbstractDict || continue
             foreach(z -> add(mp[z]), sort!(String.(collect(keys(mp)))))
         end
+        # D221: then its last_pass observeds, targets in code-point order.
+        lp = get(rx, "last_pass", nothing)
+        lp isa AbstractDict && foreach(y -> add(lp[y]), sort!(String.(collect(keys(lp)))))
     end
     return out, nfreeze
 end

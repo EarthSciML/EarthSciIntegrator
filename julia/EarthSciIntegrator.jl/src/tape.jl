@@ -200,7 +200,7 @@ function read_tape(io::IO)
                 String(z) => (Int.(get(a, "lower", Int[])), Int.(get(a, "upper", Int[])), Int.(get(a, "degenerate", Int[])))
                     for (z, a) in get(d, "active", Dict{String, Any}())
             )
-            push!(tape, SolveRecord(d["path"], _f(d["t"]), _f(d["dt"]), Float64.(d["z"]), Int(d["iterations"]), String.(d["recover"]), active))
+            push!(tape, SolveRecord(d["path"], _f(d["t"]), _f(d["dt"]), Float64.(d["z"]), Int(d["iterations"]), String.(d["recover"]), active, Float64[_f(x) for x in get(d, "last_pass", Any[])]))
         else
             error("unknown tape node kind '$node'")
         end
