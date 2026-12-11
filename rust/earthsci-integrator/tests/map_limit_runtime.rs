@@ -36,6 +36,8 @@ fn run_config(rc: &Path, dir: &Path) -> (ForwardRun<f64>, RunSpec<f64>) {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{}: forward: {e}", rc.display()));
+    earthsci_integrator::conformance::check_resume(&spec, &run)
+        .unwrap_or_else(|e| panic!("{}: resume: {e}", rc.display()));
     (run, spec)
 }
 
@@ -182,6 +184,7 @@ fn every_node() {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &run).unwrap();
     let (mut u, mut last) = (0.0f64, 0.0f64);
     for k in 0..8 {
         let tb = 0.5 * (k + 1) as f64;
@@ -487,6 +490,7 @@ fn subcycle_expression_limit_after_solve() {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &run).unwrap();
     assert_eq!(subs(&run), vec![1]);
     let mut perturbed = spec.u0();
     for i in &x {

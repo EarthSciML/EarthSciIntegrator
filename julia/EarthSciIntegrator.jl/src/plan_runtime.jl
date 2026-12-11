@@ -2009,6 +2009,13 @@ function build_plan_run(
     )
     pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians)
     prob, plan = pp.prob, pp.plan
+    # Restart files (spec/run-config.md §7.3, D198) are written and read by
+    # the Rust runtime only, so far.
+    haskey(plan, "restart") && throw(
+        UnsupportedError(
+            "the plan's restart: restart files are implemented in the Rust runtime only (D198)"
+        )
+    )
     if tspan !== nothing && (Float64(tspan[1]), Float64(tspan[2])) != prob.tspan
         throw(ConfigError("run interval $(tspan) differs from the plan's time $(prob.tspan): the plan is stale (spec/plan.md §3)"))
     end

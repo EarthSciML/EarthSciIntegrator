@@ -59,6 +59,10 @@
     "code": "band_model_failed",
     "at": "/model"
   },
+  "bind-dt-conflict": {
+    "code": "bind_dt_conflict",
+    "at": "/operators/relax/bind_dt/Relax.dt"
+  },
   "bind-dt-without-dt0": {
     "code": "bind_dt_leaf_without_dt0",
     "at": "/schedule/bind_dt"
@@ -134,6 +138,10 @@
   "node-id-reserved": {
     "code": "node_id_reserved",
     "at": "/schedule/sequence/0/id"
+  },
+  "operator-bind-dt-solve": {
+    "code": "unsupported_operator_bind_dt",
+    "at": "/operators/alg/bind_dt"
   },
   "operator-coupled-and-solved": {
     "code": "operator_advanced_twice",

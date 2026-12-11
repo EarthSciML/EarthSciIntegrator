@@ -61,6 +61,8 @@ pub mod codes {
     pub const TIME_INVALID_DATE: &str = "time_invalid_date";
     pub const TIME_ORIGIN_INVALID: &str = "time_origin_invalid";
     pub const BIND_DT_LEAF_WITHOUT_DT0: &str = "bind_dt_leaf_without_dt0";
+    pub const BIND_DT_CONFLICT: &str = "bind_dt_conflict";
+    pub const UNSUPPORTED_OPERATOR_BIND_DT: &str = "unsupported_operator_bind_dt";
     pub const AUTO_STRATEGY_UNAVAILABLE: &str = "auto_strategy_unavailable";
     pub const BAND_MODEL_FAILED: &str = "band_model_failed";
     pub const RESERVED_COMPONENT_NAME: &str = "reserved_component_name";
@@ -153,6 +155,8 @@ pub mod codes {
         TIME_INVALID_DATE,
         TIME_ORIGIN_INVALID,
         BIND_DT_LEAF_WITHOUT_DT0,
+        BIND_DT_CONFLICT,
+        UNSUPPORTED_OPERATOR_BIND_DT,
         AUTO_STRATEGY_UNAVAILABLE,
         BAND_MODEL_FAILED,
         RESERVED_COMPONENT_NAME,
