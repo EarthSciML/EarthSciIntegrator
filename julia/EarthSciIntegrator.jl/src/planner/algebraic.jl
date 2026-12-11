@@ -284,21 +284,73 @@ end
 §5.9.3: refuse `solve_structurally_singular` when the element counts differ
 or the block network carries less than every unknown element.
 """
-function check_singular(m::PlanModel, sn::SolvingNode, at)
-    rcap = Int[prod(r.extents; init = 1) for r in sn.residuals]
-    zcap = Int[prod(var_extents(m, z); init = 1) for z in sn.unknowns]
+check_singular(m::PlanModel, sn::SolvingNode, at) = structural_test(m, sn.residuals, sn.unknowns, "node $(sn.node.id)", at)
+
+"""
+    structural_test(m, residuals, unknowns, what, at)
+
+§5.9.3's test of residual blocks against unknown blocks, for a solving node
+or a mapped operator (§5.9.8, D200), refused at `at`.
+"""
+function structural_test(m::PlanModel, residuals, unknowns, what, at)
+    rcap = Int[prod(r.extents; init = 1) for r in residuals]
+    zcap = Int[prod(var_extents(m, z); init = 1) for z in unknowns]
     NE, NZ = sum(rcap; init = 0), sum(zcap; init = 0)
     NE == NZ || refuse(
         "solve_structurally_singular", at,
-        "node $(sn.node.id) has $NE residual elements and $NZ unknown elements (spec/plan.md §5.9.3)"
+        "$what has $NE residual elements and $NZ unknown elements (spec/plan.md §5.9.3)"
     )
-    edges = [Int[j for (j, z) in enumerate(sn.unknowns) if z in r.reads] for r in sn.residuals]
+    edges = [Int[j for (j, z) in enumerate(unknowns) if z in r.reads] for r in residuals]
     f = block_flow(rcap, zcap, edges)
     f < NZ && refuse(
         "solve_structurally_singular", at,
-        "node $(sn.node.id): no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of $f of $NZ, spec/plan.md §5.9.3)"
+        "$what: no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of $f of $NZ, spec/plan.md §5.9.3)"
     )
     return
+end
+
+"""The run config's operators with `mapped` (§5.9.8, D200), with their lists as written, in code-point order."""
+mapped_operators(config) = [
+    String(o) => String[String(z) for z in d["mapped"]]
+        for (o, d) in sort!(collect(get(config, "operators", Dict{String, Any}())); by = first) if haskey(d, "mapped")
+]
+
+"""
+    check_mapped(ctx, nodes) -> Dict{String, String}
+
+§5.9.8's checks (D200), operators in code-point order; each mapped unknown
+with its operator.
+"""
+function check_mapped(ctx, nodes)
+    m, ops = ctx.model, ctx.ops
+    written = Set{String}(
+        String(t) for n in nodes if n.kind == "map" for t in get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+    )
+    out = Dict{String, String}()
+    for (o, list) in mapped_operators(ctx.config)
+        at = jptr("/operators", o, "mapped")
+        haskey(ops, o) && is_algebraic(ops[o]) || refuse(
+            "mapped_unknown_invalid", at, "operator $o holds no algebraic equations; only an algebraic operator's unknowns can be mapped"
+        )
+        for n in nodes
+            (n.kind == "solve" || n.kind == "coupled") || continue
+            for (x, p) in operator_refs(n)
+                x == o && refuse("mapped_unknown_invalid", p, "node $(n.id) solves operator $o, whose unknowns the run config maps (D200)")
+            end
+        end
+        reads = Set{String}(z for r in ops[o].residuals for z in r.reads)
+        for (i, z) in enumerate(list)
+            zat = jptr(at, i - 1)
+            name_kind(m, z) === nothing && refuse("name_unresolved", zat, "mapped unknown $z is not a name of the flattened model")
+            is_solved(m, z) || refuse("name_wrong_kind", zat, "mapped unknown $z is not an algebraic unknown an algebraic equation reads")
+            z in reads || refuse("mapped_unknown_invalid", zat, "the residuals of operator $o do not read $z")
+            haskey(out, z) && refuse("mapped_unknown_invalid", zat, "$z is already mapped by operator $(out[z])")
+            z in written || refuse("mapped_unknown_invalid", zat, "no map node of the schedule writes $z")
+            out[z] = o
+        end
+        structural_test(m, ops[o].residuals, sort(list), "mapped operator $o", at)
+    end
+    return out
 end
 
 """
@@ -622,6 +674,7 @@ function check_algebraic_schedule(ctx, nodes)
             end
         end
     end
+    mapped = check_mapped(ctx, nodes)                   # §5.9.8 (D200)
     for n in nodes
         n.kind == "solve" || continue
         for (i, z) in enumerate(n.spec["unknowns"])
@@ -631,7 +684,8 @@ function check_algebraic_schedule(ctx, nodes)
             is_solved(m, String(z)) || refuse("name_wrong_kind", at, "solve unknown $z is a $k, not an algebraic unknown an algebraic equation reads")
         end
     end
-    solver = Dict{String, String}()
+    # An unknown a `mapped` lists is provided by maps (D200).
+    solver = Dict{String, String}(z => "the mapped list of operator $o" for (z, o) in mapped)
     # D201: the first solve node of each operator; a later one re-solves the
     # same unknowns.
     first_solve = Dict{String, Any}()
@@ -652,9 +706,9 @@ function check_algebraic_schedule(ctx, nodes)
         for z in node_unknowns(ctx, n)
             haskey(solver, z) && refuse(
                 "algebraic_unknown_solved_twice", nptr(n),
-                "algebraic unknown $z is solved by node $(solver[z]) and by node $(n.id)"
+                "algebraic unknown $z is solved by $(solver[z]) and by node $(n.id)"
             )
-            solver[z] = n.id
+            solver[z] = "node $(n.id)"
         end
     end
     for z in m.solved

@@ -1,0 +1,67 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D200: z provided by the map z_pass (z <- z_map) instead of a solve; alg_z is mapped, so no node solves it, and w's solve reads the mapped z.",
+  "model": "model.esm",
+  "operators": {
+    "alg_z": {
+      "select": {
+        "terms": [
+          "Box.residual[1]"
+        ]
+      },
+      "mapped": [
+        "Box.z"
+      ]
+    },
+    "alg_w": {
+      "select": {
+        "terms": [
+          "Box.residual[2]"
+        ]
+      }
+    },
+    "decay": {
+      "select": {
+        "locality": "pointwise"
+      }
+    },
+    "z_pass": {
+      "map": {
+        "Box.z": "Box.z_map"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "z_map",
+        "map": "z_pass"
+      },
+      {
+        "id": "w_solve",
+        "solve": "alg_w",
+        "unknowns": [
+          "Box.w"
+        ],
+        "method": {
+          "newton": {},
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 50
+        }
+      },
+      {
+        "leaf": "decay",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      }
+    ]
+  }
+}
