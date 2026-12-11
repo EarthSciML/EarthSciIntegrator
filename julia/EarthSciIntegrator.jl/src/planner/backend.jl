@@ -1200,6 +1200,18 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         b.observed_docs[path] = d
         derived[path] = Dict{String, Any}("kind" => "limit", "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
     end
+    # §6.10 (D212): each subcycle's switching document, of its located
+    # regimes and then their switching functions, in tree order.
+    if schedule !== nothing
+        for n in allnodes(build_snode(schedule, "root", "/schedule", false))
+            located = String[o for (o, _) in tolerance_locate(n)]
+            isempty(located) && continue
+            d = switching_document(m, n.id, located)
+            path = "derived/$(n.id).switching.esm"
+            b.observed_docs[path] = d
+            derived[path] = Dict{String, Any}("kind" => "switching", "operator" => n.id, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+        end
+    end
     # D196: the coupling test of each subcycle with group, after the map and
     # limit documents, before pass 8.
     check_coupling(b, ctx, schedule)

@@ -587,7 +587,13 @@ const PLAN_FILES = String[]
             sort!(
             vcat(
                 ["derived/$o.$k.esm" for o in ops for k in (first_kind(o), jac_kinds(o)..., time_kinds(o)..., held_kinds(o)..., frozen_kinds(o)..., product_kinds(o)...)],
-                ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits]
+                ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits],
+                # §6.10 (D212): each subcycle with `tolerance.locate` has a
+                # switching document.
+                [
+                    "derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
+                        if haskey(get(n.spec, "tolerance", Dict()), "locate")
+                ]
             )
         )
         for o in ops, k in product_kinds(o)
@@ -600,7 +606,7 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held")
+            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and

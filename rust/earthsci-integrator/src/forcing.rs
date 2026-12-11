@@ -73,6 +73,9 @@ thread_local! {
 /// the values it first took in the trial.
 struct TrialHolds {
     names: Arc<[String]>,
+    /// The located regimes' values at the trial's start (D212), by name:
+    /// held in place of a leaf's own first sample.
+    preset: Arc<HashMap<String, Vec<f64>>>,
     values: HashMap<usize, Vec<Vec<f64>>>,
 }
 
@@ -86,11 +89,18 @@ pub(crate) struct TrialHoldScope {
 }
 
 impl TrialHoldScope {
-    pub(crate) fn enter(names: Arc<[String]>) -> TrialHoldScope {
+    /// Enters the scope holding `names`, the entries of `preset`
+    /// (spec/methods.md §18.6, D212) held at the values given there instead
+    /// of their first samples.
+    pub(crate) fn enter_with(
+        names: Arc<[String]>,
+        preset: Arc<HashMap<String, Vec<f64>>>,
+    ) -> TrialHoldScope {
         TrialHoldScope {
             prev: TRIAL.with(|c| {
                 c.replace(Some(TrialHolds {
                     names,
+                    preset,
                     values: HashMap::new(),
                 }))
             }),
@@ -128,7 +138,23 @@ impl TrialHoldScope {
                 Ok(v)
             }
             None => {
-                let v = sample()?;
+                let mut v = sample()?;
+                // D212: the located regimes take the subcycle's values.
+                let preset = TRIAL.with(|c| c.borrow().as_ref().map(|tr| tr.preset.clone()));
+                if let Some(preset) = preset {
+                    for (x, n) in v.iter_mut().zip(names) {
+                        if let Some(p) = preset.get(n) {
+                            if p.len() != x.len() {
+                                return Err(format!(
+                                    "the located regime {n} has {} values in the switching document and {} as a held input",
+                                    p.len(),
+                                    x.len()
+                                ));
+                            }
+                            x.clone_from(p);
+                        }
+                    }
+                }
                 TRIAL.with(|c| {
                     if let Some(tr) = c.borrow_mut().as_mut() {
                         tr.values.insert(id, v.clone());

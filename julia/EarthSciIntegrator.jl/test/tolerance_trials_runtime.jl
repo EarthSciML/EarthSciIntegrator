@@ -113,6 +113,114 @@ end
     @test abs(_tt_values(run, pp, "Box.y")[2] - exp(-100.0)) <= 1.0e-7
 end
 
+# toy_regime_locate (spec/toy-problems.md §1.19, D212): the regimes Box.on
+# (through an operator definition) and Box.fast (elementwise) located by
+# their switching functions.
+const TL_FIX = joinpath(PFIX, "toy_regime_locate")
+_tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
+_tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
+
+@testset "tolerance.locate plans a switching document" begin
+    _, _, p = _tt_run(_tl_config("locate"), _tl_model())
+    t = p["schedule"]["sequence"][1]["tolerance"]
+    @test t["locate"] == ["Box.on", "Box.fast"]
+    @test t["switching"] == ["Box.on", "Box.fast"]
+    @test p["derived"]["derived/trials.switching.esm"]["kind"] == "switching"
+    @test p["derived"]["derived/trials.switching.esm"]["operator"] == "trials"
+end
+
+@testset "tolerance.locate entries are checked" begin
+    for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
+        c = _tl_config("locate")
+        c["schedule"]["sequence"][1]["tolerance"]["hold"] = hold
+        c["schedule"]["sequence"][1]["tolerance"]["locate"] = locate
+        err = try
+            TT.plan(_tt_inputs(c, _tl_model()))
+            nothing
+        catch e
+            e
+        end
+        @test err isa TT.PlannerRefusal
+        @test err.code == "subcycle_locate_invalid"
+        @test err.at == "/schedule/sequence/0/tolerance/locate/1"
+    end
+end
+
+@testset "a located regime switches where it crosses" begin
+    loc, pp, _ = _tt_run(_tl_config("locate"), _tl_model())
+    held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
+    x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
+    @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
+    @test maximum(abs.(x .- [5.0, 7.0])) < maximum(abs.(xh .- [5.0, 7.0]))
+    k = [2.0, 50.0]
+    ts = log(2.0) ./ k
+    ex = 0.5 .* exp.(-2 .* k .* (2.0 .- ts))
+    y = _tt_values(loc, pp, "Box.y")
+    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+    # The same run again gives the same state, bit for bit.
+    again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
+    @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
+end
+
+# A located case with a leading solve: the algebraic z, z + z³ = x per
+# cell, solved at each substep's start (`after`).
+function _tl_with_leading_solve(case)
+    rc, model = _tl_config(case), _tl_model()
+    bx = model["models"]["Box"]
+    bx["variables"]["z"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    zi = Dict("op" => "index", "args" => ["z", "i"])
+    push!(
+        bx["equations"], Dict(
+            "lhs" => Dict(
+                "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                "expr" => Dict(
+                    "op" => "-", "args" => [
+                        Dict("op" => "+", "args" => [zi, Dict("op" => "^", "args" => [zi, 3])]),
+                        Dict("op" => "index", "args" => ["x", "i"]),
+                    ]
+                ),
+            ),
+            "rhs" => 0.0,
+        )
+    )
+    # The residual reads x, so `dyn` keeps to the differential terms (their
+    # provenance label is the component, the residual's its id).
+    rc["operators"]["dyn"]["select"]["terms"] = ["Box"]
+    rc["operators"]["alg"] = Dict("select" => Dict("terms" => ["Box.residual[1]"]))
+    sub = rc["schedule"]["sequence"][1]
+    leaf = sub["subcycle"]["sequence"][1]
+    sub["subcycle"]["sequence"] = Any[
+        Dict(
+            "id" => "z_solve", "solve" => "alg", "unknowns" => ["Box.z"],
+            "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50),
+        ),
+        leaf,
+    ]
+    sub["after"] = "z_solve"
+    return rc, model
+end
+
+# A trial accepted at the end of the subcycle's interval leaves the state of
+# its second run, as without `locate`: the leading nodes are not run at the
+# interval's end (the next invocation runs them at its start), and every
+# record of theirs is a substep's start, stamped with its length.
+@testset "leading nodes at the interval end ($case)" for case in ("locate", "hold")
+    rc, model = _tl_with_leading_solve(case)
+    run, pp, _ = _tt_run(rc, model)
+    substeps = sum(r.n for r in run.tape.records if r isa TT.SubcycleRecord)
+    solves = [r for r in run.tape.records if r isa TT.SolveRecord]
+    for r in solves
+        k = parse(Float64, first(split(r.path, '/')))
+        @test r.t < k + 1 && r.dt > 0 && r.t + r.dt <= k + 1 + 1.0e-12
+    end
+    # One run of the leading nodes per substep.
+    @test length(solves) == substeps
+    # At the end z is the value solved at the last substep's start, not
+    # re-solved at the final x.
+    x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
+    @test all(abs.(z .+ z .^ 3 .- x) .> 1.0e-6)
+end
+
 # The cross-language runtime golden (tests/conformance/README.md, "Runtime
 # goldens"): each case's output states, the subcycles' substep counts per
 # group and the leaf records' steps, which pin the first pair (D211), the

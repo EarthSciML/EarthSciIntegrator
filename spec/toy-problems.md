@@ -157,6 +157,16 @@ A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held ove
 - Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
 - Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`), or `Box.on` in a subcycle over a leaf of `Box.y` alone when only another subcycle's leaf reads it (`subcycle-hold-read-elsewhere`), is `subcycle_hold_invalid` at the entry.
 
+### 1.19 `regime_locate` (D212)
+
+A subcycle with `group` and `tolerance` whose leaf reads two regime flags, located (spec/run-config.md §4.8, spec/methods.md §18.6, spec/plan.md §6.10). Fixture `toy_regime_locate`.
+
+- Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$, the regime $\mathrm{on}$ written per cell as the operator reference `above(x[i], xc)`, whose definition `above(v, c)` is `ifelse(v > c, 1, 0)` ($s = 1$, $r = 3$, $x_c = 1$), so $x(2) = (5, 7)$ as in §1.18; $y$, $y(0) = 1$, $y' = -\mathrm{decay}\,(1 + \mathrm{fast})$, $\mathrm{decay} = k y$ per cell ($k = (2, 50)$), the regime $\mathrm{fast} = $ `ifelse(y < yc, 1, 0)` written elementwise ($y_c = 1/2$): $y = e^{-kt}$ until $t^* = \ln 2 / k$, then $y = \tfrac12 e^{-2k(t - t^*)}$. On $[0, 2]$ with `step.dt` 1.
+- Schedule: as §1.18's, `tolerance.hold` `["Box.fast", "Box.on"]`.
+- Case `locate`: `tolerance.locate` `["Box.on", "Box.fast"]`. The switching document reaches `on`'s comparison through the derived definition `above__switching_1(v, c) = v - c`, applied with the reference's bindings, and `fast`'s as $y_i - y_c$; nothing is expanded. $x(2)$ is within $10^{-9}$ of $(5, 7)$; $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, and its error falls as reltol goes $10^{-3}, 10^{-4}, 10^{-5}$. On two threads the run is the one-thread run, bit for bit.
+- Case `hold`: no `locate`; $x(2)$ is off by up to a substep's change of slope, over $10^3$ times case `locate`'s error.
+- Refusals (rule 23): `tolerance.locate` naming `Box.fast` with `hold` `["Box.on"]` (`subcycle-locate-not-held`), or the continuous `Box.decay` (`subcycle-locate-not-regime`), is `subcycle_locate_invalid` at the entry.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

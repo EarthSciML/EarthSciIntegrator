@@ -673,6 +673,8 @@ fn plan_read(
         averaged,
         step_start,
     } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
+    // D212: each subcycle's located regimes, after its held ones.
+    crate::locate::check(&root, &info, &ops, &maps)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {
@@ -1454,6 +1456,62 @@ fn plan_read(
             Planned::derived_path(&n, "limit"),
             "limit",
             n.clone(),
+            derived::to_bytes(&doc),
+        ));
+    }
+
+    // §6.10 (D212): each subcycle's switching document, of its located
+    // regimes and then their switching functions, in tree order.
+    for n in planned.schedule.preorder() {
+        let located: Vec<String> = crate::locate::tolerance_locate(n)
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
+        if located.is_empty() {
+            continue;
+        }
+        let id = n.id().to_string();
+        let sw = crate::locate::switching(&info, &located)
+            .map_err(|m| internal(format!("subcycle {id}: {m}")))?;
+        let mut extra: Vec<(String, Value, Value)> = located
+            .iter()
+            .map(|o| {
+                (
+                    String::new(),
+                    crate::algebraic::frozen_declaration(&info, o),
+                    crate::algebraic::frozen_rhs(&info, o),
+                )
+            })
+            .collect();
+        extra.extend(
+            sw.functions
+                .iter()
+                .map(|f| (String::new(), f.declaration.clone(), f.rhs.clone())),
+        );
+        for (k, e) in extra.iter_mut().enumerate() {
+            e.0 = crate::algebraic::frozen_state(k + 1);
+        }
+        let mut refs: BTreeSet<String> = located.iter().cloned().collect();
+        for f in &sw.functions {
+            crate::operator_refs::for_each_read_string(&f.rhs, &mut |s| {
+                if info.is_name(s) {
+                    refs.insert(s.to_string());
+                }
+            });
+        }
+        let doc = if sw.definitions.is_empty() {
+            derived::frozen_residual_document(&info, &id, &extra, &refs)
+        } else {
+            let mut registry = info.operators.registry().clone();
+            registry.extend(sw.definitions.clone());
+            let mut sinfo = info.clone();
+            sinfo.operators = crate::operator_refs::OperatorRefs::new(&registry);
+            derived::frozen_residual_document(&sinfo, &id, &extra, &refs)
+        };
+        planned.observed_docs.push((
+            Planned::derived_path(&id, "switching"),
+            "switching",
+            id,
             derived::to_bytes(&doc),
         ));
     }

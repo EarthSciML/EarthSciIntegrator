@@ -2,7 +2,7 @@
 //! composition, node ids, the checks of spec/run-config.md §8 that concern
 //! the schedule, the resolved tree and the reference step (§5.5.4).
 
-use crate::error::{codes, ptr, refuse, Result};
+use crate::error::{codes, ptr, refuse, PlanError, Result};
 use crate::locality::Class;
 use crate::model::ModelInfo;
 use crate::operators::Operator;
@@ -2455,6 +2455,15 @@ pub fn write(
                 // D209: its trial-held observeds, as given.
                 if let Some(h) = tol.get("hold") {
                     t["hold"] = h.clone();
+                }
+                // D212: its located regimes, as given, and the located
+                // regime of each switching function of its switching
+                // document (§6.10), in the document's order.
+                if let Some(l) = tol.get("locate") {
+                    t["locate"] = l.clone();
+                    let of = crate::locate::functions_of(info, n)
+                        .map_err(|m| PlanError::Internal(format!("subcycle {}: {m}", n.id())))?;
+                    t["switching"] = json!(of);
                 }
                 out.insert("tolerance".into(), t);
             }

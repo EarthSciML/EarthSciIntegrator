@@ -137,6 +137,193 @@ pub struct GroupTolerance {
     /// The order `k` of the step-doubling controller (D210), as
     /// `Schedule::child_order` gives it.
     pub order: u32,
+    /// Its located regimes (`tolerance.locate`, D212), when it has some.
+    pub locate: Option<GroupLocate>,
+}
+
+/// The process's counts of located switches (spec/methods.md §18.6,
+/// D212): trials that crossed and were located, those of them at a
+/// sliding surface (taken held), and location iterates.
+static LOCATE_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// [`LOCATE_STATS`]: (located trials, sliding ones, location iterates).
+pub fn locate_stats() -> (u64, u64, u64) {
+    let l = |k: usize| LOCATE_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
+}
+
+/// A grouped subcycle's located regimes (spec/methods.md §18.6, D212): its
+/// switching document (spec/plan.md §6.10), whose first entries are the
+/// located observeds and the rest their switching functions.
+#[derive(Clone)]
+pub struct GroupLocate {
+    pub doc: Arc<dyn crate::algebraic::FrozenEval>,
+    /// The located observeds, in `tolerance.locate` order.
+    pub located: Arc<[String]>,
+    /// Per switching function, its located observed's position.
+    pub of: Vec<usize>,
+}
+
+impl std::fmt::Debug for GroupLocate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupLocate")
+            .field("located", &self.located)
+            .field("of", &self.of)
+            .finish()
+    }
+}
+
+/// The values of a switching document at one state (spec/methods.md
+/// §18.6), with the elements of each entry that belong to the running
+/// group.
+#[derive(Clone)]
+struct Regime {
+    values: Vec<Vec<f64>>,
+}
+
+impl GroupLocate {
+    /// The document at the model state `u`.
+    fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let values = self
+            .doc
+            .values(&uf, p, t)
+            .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        if values.len() != self.located.len() + self.of.len() {
+            return Err(Error::Run(format!(
+                "switching document: {} entries for {} regimes and {} switching functions",
+                values.len(),
+                self.located.len(),
+                self.of.len()
+            )));
+        }
+        Ok(Regime { values })
+    }
+
+    /// Each entry's elements at the running group's cells (spec/methods.md
+    /// §18.5): `None` for all of them.
+    fn masks(&self) -> Vec<Option<Vec<bool>>> {
+        (0..self.located.len() + self.of.len())
+            .map(|m| self.doc.convergence_elements(m))
+            .collect()
+    }
+
+    /// The located observeds whose values differ between `a` and `b` at the
+    /// group's elements, bit for bit.
+    fn changed(&self, masks: &[Option<Vec<bool>>], a: &Regime, b: &Regime) -> Vec<bool> {
+        (0..self.located.len())
+            .map(|k| {
+                a.values[k]
+                    .iter()
+                    .zip(&b.values[k])
+                    .enumerate()
+                    .any(|(e, (x, y))| {
+                        masks[k].as_ref().is_none_or(|m| m[e]) && x.to_bits() != y.to_bits()
+                    })
+            })
+            .collect()
+    }
+
+    /// `masks` without the group elements of the located observeds that
+    /// differ between `a` and `b` and that the event before changed, from
+    /// `pre` to `post` (spec/methods.md §18.6, repeated switches): the
+    /// trial right after an event crosses those again, back or once more,
+    /// and they are taken held. A switching function's elements go with
+    /// its observed's when they have its length.
+    fn without_repeats(
+        &self,
+        masks: &[Option<Vec<bool>>],
+        (pre, post): (&Regime, &Regime),
+        a: &Regime,
+        b: &Regime,
+    ) -> Vec<Option<Vec<bool>>> {
+        let l = self.located.len();
+        let mut out = masks.to_vec();
+        let mut drop = |m: usize, e: usize, len: usize| {
+            out[m].get_or_insert_with(|| vec![true; len])[e] = false;
+        };
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..l {
+            let len = a.values[k].len();
+            for e in 0..len {
+                let bits = |r: &Regime| r.values[k][e].to_bits();
+                if masks[k].as_ref().is_some_and(|m| !m[e])
+                    || bits(a) == bits(b)
+                    || bits(pre) == bits(post)
+                {
+                    continue;
+                }
+                drop(k, e, len);
+                for (j, &o) in self.of.iter().enumerate() {
+                    if o == k && a.values[l + j].len() == len {
+                        drop(l + j, e, len);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
+    /// `(entry, element, sign)` of each switching function element of a
+    /// changed regime at the group with `g_a ≠ 0` and `σ g_b < 0`.
+    fn monitors(
+        &self,
+        masks: &[Option<Vec<bool>>],
+        changed: &[bool],
+        a: &Regime,
+        b: &Regime,
+    ) -> Vec<(usize, usize, f64)> {
+        let l = self.located.len();
+        let mut out = Vec::new();
+        for (j, &k) in self.of.iter().enumerate() {
+            if !changed[k] {
+                continue;
+            }
+            let m = l + j;
+            for (e, (&ga, &gb)) in a.values[m].iter().zip(&b.values[m]).enumerate() {
+                if masks[m].as_ref().is_some_and(|mk| !mk[e]) {
+                    continue;
+                }
+                if ga != 0.0 && !ga.is_nan() {
+                    let s = ga.signum();
+                    if s * gb < 0.0 {
+                        out.push((m, e, s));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The location tolerance of a trial from `a` to `b` (spec/methods.md
+/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
+/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
+/// but no finer than `4 eps(T)`, the resolution of the times there. A
+/// trial short next to its time is so located to a fraction of itself, not
+/// to a fixed multiple of the time's resolution.
+pub fn location_tol(a: f64, b: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+}
+
+/// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
+/// without monitors, NaN where one is NaN.
+fn located_phi(mon: &[(usize, usize, f64)], r: &Regime) -> f64 {
+    let mut out = f64::INFINITY;
+    for &(m, e, s) in mon {
+        let v = s * r.values[m][e];
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        out = out.min(v);
+    }
+    out
 }
 
 /// The state elements a sequence snapshots and the parameter slots that read them.
@@ -1049,7 +1236,48 @@ impl<T: Scalar> Schedule<T> {
                         .collect(),
                     _ => vec![num("abstol", 1e-6)?; pb.n],
                 };
-                (Some((reltol, hold)), abstol)
+                // D212: the located regimes, their switching document and
+                // the regime of each switching function.
+                let names = |k: &str| -> Result<Vec<String>, Error> {
+                    match tol.get(k) {
+                        None => Ok(Vec::new()),
+                        Some(serde_json::Value::Array(a)) => a
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(String::from).ok_or_else(|| {
+                                    Error::Config(format!("subcycle {id}: tolerance.{k} entry {v}"))
+                                })
+                            })
+                            .collect(),
+                        Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
+                    }
+                };
+                let located = names("locate")?;
+                let locate = if located.is_empty() {
+                    None
+                } else {
+                    let doc = pb.switching.get(id).cloned().ok_or_else(|| {
+                        Error::Config(format!(
+                            "subcycle {id}: tolerance.locate without a switching document; located regimes come from a plan (spec/plan.md §6.10)"
+                        ))
+                    })?;
+                    let of = names("switching")?
+                        .iter()
+                        .map(|o| {
+                            located.iter().position(|x| x == o).ok_or_else(|| {
+                                Error::Config(format!(
+                                    "subcycle {id}: tolerance.switching names {o}, which tolerance.locate does not"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(GroupLocate {
+                        doc,
+                        located: Arc::from(located),
+                        of,
+                    })
+                };
+                (Some((reltol, hold, locate)), abstol)
             }
             None => (None, Vec::new()),
         };
@@ -1101,10 +1329,11 @@ impl<T: Scalar> Schedule<T> {
         };
         // D210: the controller's order (every group's child has the same
         // structure).
-        let tolerance = reltol.map(|(reltol, hold)| GroupTolerance {
+        let tolerance = reltol.map(|(reltol, hold, locate)| GroupTolerance {
             reltol,
             order: self.child_order(child, &groups[0].child, after, &hold),
             hold: Arc::from(hold),
+            locate,
         });
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
@@ -3298,13 +3527,41 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         const QMAX: f64 = 10.0;
         let reltol = tol.reltol;
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
+        let loc = tol.locate.as_ref();
+        // D212: the group's elements of the switching document's entries.
+        // Elements found repeating a switch (a sliding surface) leave them
+        // for the rest of the invocation.
+        let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
         let (mut a, mut n) = (t0, 0usize);
         let mut proposal = f64::NAN;
+        // D212: the leading nodes' run at the end of an accepted trial that
+        // was tested for crossing, which the next trial starts from: their
+        // history, their records' range and the regime they leave.
+        let mut carried: Option<(Vec<Vec<f64>>, usize, usize, Regime)> = None;
+        // D212: after an accepted event trial, the regimes at the start and
+        // the end of the trial that crossed.
+        let mut pre_event: Option<(Regime, Regime)> = None;
         while a != t1 {
             self.check_stop()?;
-            let r0 = self.tape_out.len();
-            let history = self.lead(&gr.child, after, u, a)?;
-            let r1 = self.tape_out.len();
+            let (history, r0, r1, regime) = match carried.take() {
+                Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
+                None => {
+                    let r0 = self.tape_out.len();
+                    let history = self.lead(&gr.child, after, u, a)?;
+                    let r1 = self.tape_out.len();
+                    // After an event, the regime of the switched
+                    // iterate the event trial repeats: its end is in it by
+                    // construction, which a fresh evaluation need not
+                    // confirm where the regime comes of a solve converged
+                    // only to its tolerance.
+                    let regime = match (loc, &pre_event) {
+                        (Some(_), Some((_, post))) => Some(post.clone()),
+                        (Some(l), None) => Some(l.eval(u, &self.p, a)?),
+                        (None, _) => None,
+                    };
+                    (history, r0, r1, regime)
+                }
+            };
             let lim = match spec {
                 Some(s) => s.limit_at(u, &self.p, a, g)?.0,
                 None => f64::INFINITY,
@@ -3324,6 +3581,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.occ = occ.clone();
                 this.p = params.clone();
             };
+            // D212: every leaf holds the located regimes at their values
+            // at the trial's start.
+            let preset: Arc<HashMap<String, Vec<f64>>> = Arc::new(match (loc, &regime) {
+                (Some(l), Some(r)) => l
+                    .located
+                    .iter()
+                    .cloned()
+                    .zip(r.values.iter().cloned())
+                    .collect(),
+                _ => HashMap::new(),
+            });
+            let hold_scope = || {
+                (!tol.hold.is_empty())
+                    .then(|| TrialHoldScope::enter_with(tol.hold.clone(), preset.clone()))
+            };
             // D211: the first pair's size is estimated from the child's
             // leaves at the state the leading nodes leave.
             if proposal.is_nan() {
@@ -3331,14 +3603,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
+            // D212: an event trial's end and the size of the trial that
+            // crossed, whose proposal it keeps.
+            let mut event: Option<(f64, f64)> = None;
+            // D212: the regimes at the start and the end of the trial that
+            // crossed.
+            let mut event_from: Option<(Regime, Regime)> = None;
             loop {
                 self.check_stop()?;
                 // Once a trial is rejected, the landing tolerance must not
-                // snap its shorter retry back to the same endpoint.
-                let b = if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 {
-                    t1
-                } else {
-                    a + h
+                // snap its shorter retry back to the same endpoint; an event
+                // trial ends where the location put it.
+                let b = match event {
+                    Some((end, _)) => end,
+                    None if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 => t1,
+                    None => a + h,
                 };
                 let m = a + (b - a) / 2.0;
                 if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
@@ -3348,7 +3627,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 let mark = self.tape_out.len();
                 // D209: the trial's held observeds, from its first step on.
-                let trial = (!tol.hold.is_empty()).then(|| TrialHoldScope::enter(tol.hold.clone()));
+                let trial = hold_scope();
                 // One substep over [a, b], compared with and then discarded.
                 let mut y1 = y.clone();
                 self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
@@ -3381,15 +3660,101 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
                 if e <= 1.0 {
+                    // D212: a trial not located is tested for crossing at
+                    // its end, after the leading nodes the next trial
+                    // starts from.
+                    if let (Some(l), Some(ra), None) = (loc, &regime, event) {
+                        // What the leading nodes at b change besides the
+                        // state, to drop their run when no trial follows.
+                        let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
+                        let rb0 = self.tape_out.len();
+                        let mut yb = y2.clone();
+                        let hb = self.lead(&gr.child, after, &mut yb, b)?;
+                        let rb1 = self.tape_out.len();
+                        let rb = l.eval(&yb, &self.p, b)?;
+                        // Right after an event, the elements it changed
+                        // that change again are taken held, for the rest
+                        // of the invocation.
+                        let all = l.changed(&masks, ra, &rb);
+                        if let Some((pre, post)) = &pre_event {
+                            masks = l.without_repeats(&masks, (pre, post), ra, &rb);
+                        }
+                        let live = masks.clone();
+                        let changed = l.changed(&live, ra, &rb);
+                        let slides = !changed.iter().any(|&c| c) && all.iter().any(|&c| c);
+                        if changed.iter().any(|&c| c) {
+                            // It crossed: located, neither accepted nor
+                            // rejected.
+                            restore(self, mark);
+                            let mon = l.monitors(&live, &changed, ra, &rb);
+                            let (hi, rhi) = self.locate_regime(
+                                gr,
+                                after,
+                                l,
+                                &live,
+                                &mon,
+                                ra,
+                                rb,
+                                &y,
+                                &history,
+                                a,
+                                b,
+                                &|| hold_scope(),
+                                &restore,
+                                mark,
+                            )?;
+                            let end = if hi == b - a { b } else { a + hi };
+                            LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            event = Some((end, b - a));
+                            event_from = Some((ra.clone(), rhi));
+                            h = end - a;
+                            continue;
+                        }
+                        // Not crossed, or, right after an event, crossed
+                        // only the switches it took again: back (a sliding
+                        // surface, where both regimes drive the state to
+                        // the switch) or once more (a switch the event did
+                        // not take, as where the regime comes of a solve
+                        // converged only to its tolerance). That trial is
+                        // taken held, as without `locate` (D209).
+                        if slides {
+                            LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.stamp_solves(r0..r1, b - a);
+                        proposal = (b - a) / q;
+                        if b == t1 {
+                            // No trial follows in this invocation: the state
+                            // at t1 is y2, as without `locate`, and the run
+                            // of the leading nodes at t1 is dropped (the next
+                            // invocation runs them at its own start).
+                            self.tape_out.truncate(rb0);
+                            self.occ = occ_b;
+                            self.p = p_b;
+                            u.copy_from_slice(&y2);
+                        } else {
+                            u.copy_from_slice(&yb);
+                            carried = Some((hb, rb0, rb1, rb));
+                        }
+                        a = b;
+                        n += 2;
+                        pre_event = None;
+                        break;
+                    }
                     u.copy_from_slice(&y2);
                     self.stamp_solves(r0..r1, b - a);
-                    proposal = (b - a) / q;
+                    proposal = match event {
+                        Some((_, crossed)) => crossed,
+                        None => (b - a) / q,
+                    };
+                    pre_event = event_from.take();
                     a = b;
                     n += 2;
                     break;
                 }
                 restore(self, mark);
                 rejected_end = Some(b);
+                event = None;
+                event_from = None;
                 h = if e.is_finite() {
                     (b - a) / q
                 } else {
@@ -3399,6 +3764,92 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         }
         Ok(n)
+    }
+
+    /// Locates the switch of a trial from `a` to `b` that crossed
+    /// (spec/methods.md §18.6, D212): the bracket `(lo, hi]` of trial
+    /// sizes, at most [`location_tol`] wide, such that the second
+    /// run of a trial of size `lo` ends in the regime `ra` of its start and
+    /// that of size `hi` does not. Each iterate runs the two halves from
+    /// the state `y` the leading nodes left at `a` (their `history`) under
+    /// the trial holds `scope` gives, then the leading nodes at its end,
+    /// evaluates the switching document there and is discarded
+    /// (`restore` to `mark`). The Illinois variant of regula falsi on `φ`
+    /// over the monitors `mon`, the bracket kept by whether the regime
+    /// changed; bisection without monitors. Returns `hi` and the regime at
+    /// its iterate (`rb` when no iterate switched). A bracket still wider
+    /// than the tolerance after 200 iterates ends the run with
+    /// `LocationFailure` (spec/methods.md §12).
+    #[allow(clippy::too_many_arguments)]
+    fn locate_regime(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        l: &GroupLocate,
+        masks: &[Option<Vec<bool>>],
+        mon: &[(usize, usize, f64)],
+        ra: &Regime,
+        rb: Regime,
+        y: &[T],
+        history: &[Vec<f64>],
+        a: f64,
+        b: f64,
+        scope: &dyn Fn() -> Option<TrialHoldScope>,
+        restore: &dyn Fn(&mut Self, usize),
+        mark: usize,
+    ) -> Result<(f64, Regime), Error> {
+        let tol = location_tol(a, b);
+        let (mut lo, mut hi) = (0.0, b - a);
+        let mut flo = located_phi(mon, ra);
+        let mut fhi = located_phi(mon, &rb);
+        let mut rhi = rb;
+        let mut kept = 0i8;
+        for k in 0..=200 {
+            if hi - lo <= tol {
+                break;
+            }
+            if k == 200 {
+                return Err(Error::Run(format!(
+                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after 200 iterates, wider than {tol} (spec/methods.md §18.6)",
+                    a + lo,
+                    a + hi
+                )));
+            }
+            let mut x = lo + (hi - lo) * (flo / (flo - fhi));
+            if !(x > lo && x < hi) {
+                x = 0.5 * (lo + hi);
+            }
+            x = x.max(lo + 0.25 * tol).min(hi - 0.25 * tol);
+            LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (bx, mx) = (a + x, a + x / 2.0);
+            let trial = scope();
+            let mut yx = y.to_vec();
+            self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
+            let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
+            self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
+            drop(trial);
+            self.lead(&gr.child, after, &mut yx, bx)?;
+            let r = l.eval(&yx, &self.p, bx)?;
+            restore(self, mark);
+            let f = located_phi(mon, &r);
+            if l.changed(masks, ra, &r).iter().any(|&c| c) {
+                hi = x;
+                fhi = f;
+                rhi = r;
+                if kept == -1 {
+                    flo *= 0.5;
+                }
+                kept = -1;
+            } else {
+                lo = x;
+                flo = f;
+                if kept == 1 {
+                    fhi *= 0.5;
+                }
+                kept = 1;
+            }
+        }
+        Ok((hi, rhi))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md

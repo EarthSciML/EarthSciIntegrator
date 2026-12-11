@@ -130,6 +130,8 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     # Preserve this tree when holds narrow a leaf's locality. Regrouping
     # operators could put an observed back in the leaf that holds it.
     ctx.held = held_inputs(ctx, root)
+    # D212: each subcycle's located regimes, after its held ones.
+    check_locate(ctx, root)
     for o in opnames
         ctx.pass2_terms[o] = ctx.ops[o].terms
     end
