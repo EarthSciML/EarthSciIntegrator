@@ -1,5 +1,5 @@
 //! Located regime switches (spec/methods.md §18.6, D212) on
-//! toy_regime_locate (spec/toy-problems.md §1.18): a grouped subcycle's
+//! toy_regime_locate (spec/toy-problems.md §1.19): a grouped subcycle's
 //! step-doubling trials hold the regimes `tolerance.locate` names at their
 //! trial-start values, and a trial whose end is in another regime is
 //! located: the switch is found by root finding on the switching

@@ -72,6 +72,8 @@ The script rewrites `plan.json`, `derived/` and `validation/` of each `<case>.go
 | `held_lifted_observed` | a held input that is an observed declared without a shape (D187): a 0-D component's mass-transfer coefficient, lifted over `x` × `y` by its couplings, held by a leaf that does not advance its owner as a state of the index sets its definition spans, in the right-hand-side and held-values documents |
 | `cell_block_leaf` | a pointwise leaf over states of mixed shapes (a gas over `lev`, particle masses over `lev` × `bin`) whose operator's structure is `cell_block`: its storage is `cell_block`, an omitted `linsolve` resolves to `block_lu` and `dt_scope` to `global`; the block and dense solves of the same leaf (D179) |
 | `cell_block_wide` | `cell_block_leaf` with 16 gases over `lev`: a `cell_block` leaf of 17 block variables (18 scalar unknowns per cell block). Its omitted `linsolve` resolves to `sparse_block_lu`. Compares the sparse block and dense solves of the same leaf. |
+| `operator_bind_dt` | an operator's `bind_dt` on a leaf that gives none, on a `frozen` entry, and as `"node"` on a leaf and a `coupled` node inside a `subcycle`, where it binds the substep: the resolved leaf's `bind_dt` holds the node's own bindings and its operators' (spec/run-config.md §4.4, spec/plan.md §7.1) |
+| `toy_resolve_decay` | one algebraic operator solved at several `solve` nodes (D201): before and after the leaf that moves the state it reads, and at each substep of a subcycle; the operator's plan entry and documents written once |
 | `toy_robertson`, `toy_photostationary_cells`, `toy_advection_reaction` | the toy problems' `.esm` versions under their M2 cases' run configs |
 
 ## Refusal fixtures: `plans/refusals/`

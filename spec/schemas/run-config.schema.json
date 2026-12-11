@@ -276,7 +276,7 @@
         "id": {"$ref": "#/$defs/nodeId"},
         "alg": {"$ref": "#/$defs/alg"},
         "theta": {"description": "Off-centring of the Theta method, in [0, 1]. Required when alg is Theta.", "type": "number", "minimum": 0, "maximum": 1},
-        "implicit_solve": {"description": "How an IMEX Euler or BackwardEuler step solves its implicit part: to convergence (default), or one linearized (linearly implicit) step (D43, D166).", "enum": ["converged", "linearized"]},
+        "implicit_solve": {"description": "How an IMEX Euler, BackwardEuler or Theta step solves its implicit part: to convergence (default), or one linearized (linearly implicit) step (D43, D166, D199).", "enum": ["converged", "linearized"]},
         "dt": {
           "description": "Fixed substep, or 'step' (one step of the node's Δ), or 'accumulated' (one step of the time since this leaf last ran). Omitted: adaptive under control.",
           "oneOf": [{"$ref": "#/$defs/duration"}, {"enum": ["step", "accumulated"]}]
@@ -456,7 +456,9 @@
                   "additionalProperties": false,
                   "properties": {
                     "vertical": {"enum": ["implicit", "explicit"]},
-                    "epssm": {"type": "number", "minimum": 0, "maximum": 1}
+                    "epssm": {"type": "number", "minimum": 0, "maximum": 1},
+                    "implicit_solve": {"description": "How each vertically implicit θ-step is solved: to convergence (default), or as one linearly implicit step (D199).", "enum": ["converged", "linearized"]},
+                    "jacobian": {"description": "Where a linearized θ-step forms and factors its Jacobian: at every substep (default), or once per stage, at the stage's first substep (D199). \"stage\" needs implicit_solve \"linearized\".", "enum": ["substep", "stage"]}
                   }
                 }
               }
@@ -981,6 +983,7 @@
       }
     },
     "restart": {
+      "description": "Restart files for a forward run split across jobs (spec/run-config.md §7.3, D198): the directory they are written to, relative to the run config; the cadence of restart times, counted from model time zero (default: the end of the run alone), which needs 'restart' in step.hit; and 'latest' or a restart file to resume from.",
       "type": "object",
       "additionalProperties": false,
       "required": ["path"],

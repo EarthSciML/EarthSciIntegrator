@@ -36,6 +36,8 @@ fn run_config(rc: &Path, dir: &Path) -> (ForwardRun<f64>, RunSpec<f64>) {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{}: forward: {e}", rc.display()));
+    earthsci_integrator::conformance::check_resume(&spec, &run)
+        .unwrap_or_else(|e| panic!("{}: resume: {e}", rc.display()));
     (run, spec)
 }
 
@@ -182,6 +184,7 @@ fn every_node() {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &run).unwrap();
     let (mut u, mut last) = (0.0f64, 0.0f64);
     for k in 0..8 {
         let tb = 0.5 * (k + 1) as f64;
@@ -315,6 +318,40 @@ fn limits_after_solve() {
     assert_eq!((m[0].1, m[0].2.as_str()), (1.0, "max"));
     let x = &run.outputs.last().unwrap().1;
     assert!((x[0] - (1.0 - z)).abs() < 1e-12, "{x:?}");
+}
+
+/// One algebraic operator solved at several nodes (D201) on
+/// toy_resolve_decay (spec/toy-problems.md §1.17): 2z = x, x' = -z by
+/// ForwardEuler, each solve setting z = x/2 from the x it finds.
+#[test]
+fn algebraic_operator_solved_at_several_nodes() {
+    for (case, x1, nsolve) in [("resolve", 0.5625, 4), ("subcycle", 0.586181640625, 8)] {
+        let (run, spec) = run_fixture("toy_resolve_decay", case);
+        let index = |name: &str| {
+            spec.problem
+                .variables
+                .iter()
+                .position(|v| v == name)
+                .unwrap()
+        };
+        let (t, u) = run.outputs.last().unwrap();
+        assert_eq!(*t, 1.0);
+        assert!((u[index("Box.x")] - x1).abs() < 1e-14, "{case}: {u:?}");
+        // The last solve saw the x the last leaf left.
+        assert!(
+            (u[index("Box.z")] - x1 / 2.0).abs() < 1e-12,
+            "{case}: {u:?}"
+        );
+        let solves = run
+            .tape
+            .records
+            .iter()
+            .filter(|r| matches!(r, TapeRecord::Solve { .. }))
+            .count();
+        assert_eq!(solves, nsolve, "{case}");
+        let replayed = spec.replay(&spec.u0(), &spec.problem.p, &run.tape).unwrap();
+        assert_eq!(replayed.outputs, run.outputs, "{case}");
+    }
 }
 
 /// A subcycle's own resolution (D142): 0.05 s floors its substeps, not
@@ -453,6 +490,7 @@ fn subcycle_expression_limit_after_solve() {
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &run).unwrap();
     assert_eq!(subs(&run), vec![1]);
     let mut perturbed = spec.u0();
     for i in &x {

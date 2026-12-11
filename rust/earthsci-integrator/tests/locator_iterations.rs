@@ -1,5 +1,5 @@
 //! The root finding of located switches (spec/methods.md §18.6, D214) on
-//! variants of toy_regime_locate (spec/toy-problems.md §1.18): a switch at
+//! variants of toy_regime_locate (spec/toy-problems.md §1.19): a switch at
 //! a trial's start, where no switching function can locate it, and a
 //! switching function that jumps where its regime switches. The location
 //! iterates are counted by the process (`locate_stats`), so this file

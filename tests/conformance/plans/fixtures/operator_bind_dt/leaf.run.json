@@ -1,0 +1,16 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "An operator's bind_dt on a leaf that gives none: the plan writes it on the leaf, and one forward Euler step of (target - x)/dt with dt bound to the step lands on target.",
+  "model": "model.esm",
+  "operators": {
+    "relax": {"select": {"components": "Relax"}, "bind_dt": {"Relax.dt": "node"}},
+    "decay": {"select": {"components": "Decay"}}
+  },
+  "step": {"dt": 0.25},
+  "schedule": {
+    "sequence": [
+      {"id": "relax", "leaf": "relax", "alg": "ForwardEuler", "dt": "step"},
+      {"id": "decay", "leaf": "decay", "alg": "ForwardEuler", "dt": "step"}
+    ]
+  }
+}

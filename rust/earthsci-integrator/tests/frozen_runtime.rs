@@ -232,6 +232,7 @@ fn frozen_every_entry_replays_bitwise() {
     let u0 = s.u0();
     let p = s.problem.p.clone();
     let run = s.forward_with_history(&u0, &p).unwrap();
+    earthsci_integrator::conformance::check_resume(&s, &run).unwrap();
     let rep = s.replay(&u0, &p, &run.tape).unwrap();
     assert_eq!(rep.outputs, run.outputs);
     for (a, b) in rep.checkpoints.iter().zip(&run.checkpoints) {
@@ -256,6 +257,7 @@ fn frozen_every_entry_ignores_rejected_attempts() {
     let u0 = s.u0();
     let p = s.problem.p.clone();
     let run = s.forward_with_history(&u0, &p).unwrap();
+    earthsci_integrator::conformance::check_resume(&s, &run).unwrap();
     assert!(run.rejected > 0, "the test needs a rejected step");
     let rep = s.replay(&u0, &p, &run.tape).unwrap();
     assert_eq!(rep.outputs, run.outputs);

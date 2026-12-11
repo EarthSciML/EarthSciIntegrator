@@ -151,6 +151,7 @@ fn held_regression_euler_fsal() {
     let out = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let mut expected = 290.0;
     for _ in 0..steps(span) / 2 {
         for _ in 0..2 {

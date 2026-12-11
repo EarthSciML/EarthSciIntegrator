@@ -390,6 +390,15 @@ pub struct DataOptions {
     /// Source name to replacement URL template (EarthSciAST's
     /// `url_overrides`).
     pub url_overrides: HashMap<String, String>,
+    /// The EarthSciAST compiler that builds each operator's right-hand side
+    /// (spec/operator-interface.md §8.1); `None` is `native`. Under `xla`
+    /// every document is still built and checked as a `native` problem, and
+    /// its whole-domain program is then lowered to XLA
+    /// (`earthsci_ast::rhs_program_compiled`). Like the rest of these
+    /// options it is in neither the run config nor the plan: it changes how
+    /// the right-hand sides are evaluated, not what they are (results agree
+    /// with `native` to the XLA emitter's tolerance, not bit for bit).
+    pub compiler: Option<earthsci_ast::Compiler>,
 }
 
 /// One data-fed parameter of the plan's `forcing` (spec/plan.md §3).
