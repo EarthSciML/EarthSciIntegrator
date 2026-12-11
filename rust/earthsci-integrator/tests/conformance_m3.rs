@@ -543,6 +543,7 @@ fn invoke_root(
         record_stages: false,
         tight_newton: false,
         macro_step: 0,
+        reuse_factor: None,
     };
     leaf.invoke(&mut u, &mut persist, &call)
 }

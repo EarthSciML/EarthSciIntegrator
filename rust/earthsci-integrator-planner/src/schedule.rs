@@ -825,6 +825,25 @@ fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
             format!("substeps = {ns}; it must be even, so that the second stage's ns/2 substeps span Δ/2"),
         ));
     }
+    // D199: a linearized θ-step needs the implicit vertical, and a
+    // stage Jacobian a linearized θ-step.
+    let fb = body.get("fast_alg").and_then(|f| f.get("forward_backward"));
+    let opt = |k: &str| fb.and_then(|f| f.get(k)).and_then(Value::as_str);
+    let fb_at = ptr(&ptr(&at, "fast_alg"), "forward_backward");
+    if opt("implicit_solve") == Some("linearized") && opt("vertical") == Some("explicit") {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&fb_at, "implicit_solve"),
+            "implicit_solve \"linearized\" applies to vertical \"implicit\" only".to_string(),
+        ));
+    }
+    if opt("jacobian") == Some("stage") && opt("implicit_solve") != Some("linearized") {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&fb_at, "jacobian"),
+            "jacobian \"stage\" needs implicit_solve \"linearized\"".to_string(),
+        ));
+    }
     let ops = split_ops(n);
     let slow: BTreeSet<&str> = ops
         .iter()
@@ -2304,9 +2323,9 @@ pub fn write(
                         .unwrap_or(json!("converged")),
                 );
             }
-            // D166: a BackwardEuler leaf solved as one linearly implicit
-            // step says so.
-            if s.alg == "BackwardEuler" {
+            // D166, D199: a BackwardEuler or Theta leaf solved as one
+            // linearly implicit step says so.
+            if s.alg == "BackwardEuler" || s.alg == "Theta" {
                 if let Some(x) = given("implicit_solve") {
                     out.insert("implicit_solve".into(), x.clone());
                 }
@@ -2475,13 +2494,17 @@ pub fn write(
                 .and_then(|f| f.get("forward_backward"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            body.insert(
-                "fast_alg".into(),
-                json!({"forward_backward": {
-                    "vertical": fb.get("vertical").cloned().unwrap_or(json!("implicit")),
-                    "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
-                }}),
-            );
+            let mut fbr = json!({
+                "vertical": fb.get("vertical").cloned().unwrap_or(json!("implicit")),
+                "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
+            });
+            // D199: written only when given, so no existing golden changes.
+            for k in ["implicit_solve", "jacobian"] {
+                if let Some(x) = fb.get(k) {
+                    fbr[k] = x.clone();
+                }
+            }
+            body.insert("fast_alg".into(), json!({ "forward_backward": fbr }));
             // D186: the first stage's frozen operators, as a list.
             let first = frozen_first_ops(n);
             if !first.is_empty() {
