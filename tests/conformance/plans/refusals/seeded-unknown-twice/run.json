@@ -1,0 +1,82 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D207: Box.z listed twice in alg_z seeded.",
+  "model": "../../fixtures/mapped_unknown/model.esm",
+  "operators": {
+    "alg_z": {
+      "select": {
+        "terms": [
+          "Box.residual[1]"
+        ]
+      },
+      "seeded": [
+        "Box.z",
+        "Box.z"
+      ]
+    },
+    "alg_w": {
+      "select": {
+        "terms": [
+          "Box.residual[2]"
+        ]
+      }
+    },
+    "decay": {
+      "select": {
+        "locality": "pointwise"
+      }
+    },
+    "z_seed": {
+      "map": {
+        "Box.z": "Box.z_map"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "z_seed",
+        "map": "z_seed"
+      },
+      {
+        "id": "z_solve",
+        "solve": "alg_z",
+        "unknowns": [
+          "Box.z"
+        ],
+        "method": {
+          "newton": {},
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 50
+        }
+      },
+      {
+        "id": "w_solve",
+        "solve": "alg_w",
+        "unknowns": [
+          "Box.w"
+        ],
+        "method": {
+          "newton": {},
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 50
+        }
+      },
+      {
+        "leaf": "decay",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      }
+    ]
+  }
+}
