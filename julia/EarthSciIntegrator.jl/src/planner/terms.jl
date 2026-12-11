@@ -529,7 +529,7 @@ _bound_by_bind_dt(v, p) = false
     map_operators(m, config) -> Dict{String, Dict{String, Any}}
 
 §5.1.5 (D132): each map operator of the run config, operators and then
-targets in code-point order: the target a state (not a solved unknown, unless an operator's `mapped`
+targets in code-point order: the target a state (not a solved unknown, unless an operator's `mapped` or `seeded`
 lists it, D200;
 `name_unresolved`, `name_wrong_kind`, or `unsupported_map_parameter_target`
 for a parameter), the source an observed (`name_unresolved`,
@@ -540,7 +540,8 @@ for a parameter), the source an observed (`name_unresolved`,
 function map_operators(m::PlanModel, config::AbstractDict)
     opdefs = get(config, "operators", Dict{String, Any}())
     out = Dict{String, Dict{String, Any}}()
-    mapped = Set{String}(String(z) for (_, d) in opdefs for z in get(d, "mapped", Any[]))   # D200
+    # D200, D207: the solved unknowns an operator's `mapped` or `seeded` lists.
+    listed = Set{String}(String(z) for (_, d) in opdefs for key in ("mapped", "seeded") for z in get(d, key, Any[]))
     for n in sort!(String[String(k) for (k, d) in opdefs if haskey(d, "map")])
         mp = opdefs[n]["map"]
         targets = sort!(String.(collect(keys(mp))))
@@ -561,9 +562,9 @@ function map_operators(m::PlanModel, config::AbstractDict)
                     "map target $tg is a data-fed parameter or one a bind_dt binds; its value comes from elsewhere (D146)"
                 )
             end
-            (k === :parameter || (k === :state && (!is_solved(m, tg) || tg in mapped))) || refuse(
+            (k === :parameter || (k === :state && (!is_solved(m, tg) || tg in listed))) || refuse(
                 "name_wrong_kind", at,
-                is_solved(m, tg) ? "map target $tg is a solved algebraic unknown that no operator's mapped lists (D200)" : "map target $tg is a $k, not a state"
+                is_solved(m, tg) ? "map target $tg is a solved algebraic unknown that no operator's mapped or seeded lists (D200, D207)" : "map target $tg is a $k, not a state"
             )
             ks = name_kind(m, src)
             ks === nothing && refuse("name_unresolved", at, "map source $src is not a name of the flattened model")
