@@ -6,7 +6,7 @@
 
 use earthsci_integrator::leaf::stop_rule;
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
@@ -384,5 +384,124 @@ fn cell_block_leaf_per_group() {
             (a - b).abs() <= 1e-14 * a.abs().max(1.0),
             "DOF {j}: {a} {b}"
         );
+    }
+}
+
+/// Plans `rc` into `dir` and runs it with the groups on `threads` threads.
+fn try_run_threads(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{}: run spec: {e}", dir.display()));
+    spec.set_threads(threads);
+    let out = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+    (out, spec)
+}
+
+fn run_threads(rc: &Path, dir: &Path, threads: usize) -> (ForwardRun<f64>, RunSpec<f64>) {
+    let (out, spec) = try_run_threads(rc, dir, threads);
+    let out = out.unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    (out, spec)
+}
+
+/// The grouped subcycles of `n`, depth first.
+fn grouped_subcycles(n: &SNode) -> Vec<&[GroupRun]> {
+    match n {
+        SNode::GroupedSubcycle { groups, .. } => vec![groups.as_slice()],
+        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+            children.iter().flat_map(grouped_subcycles).collect()
+        }
+        SNode::Subcycle { child, .. }
+        | SNode::AdaptiveSubcycle { child, .. }
+        | SNode::Every { child, .. } => grouped_subcycles(child),
+        _ => Vec::new(),
+    }
+}
+
+/// The groups of every grouped subcycle of `spec` have a write set, so a
+/// run on several threads takes the threaded path rather than running
+/// them one after another (D208).
+fn assert_threaded(spec: &RunSpec<f64>, case: &str) {
+    let subs = grouped_subcycles(&spec.schedule.root);
+    assert!(!subs.is_empty(), "{case}: no grouped subcycle");
+    for groups in subs {
+        assert!(groups.len() > 1, "{case}: one group");
+        for (g, gr) in groups.iter().enumerate() {
+            assert!(
+                gr.writes.is_some(),
+                "{case}: group {g} has no write set, so its groups would run one after another"
+            );
+        }
+    }
+}
+
+/// D208: the groups on several threads give the run on one, bit for bit:
+/// every output state and every tape record, its invocation path included.
+#[test]
+fn groups_on_threads_match_one_thread() {
+    for case in ["limits", "faq", "tolerance", "tolerance_whole"] {
+        let rc = fixtures()
+            .join("toy_subcycle_groups")
+            .join(format!("{case}.run.json"));
+        let (one, spec) = run_threads(&rc, &scratch(&["threads", case, "1"]), 1);
+        if case != "tolerance_whole" {
+            assert_threaded(&spec, case);
+        }
+        for threads in [2, 3] {
+            let (many, _) = run_threads(
+                &rc,
+                &scratch(&["threads", case, &threads.to_string()]),
+                threads,
+            );
+            assert_eq!(one.outputs.len(), many.outputs.len(), "{case}");
+            for ((ta, ua), (tb, ub)) in one.outputs.iter().zip(&many.outputs) {
+                assert_eq!(ta.to_bits(), tb.to_bits(), "{case}");
+                assert!(
+                    ua.iter().zip(ub).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{case}, {threads} threads: the state at t = {ta} differs"
+                );
+            }
+            assert_eq!(one.tape.records.len(), many.tape.records.len(), "{case}");
+            for (a, b) in one.tape.records.iter().zip(&many.tape.records) {
+                assert!(a.bitwise_eq(b), "{case}, {threads} threads:\n{a:?}\n{b:?}");
+            }
+            assert_eq!(one.rhs_calls, many.rhs_calls, "{case}");
+        }
+    }
+}
+
+/// D208: when a group fails, the run on threads returns the error the run
+/// on one thread returns (the first failed group's, in group order), and
+/// the groups after it stop. Four cells, the second with a negative decay
+/// rate, so its limit 0.1/k is negative at its first substep.
+#[test]
+fn groups_on_threads_fail_as_on_one_thread() {
+    let (rc, mut model) = fixture_inputs("limits");
+    model["index_sets"]["cell"]["size"] = 4.into();
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["c"]["default"] = json!([0.25, 2.0, 0.25, 2.0]);
+    vars["s"]["default"] = json!([1.0, -40.0, 1.0, 40.0]);
+    let path = write_inputs("threads_fail", rc, model);
+    let (one, spec) = try_run_threads(&path, &scratch(&["threads_fail", "plan1"]), 1);
+    assert_threaded(&spec, "threads_fail");
+    let err = one.expect_err("the second group fails");
+    assert!(err.to_string().contains("DtLessThanMin"), "{err}");
+    for threads in [2, 3, 4] {
+        let (many, _) = try_run_threads(
+            &path,
+            &scratch(&["threads_fail", &format!("plan{threads}")]),
+            threads,
+        );
+        assert_eq!(many.err(), Some(err.clone()), "{threads} threads");
     }
 }

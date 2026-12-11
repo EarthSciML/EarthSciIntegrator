@@ -116,6 +116,13 @@ pub struct GroupRun {
     /// The leaves of `child`, whose persistent state a discarded substep
     /// restores.
     pub leaves: Vec<usize>,
+    /// The DOFs the child at the group writes, ascending: its leaves',
+    /// solves' and maps' (D208). `None` when the child may write elsewhere
+    /// or touch anything but the state, its leaves' persistent state and
+    /// the tape (a map with parameter targets or without a group
+    /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
+    /// with an integrand): such a subcycle's groups run one after another.
+    pub writes: Option<Vec<usize>>,
 }
 
 /// The state elements a sequence snapshots and the parameter slots that read them.
@@ -580,6 +587,9 @@ pub struct Schedule<T: Scalar> {
     pub splits: Vec<crate::split::SplitSpec<T>>,
     /// First-stage-only held inputs in `splits` order (D197).
     split_hold_first: Vec<Vec<String>>,
+    /// The threads a grouped subcycle's groups run on (D208): a run-time
+    /// option, which changes no result. Default 1.
+    group_threads: std::sync::atomic::AtomicUsize,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -637,6 +647,7 @@ impl<T: Scalar> Schedule<T> {
             limits: Vec::new(),
             splits: Vec::new(),
             split_hold_first: Vec::new(),
+            group_threads: std::sync::atomic::AtomicUsize::new(1),
             restrict: None,
         };
         if needs.adjoint {
@@ -1040,12 +1051,14 @@ impl<T: Scalar> Schedule<T> {
             } else {
                 err.iter().map(|&j| abstol[j]).collect()
             };
+            let writes = self.group_writes(&child);
             groups.push(GroupRun {
                 child,
                 cells: Arc::from(cells[g].clone()),
                 err,
                 abstol,
                 leaves,
+                writes,
             });
         }
         // D182: its leading solves, as step.after's (D138).
@@ -1066,6 +1079,50 @@ impl<T: Scalar> Schedule<T> {
             after,
             reltol,
         })
+    }
+
+    /// The DOFs a grouped subcycle's child at a group writes (D208), or
+    /// `None` when its groups must run one after another: see
+    /// [`GroupRun::writes`].
+    fn group_writes(&self, child: &SNode) -> Option<Vec<usize>> {
+        fn walk<T: Scalar>(s: &Schedule<T>, n: &SNode, out: &mut Vec<usize>) -> Option<()> {
+            match n {
+                SNode::Leaf { idx, .. } => {
+                    let l = &s.leaves[*idx];
+                    if l.scope.is_some() || l.integrand.is_some() {
+                        return None;
+                    }
+                    out.extend_from_slice(&l.dofs);
+                    if let Some(d) = &l.dae {
+                        out.extend_from_slice(&d.info.dofs);
+                    }
+                }
+                SNode::Map { idx, .. } => {
+                    let m = &s.maps[*idx];
+                    if !m.op.param_writes().is_empty() {
+                        return None;
+                    }
+                    out.extend_from_slice(m.only.as_ref()?);
+                }
+                SNode::Solve { idx, .. } => out.extend_from_slice(&s.solves[*idx].info.dofs),
+                SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+                    for c in children {
+                        walk(s, c, out)?;
+                    }
+                }
+                SNode::Subcycle { child, .. } => walk(s, child, out)?,
+                SNode::AdaptiveSubcycle { .. }
+                | SNode::GroupedSubcycle { .. }
+                | SNode::Every { .. }
+                | SNode::SplitExplicit { .. } => return None,
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        walk(self, child, &mut out)?;
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
     }
 
     /// The leaf indices in the order the schedule lists them.
@@ -2889,6 +2946,10 @@ struct Exec<'a, 's, T: Scalar> {
     t_start: f64,
     /// Maps in an `every` child see the state at the current firing.
     min_map_time: f64,
+    /// A group run on a thread (D208): the lowest index of a group that
+    /// failed, shared by the threads, and this group's index. A group after
+    /// a failed one stops at its next substep: its result is never merged.
+    stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
 }
 
 /// What one macro step produced.
@@ -2906,6 +2967,41 @@ pub struct MacroOut<T> {
     /// The parameters at its end, when a map with parameter targets changed
     /// them (D146).
     pub p: Option<Vec<f64>>,
+}
+
+/// A record a group made with occurrence numbers from 0 (`local`, its
+/// counts) gets the occurrence it has when the groups run one after
+/// another: the count `base` the groups before it reached, plus its own.
+fn renumber_path(
+    r: &mut TapeRecord,
+    macro_index: usize,
+    local: &HashMap<String, usize>,
+    base: &HashMap<String, usize>,
+) {
+    let path = match r {
+        TapeRecord::Leaf { path, .. }
+        | TapeRecord::Subcycle { path, .. }
+        | TapeRecord::Map { path, .. }
+        | TapeRecord::Macro { path, .. }
+        | TapeRecord::Solve { path, .. } => path,
+    };
+    let prefix = format!("{macro_index}/");
+    let Some(rest) = path.strip_prefix(&prefix) else {
+        return;
+    };
+    let (id, k) = if local.contains_key(rest) {
+        (rest.to_string(), 0)
+    } else {
+        match rest.rsplit_once('#') {
+            Some((id, k)) if local.contains_key(id) => match k.parse::<usize>() {
+                Ok(k) => (id.to_string(), k),
+                Err(_) => return,
+            },
+            _ => return,
+        }
+    };
+    let b = base.get(&id).copied().unwrap_or(0);
+    *path = invocation_path(macro_index, &id, b + k);
 }
 
 fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
@@ -3092,6 +3188,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let (mut a, mut n) = (t0, 0usize);
         while a != t1 {
+            self.check_stop()?;
             let r0 = self.tape_out.len();
             let mut history = self.lead(&gr.child, after, u, a)?;
             let r1 = self.tape_out.len();
@@ -3130,6 +3227,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let (mut a, mut n) = (t0, 0usize);
         let mut proposal = f64::INFINITY;
         while a != t1 {
+            self.check_stop()?;
             let r0 = self.tape_out.len();
             let history = self.lead(&gr.child, after, u, a)?;
             let r1 = self.tape_out.len();
@@ -3155,6 +3253,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
             loop {
+                self.check_stop()?;
                 // Once a trial is rejected, the landing tolerance must not
                 // snap its shorter retry back to the same endpoint.
                 let b = if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 {
@@ -3218,6 +3317,175 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         }
         Ok(n)
+    }
+
+    /// A safe point of a group run on a thread (D208): an error once a group
+    /// before this one has failed. Nothing uses a stopped group's result,
+    /// since the merge returns the earlier group's error first.
+    fn check_stop(&self) -> Result<(), Error> {
+        match self.stop {
+            Some((first_failed, g))
+                if first_failed.load(std::sync::atomic::Ordering::Relaxed) < g =>
+            {
+                Err(Error::Run(format!(
+                    "group {g} stopped: an earlier group failed"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Group `g` of a grouped subcycle from `t0` to `t1`, at the group's
+    /// cells (spec/methods.md §18.5). Returns its number of substeps.
+    #[allow(clippy::too_many_arguments)]
+    fn run_group(
+        &mut self,
+        gr: &GroupRun,
+        g: usize,
+        sets: &Arc<[String]>,
+        after: usize,
+        limits: &Option<usize>,
+        reltol: Option<f64>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        let sched = self.sched;
+        let spec = limits.map(|k| &sched.limits[k]);
+        let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+        match (reltol, spec) {
+            (Some(rt), _) => self.group_doubling(gr, after, spec, g, rt, u, t0, t1),
+            (None, Some(spec)) => self.group_limited(gr, after, spec, g, u, t0, t1),
+            (None, None) => unreachable!("checked by the caller"),
+        }
+    }
+
+    /// A grouped subcycle's groups on `threads` threads (D208). Each group
+    /// runs on its own copy of the state, the parameters, the persistent
+    /// state and an empty tape; the groups are independent (rule 23, and
+    /// [`GroupRun::writes`] holds), so each computes what it computes when
+    /// the groups run one after another. The results are merged in group
+    /// order: the group's written DOFs, its leaves' persistent state, its
+    /// tape records with their occurrence numbers continued from the
+    /// groups before it, and its counts. The first error in group order is
+    /// returned after the groups before it are merged, as a run one after
+    /// another leaves them; the groups after a failed one stop at their
+    /// next substep (or are never started), since nothing merges them.
+    #[allow(clippy::too_many_arguments)]
+    fn groups_parallel(
+        &mut self,
+        groups: &[GroupRun],
+        sets: &Arc<[String]>,
+        after: usize,
+        limits: &Option<usize>,
+        reltol: Option<f64>,
+        threads: usize,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<Vec<usize>, Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        struct Done<T> {
+            n: Result<usize, Error>,
+            u: Vec<T>,
+            persist: Vec<LeafPersist>,
+            tape: Vec<TapeRecord>,
+            occ: HashMap<String, usize>,
+            rhs_calls: u64,
+            integral: f64,
+        }
+        let next = AtomicUsize::new(0);
+        // The lowest index of a group that failed, or `usize::MAX`.
+        let first_failed = AtomicUsize::new(usize::MAX);
+        let slots: Vec<Mutex<Option<Done<T>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
+        let (sched, p, persist) = (self.sched, &self.p, &*self.persist);
+        let (macro_index, macro_dt) = (self.macro_index, self.macro_dt);
+        let (tight_newton, t_start, min_map_time) =
+            (self.tight_newton, self.t_start, self.min_map_time);
+        let every_last = &self.every_last;
+        let u0: &[T] = u;
+        let work = || loop {
+            let g = next.fetch_add(1, Ordering::Relaxed);
+            // Groups are taken in order, so once one fails every group not
+            // yet taken comes after it.
+            if g >= groups.len() || first_failed.load(Ordering::Relaxed) < g {
+                break;
+            }
+            let mut uu = u0.to_vec();
+            let mut pp = persist.to_vec();
+            let mut ex = Exec {
+                sched,
+                p: p.clone(),
+                macro_index,
+                macro_dt,
+                persist: &mut pp,
+                replay: None,
+                tape_out: Vec::new(),
+                adj: None,
+                stops: Vec::new(),
+                no_reuse: Vec::new(),
+                stop_states: Vec::new(),
+                sample: None,
+                rhs_calls: 0,
+                integral: 0.0,
+                occ: HashMap::new(),
+                tight_newton,
+                every_last: every_last.clone(),
+                t_start,
+                min_map_time,
+                stop: Some((&first_failed, g)),
+            };
+            let n = ex.run_group(&groups[g], g, sets, after, limits, reltol, &mut uu, t0, t1);
+            if n.is_err() {
+                first_failed.fetch_min(g, Ordering::Relaxed);
+            }
+            let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+            *slots[g].lock().expect("group slot") = Some(Done {
+                n,
+                u: uu,
+                persist: pp,
+                tape,
+                occ,
+                rhs_calls,
+                integral,
+            });
+        };
+        // A panic in any group is re-raised here, after every thread ends.
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(work);
+            }
+        });
+        let mut counts = Vec::with_capacity(groups.len());
+        for (gr, slot) in groups.iter().zip(slots) {
+            // Every group up to the first failed one ran to its end: the
+            // merge returns at that one, before any stopped or skipped group.
+            let d = slot
+                .into_inner()
+                .expect("group slot")
+                .expect("every group before a failed one ran");
+            let writes = gr.writes.as_ref().expect("checked by the caller");
+            for &j in writes {
+                u[j] = d.u[j];
+            }
+            for &k in &gr.leaves {
+                self.persist[k] = d.persist[k].clone();
+            }
+            // The group's invocation paths continue each id's occurrences
+            // from the groups before it (spec/tape.md §1).
+            for mut r in d.tape {
+                renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
+                self.tape_out.push(r);
+            }
+            for (id, k) in d.occ {
+                *self.occ.entry(id).or_insert(0) += k;
+            }
+            self.rhs_calls += d.rhs_calls;
+            debug_assert!(d.integral == 0.0, "no group has an integrand");
+            counts.push(d.n?);
+        }
+        Ok(counts)
     }
 
     fn exec(
@@ -3770,25 +4038,30 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         "replay: subcycle {path} has group or tolerance, whose replay is not implemented (unsupported_subcycle_adjoint)"
                     )));
                 }
-                let sched = self.sched;
-                let spec = limits.map(|k| &sched.limits[k]);
-                let mut counts = Vec::with_capacity(groups.len());
-                for (g, gr) in groups.iter().enumerate() {
-                    // spec/methods.md §18.5: the documents at the group's cells.
-                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
-                    let n = match (reltol, spec) {
-                        (Some(rt), _) => {
-                            self.group_doubling(gr, *after, spec, g, *rt, u, t0, t1)?
-                        }
-                        (None, Some(spec)) => self.group_limited(gr, *after, spec, g, u, t0, t1)?,
-                        (None, None) => {
-                            return Err(Error::Config(format!(
-                                "subcycle {id}: neither limits nor tolerance"
-                            )))
-                        }
-                    };
-                    counts.push(n);
+                if reltol.is_none() && limits.is_none() {
+                    return Err(Error::Config(format!(
+                        "subcycle {id}: neither limits nor tolerance"
+                    )));
                 }
+                let threads = self
+                    .sched
+                    .group_threads
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(groups.len());
+                let counts = if threads > 1
+                    && self.adj.is_none()
+                    && self.sample.is_none()
+                    && groups.iter().all(|gr| gr.writes.is_some())
+                {
+                    self.groups_parallel(groups, sets, *after, limits, *reltol, threads, u, t0, t1)?
+                } else {
+                    let mut counts = Vec::with_capacity(groups.len());
+                    for (g, gr) in groups.iter().enumerate() {
+                        counts
+                            .push(self.run_group(gr, g, sets, *after, limits, *reltol, u, t0, t1)?);
+                    }
+                    counts
+                };
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -4531,6 +4804,10 @@ impl<T: Scalar> RunSpec<T> {
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
     /// option, which changes no result. Default 1.
     pub fn set_threads(&self, threads: usize) {
+        // D208: and the threads a grouped subcycle's groups run on.
+        self.schedule
+            .group_threads
+            .store(threads.max(1), std::sync::atomic::Ordering::Relaxed);
         for l in &self.schedule.leaves {
             if let Some(sc) = &l.scope {
                 sc.threads
@@ -5174,6 +5451,7 @@ impl<T: Scalar> RunSpec<T> {
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
             min_map_time: f64::NEG_INFINITY,
+            stop: None,
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {

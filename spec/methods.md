@@ -648,7 +648,7 @@ Every element the group does not hold is a constant of $C_\gamma$. Rule 23 (spec
 
 ### 18.2 Substeps under `limits`
 
-Without `tolerance`, group $\gamma$ runs spec/run-config.md §4.8's substep loop from $t$ to $t + Δ$ with $C_\gamma$ as the child and each limit's value at $\gamma$ (§3.4 of spec/run-config.md): substep $[a, b]$ runs the leading `after` solves of $C_\gamma$ at $a$ (with `after`), evaluates the limits for $\gamma$ on the state they leave, takes $h$ by spec/run-config.md §5's rule for a substep (resolution, the time remaining, the stop rule of §10), and runs the rest of $C_\gamma$ over $[a, a + h]$. The groups run one after another, in their order; the result does not depend on it.
+Without `tolerance`, group $\gamma$ runs spec/run-config.md §4.8's substep loop from $t$ to $t + Δ$ with $C_\gamma$ as the child and each limit's value at $\gamma$ (§3.4 of spec/run-config.md): substep $[a, b]$ runs the leading `after` solves of $C_\gamma$ at $a$ (with `after`), evaluates the limits for $\gamma$ on the state they leave, takes $h$ by spec/run-config.md §5's rule for a substep (resolution, the time remaining, the stop rule of §10), and runs the rest of $C_\gamma$ over $[a, a + h]$. The groups run one after another, in their order, or concurrently (§18.4); the result does not depend on it.
 
 ### 18.3 Substeps under `tolerance`: step doubling
 
@@ -672,6 +672,8 @@ computed as §7 computes a leaf's norm (f64, ascending order, sequential sum).
 ### 18.4 Order of evaluation
 
 The groups run in their order, each to $t + Δ$ before the next starts. Within a group everything is as in an ungrouped subcycle. The subcycle's tape record carries the number of substeps of each group, in group order (spec/tape.md §2).
+
+*Groups on threads (D208).* A runtime may run the groups concurrently, on the executor threads of spec/partitioning.md §4 (a run-time option, never a run-config or plan key), when every node of $C_\gamma$ is a `leaf`, `solve`, `map`, `sequence`, `strang` or fixed-`n` `subcycle`, no map has parameter targets (D146) or assigns elements outside the group, and no leaf has a `dt_scope` other than `global` or an integrand; otherwise, and under an adjoint, the groups run one after another. Each group then starts from the state, parameters and persistent state the subcycle was invoked with, and its results are taken in group order: its elements of the states, unknowns and map targets $C_\gamma$ writes, its leaves' persistent state, its tape records (their invocation paths numbered as if the groups had run one after another, spec/tape.md §1), its counts, and the first error in group order. Rule 23 makes each group's computation independent of the others', so the run is bit for bit the run one after another, whatever the thread count. Which pooled leaf workspace a group's invocation gets depends on timing, so a workspace must carry nothing from one invocation to the next (spec/partitioning.md §4). Once a group fails, the groups after it in group order stop at their next substep, or never start: nothing takes their results, since the first error in group order is that group's or an earlier one's, and the groups before it run to their end.
 
 ### 18.5 Evaluation at the group's cells
 
