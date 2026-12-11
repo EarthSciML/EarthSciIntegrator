@@ -524,6 +524,45 @@ fn split_checkpoint_preserves_the_held_tendency() {
     assert_eq!(from.leaves, to.leaves);
 }
 
+/// A split step that fails after its last stage has advanced the caller's
+/// state in place leaves that state at y^n: here a finishing operator
+/// that makes the tracer nonfinite, after the third stage's substeps.
+#[test]
+fn a_failed_split_step_leaves_the_state_at_its_start() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut problem = SL.problem(y0.clone());
+    let q = SL.q(0, 0);
+    problem.operators.push(Arc::new(Lin {
+        name: "poison".into(),
+        rows: vec![(q, vec![(q, f64::NAN)])],
+    }));
+    let mut schedule = node(4, "implicit", 0.1, false);
+    schedule["split_explicit"]["finish_last"] = json!(["poison"]);
+    let spec = RunSpec::with_problem(problem, &rc(schedule, dt), (0.0, dt), None).unwrap();
+    let mut u = y0.clone();
+    let mut persist = spec.schedule.initial_persist();
+    let err = spec
+        .macro_step(
+            0,
+            &mut u,
+            &mut persist,
+            &spec.problem.p,
+            0.0,
+            dt,
+            dt,
+            None,
+            None,
+            &mut Default::default(),
+        )
+        .expect_err("the finishing operator's NaN fails the step");
+    assert!(err.to_string().contains("finishing"), "{err}");
+    assert!(
+        u.iter().zip(&y0).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the state moved"
+    );
+}
+
 #[test]
 fn split_rejects_nonfinite_slow_only_tendencies() {
     let y0 = SL.smooth();

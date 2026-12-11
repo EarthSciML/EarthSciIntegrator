@@ -491,6 +491,11 @@ pub struct MapSpec<T: Scalar> {
     /// At a subcycle's group (D196): the group's DOFs, the only ones the
     /// map assigns; `None` assigns every target.
     pub only: Option<Vec<usize>>,
+    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
+    /// application changes.
+    pub writes: Vec<usize>,
+    /// The map's output buffer, kept across applications.
+    pub out: std::sync::Mutex<Vec<T>>,
 }
 
 /// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
@@ -994,10 +999,12 @@ impl<T: Scalar> Schedule<T> {
                 }
                 self.maps.push(MapSpec {
                     id: id.clone(),
+                    writes: m.writes(),
                     op: m,
                     bind: BindKind::Node,
                     binds,
                     only: self.restrict.as_ref().map(|r| r.iter().copied().collect()),
+                    out: Default::default(),
                 });
                 SNode::Map {
                     id,
@@ -2034,7 +2041,7 @@ fn build_leaf_at<T: Scalar>(
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
-        dofs,
+        dofs: dofs.into(),
         n_model: pb.n,
         structure,
         column_layout,
@@ -2216,7 +2223,7 @@ fn build_split<T: Scalar>(
     let scalar = build_scalar(&se.scalar, "scalar")?;
     let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
     if let Some(last) = &scalar_last {
-        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.to_vec()).unwrap_or_default();
         if last.dofs != sc_dofs {
             return Err(Error::Config(format!(
                 "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
@@ -2545,6 +2552,7 @@ fn build_split<T: Scalar>(
         stage_jacobian: se.stage_jacobian,
         next_group: std::sync::atomic::AtomicU64::new(1),
         holds_any,
+        work: Default::default(),
     })
 }
 
@@ -4274,7 +4282,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     BindKind::Leaf | BindKind::Node => delta,
                     BindKind::Macro => self.macro_dt,
                 };
-                let mut out = u.to_vec();
+                // Taken from the map's buffer and given back below; a map
+                // applied recursively (it is not) would find it empty.
+                let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
+                out.clear();
+                out.extend_from_slice(u);
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -4324,13 +4336,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     });
                 }
                 match &m.only {
-                    None => u.copy_from_slice(&out),
+                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
+                    None => {
+                        for &j in &m.writes {
+                            u[j] = out[j];
+                        }
+                    }
                     Some(only) => {
                         for &j in only {
                             u[j] = out[j];
                         }
                     }
                 }
+                *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
                 self.tape_out.push(TapeRecord::Map {
                     path,
                     // The interval boundary serves subcycle replay.
