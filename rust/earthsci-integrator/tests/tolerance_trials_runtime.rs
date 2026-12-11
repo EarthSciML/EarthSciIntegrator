@@ -1,5 +1,5 @@
 //! A grouped subcycle's step-doubling trials (spec/methods.md §18.3) on
-//! toy_regime_switch (spec/toy-problems.md §1.17): `tolerance.hold` holds
+//! toy_regime_switch (spec/toy-problems.md §1.18): `tolerance.hold` holds
 //! an observed over each trial (D209), the controller takes the child's
 //! order (D210), and the first pair is estimated from the child's leaves
 //! (D211).

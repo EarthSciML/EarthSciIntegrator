@@ -1,5 +1,5 @@
 # A grouped subcycle's step-doubling trials (spec/methods.md §18.3) on
-# toy_regime_switch (spec/toy-problems.md §1.17), as
+# toy_regime_switch (spec/toy-problems.md §1.18), as
 # rust/earthsci-integrator/tests/tolerance_trials_runtime.rs tests them:
 # `tolerance.hold` holds an observed over each trial (D209), the controller
 # takes the child's order (D210), and the first pair is estimated from the
@@ -113,7 +113,7 @@ end
     @test abs(_tt_values(run, pp, "Box.y")[2] - exp(-100.0)) <= 1.0e-7
 end
 
-# toy_regime_locate (spec/toy-problems.md §1.18, D212): the regimes Box.on
+# toy_regime_locate (spec/toy-problems.md §1.19, D212): the regimes Box.on
 # (through an operator definition) and Box.fast (elementwise) located by
 # their switching functions.
 const TL_FIX = joinpath(PFIX, "toy_regime_locate")
@@ -253,7 +253,7 @@ end
     @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
 end
 
-# toy_regime_jump (spec/toy-problems.md §1.19, D215), as
+# toy_regime_jump (spec/toy-problems.md §1.20, D215), as
 # rust/earthsci-integrator/tests/regime_jump.rs tests it: where `poor`
 # switches, the map after the leaf sets `z` to 0, and in the trial's held
 # regime with `z` at 0 the state moves back across the switch. A trial or

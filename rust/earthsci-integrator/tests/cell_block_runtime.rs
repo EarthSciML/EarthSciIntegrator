@@ -64,6 +64,8 @@ fn run_config(
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+    earthsci_integrator::conformance::check_resume(&spec, &run)
+        .unwrap_or_else(|e| panic!("{case}: resume: {e}"));
     (run, blocks, linsolve)
 }
 

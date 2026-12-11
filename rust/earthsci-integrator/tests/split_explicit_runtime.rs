@@ -87,6 +87,52 @@ impl<T: Scalar> Operator<T> for Lin {
     }
 }
 
+/// A [`Lin`] that counts its Jacobian evaluations.
+struct CountJac {
+    lin: Lin,
+    jacs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T: Scalar> Operator<T> for CountJac {
+    fn name(&self) -> &str {
+        Operator::<T>::name(&self.lin)
+    }
+    fn structure(&self) -> Structure {
+        Operator::<T>::structure(&self.lin)
+    }
+    fn depends_on_t(&self) -> bool {
+        Operator::<T>::depends_on_t(&self.lin)
+    }
+    fn linear_in_u(&self) -> bool {
+        Operator::<T>::linear_in_u(&self.lin)
+    }
+    fn writes(&self) -> Vec<usize> {
+        Operator::<T>::writes(&self.lin)
+    }
+    fn reads(&self) -> Option<Vec<usize>> {
+        Operator::<T>::reads(&self.lin)
+    }
+    fn provides(&self, call: Call) -> bool {
+        Operator::<T>::provides(&self.lin, call)
+    }
+    fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        self.lin.rhs(out, u, p, t)
+    }
+    fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]) {
+        self.lin.jvp_u(out, u, p, t, v)
+    }
+    fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lin.vjp_u(out, u, p, t, w)
+    }
+    fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lin.vjp_p(out, u, p, t, w)
+    }
+    fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
+        self.jacs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lin.jac(out, u, p, t)
+    }
+}
+
 /// The slice: `nx` periodic columns of `nz` layers, lids at both ends.
 #[derive(Clone, Copy)]
 struct Slice {
@@ -300,7 +346,8 @@ fn node(ns: usize, vertical: &str, epssm: f64, frozen: bool) -> serde_json::Valu
 fn run(sl: &Slice, u0: &[f64], node: serde_json::Value, dt: f64, tf: f64) -> Vec<f64> {
     let r = rc(node, dt);
     let s = RunSpec::<f64>::with_problem(sl.problem(u0.to_vec()), &r, (0.0, tf), None).unwrap();
-    let fwd = s.forward(u0, &[]).unwrap();
+    let fwd = s.forward_with_history(u0, &[]).unwrap();
+    earthsci_integrator::conformance::check_resume(&s, &fwd).unwrap();
     fwd.outputs.last().unwrap().1.clone()
 }
 
@@ -477,6 +524,45 @@ fn split_checkpoint_preserves_the_held_tendency() {
     assert_eq!(from.leaves, to.leaves);
 }
 
+/// A split step that fails after its last stage has advanced the caller's
+/// state in place leaves that state at y^n: here a finishing operator
+/// that makes the tracer nonfinite, after the third stage's substeps.
+#[test]
+fn a_failed_split_step_leaves_the_state_at_its_start() {
+    let y0 = SL.smooth();
+    let dt = 0.0625;
+    let mut problem = SL.problem(y0.clone());
+    let q = SL.q(0, 0);
+    problem.operators.push(Arc::new(Lin {
+        name: "poison".into(),
+        rows: vec![(q, vec![(q, f64::NAN)])],
+    }));
+    let mut schedule = node(4, "implicit", 0.1, false);
+    schedule["split_explicit"]["finish_last"] = json!(["poison"]);
+    let spec = RunSpec::with_problem(problem, &rc(schedule, dt), (0.0, dt), None).unwrap();
+    let mut u = y0.clone();
+    let mut persist = spec.schedule.initial_persist();
+    let err = spec
+        .macro_step(
+            0,
+            &mut u,
+            &mut persist,
+            &spec.problem.p,
+            0.0,
+            dt,
+            dt,
+            None,
+            None,
+            &mut Default::default(),
+        )
+        .expect_err("the finishing operator's NaN fails the step");
+    assert!(err.to_string().contains("finishing"), "{err}");
+    assert!(
+        u.iter().zip(&y0).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the state moved"
+    );
+}
+
 #[test]
 fn split_rejects_nonfinite_slow_only_tendencies() {
     let y0 = SL.smooth();
@@ -525,6 +611,105 @@ fn matches_the_hand_written_scheme() {
             assert!(e < 1e-12, "{vertical} {epssm} {frozen}: {e:e}");
         }
     }
+}
+
+/// D199: with `implicit_solve: "linearized"` each vertically implicit
+/// θ-step is one linear solve. The slice's operators are linear and
+/// autonomous, so it is the converged θ-step, and the hand-written scheme,
+/// to rounding, with one right-hand-side call per θ-step instead of a Newton
+/// iteration's. A forward substep makes one call in either mode (no
+/// first-same-as-last evaluation).
+#[test]
+fn linearized_theta_steps_match_the_hand_written_scheme_in_fewer_calls() {
+    let y0 = SL.smooth();
+    let (dt, ns, steps) = (0.2, 6, 5);
+    // The run's end state, its right-hand-side calls and the number of
+    // times the θ-stepped operator's Jacobian was formed.
+    let counted = |v: serde_json::Value| {
+        let r = rc(v, dt);
+        let jacs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut problem = SL.problem(y0.clone());
+        let v_at = problem
+            .operators
+            .iter()
+            .position(|o| o.name() == "acoustic_v")
+            .unwrap();
+        problem.operators[v_at] = Arc::new(CountJac {
+            lin: SL.acoustic_v(),
+            jacs: jacs.clone(),
+        });
+        let s = RunSpec::<f64>::with_problem(problem, &r, (0.0, dt * steps as f64), None).unwrap();
+        let fwd = s.forward(&y0, &[]).unwrap();
+        let nj = jacs.load(std::sync::atomic::Ordering::Relaxed);
+        (fwd.outputs.last().unwrap().1.clone(), fwd.rhs_calls, nj)
+    };
+    let calls = |v: serde_json::Value| {
+        let (y, n, _) = counted(v);
+        (y, n)
+    };
+    for frozen in [false, true] {
+        let conv = node(ns, "implicit", 0.1, frozen);
+        let mut lin = conv.clone();
+        lin["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+            json!("linearized");
+        let (got, n_lin) = calls(lin);
+        let (conv_y, n_conv) = calls(conv);
+        let mut want = y0.clone();
+        for _ in 0..steps {
+            want = hand_step(&SL, &want, dt, ns, Some(0.55), frozen);
+        }
+        let (e, ec) = (max_rel(&got, &want), max_rel(&got, &conv_y));
+        eprintln!("frozen {frozen}: linearized against hand {e:e}, against converged {ec:e}; calls {n_lin} against {n_conv}");
+        assert!(e < 1e-12 && ec < 1e-10, "frozen {frozen}: {e:e} {ec:e}");
+        // Per step: the slow operator 3 times, then (1 + ns/2 + ns) substeps
+        // each with one forward call and one θ-step call.
+        let substeps = (1 + ns / 2 + ns) as u64;
+        assert_eq!(n_lin, steps as u64 * (3 + 2 * substeps), "frozen {frozen}");
+        assert!(n_conv > n_lin);
+        // jacobian "stage": the slice's Jacobian is constant, so reusing the
+        // stage's first factorization changes nothing but the work.
+        let mut stage = node(ns, "implicit", 0.1, frozen);
+        stage["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+            json!("linearized");
+        stage["split_explicit"]["fast_alg"]["forward_backward"]["jacobian"] = json!("stage");
+        let (st, n_st, j_st) = counted(stage);
+        let es = max_rel(&st, &want);
+        eprintln!("frozen {frozen}: stage Jacobian against hand {es:e}");
+        assert!(
+            es < 1e-12 && n_st == n_lin,
+            "frozen {frozen}: {es:e} {n_st}"
+        );
+        // The work it saves: acoustic_v's Jacobian is formed (and the
+        // θ-step's matrix factored) once per θ-step with "substep", once
+        // per stage with "stage". A path that factored at every substep
+        // would fail here though its result and call count would not move.
+        let lin = {
+            let mut v = node(ns, "implicit", 0.1, frozen);
+            v["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] =
+                json!("linearized");
+            v
+        };
+        let (_, _, j_lin) = counted(lin);
+        eprintln!("frozen {frozen}: Jacobians {j_lin} per substep, {j_st} per stage");
+        assert_eq!(j_lin, steps * substeps as usize, "frozen {frozen}");
+        assert_eq!(j_st, steps * 3, "frozen {frozen}");
+    }
+    // jacobian "stage" needs the linearized step.
+    let mut bad = node(ns, "implicit", 0.1, false);
+    bad["split_explicit"]["fast_alg"]["forward_backward"]["jacobian"] = json!("stage");
+    let refused = |bad: serde_json::Value| {
+        RunConfig::from_value(&json!({
+            "esm_integrator": "0.1.0", "model": "toy:acoustic_slice",
+            "schedule": bad, "step": {"dt": dt}
+        }))
+        .and_then(|c| c.schedule_node().map(|_| ()))
+        .is_err()
+    };
+    assert!(refused(bad));
+    // The option belongs to the implicit vertical.
+    let mut bad = node(ns, "explicit", 0.1, false);
+    bad["split_explicit"]["fast_alg"]["forward_backward"]["implicit_solve"] = json!("linearized");
+    assert!(refused(bad));
 }
 
 #[test]
@@ -841,7 +1026,10 @@ fn planned_model_matches_the_hand_written_scheme() {
     assert_eq!(lp.problem.operator("fu").unwrap().reads().unwrap().len(), 3);
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = &out.outputs.last().unwrap().1;
 
     // The scheme on the scalars of one cell.
@@ -1260,7 +1448,10 @@ fn planned_hold() {
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = &out.outputs.last().unwrap().1;
 
     let th = 0.5 * (1.0 + epssm);
@@ -1437,7 +1628,10 @@ fn run_planned_lag(
     let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = out.outputs.last().unwrap().1.clone();
     (pj, names.into_iter().zip(got).collect())
 }
@@ -1901,7 +2095,10 @@ fn run_planned(input: &std::path::Path) -> (serde_json::Value, Vec<(String, f64)
     let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("load: {e}"));
     let names = lp.problem.variables.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
-    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    let out = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &out).unwrap();
     let got = out.outputs.last().unwrap().1.clone();
     (pj, names.into_iter().zip(got).collect())
 }

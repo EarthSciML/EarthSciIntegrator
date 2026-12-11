@@ -1,5 +1,5 @@
 //! A located switch whose map jumps the state (spec/methods.md §18.6,
-//! D215) on toy_regime_jump (spec/toy-problems.md §1.19): where `poor`
+//! D215) on toy_regime_jump (spec/toy-problems.md §1.20): where `poor`
 //! switches, the map after the leaf sets `z` to 0, and in the trial's held
 //! regime with `z` at 0 the state moves back across the switch. A trial or
 //! location iterate whose midpoint lies past the switch so ends in the
@@ -28,7 +28,7 @@ fn model() -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-/// spec/toy-problems.md §1.19's run config, with the subcycle's `limits`
+/// spec/toy-problems.md §1.20's run config, with the subcycle's `limits`
 /// and `reltol`.
 fn config(max: f64, reltol: f64) -> Value {
     json!({

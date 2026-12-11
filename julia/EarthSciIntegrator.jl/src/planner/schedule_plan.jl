@@ -181,22 +181,72 @@ function imex_refs(n::SNode)
     return refs
 end
 
-"""The bound parameters of a leaf: its own `bind_dt` and its operators'."""
+"""
+    leaf_bindings(n, ops) -> Vector{Tuple{String, String, String}}
+
+A leaf's or coupled node's bindings (spec/run-config.md §4.4), each
+(parameter, kind, pointer of the `bind_dt` that gives it): its own `bind_dt`,
+then each operator's it advances, in node order, then each operator's its
+`frozen` list names, in written order; keys of each `bind_dt` in code-point
+order.
+"""
 function leaf_bindings(n::SNode, ops)
-    b = Tuple{String, String, String}[]       # (parameter, kind, pointer)
-    if haskey(n.spec, "bind_dt")
-        for (p, k) in n.spec["bind_dt"]
-            push!(b, (String(p), String(k), nptr(n, "bind_dt")))
+    b = Tuple{String, String, String}[]
+    function add(bd, at)
+        bd === nothing && return
+        for p in sort!(String.(collect(keys(bd))))
+            push!(b, (p, String(bd[p]), at))
         end
+        return
     end
-    for o in leaf_ops(n)
+    add(get(n.spec, "bind_dt", nothing), nptr(n, "bind_dt"))
+    for o in vcat(leaf_ops(n), first.(frozen_refs(n)))
         op = get(ops, o, nothing)
-        (op === nothing || op.bind_dt === nothing) && continue
-        for (p, k) in op.bind_dt
-            push!(b, (String(p), String(k), jptr(op.pointer, "bind_dt")))
-        end
+        op === nothing || add(op.bind_dt, jptr(op.pointer, "bind_dt"))
     end
     return b
+end
+
+"""
+    check_rule_24(ctx, nodes)
+
+Rule 24 (spec/run-config.md §4.4), nodes in tree order: an operator with a
+`bind_dt` that a `solve` node solves, or that a `split_explicit` node names in
+`slow`, `fast`, `frozen` or `frozen_first` (`unsupported_operator_bind_dt`, at
+the operator's `bind_dt`); then a parameter that a leaf's or coupled node's
+bindings give two kinds (`bind_dt_conflict`, at the later binding's key).
+"""
+function check_rule_24(ctx, nodes)
+    binds(o) = (op = get(ctx.ops, o, nothing); op !== nothing && op.bind_dt !== nothing && !isempty(op.bind_dt))
+    for n in nodes
+        named = if n.kind == "solve"
+            _as_list(n.spec["solve"])
+        elseif is_split(n)
+            vcat(first.(split_refs(n, "slow")), first.(split_refs(n, "fast")), first.(frozen_refs(n)))
+        else
+            String[]
+        end
+        for o in named
+            binds(o) && refuse(
+                "unsupported_operator_bind_dt", jptr(ctx.ops[o].pointer, "bind_dt"),
+                "operator $o has a bind_dt, and node $(n.id) runs it where no step size is specified for it"
+            )
+        end
+        is_leaflike(n) || continue
+        seen = Dict{String, Tuple{String, String}}()
+        for (p, k, at) in leaf_bindings(n, ctx.ops)
+            if haskey(seen, p)
+                k0, at0 = seen[p]
+                k0 == k || refuse(
+                    "bind_dt_conflict", jptr(at, p),
+                    "node $(n.id) binds $p to \"$k0\" ($at0) and to \"$k\" ($at); its operators share one parameter vector"
+                )
+            else
+                seen[p] = (k, at)
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -619,7 +669,8 @@ function check_schedule(ctx, root::SNode)
         end
     end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
-    # at most one leaf or coupled node (a frozen entry does not count).
+    # at most one leaf or coupled node (a frozen entry does not count); several
+    # solve nodes may re-solve an algebraic operator (D201).
     advanced = Set{String}()
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
@@ -637,10 +688,15 @@ function check_schedule(ctx, root::SNode)
             "operator $o is advanced by no node of the schedule"
         )
     end
+    # D201: an algebraic operator may be named by several solve nodes, each a
+    # re-solve, but not by a solve node and another node.
     named = Set{String}()
+    solved = Set{String}()
     for n in nodes, (o, p) in operator_refs(n)
+        n.kind == "solve" && o in solved && continue
         o in named && refuse("operator_advanced_twice", p, "operator $o is advanced twice in one invocation")
         push!(named, o)
+        n.kind == "solve" && push!(solved, o)
     end
     # Rule 19 (spec/plan.md §7.1, §5.9.2), then rule 18's checks that need no derivative.
     check_algebraic_schedule(ctx, nodes)
@@ -678,6 +734,24 @@ function check_schedule(ctx, root::SNode)
     # Rule 9: tstops on a fixed step.dt (§7.3's test).
     if !isempty(sink_cadences(m, get(ctx.config, "output", Dict()))) && !("output" in get(step, "hit", []))
         refuse("run_config_invalid", "/step/hit", "configured sink times require output in step.hit")
+    end
+    # Restart times (D198) are tstops named by `restart` in step.hit, and a
+    # restart is taken at a macro-step boundary, so under `dt` each falls on
+    # one even when the root lands on stops itself.
+    restart_every = get(get(ctx.config, "restart", Dict()), "every", nothing)
+    if restart_every !== nothing && !("restart" in get(step, "hit", []))
+        refuse("run_config_invalid", "/step/hit", "restart times require restart in step.hit")
+    end
+    if haskey(step, "dt") && restart_every !== nothing
+        dt = plan_duration(m, step["dt"], "/step/dt")
+        d = plan_duration(m, restart_every, "/restart/every")
+        t0, tf = ctx.time
+        for τ in output_times(d, t0, tf)
+            on_fixed_step(t0, tf, dt, τ) || refuse(
+                "tstop_off_fixed_step", "/restart/every",
+                "restart time $τ s is off the fixed step $dt s"
+            )
+        end
     end
     if haskey(step, "dt")
         dt = plan_duration(m, step["dt"], "/step/dt")
@@ -763,6 +837,7 @@ function check_schedule(ctx, root::SNode)
         end
     end
     check_rule_19(ctx, nodes)
+    check_rule_24(ctx, nodes)
     check_increments(ctx, root)
     # Rule 23 (D196), right after rule 21.
     check_groups(ctx, nodes)
@@ -1218,8 +1293,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
-    # D166: a BackwardEuler leaf solved as one linearly implicit step says so.
-    alg == "BackwardEuler" && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
+    # D166, D199: a BackwardEuler or Theta leaf solved as one linearly implicit step says so.
+    alg in ("BackwardEuler", "Theta") && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[
@@ -1227,7 +1302,9 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 for (i, f) in enumerate(spec["frozen"])
         ]
     end
-    haskey(spec, "bind_dt") && (out["bind_dt"] = Dict{String, Any}(String(k) => v for (k, v) in spec["bind_dt"]))
+    # Its own bindings and its operators' (spec/run-config.md §4.4).
+    bindings = leaf_bindings(n, ctx.ops)
+    isempty(bindings) || (out["bind_dt"] = Dict{String, Any}(p => k for (p, k, _) in bindings))
     if dae
         algs = node_algebraic_ops(ctx, n)
         meth = get(spec, "initialize", DEFAULT_INITIALIZE)
@@ -1531,7 +1608,12 @@ function resolve_split(ctx, n::SNode)
         haskey(body, part) && (out[part] = first.(split_refs(n, part)))
     end
     fb = split_fast_algorithm(body)
-    out["fast_alg"] = Dict("forward_backward" => Dict("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1)))
+    fbr = Dict{String, Any}("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1))
+    # D199: written only when given, so no existing golden changes.
+    for k in ("implicit_solve", "jacobian")
+        haskey(fb, k) && (fbr[k] = fb[k])
+    end
+    out["fast_alg"] = Dict("forward_backward" => fbr)
     if haskey(body, "frozen")
         out["frozen"] = Any[
             f isa AbstractString ? f : _frozen_entry(ctx.model, f, nptr(n, "split_explicit", "frozen", i - 1))
