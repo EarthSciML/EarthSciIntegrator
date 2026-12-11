@@ -994,7 +994,15 @@ pub fn row_scale<T: Scalar>(r: RowRange) -> T {
     };
     let (emax, emin) = (exponent(r.max), exponent(r.min));
     let s = (-emax).max(lo - emin).min(hi - emax).clamp(lo, hi);
-    T::from_f64(2f64.powi(s))
+    T::from_f64(pow2(s))
+}
+
+/// `2^s` for `−1022 ≤ s ≤ 1023`, built from its bits: exact, as `powi` is
+/// for a normal power of two, without its loop.
+#[inline]
+fn pow2(s: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&s));
+    f64::from_bits(((s + 1023) as u64) << 52)
 }
 
 fn lu_multiple<T: Scalar>(entry: T, pivot: T, inverse: T) -> T {
@@ -1330,6 +1338,15 @@ pub struct BlockLu<T> {
     /// pivot's reciprocal.
     amax: Vec<f64>,
     inv: Vec<T>,
+    /// Scratch per lane for row equilibration: the row's largest and
+    /// smallest nonzero magnitudes.
+    row_max: Vec<f64>,
+    row_min: Vec<f64>,
+    /// The reduction's slots grouped by row (CSR: row `i`'s slots are
+    /// `row_slots[row_start[i]..row_start[i + 1]]`), built once per
+    /// reduction for [`equilibrate`](Self::equilibrate).
+    row_start: Vec<usize>,
+    row_slots: Vec<usize>,
     ok: bool,
 }
 
@@ -1354,6 +1371,10 @@ impl<T: Scalar> BlockLu<T> {
             original_implicit_zero: None,
             amax: vec![0.0; ncells],
             inv: vec![T::zero(); ncells],
+            row_max: Vec::new(),
+            row_min: Vec::new(),
+            row_start: Vec::new(),
+            row_slots: Vec::new(),
             ok: false,
         }
     }
@@ -1366,6 +1387,24 @@ impl<T: Scalar> BlockLu<T> {
         self.weak_matrix.clear();
         self.original.clear();
         self.ok = false;
+        // The slots of each row, for equilibration.
+        let n = self.n;
+        let mut count = vec![0usize; n + 1];
+        for &k in reduction.positions() {
+            count[k / n + 1] += 1;
+        }
+        for i in 0..n {
+            count[i + 1] += count[i];
+        }
+        let mut next = count.clone();
+        let mut slots = vec![0usize; reduction.positions().len()];
+        for (slot, &k) in reduction.positions().iter().enumerate() {
+            let i = k / n;
+            slots[next[i]] = slot;
+            next[i] += 1;
+        }
+        self.row_start = count;
+        self.row_slots = slots;
         self.reduction = Some(reduction);
     }
 
@@ -1413,29 +1452,58 @@ impl<T: Scalar> BlockLu<T> {
     }
 
     /// Row equilibration (D194) of the matrix in the workspace: dense
-    /// (`positions` `None`), or compact in the slots of a reduction's
-    /// `positions` (slot `s` holds flat position `positions[s] = i·n + j`).
+    /// (`positions` `None`), or compact in the slots of the reduction
+    /// (slot `s` holds flat position `positions[s] = i·n + j`).
+    ///
+    /// One pass over the matrix, row by row: each row's range over its
+    /// entries, per lane, then its scale and the scaling of the row while
+    /// it is still in cache. A row's range does not depend on the order its
+    /// entries are taken in, so the scales are those of a column-ordered
+    /// pass.
     fn equilibrate(&mut self, positions: Option<&[usize]>) {
         let (nc, n) = (self.ncells, self.n);
-        let mut amax = vec![RowRange::default(); nc * n];
-        let each = |f: &mut dyn FnMut(usize, usize)| match positions {
-            Some(p) => p.iter().enumerate().for_each(|(slot, &k)| f(slot, k / n)),
-            None => (0..n * n).for_each(|k| f(k, k / n)),
-        };
-        each(&mut |slot, i| {
-            for c in 0..nc {
-                amax[i * nc + c].add(self.lu[slot * nc + c]);
+        self.row_max.resize(nc, 0.0);
+        self.row_min.resize(nc, 0.0);
+        let compact = positions.is_some();
+        debug_assert!(!compact || self.row_start.len() == n + 1);
+        for i in 0..n {
+            let slots: &[usize] = if compact {
+                &self.row_slots[self.row_start[i]..self.row_start[i + 1]]
+            } else {
+                &[]
+            };
+            let nslots = if compact { slots.len() } else { n };
+            let slot_at = |q: usize| if compact { slots[q] } else { i * n + q };
+            let (mx, mn) = (&mut self.row_max, &mut self.row_min);
+            mx.fill(0.0);
+            mn.fill(f64::INFINITY);
+            for q in 0..nslots {
+                let base = slot_at(q) * nc;
+                let row = &self.lu[base..base + nc];
+                for ((m, l), v) in mx.iter_mut().zip(mn.iter_mut()).zip(row) {
+                    let a = v.to_f64().abs();
+                    if a > *m {
+                        *m = a;
+                    }
+                    if a > 0.0 && a < *l {
+                        *l = a;
+                    }
+                }
             }
-        });
-        for (r, &x) in self.rs.iter_mut().zip(&amax) {
-            *r = row_scale(x);
+            let rs = &mut self.rs[i * nc..(i + 1) * nc];
+            for ((r, &max), &min) in rs.iter_mut().zip(mx.iter()).zip(mn.iter()) {
+                *r = row_scale(RowRange { max, min });
+            }
+            if rs.iter().all(|&r| r == T::from_f64(1.0)) {
+                continue;
+            }
+            for q in 0..nslots {
+                let base = slot_at(q) * nc;
+                for (v, &r) in self.lu[base..base + nc].iter_mut().zip(rs.iter()) {
+                    *v *= r;
+                }
+            }
         }
-        let (lu, rs) = (&mut self.lu, &self.rs);
-        each(&mut |slot, i| {
-            for c in 0..nc {
-                lu[slot * nc + c] *= rs[i * nc + c];
-            }
-        });
     }
 
     fn factor_reduced_matrix(&mut self, a: &SparseBlockMatrix<T>) -> bool {
