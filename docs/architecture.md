@@ -574,6 +574,7 @@ Julia additionally has AD on the RHS as a fallback for primitives, through Diffe
 - **Restart:**
   - State, controller state (dt, PI history), `solve` warm starts (SSA velocity), forcing epoch and tape position.
   - Restart is bitwise for the same decomposition (D10). It comes from the integrator's own restart store; EarthSciAST's checkpoint sink promises only tolerance-consistent continuation because it holds no integrator internals.
+  - D198: `restart.every` writes a restart file (a checkpoint, the step counts and the output streams' record counts; spec/tape.md §6) at each restart time, which is a tstop; `restart.from: "latest"` resumes from the newest one and reopens the Zarr streams there, so one job script, resubmitted under a wall-clock limit, finishes a long run bit for bit. Rust runtime only so far; the Julia planner writes the plan's `restart` and the Julia runtime refuses it.
   - Rust's writer handles f64 only today; f32 state (M7) needs U12's types.
 
 ## 12. Spec, conformance and repository layout

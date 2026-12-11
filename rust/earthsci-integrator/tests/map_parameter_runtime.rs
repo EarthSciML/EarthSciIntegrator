@@ -27,6 +27,7 @@ fn lagged_parameter_follows_the_map() {
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let p0 = spec.problem.p.clone();
     let run = spec.forward_with_history(&spec.u0(), &p0).unwrap();
+    earthsci_integrator::conformance::check_resume(&spec, &run).unwrap();
     let got = run.outputs.last().unwrap().1[dofs["Box.u"][0]];
     let ik = spec
         .problem

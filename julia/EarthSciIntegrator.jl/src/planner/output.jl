@@ -106,3 +106,39 @@ function resolve_plan_output(ctx)
     end
     return planned
 end
+
+"""
+    resolve_plan_restart(ctx) -> Union{Nothing, Dict}
+
+The run config's `restart` resolved for the plan (spec/plan.md §7.3, D198):
+`path` and a `from` file against the run config's directory, `times` the
+multiples of `every` from model time zero in `(t₀, t_f]` as output times
+are taken, `t_f` alone without `every`; `from: "latest"` as written. Rule 9
+has checked the times. A restart with `adjoint` is refused.
+"""
+function resolve_plan_restart(ctx)
+    r = get(ctx.config, "restart", nothing)
+    r === nothing && return nothing
+    invalid(at, msg) = refuse("run_config_invalid", at, msg)
+    haskey(ctx.config, "adjoint") &&
+        invalid("/restart", "restart resumes a forward run; an adjoint run keeps its own checkpoints")
+    function local_path(at, p)
+        (occursin("://", p) || occursin('\0', p)) && invalid(at, "expected a local filesystem path")
+        return output_path(joinpath(dirname(ctx.inputs.config_path), p))
+    end
+    out = Dict{String, Any}("path" => local_path("/restart/path", r["path"]))
+    t0, tf = ctx.time
+    if haskey(r, "every")
+        d = plan_duration(ctx.model, r["every"], "/restart/every")
+        times = output_times(d, t0, tf)
+        any(i -> lands_near(times[i], times[i + 1]), 1:(length(times) - 1)) &&
+            invalid("/restart/every", "successive restart times fall within the same landing tolerance")
+        out["times"] = times
+    else
+        out["times"] = [tf]
+    end
+    if haskey(r, "from")
+        out["from"] = r["from"] == "latest" ? "latest" : local_path("/restart/from", r["from"])
+    end
+    return out
+end
