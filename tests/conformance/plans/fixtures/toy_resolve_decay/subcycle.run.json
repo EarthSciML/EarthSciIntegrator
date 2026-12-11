@@ -1,0 +1,86 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/resolve_decay.esm",
+  "description": "An algebraic operator solved at the macro step's start, at each of a subcycle's substeps and at its end (D201).",
+  "operators": {
+    "alg": {
+      "select": {
+        "terms": [
+          "Box.residual[1]"
+        ]
+      }
+    },
+    "decay": {
+      "select": {
+        "terms": [
+          "Box"
+        ]
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "z_start",
+        "solve": "alg",
+        "unknowns": [
+          "Box.z"
+        ],
+        "method": {
+          "newton": {},
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 50
+        }
+      },
+      {
+        "id": "substeps",
+        "subcycle": {
+          "sequence": [
+            {
+              "id": "z_sub",
+              "solve": "alg",
+              "unknowns": [
+                "Box.z"
+              ],
+              "method": {
+                "newton": {},
+                "converged": {
+                  "residual": 1e-12
+                },
+                "maxiter": 50
+              }
+            },
+            {
+              "leaf": "decay",
+              "alg": "ForwardEuler",
+              "dt": "step",
+              "control": {
+                "dt_scope": "global"
+              }
+            }
+          ]
+        },
+        "n": 2
+      },
+      {
+        "id": "z_end",
+        "solve": "alg",
+        "unknowns": [
+          "Box.z"
+        ],
+        "method": {
+          "newton": {},
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 50
+        }
+      }
+    ]
+  }
+}
