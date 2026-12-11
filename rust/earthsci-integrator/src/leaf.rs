@@ -843,6 +843,7 @@ impl<T: Scalar> LeafSpec<T> {
             record_stages: false,
             tight_newton: false,
             macro_step: 0,
+            reuse_factor: None,
         };
         let mut buf = p.to_vec();
         let params = self.params(p, &mut buf, h, &call).to_vec();

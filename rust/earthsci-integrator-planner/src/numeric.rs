@@ -753,6 +753,12 @@ impl Program {
         &self.prog
     }
 
+    /// Each canonical state's block: (canonical start, program offset,
+    /// length), in the DOF order's state order.
+    pub fn state_map(&self) -> &[(usize, usize, usize)] {
+        &self.map
+    }
+
     /// The parameters at their defaults, in the program's order.
     pub fn default_parameters(&self) -> &[f64] {
         &self.p
