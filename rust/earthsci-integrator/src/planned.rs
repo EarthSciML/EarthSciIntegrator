@@ -20,7 +20,7 @@
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
-    PlanForcing, StartScope, StepScope,
+    PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
@@ -2088,14 +2088,17 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
         if let (Some(h), Some(holds)) = (&self.held, StepScope::holds()) {
-            let current = match h.sample(u, p, t) {
+            let id = Arc::as_ptr(h) as usize;
+            // D209: inside a step-doubling trial, the entries its
+            // subcycle's hold names keep the trial's first values.
+            let current = match TrialHoldScope::take(id, &h.names, || h.sample(u, p, t)) {
                 Ok(values) => Some(values.into()),
                 Err(e) => {
                     self.record("held-values", e);
                     None
                 }
             };
-            holds.set(Arc::as_ptr(h) as usize, current);
+            holds.set(id, current);
         }
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {

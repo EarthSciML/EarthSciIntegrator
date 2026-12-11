@@ -147,6 +147,16 @@ An algebraic operator solved at several `solve` nodes (spec/run-config.md §4.10
 - Case `subcycle`: `sequence[solve z (id z_start), subcycle n 2 (id substeps) over sequence[solve z (id z_sub), leaf x], solve z (id z_end)]`. Each substep of $h = 0.25$ solves $z = x/2$ and takes $x \leftarrow 0.875 x$, so $x(1) = 0.875^4 = 0.586181640625$ and $z(1) = 0.2930908203125$. The tape holds four solve records per macro step, one per node invocation, in schedule order.
 - Refusals (rule 20, D201): a re-solve of `phase_joint`'s operator that lists other unknowns (`solve-nodes-unknowns-differ`) and a re-solve of `picard_roots`'s operator by `newton` after a `picard` solve that freezes `Picard.nu` (`solve-nodes-frozen-differ`) are `solve_nodes_inconsistent`; `robertson_dae`'s conservation operator in a `coupled` node and then a `solve` node (`operator-coupled-and-solved`) is `operator_advanced_twice` (rule 5).
 
+### 1.18 `regime_switch` (D209–D211)
+
+A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held over each step-doubling trial (spec/run-config.md §4.8, spec/methods.md §18.3). Fixture `toy_regime_switch`.
+
+- Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$ with the observed regime $\mathrm{on} = 1$ where $x > x_c$, else 0 ($s = 1$, $r = 3$, $x_c = 1$), so $x$ rises at 1 until it crosses $x_c$ (at $t = 1$ and $t = 0.5$), then at 4, and $x(2) = (5, 7)$; $y$, $y(0) = 1$, $y' = -k y$, $k = (2, 50)$. The observed $x_r = x / x_c$ is read by no operator. On $[0, 2]$ with `step.dt` 1.
+- Schedule: `subcycle` (id `trials`) over the ROS2 leaf over $x$ and $y$ (`dt` `step`), `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"`, `tolerance` `{"reltol": 1e-4, "abstol": 1e-8}`.
+- Case `hold`: `tolerance.hold` `["Box.on"]`. Each trial holds the regime at its first sample, so the substep and both halves of a trial that crosses $x_c$ use one regime: a trial is not rejected for the jump between the regimes, and the cell takes fewer substeps than case `nohold`, $x(2)$ within one substep's change of slope ($0.5 \times 3$) of the exact value; $y$ is the same as without the hold. With BackwardEuler for ROS2 at reltol $10^{-6}$, the order-1 child takes over four times the substeps (D210). With `limits` `[{"max": 1}]`, the first pair of the stiff cell is estimated from $f$ (D211).
+- Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
+- Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`), or `Box.on` in a subcycle over a leaf of `Box.y` alone when only another subcycle's leaf reads it (`subcycle-hold-read-elsewhere`), is `subcycle_hold_invalid` at the entry.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

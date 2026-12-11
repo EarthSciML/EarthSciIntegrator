@@ -363,6 +363,18 @@
     "code": "name_unresolved",
     "at": "/schedule/sequence/0/group/0"
   },
+  "subcycle-hold-not-observed": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/1"
+  },
+  "subcycle-hold-read-elsewhere": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/0"
+  },
+  "subcycle-hold-unread": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/1"
+  },
   "subcycle-tolerance-no-leaf": {
     "code": "subcycle_group_invalid",
     "at": "/schedule/sequence/0/tolerance"

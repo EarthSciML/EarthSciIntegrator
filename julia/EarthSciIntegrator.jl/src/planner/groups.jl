@@ -148,6 +148,8 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
         out["tolerance"] = Dict{String, Any}(
             "reltol" => get(tol, "reltol", 1.0e-3), "abstol" => get(tol, "abstol", 1.0e-6)
         )
+        # D209: its trial-held observeds, as given.
+        haskey(tol, "hold") && (out["tolerance"]["hold"] = tol["hold"])
     end
     return out
 end

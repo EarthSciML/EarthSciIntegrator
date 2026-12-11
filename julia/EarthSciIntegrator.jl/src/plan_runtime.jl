@@ -499,8 +499,44 @@ function hold!(op::PlannedOperator, u, p, t)
     h = op.held
     h === nothing && return nothing
     values = task_local_storage(:esi_held_inputs)
-    values[h] = held_values(h, u, p, t)
+    values[h] = trial_held(() -> held_values(h, u, p, t), h)
     return nothing
+end
+
+"""
+A step-doubling trial's held observeds (spec/methods.md §18.3, D209): the
+names `tolerance.hold` gives, and per held-input set the values it took at
+its first sample in the trial.
+"""
+struct TrialHolds
+    names::Set{String}
+    values::IdDict{HeldInputs, Vector{Vector{Float64}}}
+end
+
+"""Run `f` as one step-doubling trial holding the observeds `names` (D209)."""
+with_trial_holds(f, names) = isempty(names) ? f() :
+    task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}()))
+
+"""
+The held values of `h` at a step's start: `sample()` outside a trial; inside
+one (D209), each held observed the trial names keeps its value at the
+trial's first sample of `h`, and the others are sampled afresh.
+"""
+function trial_held(sample, h::HeldInputs)
+    tr = get(task_local_storage(), :esi_trial_holds, nothing)
+    tr === nothing && return sample()
+    kept = get(tr.values, h, nothing)
+    if kept === nothing
+        v = sample()
+        tr.values[h] = [copy(x) for x in v]
+        return v
+    end
+    all(in(tr.names), h.names) && return [copy(x) for x in kept]
+    v = sample()
+    for (i, o) in enumerate(h.names)
+        o in tr.names && (v[i] = copy(kept[i]))
+    end
+    return v
 end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)

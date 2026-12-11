@@ -368,6 +368,11 @@
                   "additionalProperties": {"$ref": "#/$defs/positiveNumber"}
                 }
               ]
+            },
+            "hold": {
+              "description": "Observeds held over each step-doubling trial: every leaf of the child that reads one holds it, as a freeze entry, at its value at the start of the leaf's first step in the trial, through the whole substep and both halves (spec/run-config.md §4.8, spec/methods.md §18.3, D209).",
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"$ref": "#/$defs/qualifiedName"}
             }
           }
         }

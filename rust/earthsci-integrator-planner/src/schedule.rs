@@ -2382,6 +2382,11 @@ pub fn write(
             if let Some(b) = resolved_bindings(n, ops) {
                 out.insert("bind_dt".into(), b);
             }
+            // D189, D210: its `freeze`, as given; a grouped subcycle's
+            // controller reads it to find a lagged child.
+            if let Some(f) = given("freeze") {
+                out.insert("freeze".into(), f.clone());
+            }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
             }
@@ -2443,13 +2448,15 @@ pub fn write(
                 );
             }
             if let Some(tol) = n.value.get("tolerance") {
-                out.insert(
-                    "tolerance".into(),
-                    json!({
-                        "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
-                        "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
-                    }),
-                );
+                let mut t = json!({
+                    "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
+                    "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
+                });
+                // D209: its trial-held observeds, as given.
+                if let Some(h) = tol.get("hold") {
+                    t["hold"] = h.clone();
+                }
+                out.insert("tolerance".into(), t);
             }
         }
         Kind::Every(child) => {
