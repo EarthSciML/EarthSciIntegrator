@@ -261,6 +261,19 @@ end
         delete!(first_body, "implicit_after")
         delete!(first_body, "hold")
         first_body["frozen_first"] = "damp"
+        # A frozen_first operator's own bind_dt has no specified step: refused
+        # (unsupported_operator_bind_dt, spec/run-config.md §4.4).
+        write(input, JSON.json(first))
+        err = try
+            plan(input)
+            nothing
+        catch e
+            e
+        end
+        @test err isa EarthSciIntegrator.PlannerRefusal
+        @test err.code == "unsupported_operator_bind_dt"
+        @test err.at == "/operators/damp/bind_dt"
+        delete!(first["operators"]["damp"], "bind_dt")
         for (vertical, θ) in (("implicit", 0.6), ("explicit", 0.0))
             first_body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => vertical, "epssm" => 0.2))
             write(input, JSON.json(first))

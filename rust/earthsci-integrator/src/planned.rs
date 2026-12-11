@@ -4,7 +4,9 @@
 //! each operator's two derived documents. Every operator the schedule names
 //! is built from its entry `operators.<name>` and its documents, whose right
 //! -hand sides are EarthSciAST's public reentrant program
-//! (`rhs_program(esm_problem(path, tspan))`, native compiler, §8.1). The
+//! (`rhs_program_compiled(esm_problem(path, tspan), compiler)`, §8.1): a
+//! native problem whose program the run's compiler builds, `native` unless
+//! [`DataOptions::compiler`] says `xla`. The
 //! result is a [`ToyProblem`] (the runtime's problem type: operators,
 //! parameters, initial state, layout) plus the run config the schedule
 //! interpreter runs, made from the plan's resolved schedule and step.
@@ -27,8 +29,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    esm_problem, rhs_program, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
-    SlotKind,
+    esm_problem, rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions,
+    RhsProgram, SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
@@ -47,8 +49,9 @@ use std::sync::{Arc, Mutex};
 /// (spec/plan.md §6.2).
 const JACOBIAN_MODEL: &str = earthsci_integrator_planner::derived::JACOBIAN_MODEL;
 
-/// Build an EarthSciAST native program (§8.1). Shaped step inputs use the
-/// program's runtime array parameter slots. `base_path` anchors the
+/// Build an EarthSciAST program (§8.1): the document as a native problem,
+/// whose program `compiler` compiles (`native`, or `xla`). Shaped step inputs
+/// use the program's runtime array parameter slots. `base_path` anchors the
 /// document's relative references, as the directory of the file it was read
 /// from.
 fn build_input(
@@ -56,6 +59,7 @@ fn build_input(
     tspan: (f64, f64),
     runtime_array_parameters: bool,
     base_path: Option<std::path::PathBuf>,
+    compiler: Compiler,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
     let prob = esm_problem(
         input,
@@ -68,7 +72,8 @@ fn build_input(
         },
     )
     .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
-    let prog = rhs_program(&prob).map_err(|e| format!("EarthSciAST rhs_program: {e}"))?;
+    let prog = rhs_program_compiled(&prob, compiler)
+        .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", compiler.as_str()))?;
     Ok((prob, prog))
 }
 
@@ -133,13 +138,16 @@ impl PlanFiles<'_> {
 struct PlanDocs<'a> {
     src: PlanFiles<'a>,
     parsed: RefCell<HashMap<String, Arc<Value>>>,
+    /// The compiler of every program built from the plan's documents.
+    compiler: Compiler,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>) -> Self {
+    fn new(src: PlanFiles<'a>, compiler: Compiler) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
+            compiler,
         }
     }
 
@@ -188,15 +196,19 @@ impl<'a> PlanDocs<'a> {
         let kept = self.parsed.borrow().get(rel).cloned();
         match (kept, self.src) {
             (Some(doc), _) => self.build_json(&doc, rel, tspan),
-            (None, PlanFiles::Dir(dir, arrays)) => {
-                build_input(ProblemInput::Path(&dir.join(rel)), tspan, arrays, None)
-            }
+            (None, PlanFiles::Dir(dir, arrays)) => build_input(
+                ProblemInput::Path(&dir.join(rel)),
+                tspan,
+                arrays,
+                None,
+                self.compiler,
+            ),
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
     }
 
     /// In a split Jacobian, a shaped held state is a read-only input between
-    /// samples. Give the native compiler those inputs as runtime slots so
+    /// samples. Give the compiler those inputs as runtime slots so
     /// their expressions can be evaluated once per forcing epoch.
     fn build_split_jacobian(
         &self,
@@ -213,6 +225,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             true,
             self.src.base_path(rel),
+            self.compiler,
         ) {
             if held.iter().all(|name| {
                 prog.forcing_slots()
@@ -261,6 +274,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             self.src.array_inputs(),
             self.src.base_path(rel),
+            self.compiler,
         )
     }
 }
@@ -490,6 +504,64 @@ pub(crate) struct Document {
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
+    /// `<operator>/<kind>`, for the opt-in evaluation profile (`ESI_PROFILE`).
+    pub(crate) label: String,
+}
+
+/// Opt-in wall-clock profile of document evaluations, by label: set
+/// `ESI_PROFILE=1` and the totals are printed to stderr at exit.
+mod eval_profile {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    type Table = Mutex<BTreeMap<String, (u64, f64)>>;
+
+    fn table() -> Option<&'static Table> {
+        static T: OnceLock<Option<Table>> = OnceLock::new();
+        T.get_or_init(|| {
+            std::env::var_os("ESI_PROFILE").map(|_| {
+                extern "C" fn dump() {
+                    if let Some(t) = table() {
+                        let t = t.lock().unwrap();
+                        let total: f64 = t.values().map(|v| v.1).sum();
+                        eprintln!("ESI_PROFILE: {total:.3} s in document evaluations");
+                        let mut rows: Vec<_> = t.iter().collect();
+                        rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+                        for (k, (n, secs)) in rows {
+                            eprintln!(
+                                "  {k:40} {n:8} calls {secs:10.3} s {:9.3} ms/call",
+                                1e3 * secs / *n as f64
+                            );
+                        }
+                    }
+                }
+                extern "C" {
+                    fn atexit(f: extern "C" fn()) -> i32;
+                }
+                unsafe { atexit(dump) };
+                Mutex::new(BTreeMap::new())
+            })
+        })
+        .as_ref()
+    }
+
+    /// Whether `ESI_PROFILE` is set.
+    pub(super) fn enabled() -> bool {
+        table().is_some()
+    }
+
+    pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
+        let Some(t) = table() else { return f() };
+        let start = Instant::now();
+        let r = f();
+        let dt = start.elapsed().as_secs_f64();
+        let mut t = t.lock().unwrap();
+        let e = t.entry(label.to_string()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += dt;
+        r
+    }
 }
 
 /// A [`CellScope`]'s sets and its cells' 1-based indices on them (`[D, n]`,
@@ -845,6 +917,33 @@ impl HeldState {
     }
 }
 
+/// `u` as `f64` values when `T` is `f64`.
+fn as_f64s<T: Scalar>(u: &[T]) -> Option<&[f64]> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`.
+        Some(unsafe { std::slice::from_raw_parts(u.as_ptr().cast::<f64>(), u.len()) })
+    } else {
+        None
+    }
+}
+
+/// [`Program::eval_with_extra`] at the canonical state `u`, copying whole
+/// blocks when `u` holds `f64` values.
+fn eval_state<T: Scalar, R>(
+    prog: &Program,
+    u: &[T],
+    p: impl Fn(usize) -> f64,
+    t: f64,
+    fs: &ForcingSet,
+    extra: &[(usize, &[f64])],
+    g: impl FnOnce(&[f64]) -> R,
+) -> Result<R, String> {
+    match as_f64s(u) {
+        Some(u) => prog.eval_slice_with_extra(u, p, t, fs, extra, g),
+        None => prog.eval_with_extra(|j| u[j].to_f64(), p, t, fs, extra, g),
+    }
+}
+
 impl Document {
     fn new(
         prog: RhsProgram,
@@ -891,6 +990,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            label: String::new(),
         })
     }
 
@@ -965,13 +1065,34 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let fs = self.prog.forcing_set(self.timeline.at(t))?;
-        self.prog
-            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, extra, g)
+        eval_profile::time(&self.label, || {
+            let fs = self.prog.forcing_set(self.timeline.at(t))?;
+            eval_state(&self.prog, u, pv, t, &fs, extra, g)
+        })
     }
 
     /// [`Document::eval`] with the option to read the whole output in a scope.
     fn eval_with_scope<T: Scalar, R>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        at_cells: bool,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        if !eval_profile::enabled() {
+            return self.eval_with_scope_inner(u, p, t, at_cells, g);
+        }
+        // The label is formed only when the profile is on.
+        let label = if at_cells && cell_scope().is_some() {
+            format!("{}@cells", self.label)
+        } else {
+            self.label.clone()
+        };
+        eval_profile::time(&label, || self.eval_with_scope_inner(u, p, t, at_cells, g))
+    }
+
+    fn eval_with_scope_inner<T: Scalar, R>(
         &self,
         u: &[T],
         p: &[f64],
@@ -1018,7 +1139,7 @@ impl Document {
                     if let Some((sc, cells)) = scoped() {
                         return self.eval_scoped(&sc, &cells, u, pv, t, &set, &[], g);
                     }
-                    return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &set, g);
+                    return eval_state(&self.prog, u, pv, t, &set, &[], g);
                 }
             };
             let extra: Vec<(usize, &[f64])> = offs
@@ -1029,15 +1150,13 @@ impl Document {
             if let Some((sc, cells)) = scoped() {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
             }
-            return self
-                .prog
-                .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, g);
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
             if let Some((sc, cells)) = scoped() {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
             }
-            return self.prog.eval_with_set(|j| u[j].to_f64(), pv, t, &fs, g);
+            return eval_state(&self.prog, u, pv, t, &fs, &[], g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout.
@@ -1067,8 +1186,7 @@ impl Document {
         if let Some((sc, cells)) = scoped() {
             return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
         }
-        self.prog
-            .eval_with_extra(|j| u[j].to_f64(), pv, t, &fs, &extra, remap)
+        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
     }
 
     /// This document as the shifted version of the plan document `plan`
@@ -2213,7 +2331,7 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src);
+    let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     if names.is_empty() {
@@ -2781,6 +2899,10 @@ fn load_plan_from<T: Scalar>(
                 let doc = |prog: RhsProgram, path: &str| {
                     Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
                         .map_err(|e| refuse(name, path, e))
+                        .map(|mut d| {
+                            d.label = format!("{name}/switch");
+                            d
+                        })
                 };
                 let shifts: Vec<(String, usize, usize)> = sp
                     .ks
@@ -2828,11 +2950,14 @@ fn load_plan_from<T: Scalar>(
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
         let mut rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
+        rhs.label = format!("{name}/rhs");
         let mut jacobian = match (jac_prog, jac_path) {
-            (Some(jp), Some(path)) => Some(
-                Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
-                    .map_err(|e| refuse(name, path, e))?,
-            ),
+            (Some(jp), Some(path)) => Some({
+                let mut d = Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, path, e))?;
+                d.label = format!("{name}/jac");
+                d
+            }),
             _ => None,
         };
         // §5.4.1, §6.9 (D165): the held inputs, held first at the initial
@@ -2853,8 +2978,9 @@ fn load_plan_from<T: Scalar>(
             let hprog = sample_programs
                 .remove(hp.as_str())
                 .expect("held program was built before the forcing timeline");
-            let values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
+            let mut values = Document::new(hprog, &m.dofs, &m.params, &forcing, timeline.clone())
                 .map_err(|e| refuse(name, hp, e))?;
+            values.label = format!("{name}/held");
             let mut state = HeldState::new(held_names, values, &m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, hp, e))?;
             // D177: a split_explicit fast operator's lagged observeds.
@@ -2895,10 +3021,13 @@ fn load_plan_from<T: Scalar>(
                         let prog = sample_programs
                             .remove(path.as_str())
                             .expect("sample program was built before the forcing timeline");
-                        Some(
-                            Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
-                                .map_err(|e| refuse(name, path, e))?,
-                        )
+                        Some({
+                            let mut d =
+                                Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
+                                    .map_err(|e| refuse(name, path, e))?;
+                            d.label = format!("{name}/{kind}");
+                            d
+                        })
                     } else {
                         None
                     };
@@ -2920,8 +3049,9 @@ fn load_plan_from<T: Scalar>(
                 let lprog = sample_programs
                     .remove(lp.as_str())
                     .expect("lagged program was built before the forcing timeline");
-                let ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
+                let mut ldoc = Document::new(lprog, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, lp, e))?;
+                ldoc.label = format!("{name}/lagged");
                 state = state
                     .with_lag(&lagged, &carried, ldoc)
                     .map_err(|e| refuse(name, lp, e))?;
@@ -2982,6 +3112,7 @@ fn load_plan_from<T: Scalar>(
             (Some(tp), Some(path)) => {
                 let mut d = Document::new(tp, &m.dofs, &m.params, &forcing, timeline.clone())
                     .map_err(|e| refuse(name, path, e))?;
+                d.label = format!("{name}/time");
                 if let Some(state) = &held {
                     let offs = state
                         .offsets_in(&d.prog)
@@ -3179,6 +3310,18 @@ fn load_plan_from<T: Scalar>(
             rc["adjoint"] = adjoint;
         }
         rc["output"] = plan["output"].clone();
+    }
+    // The resolved restart (spec/plan.md §7.3, D198).
+    // Its restart files carry the plan's identity, which a resumed run
+    // checks (spec/tape.md §6).
+    if !plan["restart"].is_null() {
+        rc["restart"] = plan["restart"].clone();
+        if let Some(r) = rc["restart"].as_object_mut() {
+            r.insert(
+                "plan_sha256".into(),
+                crate::restart::plan_sha256(&plan).into(),
+            );
+        }
     }
     let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {
@@ -3385,8 +3528,9 @@ impl PlannedFrozen {
             }
             _ => OperatorRegistry::default(),
         };
-        let resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
+        let mut resid = Document::new(rprog, &lf, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, rpath, e))?;
+        resid.label = format!("{name}/resid");
         let (mut fdofs, mut fslots): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
         loop {
             let x = format!(
@@ -3416,8 +3560,9 @@ impl PlannedFrozen {
                 let (_, jprog) = files
                     .build_program(jp, tspan)
                     .map_err(|e| refuse(name, jp, e))?;
-                let jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
+                let mut jac = Document::new(jprog, &lf, params, forcing, timeline.clone())
                     .map_err(|e| refuse(name, jp, e))?;
+                jac.label = format!("{name}/resid_jac");
                 let zpos: HashMap<usize, usize> = zdofs
                     .iter()
                     .enumerate()
@@ -3674,6 +3819,7 @@ impl Document {
             remap: None,
             held: None,
             at_cells: Mutex::new(Vec::new()),
+            label: format!("{}(copy)", self.label),
         })
     }
 }
@@ -4013,8 +4159,9 @@ impl PlannedProduct {
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
         let lv = program_dofs(&prog, |_| false);
-        let doc = Document::new(prog, &lv, params, forcing, timeline.clone())
+        let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
+        doc.label = format!("{name}/product");
         // An input or output variable, by its unscoped name (EarthSciASTDiff
         // declares it in the model `VjpEval`).
         let var = |v: &str| -> Result<String, Error> {
@@ -4597,9 +4744,15 @@ mod tests {
         let ids = [1, 9];
         let sites: Vec<_> = ids.into_iter().zip(sites).collect();
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
-                .unwrap()
-                .1
+            build_input(
+                ProblemInput::Json(source),
+                (0.0, 1.0),
+                false,
+                None,
+                Compiler::Native,
+            )
+            .unwrap()
+            .1
         };
         let dofs = Dofs::from_shapes([("Z.x".into(), vec![2, 2])]);
         let timeline = Arc::new(ForcingTimeline::empty(0.0));
@@ -4709,9 +4862,15 @@ mod tests {
             .collect();
         assert_eq!(sites.len(), 1);
         let raw = |source: &Value| {
-            build_input(ProblemInput::Json(source), (0.0, 1.0), false, None)
-                .unwrap()
-                .1
+            build_input(
+                ProblemInput::Json(source),
+                (0.0, 1.0),
+                false,
+                None,
+                Compiler::Native,
+            )
+            .unwrap()
+            .1
         };
         let plan = raw(&doc);
         let dofs = Dofs::from_shapes([("Z.a".into(), vec![2, 2]), ("Z.x".into(), vec![2])]);
@@ -4834,7 +4993,7 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true));
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true), Compiler::Native);
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)
