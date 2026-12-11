@@ -1395,6 +1395,46 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    /// Its right-hand side as an emission fragment bound to the model
+    /// state (slot 0) and its held values (slot 1, [`held_offsets`]), for
+    /// the whole-step XLA backend ([`crate::xla_step`]); or why it cannot be.
+    #[cfg(feature = "xla")]
+    pub(crate) fn rhs_lowering(&self) -> Result<crate::xla_step::OpLowering, String> {
+        if self.switching.is_some() {
+            return Err("switching surfaces".into());
+        }
+        let mut l = self.rhs.lowering(&self.name)?;
+        l.writes = self.rhs_writes.clone();
+        Ok(l)
+    }
+
+    /// Its Jacobian document as an emission fragment, bound as
+    /// [`Self::rhs_lowering`] binds its right-hand side, with its band
+    /// points `(output offset, row DOF, column DOF)`.
+    #[cfg(feature = "xla")]
+    pub(crate) fn jac_lowering(
+        &self,
+    ) -> Result<(crate::xla_step::OpLowering, Vec<(usize, usize, usize)>), String> {
+        if self.switching.is_some() {
+            return Err("switching surfaces".into());
+        }
+        let doc = self
+            .jacobian
+            .as_ref()
+            .ok_or("it has no Jacobian document")?;
+        Ok((doc.lowering(&self.name)?, self.points.clone()))
+    }
+
+    /// Its held inputs' documents (spec/plan.md §5.4.1, D165, D177, D178),
+    /// or `None` when it holds nothing.
+    #[cfg(feature = "xla")]
+    pub(crate) fn held_lowering(&self) -> Result<Option<crate::xla_step::HeldLowering>, String> {
+        let Some(h) = &self.held else {
+            return Ok(None);
+        };
+        Ok(Some(h.lowering(&self.name)?))
+    }
+
     fn leaf_points<'a>(
         &'a self,
         dofs: &'a [usize],
@@ -3322,6 +3362,9 @@ fn load_plan_from<T: Scalar>(
     if !plan["step"].is_null() {
         rc["step"] = plan["step"].clone();
     }
+    if !plan["backend"].is_null() {
+        rc["backend"] = plan["backend"].clone();
+    }
     if let Some(output) = output {
         if let Some(adjoint) = output.adjoint {
             rc["adjoint"] = adjoint;
@@ -3684,6 +3727,9 @@ struct PlannedMap {
 impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
     fn forcing_refresh_times(&self) -> &[f64] {
         use crate::algebraic::FrozenEval;
@@ -5130,3 +5176,286 @@ mod tests {
         });
     }
 }
+
+/// The whole-step XLA backend's view of plan documents ([`crate::xla_step`]):
+/// each document as an emission fragment with a [`StateBinding`] that
+/// places its states in three slots, the model state (slot 0), the held
+/// values of one operator (slot 1, in [`held_offsets`] order) and a zero
+/// vector (slot 2, for a map's frozen states).
+///
+/// [`StateBinding`]: earthsci_ast::simulate_array::tape::xla_emit::StateBinding
+#[cfg(feature = "xla")]
+mod xla_lowering {
+    use super::*;
+    use crate::xla_step::{HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering};
+    use earthsci_ast::simulate_array::tape::xla_emit::StateBinding;
+
+    /// Each held observed's offset in the operator's held-values vector,
+    /// which concatenates them in their order, and the vector's length.
+    pub(crate) fn held_offsets(lens: &[usize]) -> (Vec<usize>, usize) {
+        let mut at = 0usize;
+        let offs = lens
+            .iter()
+            .map(|&l| {
+                let o = at;
+                at += l;
+                o
+            })
+            .collect();
+        (offs, at)
+    }
+
+    impl Document {
+        /// This document as a fragment. Its model states are bound to slot
+        /// 0 at their canonical starts; a held document's held states to
+        /// slot 1 (as state or, for a Jacobian document built with held
+        /// arrays, as its forcing input); every other state to slot 2, a
+        /// zero vector, as the host's evaluation leaves every state it does
+        /// not pack at zero.
+        pub(super) fn lowering(&self, name: &str) -> Result<OpLowering, String> {
+            let held_at = match &self.held {
+                Some((h, HeldBinding::State(offs))) => {
+                    let (hoffs, _) = held_offsets(&h.slots.iter().map(|s| s.1).collect::<Vec<_>>());
+                    offs.iter().copied().zip(hoffs).collect()
+                }
+                _ => Vec::new(),
+            };
+            self.lowering_with(name, None, &held_at)
+        }
+
+        /// [`Self::lowering`] with `model(program block)` placing its model
+        /// states instead of its own state map (a frozen-layout document's,
+        /// whose map is over the frozen layout), and the held values bound
+        /// at `held_at`: `(program offset, offset in the held values)`.
+        pub(super) fn lowering_with(
+            &self,
+            name: &str,
+            model: Option<&dyn Fn(&earthsci_ast::StateBlock) -> Option<usize>>,
+            held_at: &[(usize, usize)],
+        ) -> Result<OpLowering, String> {
+            if self.remap.is_some() || !self.shifts.is_empty() {
+                return Err("a shifted document (switching surfaces)".into());
+            }
+            if !self.array_inputs.slots.is_empty() {
+                return Err("array parameters fed from p".into());
+            }
+            let prog = self.prog.program();
+            let frag = prog
+                .xla_fragment()
+                .ok_or("its document was not built by the xla compiler (DataOptions::compiler)")?;
+            let (held, binding_kind) = match &self.held {
+                Some((h, b)) => (Some(&**h), Some(b)),
+                None => (None, None),
+            };
+            let (hoffs, _) = held.map_or((Vec::new(), 0), |h| {
+                held_offsets(&h.slots.iter().map(|s| s.1).collect::<Vec<_>>())
+            });
+            // The forcing it loads: held arrays, placed in the program, and
+            // forcing that is constant over the run (an array parameter's
+            // value, or data with one epoch), packed here into the base of
+            // its forcing input as the host's xla program packs it.
+            let mut forcing = Vec::new();
+            let mut forcing_base = Vec::new();
+            if let Some(flen) = frag.forcing_len() {
+                forcing_base = vec![0.0f64; flen];
+                let arrays = matches!(binding_kind, Some(HeldBinding::Array(_)));
+                let slots = prog.forcing_slots();
+                let mut constant: Option<ForcingSet> = None;
+                for (f, off) in frag.forcing_layout() {
+                    let k = slots.iter().position(|s| s.name == f).ok_or_else(|| {
+                        format!("its document loads forcing ({f}) that no slot serves")
+                    })?;
+                    let shape = &slots[k].shape;
+                    // The program reads each forcing in its slot's
+                    // (column-major) order unless it is row-major and the
+                    // box has two or more non-unit axes.
+                    let ordered = frag.col_major() || shape.iter().filter(|&&n| n > 1).count() <= 1;
+                    let h = held.filter(|_| arrays);
+                    if let Some(i) = h.and_then(|h| h.names.iter().position(|n| *n == f)) {
+                        if !ordered {
+                            return Err(format!("its document loads the held array {f} row-major"));
+                        }
+                        let len = h.expect("a held document").slots[i].1;
+                        forcing.push((hoffs[i], len, off));
+                        continue;
+                    }
+                    if slots[k].kind != SlotKind::ArrayParameter
+                        && !self.timeline.refresh_times().is_empty()
+                    {
+                        return Err(format!(
+                            "its document loads forcing ({f}) that changes over the run"
+                        ));
+                    }
+                    if constant.is_none() {
+                        constant = Some(
+                            self.prog
+                                .forcing_set(self.timeline.epoch(0))
+                                .map_err(|e| format!("its forcing: {e}"))?,
+                        );
+                    }
+                    let src = constant.as_ref().expect("built above").buffer(k);
+                    if src.iter().any(|x| !x.is_finite()) {
+                        return Err(format!(
+                            "its document loads forcing ({f}) that is not finite"
+                        ));
+                    }
+                    let dst = &mut forcing_base[off..off + src.len()];
+                    if ordered {
+                        dst.copy_from_slice(src);
+                    } else {
+                        let n = shape.len();
+                        let mut idx = vec![0usize; n];
+                        for (c, &x) in src.iter().enumerate() {
+                            let mut rem = c;
+                            for d in 0..n {
+                                idx[d] = rem % shape[d];
+                                rem /= shape[d];
+                            }
+                            let r = idx.iter().zip(shape).fold(0, |a, (&i, &s)| a * s + i);
+                            dst[r] = x;
+                        }
+                    }
+                }
+            }
+            let mut binding = StateBinding::new();
+            let map = self.prog.state_map();
+            let mut zero_len = 1usize;
+            for blk in prog.state_layout() {
+                let start = match model {
+                    Some(m) => m(blk),
+                    None => map
+                        .iter()
+                        .find(|m| m.1 == blk.flat_offset)
+                        .map(|&(start, _, _)| start),
+                };
+                if let Some(start) = start {
+                    binding.bind(blk.name.clone(), 0, start);
+                    continue;
+                }
+                if let Some(&(_, ho)) = held_at.iter().find(|h| h.0 == blk.flat_offset) {
+                    binding.bind(blk.name.clone(), 1, ho);
+                    continue;
+                }
+                zero_len = zero_len.max(blk.shape.iter().product::<usize>().max(1));
+                binding.bind(blk.name.clone(), 2, 0);
+            }
+            for r in frag.reads() {
+                if binding.get(&r).is_none() {
+                    return Err(format!("it reads {r}, which is not a model state"));
+                }
+            }
+            let params = self
+                .p_index
+                .iter()
+                .map(|s| match s {
+                    ParamSource::P(k) => Ok(*k),
+                    ParamSource::Fixed(x) => Err(*x),
+                })
+                .collect();
+            Ok(OpLowering {
+                name: name.to_string(),
+                prog: self.prog.clone(),
+                binding,
+                params,
+                writes: Vec::new(),
+                forcing,
+                forcing_base,
+                zero_len,
+            })
+        }
+    }
+
+    impl HeldState {
+        pub(super) fn lowering(&self, name: &str) -> Result<HeldLowering, String> {
+            let lens: Vec<usize> = self.slots.iter().map(|s| s.1).collect();
+            let mut values = self.values.lowering(name)?;
+            values.name = format!("{name}/held");
+            let lag = match &self.lag {
+                None => None,
+                Some(l) => {
+                    // The other held observeds it reads, from the held values
+                    // (slot 1).
+                    let (hoffs, _) = held_offsets(&lens);
+                    let at: Vec<(usize, usize)> =
+                        l.rest.iter().map(|&(i, off)| (off, hoffs[i])).collect();
+                    let mut doc = l.doc.lowering_with(name, None, &at)?;
+                    doc.name = format!("{name}/lagged");
+                    Some(LagLowering {
+                        doc,
+                        entries: l.lagged.clone(),
+                    })
+                }
+            };
+            let sample = |s: &HeldSample, what: &str| -> Result<SampleLowering, String> {
+                let mut doc = s.doc.as_ref().unwrap_or(&self.values).lowering(name)?;
+                doc.name = format!("{name}/{what}");
+                Ok(SampleLowering {
+                    doc,
+                    entries: s.entries.clone(),
+                })
+            };
+            Ok(HeldLowering {
+                names: self.names.clone(),
+                lens,
+                values,
+                value_slots: self.slots.clone(),
+                lag,
+                averaged: self
+                    .averaged
+                    .as_ref()
+                    .map(|s| sample(s, "averaged"))
+                    .transpose()?,
+                started: self.step_start.is_some(),
+            })
+        }
+    }
+
+    impl PlannedMap {
+        pub(crate) fn map_lowering(&self) -> Result<MapLowering, String> {
+            if !self.params.is_empty() {
+                return Err("parameter targets (D146)".into());
+            }
+            let f = &self.frozen;
+            // Frozen-layout DOF → model DOF.
+            let mut inv = vec![usize::MAX; f.nf];
+            for (j, &k) in f.tolf.iter().enumerate() {
+                inv[k] = j;
+            }
+            let map = f.resid.prog.state_map().to_vec();
+            let model = |blk: &earthsci_ast::StateBlock| {
+                let &(fs, _, len) = map.iter().find(|m| m.1 == blk.flat_offset)?;
+                let j = inv[fs];
+                ((0..len).all(|q| inv[fs + q] == j.wrapping_add(q)) && j != usize::MAX).then_some(j)
+            };
+            // Model states placed through the frozen layout; the frozen
+            // states (and any state no model DOF maps to) read zero.
+            let mut doc = f.resid.lowering_with(&self.name, Some(&model), &[])?;
+            doc.name = format!("{}/map", self.name);
+            let mut targets = Vec::new();
+            for (r, slots) in self.targets.iter().zip(&f.fslots) {
+                if r.is_empty() {
+                    continue;
+                }
+                let off = slots[0];
+                if slots.len() != r.len() || slots.iter().enumerate().any(|(q, &k)| k != off + q) {
+                    return Err("a target whose output slots are not contiguous".into());
+                }
+                targets.push((r.start, off, r.len()));
+            }
+            Ok(MapLowering { doc, targets })
+        }
+    }
+
+    /// The map operator `op`'s lowering, when it is a plan's.
+    pub(crate) fn map_lowering<T: Scalar>(
+        op: &dyn crate::operator::MapOperator<T>,
+    ) -> Result<MapLowering, String> {
+        op.as_any()
+            .and_then(|a| a.downcast_ref::<PlannedMap>())
+            .ok_or("it is not built from a plan")?
+            .map_lowering()
+    }
+}
+
+#[cfg(feature = "xla")]
+pub(crate) use xla_lowering::{held_offsets, map_lowering};

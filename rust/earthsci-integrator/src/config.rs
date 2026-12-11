@@ -32,6 +32,9 @@ pub struct RunConfig {
     pub output: Option<Value>,
     #[serde(default)]
     pub restart: Option<Value>,
+    /// The stepper (§7.5, D202): `host` (the default) or `xla_step`.
+    #[serde(default)]
+    pub backend: crate::xla_step::StepBackend,
 }
 
 impl RunConfig {

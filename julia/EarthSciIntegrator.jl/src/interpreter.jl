@@ -202,7 +202,7 @@ end
 const _TOP_KEYS = Set(
     [
         "esm_integrator", "model", "operators", "schedule", "step", "partition", "precision",
-        "adjoint", "output", "restart",
+        "adjoint", "output", "restart", "backend",
     ]
 )
 
@@ -230,6 +230,9 @@ function build_run(
         haskey(config, k) && throw(UnsupportedError("run-config key '$k' is not implemented in this stage"))
     end
     config["schedule"] == "auto" && throw(UnsupportedError("schedule \"auto\" needs the planner (M2)"))
+    # run-config §7.5, D202: the Julia runtime steps on the host only.
+    get(config, "backend", "host") == "host" ||
+        throw(UnsupportedError("backend \"$(config["backend"])\" is not implemented in the Julia runtime (run-config §7.5)"))
     root = build_node(config["schedule"], prob, "root")
     nodes = allnodes(root)
     ids = [n.id for n in nodes]
