@@ -12,6 +12,7 @@ use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
 use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
+use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
 use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
@@ -498,6 +499,11 @@ pub struct MapSpec<T: Scalar> {
     /// At a subcycle's group (D196): the group's DOFs, the only ones the
     /// map assigns; `None` assigns every target.
     pub only: Option<Vec<usize>>,
+    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
+    /// application changes.
+    pub writes: Vec<usize>,
+    /// The map's output buffer, kept across applications.
+    pub out: std::sync::Mutex<Vec<T>>,
 }
 
 /// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
@@ -1020,10 +1026,12 @@ impl<T: Scalar> Schedule<T> {
                 }
                 self.maps.push(MapSpec {
                     id: id.clone(),
+                    writes: m.writes(),
                     op: m,
                     bind: BindKind::Node,
                     binds,
                     only: self.restrict.as_ref().map(|r| r.iter().copied().collect()),
+                    out: Default::default(),
                 });
                 SNode::Map {
                     id,
@@ -1656,10 +1664,25 @@ fn build_leaf_at<T: Scalar>(
             "leaf {id}: imex applies to IMEXEuler only"
         )));
     }
-    // implicit_solve: IMEXEuler's (D43), and BackwardEuler's (D166).
-    if l.implicit_solve.is_some() && tab.family != Family::Imex && tab.name != "BackwardEuler" {
+    // implicit_solve: IMEXEuler's (D43), BackwardEuler's (D166) and
+    // Theta's (D199).
+    if l.implicit_solve.is_some()
+        && tab.family != Family::Imex
+        && tab.family != Family::Theta
+        && tab.name != "BackwardEuler"
+    {
         return Err(Error::Config(format!(
-            "leaf {id}: implicit_solve applies to IMEXEuler and BackwardEuler only"
+            "leaf {id}: implicit_solve applies to IMEXEuler, BackwardEuler and Theta only"
+        )));
+    }
+    // D199: the linearized θ-step has no adjoint yet, so a plan needing
+    // one is refused.
+    if tab.family == Family::Theta
+        && l.implicit_solve.as_deref() == Some("linearized")
+        && needs.adjoint
+    {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: the adjoint of a linearized Theta step (D199)"
         )));
     }
     let imex_implicit = if tab.family == Family::Imex {
@@ -1805,12 +1828,14 @@ fn build_leaf_at<T: Scalar>(
                 };
                 let has_explicit = imex_implicit.iter().any(|&i| !i);
                 // D166: BackwardEuler as one linearly implicit step.
-                let m = if linearized && tab.family != Family::Imex {
-                    Implicit::linearized_backward_euler(tab)
-                } else {
-                    Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
-                }
-                .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
+                // D199: Theta takes its own linearized form.
+                let m =
+                    if linearized && tab.family != Family::Imex && tab.family != Family::Theta {
+                        Implicit::linearized_backward_euler(tab)
+                    } else {
+                        Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                    }
+                    .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
                 LeafMethod::Imp(m, ls)
             }
         }
@@ -2021,7 +2046,7 @@ fn build_leaf_at<T: Scalar>(
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
-        dofs,
+        dofs: dofs.into(),
         n_model: pb.n,
         structure,
         column_layout,
@@ -2048,6 +2073,7 @@ fn build_leaf_at<T: Scalar>(
         dae,
         frozen,
         frozen_every,
+        dof_names: Arc::new(crate::leaf::DofNames::new(&pb.extents, &pb.variables)),
     })
 }
 
@@ -2140,17 +2166,24 @@ fn build_split<T: Scalar>(
         }
         let v = if se.vertical_implicit && self_coupled {
             fast_theta.push(theta);
-            json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"})
+            let mut v = json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"});
+            // D199: one linearly implicit θ-step per substep.
+            if se.linearized {
+                v["implicit_solve"] = json!("linearized");
+            }
+            v
         } else {
             fast_theta.push(0.0);
             json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
         };
-        fast.push(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.fast.{name}"),
-            pb,
-            needs,
-        )?);
+        let mut leaf = build_leaf(&leaf_node(v)?, &format!("{id}.fast.{name}"), pb, needs)?;
+        // D199: a forward substep makes one right-hand-side call. Every
+        // substep carries the stage's slow tendency, so no later step could
+        // reuse ForwardEuler's first-same-as-last value f(u_{n+1}).
+        if let crate::leaf::LeafMethod::Erk(m) = &mut leaf.method {
+            m.end_eval = false;
+        }
+        fast.push(leaf);
         fast_dofs.extend(writes);
     }
     // D178: the scalar operators, one leaf evaluated after each stage's
@@ -2195,7 +2228,7 @@ fn build_split<T: Scalar>(
     let scalar = build_scalar(&se.scalar, "scalar")?;
     let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
     if let Some(last) = &scalar_last {
-        let sc_dofs = scalar.as_ref().map(|l| l.dofs.clone()).unwrap_or_default();
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.to_vec()).unwrap_or_default();
         if last.dofs != sc_dofs {
             return Err(Error::Config(format!(
                 "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
@@ -2521,7 +2554,10 @@ fn build_split<T: Scalar>(
         stage_maps,
         slow_only,
         substeps: se.substeps,
+        stage_jacobian: se.stage_jacobian,
+        next_group: std::sync::atomic::AtomicU64::new(1),
         holds_any,
+        work: Default::default(),
     })
 }
 
@@ -4109,6 +4145,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     record_stages: self.adj.is_some(),
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
+                    reuse_factor: None,
                 };
                 let sample = if is_root {
                     self.sample.as_deref_mut()
@@ -4193,7 +4230,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     BindKind::Leaf | BindKind::Node => delta,
                     BindKind::Macro => self.macro_dt,
                 };
-                let mut out = u.to_vec();
+                // Taken from the map's buffer and given back below; a map
+                // applied recursively (it is not) would find it empty.
+                let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
+                out.clear();
+                out.extend_from_slice(u);
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -4243,13 +4284,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     });
                 }
                 match &m.only {
-                    None => u.copy_from_slice(&out),
+                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
+                    None => {
+                        for &j in &m.writes {
+                            u[j] = out[j];
+                        }
+                    }
                     Some(only) => {
                         for &j in only {
                             u[j] = out[j];
                         }
                     }
                 }
+                *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
                 self.tape_out.push(TapeRecord::Map {
                     path,
                     // The interval boundary serves subcycle replay.
@@ -4694,6 +4741,18 @@ pub struct RunSpec<T: Scalar> {
     /// directory. The file lives as long as any clone of the result. The
     /// tape is still kept in memory.
     pub checkpoint_dir: Option<PathBuf>,
+    /// Restart files (spec/run-config.md §7.3, D198): where a forward run
+    /// writes them, at which macro-step boundaries, and the file it starts
+    /// from. Its times are tstops. A replay neither reads nor writes them.
+    pub restart: Option<RestartSpec>,
+}
+
+/// Where a forward run starts when it does not start at `t0`: a checkpoint
+/// and the step counts and stream positions before it (D198).
+struct Start<T> {
+    cp: Checkpoint<T>,
+    counts: [u64; 3],
+    sinks: Option<Vec<SinkPosition>>,
 }
 
 /// The result of a forward run or a replay.
@@ -4866,11 +4925,7 @@ impl<T: Scalar> RunSpec<T> {
         saveat: Option<&[f64]>,
         tstops: &[f64],
     ) -> Result<Self, Error> {
-        for (k, v) in [
-            ("partition", &rc.partition),
-            ("precision", &rc.precision),
-            ("restart", &rc.restart),
-        ] {
+        for (k, v) in [("partition", &rc.partition), ("precision", &rc.precision)] {
             if v.is_some() {
                 return Err(Error::Unimplemented(format!("run config key {k:?} at M1")));
             }
@@ -4890,6 +4945,22 @@ impl<T: Scalar> RunSpec<T> {
                 }
                 None => None,
             };
+        // The plan's resolved restart (spec/plan.md §7.3, D198); a run
+        // config's own `restart` needs the planner to resolve it.
+        let restart = match &rc.restart {
+            Some(r) if r.get("times").is_some() => Some(RestartSpec::from_plan(r)?),
+            Some(_) => {
+                return Err(Error::Unimplemented(
+                    "run config key \"restart\" without a plan (the planner resolves it, spec/plan.md §7.3)".into(),
+                ))
+            }
+            None => None,
+        };
+        if restart.is_some() && rc.adjoint.is_some() {
+            return Err(Error::Config(
+                "restart resumes a forward run; an adjoint run keeps its own checkpoints".into(),
+            ));
+        }
         let step = rc.step.clone().unwrap_or_default();
         // spec/run-config.md §5 (D132): limits, the resolution (which also
         // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
@@ -5173,6 +5244,18 @@ impl<T: Scalar> RunSpec<T> {
         stop_times.sort_by(f64::total_cmp);
         stop_times.dedup();
         let mut tstops = stop_times.clone();
+        // Restart times are tstops (`hit: restart`, spec/run-config.md §5,
+        // D198): a restart is taken at a macro-step boundary.
+        if let Some(r) = &restart {
+            tstops.extend(
+                r.times
+                    .iter()
+                    .copied()
+                    .filter(|&x| x > tspan.0 && x <= tspan.1),
+            );
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+        }
         if let Some(f) = &functional {
             tstops.extend(&f.times);
             tstops.sort_by(f64::total_cmp);
@@ -5248,6 +5331,15 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         }
+        if let Some(r) = restart.as_ref().filter(|_| limits.is_none()) {
+            for &x in &r.times {
+                if !is_bound(x) {
+                    return Err(Error::Config(format!(
+                        "restart time {x} is not a macro-step boundary of step.dt = {macro_dt} (run-config §7.3, §8 rule 9)"
+                    )));
+                }
+            }
+        }
         if let Some(f) = functional.as_ref().filter(|_| limits.is_none()) {
             for &x in &f.times {
                 if !is_bound(x) {
@@ -5275,6 +5367,7 @@ impl<T: Scalar> RunSpec<T> {
             wrt_p,
             history: false,
             checkpoint_dir: None,
+            restart,
         })
     }
 
@@ -5351,12 +5444,136 @@ impl<T: Scalar> RunSpec<T> {
             None,
             false,
             self.history || self.functional.is_some(),
+            None,
         )
+    }
+
+    /// Runs forward from `checkpoint`, a macro-step boundary of an earlier
+    /// run of this spec, to `t_f` (spec/tape.md §6, D198): bitwise the rest
+    /// of the uninterrupted run, its outputs, tape and checkpoints from
+    /// there on. Output streams are reopened at their records up to the
+    /// checkpoint's time. The step counts and the integral term start at
+    /// zero. History is kept as [`forward`](Self::forward) keeps it.
+    pub fn forward_from(&self, checkpoint: &Checkpoint<T>) -> Result<ForwardRun<T>, Error> {
+        self.resume(checkpoint, self.history || self.functional.is_some())
+    }
+
+    /// [`forward_from`](Self::forward_from), keeping the tape and a
+    /// checkpoint at every macro-step boundary from `checkpoint` on.
+    pub fn forward_from_with_history(
+        &self,
+        checkpoint: &Checkpoint<T>,
+    ) -> Result<ForwardRun<T>, Error> {
+        self.resume(checkpoint, true)
+    }
+
+    fn resume(&self, checkpoint: &Checkpoint<T>, history: bool) -> Result<ForwardRun<T>, Error> {
+        self.run(
+            &checkpoint.u,
+            &checkpoint.p,
+            None,
+            false,
+            history,
+            Some(Start {
+                cp: checkpoint.clone(),
+                counts: [0; 3],
+                sinks: None,
+            }),
+        )
+    }
+
+    /// Reads the restart file `path` and checks that this run wrote it
+    /// (spec/tape.md §6): its interval, macro step, leaves and methods,
+    /// under `step.limits` the restart times up to it, which are tstops
+    /// and so shape the macro steps before it, its plan (`plan_sha256`) and
+    /// its initial state and parameters (`start`).
+    fn read_restart(&self, path: &std::path::Path, start: Option<&str>) -> Result<Start<T>, Error> {
+        let f: RestartFile<T> = crate::restart::read(path)?;
+        let bad = |m: String| Error::Config(format!("restart file {}: {m}", path.display()));
+        if f.tspan.0.to_bits() != self.tspan.0.to_bits()
+            || f.tspan.1.to_bits() != self.tspan.1.to_bits()
+        {
+            return Err(bad(format!(
+                "written for the interval {:?}, this run's is {:?}",
+                f.tspan, self.tspan
+            )));
+        }
+        if f.macro_dt.to_bits() != self.macro_dt.to_bits() {
+            return Err(bad(format!(
+                "written with macro step {}, this run's is {}",
+                f.macro_dt, self.macro_dt
+            )));
+        }
+        if f.algs != self.schedule.algs() {
+            return Err(bad("written by another schedule (leaves or methods)".into()));
+        }
+        if self.limits.is_some() {
+            let t = f.checkpoint.t;
+            let upto = |v: &[f64]| -> Vec<u64> {
+                v.iter().filter(|&&x| x <= t).map(|x| x.to_bits()).collect()
+            };
+            let ours = self.restart.as_ref().map_or(vec![], |r| upto(&r.times));
+            if upto(&f.times) != ours {
+                return Err(bad(
+                    "written with other restart times, which are tstops under step.limits".into(),
+                ));
+            }
+        }
+        let ours = self.restart.as_ref().and_then(|r| r.plan_sha256.as_deref());
+        if f.plan_sha256.as_deref() != ours {
+            return Err(bad(format!(
+                "restart_run_mismatch: written under another plan (plan_sha256 {}, this run's {}): another model, schedule, tolerance, step, output or restart setting",
+                f.plan_sha256.as_deref().unwrap_or("none"),
+                ours.unwrap_or("none")
+            )));
+        }
+        if start.is_some_and(|s| s != f.start_sha256) {
+            return Err(bad(
+                "restart_run_mismatch: written by a run with another initial state or parameters"
+                    .into(),
+            ));
+        }
+        Ok(Start {
+            cp: f.checkpoint,
+            counts: [f.accepted, f.rejected, f.rhs_calls],
+            sinks: Some(f.sinks),
+        })
+    }
+
+    /// A start checkpoint must be one of this run's macro-step boundaries.
+    fn check_start(&self, cp: &Checkpoint<T>) -> Result<(), Error> {
+        let bad = |m: String| Error::Config(format!("restart at t = {}: {m}", cp.t));
+        if cp.u.len() != self.problem.n
+            || cp.p.len() != self.problem.p.len()
+            || cp.leaves.len() != self.schedule.initial_persist().len()
+        {
+            return Err(bad(format!(
+                "{} states, {} parameters and {} leaves; this run has {}, {} and {}",
+                cp.u.len(),
+                cp.p.len(),
+                cp.leaves.len(),
+                self.problem.n,
+                self.problem.p.len(),
+                self.schedule.initial_persist().len()
+            )));
+        }
+        if !(cp.t >= self.tspan.0 && cp.t <= self.tspan.1) {
+            return Err(bad(format!("outside the run's interval {:?}", self.tspan)));
+        }
+        if self.limits.is_none()
+            && self.bounds.get(cp.macro_index).map(|b| b.to_bits()) != Some(cp.t.to_bits())
+        {
+            return Err(bad(format!(
+                "not the boundary of macro step {} of step.dt = {}",
+                cp.macro_index, self.macro_dt
+            )));
+        }
+        Ok(())
     }
 
     /// Runs forward and keeps the tape and checkpoints for later replay.
     pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false, true)
+        self.run(u0, p, None, false, true, None)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -5364,7 +5581,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false, true)
+        self.run(u0, p, Some(tape), false, true, None)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -5373,7 +5590,7 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true, true)
+        self.run(u0, p, Some(tape), true, true, None)
     }
 
     fn run(
@@ -5383,6 +5600,7 @@ impl<T: Scalar> RunSpec<T> {
         tape: Option<&Tape>,
         tight_newton: bool,
         history: bool,
+        start: Option<Start<T>>,
     ) -> Result<ForwardRun<T>, Error> {
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
@@ -5398,35 +5616,101 @@ impl<T: Scalar> RunSpec<T> {
                 "initial state does not match the planned output layout".into(),
             ));
         }
-        let mut streams = crate::output::Streams::open(
-            output.filter(|_| tape.is_none()),
-            &self.problem.variables,
-            t0,
-        )?;
-        streams.sample(t0, u0)?;
-        let mut u = u0.to_vec();
-        let mut persist = self.schedule.initial_persist();
+        // A forward run whose restart names a `from` starts from that
+        // restart file (D198); a replay never does.
+        let restart = self.restart.as_ref().filter(|_| tape.is_none());
+        if start.is_some() && restart.is_some() {
+            return Err(Error::Config(
+                "a run with restart files resumes from them, not from an in-memory checkpoint"
+                    .into(),
+            ));
+        }
+        // The identity of the run's start, which its restart files carry.
+        let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
+        let outputs = output.filter(|_| tape.is_none());
+        let names = &self.problem.variables;
+        let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
+            self.check_start(&s.cp)?;
+            let streams =
+                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+            Ok((s.cp, s.counts, streams))
+        };
+        let fresh = |overwrite: bool| -> Result<_, Error> {
+            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            streams.sample(t0, u0)?;
+            let cp = Checkpoint {
+                macro_index: 0,
+                t: t0,
+                u: u0.to_vec(),
+                leaves: self.schedule.initial_persist(),
+                p: p.to_vec(),
+                every: HashMap::new(),
+            };
+            Ok((cp, [0; 3], streams))
+        };
+        let (initial, counts, mut streams) = match (start, restart) {
+            (Some(s), _) => resume(s)?,
+            (None, None) => fresh(false)?,
+            (None, Some(r)) => match &r.from {
+                None if !crate::restart::list(&r.path)?.is_empty() => {
+                    return Err(Error::Config(format!(
+                        "the restart directory {} already holds restart files; resume with restart.from or start in an empty directory",
+                        r.path.display()
+                    )))
+                }
+                None => fresh(false)?,
+                Some(RestartFrom::File(path)) => {
+                    resume(self.read_restart(path, start_sha256.as_deref())?)?
+                }
+                // From the newest restart file, or at t0, over the streams
+                // a job killed before its first restart left (D198).
+                Some(RestartFrom::Latest) => {
+                    let files = crate::restart::list(&r.path)?;
+                    if files.is_empty() {
+                        fresh(true)?
+                    } else {
+                        let mut found = None;
+                        for (i, (_, path)) in files.iter().enumerate().rev() {
+                            match resume(self.read_restart(path, start_sha256.as_deref())?) {
+                                Ok(x) => {
+                                    found = Some(x);
+                                    break;
+                                }
+                                // A store behind the restart file: its records were
+                                // lost with the machine. The next older file may do.
+                                Err(crate::output::ResumeError::Behind(e)) if i > 0 => {
+                                    eprintln!(
+                                        "warning: not resuming from restart file {}: {e}; trying {}",
+                                        path.display(),
+                                        files[i - 1].1.display()
+                                    );
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        found.expect("the loop returns or finds a restart")
+                    }
+                }
+            },
+        };
+        let t_start = initial.t;
+        let mut u = initial.u.clone();
+        let mut persist = initial.leaves.clone();
+        let mut every_last: HashMap<String, f64> = initial.every.clone();
+        // The parameters, as maps with parameter targets leave them (D146).
+        let mut pcur: Vec<f64> = initial.p.clone();
+        let mut k = initial.macro_index;
         let mut out = ForwardRun {
-            outputs: vec![(t0, u.clone())],
+            outputs: vec![(t_start, u.clone())],
             tape: Tape::default(),
             checkpoints: Vec::new(),
             disk_checkpoints,
-            accepted: 0,
-            rejected: 0,
-            rhs_calls: 0,
+            accepted: counts[0],
+            rejected: counts[1],
+            rhs_calls: counts[2],
             integral: 0.0,
         };
-        out.save_checkpoint(
-            Checkpoint {
-                macro_index: 0,
-                t: t0,
-                u: u.clone(),
-                leaves: persist.clone(),
-                p: p.to_vec(),
-                every: HashMap::new(),
-            },
-            true,
-        )?;
+        out.save_checkpoint(initial, true)?;
         let index = tape.map(|tp| tp.index());
         // A replay with limits holds the macro steps recorded on the tape.
         let replay_grid = tape.filter(|_| self.limits.is_some()).map(|tp| {
@@ -5447,11 +5731,11 @@ impl<T: Scalar> RunSpec<T> {
             (self.bounds.as_slice(), self.reasons.as_slice()),
             |(bounds, reasons)| (bounds.as_slice(), reasons.as_slice()),
         );
-        let mut every_last: HashMap<String, f64> = HashMap::new();
-        // The parameters, as maps with parameter targets leave them (D146).
-        let mut pcur: Vec<f64> = p.to_vec();
-        let mut k = 0;
-        let mut ta = bounds.first().copied().unwrap_or(t0);
+        let mut ta = if k == 0 {
+            bounds.first().copied().unwrap_or(t0)
+        } else {
+            t_start
+        };
         loop {
             let p: &[f64] = &pcur;
             // step.after (D138): the leading solve nodes run inside the
@@ -5559,18 +5843,50 @@ impl<T: Scalar> RunSpec<T> {
                 out.rejected += r;
             }
             let endpoint = tb == self.tspan.1;
-            if history || endpoint {
-                out.save_checkpoint(
-                    Checkpoint {
-                        macro_index: k + 1,
-                        t: tb,
-                        u: u.clone(),
-                        leaves: persist.clone(),
-                        p: pcur.clone(),
-                        every: every_last.clone(),
-                    },
-                    endpoint,
-                )?;
+            let restart_now = restart.filter(|r| r.is_restart_time(tb));
+            if history || endpoint || restart_now.is_some() {
+                let cp = Checkpoint {
+                    macro_index: k + 1,
+                    t: tb,
+                    u: u.clone(),
+                    leaves: persist.clone(),
+                    p: pcur.clone(),
+                    every: every_last.clone(),
+                };
+                if let Some(r) = restart_now {
+                    // The records the file counts reach the disk first.
+                    streams.sync()?;
+                    // The counts so far: under history they are the tape's.
+                    let (accepted, rejected) = if history {
+                        let (a, r) = out.tape.step_counts();
+                        (counts[0] + a, counts[1] + r)
+                    } else {
+                        (out.accepted, out.rejected)
+                    };
+                    crate::restart::write(
+                        &r.path,
+                        &RestartFile {
+                            format: crate::restart::FORMAT.into(),
+                            version: crate::restart::VERSION,
+                            esm_integrator: crate::SPEC_VERSION.into(),
+                            element_type: T::NAME.into(),
+                            tspan: self.tspan,
+                            macro_dt: self.macro_dt,
+                            algs: self.schedule.algs(),
+                            times: r.times.clone(),
+                            plan_sha256: r.plan_sha256.clone(),
+                            start_sha256: start_sha256.clone().unwrap_or_default(),
+                            checkpoint: cp.clone(),
+                            accepted,
+                            rejected,
+                            rhs_calls: out.rhs_calls,
+                            sinks: streams.positions(),
+                        },
+                    )?;
+                }
+                if history || endpoint {
+                    out.save_checkpoint(cp, endpoint)?;
+                }
             }
             if (stream_only && tb == self.tspan.1)
                 || (!stream_only
@@ -5586,11 +5902,12 @@ impl<T: Scalar> RunSpec<T> {
         }
         if history {
             let (a, r) = out.tape.step_counts();
-            out.accepted = a;
-            out.rejected = r;
+            out.accepted = counts[0] + a;
+            out.rejected = counts[1] + r;
         }
         out.outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        if !stream_only && out.outputs.len() != self.output_times.len() + 1 {
+        let expected = self.output_times.iter().filter(|&&x| x > t_start).count();
+        if !stream_only && out.outputs.len() != expected + 1 {
             return Err(Error::Run(format!(
                 "outputs at {:?}, expected t0 and {:?}",
                 out.outputs.iter().map(|o| o.0).collect::<Vec<_>>(),

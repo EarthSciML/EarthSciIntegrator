@@ -61,6 +61,8 @@ pub mod codes {
     pub const TIME_INVALID_DATE: &str = "time_invalid_date";
     pub const TIME_ORIGIN_INVALID: &str = "time_origin_invalid";
     pub const BIND_DT_LEAF_WITHOUT_DT0: &str = "bind_dt_leaf_without_dt0";
+    pub const BIND_DT_CONFLICT: &str = "bind_dt_conflict";
+    pub const UNSUPPORTED_OPERATOR_BIND_DT: &str = "unsupported_operator_bind_dt";
     pub const AUTO_STRATEGY_UNAVAILABLE: &str = "auto_strategy_unavailable";
     pub const BAND_MODEL_FAILED: &str = "band_model_failed";
     pub const RESERVED_COMPONENT_NAME: &str = "reserved_component_name";
@@ -82,6 +84,7 @@ pub mod codes {
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
     pub const ALGEBRAIC_UNKNOWN_UNSOLVED: &str = "algebraic_unknown_unsolved";
     pub const ALGEBRAIC_UNKNOWN_SOLVED_TWICE: &str = "algebraic_unknown_solved_twice";
+    pub const SOLVE_NODES_INCONSISTENT: &str = "solve_nodes_inconsistent";
     pub const SOLVE_STRUCTURALLY_SINGULAR: &str = "solve_structurally_singular";
     pub const SOLVE_PAIRING_AMBIGUOUS: &str = "solve_pairing_ambiguous";
     pub const DAE_METHOD_INVALID: &str = "dae_method_invalid";
@@ -154,6 +157,8 @@ pub mod codes {
         TIME_INVALID_DATE,
         TIME_ORIGIN_INVALID,
         BIND_DT_LEAF_WITHOUT_DT0,
+        BIND_DT_CONFLICT,
+        UNSUPPORTED_OPERATOR_BIND_DT,
         AUTO_STRATEGY_UNAVAILABLE,
         BAND_MODEL_FAILED,
         RESERVED_COMPONENT_NAME,
@@ -175,6 +180,7 @@ pub mod codes {
         OPERATOR_KIND_MISMATCH,
         ALGEBRAIC_UNKNOWN_UNSOLVED,
         ALGEBRAIC_UNKNOWN_SOLVED_TWICE,
+        SOLVE_NODES_INCONSISTENT,
         SOLVE_STRUCTURALLY_SINGULAR,
         SOLVE_PAIRING_AMBIGUOUS,
         DAE_METHOD_INVALID,

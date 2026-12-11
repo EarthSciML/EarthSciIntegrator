@@ -58,6 +58,8 @@ fn run(rc: &Path, dir: &Path) -> (ForwardRun<f64>, RunSpec<f64>) {
     let out = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    earthsci_integrator::conformance::check_resume(&spec, &out)
+        .unwrap_or_else(|e| panic!("{}: resume: {e}", dir.display()));
     (out, spec)
 }
 

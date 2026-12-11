@@ -158,6 +158,44 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
             @test err isa EarthSciIntegrator.PlannerRefusal
             @test err.code == "split_explicit_invalid"
         end
+
+        # D199: the plan carries implicit_solve and jacobian as written (as
+        # Rust's planner writes them), the invalid pairs are refused, and the
+        # Julia runtime refuses the linearized θ-step it does not implement
+        # rather than run the converged one in its place.
+        fb(v) = (c = deepcopy(config); merge!(c["schedule"]["split_explicit"]["fast_alg"]["forward_backward"], v); c)
+        config["schedule"]["split_explicit"]["fast_alg"] = Dict("forward_backward" => Dict{String, Any}("epssm" => epssm))
+        lin = fb(Dict("implicit_solve" => "linearized", "jacobian" => "stage"))
+        write(input, JSON.json(lin))
+        draft = plan(input)
+        written = plan_dict(draft)["schedule"]["split_explicit"]["fast_alg"]["forward_backward"]
+        @test written["implicit_solve"] == "linearized"
+        @test written["jacobian"] == "stage"
+        out = joinpath(dir, "linearized")
+        write_plan(draft, out)
+        @test_throws EarthSciIntegrator.UnsupportedError build_plan_run(out)
+        for (v, key) in (
+                Dict("implicit_solve" => "linearized", "vertical" => "explicit") => "implicit_solve",
+                Dict("jacobian" => "stage") => "jacobian",
+            )
+            write(input, JSON.json(fb(v)))
+            err = try
+                plan(input)
+                nothing
+            catch e
+                e
+            end
+            @test err isa EarthSciIntegrator.PlannerRefusal
+            @test err.code == "split_explicit_invalid"
+            @test err.at == "/schedule/split_explicit/fast_alg/forward_backward/$key"
+        end
+        # The defaults, written, run as before.
+        write(input, JSON.json(fb(Dict("implicit_solve" => "converged", "jacobian" => "substep"))))
+        out = joinpath(dir, "defaults")
+        write_plan(plan(input), out)
+        run, _ = build_plan_run(out)
+        forward!(run)
+        @test run.u ≈ reference(true) rtol = 2.0e-12
     end
 end
 
@@ -261,6 +299,19 @@ end
         delete!(first_body, "implicit_after")
         delete!(first_body, "hold")
         first_body["frozen_first"] = "damp"
+        # A frozen_first operator's own bind_dt has no specified step: refused
+        # (unsupported_operator_bind_dt, spec/run-config.md §4.4).
+        write(input, JSON.json(first))
+        err = try
+            plan(input)
+            nothing
+        catch e
+            e
+        end
+        @test err isa EarthSciIntegrator.PlannerRefusal
+        @test err.code == "unsupported_operator_bind_dt"
+        @test err.at == "/operators/damp/bind_dt"
+        delete!(first["operators"]["damp"], "bind_dt")
         for (vertical, θ) in (("implicit", 0.6), ("explicit", 0.0))
             first_body["fast_alg"] = Dict("forward_backward" => Dict("vertical" => vertical, "epssm" => 0.2))
             write(input, JSON.json(first))
