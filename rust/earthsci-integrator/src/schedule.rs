@@ -1652,10 +1652,25 @@ fn build_leaf_at<T: Scalar>(
             "leaf {id}: imex applies to IMEXEuler only"
         )));
     }
-    // implicit_solve: IMEXEuler's (D43), and BackwardEuler's (D166).
-    if l.implicit_solve.is_some() && tab.family != Family::Imex && tab.name != "BackwardEuler" {
+    // implicit_solve: IMEXEuler's (D43), BackwardEuler's (D166) and
+    // Theta's (D199).
+    if l.implicit_solve.is_some()
+        && tab.family != Family::Imex
+        && tab.family != Family::Theta
+        && tab.name != "BackwardEuler"
+    {
         return Err(Error::Config(format!(
-            "leaf {id}: implicit_solve applies to IMEXEuler and BackwardEuler only"
+            "leaf {id}: implicit_solve applies to IMEXEuler, BackwardEuler and Theta only"
+        )));
+    }
+    // D199: the linearized θ-step has no adjoint yet, so a plan needing
+    // one is refused.
+    if tab.family == Family::Theta
+        && l.implicit_solve.as_deref() == Some("linearized")
+        && needs.adjoint
+    {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: the adjoint of a linearized Theta step (D199)"
         )));
     }
     let imex_implicit = if tab.family == Family::Imex {
@@ -1801,12 +1816,14 @@ fn build_leaf_at<T: Scalar>(
                 };
                 let has_explicit = imex_implicit.iter().any(|&i| !i);
                 // D166: BackwardEuler as one linearly implicit step.
-                let m = if linearized && tab.family != Family::Imex {
-                    Implicit::linearized_backward_euler(tab)
-                } else {
-                    Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
-                }
-                .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
+                // D199: Theta takes its own linearized form.
+                let m =
+                    if linearized && tab.family != Family::Imex && tab.family != Family::Theta {
+                        Implicit::linearized_backward_euler(tab)
+                    } else {
+                        Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                    }
+                    .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
                 LeafMethod::Imp(m, ls)
             }
         }
@@ -2137,17 +2154,24 @@ fn build_split<T: Scalar>(
         }
         let v = if se.vertical_implicit && self_coupled {
             fast_theta.push(theta);
-            json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"})
+            let mut v = json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"});
+            // D199: one linearly implicit θ-step per substep.
+            if se.linearized {
+                v["implicit_solve"] = json!("linearized");
+            }
+            v
         } else {
             fast_theta.push(0.0);
             json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
         };
-        fast.push(build_leaf(
-            &leaf_node(v)?,
-            &format!("{id}.fast.{name}"),
-            pb,
-            needs,
-        )?);
+        let mut leaf = build_leaf(&leaf_node(v)?, &format!("{id}.fast.{name}"), pb, needs)?;
+        // D199: a forward substep makes one right-hand-side call. Every
+        // substep carries the stage's slow tendency, so no later step could
+        // reuse ForwardEuler's first-same-as-last value f(u_{n+1}).
+        if let crate::leaf::LeafMethod::Erk(m) = &mut leaf.method {
+            m.end_eval = false;
+        }
+        fast.push(leaf);
         fast_dofs.extend(writes);
     }
     // D178: the scalar operators, one leaf evaluated after each stage's
@@ -2518,6 +2542,8 @@ fn build_split<T: Scalar>(
         stage_maps,
         slow_only,
         substeps: se.substeps,
+        stage_jacobian: se.stage_jacobian,
+        next_group: std::sync::atomic::AtomicU64::new(1),
         holds_any,
     })
 }
@@ -4147,6 +4173,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     record_stages: self.adj.is_some(),
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
+                    reuse_factor: None,
                 };
                 let sample = if is_root {
                     self.sample.as_deref_mut()
