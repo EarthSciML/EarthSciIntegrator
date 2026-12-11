@@ -3391,6 +3391,18 @@ fn load_plan_from<T: Scalar>(
         }
         rc["output"] = plan["output"].clone();
     }
+    // The resolved restart (spec/plan.md §7.3, D198).
+    // Its restart files carry the plan's identity, which a resumed run
+    // checks (spec/tape.md §6).
+    if !plan["restart"].is_null() {
+        rc["restart"] = plan["restart"].clone();
+        if let Some(r) = rc["restart"].as_object_mut() {
+            r.insert(
+                "plan_sha256".into(),
+                crate::restart::plan_sha256(&plan).into(),
+            );
+        }
+    }
     let run_config = RunConfig::from_value(&rc)?;
     Ok(LoadedPlan {
         problem,

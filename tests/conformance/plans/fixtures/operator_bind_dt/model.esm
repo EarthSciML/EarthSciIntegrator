@@ -1,0 +1,32 @@
+{
+  "esm": "2.4.0",
+  "metadata": {"name": "operator_bind_dt"},
+  "models": {
+    "Relax": {
+      "variables": {
+        "x": {"type": "unknown", "default": 0.0},
+        "target": {"type": "parameter", "default": 2.0},
+        "dt": {"type": "parameter", "default": 1.0, "description": "the step a run config binds (bind_dt)"}
+      },
+      "equations": [
+        {
+          "lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+          "rhs": {"op": "/", "args": [{"op": "-", "args": ["target", "x"]}, "dt"]}
+        }
+      ]
+    },
+    "Decay": {
+      "variables": {
+        "y": {"type": "unknown", "default": 1.0},
+        "k": {"type": "parameter", "default": 0.5}
+      },
+      "equations": [
+        {
+          "lhs": {"op": "D", "args": ["y"], "wrt": "t"},
+          "rhs": {"op": "*", "args": [{"op": "-", "args": ["k"]}, "y"]}
+        }
+      ]
+    }
+  },
+  "solver": {"time_span": {"start": 0, "end": 0.75}}
+}

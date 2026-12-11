@@ -68,6 +68,7 @@ struct PlanDraft
     schedule::Dict{String, Any}
     step::Dict{String, Any}
     output::Union{Nothing, Dict{String, Any}}
+    restart::Union{Nothing, Dict{String, Any}}
     partition::Dict{String, Any}
     precision::Dict{String, Any}
     derived::Union{Nothing, Tuple{AbstractDict, AbstractVector}}
@@ -145,6 +146,7 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     # §7.3–§7.6.
     step = resolve_step(m, config)
     output = resolve_plan_output(ctx)
+    restart = resolve_plan_restart(ctx)
     partition = resolve_partition(ctx, root)
     precision, psources = resolve_precision(ctx, root)
     haskey(config, "adjoint") && check_adjoint(ctx, root)
@@ -163,7 +165,7 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     else
         derived_and_validation(backend, ctx, schedule)
     end
-    return PlanDraft(ctx, stiff, schedule, step, output, partition, precision, derived)
+    return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived)
 end
 
 """
@@ -350,6 +352,7 @@ function plan_dict(d::PlanDraft)
         end
     end
     d.output === nothing || (out["output"] = d.output)
+    d.restart === nothing || (out["restart"] = d.restart)
     fj = forcing_json(ctx.model)
     fj === nothing || (out["forcing"] = fj)
     haskey(ctx.config, "adjoint") && (out["checkpoint_schedule"] = Dict{String, Any}("kind" => "all", "macro_steps" => 0))
