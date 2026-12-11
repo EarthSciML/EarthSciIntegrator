@@ -179,6 +179,31 @@ fn located_trials_on_threads_match_one_thread() {
     assert_eq!(one.rhs_calls, many.rhs_calls);
 }
 
+/// Restart files (D198): the located regimes, a pending event and the
+/// elements taken held after one last one invocation of the subcycle, and
+/// the leading nodes are not left run at its end, so a checkpoint holds all
+/// a resumed run needs. Resumed from its macro steps' checkpoints, on one
+/// thread and on two, with and without a leading solve, the located run is
+/// the uninterrupted one bit for bit.
+#[test]
+fn located_trials_resume_from_a_checkpoint() {
+    for lead in [false, true] {
+        let (rc, model) = if lead {
+            with_leading_solve("locate")
+        } else {
+            inputs("locate")
+        };
+        let dir = scratch(&["resume", if lead { "lead" } else { "plain" }]);
+        let path = write_inputs(&dir.join("src"), rc, &model);
+        for threads in [1, 2] {
+            let (out, spec, _) = run(&path, &dir.join(format!("t{threads}")), threads);
+            let resumed = earthsci_integrator::conformance::check_resume(&spec, &out)
+                .unwrap_or_else(|e| panic!("lead {lead}, {threads} threads: {e}"));
+            assert!(resumed > 0, "no interior checkpoint to resume from");
+        }
+    }
+}
+
 /// `case` with a leading solve: the algebraic `z`, `z + z³ = x` per cell,
 /// solved at each substep's start (`after`).
 fn with_leading_solve(case: &str) -> (Value, Value) {
