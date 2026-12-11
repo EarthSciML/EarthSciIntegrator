@@ -554,8 +554,14 @@ pub struct Checkpoint<T> {
     pub p: Vec<f64>,
     /// Per `every` node id, the end of its last firing before this
     /// boundary (an `every` node that has not fired is absent: its window
-    /// starts at the run's start).
+    /// starts at the run's start). Serialized in id order, so that a
+    /// checkpoint written twice is the same bytes (restart files, §6).
+    #[serde(serialize_with = "sorted_every")]
     pub every: HashMap<String, f64>,
+}
+
+fn sorted_every<S: serde::Serializer>(m: &HashMap<String, f64>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(m.iter().collect::<BTreeMap<_, _>>())
 }
 
 impl<T: Scalar> Checkpoint<T> {

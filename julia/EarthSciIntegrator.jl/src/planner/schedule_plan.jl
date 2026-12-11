@@ -679,6 +679,24 @@ function check_schedule(ctx, root::SNode)
     if !isempty(sink_cadences(m, get(ctx.config, "output", Dict()))) && !("output" in get(step, "hit", []))
         refuse("run_config_invalid", "/step/hit", "configured sink times require output in step.hit")
     end
+    # Restart times (D198) are tstops named by `restart` in step.hit, and a
+    # restart is taken at a macro-step boundary, so under `dt` each falls on
+    # one even when the root lands on stops itself.
+    restart_every = get(get(ctx.config, "restart", Dict()), "every", nothing)
+    if restart_every !== nothing && !("restart" in get(step, "hit", []))
+        refuse("run_config_invalid", "/step/hit", "restart times require restart in step.hit")
+    end
+    if haskey(step, "dt") && restart_every !== nothing
+        dt = plan_duration(m, step["dt"], "/step/dt")
+        d = plan_duration(m, restart_every, "/restart/every")
+        t0, tf = ctx.time
+        for τ in output_times(d, t0, tf)
+            on_fixed_step(t0, tf, dt, τ) || refuse(
+                "tstop_off_fixed_step", "/restart/every",
+                "restart time $τ s is off the fixed step $dt s"
+            )
+        end
+    end
     if haskey(step, "dt")
         dt = plan_duration(m, step["dt"], "/step/dt")
         lands_inside = is_leaflike(root) && (!haskey(root.spec, "dt") || !(root.spec["dt"] in ("step", "accumulated")))

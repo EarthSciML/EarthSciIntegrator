@@ -93,6 +93,7 @@ A derived document is a JSON object built as §6 describes and written as EarthS
 | `forcing` | Present only when the model has used data-fed parameters (§4.1, D87): for each used one, by flattened name, its `shape` (index-set names, `[]` for a scalar), the `source` and `file_variable` its `loader_fields` entry names, its `cadence` (`const` or `discrete`) and its `records_per_sample` (1 or 2, §4.1). It records what feeds each parameter and how, never where the data is or which data was read: no URL, path, record time or file hash appears (a run's report records the data it read, D87). A data-fed parameter nothing reads is not listed, so the runtime builds no provider for it (spec/operator-interface.md §8.4.2). |
 | `schedule` | The **resolved** schedule (§7.1): the run-config grammar with no `"auto"` anywhere, every leaf's options explicit, every default operator named, and an `id` on every node. |
 | `step` | The macro-step control, as resolved (§7.3). |
+| `restart` | Present exactly when the run config has `restart` (D198): the restart directory as an absolute path, the restart times, and `from` when given (§7.3). |
 | `partition` | Rank and tile grids, halo per horizontal axis, and shard counts per leaf (§7.4). |
 | `precision` | Every precision role for every leaf, by node id (§7.5). |
 | `checkpoint_schedule` | Present exactly when the run config has `adjoint`; a placeholder until M4 (§7.6, D78). |
@@ -659,7 +660,33 @@ Each writer claims a fresh destination and flushes one-record time shards as
 the run advances. On an I/O error the already-committed records remain
 readable through each group's manifest. The error identifies the store,
 group, record time and recorded commit counts. Replay leaves the stores
-untouched. Resume and MPI region writers are outside this append contract.
+untouched. A run resumed from a restart file (below) reopens each stream at
+the restart time: it keeps the records up to it, truncates any later ones,
+checks the count against its own and the restart file's, and appends from
+there. A run under `restart.from: "latest"` that finds no restart file
+starts at $t_0$ and first removes the streams this integrator wrote at its
+sinks' destinations (each one's arrays, manifest and writer claim), so a job
+killed before its first restart can be resubmitted unchanged. MPI region
+writers are outside this append contract.
+
+#### Restart
+
+When a run config has `restart` (spec/run-config.md §7.3, D198), `plan.json`
+carries a `restart` object: `path`, the restart directory resolved against
+the run config's directory as a sink's path is (an absolute local path);
+`times`, the restart times, the multiples of `every` from model time zero in
+$(t_0, t_f]$ taken as output times are, or $[t_f]$ without `every`; and
+`from` when given, `"latest"` as written or the absolute path of a restart
+file resolved the same way. Rule 9 checks the restart times: with `every`,
+`step.hit` must include `restart` (`run_config_invalid` at `/step/hit`),
+checked right after the same check for sinks; and under a fixed `step.dt`
+each restart time must be on the fixed step (`tstop_off_fixed_step` at
+`/restart/every`), checked before the other tstops and whether or not the
+root lands on stops itself, since a restart is taken at a macro-step
+boundary. Successive restart times within one landing tolerance are
+`run_config_invalid` at `/restart/every`, and `restart` together with
+`adjoint` is `run_config_invalid` at `/restart`. The runtime makes the
+restart times tstops.
 
 ### 7.4 Partition
 

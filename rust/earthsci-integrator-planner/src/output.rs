@@ -51,6 +51,19 @@ pub struct Variable {
     pub units: Option<String>,
 }
 
+/// The resolved `restart` of a run config (spec/run-config.md §7.3,
+/// spec/plan.md §7.3, D198): the directory restart files are written to,
+/// the restart times, and the run's start, when it resumes.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restart {
+    pub path: PathBuf,
+    pub times: Vec<f64>,
+    /// `"latest"`, or the absolute path of one restart file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
 /// An injective encoding that keeps ordinary ESM names readable.
 pub fn node_name(name: &str) -> String {
     let mut node = String::new();
@@ -369,4 +382,54 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
         }),
         sinks: resolved,
     }))
+}
+
+/// The run config's `restart` (spec/run-config.md §7.3, D198), resolved:
+/// `path` and a `from` file against the run config's directory, and the
+/// restart times, the multiples of `every` from model time zero in
+/// `(t0, tf]` as output times are taken, or `tf` alone without `every`.
+/// Rule 9 has checked that the times are tstops on the macro step.
+pub(crate) fn resolve_restart(
+    rc: &RunConfig,
+    model: &ModelInfo,
+    iv: Interval,
+) -> Result<Option<Restart>> {
+    let Some(r) = rc.at("/restart") else {
+        return Ok(None);
+    };
+    let invalid = |at: &str, msg: String| refuse(codes::RUN_CONFIG_INVALID, at, msg);
+    if rc.at("/adjoint").is_some() {
+        return Err(invalid(
+            "/restart",
+            "restart resumes a forward run; an adjoint run keeps its own checkpoints".into(),
+        ));
+    }
+    let local = |at: &str, path: &str| {
+        if path.contains("://") || path.contains('\0') {
+            return Err(invalid(at, "expected a local filesystem path".into()));
+        }
+        local_path(&rc.dir().join(path)).map_err(|e| invalid(at, e.to_string()))
+    };
+    let path = local("/restart/path", r["path"].as_str().expect("validated path"))?;
+    let times = match r.get("every") {
+        Some(v) => {
+            let d = duration(v, "/restart/every", model)?;
+            let mut times: Vec<_> = multiples(d, iv).collect();
+            times.dedup();
+            if times.windows(2).any(|w| crate::schedule::lands(w[0], w[1])) {
+                return Err(invalid(
+                    "/restart/every",
+                    "successive restart times fall within the same landing tolerance".into(),
+                ));
+            }
+            times
+        }
+        None => vec![iv.end],
+    };
+    let from = match r.get("from").and_then(Value::as_str) {
+        None => None,
+        Some("latest") => Some("latest".to_string()),
+        Some(f) => Some(local("/restart/from", f)?.to_string_lossy().into_owned()),
+    };
+    Ok(Some(Restart { path, times, from }))
 }

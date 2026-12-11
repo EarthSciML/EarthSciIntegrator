@@ -1653,14 +1653,40 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
             ));
         }
     }
+    // Restart times (D198) are tstops, named by `restart` in step.hit like
+    // output times; a restart is taken at a macro-step boundary, so under
+    // `dt` each must fall on one even when the root lands on stops itself.
+    let restart_every = cx.rc.at("/restart/every");
+    if restart_every.is_some() {
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if !hit.is_some_and(|h| h.iter().any(|v| v == "restart")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "restart times require restart in step.hit",
+            ));
+        }
+    }
     let Some(dt) = cx.rc.at("/step/dt") else {
         return Ok(());
     };
+    let iv = cx.interval;
+    if let Some(every) = restart_every {
+        let dt = duration(dt, "/step/dt", cx.info)?;
+        let every = duration(every, "/restart/every", cx.info)?;
+        if let Some(t) = multiples(every, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+        {
+            return Err(refuse(
+                codes::TSTOP_OFF_FIXED_STEP,
+                "/restart/every",
+                format!("restart time {t} s is off the fixed step {dt} s"),
+            ));
+        }
+    }
     if root_lands_itself(root) {
         return Ok(());
     }
     let dt = duration(dt, "/step/dt", cx.info)?;
-    let iv = cx.interval;
     if let Some(m) = cx.rc.at("/step/hit_multiples") {
         let m = duration(m, "/step/hit_multiples", cx.info)?;
         if let Some(tau) = multiples(m, iv).find(|t| !on_fixed_boundary(*t, iv.start, iv.end, dt)) {
