@@ -332,6 +332,9 @@ pub struct LeafSpec<T: Scalar> {
     /// `every` (`hold: "tendency"`): re-evaluated only on steps that contain
     /// a firing time `phase + k·period`, and held in between (D145).
     pub frozen_every: Vec<Option<(f64, f64)>>,
+    /// Names of the model DOFs, for the message of a fixed-step leaf
+    /// whose new state is not finite ([`DofNames::describe`]).
+    pub dof_names: Arc<DofNames>,
 }
 
 /// A unit leaf's link to its operators and its re-sharding signal
@@ -581,6 +584,117 @@ pub struct LeafOutcome<T> {
     /// failed, when they recorded a reason.
     pub failure: Option<String>,
 }
+
+/// Names model DOFs in diagnostics: each state's first canonical DOF,
+/// extents and name, in the canonical order of spec/plan.md §2 (states by
+/// name, each array's cells column-major), and, where a problem has no
+/// extents (the hand-written toys), the variable name of each DOF.
+#[derive(Debug, Clone, Default)]
+pub struct DofNames {
+    /// `(first DOF, extents, name)`, ascending by first DOF.
+    states: Vec<(usize, Vec<usize>, String)>,
+    /// The variable name of each DOF, when there are no extents.
+    variables: Vec<String>,
+}
+
+impl DofNames {
+    /// From a problem's state extents and per-DOF variable names.
+    pub fn new(
+        extents: &std::collections::BTreeMap<String, (usize, Vec<usize>)>,
+        variables: &[String],
+    ) -> Self {
+        let mut states: Vec<(usize, Vec<usize>, String)> = extents
+            .iter()
+            .map(|(name, (first, ext))| (*first, ext.clone(), name.clone()))
+            .collect();
+        states.sort_by_key(|s| s.0);
+        DofNames {
+            states,
+            variables: variables.to_vec(),
+        }
+    }
+
+    /// Model DOF `dof` as `name[i, j, …]`, the cell's 1-based indices along
+    /// the state's index sets (column-major: the first index varies
+    /// fastest), `name` for a scalar state, or `DOF n` when it is unnamed.
+    pub fn describe(&self, dof: usize) -> String {
+        let at = self.states.partition_point(|s| s.0 <= dof);
+        if at > 0 {
+            let (first, ext, name) = &self.states[at - 1];
+            let len: usize = ext.iter().product();
+            let mut r = dof - first;
+            if r < len.max(1) {
+                if ext.is_empty() {
+                    return name.clone();
+                }
+                let idx: Vec<String> = ext
+                    .iter()
+                    .map(|&e| {
+                        let i = r % e;
+                        r /= e;
+                        (i + 1).to_string()
+                    })
+                    .collect();
+                return format!("{name}[{}]", idx.join(", "));
+            }
+        }
+        match self.variables.get(dof) {
+            Some(v) => format!("{v} (DOF {dof})"),
+            None => format!("DOF {dof}"),
+        }
+    }
+
+    /// Why a fixed-step leaf's new state `unew` is not finite: its first
+    /// non-finite entry, named, with its value at the step's start `u`,
+    /// how many entries are not finite, and the step. `None` when every
+    /// entry is finite. Leaf index `i` is model DOF `dofs[i]`.
+    pub fn nonfinite<T: Scalar>(
+        &self,
+        dofs: &[usize],
+        u: &[T],
+        unew: &[T],
+        (step, t, h): (u64, f64, f64),
+    ) -> Option<String> {
+        let bad: Vec<usize> = (0..unew.len()).filter(|&i| !unew[i].is_finite()).collect();
+        let &i = bad.first()?;
+        let dof = |i: usize| dofs.get(i).copied().unwrap_or(i);
+        let start = |i: usize| u.get(i).map_or_else(|| "?".to_string(), |x| format!("{x}"));
+        // The others, up to NONFINITE_LISTED in all, so that the states
+        // a non-finite tendency reached can be told apart.
+        let others: Vec<String> = bad
+            .iter()
+            .skip(1)
+            .take(NONFINITE_LISTED - 1)
+            .map(|&k| format!("{} ({})", self.describe(dof(k)), start(k)))
+            .collect();
+        let others = if others.is_empty() {
+            String::new()
+        } else {
+            let more = bad.len().saturating_sub(NONFINITE_LISTED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            format!(
+                "; also non-finite, with the value at the step's start: {}{more}",
+                others.join(", ")
+            )
+        };
+        Some(format!(
+            "first non-finite state {} = {} (model DOF {}; {} at the step's start; \
+             {} non-finite in all), in step {step} of the invocation, from t = {t} with h = {h}{others}",
+            self.describe(dof(i)),
+            unew[i],
+            dof(i),
+            start(i),
+            bad.len(),
+        ))
+    }
+}
+
+/// How many non-finite entries [`DofNames::nonfinite`] names.
+const NONFINITE_LISTED: usize = 16;
 
 impl<T: Scalar> LeafSpec<T> {
     /// A fresh persistent state.
@@ -1930,6 +2044,22 @@ impl<T: Scalar> LeafSpec<T> {
                 }
                 if singular || w.unew().iter().any(|x| !x.is_finite()) {
                     out.retcode = Retcode::Unstable;
+                    if out.failure.is_none() {
+                        // A scope unit's leaf index i is model DOF
+                        // model_dofs[i], not its own dofs[i] (unit-local).
+                        let unit_dofs = self.unit.as_ref().map(|un| un.target.model_dofs());
+                        let dofs = unit_dofs.as_deref().unwrap_or(&self.dofs);
+                        let step = (out.accepted + 1, t, h);
+                        let nonfinite = self.dof_names.nonfinite(dofs, u, w.unew(), step);
+                        out.failure = match (singular, nonfinite) {
+                            (true, Some(m)) => Some(format!("singular matrix; {m}")),
+                            (true, None) => Some(format!(
+                                "singular matrix (every entry of the new state finite), in step {} of the invocation, from t = {t} with h = {h}",
+                                step.0
+                            )),
+                            (false, m) => m,
+                        };
+                    }
                     break;
                 }
                 if violation {
@@ -2467,7 +2597,10 @@ impl<T: Scalar> Bound<'_, T> {
                         continue;
                     }
                     MatrixStorage::SparseBlock(matrix) => {
-                        if planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced) {
+                        // A guard cannot borrow `matrix` mutably.
+                        let reduced =
+                            planned.jac_reduced(matrix, dofs, model_u, p, t, &mut sc.reduced);
+                        if reduced {
                             continue;
                         }
                     }
@@ -2728,6 +2861,49 @@ mod tests {
     use crate::planned::load_plan;
     use crate::schedule::RunSpec;
     use std::path::Path;
+
+    #[test]
+    fn dof_names_describe_cells_column_major() {
+        // Two states in canonical order: "A" over (3, 2) at DOFs 0..6, the
+        // scalar "b" at DOF 6, "c" over (2) at DOFs 7..9.
+        let mut ext = std::collections::BTreeMap::new();
+        ext.insert("A".to_string(), (0, vec![3, 2]));
+        ext.insert("b".to_string(), (6, vec![]));
+        ext.insert("c".to_string(), (7, vec![2]));
+        let names = DofNames::new(&ext, &[]);
+        assert_eq!(names.describe(0), "A[1, 1]");
+        // Column-major: the first index varies fastest.
+        assert_eq!(names.describe(1), "A[2, 1]");
+        assert_eq!(names.describe(4), "A[2, 2]");
+        assert_eq!(names.describe(6), "b");
+        assert_eq!(names.describe(8), "c[2]");
+        assert_eq!(names.describe(9), "DOF 9");
+        // Without extents, the per-DOF variable names.
+        let toy = DofNames::new(&Default::default(), &["y1".into(), "y2".into()]);
+        assert_eq!(toy.describe(1), "y2 (DOF 1)");
+        // The first non-finite entry of a leaf over model DOFs [7, 8].
+        let m = names
+            .nonfinite(&[7, 8], &[1.0, 2.0], &[3.0, f64::NAN], (4, 0.5, 0.1))
+            .unwrap();
+        assert!(m.starts_with("first non-finite state c[2] = NaN (model DOF 8; 2 at the step's start; 1 non-finite in all), in step 4"), "{m}");
+        assert!(!m.contains("also non-finite"), "{m}");
+        let m = names
+            .nonfinite(
+                &[0, 7, 8],
+                &[1.0, 2.0, 3.0],
+                &[f64::NAN, 3.0, f64::INFINITY],
+                (1, 0.0, 0.1),
+            )
+            .unwrap();
+        assert!(m.starts_with("first non-finite state A[1, 1] = NaN"), "{m}");
+        assert!(
+            m.ends_with("; also non-finite, with the value at the step's start: c[2] (3)"),
+            "{m}"
+        );
+        assert!(names
+            .nonfinite(&[7], &[1.0], &[3.0], (1, 0.0, 0.1))
+            .is_none());
+    }
 
     #[test]
     fn full_state_banded_jacobian_caches_column_offsets() {

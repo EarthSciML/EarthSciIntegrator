@@ -1,0 +1,15 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../fixtures/operator_bind_dt/model.esm",
+  "operators": {
+    "relax": {"select": {"components": "Relax"}, "bind_dt": {"Relax.dt": "node"}},
+    "decay": {"select": {"components": "Decay"}}
+  },
+  "step": {"dt": 0.25},
+  "schedule": {
+    "sequence": [
+      {"leaf": "relax", "alg": "ForwardEuler", "dt": "step", "bind_dt": {"Relax.dt": "macro"}},
+      {"leaf": "decay", "alg": "ForwardEuler", "dt": "step"}
+    ]
+  }
+}

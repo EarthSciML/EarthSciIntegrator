@@ -607,6 +607,65 @@ fn a_failed_unit_leaves_the_merge_aligned_and_thread_independent() {
     }
 }
 
+/// A fixed-step scoped leaf that goes Unstable names the model's state:
+/// a unit's leaf indices are local, its model DOFs those its unit holds.
+/// `Mix.a` and `Mix.u` over 6 cells (`Mix.u` at model DOFs 6..12), and
+/// Forward Euler at dt 1 overflows `Mix.u` at cell 5 (rate 1000).
+#[test]
+fn a_scoped_fixed_step_leaf_names_the_model_state_on_unstable() {
+    let idx = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let decay = |rate: Value, v: &str| {
+        json!({"lhs": {"op": "D", "args": [v], "wrt": "t"},
+               "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                  "ranges": {"i": {"from": "cell"}},
+                  "expr": {"op": "*", "args": [-1, rate, idx(v)]}}})
+    };
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "unstable_cell"},
+        "index_sets": {"cell": {"kind": "interval", "size": 6}},
+        "models": {"Mix": {
+            "variables": {
+                "a": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "u": {"type": "unknown", "shape": ["cell"], "default": 1.5},
+                "r": {"type": "parameter", "shape": ["cell"],
+                      "default": [0.01, 0.02, 0.03, 0.04, 1000.0, 0.05]}
+            },
+            "equations": [decay(json!(0.1), "a"), decay(idx("r"), "u")]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 200}}
+    });
+    for scope in ["cell", "shard"] {
+        let c = written_case(
+            &format!("m3.unstable_{scope}"),
+            &model,
+            json!({
+                "operators": {"decay": {"select": {"components": "Mix"}}},
+                "schedule": {
+                    "leaf": "decay",
+                    "alg": "ForwardEuler",
+                    "dt": 1,
+                    "control": {"dt_scope": scope},
+                    "partition": {"shards": 2}
+                },
+                "step": {"dt": 200, "hit": ["output"]},
+                "output": {"saveat": 200}
+            }),
+            [0.0, 200.0],
+            &[200.0],
+        );
+        let spec = run_spec(&c, lanes_threads(1, 1), &format!("unstable_{scope}"));
+        let out = invoke_root(&spec).expect("an invocation with a failed unit returns");
+        assert_eq!(out.retcode, earthsci_integrator::tape::Retcode::Unstable);
+        let failure = out.failure.unwrap_or_default();
+        assert!(
+            failure.contains("first non-finite state Mix.u[5] = ")
+                && failure.contains("(model DOF 10;"),
+            "{scope}: {failure}"
+        );
+    }
+}
+
 /// spec/adjoint.md §2.1 on a `dt_scope: cell` leaf: each cell integrates
 /// its part of a functional over time, summed in cell order. The integral
 /// is the same bit for bit over lane capacities and threads, and agrees
