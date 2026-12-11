@@ -562,9 +562,30 @@ pub fn check_schedule(
         .iter()
         .map(|(z, o)| (z.clone(), format!("the mapped list of operator {o}")))
         .collect();
+    // D201: the first `solve` node of each operator; a later one re-solves
+    // the same unknowns.
+    let mut first_solve: BTreeMap<String, &Node> = BTreeMap::new();
     for n in &nodes {
         if !is_solving(n, ops) {
             continue;
+        }
+        if matches!(n.kind, Kind::Solve) {
+            let o = solve_op(n);
+            if let Some(f) = first_solve.get(&o) {
+                if node_unknowns(f, ops, info) != node_unknowns(n, ops, info) {
+                    return Err(refuse(
+                        codes::SOLVE_NODES_INCONSISTENT,
+                        n.key_ptr("unknowns"),
+                        format!(
+                            "solve node {} lists other unknowns of operator {o} than solve node {} does; every solve node of an operator solves the same unknowns (D201)",
+                            n.id(),
+                            f.id()
+                        ),
+                    ));
+                }
+                continue;
+            }
+            first_solve.insert(o, n);
         }
         for z in node_unknowns(n, ops, info) {
             if let Some(first) = solver.get(&z) {
@@ -907,7 +928,35 @@ pub fn check_schedule(
             }
         }
     }
-    check_relax(&nodes, ops, info, has_adjoint)
+    check_relax(&nodes, ops, info, has_adjoint)?;
+    // D201: the solve nodes of one operator name the same frozen observeds,
+    // so its frozen documents (§6.5) serve each of them.
+    let mut first: BTreeMap<String, (&Node, Vec<String>, usize)> = BTreeMap::new();
+    for n in &nodes {
+        if !matches!(n.kind, Kind::Solve) {
+            continue;
+        }
+        let o = solve_op(n);
+        let (frozen, nfreeze) = node_frozen(n, info);
+        match first.get(&o) {
+            Some((f, ff, fk)) if *ff != frozen || *fk != nfreeze => {
+                return Err(refuse(
+                    codes::SOLVE_NODES_INCONSISTENT,
+                    n.key_ptr("method"),
+                    format!(
+                        "solve node {}'s method names the frozen observeds {frozen:?} of operator {o}, and solve node {}'s names {ff:?}; every solve node of an operator names the same ones (picard freeze, rel_change, scale, bounds, relax), since its frozen documents serve them all (D201)",
+                        n.id(),
+                        f.id()
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                first.insert(o, (n, frozen, nfreeze));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The parts of a `relax` method that name observeds (spec/methods.md §15.9,

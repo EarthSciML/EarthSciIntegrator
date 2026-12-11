@@ -1,0 +1,1 @@
+{"esm":"2.6.0","index_sets":{},"metadata":{"name":"alg"},"models":{"Box":{"equations":[{"lhs":{"args":["Box.x"],"op":"D","wrt":"t"},"rhs":0.0},{"lhs":{"args":["Box.z"],"op":"D","wrt":"t"},"rhs":{"args":["Box.x",{"args":[2,"Box.z"],"op":"*"}],"op":"-"}}],"variables":{"x":{"default":1.0,"type":"unknown"},"z":{"default":0.0,"type":"unknown"}}}}}

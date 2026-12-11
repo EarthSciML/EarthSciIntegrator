@@ -84,6 +84,7 @@ pub mod codes {
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
     pub const ALGEBRAIC_UNKNOWN_UNSOLVED: &str = "algebraic_unknown_unsolved";
     pub const ALGEBRAIC_UNKNOWN_SOLVED_TWICE: &str = "algebraic_unknown_solved_twice";
+    pub const SOLVE_NODES_INCONSISTENT: &str = "solve_nodes_inconsistent";
     pub const SOLVE_STRUCTURALLY_SINGULAR: &str = "solve_structurally_singular";
     pub const MAPPED_UNKNOWN_INVALID: &str = "mapped_unknown_invalid";
     pub const SOLVE_PAIRING_AMBIGUOUS: &str = "solve_pairing_ambiguous";
@@ -178,6 +179,7 @@ pub mod codes {
         OPERATOR_KIND_MISMATCH,
         ALGEBRAIC_UNKNOWN_UNSOLVED,
         ALGEBRAIC_UNKNOWN_SOLVED_TWICE,
+        SOLVE_NODES_INCONSISTENT,
         SOLVE_STRUCTURALLY_SINGULAR,
         MAPPED_UNKNOWN_INVALID,
         SOLVE_PAIRING_AMBIGUOUS,

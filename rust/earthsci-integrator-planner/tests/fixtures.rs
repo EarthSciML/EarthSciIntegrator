@@ -65,6 +65,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_column_imex", "stored"),
     ("toy_solve_limit", "after"),
     ("toy_solve_limit", "before"),
+    ("toy_resolve_decay", "resolve"),
+    ("toy_resolve_decay", "subcycle"),
     ("toy_subcycle_limit", "after"),
     ("toy_subcycle_limit", "before"),
     ("toy_subcycle_limit", "scalar"),

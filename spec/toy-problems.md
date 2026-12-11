@@ -138,6 +138,15 @@ An adaptive `subcycle` with `group` and `tolerance` (spec/run-config.md §4.8, s
 - Case `limits` (`group: ["cell"]`, `limits` `[{"name": "xlim", "expr": 0.1/Box.k}]`, `after: "z_solve"`, `resolution` `"none"`): each cell's substeps are $0.1/k_i$, $0.4224$ s at the first cell and $0.0025$ s at the second, the last ending at 1 by §10's stop rule; each cell's $x$, $z$ and substep count are those of a model of that cell alone under the same run config. Case `faq`: the same, the limit written as a `faq` over the cells with the output index $i$ (`reduce` `min`). Case `tolerance`: as `limits` with `tolerance` `{"reltol": 1e-3, "abstol": 1e-9}`, the limit capping each substep pair, again each cell as it is alone. Case `tolerance_whole`: no `group` and no `limits`, `tolerance` `{"reltol": 1e-4}`: one sequence of substep pairs for both cells.
 - Refusals (spec/plan.md §7.1, rule 23): the leaf over $w$ inside the subcycle (`subcycle-group-coupled`), the leaf over $v$ with `freeze: ["Box.x1"]` inside it (`subcycle-group-coupled-freeze`: the frozen observed's definition reads the first cell), and a limit over the `faq` maximum of $k$ over the cells (`subcycle-group-coupled-limit`) are `subcycle_group_coupled`.
 
+### 1.17 `resolve_decay` (D201)
+
+An algebraic operator solved at several `solve` nodes (spec/run-config.md §4.10). Fixture `toy_resolve_decay`.
+
+- Scalar algebraic unknown $z$ (`default` 0) with `2 z ~ x`; state $x$, $x(0) = 1$, $x' = -z$. On $[0, 1]$ with `step.dt` 0.5; every leaf is ForwardEuler with `dt` `step`.
+- Case `resolve`: `sequence[solve z (id z_before), leaf x, solve z (id z_after)]`. Each macro step sets $z = x/2$, takes $x \leftarrow x - Δ z = 0.75 x$, and solves again from the $x$ the leaf left, so $x(1) = 0.75^2 = 0.5625$ and $z(1) = 0.28125$; without `z_after`, $z(1)$ would be the step's starting $0.375$.
+- Case `subcycle`: `sequence[solve z (id z_start), subcycle n 2 (id substeps) over sequence[solve z (id z_sub), leaf x], solve z (id z_end)]`. Each substep of $h = 0.25$ solves $z = x/2$ and takes $x \leftarrow 0.875 x$, so $x(1) = 0.875^4 = 0.586181640625$ and $z(1) = 0.2930908203125$. The tape holds four solve records per macro step, one per node invocation, in schedule order.
+- Refusals (rule 20, D201): a re-solve of `phase_joint`'s operator that lists other unknowns (`solve-nodes-unknowns-differ`) and a re-solve of `picard_roots`'s operator by `newton` after a `picard` solve that freezes `Picard.nu` (`solve-nodes-frozen-differ`) are `solve_nodes_inconsistent`; `robertson_dae`'s conservation operator in a `coupled` node and then a `solve` node (`operator-coupled-and-solved`) is `operator_advanced_twice` (rule 5).
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
