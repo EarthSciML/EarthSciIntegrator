@@ -508,6 +508,11 @@ pub trait Operator<T: Scalar>: Send + Sync {
 pub trait MapOperator<T: Scalar>: Send + Sync {
     /// The operator's name in the schedule.
     fn name(&self) -> &str;
+    /// The operator as `Any`, for a backend that lowers the maps it knows
+    /// (the whole-step XLA backend, [`crate::xla_step`]); `None` by default.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
     /// Discrete forcing refresh times, empty for a map without data.
     fn forcing_refresh_times(&self) -> &[f64] {
         &[]
