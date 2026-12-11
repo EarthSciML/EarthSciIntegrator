@@ -63,6 +63,9 @@ pub struct Template<T: Scalar> {
     pub dt_mode: DtMode,
     /// `abstol` per species (equal over a species' cells).
     pub abstol: Vec<f64>,
+    /// Per species, whether it is left out of the error norm (D213); empty
+    /// when none is.
+    pub skip: Vec<bool>,
     pub reltol: f64,
     pub controller: Option<Controller>,
     pub dt0: Option<f64>,
@@ -405,6 +408,11 @@ impl<T: Scalar> ScopePlan<T> {
             tol: Tolerances {
                 abstol,
                 reltol: tp.reltol,
+                skip: if tp.skip.is_empty() {
+                    Vec::new()
+                } else {
+                    (0..n * m).map(|k| tp.skip[k / m]).collect()
+                },
             },
             controller: tp.controller.clone(),
             dt0: tp.dt0,

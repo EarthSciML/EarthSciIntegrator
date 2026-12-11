@@ -241,10 +241,7 @@ fn first_pair_is_estimated() {
 fn first_pair_falls_back_to_the_limit() {
     use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
     use earthsci_integrator_solvers::norm::Tolerances;
-    let tol = Tolerances {
-        abstol: vec![1e-8],
-        reltol: 1e-4,
-    };
+    let tol = Tolerances::new(vec![1e-8], 1e-4);
     let a = 1.5;
     let u0 = [1.0f64];
     let inp = InitDtInput {

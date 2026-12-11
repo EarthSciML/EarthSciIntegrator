@@ -897,6 +897,9 @@ impl<T: Scalar> LeafSpec<T> {
         sg.scratch.iter_mut().for_each(|x| *x = 0.0);
         // Unit index j = species·m + cell: per cell, the species in order.
         for (j, ((&ej, u0), u1)) in e.iter().zip(un).zip(unew).enumerate() {
+            if !self.tol.counts(j) {
+                continue;
+            }
             let mx = u0.to_f64().abs().max(u1.to_f64().abs());
             let r = ej / (self.tol.abstol[j] + self.tol.reltol * mx);
             sg.scratch[j % m] += r * r;
