@@ -214,11 +214,11 @@ jobs:
           # links; this crate's test binaries find the library here.
           echo "LD_LIBRARY_PATH=$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Whole-step XLA tests, bitwise against the host (no FMA3)
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2
         env:
           XLA_FLAGS: --xla_cpu_max_isa=AVX
       - name: Whole-step XLA tests, within tolerance (the runner's ISA)
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2
 
   cross-language:
     name: Julia ${{ matrix.version }} against Rust (conformance tier 3)

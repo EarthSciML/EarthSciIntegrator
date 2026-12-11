@@ -1,8 +1,8 @@
-//! Whole-step XLA (milestone M1 of `design_whole_step_xla.md`): a schedule
-//! of fixed-step explicit Runge–Kutta leaves, and `sequence` / `strang`
-//! nodes of them, run as ONE XLA program per run of steps, with every
-//! operator's right-hand-side document emitted into it as an EarthSciAST
-//! emission fragment.
+//! Whole-step XLA (milestones M1 and M2 of `design_whole_step_xla.md`): a
+//! schedule of fixed-step explicit Runge–Kutta leaves, plan maps and
+//! `split_explicit` nodes, and `sequence` / `strang` nodes of them, run as
+//! ONE XLA program per run of steps, with every operator's documents
+//! emitted into it as EarthSciAST emission fragments.
 //!
 //! # What is here
 //!
@@ -61,15 +61,46 @@
 //! which costs device memory for the per-step inputs, and not what they
 //! compute (D202).
 //!
+//! # Milestone M2: `split_explicit` and plan maps
+//!
+//! A `split_explicit` node's step and a plan map's application are
+//! branches of the same program ([`StepKind::Split`], [`StepKind::Map`];
+//! the emission is in `xla_split.rs`, D203). A split step reproduces
+//! [`crate::split`] in its arithmetic order: the frozen and `frozen_first`
+//! sums once at `y^n`, an XLA `while` over the three RK stages, each with
+//! its slow tendency, its held inputs (D176) and an inner `while` over its
+//! substeps, in which the lagged and carried inputs (D177), each fast
+//! leaf's step and the averaged inputs' sums (D178) are formed; then the
+//! scalar operators, the slow-only update and, after the last stage, the
+//! `finish_last` increment (D183). A fast leaf takes a forward step, or a
+//! linearized θ-step (D199) whose block system is assembled into the
+//! leaf's certified [`BlockReduction`] slots from its Jacobian document and
+//! row-equilibrated, factored and solved in XLA in the reduction's own
+//! elimination order, with the host's acceptance tests. A step whose final
+//! state is not finite where it advances, or whose factorization the host
+//! would not accept as it stands (it would retry without equilibration or
+//! with pivoted dense LU), raises the call's fault, and the call is
+//! replayed on the host. Every stage and substep time is computed on the
+//! host ([`split_times`]).
+//!
+//! [`BlockReduction`]: earthsci_integrator_solvers::reduction::BlockReduction
+//!
 //! # What is refused, with the construct named
 //!
-//! Everything else: adaptive or implicit leaves, maps, solves, subcycles,
-//! `every`, `split_explicit`, `bind_dt`, frozen operators, domains, DAEs,
-//! `dt_scope` units, integrands, held/lagged/carried/averaged inputs,
-//! switching surfaces, documents that load forcing or carry fail-closed
-//! runtime checks, step limits, a tape or history, restart files or a
-//! start from a checkpoint (D198), and precision other than f64. Later
-//! milestones lower more of these (M2 `split_explicit`, M3
+//! Adaptive or implicit leaves (outside a split's fast θ-steps), solves,
+//! subcycles, `every`, `bind_dt` and frozen operators on a leaf, domains,
+//! DAEs, `dt_scope` units, integrands, switching surfaces, documents that
+//! load forcing that changes over the run (held arrays and constant
+//! forcing are lowered) or carry a fail-closed check with no device form (a
+//! fault scan; a gather's subscript check is lowered, and a failing one
+//! faults the call), step limits, a tape or history, restart files or a
+//! start from a checkpoint (D198), and precision other than f64. In a
+//! `split_explicit` node: `scalar_last`, stage maps,
+//! `implicit_after`, a per-stage Jacobian, step-start inputs, held slow,
+//! frozen or finishing operators, a frozen `every` entry, a converged
+//! (Newton) θ-step, and a θ-step without a certified block reduction (M3
+//! lowers general implicit solves). A map with parameter targets or
+//! restricted to a group. Later milestones lower more of these (M3
 //! implicit solves, M4 Newton and adaptive control).
 
 use crate::leaf::{stop_rule, DtMode, LeafMethod, LeafSpec};
@@ -252,6 +283,63 @@ pub enum StepKind {
     /// A stop step shorter than `eps(t)`: accepted without computing it
     /// (spec/methods.md §10).
     Skip,
+    /// One step of `split_explicit` node `split` (an index into
+    /// [`StepPlan::splits`]) over `[t, t + h]`, its times laid out as
+    /// [`split_times`] lays them out.
+    Split { split: usize, times: Vec<f64> },
+    /// One application of map node `map` (an index into [`StepPlan::maps`]):
+    /// `times` is `[evaluation time, the node's Δ, the macro step]`.
+    Map { map: usize, times: Vec<f64> },
+}
+
+/// A `split_explicit` node of a lowered schedule.
+#[derive(Debug, Clone)]
+pub struct LoweredSplit {
+    /// Its index in the schedule's split nodes.
+    pub idx: usize,
+    pub id: String,
+    /// `ns`.
+    pub substeps: usize,
+}
+
+/// A map node of a lowered schedule.
+#[derive(Debug, Clone)]
+pub struct LoweredMap {
+    /// Its index in the schedule's maps.
+    pub idx: usize,
+    pub id: String,
+}
+
+/// The length of a split step's times ([`split_times`]) for `ns` substeps.
+pub fn split_times_len(ns: usize) -> usize {
+    3 + 3 * (3 + 2 * ns)
+}
+
+/// A split step's times from `t0` with step `delta` and `ns` substeps,
+/// each computed as [`crate::split`] computes it: `[t0, Δ, macro step]`,
+/// then per stage `k` its `[t_k, Δ_k, the first substep's τ as the held
+/// inputs bind it, ta_0..ta_{ns-1}, tb_0..tb_{ns-1}]` (the substeps past
+/// `m_k` zero), `ta_s` and `tb_s` a substep's start and end.
+pub fn split_times(t0: f64, delta: f64, macro_dt: f64, ns: usize) -> Vec<f64> {
+    let mut v = vec![t0, delta, macro_dt];
+    for (dk, mk, tau, ck) in crate::split::stages(delta, ns) {
+        v.push(t0 + ck);
+        v.push(dk);
+        v.push((t0 + tau) - t0);
+        let mut ta = vec![0.0; ns];
+        let mut tb = vec![0.0; ns];
+        for s in 0..mk {
+            ta[s] = t0 + s as f64 * tau;
+            tb[s] = if s + 1 == mk {
+                t0 + dk
+            } else {
+                t0 + (s + 1) as f64 * tau
+            };
+        }
+        v.extend(ta);
+        v.extend(tb);
+    }
+    v
 }
 
 /// One step of the run.
@@ -279,6 +367,8 @@ pub struct Sample {
 /// A run's steps, found on the host.
 pub struct StepPlan {
     pub leaves: Vec<LoweredLeaf>,
+    pub splits: Vec<LoweredSplit>,
+    pub maps: Vec<LoweredMap>,
     pub steps: Vec<Step>,
     pub samples: Vec<Sample>,
     /// Invocation paths, for errors.
@@ -288,20 +378,19 @@ pub struct StepPlan {
 }
 
 impl StepPlan {
-    /// The most stage times a step of any leaf has.
+    /// The most times a step has: a leaf's stage times, a split step's
+    /// [`split_times`], a map's three.
     pub fn max_stages(&self) -> usize {
-        self.leaves
-            .iter()
-            .map(|l| l.method.stages)
-            .max()
-            .unwrap_or(1)
-            .max(1)
+        let leaves = self.leaves.iter().map(|l| l.method.stages);
+        let splits = self.splits.iter().map(|s| split_times_len(s.substeps));
+        let maps = (!self.maps.is_empty()).then_some(3);
+        leaves.chain(splits).chain(maps).max().unwrap_or(1).max(1)
     }
 }
 
 fn refuse(what: impl std::fmt::Display) -> Error {
     Error::Unimplemented(format!(
-        "the xla_step backend does not lower {what} (whole-step XLA M1: fixed-step explicit leaves, sequence and strang)"
+        "the xla_step backend does not lower {what} (whole-step XLA M2: fixed-step explicit leaves, sequence, strang, plan maps and split_explicit)"
     ))
 }
 
@@ -384,6 +473,123 @@ fn lower_leaf(idx: usize, leaf: &LeafSpec<f64>) -> Result<LoweredLeaf, Error> {
     })
 }
 
+/// Checks that split node `idx` uses only what the lowering lowers.
+fn check_split(spec: &RunSpec<f64>, idx: usize) -> Result<(), Error> {
+    let sp = &spec.schedule.splits[idx];
+    let who = format!("split_explicit {}", sp.id);
+    let node: [(bool, &str); 4] = [
+        (sp.scalar_last.is_some(), "scalar_last operators (D181)"),
+        (!sp.stage_maps.is_empty(), "stage maps (D184)"),
+        (
+            !sp.implicit_after.is_empty(),
+            "implicit_after operators (D185)",
+        ),
+        (
+            sp.stage_jacobian,
+            "a per-stage Jacobian (D199, jacobian \"stage\")",
+        ),
+    ];
+    if let Some((_, what)) = node.iter().find(|c| c.0) {
+        return Err(refuse(format!("{who}: {what}")));
+    }
+    let plain = |what: &str, ops: &[Arc<dyn Operator<f64>>]| -> Result<(), Error> {
+        for op in ops {
+            if op.holds() || !op.switches().is_empty() {
+                return Err(refuse(format!(
+                    "{who}: {what} operator {}: held inputs or switching surfaces",
+                    op.name()
+                )));
+            }
+        }
+        Ok(())
+    };
+    if !sp.slow.binds.is_empty() {
+        return Err(refuse(format!("{who}: bind_dt on the slow operators")));
+    }
+    if sp.slow.frozen_every.iter().any(Option::is_some) {
+        return Err(refuse(format!("{who}: a frozen every entry")));
+    }
+    plain("slow", &sp.slow.ops)?;
+    plain("frozen", &sp.slow.frozen)?;
+    if let Some(ff) = &sp.frozen_first {
+        plain("frozen_first", &ff.ops)?;
+    }
+    if let Some(fl) = &sp.finish_last {
+        plain("finish_last", &fl.ops)?;
+    }
+    for f in &sp.fast {
+        let w = format!("{who}: fast leaf {}", f.id);
+        let forward = match &f.method {
+            LeafMethod::Erk(m) => {
+                m.stages == 1 && matches!(&m.form, ErkForm::Butcher { b, .. } if b[..] == [1.0])
+            }
+            LeafMethod::Imp(m, _) => matches!(
+                m.form,
+                earthsci_integrator_solvers::implicit::ImplicitForm::Theta { theta, .. } if theta == 0.0
+            ),
+            _ => false,
+        };
+        let linearized = matches!(
+            &f.method,
+            LeafMethod::Imp(m, _) if matches!(
+                m.form,
+                earthsci_integrator_solvers::implicit::ImplicitForm::Theta { linearized: true, .. }
+            )
+        );
+        if !forward && !linearized {
+            return Err(refuse(format!(
+                "{w}: its method {}, neither a forward step nor a linearized θ-step",
+                f.alg
+            )));
+        }
+        let checks: [(bool, &str); 6] = [
+            (
+                f.domain.as_ref().is_some_and(|d| !d.dofs.is_empty()),
+                "a domain",
+            ),
+            (f.dae.is_some(), "a DAE"),
+            (
+                f.scope.is_some() || f.unit.is_some(),
+                "dt_scope cell or shard",
+            ),
+            (!f.imex_implicit.is_empty(), "an IMEX split"),
+            (!f.frozen.is_empty(), "frozen operators"),
+            (
+                f.integrand.is_some() || !f.integrand_const.is_empty(),
+                "an integrand",
+            ),
+        ];
+        if let Some((_, what)) = checks.iter().find(|c| c.0) {
+            return Err(refuse(format!("{w}: {what}")));
+        }
+        for op in &f.ops {
+            if !op.switches().is_empty() {
+                return Err(refuse(format!(
+                    "{w}: operator {}: switching surfaces",
+                    op.name()
+                )));
+            }
+        }
+    }
+    if let Some(sc) = &sp.scalar {
+        for op in &sc.ops {
+            if !op.started().is_empty() {
+                return Err(refuse(format!(
+                    "{who}: scalar operator {}: step-start inputs (D181)",
+                    op.name()
+                )));
+            }
+            if !op.switches().is_empty() {
+                return Err(refuse(format!(
+                    "{who}: scalar operator {}: switching surfaces",
+                    op.name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The invocation path the schedule interpreter names an invocation by.
 fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
     if occurrence == 0 {
@@ -398,6 +604,10 @@ struct Planner<'a> {
     leaves: Vec<LoweredLeaf>,
     /// Schedule leaf index → index into `leaves`.
     by_idx: HashMap<usize, usize>,
+    splits: Vec<LoweredSplit>,
+    maps: Vec<LoweredMap>,
+    /// The macro step being planned: `[start, end]`.
+    macro_span: (f64, f64),
     steps: Vec<Step>,
     samples: Vec<Sample>,
     paths: Vec<String>,
@@ -448,14 +658,106 @@ impl Planner<'_> {
                 }
                 Ok(())
             }
-            SNode::Map { id, .. } => Err(refuse(format!("map {id}"))),
+            SNode::Map { id, idx } => {
+                let o = occ.entry(id.clone()).or_insert(0);
+                let path = invocation_path(k, id, *o);
+                *o += 1;
+                self.map(*idx, id, path, t0, t1)
+            }
             SNode::Solve { id, .. } => Err(refuse(format!("solve {id}"))),
-            SNode::SplitExplicit { id, .. } => Err(refuse(format!("split_explicit {id}"))),
+            SNode::SplitExplicit { id, idx } => {
+                let o = occ.entry(id.clone()).or_insert(0);
+                let path = invocation_path(k, id, *o);
+                *o += 1;
+                self.split(*idx, id, path, t0, t1)
+            }
             SNode::Every { id, .. } => Err(refuse(format!("every {id}"))),
             SNode::Subcycle { id, .. }
             | SNode::AdaptiveSubcycle { id, .. }
             | SNode::GroupedSubcycle { id, .. } => Err(refuse(format!("subcycle {id}"))),
         }
+    }
+
+    /// One application of map `idx` over `[t0, t1]`, as the interpreter
+    /// applies it.
+    fn map(&mut self, idx: usize, id: &str, path: String, t0: f64, t1: f64) -> Result<(), Error> {
+        let m = &self.spec.schedule.maps[idx];
+        if m.only.is_some() {
+            return Err(refuse(format!("map {id}: a map restricted to a group")));
+        }
+        if !m.op.param_writes().is_empty() {
+            return Err(refuse(format!("map {id}: parameter targets (D146)")));
+        }
+        let mi = match self.maps.iter().position(|x| x.idx == idx) {
+            Some(i) => i,
+            None => {
+                self.maps.push(LoweredMap {
+                    idx,
+                    id: id.to_string(),
+                });
+                self.maps.len() - 1
+            }
+        };
+        let pi = self.paths.len();
+        self.paths.push(path);
+        let macro_dt = self.macro_span.1 - self.macro_span.0;
+        let dt = match m.bind {
+            crate::leaf::BindKind::Macro => macro_dt,
+            _ => t1 - t0,
+        };
+        self.steps.push(Step {
+            // The interpreter evaluates a map at `max(t0, min_map_time)`,
+            // which is `t0` outside an `every` node (refused).
+            kind: StepKind::Map {
+                map: mi,
+                times: vec![t0, dt, macro_dt],
+            },
+            t: t0,
+            h: t1 - t0,
+            path: pi,
+            n: 1,
+        });
+        Ok(())
+    }
+
+    /// One step of split node `idx` over `[t0, t1]`.
+    fn split(&mut self, idx: usize, id: &str, path: String, t0: f64, t1: f64) -> Result<(), Error> {
+        let sp = &self.spec.schedule.splits[idx];
+        let si = match self.splits.iter().position(|x| x.idx == idx) {
+            Some(i) => i,
+            None => {
+                check_split(self.spec, idx)?;
+                self.splits.push(LoweredSplit {
+                    idx,
+                    id: id.to_string(),
+                    substeps: sp.substeps,
+                });
+                self.splits.len() - 1
+            }
+        };
+        let pi = self.paths.len();
+        self.paths.push(path);
+        let macro_dt = self.macro_span.1 - self.macro_span.0;
+        // The calls the host counts: the frozen_first sum, then per stage
+        // the slow tendency, one per fast leaf and substep, the scalar
+        // operators; the finishing operators once.
+        let mut calls = u64::from(sp.frozen_first.is_some());
+        for (_, mk, _, _) in crate::split::stages(t1 - t0, sp.substeps) {
+            calls += 1 + (mk * sp.fast.len()) as u64 + u64::from(sp.scalar.is_some());
+        }
+        calls += u64::from(sp.finish_last.is_some());
+        self.rhs_calls += calls;
+        self.steps.push(Step {
+            kind: StepKind::Split {
+                split: si,
+                times: split_times(t0, t1 - t0, macro_dt, sp.substeps),
+            },
+            t: t0,
+            h: t1 - t0,
+            path: pi,
+            n: 1,
+        });
+        Ok(())
     }
 
     /// The steps of one invocation of leaf `idx` over `[t0, t1]`, as
@@ -587,6 +889,9 @@ pub fn plan_steps(spec: &RunSpec<f64>) -> Result<StepPlan, Error> {
         spec,
         leaves: Vec::new(),
         by_idx: HashMap::new(),
+        splits: Vec::new(),
+        maps: Vec::new(),
+        macro_span: (0.0, 0.0),
         steps: Vec::new(),
         samples: Vec::new(),
         paths: Vec::new(),
@@ -594,6 +899,7 @@ pub fn plan_steps(spec: &RunSpec<f64>) -> Result<StepPlan, Error> {
     };
     for k in 0..spec.bounds.len().saturating_sub(1) {
         let (ta, tb) = (spec.bounds[k], spec.bounds[k + 1]);
+        pl.macro_span = (ta, tb);
         let mut occ = HashMap::new();
         pl.node(&spec.schedule.root, ta, tb, true, k, &mut occ)?;
         pl.samples.push(Sample {
@@ -604,6 +910,8 @@ pub fn plan_steps(spec: &RunSpec<f64>) -> Result<StepPlan, Error> {
     }
     Ok(StepPlan {
         leaves: pl.leaves,
+        splits: pl.splits,
+        maps: pl.maps,
         steps: pl.steps,
         samples: pl.samples,
         paths: pl.paths,
@@ -684,10 +992,63 @@ fn violates(leaf: &LoweredLeaf, u: &[f64]) -> bool {
 /// the lowered program is checked against, and the replay of a call whose
 /// program raised a fault. Fails as the schedule interpreter fails, with
 /// `Unstable` at the first step whose new state is not finite.
-pub fn run_host(plan: &StepPlan, steps: &[Step], u: &mut Vec<f64>, p: &[f64]) -> Result<(), Error> {
+pub fn run_host(
+    spec: &RunSpec<f64>,
+    plan: &StepPlan,
+    steps: &[Step],
+    u: &mut Vec<f64>,
+    p: &[f64],
+) -> Result<(), Error> {
+    // Each split node's persistent state, carried from step to step as the
+    // schedule interpreter carries it. A lowered split keeps none across
+    // steps (its frozen `every` entries are refused), so a call replayed
+    // from its start state starts from the initial one.
+    let mut split_persist: Vec<_> = plan
+        .splits
+        .iter()
+        .map(|ls| spec.schedule.splits[ls.idx].slow.initial_persist())
+        .collect();
     for st in steps {
-        let StepKind::Compute { leaf, times } = &st.kind else {
-            continue;
+        let (leaf, times) = match &st.kind {
+            StepKind::Compute { leaf, times } => (leaf, times),
+            StepKind::Skip => continue,
+            StepKind::Split { split, times } => {
+                // The schedule interpreter's own step.
+                let sp = &spec.schedule.splits[plan.splits[*split].idx];
+                // The macro step the split step is in: the last bound at
+                // or before its start.
+                let macro_step = spec
+                    .bounds
+                    .partition_point(|&b| b <= st.t)
+                    .saturating_sub(1);
+                let cx = crate::split::StepCtx {
+                    p,
+                    macro_dt: times[2],
+                    macro_step,
+                    tight_newton: false,
+                };
+                let persist = &mut split_persist[*split];
+                let hold_first = spec.schedule.split_hold_first(plan.splits[*split].idx);
+                sp.step_with_hold_first(u, st.t, st.t + st.h, &cx, persist, hold_first)?;
+                continue;
+            }
+            StepKind::Map { map, times } => {
+                let m = &spec.schedule.maps[plan.maps[*map].idx];
+                let mut q = p.to_vec();
+                for &(i, k) in &m.binds {
+                    q[i] = match k {
+                        crate::leaf::BindKind::Macro => times[2],
+                        _ => st.h,
+                    };
+                }
+                let mut out = u.clone();
+                let mut mask = Vec::new();
+                m.op.apply(&mut out, u, &q, times[0], times[1], &mut mask);
+                for &j in &m.writes {
+                    u[j] = out[j];
+                }
+                continue;
+            }
         };
         let leaf = &plan.leaves[*leaf];
         let mut e = HostExec {
@@ -731,9 +1092,15 @@ pub fn run_host(plan: &StepPlan, steps: &[Step], u: &mut Vec<f64>, p: &[f64]) ->
 }
 
 #[cfg(feature = "xla")]
-pub(crate) use lowered::OpLowering;
+pub(crate) use lowered::{HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering};
+#[cfg(feature = "xla")]
+#[path = "xla_split.rs"]
+mod xla_split;
 #[cfg(feature = "xla")]
 pub use lowered::{forward, StepProgram};
+#[cfg(feature = "xla")]
+#[doc(hidden)]
+pub use xla_split::{set_split_layout_probe, set_theta_call_work};
 
 #[cfg(feature = "xla")]
 mod lowered {
@@ -749,12 +1116,14 @@ mod lowered {
         XlaComputation, XlaOp,
     };
 
-    fn xe(e: xla::Error) -> String {
+    pub(crate) fn xe(e: xla::Error) -> String {
         e.to_string()
     }
 
-    /// One operator's right-hand side as a fragment, bound to the model
-    /// state.
+    /// One document as a fragment, its states bound to three slots: the
+    /// model state (0), the operator's held values (1, concatenated in
+    /// their order) and a zero vector (2, `zero_len` long).
+    #[derive(Clone)]
     pub(crate) struct OpLowering {
         pub name: String,
         /// The document's program; built with the `xla` compiler, so it has
@@ -767,6 +1136,13 @@ mod lowered {
         /// `(canonical start, program offset, length)` of what the operator
         /// adds into the model's tendency.
         pub writes: Vec<(usize, usize, usize)>,
+        /// Held arrays it loads as forcing: `(offset in the held values,
+        /// length, offset in its forcing input)`.
+        pub forcing: Vec<(usize, usize, usize)>,
+        /// The forcing input before the held arrays are placed in it: the
+        /// forcing that is constant over the run, zero elsewhere.
+        pub forcing_base: Vec<f64>,
+        pub zero_len: usize,
     }
 
     impl OpLowering {
@@ -776,6 +1152,333 @@ mod lowered {
                 .xla_fragment()
                 .expect("checked when the lowering was built")
         }
+    }
+
+    /// A held operator's documents (spec/plan.md §5.4.1, D176-D178).
+    pub(crate) struct HeldLowering {
+        pub names: Vec<String>,
+        pub lens: Vec<usize>,
+        /// The held-values document and each held observed's output block.
+        pub values: OpLowering,
+        pub value_slots: Vec<(usize, usize)>,
+        pub lag: Option<LagLowering>,
+        pub averaged: Option<SampleLowering>,
+        /// Whether it has step-start inputs (D181), which are not lowered.
+        pub started: bool,
+    }
+
+    /// The lagged-values document (D177): per lagged or carried observed,
+    /// its index among the held ones, its output block, and whether it is
+    /// carried.
+    pub(crate) struct LagLowering {
+        pub doc: OpLowering,
+        pub entries: Vec<(usize, (usize, usize), bool)>,
+    }
+
+    /// A sampled policy's document (D178): per sampled observed, its index
+    /// among the held ones and its output block.
+    pub(crate) struct SampleLowering {
+        pub doc: OpLowering,
+        pub entries: Vec<(usize, (usize, usize))>,
+    }
+
+    /// A plan map's document over the frozen layout, its frozen states
+    /// zero, and each target's `(canonical start, output offset, length)`.
+    pub(crate) struct MapLowering {
+        pub doc: OpLowering,
+        pub targets: Vec<(usize, usize, usize)>,
+    }
+
+    /// The model state `y`, the held values `held` (or a placeholder) and a
+    /// zero vector: the three slots an [`OpLowering`] binds.
+    pub(crate) fn emit_doc(
+        b: &XlaBuilder,
+        op: &OpLowering,
+        y: &XlaOp,
+        held: Option<&XlaOp>,
+        p: &XlaOp,
+        t: &XlaOp,
+    ) -> Result<Vec<earthsci_ast::simulate_array::tape::xla_emit::DuBlock>, String> {
+        let h = match held {
+            Some(h) => h.clone(),
+            None => placeholder(b)?,
+        };
+        let forcing = forcing_input(b, op, &op.forcing, &h)?;
+        let zero = zero_slot(b, op)?;
+        emit_slots(b, op, vec![y.clone(), h, zero], forcing, p, t)
+    }
+
+    /// A one-element slot for a binding that places nothing in it.
+    pub(crate) fn placeholder(b: &XlaBuilder) -> Result<XlaOp, String> {
+        b.c1(&[0.0f64]).map_err(xe)
+    }
+
+    /// The zero slot (2) of `op`.
+    pub(crate) fn zero_slot(b: &XlaBuilder, op: &OpLowering) -> Result<XlaOp, String> {
+        b.c0(0.0f64)
+            .and_then(|z| z.broadcast(&[op.zero_len.max(1) as i64]))
+            .map_err(xe)
+    }
+
+    /// `op`'s forcing input: its constant base with each `(offset in src,
+    /// length, offset in the forcing)` of `pieces` placed from `src`;
+    /// `None` when its document loads no forcing.
+    pub(crate) fn forcing_input(
+        b: &XlaBuilder,
+        op: &OpLowering,
+        pieces: &[(usize, usize, usize)],
+        src: &XlaOp,
+    ) -> Result<Option<XlaOp>, String> {
+        let Some(len) = op.fragment().forcing_len() else {
+            return Ok(None);
+        };
+        let base = if op.forcing_base.iter().any(|&x| x != 0.0) {
+            b.c1(&op.forcing_base).map_err(xe)?
+        } else {
+            b.c0(0.0f64)
+                .and_then(|z| z.broadcast(&[len as i64]))
+                .map_err(xe)?
+        };
+        Ok(Some(place(b, base, pieces, src)?))
+    }
+
+    /// `f` with each `(offset in src, length, offset in f)` of `pieces`
+    /// set from `src`.
+    pub(crate) fn place(
+        b: &XlaBuilder,
+        mut f: XlaOp,
+        pieces: &[(usize, usize, usize)],
+        src: &XlaOp,
+    ) -> Result<XlaOp, String> {
+        for &(ho, n, fo) in pieces {
+            let v = src
+                .slice_in_dim1(ho as i64, (ho + n) as i64, 0)
+                .map_err(xe)?;
+            let at = b.c0(fo as i32).map_err(xe)?;
+            f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+        }
+        Ok(f)
+    }
+
+    /// `op`'s document emitted with its binding's slots `slots` and its
+    /// forcing input `forcing`; its checks go to the open fault frame.
+    pub(crate) fn emit_slots(
+        b: &XlaBuilder,
+        op: &OpLowering,
+        slots: Vec<XlaOp>,
+        forcing: Option<XlaOp>,
+        p: &XlaOp,
+        t: &XlaOp,
+    ) -> Result<Vec<earthsci_ast::simulate_array::tape::xla_emit::DuBlock>, String> {
+        let frag = op.fragment();
+        let p = frag_params(b, p, op)?;
+        let fo = frag
+            .emit(
+                b,
+                &op.binding,
+                FragmentArgs {
+                    slots: &slots,
+                    p,
+                    t: t.clone(),
+                    forcing,
+                },
+            )
+            .map_err(|e| format!("document {}: {e}", op.name))?;
+        for c in &fo.checks {
+            let f = c.fault().ok_or_else(|| {
+                format!(
+                    "document {}: its fail-closed check of rule {} has no device form (a fault scan)",
+                    op.name,
+                    c.rule()
+                )
+            })?;
+            let f = f.map_err(|e| format!("document {}: its check: {e}", op.name))?;
+            FAULTS.with(|fr| match fr.borrow_mut().last_mut() {
+                Some(top) => {
+                    top.push(f);
+                    Ok(())
+                }
+                None => Err(format!(
+                    "document {}: its checks are emitted outside a fault frame",
+                    op.name
+                )),
+            })?;
+        }
+        Ok(fo.blocks)
+    }
+
+    thread_local! {
+        /// Per computation being built, the fault predicates of the
+        /// documents' fail-closed checks emitted into it.
+        static FAULTS: std::cell::RefCell<Vec<Vec<XlaOp>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The fault predicates of the checks the documents emitted into one
+    /// computation carry ([`emit_doc`]). Open one before emitting documents
+    /// into a computation, and [`Self::close`] it into the computation's
+    /// fault flag: a check that fails faults the call, which is then
+    /// replayed on the host, where the check raises its own error.
+    pub(crate) struct FaultFrame {
+        depth: usize,
+        open: bool,
+    }
+
+    impl FaultFrame {
+        pub(crate) fn open() -> FaultFrame {
+            let depth = FAULTS.with(|fr| {
+                let mut fr = fr.borrow_mut();
+                fr.push(Vec::new());
+                fr.len()
+            });
+            FaultFrame { depth, open: true }
+        }
+
+        /// `bad` or any fault emitted into the frame.
+        pub(crate) fn close(mut self, bad: &XlaOp) -> Result<XlaOp, String> {
+            self.open = false;
+            let faults = FAULTS.with(|fr| {
+                let mut fr = fr.borrow_mut();
+                assert_eq!(fr.len(), self.depth, "fault frames close in order");
+                fr.pop().expect("an open frame")
+            });
+            let mut bad = bad.clone();
+            for f in faults {
+                bad = bad.or(&f).map_err(xe)?;
+            }
+            Ok(bad)
+        }
+    }
+
+    impl Drop for FaultFrame {
+        fn drop(&mut self) {
+            if self.open {
+                // An error path: drop the frame and what it collected.
+                FAULTS.with(|fr| fr.borrow_mut().truncate(self.depth - 1));
+            }
+        }
+    }
+
+    /// The output region `[off, off + len)` of a fragment's blocks: zero
+    /// where no block writes it.
+    pub(crate) fn du_region(
+        b: &XlaBuilder,
+        blocks: &[earthsci_ast::simulate_array::tape::xla_emit::DuBlock],
+        off: usize,
+        len: usize,
+    ) -> Result<XlaOp, String> {
+        let zero = b.c0(0.0f64).map_err(xe)?;
+        let mut parts: Vec<XlaOp> = Vec::new();
+        let mut at = off;
+        let end = off + len;
+        let mut bs: Vec<_> = blocks
+            .iter()
+            .filter(|blk| blk.offset < end && blk.offset + blk.len > off)
+            .collect();
+        bs.sort_by_key(|blk| blk.offset);
+        for blk in bs {
+            let lo = blk.offset.max(at);
+            let hi = (blk.offset + blk.len).min(end);
+            if lo >= hi {
+                continue;
+            }
+            if lo > at {
+                parts.push(zero.broadcast(&[(lo - at) as i64]).map_err(xe)?);
+            }
+            let v = if lo == blk.offset && hi == blk.offset + blk.len {
+                blk.value.clone()
+            } else {
+                blk.value
+                    .slice_in_dim1((lo - blk.offset) as i64, (hi - blk.offset) as i64, 0)
+                    .map_err(xe)?
+            };
+            parts.push(v);
+            at = hi;
+        }
+        if at < end {
+            parts.push(zero.broadcast(&[(end - at) as i64]).map_err(xe)?);
+        }
+        if parts.len() == 1 {
+            Ok(parts.pop().expect("one part"))
+        } else {
+            parts[0].concat_in_dim(&parts[1..], 0).map_err(xe)
+        }
+    }
+
+    /// What an operator adds into the model's tendency, as a model-sized
+    /// vector with zeros between its writes; `None` when it writes nothing
+    /// but literal zeros.
+    pub(crate) fn contribution(
+        b: &XlaBuilder,
+        n: usize,
+        op: &OpLowering,
+        blocks: &[earthsci_ast::simulate_array::tape::xla_emit::DuBlock],
+    ) -> Result<Option<XlaOp>, String> {
+        let zero = b.c0(0.0f64).map_err(xe)?;
+        // The operator's writes in canonical order, zeros between them.
+        let mut pieces: Vec<(usize, XlaOp)> = Vec::new();
+        for &(cs, po, len) in &op.writes {
+            // A block's offset is its program offset, the layout `writes`
+            // index.
+            let block = blocks
+                .iter()
+                .find(|blk| blk.offset <= po && po + len <= blk.offset + blk.len);
+            let Some(block) = block else {
+                continue; // written as a literal zero
+            };
+            let bo = block.offset;
+            let v = if bo == po && len == block.len {
+                block.value.clone()
+            } else {
+                block
+                    .value
+                    .slice_in_dim1((po - bo) as i64, (po - bo + len) as i64, 0)
+                    .map_err(xe)?
+            };
+            pieces.push((cs, v));
+        }
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        pieces.sort_by_key(|x| x.0);
+        let mut parts: Vec<XlaOp> = Vec::new();
+        let mut at = 0usize;
+        for (cs, v) in pieces {
+            if cs > at {
+                parts.push(zero.broadcast(&[(cs - at) as i64]).map_err(xe)?);
+            }
+            let len = v.dims().map_err(xe)?[0];
+            at = cs + len;
+            parts.push(v);
+        }
+        if at < n {
+            parts.push(zero.broadcast(&[(n - at) as i64]).map_err(xe)?);
+        }
+        Ok(Some(if parts.len() == 1 {
+            parts.pop().expect("one part")
+        } else {
+            parts[0].concat_in_dim(&parts[1..], 0).map_err(xe)?
+        }))
+    }
+
+    /// `Σ_k f_k` over `ops` in order, from a zero vector (`+0.0 + du`, as
+    /// the host's zeroed output), each with its held values and
+    /// parameters.
+    pub(crate) fn sum_ops<'o>(
+        b: &XlaBuilder,
+        n: usize,
+        ops: impl IntoIterator<Item = (&'o OpLowering, Option<XlaOp>, XlaOp)>,
+        y: &XlaOp,
+        t: &XlaOp,
+    ) -> Result<XlaOp, String> {
+        let zero = b.c0(0.0f64).map_err(xe)?;
+        let mut out = zero.broadcast(&[n as i64]).map_err(xe)?;
+        for (op, held, p) in ops {
+            let blocks = emit_doc(b, op, y, held.as_ref(), &p, t)?;
+            if let Some(c) = contribution(b, n, op, &blocks)? {
+                out = (out + c).map_err(xe)?;
+            }
+        }
+        Ok(out)
     }
 
     /// [`StepExec`] in XLA: one step of one leaf, emitted into a builder.
@@ -818,86 +1521,14 @@ mod lowered {
             self.b.c0(a).map_err(xe)
         }
         fn rhs(&mut self, u: &XlaOp, t: &XlaOp) -> Result<XlaOp, String> {
-            let n = self.n;
-            let zero = self.b.c0(0.0f64).map_err(xe)?;
-            let mut out: Option<XlaOp> = None;
-            for op in self.ops {
-                let p = frag_params(self.b, &self.p, op)?;
-                let fo = op
-                    .fragment()
-                    .emit(
-                        self.b,
-                        &op.binding,
-                        FragmentArgs {
-                            slots: std::slice::from_ref(u),
-                            p,
-                            t: t.clone(),
-                            forcing: None,
-                        },
-                    )
-                    .map_err(|e| format!("operator {}: {e}", op.name))?;
-                if !fo.checks.is_empty() {
-                    return Err(format!(
-                        "operator {}: its document carries fail-closed runtime checks, which the xla_step backend does not lower yet",
-                        op.name
-                    ));
-                }
-                // The operator's writes in canonical order, zeros between
-                // them: the vector it adds into the tendency.
-                let mut pieces: Vec<(usize, XlaOp)> = Vec::new();
-                for &(cs, po, len) in &op.writes {
-                    // A block's offset is its program offset, the layout
-                    // `writes` index.
-                    let block = fo
-                        .blocks
-                        .iter()
-                        .find(|blk| blk.offset <= po && po + len <= blk.offset + blk.len);
-                    let Some(block) = block else {
-                        continue; // written as a literal zero
-                    };
-                    let bo = block.offset;
-                    let v = if bo == po && len == block.len {
-                        block.value.clone()
-                    } else {
-                        block
-                            .value
-                            .slice_in_dim1((po - bo) as i64, (po - bo + len) as i64, 0)
-                            .map_err(xe)?
-                    };
-                    pieces.push((cs, v));
-                }
-                if pieces.is_empty() {
-                    continue;
-                }
-                pieces.sort_by_key(|x| x.0);
-                let mut parts: Vec<XlaOp> = Vec::new();
-                let mut at = 0usize;
-                for (cs, v) in pieces {
-                    if cs > at {
-                        parts.push(zero.broadcast(&[(cs - at) as i64]).map_err(xe)?);
-                    }
-                    let len = v.dims().map_err(xe)?[0];
-                    at = cs + len;
-                    parts.push(v);
-                }
-                if at < n {
-                    parts.push(zero.broadcast(&[(n - at) as i64]).map_err(xe)?);
-                }
-                let contrib = if parts.len() == 1 {
-                    parts.pop().expect("one part")
-                } else {
-                    parts[0].concat_in_dim(&parts[1..], 0).map_err(xe)?
-                };
-                out = Some(match out {
-                    // `+0.0 + du`, as the host's zeroed output.
-                    None => (self.bcast(&zero)? + contrib).map_err(xe)?,
-                    Some(o) => (o + contrib).map_err(xe)?,
-                });
-            }
-            match out {
-                Some(o) => Ok(o),
-                None => self.bcast(&zero),
-            }
+            let p = &self.p;
+            sum_ops(
+                self.b,
+                self.n,
+                self.ops.iter().map(|op| (op, None, p.clone())),
+                u,
+                t,
+            )
         }
         fn stage(
             &mut self,
@@ -922,7 +1553,7 @@ mod lowered {
 
     /// The fragment's `p`: the plan's entries and fixed values, zero-padded
     /// to its length.
-    fn frag_params(b: &XlaBuilder, p: &XlaOp, op: &OpLowering) -> Result<XlaOp, String> {
+    pub(crate) fn frag_params(b: &XlaBuilder, p: &XlaOp, op: &OpLowering) -> Result<XlaOp, String> {
         let len = op.fragment().params_len();
         let np = p.dims().map_err(xe)?[0];
         // ext = [p, fixed values..., 0]; the fragment's p gathers from it.
@@ -957,6 +1588,9 @@ mod lowered {
     /// The compiled program of a [`StepPlan`].
     pub struct StepProgram {
         exe: PjRtLoadedExecutable,
+        /// Branches: the leaves', then the split nodes', then the maps'.
+        leaves: usize,
+        splits: usize,
         n: usize,
         np: usize,
         kmax: usize,
@@ -965,7 +1599,7 @@ mod lowered {
         pub compile_secs: f64,
     }
 
-    fn leaf_mask(
+    pub(crate) fn leaf_mask(
         b: &XlaBuilder,
         n: usize,
         runs: &[(usize, usize)],
@@ -1006,6 +1640,7 @@ mod lowered {
     ) -> Result<XlaComputation, String> {
         let b = XlaBuilder::new(&format!("leaf_{}", leaf.id));
         let arg = b.parameter_s(0, shape, "arg").map_err(xe)?;
+        let faults = FaultFrame::open();
         let u = arg.get_tuple_element(0).map_err(xe)?;
         let h = arg.get_tuple_element(1).map_err(xe)?;
         let times = arg.get_tuple_element(2).map_err(xe)?;
@@ -1053,6 +1688,7 @@ mod lowered {
                 .map_err(xe)?;
             bad = bad.or(&neg).map_err(xe)?;
         }
+        let bad = faults.close(&bad)?;
         let root = b.tuple(&[unew, bad]).map_err(xe)?;
         b.build(&root).map_err(xe)
     }
@@ -1067,7 +1703,7 @@ mod lowered {
     }
 
     /// A `PRED` constant.
-    fn pred(b: &XlaBuilder, v: bool) -> xla::Result<XlaOp> {
+    pub(crate) fn pred(b: &XlaBuilder, v: bool) -> xla::Result<XlaOp> {
         b.c0(i32::from(v))?.convert(PrimitiveType::Pred)
     }
 
@@ -1115,6 +1751,8 @@ mod lowered {
         pub(crate) fn build(
             plan: &StepPlan,
             lowered: &[Vec<OpLowering>],
+            splits: &[super::xla_split::SplitLowering],
+            maps: &[(MapLowering, Vec<(usize, crate::leaf::BindKind)>)],
             n: usize,
             np: usize,
             kmax: usize,
@@ -1130,12 +1768,18 @@ mod lowered {
                 f64s(vec![np as i64]),
                 Shape::array::<i32>(vec![]),
             ]);
-            let branches = plan
+            let mut branches = plan
                 .leaves
                 .iter()
                 .zip(lowered)
                 .map(|(l, ops)| leaf_branch(l, ops, &op_shape, n))
                 .collect::<Result<Vec<_>, _>>()?;
+            for s in splits {
+                branches.push(super::xla_split::split_branch(s, &op_shape, n)?);
+            }
+            for (m, lm) in maps.iter().zip(&plan.maps) {
+                branches.push(super::xla_split::map_branch(m, &op_shape, n, &lm.id)?);
+            }
             // (i, K, fault, u, p, h[kmax], times[kmax·smax], leaf[kmax])
             let carry_shape = Shape::tuple(vec![
                 Shape::array::<i32>(vec![]),
@@ -1231,6 +1875,8 @@ mod lowered {
             let exe = client()?.compile(&comp).map_err(xe)?;
             Ok(StepProgram {
                 exe,
+                leaves: plan.leaves.len(),
+                splits: plan.splits.len(),
                 n,
                 np,
                 kmax,
@@ -1272,6 +1918,7 @@ mod lowered {
             p: &PjRtBuffer,
             steps: &[Step],
         ) -> Result<(PjRtBuffer, Option<usize>), String> {
+            let (nl, ns) = (self.leaves, self.splits);
             let k = steps.len();
             if k > self.kmax {
                 return Err(format!("{k} steps for a program of at most {}", self.kmax));
@@ -1281,10 +1928,14 @@ mod lowered {
             let mut ls = vec![-1i32; self.kmax];
             for (i, st) in steps.iter().enumerate() {
                 hs[i] = st.h;
-                if let StepKind::Compute { leaf, times } = &st.kind {
-                    ls[i] = *leaf as i32;
-                    ts[i * self.smax..i * self.smax + times.len()].copy_from_slice(times);
-                }
+                let (branch, times) = match &st.kind {
+                    StepKind::Compute { leaf, times } => (*leaf, times),
+                    StepKind::Split { split, times } => (nl + split, times),
+                    StepKind::Map { map, times } => (nl + ns + map, times),
+                    StepKind::Skip => continue,
+                };
+                ls[i] = branch as i32;
+                ts[i * self.smax..i * self.smax + times.len()].copy_from_slice(times);
             }
             let cl = client()?;
             let hb = cl
@@ -1390,6 +2041,16 @@ mod lowered {
     ) -> Result<(StepPlan, StepProgram), Error> {
         let plan = plan_steps(spec)?;
         let lowered = lower_ops(&plan)?;
+        let splits = plan
+            .splits
+            .iter()
+            .map(|s| super::xla_split::lower_split(spec, s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let maps = plan
+            .maps
+            .iter()
+            .map(|m| super::xla_split::lower_map(spec, m))
+            .collect::<Result<Vec<_>, _>>()?;
         let need = needed_samples(spec, &plan);
         let mut longest = 0usize;
         let mut prev = 0usize;
@@ -1400,13 +2061,14 @@ mod lowered {
             }
         }
         let kmax = kmax.unwrap_or_else(|| longest.clamp(1, kmax_env())).max(1);
-        let prog = StepProgram::build(&plan, &lowered, spec.problem.n, np, kmax).map_err(|e| {
-            if e.contains("fail-closed runtime checks") {
-                refuse(e)
-            } else {
-                Error::Run(format!("xla_step: {e}"))
-            }
-        })?;
+        let prog = StepProgram::build(&plan, &lowered, &splits, &maps, spec.problem.n, np, kmax)
+            .map_err(|e| {
+                if e.contains("fail-closed runtime checks") {
+                    refuse(e)
+                } else {
+                    Error::Run(format!("xla_step: {e}"))
+                }
+            })?;
         Ok((plan, prog))
     }
 
@@ -1475,13 +2137,30 @@ mod lowered {
         let mut buf = prog.upload(&u).map_err(Error::Run)?;
         let mut done = 0usize;
         let mut calls = 0usize;
+        // With the profile on and one step per call, the time per kind of
+        // step.
+        let mut by_kind: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
         let mut replays = 0usize;
         for (s, _) in plan.samples.iter().zip(&need).filter(|x| *x.1) {
             while done < s.after {
                 let end = (done + prog.kmax()).min(s.after);
                 let steps = &plan.steps[done..end];
+                let call_start = Instant::now();
                 let (nb, fault) = prog.call(&buf, &pb, steps).map_err(Error::Run)?;
                 calls += 1;
+                if profile && steps.len() == 1 {
+                    let kind = match &steps[0].kind {
+                        StepKind::Compute { leaf, .. } => format!("leaf {}", plan.leaves[*leaf].id),
+                        StepKind::Skip => "skip".into(),
+                        StepKind::Split { split, .. } => {
+                            format!("split {}", plan.splits[*split].id)
+                        }
+                        StepKind::Map { map, .. } => format!("map {}", plan.maps[*map].id),
+                    };
+                    let e = by_kind.entry(kind).or_default();
+                    e.0 += 1;
+                    e.1 += call_start.elapsed().as_secs_f64();
+                }
                 if let Some(f) = fault {
                     // Replay the call on the host from where it started: the
                     // host path's error, or its result. Said on stderr
@@ -1496,7 +2175,7 @@ mod lowered {
                         steps[0].t
                     );
                     let mut v = prog.download(&buf).map_err(Error::Run)?;
-                    run_host(&plan, steps, &mut v, p)?;
+                    run_host(spec, &plan, steps, &mut v, p)?;
                     buf = prog.upload(&v).map_err(Error::Run)?;
                 } else {
                     buf = nb;
@@ -1519,6 +2198,12 @@ mod lowered {
                 "xla_step: {calls} calls, {replays} replayed on the host, integration {:.3} s",
                 run_start.elapsed().as_secs_f64()
             );
+            for (kind, (n, secs)) in &by_kind {
+                eprintln!(
+                    "  {kind:40} {n:6} calls {secs:10.3} s {:10.3} ms/call",
+                    1e3 * secs / *n as f64
+                );
+            }
         } else if replays > 0 {
             eprintln!("xla_step: {replays} of {calls} calls replayed on the host");
         }
