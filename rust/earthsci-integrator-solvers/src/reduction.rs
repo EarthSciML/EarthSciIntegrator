@@ -82,7 +82,8 @@ fn pivot_cost(below: usize, next: usize) -> u128 {
 }
 
 impl BlockReduction {
-    pub(crate) fn size(&self) -> usize {
+    /// The block size `n`.
+    pub fn size(&self) -> usize {
         self.order.len()
     }
 
@@ -97,16 +98,17 @@ impl BlockReduction {
     }
 
     /// The flat positions of the original matrix's structural entries.
-    pub(crate) fn entries(&self) -> &[usize] {
+    pub fn entries(&self) -> &[usize] {
         &self.positions[..self.entry_count]
     }
 
     /// The flat positions `i·n + j` the factorization reads or writes.
-    pub(crate) fn positions(&self) -> &[usize] {
+    pub fn positions(&self) -> &[usize] {
         &self.positions
     }
 
-    pub(crate) fn entry_slot(&self, row: usize, col: usize) -> Option<usize> {
+    /// The slot of the original entry `(row, col)`, the diagonal included.
+    pub fn entry_slot(&self, row: usize, col: usize) -> Option<usize> {
         let n = self.size();
         if row >= n || col >= n {
             return None;
@@ -120,6 +122,22 @@ impl BlockReduction {
             .binary_search(&(row * n + col))
             .ok()
             .map(|offset| start + offset)
+    }
+
+    /// The slot of any position the factorization reads or writes, fill
+    /// included.
+    pub fn slot(&self, row: usize, col: usize) -> Option<usize> {
+        self.slots.get(&(row * self.size() + col)).copied()
+    }
+
+    /// The elimination, in order: each pivot's row, the columns of its row
+    /// in U beyond the diagonal, and the rows below it with an entry in its
+    /// column (both ascending). [`Self::factor`] and [`Self::solve`] take
+    /// them in this order, a backend that reproduces them can too.
+    pub fn pivots(&self) -> impl Iterator<Item = (usize, &[usize], &[usize])> {
+        self.order
+            .iter()
+            .map(|p| (p.row, p.next.as_slice(), p.below.as_slice()))
     }
 
     fn new(n: usize, order: Vec<Pivot>, mut positions: Vec<usize>, entry_rows: Vec<usize>) -> Self {

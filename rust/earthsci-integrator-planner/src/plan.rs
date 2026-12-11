@@ -2450,6 +2450,11 @@ impl Planned {
         }
         out.insert("partition".into(), self.partition.clone());
         out.insert("precision".into(), self.precision.clone());
+        // The stepper (run-config §7.5, D202), copied when the run config
+        // names one, so a plan without it is unchanged.
+        if let Some(b) = self.run_config.at("/backend") {
+            out.insert("backend".into(), b.clone());
+        }
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
         }

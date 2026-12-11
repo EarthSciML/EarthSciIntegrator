@@ -309,7 +309,7 @@ Then, for both:
 
 The planner derives halo widths and shard sizing (architecture §3.2 pass 7). Results are bitwise identical for a fixed decomposition (D10); under `dt_scope` `cell` and `global` they are bitwise identical for every shard, tile and thread count within a rank (spec/partitioning.md §9.1, D97).
 
-## 7. Precision, adjoint, output, restart
+## 7. Precision, adjoint, output, restart, backend
 
 ### 7.1 `precision`
 
@@ -348,6 +348,15 @@ The math is in [`adjoint.md`](adjoint.md).
 ### 7.4 Data
 
 The run config names no data: where the data is, which records a parameter receives and how they are read are the model's own declarations (its `data_sources` and each data-fed parameter's `update.from`; spec/plan.md §4.1). The runtime's cache directory, offline mode and URL overrides are run-time options, not run-config keys (spec/operator-interface.md §8.4.2). A model with an operator that reads a time-varying data-fed parameter must name `forcing_refresh` in `step.hit` (§5; spec/plan.md §7.3).
+
+### 7.5 `backend`
+
+Which stepper runs the schedule (D202). The value is one of two strings; the default is `"host"`.
+
+- `"host"`: the schedule interpreter runs the steps on the host and evaluates each operator's documents with the compiler the runtime loads them with.
+- `"xla_step"`: the whole step is lowered to one XLA program, which advances the state over a run of steps without returning to the host between them. Every operator's documents must be built with the `xla` compiler. A runtime that does not lower a construct the schedule uses refuses the run, naming the construct (`Unimplemented`); it does not fall back to the host.
+
+The two backends take the same steps with the same methods. Their results agree to rounding, and bitwise when the XLA program does not contract multiply-adds (D202). A lowered step that fails, or whose linear solve the host would take differently than the lowered one (a retry without row equilibration or with pivoted dense LU, D203), is replayed on the host from the state its run of steps started from, so its result or its error is the host's. A fail-closed check a document carries (a read out of range) is a fault of the lowered step in the same way. The planner copies the key into the plan (spec/plan.md §3), so a plan records the stepper it was made for. A runtime that has no lowered stepper accepts `"host"` and refuses `"xla_step"`; the Julia runtime does so at 0.1.0.
 
 ## 8. Rules the planner checks
 

@@ -105,6 +105,10 @@
         ]
       }
     },
+    "backend": {
+      "description": "The run config's backend (run-config §7.5, D202), copied when the run config names one; absent means host.",
+      "$ref": "run-config.schema.json#/$defs/backend"
+    },
     "checkpoint_schedule": {"$ref": "#/$defs/checkpointSchedule"},
     "derived": {
       "description": "Every derived document the plan refers to, by path relative to plan.json.",
