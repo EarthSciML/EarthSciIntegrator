@@ -1809,6 +1809,8 @@ pub struct BoundWork<T> {
     /// The restriction used by the argument buffers and Jacobian offsets.
     /// `None` denotes the full model state.
     leaf_dofs: Option<Vec<usize>>,
+    /// `leaf_dofs` as contiguous runs `(model DOF, leaf index, length)`.
+    runs: Vec<(usize, usize, usize)>,
     /// The model state: the background, with the leaf's DOFs set by each call.
     state: Vec<T>,
     /// A model-state output; only the leaf's DOFs of it are read.
@@ -1832,6 +1834,11 @@ impl<T: Scalar> BoundWork<T> {
         BoundWork {
             n_model: leaf.n_model,
             leaf_dofs: leaf.is_partial().then(|| leaf.dofs.clone()),
+            runs: if leaf.is_partial() {
+                dof_runs(&leaf.dofs)
+            } else {
+                Vec::new()
+            },
             state: Vec::new(),
             out: Vec::new(),
             args: Vec::new(),
@@ -1905,10 +1912,30 @@ pub fn fires_in(period: f64, phase: f64, a: f64, b: f64) -> bool {
     tf >= a && tf < b
 }
 
-/// `v[dofs[i]] ← x[i]`.
-fn put<T: Copy>(v: &mut [T], dofs: &[usize], x: &[T]) {
-    for (&j, &a) in dofs.iter().zip(x) {
-        v[j] = a;
+/// `dofs` (ascending) as maximal runs of consecutive DOFs: `(first DOF,
+/// its index in dofs, length)`.
+fn dof_runs(dofs: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, &j) in dofs.iter().enumerate() {
+        match runs.last_mut() {
+            Some((m, _, n)) if *m + *n == j => *n += 1,
+            _ => runs.push((j, i, 1)),
+        }
+    }
+    runs
+}
+
+/// `v[dofs[i]] = x[i]`, with `dofs` given as its [`dof_runs`].
+fn put_runs<T: Copy>(v: &mut [T], runs: &[(usize, usize, usize)], x: &[T]) {
+    for &(m, i, n) in runs {
+        v[m..m + n].copy_from_slice(&x[i..i + n]);
+    }
+}
+
+/// `x[i] = v[dofs[i]]`, with `dofs` given as its [`dof_runs`].
+fn take_runs<T: Copy>(x: &mut [T], runs: &[(usize, usize, usize)], v: &[T]) {
+    for &(m, i, n) in runs {
+        x[i..i + n].copy_from_slice(&v[m..m + n]);
     }
 }
 
@@ -2025,7 +2052,6 @@ impl<T: Scalar> Bound<'_, T> {
         if !self.leaf.is_partial() {
             return g(u, xs, out);
         }
-        let dofs = &self.leaf.dofs;
         let n = self.leaf.n_model;
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
@@ -2036,21 +2062,20 @@ impl<T: Scalar> Bound<'_, T> {
             state,
             out: of,
             args,
+            runs,
             ..
         } = w;
-        put(state, dofs, u);
+        put_runs(state, runs, u);
         for (a, x) in args.iter_mut().zip(xs) {
-            put(a, dofs, x);
+            put_runs(a, runs, x);
         }
         let xm: Vec<&[T]> = args[..xs.len()].iter().map(|a| &a[..]).collect();
         match out {
             None => g(state, &xm, None),
             Some(o) => {
-                put(of, dofs, o);
+                put_runs(of, runs, o);
                 g(state, &xm, Some(&mut of[..]));
-                for (x, &j) in o.iter_mut().zip(dofs) {
-                    *x = of[j];
-                }
+                take_runs(o, runs, of);
             }
         }
     }
@@ -2098,7 +2123,7 @@ impl<T: Scalar> Bound<'_, T> {
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
         let model_u = if partial {
-            put(&mut w.state, &leaf.dofs, u);
+            put_runs(&mut w.state, &w.runs, u);
             w.state.as_slice()
         } else {
             u
@@ -2187,8 +2212,20 @@ impl<T: Scalar> Bound<'_, T> {
                 *o += x;
             }
             if let Some(slow) = self.stage_constant {
-                for (o, &j) in out.iter_mut().zip(&self.dofs) {
-                    *o += slow[j];
+                let guard = self.w.borrow();
+                match guard.as_ref() {
+                    Some(w) if self.leaf.is_partial() => {
+                        for &(m, i, n) in &w.runs {
+                            for (o, &x) in out[i..i + n].iter_mut().zip(&slow[m..m + n]) {
+                                *o += x;
+                            }
+                        }
+                    }
+                    _ => {
+                        for (o, &j) in out.iter_mut().zip(&self.dofs) {
+                            *o += slow[j];
+                        }
+                    }
                 }
             }
         }
