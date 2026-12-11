@@ -16,6 +16,7 @@
 use earthsci_ast::Compiler;
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::load_plan_with;
+use earthsci_integrator::restart::RestartSpec;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::xla_step::{
     compile, host_replays, needed_samples, plan_steps, run_host, StepBackend,
@@ -585,6 +586,32 @@ fn refusals() {
     let p = spec.problem.p.clone();
     let e = spec.forward_with_history(&u0, &p).unwrap_err().to_string();
     assert!(e.contains("forward only"), "{e}");
+    // So is a forward run from a checkpoint (here one of a host run of the
+    // same spec): the program starts only at t0.
+    let mut spec = spec;
+    spec.backend = StepBackend::Host;
+    let h = spec.forward_with_history(&u0, &p).unwrap();
+    spec.backend = StepBackend::XlaStep;
+    let cp = h.checkpoint(1).unwrap().into_owned();
+    let e = spec.forward_from(&cp).unwrap_err().to_string();
+    assert!(e.contains("starts only at t0"), "{e}");
+    // And restart files (D198), before any is written.
+    let dir = work().join("refuse.restart");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    spec.restart = Some(RestartSpec {
+        path: dir.clone(),
+        times: vec![0.1, 0.2],
+        from: None,
+        plan_sha256: None,
+    });
+    let e = spec.forward(&u0, &p).unwrap_err().to_string();
+    assert!(e.contains("restart files"), "{e}");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "a restart file was written"
+    );
 }
 
 /// The run config's `backend` (run-config §7.5, D202) reaches the plan and

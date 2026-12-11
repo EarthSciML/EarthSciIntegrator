@@ -67,8 +67,9 @@
 //! `every`, `split_explicit`, `bind_dt`, frozen operators, domains, DAEs,
 //! `dt_scope` units, integrands, held/lagged/carried/averaged inputs,
 //! switching surfaces, documents that load forcing or carry fail-closed
-//! runtime checks, step limits, a tape or history, and precision other
-//! than f64. Later milestones lower more of these (M2 `split_explicit`, M3
+//! runtime checks, step limits, a tape or history, restart files or a
+//! start from a checkpoint (D198), and precision other than f64. Later
+//! milestones lower more of these (M2 `split_explicit`, M3
 //! implicit solves, M4 Newton and adaptive control).
 
 use crate::leaf::{stop_rule, DtMode, LeafMethod, LeafSpec};

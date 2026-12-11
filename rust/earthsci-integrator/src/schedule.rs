@@ -4746,6 +4746,18 @@ impl<T: Scalar> RunSpec<T> {
                     "the xla_step backend runs forward only: no replay, history or adjoint (whole-step XLA M1)".into(),
                 ));
             }
+            // Its run neither writes nor reads restart files and starts only
+            // at t0 (D198 and D202): refused rather than run without them.
+            if self.restart.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend does not write or resume from restart files (run-config §7.3, D198; whole-step XLA M1)".into(),
+                ));
+            }
+            if start.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend starts only at t0: no forward run from a checkpoint (whole-step XLA M1)".into(),
+                ));
+            }
             #[cfg(feature = "xla")]
             return crate::xla_step::forward(self, u0, p);
             #[cfg(not(feature = "xla"))]
