@@ -193,7 +193,9 @@ impl Controller {
                 // FacSafe/Err**(ONE/ros_ELO))); E = 0 gives FacMax. `q` holds
                 // Fac, the factor that MULTIPLIES h.
                 let k = self.kpp.expect("KPP controller has KPP constants");
-                let fac = k.fac_max.min(k.fac_min.max(k.fac_safe / e.powf(1.0 / k.elo)));
+                let fac = k
+                    .fac_max
+                    .min(k.fac_min.max(k.fac_safe / e.powf(1.0 / k.elo)));
                 Evaluation {
                     decision: if e <= 1.0 {
                         Decision::Accept
@@ -279,7 +281,11 @@ impl Controller {
                 // rosenbrock.f90:650-656: Hnew = H*Fac, or H*FacRej from the
                 // third rejection in a row on.
                 let k = self.kpp.expect("KPP controller has KPP constants");
-                let hn = if s.reject_more { h * k.fac_rej } else { h * ev.q };
+                let hn = if s.reject_more {
+                    h * k.fac_rej
+                } else {
+                    h * ev.q
+                };
                 s.reject_more = s.reject_last;
                 s.reject_last = true;
                 hn
