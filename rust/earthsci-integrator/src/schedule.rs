@@ -3845,7 +3845,7 @@ pub struct RunSpec<T: Scalar> {
     pub macro_dt: f64,
     /// Output times, ascending.
     pub output_times: Vec<f64>,
-    planned_output: Option<earthsci_integrator_planner::output::Output>,
+    pub(crate) planned_output: Option<earthsci_integrator_planner::output::Output>,
     /// The times a root leaf that substeps stops at, ascending: the output
     /// times and the other tstops (the plan's forcing epochs,
     /// spec/operator-interface.md §8.4.3).
@@ -3877,6 +3877,11 @@ pub struct RunSpec<T: Scalar> {
     /// directory. The file lives as long as any clone of the result. The
     /// tape is still kept in memory.
     pub checkpoint_dir: Option<PathBuf>,
+    /// The stepper a forward run uses ([`crate::xla_step`]): the schedule
+    /// interpreter (the default) or the whole step lowered to XLA. Set from
+    /// the run config's `backend` (run-config §7.5, D202) when the spec is
+    /// built.
+    pub backend: crate::xla_step::StepBackend,
     /// Restart files (spec/run-config.md §7.3, D198): where a forward run
     /// writes them, at which macro-step boundaries, and the file it starts
     /// from. Its times are tstops. A replay neither reads nor writes them.
@@ -4503,6 +4508,7 @@ impl<T: Scalar> RunSpec<T> {
             wrt_p,
             history: false,
             checkpoint_dir: None,
+            backend: rc.backend,
             restart,
         })
     }
@@ -4734,6 +4740,32 @@ impl<T: Scalar> RunSpec<T> {
         history: bool,
         start: Option<Start<T>>,
     ) -> Result<ForwardRun<T>, Error> {
+        if self.backend == crate::xla_step::StepBackend::XlaStep {
+            if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend runs forward only: no replay, history or adjoint (whole-step XLA M1)".into(),
+                ));
+            }
+            // Its run neither writes nor reads restart files and starts only
+            // at t0 (D198 and D202): refused rather than run without them.
+            if self.restart.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend does not write or resume from restart files (run-config §7.3, D198; whole-step XLA M1)".into(),
+                ));
+            }
+            if start.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend starts only at t0: no forward run from a checkpoint (whole-step XLA M1)".into(),
+                ));
+            }
+            #[cfg(feature = "xla")]
+            return crate::xla_step::forward(self, u0, p);
+            #[cfg(not(feature = "xla"))]
+            return Err(Error::Config(
+                "backend \"xla_step\" needs earthsci-integrator built with the xla feature (run-config §7.5)"
+                    .into(),
+            ));
+        }
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);

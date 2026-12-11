@@ -164,6 +164,62 @@ jobs:
           path: rust-m2-results/
           if-no-files-found: ignore
 
+  # The whole-step XLA backend (feature `xla`, D202): the `xla` crate links
+  # a prebuilt `xla_extension` release, fetched here and checked against its
+  # SHA-256 (the release and checksum EarthSciAST's scripts/fetch-xla-
+  # extension.sh pins), and its build script runs bindgen, which needs
+  # libclang. The tests run twice: with XLA:CPU kept off FMA3, where the
+  # lowered run must equal the host's bit for bit (tests/xla_step_m1.rs,
+  # `strict`), and as the runner's CPU allows, within their tolerance.
+  rust-xla:
+    name: Rust (whole-step XLA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      XLA_EXTENSION_VERSION: '0.10.0'
+      XLA_EXTENSION_SHA256: d5a1f138af13795c48c245561dcb76e1007afe5237baad5c828a704de619fc1d
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: xla
+      - name: Install libclang and a C++ toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev clang g++
+      - name: Cache the xla_extension release
+        uses: actions/cache@v6
+        with:
+          path: ~/xla-ext
+          key: xla-ext-cpu-${{ env.XLA_EXTENSION_VERSION }}-${{ env.XLA_EXTENSION_SHA256 }}
+      - name: Fetch the xla_extension release (cpu)
+        run: |
+          dir="$HOME/xla-ext/xla_extension"
+          if [ ! -d "$dir/lib" ]; then
+            archive="xla_extension-${XLA_EXTENSION_VERSION}-x86_64-linux-gnu-cpu.tar.gz"
+            mkdir -p "$HOME/xla-ext"
+            curl -fsSL -o "$HOME/xla-ext/$archive" \
+              "https://github.com/elixir-nx/xla/releases/download/v${XLA_EXTENSION_VERSION}/$archive"
+            echo "${XLA_EXTENSION_SHA256}  $HOME/xla-ext/$archive" | sha256sum -c -
+            tar -xzf "$HOME/xla-ext/$archive" -C "$HOME/xla-ext"
+            rm "$HOME/xla-ext/$archive"
+          fi
+          test -d "$dir/lib"
+          echo "XLA_EXTENSION_DIR=$dir" >> "$GITHUB_ENV"
+          # The xla crate's build script sets an rpath only on its own
+          # links; this crate's test binaries find the library here.
+          echo "LD_LIBRARY_PATH=$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Whole-step XLA tests, bitwise against the host (no FMA3)
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1
+        env:
+          XLA_FLAGS: --xla_cpu_max_isa=AVX
+      - name: Whole-step XLA tests, within tolerance (the runner's ISA)
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1
+
   cross-language:
     name: Julia ${{ matrix.version }} against Rust (conformance tier 3)
     needs: [julia, rust]
