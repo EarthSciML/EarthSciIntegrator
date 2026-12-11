@@ -93,8 +93,9 @@
 //! load forcing that changes over the run (held arrays and constant
 //! forcing are lowered) or carry a fail-closed check with no device form (a
 //! fault scan; a gather's subscript check is lowered, and a failing one
-//! faults the call), step limits, a tape or history, and precision
-//! other than f64. In a `split_explicit` node: `scalar_last`, stage maps,
+//! faults the call), step limits, a tape or history, restart files or a
+//! start from a checkpoint (D198), and precision other than f64. In a
+//! `split_explicit` node: `scalar_last`, stage maps,
 //! `implicit_after`, a per-stage Jacobian, step-start inputs, held slow,
 //! frozen or finishing operators, a frozen `every` entry, a converged
 //! (Newton) θ-step, and a θ-step without a certified block reduction (M3
@@ -263,6 +264,11 @@ pub struct LoweredLeaf {
     /// negative at one fails (`DomainViolation`; spec/methods.md §11).
     pub domain: Vec<(usize, usize)>,
     pub ops: Vec<Arc<dyn Operator<f64>>>,
+    /// Its DOFs, ascending, and the names an `Unstable` failure gives
+    /// them, as the schedule interpreter's leaf has them
+    /// ([`crate::leaf::DofNames::nonfinite`]).
+    pub dofs: Vec<usize>,
+    pub dof_names: Arc<crate::leaf::DofNames>,
 }
 
 /// What one entry of the step list does.
@@ -344,6 +350,9 @@ pub struct Step {
     pub h: f64,
     /// Its invocation, an index into [`StepPlan::paths`].
     pub path: usize,
+    /// Its number within the invocation, from 1, skipped stop steps
+    /// counted: the host's step count, which an `Unstable` failure names.
+    pub n: u64,
 }
 
 /// A time the run's state is observed at, after the first `after` steps.
@@ -459,6 +468,8 @@ fn lower_leaf(idx: usize, leaf: &LeafSpec<f64>) -> Result<LoweredLeaf, Error> {
         runs: runs_of(&leaf.dofs),
         domain: runs_of(leaf.domain.as_ref().map_or(&[][..], |d| &d.dofs[..])),
         ops: leaf.ops.clone(),
+        dofs: leaf.dofs.to_vec(),
+        dof_names: leaf.dof_names.clone(),
     })
 }
 
@@ -704,6 +715,7 @@ impl Planner<'_> {
             t: t0,
             h: t1 - t0,
             path: pi,
+            n: 1,
         });
         Ok(())
     }
@@ -743,6 +755,7 @@ impl Planner<'_> {
             t: t0,
             h: t1 - t0,
             path: pi,
+            n: 1,
         });
         Ok(())
     }
@@ -795,6 +808,7 @@ impl Planner<'_> {
         let mut cache: Option<f64> = None;
         let mut next = 0usize;
         let mut t = t0;
+        let mut n = 0u64;
         loop {
             if t >= t1 {
                 break;
@@ -815,12 +829,14 @@ impl Planner<'_> {
             }
             let tnew = if is_stop { ts } else { t + h };
             let stop = (is_stop && interior).then_some(tnew);
+            n += 1;
             if is_stop && h < eps_f64(t) {
                 self.steps.push(Step {
                     kind: StepKind::Skip,
                     t,
                     h,
                     path: pi,
+                    n,
                 });
                 cache = None;
             } else {
@@ -840,6 +856,7 @@ impl Planner<'_> {
                     t,
                     h,
                     path: pi,
+                    n,
                 });
                 cache = has_fend.then_some(t + h);
             }
@@ -1049,13 +1066,23 @@ pub fn run_host(
             None
         };
         if let Some(code) = code {
+            // The first non-finite state, named as the host's leaf names it.
+            let at = if code == "Unstable" {
+                let gather = |v: &[f64]| leaf.dofs.iter().map(|&j| v[j]).collect::<Vec<_>>();
+                leaf.dof_names
+                    .nonfinite(&leaf.dofs, &gather(u), &gather(&unew), (st.n, st.t, st.h))
+                    .map(|m| format!(", at {m}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let faults: String = leaf
                 .ops
                 .iter()
                 .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
                 .collect();
             return Err(Error::Run(format!(
-                "leaf {} ({}) returned {code} at {}{faults}",
+                "leaf {} ({}) returned {code} at {}{at}{faults}",
                 leaf.id, leaf.alg, plan.paths[st.path]
             )));
         }
@@ -2100,7 +2127,9 @@ mod lowered {
         let output = spec.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
         let t0 = spec.tspan.0;
-        let mut streams = crate::output::Streams::open(output, &spec.problem.variables, t0)?;
+        // A fresh start at t0: restart files, the one case that overwrites
+        // its own streams (D198), are refused before this.
+        let mut streams = crate::output::Streams::open(output, &spec.problem.variables, t0, false)?;
         streams.sample(t0, u0)?;
         let mut outputs = vec![(t0, u0.to_vec())];
         let pb = prog.params(p).map_err(Error::Run)?;

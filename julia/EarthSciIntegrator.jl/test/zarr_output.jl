@@ -190,3 +190,46 @@ end
         end
     end
 end
+
+@testset "Planned restart (D198)" begin
+    mktempdir() do dir
+        for name in ("model.esm", "zarr.run.json")
+            cp(joinpath(ZARR_FIXTURE, name), joinpath(dir, name))
+        end
+        rc = joinpath(dir, "zarr.run.json")
+        config = zarr_json(rc)
+        config["step"] = Dict("dt" => 0.1, "hit" => ["output", "restart"])
+        config["restart"] = Dict("path" => "restart", "every" => 0.1, "from" => "latest")
+        write_config(c) = open(io -> EarthSciIntegrator.JSON.print(io, c), rc, "w")
+        write_config(config)
+        p = joinpath(dir, "plan")
+        EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(rc), p)
+        restart = zarr_json(p, "plan.json")["restart"]
+        @test restart == Dict(
+            "path" => joinpath(realpath(dir), "restart"), "times" => [0.1, 0.2, 0.3], "from" => "latest"
+        )
+        # The Rust runtime writes and reads restart files; this one refuses them.
+        @test_throws EarthSciIntegrator.UnsupportedError EarthSciIntegrator.build_plan_run(p)
+        for (key, value, message) in (
+                ("step", Dict("dt" => 0.1, "hit" => ["output"]), "require restart in step.hit"),
+                ("restart", Dict("path" => "restart", "every" => 0.15), "off the fixed step"),
+            )
+            c = deepcopy(config)
+            c[key] = value
+            write_config(c)
+            @test_throws message EarthSciIntegrator.plan(rc)
+        end
+        c = deepcopy(config)
+        c["adjoint"] = Dict("functional" => Dict("sum" => "Air.T", "over" => "final"), "wrt" => ["u0"])
+        write_config(c)
+        @test_throws "adjoint" EarthSciIntegrator.plan(rc)
+        c = deepcopy(config)
+        c["restart"] = Dict("path" => "r", "from" => "r/restart_0000000002.msgpack")
+        c["step"] = Dict("dt" => 0.1, "hit" => ["output"])
+        write_config(c)
+        EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(rc), p)
+        restart = zarr_json(p, "plan.json")["restart"]
+        @test restart["times"] == [0.3]
+        @test restart["from"] == joinpath(realpath(dir), "r", "restart_0000000002.msgpack")
+    end
+end
