@@ -289,6 +289,12 @@ pub struct SplitExplicitNode {
     pub vertical_implicit: bool,
     /// The off-centring: θ = (1 + epssm)/2.
     pub epssm: f64,
+    /// Whether the θ-steps are linearized (`implicit_solve: "linearized"`,
+    /// D199) rather than converged.
+    pub linearized: bool,
+    /// Whether a linearized θ-step's Jacobian is formed and factored once
+    /// per stage (`jacobian: "stage"`, D199) rather than at every substep.
+    pub stage_jacobian: bool,
     pub frozen: Option<Value>,
     /// The observeds `hold` names (D176).
     pub hold: Vec<String>,
@@ -448,6 +454,10 @@ struct ForwardBackward {
     vertical: Option<String>,
     #[serde(default)]
     epssm: Option<f64>,
+    #[serde(default)]
+    implicit_solve: Option<String>,
+    #[serde(default)]
+    jacobian: Option<String>,
 }
 
 /// WRF's default off-centring of the vertically implicit acoustic step
@@ -693,6 +703,36 @@ impl Node {
                         )))
                     }
                 };
+                let linearized = match fb.implicit_solve.as_deref() {
+                    None | Some("converged") => false,
+                    Some("linearized") => true,
+                    Some(o) => {
+                        return Err(Error::Config(format!(
+                            "split_explicit: implicit_solve {o:?} (converged or linearized)"
+                        )))
+                    }
+                };
+                if linearized && !vertical_implicit {
+                    return Err(Error::Config(
+                        "split_explicit: implicit_solve applies to vertical \"implicit\" only"
+                            .into(),
+                    ));
+                }
+                let stage_jacobian = match fb.jacobian.as_deref() {
+                    None | Some("substep") => false,
+                    Some("stage") => true,
+                    Some(o) => {
+                        return Err(Error::Config(format!(
+                            "split_explicit: jacobian {o:?} (substep or stage)"
+                        )))
+                    }
+                };
+                if stage_jacobian && !linearized {
+                    return Err(Error::Config(
+                        "split_explicit: jacobian \"stage\" needs implicit_solve \"linearized\""
+                            .into(),
+                    ));
+                }
                 let epssm = fb.epssm.unwrap_or(DEFAULT_EPSSM);
                 if !(0.0..=1.0).contains(&epssm) {
                     return Err(Error::Config(format!(
@@ -715,6 +755,8 @@ impl Node {
                     substeps: b.substeps,
                     vertical_implicit,
                     epssm,
+                    linearized,
+                    stage_jacobian,
                     frozen: b.frozen,
                     hold: b.hold,
                     lag: b.lag,
