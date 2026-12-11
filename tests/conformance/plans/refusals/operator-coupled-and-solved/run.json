@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/robertson_dae.esm",
+  "operators": {
+    "kinetics": {
+      "select": {
+        "terms": [
+          "Rober"
+        ]
+      }
+    },
+    "conservation": {
+      "select": {
+        "terms": [
+          "Rober.residual[1]"
+        ]
+      }
+    }
+  },
+  "step": {
+    "dt": 40
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "coupled": [
+          "kinetics",
+          "conservation"
+        ],
+        "alg": "Rodas4",
+        "jacobian": "symbolic",
+        "linsolve": "dense_lu"
+      },
+      {
+        "solve": "conservation",
+        "unknowns": [
+          "Rober.y3"
+        ],
+        "method": {
+          "newton": {}
+        }
+      }
+    ]
+  }
+}

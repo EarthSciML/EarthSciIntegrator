@@ -1093,8 +1093,11 @@ fn plan_read(
         .iter()
         .map(|(n, d)| (n.clone(), (d.clone(), held[n].clone())))
         .collect();
+    // D201: an operator's solve nodes share its pairing, so it is checked
+    // at the first.
+    let mut checked: BTreeSet<String> = BTreeSet::new();
     for n in root.preorder() {
-        if !matches!(n.kind, Kind::Solve) {
+        if !matches!(n.kind, Kind::Solve) || !checked.insert(crate::algebraic::solve_op(n)) {
             continue;
         }
         let written: Vec<String> = n

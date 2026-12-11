@@ -632,8 +632,23 @@ function check_algebraic_schedule(ctx, nodes)
         end
     end
     solver = Dict{String, String}()
+    # D201: the first solve node of each operator; a later one re-solves the
+    # same unknowns.
+    first_solve = Dict{String, Any}()
     for n in nodes
         is_solving(ctx, n) || continue
+        if n.kind == "solve"
+            o = String(n.spec["solve"])
+            if haskey(first_solve, o)
+                f = first_solve[o]
+                node_unknowns(ctx, f) == node_unknowns(ctx, n) || refuse(
+                    "solve_nodes_inconsistent", nptr(n, "unknowns"),
+                    "solve node $(n.id) lists other unknowns of operator $o than solve node $(f.id) does; every solve node of an operator solves the same unknowns (D201)"
+                )
+                continue
+            end
+            first_solve[o] = n
+        end
         for z in node_unknowns(ctx, n)
             haskey(solver, z) && refuse(
                 "algebraic_unknown_solved_twice", nptr(n),
@@ -794,6 +809,23 @@ function check_algebraic_schedule(ctx, nodes)
         end
     end
     check_relax(ctx, nodes)
+    # D201: the solve nodes of one operator name the same frozen observeds, so
+    # its frozen documents (§6.5) serve each of them.
+    first = Dict{String, Any}()
+    for n in nodes
+        n.kind == "solve" || continue
+        o = String(n.spec["solve"])
+        frozen = node_frozen(ctx, n)
+        if haskey(first, o)
+            f, ff = first[o]
+            ff == frozen || refuse(
+                "solve_nodes_inconsistent", nptr(n, "method"),
+                "solve node $(n.id)'s method names the frozen observeds $(frozen[1]) of operator $o, and solve node $(f.id)'s names $(ff[1]); every solve node of an operator names the same ones (picard freeze, rel_change, scale, bounds, relax), since its frozen documents serve them all (D201)"
+            )
+        else
+            first[o] = (n, frozen)
+        end
+    end
     return nothing
 end
 
@@ -931,8 +963,14 @@ function algebraic_structure!(ctx, root)
         op.reads = observed_closure(m, reduce(vcat, (r.refs for r in op.residuals); init = String[]))
         op.structure = operator_structure(b, ctx, op)
     end
+    # D201: an operator's solve nodes share its pairing, so it is checked at
+    # the first.
+    checked = Set{String}()
     for sn in nodes
         sn.node.kind == "solve" || continue
+        o = String(sn.node.spec["solve"])
+        o in checked && continue
+        push!(checked, o)
         check_bounds_sign(b, ctx, sn)
     end
     return nodes
