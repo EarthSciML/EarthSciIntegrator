@@ -683,6 +683,8 @@ function check_schedule(ctx, root::SNode)
             )
         )
         haskey(ctx.maps, o) && continue
+        # D200: maps provide a mapped operator's unknowns; it is not solved.
+        haskey(get(get(config, "operators", Dict{String, Any}()), o, Dict{String, Any}()), "mapped") && continue
         o in advanced || refuse(
             "operator_not_advanced", isempty(ops[o].pointer) ? "/schedule" : ops[o].pointer,
             "operator $o is advanced by no node of the schedule"
