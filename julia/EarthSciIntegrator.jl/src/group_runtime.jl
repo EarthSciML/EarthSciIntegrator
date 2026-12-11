@@ -184,6 +184,7 @@ mutable struct GroupedSubcycleNode <: Node
     locate::Any                      # a GroupLocate, or nothing
     order::Int
     errdofs::Vector{Vector{Int}}
+    skipdofs::Vector{Vector{Int}}    # per group, the pure outputs left out of errdofs (D213)
     controllers::Vector{Dict{String, ControllerState}}
     cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
 end
@@ -251,11 +252,13 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     after = haskey(spec, "after") ? after_count(kids[1], String(spec["after"]), "subcycle $id: after") : 0
     lims = LimitSpec[limit_spec(get(spec, "limits", Any[]), probs[γ], "subcycle $id") for γ in 1:ng]
     errdofs = Vector{Int}[]
+    skipdofs = Vector{Int}[]
     for (γ, k) in enumerate(kids)
         d = sort!(collect(_leaf_dofs(k, prob.N)))
         keeps === nothing || issubset(d, keeps[γ]) ||
             throw(ConfigError("subcycle $id: a leaf of its child writes outside group $γ; group runs on a plan's operators (D196)"))
         push!(errdofs, d)
+        push!(skipdofs, Int[])
     end
     tol, hold, locate = nothing, String[], nothing
     if haskey(spec, "tolerance")
@@ -270,6 +273,16 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
         tol = (reltol, abstol)
+        # D213: the states the plan leaves out of the error elements, the
+        # run's pure outputs; none when they would be all of them.
+        unc = String.(get(t, "uncontrolled", Any[]))
+        if !isempty(unc)
+            out = Set{Int}(j for n in unc for j in variable_dofs(prob, n))
+            for γ in eachindex(errdofs)
+                kept = Int[j for j in errdofs[γ] if !(j in out)]
+                isempty(kept) || ((errdofs[γ], skipdofs[γ]) = (kept, Int[j for j in errdofs[γ] if j in out]))
+            end
+        end
         hold = String.(get(t, "hold", Any[]))
         # D212: the located regimes, their switching document and the
         # regime of each switching function.
@@ -287,7 +300,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
-    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, hold, locate, order, errdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, hold, locate, order, errdofs, skipdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
 end
 
 # ---------------------------------------------------------------------------
@@ -534,7 +547,7 @@ removed; their changes to persistent state and run statistics are discarded.
 function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
-    tol = Tolerances(reltol, abstol, node.errdofs[γ])
+    tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
     ctrls = node.controllers[γ]
     frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     a, n, hhat = ta, 0, NaN
