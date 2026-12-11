@@ -498,6 +498,8 @@ pub fn check_schedule(
     ops: &BTreeMap<String, Operator>,
     info: &ModelInfo,
     has_adjoint: bool,
+    rc: &crate::runconfig::RunConfig,
+    maps: &BTreeMap<String, Value>,
 ) -> Result<()> {
     let nodes = root.preorder();
     for n in &nodes {
@@ -529,6 +531,8 @@ pub fn check_schedule(
             _ => {}
         }
     }
+    // §5.9.8 (D200): the operators' `mapped` lists.
+    let mapped = check_mapped(&nodes, ops, info, rc, maps)?;
     for n in &nodes {
         if !matches!(n.kind, Kind::Solve) {
             continue;
@@ -553,7 +557,11 @@ pub fn check_schedule(
             }
         }
     }
-    let mut solver: BTreeMap<String, String> = BTreeMap::new();
+    // An unknown a `mapped` lists is provided by maps (D200).
+    let mut solver: BTreeMap<String, String> = mapped
+        .iter()
+        .map(|(z, o)| (z.clone(), format!("the mapped list of operator {o}")))
+        .collect();
     // D201: the first `solve` node of each operator; a later one re-solves
     // the same unknowns.
     let mut first_solve: BTreeMap<String, &Node> = BTreeMap::new();
@@ -585,12 +593,12 @@ pub fn check_schedule(
                     codes::ALGEBRAIC_UNKNOWN_SOLVED_TWICE,
                     n.pointer.clone(),
                     format!(
-                        "algebraic unknown {z} is solved by node {first} and by node {}",
+                        "algebraic unknown {z} is solved by {first} and by node {}",
                         n.id()
                     ),
                 ));
             }
-            solver.insert(z, n.id().to_string());
+            solver.insert(z, format!("node {}", n.id()));
         }
     }
     if let Some(z) = info.solved.iter().find(|z| !solver.contains_key(*z)) {
@@ -1111,6 +1119,125 @@ pub struct SolvingNode<'a> {
     pub unknowns: Vec<String>,
 }
 
+/// The operators whose `mapped` lists name unknowns that map nodes provide
+/// instead of a solve (spec/plan.md §5.9.8, D200), with their lists as
+/// written, in code-point order of operator.
+pub fn mapped_operators(rc: &crate::runconfig::RunConfig) -> BTreeMap<String, Vec<String>> {
+    rc.at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(o, d)| {
+            let list = d.get("mapped")?.as_array()?;
+            Some((
+                o.clone(),
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// §5.9.8's checks (D200), operators in code-point order; returns each
+/// mapped unknown with its operator.
+fn check_mapped(
+    nodes: &[&Node],
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+    rc: &crate::runconfig::RunConfig,
+    maps: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, String>> {
+    // The targets of the schedule's map nodes.
+    let written: BTreeSet<String> = nodes
+        .iter()
+        .filter(|n| matches!(n.kind, Kind::Map))
+        .filter_map(|n| n.value.get("map").and_then(Value::as_str))
+        .filter_map(|o| maps.get(o))
+        .filter_map(|e| e.get("writes").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (o, list) in mapped_operators(rc) {
+        let at = ptr(&ptr("/operators", &o), "mapped");
+        if !is_algebraic(ops, &o) {
+            return Err(refuse(
+                codes::MAPPED_UNKNOWN_INVALID,
+                at,
+                format!("operator {o} holds no algebraic equations; only an algebraic operator's unknowns can be mapped"),
+            ));
+        }
+        for n in nodes {
+            let named = match &n.kind {
+                Kind::Solve => (solve_op(n) == o).then(|| n.key_ptr("solve")),
+                Kind::Leaf {
+                    ops: names,
+                    coupled: true,
+                } => names.iter().position(|x| *x == o).map(|i| n.op_ptr(i)),
+                _ => None,
+            };
+            if let Some(p) = named {
+                return Err(refuse(
+                    codes::MAPPED_UNKNOWN_INVALID,
+                    p,
+                    format!(
+                        "node {} solves operator {o}, whose unknowns the run config maps (D200)",
+                        n.id()
+                    ),
+                ));
+            }
+        }
+        let reads: BTreeSet<&String> = ops[&o]
+            .residuals
+            .iter()
+            .flat_map(|r| r.reads.iter())
+            .collect();
+        for (i, z) in list.iter().enumerate() {
+            let at = ptr(&at, i);
+            if !info.is_name(z) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("mapped unknown {z} is not a name of the flattened model"),
+                ));
+            }
+            if !info.solved.contains(z) {
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("mapped unknown {z} is not an algebraic unknown an algebraic equation reads"),
+                ));
+            }
+            let why = if !reads.contains(z) {
+                Some(format!("the residuals of operator {o} do not read {z}"))
+            } else if let Some(first) = out.get(z) {
+                Some(format!("{z} is already mapped by operator {first}"))
+            } else if !written.contains(z) {
+                Some(format!("no map node of the schedule writes {z}"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(refuse(codes::MAPPED_UNKNOWN_INVALID, at, why));
+            }
+            out.insert(z.clone(), o.clone());
+        }
+        let mut zs = list.clone();
+        zs.sort();
+        structural_test(
+            info,
+            &ops[&o].residuals,
+            &zs,
+            &format!("mapped operator {o}"),
+            at,
+        )?;
+    }
+    Ok(out)
+}
+
 /// The maximum flow of §5.9.3's network.
 fn block_flow(rcap: &[i64], zcap: &[i64], edges: &[Vec<usize>]) -> i64 {
     let (nr, nz) = (rcap.len(), zcap.len());
@@ -1163,14 +1290,29 @@ fn block_flow(rcap: &[i64], zcap: &[i64], edges: &[Vec<usize>]) -> i64 {
 }
 
 fn check_singular(info: &ModelInfo, sn: &SolvingNode) -> Result<()> {
-    let at = sn.node.pointer.clone();
-    let rcap: Vec<i64> = sn
-        .residuals
+    structural_test(
+        info,
+        &sn.residuals,
+        &sn.unknowns,
+        &format!("node {}", sn.node.id()),
+        sn.node.pointer.clone(),
+    )
+}
+
+/// §5.9.3's test of residual blocks against unknown blocks, for a solving
+/// node or a mapped operator (§5.9.8, D200), refused at `at`.
+fn structural_test(
+    info: &ModelInfo,
+    residuals: &[Residual],
+    unknowns: &[String],
+    what: &str,
+    at: String,
+) -> Result<()> {
+    let rcap: Vec<i64> = residuals
         .iter()
         .map(|r| r.extents.iter().product())
         .collect();
-    let zcap: Vec<i64> = sn
-        .unknowns
+    let zcap: Vec<i64> = unknowns
         .iter()
         .map(|z| var_extents(info, z).iter().product())
         .collect();
@@ -1179,15 +1321,16 @@ fn check_singular(info: &ModelInfo, sn: &SolvingNode) -> Result<()> {
         return Err(refuse(
             codes::SOLVE_STRUCTURALLY_SINGULAR,
             at,
-            format!("node {} has {ne} residual elements and {nz} unknown elements (spec/plan.md §5.9.3)", sn.node.id()),
+            format!(
+                "{what} has {ne} residual elements and {nz} unknown elements (spec/plan.md §5.9.3)"
+            ),
         ));
     }
-    let edges: Vec<Vec<usize>> = sn
-        .residuals
+    let edges: Vec<Vec<usize>> = residuals
         .iter()
         .map(|r| {
-            (0..sn.unknowns.len())
-                .filter(|&j| r.reads.contains(&sn.unknowns[j]))
+            (0..unknowns.len())
+                .filter(|&j| r.reads.contains(&unknowns[j]))
                 .collect()
         })
         .collect();
@@ -1196,7 +1339,7 @@ fn check_singular(info: &ModelInfo, sn: &SolvingNode) -> Result<()> {
         return Err(refuse(
             codes::SOLVE_STRUCTURALLY_SINGULAR,
             at,
-            format!("node {}: no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of {f} of {nz}, spec/plan.md §5.9.3)", sn.node.id()),
+            format!("{what}: no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of {f} of {nz}, spec/plan.md §5.9.3)"),
         ));
     }
     Ok(())

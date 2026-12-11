@@ -133,6 +133,9 @@ pub struct Planned {
     pub operators: BTreeMap<String, Operator>,
     /// The map operators' plan entries (§5.1.5, D132).
     pub maps: BTreeMap<String, Value>,
+    /// The mapped algebraic operators' plan entries (§5.9.8, D200); they
+    /// are not in `operators`.
+    pub mapped: BTreeMap<String, Value>,
     /// The map and limit documents (§6.8, D132): (path, kind, operator, bytes).
     pub observed_docs: Vec<(String, &'static str, String, Vec<u8>)>,
     /// Pass 4: each operator's structure.
@@ -918,6 +921,20 @@ fn plan_read(
             held: &held,
         },
     )?;
+    // §5.9.8 (D200): a mapped operator is not solved; it leaves the
+    // operators and keeps only its plan entry.
+    let mut mapped: BTreeMap<String, Value> = BTreeMap::new();
+    for (o, list) in crate::algebraic::mapped_operators(&rc) {
+        let Some(op) = ops.remove(&o) else { continue };
+        let mut zs = list;
+        zs.sort();
+        let rs: Vec<Value> = op
+            .residuals
+            .iter()
+            .map(|r| json!({"id": r.id, "origin": r.origin}))
+            .collect();
+        mapped.insert(o, json!({"kind": "mapped", "mapped": zs, "residuals": rs}));
+    }
     // §5.9: each solving node's pairing, in tree order, then each algebraic
     // operator's passes 2–4 on its residual document, in code-point order.
     for n in root.preorder() {
@@ -1293,6 +1310,7 @@ fn plan_read(
         term_localities,
         operators: ops,
         maps,
+        mapped,
         observed_docs: Vec::new(),
         structures,
         schedule: root,
@@ -2411,6 +2429,7 @@ impl Planned {
             .map(|n| (n.clone(), self.operator_json(n)))
             .collect();
         ops.extend(self.maps.iter().map(|(n, e)| (n.clone(), e.clone())));
+        ops.extend(self.mapped.iter().map(|(n, e)| (n.clone(), e.clone())));
         out.insert("operators".into(), Value::Object(ops));
         if !self.model.used.is_empty() {
             let forcing: Map<String, Value> = self
@@ -2431,6 +2450,11 @@ impl Planned {
         }
         out.insert("partition".into(), self.partition.clone());
         out.insert("precision".into(), self.precision.clone());
+        // The stepper (run-config §7.5, D202), copied when the run config
+        // names one, so a plan without it is unchanged.
+        if let Some(b) = self.run_config.at("/backend") {
+            out.insert("backend".into(), b.clone());
+        }
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
         }
