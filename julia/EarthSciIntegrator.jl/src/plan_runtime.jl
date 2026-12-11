@@ -2089,6 +2089,7 @@ function build_plan_run(
     # build_run makes the forcing epochs' starts tstops (§8.4.3).
     adjoint = get(get(plan, "output", Dict()), "adjoint", nothing)
     adjoint === nothing || (config["adjoint"] = adjoint)
+    haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)
     return build_run(config; tspan = prob.tspan, saveat, prob, partition = get(plan, "partition", nothing), threads, whole_state, planned_output = output), pp
 end
