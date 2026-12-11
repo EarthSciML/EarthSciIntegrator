@@ -254,6 +254,28 @@ fn splitting_orders_with_explicit_leaves() {
 }
 
 #[test]
+fn fixed_step_unstable_names_the_first_nonfinite_state() {
+    // Forward Euler at dt = 1 on Robertson's kinetics (k2 = 3e7) overflows
+    // within a few steps; the fixed-step leaf returns Unstable and names
+    // the first non-finite state.
+    let r = rc(
+        "toy:robertson",
+        json!({"leaf": "kinetics", "alg": "ForwardEuler", "dt": 1.0}),
+        1.0,
+        None,
+    );
+    let s = spec(&r, (0.0, 40.0), None);
+    let e = s.forward(&s.u0(), &s.problem.p).unwrap_err();
+    assert!(
+        matches!(&e, Error::Run(m) if m.contains("returned Unstable")
+            && m.contains("first non-finite state y")
+            && m.contains("at the step's start")
+            && m.contains("of the invocation, from t = ")),
+        "{e}"
+    );
+}
+
+#[test]
 fn domain_reject_clip_and_return_codes() {
     // forced_decay crosses zero near t = 1.3; the exact solution is negative at 2.
     let adaptive = |domain: Value| {
