@@ -43,6 +43,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// The model component that holds a Jacobian document's band fields
@@ -1855,17 +1856,33 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // The carried ones from the end of the step's last substep, 0 at
         // its first.
         let carried = CarryScope::current().and_then(|c| c.get(id));
-        let mut next: Vec<Vec<f64>> = cur.to_vec();
-        for (j, &(i, (_, len), is_carried)) in l.lagged.iter().enumerate() {
-            next[i] = if is_carried {
-                carried
-                    .as_ref()
-                    .map_or_else(|| vec![0.0; len], |c| c[j].clone())
-            } else {
-                take[j].clone()
-            };
+        // The held values with the lagged ones replaced: in place when
+        // nothing else holds them, which is the usual case once the holds
+        // drop theirs, and otherwise a copy.
+        let mut next = cur;
+        holds.set(id, None);
+        if Rc::get_mut(&mut next).is_none() {
+            next = next.to_vec().into();
         }
-        holds.set(id, Some(next.into()));
+        let slots = Rc::get_mut(&mut next).expect("the held values are unshared");
+        for (j, &(i, (_, len), is_carried)) in l.lagged.iter().enumerate() {
+            let v = &mut slots[i];
+            match (is_carried, carried.as_ref()) {
+                (true, None) => {
+                    v.clear();
+                    v.resize(len, 0.0);
+                }
+                (true, Some(c)) => {
+                    v.clear();
+                    v.extend_from_slice(&c[j]);
+                }
+                (false, _) => {
+                    v.clear();
+                    v.extend_from_slice(&take[j]);
+                }
+            }
+        }
+        holds.set(id, Some(next));
         holds.set_last(id, now);
     }
     fn carry(&self, u: &[T], p: &[f64], t: f64) {
@@ -3475,6 +3492,10 @@ struct PlannedFrozen {
     points: Vec<(usize, usize, usize)>,
     /// The frozen residual document's canonical layout.
     layout: Dofs,
+    /// A frozen-layout state buffer, kept across [`values`] calls.
+    ///
+    /// [`values`]: crate::algebraic::FrozenEval::values
+    scratch: Mutex<Vec<f64>>,
 }
 
 impl PlannedFrozen {
@@ -3620,7 +3641,18 @@ impl PlannedFrozen {
             fslots,
             points,
             layout: lf,
+            scratch: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The frozen layout's state at the model state `x`, its frozen states
+    /// zero, into `uf`.
+    fn state_into(&self, x: &[f64], uf: &mut Vec<f64>) {
+        uf.clear();
+        uf.resize(self.nf, 0.0);
+        for (i, &j) in self.tolf.iter().enumerate() {
+            uf[j] = x[i];
+        }
     }
 
     /// The frozen layout's state at the model state `x`, its frozen states
@@ -3686,8 +3718,15 @@ impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
     }
     fn apply(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, _dt: f64, _mask: &mut Vec<u8>) {
         use crate::algebraic::FrozenEval;
-        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-        match self.frozen.values(&uf, p, t) {
+        let owned: Vec<f64>;
+        let uf: &[f64] = match as_f64s(u) {
+            Some(u) => u,
+            None => {
+                owned = u.iter().map(|x| x.to_f64()).collect();
+                &owned
+            }
+        };
+        match self.frozen.values(uf, p, t) {
             Ok(vals) => {
                 for (ds, v) in self.targets.iter().zip(vals) {
                     for (dst, x) in out[ds.clone()].iter_mut().zip(v) {
@@ -4036,13 +4075,16 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     }
 
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
-        let uf = self.state(x);
-        self.resid.eval(&uf, p, t, |du| {
+        let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
+        self.state_into(x, &mut uf);
+        let out = self.resid.eval(&uf, p, t, |du| {
             self.fslots
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
                 .collect()
-        })
+        });
+        *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
+        out
     }
 
     fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {

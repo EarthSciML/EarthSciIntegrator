@@ -1,5 +1,5 @@
 # A grouped subcycle's step-doubling trials (spec/methods.md §18.3) on
-# toy_regime_switch (spec/toy-problems.md §1.17), as
+# toy_regime_switch (spec/toy-problems.md §1.18), as
 # rust/earthsci-integrator/tests/tolerance_trials_runtime.rs tests them:
 # `tolerance.hold` holds an observed over each trial (D209), the controller
 # takes the child's order (D210), and the first pair is estimated from the
