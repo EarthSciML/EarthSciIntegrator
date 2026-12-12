@@ -62,7 +62,7 @@ function restrict_info(info::AlgebraicInfo, keep::Set{Int})
     end
     return AlgebraicInfo(
         info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
-        info.vjp, info.fvjp, element_offsets(info)[sel]
+        info.vjp, info.fvjp, element_offsets(info)[sel], keep
     )
 end
 

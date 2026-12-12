@@ -421,6 +421,10 @@ pub struct RelaxOpts {
     pub measure: BTreeMap<String, String>,
     pub snap: BTreeMap<String, String>,
     pub stop: BTreeMap<String, String>,
+    /// D221: target state to observed, the observed's value at the iterate
+    /// each block's last pass started from, written to the target after
+    /// the solve; in the targets' code-point order.
+    pub last_pass: BTreeMap<String, String>,
     /// D174: each unknown's 1-based positions of the `group` index sets in
     /// its shape (the plan's `group_dims`); empty without `group`.
     pub group_dims: BTreeMap<String, Vec<usize>>,
@@ -445,6 +449,7 @@ impl RelaxOpts {
             measure: part("measure"),
             snap: part("snap"),
             stop: part("stop"),
+            last_pass: part("last_pass"),
             group: r
                 .get("group")
                 .and_then(Value::as_array)
@@ -1079,6 +1084,10 @@ pub struct SolveOutcome {
     pub lower: Vec<usize>,
     pub upper: Vec<usize>,
     pub degenerate: Vec<usize>,
+    /// A relax method's `last_pass` observeds (D221), in its targets'
+    /// order: each observed's elements (column-major) at the iterate each
+    /// block's last pass started from; empty without `last_pass`.
+    pub last_pass: Vec<Vec<f64>>,
 }
 
 /// The residual problem: the operators on the model state `u` with the
@@ -1622,10 +1631,11 @@ fn attempt<T: Scalar>(
     omega: f64,
     d: &[f64],
     frelax: &[(usize, f64)],
+    last_pass: &mut Vec<Vec<f64>>,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
     if m.kind == MethodKind::Relax {
-        return relax_attempt(r, fz, bl, z0, p, m, l, h);
+        return relax_attempt(r, fz, bl, z0, p, m, l, h, last_pass);
     }
     // The iteration works on the scaled residual D·G (§15.1, D125); the
     // convergence test on the unscaled one.
@@ -1989,6 +1999,7 @@ fn relax_attempt<T: Scalar>(
     m: &SolveMethod,
     l: &[f64],
     h: &[f64],
+    last_pass: &mut Vec<Vec<f64>>,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
     let rx = m.relax.as_ref().expect("a relax method has its options");
@@ -1998,6 +2009,40 @@ fn relax_attempt<T: Scalar>(
     let mut z = proj(z0, l, h);
     let vals0 = f.values(&r.state_f64(&z), p, r.t).map_err(fail)?;
     let sizes: Vec<usize> = vals0.iter().map(Vec::len).collect();
+    // D221: the frozen observed of each `last_pass` target, and the iterate
+    // each block's last pass started from (before its snaps).
+    let reported: Vec<usize> = rx
+        .last_pass
+        .values()
+        .map(|o| {
+            names.iter().position(|x| x == o).ok_or_else(|| {
+                Error::Config(format!(
+                    "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut z_start = z.clone();
+    // The `last_pass` observeds at `z_start`: one more evaluation of the
+    // frozen documents, at every cell of the node when it has an
+    // evaluation at cells.
+    let report =
+        |z_start: &[f64], vals: &mut Vec<Vec<f64>>, out: &mut Vec<Vec<f64>>| -> Result<(), Error> {
+            out.clear();
+            if reported.is_empty() {
+                return Ok(());
+            }
+            let x = r.state_f64(z_start);
+            match bl.cells {
+                Some(c) => {
+                    let all: Vec<usize> = (0..c.n_cells()).collect();
+                    c.frozen(&x, p, r.t, &all, vals).map_err(fail)?;
+                }
+                None => *vals = f.values(&x, p, r.t).map_err(fail)?,
+            }
+            out.extend(reported.iter().map(|&k| vals[k].clone()));
+            Ok(())
+        };
     let cap = relax_slots(bl, names, &rx.capacity, &sizes)?;
     let meas = relax_slots(bl, names, &rx.measure, &sizes)?;
     let snap = relax_slots(bl, names, &rx.snap, &sizes)?;
@@ -2060,6 +2105,11 @@ fn relax_attempt<T: Scalar>(
         if !(0..nz).all(|i| stopped[bl.of[i].0] || (rate[i].is_finite() && phi[i].is_finite())) {
             return Ok((z, false, k));
         }
+        for i in 0..nz {
+            if !stopped[bl.of[i].0] {
+                z_start[i] = z[i];
+            }
+        }
         let mut snapped = false;
         for i in 0..nz {
             if !stopped[bl.of[i].0] && at(&vals, snap[i]).is_some_and(|v| v != 0.0) && z[i] > l[i] {
@@ -2090,6 +2140,7 @@ fn relax_attempt<T: Scalar>(
             }
         }
         if stopped.iter().all(|&x| x) {
+            report(&z_start, &mut vals, last_pass)?;
             return Ok((z, true, k));
         }
         for i in 0..nz {
@@ -2139,6 +2190,9 @@ fn relax_attempt<T: Scalar>(
             z[i] = mid(l[i], z[i] + step, h[i]);
         }
     }
+    if m.accept {
+        report(&z_start, &mut vals, last_pass)?;
+    }
     Ok((z, m.accept, m.maxiter))
 }
 
@@ -2186,7 +2240,8 @@ pub fn run_solve<T: Scalar>(
     let fz = frozen_of(info, m)?;
     let bl = Blocks::new(info, m)?;
     let mut actions = Vec::new();
-    let (mut z, mut ok, mut it) = attempt(r, fz, &bl, warm, p, m, &l, &h, 1.0, &d, &[])?;
+    let mut last = Vec::new();
+    let (mut z, mut ok, mut it) = attempt(r, fz, &bl, warm, p, m, &l, &h, 1.0, &d, &[], &mut last)?;
     let mut pp = p.to_vec();
     for a in &m.recover {
         if ok {
@@ -2195,11 +2250,11 @@ pub fn run_solve<T: Scalar>(
         match a {
             Recover::Underrelax(w) => {
                 actions.push("underrelax".to_string());
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, *w, &d, &[])?;
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, *w, &d, &[], &mut last)?;
             }
             Recover::UnderrelaxFrozen(fr) => {
                 actions.push("underrelax_frozen".to_string());
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr)?;
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, fr, &mut last)?;
             }
             Recover::ScaleParam { param, by, max } => {
                 let i = pnames.iter().position(|x| x == param).ok_or_else(|| {
@@ -2214,18 +2269,37 @@ pub fn run_solve<T: Scalar>(
                     pp[i] *= by;
                     (l, h, d) = bounds(&pp)?;
                     actions.push("scale_param".to_string());
-                    (z, ok, it) = attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, &[])?;
+                    (z, ok, it) =
+                        attempt(r, fz, &bl, warm, &pp, m, &l, &h, 1.0, &d, &[], &mut last)?;
                 }
             }
             Recover::RevertWarmStart => {
                 actions.push("revert_warm_start".to_string());
-                (z, ok, it) = attempt(r, fz, &bl, initial, &pp, m, &l, &h, 1.0, &d, &[])?;
+                (z, ok, it) =
+                    attempt(r, fz, &bl, initial, &pp, m, &l, &h, 1.0, &d, &[], &mut last)?;
             }
             Recover::Method(mm) => {
                 // An attempt with another method from the warm start (D125).
                 actions.push("method".to_string());
                 let m2 = m.recover_method(mm);
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[])?;
+                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[], &mut last)?;
+            }
+        }
+    }
+    // D221: a `recover` attempt by another method has no passes; its
+    // `last_pass` observeds are at its solution.
+    if let (true, true, Some(rx), Some(f)) = (ok, last.is_empty(), m.relax.as_ref(), fz) {
+        if !rx.last_pass.is_empty() {
+            let vals = f
+                .values(&r.state_f64(&z), &pp, r.t)
+                .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;
+            for o in rx.last_pass.values() {
+                let k = f.names().iter().position(|x| x == o).ok_or_else(|| {
+                    Error::Config(format!(
+                        "solve: the relax last_pass observed {o} is not among the operator's frozen observeds (spec/plan.md §6.5)"
+                    ))
+                })?;
+                last.push(vals[k].clone());
             }
         }
     }
@@ -2272,6 +2346,7 @@ pub fn run_solve<T: Scalar>(
         lower,
         upper,
         degenerate,
+        last_pass: if ok { last } else { Vec::new() },
     })
 }
 
@@ -2310,6 +2385,10 @@ pub struct SolveSpec<T: Scalar> {
     pub initial: Vec<f64>,
     /// The parameter names (`recover` `scale_param`).
     pub pnames: Vec<String>,
+    /// A relax method's `last_pass` targets (D221), in its order: each
+    /// target's element count and the (element, DOF) pairs the node
+    /// writes, at a subcycle's group (D196) only the group's.
+    pub last_pass: Vec<(usize, Vec<(usize, usize)>)>,
     /// Its unknowns by cell, when its residual is evaluated on threads at
     /// the top level (D217).
     pub team: Option<SolveTeam>,

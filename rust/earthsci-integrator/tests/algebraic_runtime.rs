@@ -417,6 +417,38 @@ fn box_relax_group() {
     assert_eq!(*iterations, 9);
 }
 
+/// `last_pass` (D221): Salt.W is set to the liquid L = T - E at the iterate
+/// each cell's last pass started from. Cell 2 snaps on its first pass, so its
+/// liquid is the one before the snap, 1 - 0.005; cell 3 stops on pass 4 and
+/// cell 1 on pass 9, at the iterate they keep. With 3 passes and `on_maxiter`
+/// `accept`, cells 1 and 3 report the liquid after two passes, one step
+/// behind the iterate kept; the tape records the values. The solids are
+/// box_relax's.
+#[test]
+fn box_relax_last() {
+    let (run, lp) = run_case("box_relax_last", "last");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[6.0232220185800935, 0.0, 9.933], 1e-12), "{e:?}");
+    let w = at_end(&run, &lp, "Salt.W");
+    let want = [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933];
+    assert!(close(&w, &want, 1e-12), "{w:?}");
+    let TapeRecord::Solve {
+        iterations,
+        last_pass,
+        ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(last_pass, &w);
+    let (run, lp) = run_case("box_relax_last", "last_accept");
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[8.986666666666666, 0.0, 9.933], 1e-12), "{e:?}");
+    let w = at_end(&run, &lp, "Salt.W");
+    assert!(close(&w, &[0.8, 0.995, 0.67], 1e-12), "{w:?}");
+}
+
 /// The schedule of the fixture case's plan, with `change` applied to its
 /// run config first.
 fn spec_of(fixture: &str, case: &str, name: &str, change: impl FnOnce(&mut Value)) -> RunSpec<f64> {
@@ -438,6 +470,31 @@ fn spec_of(fixture: &str, case: &str, name: &str, change: impl FnOnce(&mut Value
         .unwrap();
     let lp = load_plan::<f64>(&dir.join("plan")).unwrap();
     RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+}
+
+#[test]
+fn grouped_relax_last_pass_merges_targets() {
+    let spec = spec_of(
+        "box_relax_last",
+        "last",
+        "grouped_relax_last_pass",
+        |config| {
+            config["schedule"] = json!({
+                "subcycle": config["schedule"].clone(),
+                "group": ["cell"],
+                "limits": [{"max": 1}],
+            });
+        },
+    );
+    let u0 = spec.u0();
+    let p = &spec.problem.p;
+    let serial = spec.forward(&u0, p).unwrap();
+    let (water, _) = &spec.problem.extents["Salt.W"];
+    assert_eq!(serial.outputs.last().unwrap().1[*water + 1], 0.995);
+
+    spec.set_threads(2);
+    let parallel = spec.forward(&u0, p).unwrap();
+    assert_eq!(serial.outputs, parallel.outputs);
 }
 
 /// The schedule's one solve run by default and with forced whole-domain

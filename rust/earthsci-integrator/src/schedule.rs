@@ -999,6 +999,24 @@ impl<T: Scalar> Schedule<T> {
                             .map(crate::algebraic::RelaxCellsRef);
                     }
                 }
+                // D221: the DOFs of each `last_pass` target, at a group only
+                // the group's.
+                let mut last_pass = Vec::new();
+                for t in method.relax.iter().flat_map(|r| r.last_pass.keys()) {
+                    let (first, ext) = pb.extents.get(t).ok_or_else(|| {
+                        Error::Config(format!(
+                            "solve node {id}: the relax last_pass target {t} is not a state of the problem"
+                        ))
+                    })?;
+                    let n: usize = ext.iter().product();
+                    last_pass.push((
+                        n,
+                        (0..n)
+                            .map(|e| (e, first + e))
+                            .filter(|(_, j)| self.restrict.as_ref().is_none_or(|r| r.contains(j)))
+                            .collect(),
+                    ));
+                }
                 let ops = vec![op];
                 // D217: a pointwise solve outside a subcycle's group may be
                 // evaluated on threads, a part of its cells each.
@@ -1015,6 +1033,7 @@ impl<T: Scalar> Schedule<T> {
                     info,
                     method,
                     warm_initial: warm == "initial",
+                    last_pass,
                     team,
                 });
                 SNode::Solve {
@@ -1503,7 +1522,13 @@ impl<T: Scalar> Schedule<T> {
                     }
                     out.extend_from_slice(m.only.as_ref()?);
                 }
-                SNode::Solve { idx, .. } => out.extend_from_slice(&s.solves[*idx].info.dofs),
+                SNode::Solve { idx, .. } => {
+                    let solve = &s.solves[*idx];
+                    out.extend_from_slice(&solve.info.dofs);
+                    for (_, pairs) in &solve.last_pass {
+                        out.extend(pairs.iter().map(|&(_, dof)| dof));
+                    }
+                }
                 SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
                     for c in children {
                         walk(s, c, out)?;
@@ -4588,16 +4613,20 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
                 let params = increment_params.unwrap_or(&self.p);
-                let z = match self.recorded(&path)? {
+                let (z, last_pass) = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
                     // recorded active set held and the free rows converged
                     // to roundoff (spec/adjoint.md §4.6, §7.2; D127).
                     Some(TapeRecord::Solve {
-                        z, active, recover, ..
+                        z,
+                        active,
+                        recover,
+                        last_pass,
+                        ..
                     }) => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-                        if let Some(adj) = &mut self.adj {
+                        let z = if let Some(adj) = &mut self.adj {
                             adj.push(AdjRecord::Solve {
                                 solve: *idx,
                                 u_before: uf,
@@ -4622,7 +4651,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
                         } else {
                             z.clone()
-                        }
+                        };
+                        (z, last_pass.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
@@ -4662,6 +4692,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             )));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
+                        let last_pass: Vec<f64> = o.last_pass.concat();
                         self.tape_out.push(TapeRecord::Solve {
                             path: path.clone(),
                             t: t0,
@@ -4670,8 +4701,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             iterations: o.iterations,
                             recover: o.recover.clone(),
                             active,
+                            last_pass: last_pass.clone(),
                         });
-                        o.z
+                        (o.z, last_pass)
                     }
                 };
                 if self.replay.is_some() {
@@ -4690,11 +4722,27 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             iterations: *iterations,
                             recover: recover.clone(),
                             active: active.clone(),
+                            last_pass: last_pass.clone(),
                         });
                     }
                 }
                 for (&j, &v) in s.info.dofs.iter().zip(&z) {
                     u[j] = T::from_f64(v);
+                }
+                // D221: each `last_pass` target from its observed at the
+                // iterate each block's last pass started from.
+                let mut off = 0;
+                for (n, pairs) in &s.last_pass {
+                    let n = *n;
+                    if off + n > last_pass.len() {
+                        return Err(Error::Run(format!(
+                            "solve node {id} ({path}): the relax last_pass values are shorter than its targets"
+                        )));
+                    }
+                    for &(e, j) in pairs {
+                        u[j] = T::from_f64(last_pass[off + e]);
+                    }
+                    off += n;
                 }
             }
             SNode::Strang { children, .. } => {

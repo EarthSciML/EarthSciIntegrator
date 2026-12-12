@@ -105,6 +105,10 @@ pub enum TapeRecord {
         recover: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         active: BTreeMap<String, ActiveSet>,
+        /// A relax method's `last_pass` observeds (D221): each target's
+        /// observed, all its elements, in the targets' code-point order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        last_pass: Vec<f64>,
     },
 }
 
@@ -270,6 +274,7 @@ impl TapeRecord {
                     iterations,
                     recover,
                     active,
+                    last_pass,
                 },
                 R::Solve {
                     path: path2,
@@ -279,6 +284,7 @@ impl TapeRecord {
                     iterations: iterations2,
                     recover: recover2,
                     active: active2,
+                    last_pass: last_pass2,
                 },
             ) => {
                 path == path2
@@ -289,6 +295,8 @@ impl TapeRecord {
                     && iterations == iterations2
                     && recover == recover2
                     && active == active2
+                    && last_pass.len() == last_pass2.len()
+                    && last_pass.iter().zip(last_pass2).all(|(x, y)| b(x, y))
             }
             _ => false,
         }

@@ -231,6 +231,22 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 3
     end
+    @testset "box_relax_last: last_pass (D221)" begin
+        # Salt.W is the liquid L = T - E at the iterate each cell's last pass
+        # started from: cell 2 snaps on its first pass, so its liquid is the
+        # one before the snap; with 3 passes cells 1 and 3 report the liquid
+        # after two passes, one step behind the solids kept.
+        run, pp = _run_case("box_relax_last", "last")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933]; atol = 1.0e-12)
+        w = _end(run, pp, "Salt.W")
+        @test isapprox(w, [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.last_pass == w
+        run, pp = _run_case("box_relax_last", "last_accept")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
+        @test isapprox(_end(run, pp, "Salt.W"), [0.8, 0.995, 0.67]; atol = 1.0e-12)
+    end
     @testset "box_relax_group: relax grouped by index sets (D174)" begin
         # E[cell, salt], column-major. Grouped by cell, salt 2 of cell 1
         # reaching 98% solid (pass 4) stops salt 1 of cell 1 too; cell 2
