@@ -942,13 +942,13 @@ function check_algebraic_schedule(ctx, nodes)
         end
     end
     check_relax(ctx, nodes)
-    # D201: the solve nodes of one operator name the same frozen observeds, so
-    # its frozen documents (§6.5) serve each of them.
+    # The solve nodes of one operator share their frozen observeds (D201),
+    # apart from each node's last_pass observeds (D221, §6.5).
     first = Dict{String, Any}()
     for n in nodes
         n.kind == "solve" || continue
         o = String(n.spec["solve"])
-        frozen = node_frozen(ctx, n)
+        frozen = node_frozen(ctx, n; include_last_pass = false)
         if haskey(first, o)
             f, ff = first[o]
             ff == frozen || refuse(
@@ -1105,7 +1105,10 @@ function algebraic_structure!(ctx, root)
             op = ctx.ops[o]
             op.pairing = sn.pairing[(i + 1):(i + length(op.residuals))]
             i += length(op.residuals)
-            op.frozen, op.nfreeze = frozen, nfreeze
+            # The first node supplies the shared observeds, followed by
+            # last_pass observeds in schedule order (D221).
+            union!(op.frozen, frozen)
+            op.nfreeze = nfreeze
         end
         push!(nodes, sn)
     end
@@ -1307,9 +1310,11 @@ occurrence: picard's freeze (in written order), the rel_change observed, the
 observeds its method's scale names (keys in code-point order), the
 observeds its unknowns' bounds name (unknowns in code-point order, lb before
 ub), then a relax method's observeds (capacity, measure, snap, stop, keys in
-code-point order; D173); and how many of the first are picard's freeze.
+code-point order; D173) and, by default, its last_pass observeds (targets in
+code-point order; D221). The second return value counts picard's freeze
+observeds at the front of the list.
 """
-function node_frozen(ctx, n)
+function node_frozen(ctx, n; include_last_pass = true)
     meth = n.kind == "solve" ? n.spec["method"] : get(n.spec, "initialize", nothing)
     meth === nothing && return String[], 0
     m = ctx.model
@@ -1341,7 +1346,7 @@ function node_frozen(ctx, n)
             foreach(z -> add(mp[z]), sort!(String.(collect(keys(mp)))))
         end
         # D221: then its last_pass observeds, targets in code-point order.
-        lp = get(rx, "last_pass", nothing)
+        lp = include_last_pass ? get(rx, "last_pass", nothing) : nothing
         lp isa AbstractDict && foreach(y -> add(lp[y]), sort!(String.(collect(keys(lp)))))
     end
     return out, nfreeze

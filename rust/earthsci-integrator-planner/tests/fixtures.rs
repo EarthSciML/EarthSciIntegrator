@@ -357,6 +357,25 @@ fn relax_last_pass() {
         p.plan_json()["operators"]["salt"]["frozen"],
         json!(["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S"])
     );
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, config| {
+        let mut first = config["schedule"].clone();
+        first["method"]["relax"]["last_pass"]["Salt.W"] = json!("Salt.S");
+        let mut second = first.clone();
+        second["method"]["relax"]["last_pass"]["Salt.W"] = json!("Salt.g");
+        config["schedule"] = json!({"sequence": [first, second]});
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!([
+            "Salt.L",
+            "Salt.phi",
+            "Salt.small",
+            "Salt.full",
+            "Salt.S",
+            "Salt.g"
+        ])
+    );
     let refused = |key: &str, value: &str, model_change: bool| {
         let result = plan_observed_shape_variant("box_relax_last", "last", |model, config| {
             if model_change {

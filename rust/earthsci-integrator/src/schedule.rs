@@ -1401,7 +1401,13 @@ impl<T: Scalar> Schedule<T> {
                     }
                     out.extend_from_slice(m.only.as_ref()?);
                 }
-                SNode::Solve { idx, .. } => out.extend_from_slice(&s.solves[*idx].info.dofs),
+                SNode::Solve { idx, .. } => {
+                    let solve = &s.solves[*idx];
+                    out.extend_from_slice(&solve.info.dofs);
+                    for (_, pairs) in &solve.last_pass {
+                        out.extend(pairs.iter().map(|&(_, dof)| dof));
+                    }
+                }
                 SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
                     for c in children {
                         walk(s, c, out)?;

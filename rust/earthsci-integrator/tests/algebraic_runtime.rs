@@ -444,6 +444,31 @@ fn spec_of(fixture: &str, case: &str, name: &str, change: impl FnOnce(&mut Value
     RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
 }
 
+#[test]
+fn grouped_relax_last_pass_merges_targets() {
+    let spec = spec_of(
+        "box_relax_last",
+        "last",
+        "grouped_relax_last_pass",
+        |config| {
+            config["schedule"] = json!({
+                "subcycle": config["schedule"].clone(),
+                "group": ["cell"],
+                "limits": [{"max": 1}],
+            });
+        },
+    );
+    let u0 = spec.u0();
+    let p = &spec.problem.p;
+    let serial = spec.forward(&u0, p).unwrap();
+    let (water, _) = &spec.problem.extents["Salt.W"];
+    assert_eq!(serial.outputs.last().unwrap().1[*water + 1], 0.995);
+
+    spec.set_threads(2);
+    let parallel = spec.forward(&u0, p).unwrap();
+    assert_eq!(serial.outputs, parallel.outputs);
+}
+
 /// The schedule's one solve run by default and with forced whole-domain
 /// evaluation (D190): the same iterate, iterations and outcome.
 fn relax_at_cells_and_whole(spec: &RunSpec<f64>) -> (Vec<f64>, usize, bool) {

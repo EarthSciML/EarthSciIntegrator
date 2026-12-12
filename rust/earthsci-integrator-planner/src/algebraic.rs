@@ -931,15 +931,15 @@ pub fn check_schedule(
         }
     }
     check_relax(&nodes, ops, info, has_adjoint)?;
-    // D201: the solve nodes of one operator name the same frozen observeds,
-    // so its frozen documents (§6.5) serve each of them.
+    // The solve nodes of one operator share their frozen observeds (D201),
+    // apart from each node's last_pass observeds (D221, §6.5).
     let mut first: BTreeMap<String, (&Node, Vec<String>, usize)> = BTreeMap::new();
     for n in &nodes {
         if !matches!(n.kind, Kind::Solve) {
             continue;
         }
         let o = solve_op(n);
-        let (frozen, nfreeze) = node_frozen(n, info);
+        let (frozen, nfreeze) = node_frozen_shared(n, info);
         match first.get(&o) {
             Some((f, ff, fk)) if *ff != frozen || *fk != nfreeze => {
                 return Err(refuse(
@@ -2136,9 +2136,20 @@ pub fn bounds_json(info: &ModelInfo, op: &Operator) -> Option<Value> {
 /// order), and the observeds its unknowns' bounds name (unknowns in
 /// code-point order, lb before ub), then a relax method's observeds
 /// (capacity, measure, snap, stop, keys in code-point order; D173) and its
-/// last_pass observeds (targets in code-point order; D221); and how
-/// many of the first are picard's freeze.
+/// last_pass observeds (targets in code-point order; D221). The second
+/// return value counts picard's freeze observeds at the front of the list.
 pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
+    let (mut out, nfreeze) = node_frozen_shared(n, info);
+    for observed in node_last_pass(n) {
+        if !out.contains(&observed) {
+            out.push(observed);
+        }
+    }
+    (out, nfreeze)
+}
+
+/// The frozen observeds that solving nodes of one operator must share.
+fn node_frozen_shared(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
     let meth = match &n.kind {
         Kind::Solve => n.value.get("method"),
         _ => n.value.get("initialize"),
@@ -2212,10 +2223,6 @@ pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
                 }
             }
         }
-    }
-    // D221: then its last_pass observeds, targets in code-point order.
-    for v in node_last_pass(n) {
-        add(&v);
     }
     (out, nfreeze)
 }

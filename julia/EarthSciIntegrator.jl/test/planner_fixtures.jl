@@ -186,6 +186,14 @@ end
     @test planned_frozen((m, c) -> nothing) == ["Salt.L", "Salt.phi", "Salt.small", "Salt.full"]
     @test planned_frozen((m, c) -> (c["schedule"]["method"]["relax"]["last_pass"] = Dict("Salt.W" => "Salt.S"))) ==
         ["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S"]
+    frozen = planned_frozen() do _, config
+        first = deepcopy(config["schedule"])
+        first["method"]["relax"]["last_pass"]["Salt.W"] = "Salt.S"
+        second = deepcopy(first)
+        second["method"]["relax"]["last_pass"]["Salt.W"] = "Salt.g"
+        config["schedule"] = Dict("sequence" => [first, second])
+    end
+    @test frozen == ["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S", "Salt.g"]
     function refused(key, value, scalar_observed)
         edit = function (model, config)
             if scalar_observed
