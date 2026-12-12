@@ -2382,6 +2382,11 @@ pub fn write(
             if let Some(b) = resolved_bindings(n, ops) {
                 out.insert("bind_dt".into(), b);
             }
+            // D189, D210: its `freeze`, as given; a grouped subcycle's
+            // controller reads it to find a lagged child.
+            if let Some(f) = given("freeze") {
+                out.insert("freeze".into(), f.clone());
+            }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
             }

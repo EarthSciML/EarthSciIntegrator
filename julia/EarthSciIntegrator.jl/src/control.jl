@@ -34,6 +34,9 @@ CellRatios(m::Integer) = CellRatios(zeros(m), zeros(m), false)
 `reltol` is a scalar; `abstol` holds one absolute tolerance per entry of the
 state vector; `dofs` are the (1-based, ascending) DOFs the leaf's operators
 write, over which the error norm and the first step sum (spec/methods.md §7, §9).
+`skipped` are the DOFs the leaf writes that it leaves out of them, its pure
+outputs (D213): a non-finite error or new value there still makes the error
+norm NaN.
 """
 struct Tolerances
     reltol::Float64
@@ -41,7 +44,9 @@ struct Tolerances
     dofs::Vector{Int}
     # A `dt_scope: shard` unit's [`CellRatios`](@ref); `nothing` otherwise.
     cells::Union{Nothing, CellRatios}
+    skipped::Vector{Int}
 end
+Tolerances(reltol, abstol, dofs, cells) = Tolerances(reltol, abstol, dofs, cells, Int[])
 Tolerances(reltol, abstol, dofs) = Tolerances(reltol, abstol, dofs, nothing)
 Tolerances(reltol, abstol) = Tolerances(reltol, abstol, collect(eachindex(abstol)))
 
@@ -55,6 +60,7 @@ A norm that is not the step's error estimate (a Newton increment's, the
 first step's) is this one; the estimate is [`estimate_norm`](@ref).
 """
 function error_norm(e, un, un1, tol::Tolerances)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     @inbounds for j in tol.dofs
@@ -64,6 +70,9 @@ function error_norm(e, un, un1, tol::Tolerances)
     end
     return sqrt(s / N)
 end
+
+# D213: whether the error and the new value are finite at every left-out DOF.
+_skipped_finite(e, un1, tol::Tolerances) = all(j -> isfinite(_f64(e[j])) && isfinite(_f64(un1[j])), tol.skipped)
 
 """
     estimate_norm(e, un, un1, tol) -> Float64
@@ -77,6 +86,7 @@ having an estimate.
 function estimate_norm(e, un, un1, tol::Tolerances)
     cr = tol.cells
     cr === nothing && return error_norm(e, un, un1, tol)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     cq = cr.sq
@@ -261,17 +271,21 @@ end
 fix_dt_at_bounds(h, t, dtmin, dtmax) = max(min(dtmax, h), max(eps(t), dtmin))
 
 """
-    initial_step(f!, u0, p, t0, order, tol, dtmin, dtmax) -> h
+    initial_step(f!, u0, t0, order, tol, dtmin, dtmax; small = 1.0e-6) -> (h, nf)
 
 spec/methods.md §9, OrdinaryDiffEqCore `_ode_initdt_oop` in f64. `f!(out, u, t)`
 overwrites `out` with the leaf's right-hand side. Returns `(h, nf)` with `nf`
-the number of right-hand-side evaluations made.
+the number of right-hand-side evaluations made. `small` is the size below
+which `d0/d1` is not trusted (steps 2 and 6): `1e-6`, a time, for a leaf, as
+in OrdinaryDiffEqCore; a grouped subcycle's first pair scales it by its
+interval (§18.3, D211). A NaN in the second evaluation makes `h` NaN, as
+OrdinaryDiffEqCore's `max` and `min` propagate it (step 6).
 """
-function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64)
+function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64; small::Float64 = 1.0e-6)
     N = length(u0)
     D = tol.dofs                 # the DOFs the leaf writes (spec/methods.md §9 with §7)
     dtmin_ = nextfloat(max(dtmin, eps(t0)))
-    smalldt = max(dtmin_, 1.0e-6)
+    smalldt = max(dtmin_, small)
     sk = zeros(N)
     for j in D
         sk[j] = tol.abstol[j] + abs(_f64(u0[j])) * tol.reltol
@@ -300,6 +314,9 @@ function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmi
     nf += 1
     f1[D] == f0[D] && return max(dtmin_, 100 * h0), nf
     d2 = rms([(_f64(f1[j]) - _f64(f0[j])) / sk[j] for j in D]) / h0
+    # max(d1, NaN) is NaN, and so is the step (the Rust runtime's f64::max
+    # would drop it, so it returns NaN here explicitly).
+    isnan(d2) && return NaN, nf
     m = max(d1, d2)
     if m <= 1.0e-15
         h1 = max(smalldt, h0 * 0.001)

@@ -383,6 +383,15 @@
               "description": "Written by the planner (spec/plan.md §6.10, §7.1, D212): the located regime of each switching function of the subcycle's switching document, in its order.",
               "type": "array",
               "items": {"$ref": "#/$defs/qualifiedName"}
+            },
+            "error_outputs": {
+              "description": "true keeps the run's pure outputs (D213) among the error elements; default false, which leaves them out (spec/run-config.md §4.8, spec/methods.md §18.3).",
+              "type": "boolean"
+            },
+            "uncontrolled": {
+              "description": "Written by the planner (spec/plan.md §7.1, D213): the states the child's leaves write left out of the error elements, the run's pure outputs among them, in code-point order.",
+              "type": "array",
+              "items": {"$ref": "#/$defs/qualifiedName"}
             }
           }
         }
@@ -734,7 +743,16 @@
           "description": "Which DOFs share one step-size controller (spec/partitioning.md §2): the leaf, each shard or each cell. auto or omitted: cell for a pointwise leaf with block_diagonal storage and no bind_dt leaf parameter, global otherwise (D17, D97).",
           "enum": ["auto", "global", "shard", "cell"]
         },
-        "maxiters": {"type": "integer", "minimum": 1}
+        "maxiters": {"type": "integer", "minimum": 1},
+        "error_outputs": {
+          "description": "true keeps the run's pure outputs (states that only outputs and other pure outputs read, D213) in the leaf's error norm; default false, which leaves them out (spec/run-config.md §4.2, spec/methods.md §7).",
+          "type": "boolean"
+        },
+        "uncontrolled": {
+          "description": "Written by the planner (spec/plan.md §7.1, D213): the leaf's states left out of its error norm, the run's pure outputs among them, in code-point order.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/qualifiedName"}
+        }
       }
     },
     "linsolve": {
