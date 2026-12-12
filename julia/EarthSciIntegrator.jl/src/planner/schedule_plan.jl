@@ -1307,6 +1307,9 @@ function resolve_leaf(ctx, n::SNode, stiff)
     # Its own bindings and its operators' (spec/run-config.md §4.4).
     bindings = leaf_bindings(n, ctx.ops)
     isempty(bindings) || (out["bind_dt"] = Dict{String, Any}(p => k for (p, k, _) in bindings))
+    # D189, D210: its `freeze`, as given; a grouped subcycle's controller
+    # reads it to find a lagged child.
+    haskey(spec, "freeze") && (out["freeze"] = Any[String(o) for o in spec["freeze"]])
     if dae
         algs = node_algebraic_ops(ctx, n)
         meth = get(spec, "initialize", DEFAULT_INITIALIZE)

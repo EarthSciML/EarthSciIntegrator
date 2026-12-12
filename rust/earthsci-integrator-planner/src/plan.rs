@@ -2171,14 +2171,21 @@ impl Planned {
             &algs,
         )?;
         let algebraic = self.resolved_algebraic()?;
-        schedule::write(
+        let mut out = schedule::write(
             &self.schedule,
             &self.model,
             &self.operators,
             &self.maps,
             &strategy,
             &algebraic,
-        )
+        )?;
+        // D213: the states each error-controlled integration leaves out of
+        // its error norm, the run's pure outputs.
+        let outputs = crate::outputs::pure_outputs(self);
+        if !outputs.is_empty() {
+            crate::outputs::mark(self, &self.schedule, &mut out, &outputs);
+        }
+        Ok(out)
     }
 
     /// The resolved `solve` nodes and DAE `initialize` methods (§7.1), by
