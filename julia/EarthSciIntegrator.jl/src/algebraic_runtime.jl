@@ -320,6 +320,7 @@ function SolveMethod(m::AbstractDict, id)
     block = ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu"))
     pivot = ls isa AbstractDict && haskey(ls, "block_lu") ? Bool(get(ls["block_lu"], "pivot", true)) : true
     p = get(m, "ptc", Dict{String, Any}())
+    _refuse_chord(m)
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
@@ -330,6 +331,14 @@ function SolveMethod(m::AbstractDict, id)
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
         get(m, "on_maxiter", "fail") == "accept"
     )
+end
+
+"""`newton.chord` (D220) is not implemented in the Julia runtime yet: refused."""
+function _refuse_chord(m::AbstractDict)
+    n = get(m, "newton", nothing)
+    n isa AbstractDict && get(n, "chord", false) === true &&
+        throw(ConfigError("solve: newton.chord is not implemented in the Julia runtime (D220)"))
+    return nothing
 end
 
 """`converged.norm` as the plan resolves it (spec/plan.md §7.1, D137): `nothing` for `l2`, else `(stride, count)`."""
@@ -366,6 +375,7 @@ kind, options, `linesearch` and `maxiter`, with the node's `converged`,
 `linsolve` and `scale`.
 """
 function recover_method(m::SolveMethod, mm::AbstractDict)
+    _refuse_chord(mm)
     kind = haskey(mm, "ptc") ? :ptc : :newton
     p = get(mm, "ptc", Dict{String, Any}())
     return SolveMethod(
