@@ -617,6 +617,11 @@ impl CellBlockLayout {
         self.len
     }
 
+    /// Where block `k`'s storage starts.
+    pub fn block_offset(&self, k: usize) -> usize {
+        self.offset[k]
+    }
+
     pub(crate) fn same_block(&self, row: usize, col: usize) -> bool {
         self.of[row].0 == self.of[col].0
     }
