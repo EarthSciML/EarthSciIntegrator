@@ -133,6 +133,18 @@ fn a_map_that_jumps_at_the_switch() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+
+    let mut rc = config(0.5, 1e-3);
+    rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!(true);
+    let (_, reused_before) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let (located_before, _, _) = locate_stats();
+    let (out, spec) = run("jacobian_reuse", &rc, "regime_jump.esm");
+    let (_, reused_after) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    assert!(reused_after > reused_before, "expected cached Jacobians");
+    assert_eq!(locate_stats().0 - located_before, 2);
+    assert_eq!(last(&out, &spec, "Box.x"), first.unwrap());
+    assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+
     event_error_is_controlled_after_a_cancelling_trial();
 }
 

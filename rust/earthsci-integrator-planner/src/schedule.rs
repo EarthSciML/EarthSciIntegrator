@@ -2465,6 +2465,9 @@ pub fn write(
                         .map_err(|m| PlanError::Internal(format!("subcycle {}: {m}", n.id())))?;
                     t["switching"] = json!(of);
                 }
+                if let Some(reuse) = tol.get("reuse_jacobian") {
+                    t["reuse_jacobian"] = reuse.clone();
+                }
                 out.insert("tolerance".into(), t);
             }
         }
