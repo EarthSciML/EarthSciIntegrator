@@ -620,39 +620,60 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             end
         end
         rejected_end = nothing
-        # D212: an event trial's end and the size of the trial that crossed,
-        # whose proposal it keeps.
+        # Verify the error just before the switch before taking the event
+        # pair across it.
         event = nothing
         event_from = nothing
         while true
             # A retry must shorten the interval, even within the landing
             # tolerance; an event trial ends where the location put it.
-            b = event !== nothing ? event[1] :
+            probe = event !== nothing && event.probe !== nothing
+            b = event !== nothing ? (probe ? event.probe : event.stop) :
                 rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
             m = a + (b - a) / 2
             (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
                 throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
-            # y₁, one substep over [a, b], off the tape.
+            # D215: a trial tested for crossing is tested at its midpoint
+            # too, after the leading nodes there.
+            tested = loc !== nothing && event === nothing
+            # y₁, one substep over [a, b], off the tape. At a switch it
+            # is compared to y₂ on the pre-switch side of the bracket.
             # D209: the trial's held observeds, from its first step on.
-            y1, y2, nm, nlead2 = with_trial_holds(node.hold, preset) do
-                scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-                y1 = _rest(run, scratch, node, child, history, y, a, b)
-                restore_trial!()
+            y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
+                y1 = nothing
+                if event === nothing || probe
+                    scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
+                    y1 = _rest(run, scratch, node, child, history, y, a, b)
+                    restore_trial!()
+                end
                 # y₂, two substeps over [a, m] and [m, b], on the tape.
                 ym = _rest(run, ctx, node, child, history, y, a, m)
                 nm = length(tape.records)
                 ym, hist2 = _lead(run, ctx, node, child, ym, m)
                 nlead2 = length(tape.records)
+                rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
                 y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
-                y1, y2, nm, nlead2
+                y1, y2, nm, nlead2, rmid
             end
-            E = error_norm(y2 .- y1, y, y2, tol)
+            # Near a switch at the trial's start, the regime labels can
+            # differ even when the states agree to tolerance.
+            E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
+                all(j -> isfinite(y2[j]), tol.dofs) && all(j -> isfinite(y2[j]), tol.skipped) ? 0.0 : NaN
             if isfinite(E) && E <= 1
+                if probe
+                    discard_trial!()
+                    event = (stop = event.stop, crossed_size = event.crossed_size, probe = nothing)
+                    continue
+                end
                 q = E == 0 ? 1 / _GROUP_QMAX : clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
-                if loc !== nothing && event === nothing
+                if tested
                     # D212: a trial not located is tested for crossing at
                     # its end, after the leading nodes the next trial starts
-                    # from.
+                    # from, and (D215) at its midpoint: a trial whose
+                    # midpoint is past a switch can end in the regime it
+                    # started in, its maps and solves having taken the new
+                    # one at the midpoint and its leaves the held one after
+                    # it.
                     # What the leading nodes at b change besides the state,
                     # to drop their run when no trial follows.
                     occ_b, p_b = copy(ctx.occ), _pcopy(run)
@@ -664,19 +685,29 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     # Right after an event, the elements it changed that
                     # change again are taken held, for the rest of the
                     # invocation.
-                    pre_event === nothing || (masks = locate_without_repeats(loc, masks, pre_event, regime, rb))
+                    all_changed = locate_changed(loc, masks, regime, rb) .| locate_changed(loc, masks, regime, rmid)
+                    if pre_event !== nothing
+                        masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
+                        masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
+                    end
                     live = masks
-                    changed = locate_changed(loc, live, regime, rb)
+                    changed = locate_changed(loc, live, regime, rb) .| locate_changed(loc, live, regime, rmid)
                     if any(changed)
                         # It crossed: located, neither accepted nor rejected.
                         discard_trial!()
                         mon = locate_monitors(loc, live, changed, regime, rb)
-                        hi, rhi = _locate_regime(
-                            run, ctx, node, child, loc, live, mon, regime, rb, y, history, a, b, ctrls, preset,
+                        for x in locate_monitors(loc, live, changed, regime, rmid)
+                            any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
+                        end
+                        lo, hi, rhi = _locate_regime(
+                            run, ctx, node, child, loc, live, mon, regime, rmid, rb, y, history, a, b, ctrls, preset,
                             restore_trial!, discard_trial!
                         )
+                        Threads.atomic_add!(LOCATE_STATS[1], 1)
                         stop = hi == b - a ? b : a + hi
-                        event = (stop, b - a)
+                        left = a + lo
+                        mid = a + (left - a) / 2
+                        event = (stop = stop, crossed_size = b - a, probe = a < mid < left ? left : nothing)
                         event_from = (regime, rhi)
                         h = stop - a
                         continue
@@ -688,6 +719,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     # the regime comes of a solve converged only to its
                     # tolerance). That trial is taken held, as without
                     # `locate` (D209).
+                    any(all_changed) && Threads.atomic_add!(LOCATE_STATS[2], 1)
                     _solve_dt!(tape, n0, nlead, b - a)
                     _solve_dt!(tape, nm, nlead2, b - m)
                     hhat = (b - a) / q
@@ -713,7 +745,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 end
                 _solve_dt!(tape, n0, nlead, b - a)
                 _solve_dt!(tape, nm, nlead2, b - m)
-                hhat = event === nothing ? (b - a) / q : event[2]
+                hhat = event === nothing ? (b - a) / q : event.crossed_size
                 pre_event = event_from
                 u, a, n = y2, b, n + 2
                 break
@@ -749,40 +781,54 @@ function location_tol(a, b)
 end
 
 """
-    _locate_regime(...) -> (hi, rhi)
+The process's counts of located switches (spec/methods.md §18.6): trials
+that crossed and were located, those of them at a sliding surface (taken
+held), and location iterates.
+"""
+const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
+
+"""`(located, sliding, iterates)`: [`LOCATE_STATS`](@ref)'s counts."""
+locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
+
+"""
+    _locate_regime(...) -> (lo, hi, rhi)
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
-§18.6, D212, D214): the bracket `(lo, hi]` of trial sizes, at most
+§18.6, D212, D214, D215): the bracket `(lo, hi]` of trial sizes, at most
 [`location_tol`](@ref) wide, such that the second run of a trial of size
-`lo` ends in the regime `ra` of its start and that of size `hi` does not.
-Each iterate runs the two halves from the state `y` the leading nodes left
-at `a` (their `history`) off the tape under the trial holds, then the
-leading nodes at its end, evaluates the switching document there and is
-discarded. `SwitchLocator` picks the iterates from `φ` over the
-monitors `mon`, the bracket kept by whether the regime changed. `rhi` is
-the regime at the `hi` iterate (`rb` while none switched). A bracket still
-wider than the tolerance after the locator's 200 iterates ends the run with
-`LocationFailure` (spec/methods.md §12).
+`lo` is in the regime `ra` of its start at its midpoint and its end and that
+of size `hi` is not. Each iterate runs the two halves from the state `y` the
+leading nodes left at `a` (their `history`) off the tape under the trial
+holds, evaluates the switching document after the leading nodes at its
+midpoint and at its end, and is discarded. `SwitchLocator` picks the
+iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
+and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
+regime at the end of the `hi` iterate (`rb` while none switched). A bracket
+still wider than the tolerance after the locator's 200 iterates ends the
+run with `LocationFailure` (spec/methods.md §12).
 """
-function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
+function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
     tol = location_tol(a, b)
-    sl = SwitchLocator(b - a, tol, located_phi(mon, ra), located_phi(mon, rb), !isempty(mon))
+    sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
     while true
         x = locator_next(sl)
         x === nothing && break
+        Threads.atomic_add!(LOCATE_STATS[3], 1)
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-        yx = with_trial_holds(node.hold, preset) do
+        yx, rmx = with_trial_holds(node.hold, preset) do
             ym = _rest(run, scratch, node, child, history, y, a, mx)
             ym, hm = _lead(run, scratch, node, child, ym, mx)
-            _rest(run, scratch, node, child, hm, ym, mx, bx)
+            rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
+            _rest(run, scratch, node, child, hm, ym, mx, bx), rmx
         end
         yx, _ = _lead(run, scratch, node, child, yx, bx)
         r = locate_eval(loc, yx, _params(run, ctx.mode), bx)
         discard_trial!()
-        switched = any(locate_changed(loc, masks, ra, r))
-        locator_update!(sl, x, switched, located_phi(mon, r))
+        # D215: switched at its midpoint or its end.
+        switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
+        locator_update!(sl, x, switched, run_phi(mon, rmx, r))
         switched && (rhi = r)
     end
     lo, hi = sl.lo[1], sl.hi[1]
@@ -792,7 +838,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rb, y, histo
             "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
-    return hi, rhi
+    return lo, hi, rhi
 end
 
 """
@@ -1003,4 +1049,10 @@ function located_phi(mon, r)
         out = min(out, v)
     end
     return out
+end
+
+"""`φ` of a run of two halves (spec/methods.md §18.6, D215): the smaller of `φ` at its midpoint `rm` and at its end `r`, NaN where either is."""
+function run_phi(mon, rm, r)
+    pm, pe = located_phi(mon, rm), located_phi(mon, r)
+    return isnan(pm) || isnan(pe) ? NaN : min(pm, pe)
 end

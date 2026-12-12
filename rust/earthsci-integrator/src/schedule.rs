@@ -330,6 +330,25 @@ fn located_phi(mon: &[(usize, usize, f64)], r: &Regime) -> f64 {
     out
 }
 
+/// `φ` of a run of two halves (spec/methods.md §18.6, D215): the smaller
+/// of `φ` at its midpoint `rm` and at its end `r`, NaN where either is.
+fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
+    let (pm, pe) = (located_phi(mon, rm), located_phi(mon, r));
+    if pm.is_nan() || pe.is_nan() {
+        f64::NAN
+    } else {
+        pm.min(pe)
+    }
+}
+
+/// Elementwise `a || b`.
+fn either(mut a: Vec<bool>, b: &[bool]) -> Vec<bool> {
+    for (x, &y) in a.iter_mut().zip(b) {
+        *x |= y;
+    }
+    a
+}
+
 /// The state elements a sequence snapshots and the parameter slots that read them.
 #[derive(Debug, Clone)]
 pub struct SequenceIncrements {
@@ -3567,6 +3586,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         const GAMMA: f64 = 0.9;
         const QMIN: f64 = 0.2;
         const QMAX: f64 = 10.0;
+        #[derive(Clone, Copy)]
+        struct LocatedEvent {
+            end: f64,
+            crossed_size: f64,
+            probe_end: Option<f64>,
+        }
         let reltol = tol.reltol;
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref();
@@ -3645,9 +3670,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
-            // D212: an event trial's end and the size of the trial that
-            // crossed, whose proposal it keeps.
-            let mut event: Option<(f64, f64)> = None;
+            // Verify the error just before the switch before taking the
+            // event pair across it.
+            let mut event: Option<LocatedEvent> = None;
             // D212: the regimes at the start and the end of the trial that
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
@@ -3656,8 +3681,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // Once a trial is rejected, the landing tolerance must not
                 // snap its shorter retry back to the same endpoint; an event
                 // trial ends where the location put it.
+                let probe = event.and_then(|e| e.probe_end).is_some();
                 let b = match event {
-                    Some((end, _)) => end,
+                    Some(e) => e.probe_end.unwrap_or(e.end),
                     None if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 => t1,
                     None => a + h,
                 };
@@ -3670,39 +3696,56 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let mark = self.tape_out.len();
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
-                // One substep over [a, b], compared with and then discarded.
-                let mut y1 = y.clone();
-                self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
-                restore(self, mark);
+                // One substep over [a, b], compared with and then
+                // discarded. For events, compare on the pre-switch side,
+                // then take only the two halves over the event interval.
+                let y1 = if event.is_none() || probe {
+                    let mut y1 = y.clone();
+                    self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    restore(self, mark);
+                    Some(y1)
+                } else {
+                    None
+                };
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
                 self.rest(&gr.child, after, &mut history.clone(), &mut y2, a, m)?;
                 let rm = self.tape_out.len();
                 let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
+                // D215: a trial tested for crossing is tested at its
+                // midpoint too, after the leading nodes there.
+                let rmid = match (loc, &regime, event) {
+                    (Some(l), Some(_), None) => Some(l.eval(&y2, &self.p, m)?),
+                    _ => None,
+                };
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 drop(trial);
-                let mut sum = 0.0;
-                for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
-                    let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
-                    let sc = at + reltol * u0.abs().max(v2.abs());
-                    let r = (v2 - v1) / sc;
-                    sum += r * r;
-                }
-                let e = if gr.err.is_empty() {
-                    0.0
-                } else {
-                    (sum / gr.err.len() as f64).sqrt()
+                // Near a switch at the trial's start, the regime labels
+                // can differ even when the states agree to tolerance.
+                let e = match &y1 {
+                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
+                    None => f64::NAN,
+                    Some(y1) if !gr.err.is_empty() => {
+                        let mut sum = 0.0;
+                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                            let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
+                            let sc = at + reltol * u0.abs().max(v2.abs());
+                            let r = (v2 - v1) / sc;
+                            sum += r * r;
+                        }
+                        (sum / gr.err.len() as f64).sqrt()
+                    }
+                    Some(_) => 0.0,
                 };
                 // D213: a pure output is not in the norm, but a non-finite
                 // value of it rejects the trial as a non-finite E does.
-                let e = if gr
-                    .skipped
-                    .iter()
-                    .all(|&j| y1[j].to_f64().is_finite() && y2[j].to_f64().is_finite())
-                {
+                let e = if gr.skipped.iter().all(|&j| {
+                    y1.as_ref().is_none_or(|v| v[j].to_f64().is_finite())
+                        && y2[j].to_f64().is_finite()
+                }) {
                     e
                 } else {
                     f64::NAN
@@ -3713,10 +3756,20 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
                 if e <= 1.0 {
+                    if let Some(e) = &mut event {
+                        if e.probe_end.take().is_some() {
+                            restore(self, mark);
+                            continue;
+                        }
+                    }
                     // D212: a trial not located is tested for crossing at
                     // its end, after the leading nodes the next trial
-                    // starts from.
-                    if let (Some(l), Some(ra), None) = (loc, &regime, event) {
+                    // starts from, and (D215) at its midpoint: a trial
+                    // whose midpoint is past a switch can end in the
+                    // regime it started in, its maps and solves having
+                    // taken the new one at the midpoint and its leaves
+                    // the held one after it.
+                    if let (Some(l), Some(ra), None, Some(rmid)) = (loc, &regime, event, &rmid) {
                         // What the leading nodes at b change besides the
                         // state, to drop their run when no trial follows.
                         let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
@@ -3728,25 +3781,33 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // Right after an event, the elements it changed
                         // that change again are taken held, for the rest
                         // of the invocation.
-                        let all = l.changed(&masks, ra, &rb);
+                        let all = either(l.changed(&masks, ra, &rb), &l.changed(&masks, ra, rmid));
                         if let Some((pre, post)) = &pre_event {
                             masks = l.without_repeats(&masks, (pre, post), ra, &rb);
+                            masks = l.without_repeats(&masks, (pre, post), ra, rmid);
                         }
                         let live = masks.clone();
-                        let changed = l.changed(&live, ra, &rb);
+                        let changed =
+                            either(l.changed(&live, ra, &rb), &l.changed(&live, ra, rmid));
                         let slides = !changed.iter().any(|&c| c) && all.iter().any(|&c| c);
                         if changed.iter().any(|&c| c) {
                             // It crossed: located, neither accepted nor
                             // rejected.
                             restore(self, mark);
-                            let mon = l.monitors(&live, &changed, ra, &rb);
-                            let (hi, rhi) = self.locate_regime(
+                            let mut mon = l.monitors(&live, &changed, ra, &rb);
+                            for x in l.monitors(&live, &changed, ra, rmid) {
+                                if !mon.iter().any(|y| (y.0, y.1) == (x.0, x.1)) {
+                                    mon.push(x);
+                                }
+                            }
+                            let (lo, hi, rhi) = self.locate_regime(
                                 gr,
                                 after,
                                 l,
                                 &live,
                                 &mon,
                                 ra,
+                                rmid,
                                 rb,
                                 &y,
                                 &history,
@@ -3757,8 +3818,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 mark,
                             )?;
                             let end = if hi == b - a { b } else { a + hi };
+                            let left = a + lo;
+                            let mid = a + (left - a) / 2.0;
                             LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            event = Some((end, b - a));
+                            event = Some(LocatedEvent {
+                                end,
+                                crossed_size: b - a,
+                                probe_end: (a < mid && mid < left).then_some(left),
+                            });
                             event_from = Some((ra.clone(), rhi));
                             h = end - a;
                             continue;
@@ -3796,7 +3863,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     u.copy_from_slice(&y2);
                     self.stamp_solves(r0..r1, b - a);
                     proposal = match event {
-                        Some((_, crossed)) => crossed,
+                        Some(e) => e.crossed_size,
                         None => (b - a) / q,
                     };
                     pre_event = event_from.take();
@@ -3820,17 +3887,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     }
 
     /// Locates the switch of a trial from `a` to `b` that crossed
-    /// (spec/methods.md §18.6, D212): the bracket `(lo, hi]` of trial
-    /// sizes, at most [`location_tol`] wide, such that the second
-    /// run of a trial of size `lo` ends in the regime `ra` of its start and
-    /// that of size `hi` does not. Each iterate runs the two halves from
-    /// the state `y` the leading nodes left at `a` (their `history`) under
-    /// the trial holds `scope` gives, then the leading nodes at its end,
-    /// evaluates the switching document there and is discarded
-    /// (`restore` to `mark`). [`SwitchLocator`](crate::locate::SwitchLocator)
-    /// picks the iterates from `φ` over the monitors `mon`, the bracket kept
-    /// by whether the regime changed. Returns `hi` and the regime at
-    /// its iterate (`rb` when no iterate switched). A bracket still wider
+    /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
+    /// trial sizes, at most [`location_tol`] wide, such that the
+    /// second run of a trial of size `lo` is in the regime `ra` of its
+    /// start at its midpoint and its end and that of size `hi` is not. Each
+    /// iterate runs the two halves from the state `y` the leading nodes
+    /// left at `a` (their `history`) under the trial holds `scope` gives,
+    /// evaluates the switching document after the leading nodes at its
+    /// midpoint and at its end, and is discarded (`restore` to `mark`).
+    /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
+    /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
+    /// and end `rb`). Returns the bracket and the regime at the end of the
+    /// `hi` iterate (`rb` when no iterate switched).
+    /// A bracket still wider
     /// than the tolerance after 200 iterates ends the run with
     /// `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
@@ -3842,6 +3911,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         masks: &[Option<Vec<bool>>],
         mon: &[(usize, usize, f64)],
         ra: &Regime,
+        rm: &Regime,
         rb: Regime,
         y: &[T],
         history: &[Vec<f64>],
@@ -3850,13 +3920,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
-    ) -> Result<(f64, Regime), Error> {
+    ) -> Result<(f64, f64, Regime), Error> {
         let tol = location_tol(a, b);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
             located_phi(mon, ra),
-            located_phi(mon, &rb),
+            run_phi(mon, rm, &rb),
             !mon.is_empty(),
         );
         let mut rhi = rb;
@@ -3867,13 +3937,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let mut yx = y.to_vec();
             self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
             let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
+            let rmx = l.eval(&yx, &self.p, mx)?;
             self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
             drop(trial);
             self.lead(&gr.child, after, &mut yx, bx)?;
             let r = l.eval(&yx, &self.p, bx)?;
             restore(self, mark);
-            let switched = l.changed(masks, ra, &r).iter().any(|&c| c);
-            loc.update(x, switched, located_phi(mon, &r));
+            // D215: switched at its midpoint or its end.
+            let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
+                || l.changed(masks, ra, &r).iter().any(|&c| c);
+            loc.update(x, switched, run_phi(mon, &rmx, &r));
             if switched {
                 rhi = r;
             }
@@ -3886,7 +3959,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.iterates()
             )));
         }
-        Ok((loc.hi(), rhi))
+        Ok((loc.lo(), loc.hi(), rhi))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
