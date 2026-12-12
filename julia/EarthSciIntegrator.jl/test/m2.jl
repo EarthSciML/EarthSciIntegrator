@@ -609,7 +609,8 @@ end
     for (what, sch) in ("Kvaerno4" => [leaves[1], leaves[2]], "Tsit5" => [erk, leaves[2]])
         run = forward!(build_run(mixed_cfg(pp, Dict("sequence" => sch); adjoint = wrt_u0); tspan = pp.prob.tspan, prob = pp.prob))
         @test run.retcode == "Success"
-        _, ū0, p̄ = gradient(run)
+        grad = gradient(run)
+        _, ū0, p̄ = grad
         # Σ Y(1) does not depend on W or Z: their cotangents pass through the
         # chem leaf unchanged, and no leaf sends them anything.
         @test all(==(0.0), ū0[1:4]) && ū0[13] == 0.0
@@ -619,7 +620,7 @@ end
         # not formed: NaN, never a partial sum.
         @test all(isnan, p̄)
         case = Dict("id" => "m2.mixed_shapes.adjoint.$what")
-        check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]))
+        check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]), grad)
         check_replay(case, run, Dict())
     end
     # push reads Z, which its leaf does not advance.

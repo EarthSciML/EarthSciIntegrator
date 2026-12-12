@@ -21,6 +21,7 @@ const sha256 = EarthSciIntegrator.sha256
 const M3_CASES_FILE = joinpath(REPO, "tests", "conformance", "m3", "cases.json")
 const M3_PLANS = joinpath(RESULTS_DIR, "m3-plans")
 const M3_CACHE = Dict{Any, Any}()
+const M3_BASES = Dict{String, Tuple{EarthSciIntegrator.Run, EarthSciIntegrator.PlanProblem}}()
 
 """The case's run config with every leaf that has a `partition` given the variant's `shards` and `lanes`, and its model as an absolute path."""
 function m3_run_config(case, variant)
@@ -68,6 +69,9 @@ function m3_run(case, variant; whole_state = false)
     return run, pp
 end
 
+"""The default forward run used by the conformance, tape, and checkpoint checks."""
+m3_base(case) = get!(() -> m3_run(case, Dict{String, Any}()), M3_BASES, case["id"])
+
 """Every leaf record of the run's tape, as what the invariance check compares: steps, counts, per-cell counts, per-shard records, return code."""
 unit_records(run) = [unit_record(r) for r in run.tape.records if r isa LeafRecord]
 unit_record(r::LeafRecord) = (
@@ -111,13 +115,11 @@ end
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     only_case(cs, id) = cs[findfirst(c -> c["id"] == id, cs)]
     mkpath(RESULTS_DIR)
-    bases = Dict{String, Any}()
-    base_of(c) = get!(() -> m3_run(c, Dict{String, Any}()), bases, c["id"])
     for case in cases
         id = case["id"]
         isempty(pat) || occursin(Regex(pat), id) || continue
         @testset "$id" begin
-            run, pp = base_of(case)
+            run, pp = m3_base(case)
             @test run.retcode == "Success"
             dofs = layout_dofs(pp, case["layout"])
             write(joinpath(RESULTS_DIR, "$id.json"), result_json(id, run; dofs))
@@ -147,7 +149,7 @@ end
                 elseif name == "scope_agreement"
                     @testset "scope_agreement" begin
                         other = only_case(cases, chk["against"])
-                        orun, opp = base_of(other)
+                        orun, opp = m3_base(other)
                         ok, detail = scope_agreement(run, orun, dofs, chk["rtol"])
                         @test ok
                         record!(id, "scope_agreement", ok, "with $(chk["against"]): $detail")
@@ -168,7 +170,7 @@ end
         for (id, v) in (("m3.reseact_mini.cell", Dict{String, Any}()), ("m3.reseact_mini.shard", Dict{String, Any}("lanes" => 3)))
             isempty(pat) || occursin(Regex(pat), id) || continue
             case = only_case(cases, id)
-            lanes, _ = isempty(v) ? base_of(case) : m3_run(case, v)
+            lanes, _ = isempty(v) ? m3_base(case) : m3_run(case, v)
             whole, _ = m3_run(case, v; whole_state = true)
             why = bitwise_diff(lanes, whole)
             @test why === nothing
@@ -195,7 +197,7 @@ end
     @testset "lane programs are lane-exact" begin
         case = only_case(cases, "m3.reseact_mini.cell")
         if isempty(pat) || occursin(Regex(pat), case["id"])
-            base_of(case)   # ensures the default plan exists
+            m3_base(case)   # ensures the default plan exists
             rc = m3_run_config(case, Dict{String, Any}())
             tag = bytes2hex(sha256(JSON.json(rc)))[1:12]
             pp = plan_problem(
@@ -331,7 +333,9 @@ end
         st(d) = Dict("type" => "unknown", "shape" => ["x", "y"], "default" => d)
         model = Dict(
             "esm" => "1.3.0", "metadata" => Dict("name" => "second_set"),
-            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 4)),
+            # Five cells per row make an eight-lane pack cross rows. Ten
+            # cells also leave a partial pack at lane widths three and eight.
+            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 2)),
             "models" => Dict(
                 "Photo" => Dict(
                     "variables" => Dict(
@@ -414,7 +418,7 @@ end
     case = cases[findfirst(c -> c["id"] == "m3.reseact_mini.shard", cases)]
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     if isempty(pat) || occursin(Regex(pat), case["id"])
-        run, _ = m3_run(case, Dict{String, Any}())
+        run, _ = m3_base(case)
         recs = [r for r in run.tape.records if r isa LeafRecord && r.shards !== nothing]
         @test !isempty(recs)
         @test all(sh -> sh.cells !== nothing, recs[1].shards)
@@ -586,7 +590,7 @@ end
     case = cases[findfirst(c -> c["id"] == "m3.reseact_mini.shard", cases)]
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     if isempty(pat) || occursin(Regex(pat), case["id"])
-        run, _ = m3_run(case, Dict{String, Any}())
+        run, _ = m3_base(case)
         @test run.retcode == "Success"
         fresh, _ = m3_build(case, Dict{String, Any}("lanes" => 3, "threads" => 2))
         append!(fresh.checkpoints, run.checkpoints)
@@ -615,6 +619,8 @@ end
         @test reinterpret(UInt64, u) != reinterpret(UInt64, run.checkpoints[k + 2].u)
     end
 end
+
+empty!(M3_BASES)
 
 # A unit's nonnegative DOFs are those of its own cells, element by element.
 @testset "M3: a unit's nonnegative DOFs" begin
