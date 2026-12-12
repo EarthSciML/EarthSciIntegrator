@@ -1,0 +1,415 @@
+# A grouped subcycle's step-doubling trials (spec/methods.md §18.3) on
+# toy_regime_switch (spec/toy-problems.md §1.18), as
+# rust/earthsci-integrator/tests/tolerance_trials_runtime.rs tests them:
+# `tolerance.hold` holds an observed over each trial (D209), the controller
+# takes the child's order (D210), and the first pair is estimated from the
+# child's leaves (D211).
+
+using EarthSciIntegrator
+using Test
+using JSON
+@isdefined(REPO) || include("paths.jl")
+
+const TT = EarthSciIntegrator
+const TT_FIX = joinpath(PFIX, "toy_regime_switch")
+
+_tt_config(case) = JSON.parsefile(joinpath(TT_FIX, "$case.run.json"))
+_tt_model() = JSON.parsefile(joinpath(TT_FIX, _tt_config("hold")["model"]))
+
+function _tt_inputs(config, model)
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    c = deepcopy(config)
+    c["model"] = "model.esm"
+    rc = joinpath(dir, "run.json")
+    write(rc, JSON.json(c))
+    return rc
+end
+
+function _tt_run(config, model = _tt_model())
+    rc = _tt_inputs(config, model)
+    out = joinpath(dirname(rc), "plan")
+    mkpath(out)
+    TT.write_plan(TT.plan(rc), out)
+    run, pp = TT.build_plan_run(out)
+    TT.forward!(run; history = true)
+    return run, pp, JSON.parsefile(joinpath(out, "plan.json"))
+end
+
+function _tt_values(run, pp, x)
+    o, e = pp.layout.offset[x], prod(pp.layout.extents[x])
+    return run.u[(o + 1):(o + e)]
+end
+
+_tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
+
+@testset "tolerance.hold is planned as a held input" begin
+    _, _, p = _tt_run(_tt_config("hold"))
+    @test p["schedule"]["sequence"][1]["tolerance"]["hold"] == ["Box.on"]
+    @test p["operators"]["dyn"]["held"] == ["Box.on"]
+end
+
+@testset "tolerance.hold entries are checked" begin
+    for name in ("Box.x", "Box.nobody")
+        c, m = _tt_config("hold"), _tt_model()
+        if name == "Box.nobody"
+            bx = m["models"]["Box"]
+            bx["variables"]["nobody"] = Dict("type" => "unknown", "shape" => ["cell"])
+            push!(
+                bx["equations"], Dict(
+                    "lhs" => "nobody",
+                    "rhs" => Dict(
+                        "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                        "expr" => Dict("op" => "*", "args" => Any[2, Dict("op" => "index", "args" => ["x", "i"])])
+                    )
+                )
+            )
+        end
+        c["schedule"]["sequence"][1]["tolerance"]["hold"] = ["Box.on", name]
+        err = try
+            TT.plan(_tt_inputs(c, m))
+            nothing
+        catch e
+            e
+        end
+        @test err isa TT.PlannerRefusal
+        @test err.code == "subcycle_hold_invalid"
+        @test err.at == "/schedule/sequence/0/tolerance/hold/1"
+    end
+end
+
+@testset "a held regime steps across the switch" begin
+    held, pp, _ = _tt_run(_tt_config("hold"))
+    free, fpp, _ = _tt_run(_tt_config("nohold"))
+    @test _tt_substeps(held) < _tt_substeps(free)
+    @test all(abs.(_tt_values(held, pp, "Box.x") .- [5.0, 7.0]) .<= 1.5)
+    @test all(abs.(_tt_values(free, fpp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-2)
+    y = _tt_values(held, pp, "Box.y")
+    ex = exp.(-2 .* [2.0, 50.0])
+    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+end
+
+@testset "an order-two child takes fewer substeps" begin
+    n, e = Int[], Float64[]
+    for alg in ("ROS2", "BackwardEuler")
+        c = _tt_config("hold")
+        leaf = c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+        leaf["alg"] = alg
+        alg == "BackwardEuler" && (leaf["implicit_solve"] = "linearized")
+        c["schedule"]["sequence"][1]["tolerance"]["reltol"] = 1.0e-6
+        run, pp, _ = _tt_run(c)
+        y = _tt_values(run, pp, "Box.y")[1]
+        push!(e, abs(y - exp(-4.0)) / exp(-4.0))
+        push!(n, sum(r.groups[1] for r in run.tape.records if r isa TT.SubcycleRecord))
+    end
+    @test e[1] <= 1.0e-3 && e[1] < e[2]
+    @test 4 * n[1] < n[2]
+end
+
+@testset "the first pair is estimated" begin
+    c = _tt_config("hold")
+    c["schedule"]["sequence"][1]["limits"] = [Dict("max" => 1.0)]
+    run, pp, _ = _tt_run(c)
+    @test abs(_tt_values(run, pp, "Box.y")[2] - exp(-100.0)) <= 1.0e-7
+end
+
+# toy_regime_locate (spec/toy-problems.md §1.19, D212): the regimes Box.on
+# (through an operator definition) and Box.fast (elementwise) located by
+# their switching functions.
+const TL_FIX = joinpath(PFIX, "toy_regime_locate")
+_tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
+_tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
+
+@testset "tolerance.locate plans a switching document" begin
+    _, _, p = _tt_run(_tl_config("locate"), _tl_model())
+    t = p["schedule"]["sequence"][1]["tolerance"]
+    @test t["locate"] == ["Box.on", "Box.fast"]
+    @test t["switching"] == ["Box.on", "Box.fast"]
+    @test p["derived"]["derived/trials.switching.esm"]["kind"] == "switching"
+    @test p["derived"]["derived/trials.switching.esm"]["operator"] == "trials"
+end
+
+@testset "tolerance.locate entries are checked" begin
+    for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
+        c = _tl_config("locate")
+        c["schedule"]["sequence"][1]["tolerance"]["hold"] = hold
+        c["schedule"]["sequence"][1]["tolerance"]["locate"] = locate
+        err = try
+            TT.plan(_tt_inputs(c, _tl_model()))
+            nothing
+        catch e
+            e
+        end
+        @test err isa TT.PlannerRefusal
+        @test err.code == "subcycle_locate_invalid"
+        @test err.at == "/schedule/sequence/0/tolerance/locate/1"
+    end
+end
+
+@testset "a located regime switches where it crosses" begin
+    loc, pp, _ = _tt_run(_tl_config("locate"), _tl_model())
+    held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
+    x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
+    @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
+    @test maximum(abs.(x .- [5.0, 7.0])) < maximum(abs.(xh .- [5.0, 7.0]))
+    k = [2.0, 50.0]
+    ts = log(2.0) ./ k
+    ex = 0.5 .* exp.(-2 .* k .* (2.0 .- ts))
+    y = _tt_values(loc, pp, "Box.y")
+    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+    # The same run again gives the same state, bit for bit.
+    again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
+    @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
+end
+
+# The switch locator alone (spec/methods.md §18.6, D214), as
+# rust/earthsci-integrator/src/locate.rs tests it: a switch at `r` of a
+# trial [a, a + h], the switched test x ≥ r and φ(x, switched).
+function _sl_locate(a, h, r, φ = nothing)
+    tol = TT.location_tol(a, a + h)
+    l = φ === nothing ? TT.SwitchLocator(h, tol, Inf, Inf, false) :
+        TT.SwitchLocator(h, tol, φ(0.0, false), φ(h, true), true)
+    lo = 0.0
+    while (x = TT.locator_next(l)) !== nothing
+        @assert lo < x < l.hi[1]
+        s = x >= r
+        TT.locator_update!(l, x, s, φ === nothing ? Inf : φ(x, s))
+        s || (lo = x)
+    end
+    @test l.hi[1] - lo <= tol
+    @test lo < r <= l.hi[1]
+    return TT.locator_iterates(l)
+end
+_sl_bisections(a, h) = ceil(Int, log2(h / TT.location_tol(a, a + h)))
+
+@testset "the switch locator" begin
+    r = 2.1095343
+    # Without monitors: a switch within the first location tolerance of the
+    # trial is found by the first iterate, one within the last by the
+    # second; near the start, the logarithm of its distance in location
+    # tolerances; in the middle, a few more than bisection.
+    @test _sl_locate(0.0, 3.4e-5, 1.0e-20) == 1
+    @test _sl_locate(40.0, 2.2, 2.2) == 2
+    @test _sl_locate(40.0, 2.2, 2.2 - 1.0e-14) == 2
+    @test _sl_locate(0.0, 3.4e-5, 300 * 100 * eps(3.4e-5)) <= 16
+    @test _sl_locate(40.0, 2.2, r) <= _sl_bisections(40.0, 2.2) + 7
+    # Continuous switching functions: a few iterates.
+    for (φ, most) in (
+            ((x, _) -> r - x, 3),
+            ((x, _) -> exp(-3x) - exp(-3r), 10),
+            ((x, _) -> r^2 - x^2, 8),
+            ((x, _) -> exp(40 * (r - x)) - 1, 18),
+            ((x, _) -> min(r - x, 3 * (r + 0.05 - x)), 4),
+        )
+        @test _sl_locate(40.0, 2.2, r, φ) <= most
+    end
+    # A switching function that jumps where the regime switches, far from
+    # zero or to zero: steered by the side where it is continuous.
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? min((r - x) * 1.0e-4, -1.0e-4) : (r - x) * 1.0e-4) <= 4
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? -5.0 : (r - x) * 1.0e-8) <= 10
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? 0.0 : (r - x) * 1.0e-4) <= 4
+    # Misleading monitors: bounded by a few times bisection.
+    for φ in ((x, _) -> r - 1.0e-6 - x, (x, _) -> r + 1.0e-6 - x, (x, _) -> (r - x)^3)
+        @test _sl_locate(40.0, 2.2, r, φ) <= 3 * _sl_bisections(40.0, 2.2)
+    end
+end
+
+# toy_regime_locate's variants of rust/earthsci-integrator/tests/locator_iterations.rs:
+# a switch at the trial's start (y starts at yc, where `fast`'s switching
+# function is zero), and a switching function that jumps at its switch
+# (`slow` = (y + d fast < ys), switching with `fast`, its function going
+# from 1/4 to -1/4 there).
+@testset "located switches at a trial's start and with a jumping function" begin
+    k = [2.0, 50.0]
+    m = _tl_model()
+    m["models"]["Box"]["variables"]["y"]["default"] = 0.5
+    run, pp, _ = _tt_run(_tl_config("locate"), m)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    ex = 0.5 .* exp.(-4 .* k)
+    @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+
+    c, m = _tl_config("locate"), _tl_model()
+    b = m["models"]["Box"]
+    b["variables"]["slow"] = Dict("type" => "unknown", "shape" => ["cell"], "units" => "1")
+    b["variables"]["d"] = Dict("type" => "parameter", "default" => -0.5)
+    b["variables"]["ys"] = Dict("type" => "parameter", "default" => 0.25)
+    push!(
+        b["equations"], Dict(
+            "lhs" => "slow", "rhs" => Dict(
+                "op" => "ifelse", "args" => Any[
+                    Dict("op" => "<", "args" => Any[Dict("op" => "+", "args" => Any["y", Dict("op" => "*", "args" => Any["d", "fast"])]), "ys"]), 1, 0,
+                ]
+            )
+        )
+    )
+    dy = only(e for e in b["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    push!(dy["rhs"]["expr"]["args"][3]["args"], Dict("op" => "index", "args" => Any["slow", "i"]))
+    t = c["schedule"]["sequence"][1]["tolerance"]
+    t["hold"] = ["Box.fast", "Box.on", "Box.slow"]
+    t["locate"] = ["Box.on", "Box.fast", "Box.slow"]
+    run, pp, _ = _tt_run(c, m)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    ex = 0.5 .* exp.(-3 .* k .* (2.0 .- log(2.0) ./ k))
+    @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+end
+
+# A located case with a leading solve: the algebraic z, z + z³ = x per
+# cell, solved at each substep's start (`after`).
+function _tl_with_leading_solve(case)
+    rc, model = _tl_config(case), _tl_model()
+    bx = model["models"]["Box"]
+    bx["variables"]["z"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    zi = Dict("op" => "index", "args" => ["z", "i"])
+    push!(
+        bx["equations"], Dict(
+            "lhs" => Dict(
+                "op" => "faq", "output_idx" => ["i"], "args" => [], "ranges" => Dict("i" => Dict("from" => "cell")),
+                "expr" => Dict(
+                    "op" => "-", "args" => [
+                        Dict("op" => "+", "args" => [zi, Dict("op" => "^", "args" => [zi, 3])]),
+                        Dict("op" => "index", "args" => ["x", "i"]),
+                    ]
+                ),
+            ),
+            "rhs" => 0.0,
+        )
+    )
+    # The residual reads x, so `dyn` keeps to the differential terms (their
+    # provenance label is the component, the residual's its id).
+    rc["operators"]["dyn"]["select"]["terms"] = ["Box"]
+    rc["operators"]["alg"] = Dict("select" => Dict("terms" => ["Box.residual[1]"]))
+    sub = rc["schedule"]["sequence"][1]
+    leaf = sub["subcycle"]["sequence"][1]
+    sub["subcycle"]["sequence"] = Any[
+        Dict(
+            "id" => "z_solve", "solve" => "alg", "unknowns" => ["Box.z"],
+            "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50),
+        ),
+        leaf,
+    ]
+    sub["after"] = "z_solve"
+    return rc, model
+end
+
+# A trial accepted at the end of the subcycle's interval leaves the state of
+# its second run, as without `locate`: the leading nodes are not run at the
+# interval's end (the next invocation runs them at its start), and every
+# record of theirs is a substep's start, stamped with its length.
+@testset "leading nodes at the interval end ($case)" for case in ("locate", "hold")
+    rc, model = _tl_with_leading_solve(case)
+    run, pp, _ = _tt_run(rc, model)
+    substeps = sum(r.n for r in run.tape.records if r isa TT.SubcycleRecord)
+    solves = [r for r in run.tape.records if r isa TT.SolveRecord]
+    for r in solves
+        k = parse(Float64, first(split(r.path, '/')))
+        @test r.t < k + 1 && r.dt > 0 && r.t + r.dt <= k + 1 + 1.0e-12
+    end
+    # One run of the leading nodes per substep.
+    @test length(solves) == substeps
+    # At the end z is the value solved at the last substep's start, not
+    # re-solved at the final x.
+    x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
+    @test all(abs.(z .+ z .^ 3 .- x) .> 1.0e-6)
+end
+
+# The cross-language runtime golden (tests/conformance/README.md, "Runtime
+# goldens"): each case's output states, the subcycles' substep counts per
+# group and the leaf records' steps, which pin the first pair (D211), the
+# controller (D210) and the held regime (D209). Julia writes it with
+# ESI_WRITE_RUNTIME_GOLDENS=1; the Rust suite compares its run with it.
+function _tt_runtime(case)
+    run, pp, _ = _tt_run(_tt_config(case))
+    vars = ["Box.x", "Box.y"]
+    outputs = [
+        Dict("t" => t, "u" => Dict(v => u[(pp.layout.offset[v] + 1):(pp.layout.offset[v] + prod(pp.layout.extents[v]))] for v in vars))
+            for (t, u) in run.outputs
+    ]
+    subcycles = [Dict("path" => r.path, "t" => r.t, "groups" => r.groups) for r in run.tape.records if r isa TT.SubcycleRecord]
+    leaves = [
+        Dict("path" => r.path, "t" => r.t, "dt" => r.dt, "steps" => [[s[1], s[2]] for s in r.steps])
+            for r in run.tape.records if r isa TT.LeafRecord
+    ]
+    return Dict("outputs" => outputs, "subcycles" => subcycles, "leaves" => leaves)
+end
+
+@testset "runtime golden $case" for case in ("hold", "nohold")
+    got = _tt_runtime(case)
+    path = joinpath(TT_FIX, "$case.runtime.json")
+    if get(ENV, "ESI_WRITE_RUNTIME_GOLDENS", "") == "1"
+        open(io -> JSON.print(io, got, 1), path, "w")
+    end
+    want = JSON.parsefile(path)
+    # Within roundoff: the languages' linear solves may round differently.
+    near(a, b) = abs(a - b) <= 1.0e-10 * max(abs(a), abs(b)) + 1.0e-20
+    @test length(got["outputs"]) == length(want["outputs"])
+    for (g, w) in zip(got["outputs"], want["outputs"])
+        @test g["t"] == w["t"]
+        for v in keys(w["u"])
+            @test all(near.(g["u"][v], Float64.(w["u"][v])))
+        end
+    end
+    @test [(s["path"], s["groups"]) for s in got["subcycles"]] == [(s["path"], Int.(s["groups"])) for s in want["subcycles"]]
+    @test length(got["leaves"]) == length(want["leaves"])
+    for (g, w) in zip(got["leaves"], want["leaves"])
+        @test g["path"] == w["path"]
+        @test near(g["t"], w["t"]) && near(g["dt"], w["dt"])
+        @test length(g["steps"]) == length(w["steps"])
+        @test all(all(near.(a, Float64.(b))) for (a, b) in zip(g["steps"], w["steps"]))
+    end
+end
+
+@testset "the first pair falls back to the limit" begin
+    # §9 with a NaN in the second evaluation is NaN (OrdinaryDiffEqCore's
+    # max propagates it); with one in the first it is about eps(t), which
+    # has no representable midpoint: the first pair is then the limit (D211).
+    tol = TT.Tolerances(1.0e-4, [1.0e-8], [1])
+    a = 1.5
+    h, nf = TT.initial_step((out, u, t) -> (out[1] = u[1] == 1.0 ? -u[1] : NaN), [1.0], a, 2, tol, 0.0, 0.5)
+    @test nf == 2 && isnan(h)
+    h, nf = TT.initial_step((out, u, t) -> (out[1] = NaN), [1.0], a, 2, tol, 0.0, 0.5; small = 0.5e-6)
+    @test nf == 1 && !(a < a + ((a + h) - a) / 2 < a + h)
+    @test TT._first_pair_size(a, h, 0.5) == 0.5
+    for h in (NaN, Inf, 0.0, -1.0)
+        @test TT._first_pair_size(a, h, 0.5) == 0.5
+    end
+    @test TT._first_pair_size(a, 0.01, 0.5) == 0.01
+    # `small` scales the near-steady estimate.
+    est(small) = first(TT.initial_step((out, u, t) -> (out[1] = 1.0e-20 * (1 + u[1])), [0.0], 0.0, 1, tol, 0.0, 1.0e9; small))
+    @test est(1.0e-6) ≈ 1.0e-4 rtol = 1.0e-12
+    @test est(1.0) ≈ 100.0 rtol = 1.0e-12
+end
+
+function _tt_order(config, model = _tt_model())
+    rc = _tt_inputs(config, model)
+    out = joinpath(dirname(rc), "plan")
+    mkpath(out)
+    TT.write_plan(TT.plan(rc), out)
+    run, _ = TT.build_plan_run(out)
+    return run.root.children[1].order
+end
+
+@testset "the controller's order is structural" begin
+    # D210: the leaf's order only when the child is one leaf that lags
+    # nothing; a split substep or a lagged input is first order.
+    c = _tt_config("hold")
+    @test _tt_order(c) == 2
+    be = deepcopy(c)
+    leaf = be["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+    leaf["alg"] = "BackwardEuler"
+    leaf["implicit_solve"] = "linearized"
+    @test _tt_order(be) == 1
+    fr = deepcopy(c)
+    delete!(fr["schedule"]["sequence"][1]["tolerance"], "hold")
+    fr["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["freeze"] = ["Box.on"]
+    @test _tt_order(fr) == 1
+    two = deepcopy(c)
+    two["operators"] = Dict(
+        "xdyn" => Dict("select" => Dict("variables" => "Box.x")),
+        "ydyn" => Dict("select" => Dict("variables" => "Box.y")),
+    )
+    l = two["schedule"]["sequence"][1]["subcycle"]["sequence"][1]
+    lx, ly = deepcopy(l), deepcopy(l)
+    lx["leaf"], ly["leaf"] = "xdyn", "ydyn"
+    two["schedule"]["sequence"][1]["subcycle"]["sequence"] = [lx, ly]
+    @test _tt_order(two) == 1
+end

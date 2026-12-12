@@ -267,6 +267,10 @@ end
     config["step"]["dt"] = 0.5
     sub = _sg_subcycle(config)
     sub["tolerance"]["reltol"] = 0.1
+    # An abstol far above the states makes the first-pair estimate (D211)
+    # the whole macro step and accepts every pair, so each macro step is
+    # one pair, two substeps of 0.25.
+    sub["tolerance"]["abstol"] = 1.0e3
     sub["subcycle"]["sequence"][2]["frozen"] = [
         Dict("every" => "vdecay", "period" => 100, "phase" => 0.875, "hold" => "tendency"),
     ]

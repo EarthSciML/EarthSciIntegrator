@@ -148,6 +148,15 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
         out["tolerance"] = Dict{String, Any}(
             "reltol" => get(tol, "reltol", 1.0e-3), "abstol" => get(tol, "abstol", 1.0e-6)
         )
+        # D209: its trial-held observeds, as given.
+        haskey(tol, "hold") && (out["tolerance"]["hold"] = tol["hold"])
+        # D212: its located regimes, as given, and the located regime of
+        # each switching function of its switching document (§6.10), in the
+        # document's order.
+        if haskey(tol, "locate")
+            out["tolerance"]["locate"] = tol["locate"]
+            out["tolerance"]["switching"] = Any[switching_of(m, n.spec)...]
+        end
     end
     return out
 end

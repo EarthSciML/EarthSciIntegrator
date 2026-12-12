@@ -201,6 +201,18 @@ def check_planner_fixtures(failures):
                 failures.append(
                     f"{warnings.relative_to(ROOT)}: not a list of warnings with a 'code'"
                 )
+        for runtime in sorted(folder.glob("*.runtime.json")):
+            checked += 1
+            name = runtime.name[: -len(".runtime.json")]
+            if not (folder / f"{name}.run.json").is_file():
+                failures.append(f"{runtime.relative_to(ROOT)}: no {name}.run.json")
+            got = load(runtime)
+            if not isinstance(got, dict) or not all(
+                isinstance(got.get(k), list) for k in ("outputs", "subcycles", "leaves")
+            ):
+                failures.append(
+                    f"{runtime.relative_to(ROOT)}: not an object with 'outputs', 'subcycles' and 'leaves' lists"
+                )
         for plan in sorted(folder.glob("*.expected-plan.json")):
             checked += 1
             raw = plan.read_text(encoding="utf-8")

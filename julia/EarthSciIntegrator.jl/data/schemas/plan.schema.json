@@ -229,7 +229,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged", "averaged", "step_start"
+        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching"
       ]
     },
     "mapOperatorPlan": {

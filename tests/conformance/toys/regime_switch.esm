@@ -1,0 +1,226 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "regime_switch",
+  "description": "spec/toy-problems.md \u00a71.17 (D209-D211): two cells; state x, x(0) = (0, 0.5), x' = s + r on with the observed regime on = 1 where x > xc, else 0 (s = 1, r = 3, xc = 1): x rises at 1 until it crosses xc, then at 4, so x(2) = (5, 7); state y, y(0) = 1, y' = -k y (k = (2, 50)); the observed xr = x/xc, which no operator reads."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.0,
+      0.5
+     ]
+    },
+    "y": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "on": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "the regime: 1 where x > xc, else 0"
+    },
+    "s": {
+     "type": "parameter",
+     "default": 1.0
+    },
+    "r": {
+     "type": "parameter",
+     "default": 3.0
+    },
+    "xc": {
+     "type": "parameter",
+     "default": 1.0
+    },
+    "k": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      2.0,
+      50.0
+     ]
+    },
+    "xr": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "x relative to xc, an observed no operator reads"
+    }
+   },
+   "equations": [
+    {
+     "lhs": "on",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "ifelse",
+       "args": [
+        {
+         "op": ">",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          },
+          "xc"
+         ]
+        },
+        1,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "+",
+       "args": [
+        "s",
+        {
+         "op": "*",
+         "args": [
+          "r",
+          {
+           "op": "index",
+           "args": [
+            "on",
+            "i"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "y"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "k",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "y",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "xr",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "/",
+       "args": [
+        {
+         "op": "index",
+         "args": [
+          "x",
+          "i"
+         ]
+        },
+        "xc"
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

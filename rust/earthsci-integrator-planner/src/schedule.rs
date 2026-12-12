@@ -2,7 +2,7 @@
 //! composition, node ids, the checks of spec/run-config.md §8 that concern
 //! the schedule, the resolved tree and the reference step (§5.5.4).
 
-use crate::error::{codes, ptr, refuse, Result};
+use crate::error::{codes, ptr, refuse, PlanError, Result};
 use crate::locality::Class;
 use crate::model::ModelInfo;
 use crate::operators::Operator;
@@ -2382,6 +2382,11 @@ pub fn write(
             if let Some(b) = resolved_bindings(n, ops) {
                 out.insert("bind_dt".into(), b);
             }
+            // D189, D210: its `freeze`, as given; a grouped subcycle's
+            // controller reads it to find a lagged child.
+            if let Some(f) = given("freeze") {
+                out.insert("freeze".into(), f.clone());
+            }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
             }
@@ -2443,13 +2448,24 @@ pub fn write(
                 );
             }
             if let Some(tol) = n.value.get("tolerance") {
-                out.insert(
-                    "tolerance".into(),
-                    json!({
-                        "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
-                        "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
-                    }),
-                );
+                let mut t = json!({
+                    "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
+                    "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
+                });
+                // D209: its trial-held observeds, as given.
+                if let Some(h) = tol.get("hold") {
+                    t["hold"] = h.clone();
+                }
+                // D212: its located regimes, as given, and the located
+                // regime of each switching function of its switching
+                // document (§6.10), in the document's order.
+                if let Some(l) = tol.get("locate") {
+                    t["locate"] = l.clone();
+                    let of = crate::locate::functions_of(info, n)
+                        .map_err(|m| PlanError::Internal(format!("subcycle {}: {m}", n.id())))?;
+                    t["switching"] = json!(of);
+                }
+                out.insert("tolerance".into(), t);
             }
         }
         Kind::Every(child) => {

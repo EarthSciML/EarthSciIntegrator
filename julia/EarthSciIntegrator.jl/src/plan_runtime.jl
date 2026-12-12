@@ -499,8 +499,58 @@ function hold!(op::PlannedOperator, u, p, t)
     h = op.held
     h === nothing && return nothing
     values = task_local_storage(:esi_held_inputs)
-    values[h] = held_values(h, u, p, t)
+    values[h] = trial_held(() -> held_values(h, u, p, t), h)
     return nothing
+end
+
+"""
+A step-doubling trial's held observeds (spec/methods.md §18.3, D209): the
+names `tolerance.hold` gives, and per held-input set the values it took at
+its first sample in the trial; `preset` the located regimes' values at the
+trial's start (D212), by name, held in place of a first sample.
+"""
+struct TrialHolds
+    names::Set{String}
+    values::IdDict{HeldInputs, Vector{Vector{Float64}}}
+    preset::Dict{String, Vector{Float64}}
+end
+
+"""
+Run `f` as one step-doubling trial holding the observeds `names` (D209),
+those of `preset` at the values given there (spec/methods.md §18.6, D212).
+"""
+with_trial_holds(f, names, preset = Dict{String, Vector{Float64}}()) = isempty(names) ? f() :
+    task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
+
+"""
+The held values of `h` at a step's start: `sample()` outside a trial; inside
+one (D209), each held observed the trial names keeps its value at the
+trial's first sample of `h`, and the others are sampled afresh.
+"""
+function trial_held(sample, h::HeldInputs)
+    tr = get(task_local_storage(), :esi_trial_holds, nothing)
+    tr === nothing && return sample()
+    kept = get(tr.values, h, nothing)
+    if kept === nothing
+        v = sample()
+        # D212: the located regimes take the subcycle's values.
+        for (i, o) in enumerate(h.names)
+            pv = get(tr.preset, o, nothing)
+            pv === nothing && continue
+            length(pv) == length(v[i]) || error(
+                "the located regime $o has $(length(pv)) values in the switching document and $(length(v[i])) as a held input"
+            )
+            v[i] = copy(pv)
+        end
+        tr.values[h] = [copy(x) for x in v]
+        return v
+    end
+    all(in(tr.names), h.names) && return [copy(x) for x in kept]
+    v = sample()
+    for (i, o) in enumerate(h.names)
+        o in tr.names && (v[i] = copy(kept[i]))
+    end
+    return v
 end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
@@ -1281,7 +1331,7 @@ function plan_problem(
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
-        e["kind"] in ("map", "limit", "held", "lagged") || continue
+        e["kind"] in ("map", "limit", "held", "lagged", "switching") || continue
         e["kind"] in ("held", "lagged") && !(e["operator"] in names) && continue
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
@@ -1499,6 +1549,20 @@ function plan_problem(
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
     grouped_limits = grouped_limit_names(plan["schedule"])
+    # §6.10 (D212): each subcycle's switching document, of its located
+    # regimes and then their switching functions.
+    switching = Dict{String, Any}()
+    for ((n, kind), d) in observed
+        kind == "switching" || continue
+        ev = observed_eval(n, kind, d, L, pnames)
+        feeds = any(s -> s.kind !== :array_parameter, EarthSciAST.forcing_slots(d.prog))
+        if feeds
+            F === nothing && throw(ConfigError("subcycle '$n': its switching document reads forcing absent from the plan"))
+            switching[n] = PlannedLimit(ev, F, EpochSetRef())
+        else
+            switching[n] = ev
+        end
+    end
     for ((n, kind), d) in observed
         kind in ("map", "limit") || continue
         ev = observed_eval(n, kind, d, L, pnames)
@@ -1539,7 +1603,7 @@ function plan_problem(
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
-        Function[], nothing, false, algebraic, limits
+        Function[], nothing, false, algebraic, limits, switching
     )
     return PlanProblem(prob, plan, L, F)
 end

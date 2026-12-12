@@ -300,6 +300,7 @@ impl Slice {
             extents: Default::default(),
             algebraic: Default::default(),
             limits: Default::default(),
+            switching: Default::default(),
         }
     }
 
@@ -4087,6 +4088,7 @@ fn hold_first_refuses_legacy_operator_with_held_inputs() {
         extents: Default::default(),
         algebraic: Default::default(),
         limits: Default::default(),
+        switching: Default::default(),
     };
     let mut config = rc(
         json!({"split_explicit": {

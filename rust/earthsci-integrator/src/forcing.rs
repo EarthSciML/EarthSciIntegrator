@@ -62,6 +62,114 @@ thread_local! {
     /// operators took at the step's start state (D181), for the duration of
     /// the step ([`StartScope`]); `None` outside one.
     static STARTED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The trial-held inputs of the step-doubling trial the calling thread
+    /// is running (D209), for the duration of the trial only
+    /// ([`TrialHoldScope`]); `None` outside one.
+    static TRIAL: RefCell<Option<TrialHolds>> = const { RefCell::new(None) };
+}
+
+/// One step-doubling trial's held inputs (spec/methods.md §18.3, D209): the
+/// observeds the subcycle's `tolerance.hold` names and, per held operator,
+/// the values it first took in the trial.
+struct TrialHolds {
+    names: Arc<[String]>,
+    /// The located regimes' values at the trial's start (D212), by name:
+    /// held in place of a leaf's own first sample.
+    preset: Arc<HashMap<String, Vec<f64>>>,
+    values: HashMap<usize, Vec<Vec<f64>>>,
+}
+
+/// Marks the calling thread as running one step-doubling trial of a
+/// subcycle with `tolerance.hold` (spec/methods.md §18.3, D209) until it is
+/// dropped: the first time a held operator takes its held inputs in the
+/// trial, those the hold names are kept, and every later time in the trial
+/// (the steps of the half substeps) takes the kept ones instead.
+pub(crate) struct TrialHoldScope {
+    prev: Option<TrialHolds>,
+}
+
+impl TrialHoldScope {
+    /// Enters the scope holding `names`, the entries of `preset`
+    /// (spec/methods.md §18.6, D212) held at the values given there instead
+    /// of their first samples.
+    pub(crate) fn enter_with(
+        names: Arc<[String]>,
+        preset: Arc<HashMap<String, Vec<f64>>>,
+    ) -> TrialHoldScope {
+        TrialHoldScope {
+            prev: TRIAL.with(|c| {
+                c.replace(Some(TrialHolds {
+                    names,
+                    preset,
+                    values: HashMap::new(),
+                }))
+            }),
+        }
+    }
+
+    /// The held inputs `names` of the held operator `id`, `sample` evaluating
+    /// them at the current state: outside a trial, or when the hold names
+    /// none of them, `sample()`. Inside one, the held entries take the values
+    /// of the operator's first evaluation in the trial; `sample` is not
+    /// called when every entry is held and kept.
+    pub(crate) fn take(
+        id: usize,
+        names: &[String],
+        sample: impl FnOnce() -> Result<Vec<Vec<f64>>, String>,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let pinned = TRIAL.with(|c| {
+            c.borrow().as_ref().map(|tr| {
+                let mask: Vec<bool> = names.iter().map(|n| tr.names.contains(n)).collect();
+                (mask, tr.values.get(&id).cloned())
+            })
+        });
+        let Some((mask, kept)) = pinned.filter(|(mask, _)| mask.contains(&true)) else {
+            return sample();
+        };
+        match kept {
+            Some(kept) if mask.iter().all(|&m| m) => Ok(kept),
+            Some(kept) => {
+                let mut v = sample()?;
+                for ((x, k), &m) in v.iter_mut().zip(kept).zip(&mask) {
+                    if m {
+                        *x = k;
+                    }
+                }
+                Ok(v)
+            }
+            None => {
+                let mut v = sample()?;
+                // D212: the located regimes take the subcycle's values.
+                let preset = TRIAL.with(|c| c.borrow().as_ref().map(|tr| tr.preset.clone()));
+                if let Some(preset) = preset {
+                    for (x, n) in v.iter_mut().zip(names) {
+                        if let Some(p) = preset.get(n) {
+                            if p.len() != x.len() {
+                                return Err(format!(
+                                    "the located regime {n} has {} values in the switching document and {} as a held input",
+                                    p.len(),
+                                    x.len()
+                                ));
+                            }
+                            x.clone_from(p);
+                        }
+                    }
+                }
+                TRIAL.with(|c| {
+                    if let Some(tr) = c.borrow_mut().as_mut() {
+                        tr.values.insert(id, v.clone());
+                    }
+                });
+                Ok(v)
+            }
+        }
+    }
+}
+
+impl Drop for TrialHoldScope {
+    fn drop(&mut self) {
+        TRIAL.with(|c| c.replace(self.prev.take()));
+    }
 }
 
 /// Marks the calling thread as running a `split_explicit` step whose scalar
