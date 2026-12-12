@@ -486,7 +486,8 @@ end
         "schedule" => Dict(
             "subcycle" => Dict("leaf" => "dyn", "alg" => "ForwardEuler", "dt" => "step"),
             "tolerance" => Dict(
-                "reltol" => 1.0e-7, "abstol" => 1.0e-7, "hold" => ["Box.before"], "locate" => ["Box.before"]
+                "reltol" => 1.0e-7, "abstol" => 1.0e-7, "error_outputs" => true,
+                "hold" => ["Box.before"], "locate" => ["Box.before"]
             ),
         ),
     )
