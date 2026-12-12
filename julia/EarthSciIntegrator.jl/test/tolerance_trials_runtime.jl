@@ -258,9 +258,9 @@ end
 # switches, the map after the leaf sets `z` to 0, and in the trial's held
 # regime with `z` at 0 the state moves back across the switch. A trial or
 # iterate whose midpoint is past the switch counts as crossed, and the event
-# trial, whose two runs fall on either side of the switch, is accepted
-# without the error test: whatever the trial sizes, each cell's switch is
-# located once and the run reaches the exact solution.
+# trial's error is checked on the pre-switch side. Whatever the trial
+# sizes, each cell's switch is located once and the run reaches the exact
+# solution.
 _tj_model() = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_jump.esm"))
 _tj_config(max, reltol) = Dict(
     "esm_integrator" => "0.1.0",
@@ -313,4 +313,24 @@ _tj_config(max, reltol) = Dict(
         first === nothing && (first = x)
         @test all(abs.(x .- first) .<= 2.0e-9)
     end
+end
+
+@testset "event error is controlled after a cancelling trial" begin
+    model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_event_error.esm"))
+    rc = Dict(
+        "esm_integrator" => "0.1.0",
+        "model" => "model.esm",
+        "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"]))),
+        "step" => Dict("dt" => 1),
+        "schedule" => Dict(
+            "subcycle" => Dict("leaf" => "dyn", "alg" => "ForwardEuler", "dt" => "step"),
+            "tolerance" => Dict(
+                "reltol" => 1.0e-7, "abstol" => 1.0e-7, "hold" => ["Box.before"], "locate" => ["Box.before"]
+            ),
+        ),
+    )
+    run, pp, _ = _tt_run(rc, model)
+    # Both first-trial estimates are zero, and an unchecked event trial
+    # would leave z at 3/256 instead of 1/64.
+    @test abs(only(_tt_values(run, pp, "Box.z")) - 1 / 64) < 5.0e-4
 end

@@ -3497,6 +3497,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         const GAMMA: f64 = 0.9;
         const QMIN: f64 = 0.2;
         const QMAX: f64 = 10.0;
+        #[derive(Clone, Copy)]
+        struct LocatedEvent {
+            end: f64,
+            crossed_size: f64,
+            probe_end: Option<f64>,
+        }
         let reltol = tol.reltol;
         let expo = 1.0 / (f64::from(tol.order) + 1.0);
         let loc = tol.locate.as_ref();
@@ -3575,9 +3581,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
             let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
-            // D212: an event trial's end and the size of the trial that
-            // crossed, whose proposal it keeps.
-            let mut event: Option<(f64, f64)> = None;
+            // Verify the error just before the switch before taking the
+            // event pair across it.
+            let mut event: Option<LocatedEvent> = None;
             // D212: the regimes at the start and the end of the trial that
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
@@ -3586,8 +3592,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // Once a trial is rejected, the landing tolerance must not
                 // snap its shorter retry back to the same endpoint; an event
                 // trial ends where the location put it.
+                let probe = event.and_then(|e| e.probe_end).is_some();
                 let b = match event {
-                    Some((end, _)) => end,
+                    Some(e) => e.probe_end.unwrap_or(e.end),
                     None if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 => t1,
                     None => a + h,
                 };
@@ -3598,19 +3605,32 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     )));
                 }
                 let mark = self.tape_out.len();
+                let probe_regime = match (probe, loc, &regime) {
+                    (true, Some(l), Some(ra)) => Some((l, ra)),
+                    _ => None,
+                };
+                let probe_crosses = |this: &mut Self, state: &[T]| -> Result<bool, Error> {
+                    let Some((l, ra)) = probe_regime else {
+                        return Ok(false);
+                    };
+                    let mut end = state.to_vec();
+                    this.lead(&gr.child, after, &mut end, b)?;
+                    let rb = l.eval(&end, &this.p, b)?;
+                    Ok(l.changed(&masks, ra, &rb).into_iter().any(|c| c))
+                };
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
-                // discarded; an event trial, accepted without the error
-                // test, has none (D215).
-                let y1 = match event {
-                    Some(_) => None,
-                    None => {
-                        let mut y1 = y.clone();
-                        self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
-                        restore(self, mark);
-                        Some(y1)
-                    }
+                // discarded. For events, compare on the pre-switch side,
+                // then take only the two halves over the event interval.
+                let (y1, whole_crosses) = if event.is_none() || probe {
+                    let mut y1 = y.clone();
+                    self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    let crosses = probe_crosses(self, &y1)?;
+                    restore(self, mark);
+                    (Some(y1), crosses)
+                } else {
+                    (None, false)
                 };
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
@@ -3619,8 +3639,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
                 // D215: a trial tested for crossing is tested at its
                 // midpoint too, after the leading nodes there.
-                let rmid = match (loc, &regime, event) {
-                    (Some(l), Some(_), None) => Some(l.eval(&y2, &self.p, m)?),
+                let rmid = match (loc, &regime) {
+                    (Some(l), Some(_)) if event.is_none() || probe => {
+                        Some(l.eval(&y2, &self.p, m)?)
+                    }
                     _ => None,
                 };
                 // The midpoint's leading records belong to the second half.
@@ -3628,12 +3650,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 drop(trial);
-                let e = match &y1 {
-                    // D215: the event trial is accepted unless its state
-                    // is not finite.
-                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
-                    None => f64::NAN,
-                    Some(y1) if !gr.err.is_empty() => {
+                let e = if let Some(y1) = &y1 {
+                    let midpoint_crosses = match (probe_regime, &rmid) {
+                        (Some((l, ra)), Some(rm)) => {
+                            l.changed(&masks, ra, rm).into_iter().any(|c| c)
+                        }
+                        _ => false,
+                    };
+                    if whole_crosses || midpoint_crosses || probe_crosses(self, &y2)? {
+                        // This pair cannot measure the smooth error.
+                        f64::NAN
+                    } else if gr.err.is_empty() {
+                        0.0
+                    } else {
                         let mut sum = 0.0;
                         for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
                             let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
@@ -3643,7 +3672,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         }
                         (sum / gr.err.len() as f64).sqrt()
                     }
-                    Some(_) => 0.0,
+                } else if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) {
+                    0.0
+                } else {
+                    f64::NAN
                 };
                 let q = if e == 0.0 {
                     1.0 / QMAX
@@ -3651,6 +3683,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
                 if e <= 1.0 {
+                    if let Some(e) = &mut event {
+                        if e.probe_end.take().is_some() {
+                            restore(self, mark);
+                            continue;
+                        }
+                    }
                     // D212: a trial not located is tested for crossing at
                     // its end, after the leading nodes the next trial
                     // starts from, and (D215) at its midpoint: a trial
@@ -3686,7 +3724,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                     mon.push(x);
                                 }
                             }
-                            let (hi, rhi) = self.locate_regime(
+                            let (lo, hi, rhi) = self.locate_regime(
                                 gr,
                                 after,
                                 l,
@@ -3704,8 +3742,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 mark,
                             )?;
                             let end = if hi == b - a { b } else { a + hi };
+                            let left = a + lo;
+                            let mid = a + (left - a) / 2.0;
                             LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            event = Some((end, b - a));
+                            event = Some(LocatedEvent {
+                                end,
+                                crossed_size: b - a,
+                                probe_end: (a < mid && mid < left).then_some(left),
+                            });
                             event_from = Some((ra.clone(), rhi));
                             h = end - a;
                             continue;
@@ -3732,7 +3776,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     u.copy_from_slice(&y2);
                     self.stamp_solves(r0..r1, b - a);
                     proposal = match event {
-                        Some((_, crossed)) => crossed,
+                        Some(e) => e.crossed_size,
                         None => (b - a) / q,
                     };
                     pre_event = event_from.take();
@@ -3766,8 +3810,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). Returns `hi` and the regime at the end of its iterate
-    /// (`rb` when no iterate switched).
+    /// and end `rb`). Returns the bracket and the regime at the end of the
+    /// `hi` iterate (`rb` when no iterate switched).
     #[allow(clippy::too_many_arguments)]
     fn locate_regime(
         &mut self,
@@ -3786,7 +3830,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
-    ) -> Result<(f64, Regime), Error> {
+    ) -> Result<(f64, f64, Regime), Error> {
         let tol = crate::leaf::landing_tol(a, b);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
@@ -3817,7 +3861,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 rhi = r;
             }
         }
-        Ok((loc.hi(), rhi))
+        Ok((loc.lo(), loc.hi(), rhi))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
