@@ -1757,7 +1757,13 @@ impl<T: Scalar> LeafSpec<T> {
         };
         // One step of size h from (u, t) into `w`: E when wanted, the time of
         // its first stage, and whether W was singular.
-        let trial_reuse = call.replay.is_none() && JAC_REUSE.with(|cache| cache.borrow().is_some());
+        let trial_reuse = call.replay.is_none()
+            && JAC_REUSE.with(|cache| {
+                cache
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cache| cache.is::<TrialJacobians<T>>())
+            });
         let take = |w: &mut MethodWork<T>,
                     pbuf: &mut [f64],
                     fsal: &[T],
