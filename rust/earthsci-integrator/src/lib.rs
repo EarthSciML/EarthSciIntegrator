@@ -22,6 +22,7 @@ pub mod conformance_m3;
 pub mod forcing;
 pub mod lanes;
 pub mod leaf;
+mod locate;
 pub mod operator;
 mod output;
 pub mod planned;

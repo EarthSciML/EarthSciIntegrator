@@ -3827,9 +3827,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// the state `y` the leading nodes left at `a` (their `history`) under
     /// the trial holds `scope` gives, then the leading nodes at its end,
     /// evaluates the switching document there and is discarded
-    /// (`restore` to `mark`). The Illinois variant of regula falsi on `φ`
-    /// over the monitors `mon`, the bracket kept by whether the regime
-    /// changed; bisection without monitors. Returns `hi` and the regime at
+    /// (`restore` to `mark`). [`SwitchLocator`](crate::locate::SwitchLocator)
+    /// picks the iterates from `φ` over the monitors `mon`, the bracket kept
+    /// by whether the regime changed. Returns `hi` and the regime at
     /// its iterate (`rb` when no iterate switched). A bracket still wider
     /// than the tolerance after 200 iterates ends the run with
     /// `LocationFailure` (spec/methods.md §12).
@@ -3852,27 +3852,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         mark: usize,
     ) -> Result<(f64, Regime), Error> {
         let tol = location_tol(a, b);
-        let (mut lo, mut hi) = (0.0, b - a);
-        let mut flo = located_phi(mon, ra);
-        let mut fhi = located_phi(mon, &rb);
+        let mut loc = crate::locate::SwitchLocator::new(
+            b - a,
+            tol,
+            located_phi(mon, ra),
+            located_phi(mon, &rb),
+            !mon.is_empty(),
+        );
         let mut rhi = rb;
-        let mut kept = 0i8;
-        for k in 0..=200 {
-            if hi - lo <= tol {
-                break;
-            }
-            if k == 200 {
-                return Err(Error::Run(format!(
-                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after 200 iterates, wider than {tol} (spec/methods.md §18.6)",
-                    a + lo,
-                    a + hi
-                )));
-            }
-            let mut x = lo + (hi - lo) * (flo / (flo - fhi));
-            if !(x > lo && x < hi) {
-                x = 0.5 * (lo + hi);
-            }
-            x = x.max(lo + 0.25 * tol).min(hi - 0.25 * tol);
+        while let Some(x) = loc.next() {
             LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
@@ -3884,25 +3872,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.lead(&gr.child, after, &mut yx, bx)?;
             let r = l.eval(&yx, &self.p, bx)?;
             restore(self, mark);
-            let f = located_phi(mon, &r);
-            if l.changed(masks, ra, &r).iter().any(|&c| c) {
-                hi = x;
-                fhi = f;
+            let switched = l.changed(masks, ra, &r).iter().any(|&c| c);
+            loc.update(x, switched, located_phi(mon, &r));
+            if switched {
                 rhi = r;
-                if kept == -1 {
-                    flo *= 0.5;
-                }
-                kept = -1;
-            } else {
-                lo = x;
-                flo = f;
-                if kept == 1 {
-                    fhi *= 0.5;
-                }
-                kept = 1;
             }
         }
-        Ok((hi, rhi))
+        if loc.hi() - loc.lo() > tol {
+            return Err(Error::Run(format!(
+                "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
+                a + loc.lo(),
+                a + loc.hi(),
+                loc.iterates()
+            )));
+        }
+        Ok((loc.hi(), rhi))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md

@@ -162,6 +162,97 @@ end
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
 end
 
+# The switch locator alone (spec/methods.md §18.6, D214), as
+# rust/earthsci-integrator/src/locate.rs tests it: a switch at `r` of a
+# trial [a, a + h], the switched test x ≥ r and φ(x, switched).
+function _sl_locate(a, h, r, φ = nothing)
+    tol = TT.location_tol(a, a + h)
+    l = φ === nothing ? TT.SwitchLocator(h, tol, Inf, Inf, false) :
+        TT.SwitchLocator(h, tol, φ(0.0, false), φ(h, true), true)
+    lo = 0.0
+    while (x = TT.locator_next(l)) !== nothing
+        @assert lo < x < l.hi[1]
+        s = x >= r
+        TT.locator_update!(l, x, s, φ === nothing ? Inf : φ(x, s))
+        s || (lo = x)
+    end
+    @test l.hi[1] - lo <= tol
+    @test lo < r <= l.hi[1]
+    return TT.locator_iterates(l)
+end
+_sl_bisections(a, h) = ceil(Int, log2(h / TT.location_tol(a, a + h)))
+
+@testset "the switch locator" begin
+    r = 2.1095343
+    # Without monitors: a switch within the first location tolerance of the
+    # trial is found by the first iterate, one within the last by the
+    # second; near the start, the logarithm of its distance in location
+    # tolerances; in the middle, a few more than bisection.
+    @test _sl_locate(0.0, 3.4e-5, 1.0e-20) == 1
+    @test _sl_locate(40.0, 2.2, 2.2) == 2
+    @test _sl_locate(40.0, 2.2, 2.2 - 1.0e-14) == 2
+    @test _sl_locate(0.0, 3.4e-5, 300 * 100 * eps(3.4e-5)) <= 16
+    @test _sl_locate(40.0, 2.2, r) <= _sl_bisections(40.0, 2.2) + 7
+    # Continuous switching functions: a few iterates.
+    for (φ, most) in (
+            ((x, _) -> r - x, 3),
+            ((x, _) -> exp(-3x) - exp(-3r), 10),
+            ((x, _) -> r^2 - x^2, 8),
+            ((x, _) -> exp(40 * (r - x)) - 1, 18),
+            ((x, _) -> min(r - x, 3 * (r + 0.05 - x)), 4),
+        )
+        @test _sl_locate(40.0, 2.2, r, φ) <= most
+    end
+    # A switching function that jumps where the regime switches, far from
+    # zero or to zero: steered by the side where it is continuous.
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? min((r - x) * 1.0e-4, -1.0e-4) : (r - x) * 1.0e-4) <= 4
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? -5.0 : (r - x) * 1.0e-8) <= 10
+    @test _sl_locate(40.0, 2.2, r, (x, s) -> s ? 0.0 : (r - x) * 1.0e-4) <= 4
+    # Misleading monitors: bounded by a few times bisection.
+    for φ in ((x, _) -> r - 1.0e-6 - x, (x, _) -> r + 1.0e-6 - x, (x, _) -> (r - x)^3)
+        @test _sl_locate(40.0, 2.2, r, φ) <= 3 * _sl_bisections(40.0, 2.2)
+    end
+end
+
+# toy_regime_locate's variants of rust/earthsci-integrator/tests/locator_iterations.rs:
+# a switch at the trial's start (y starts at yc, where `fast`'s switching
+# function is zero), and a switching function that jumps at its switch
+# (`slow` = (y + d fast < ys), switching with `fast`, its function going
+# from 1/4 to -1/4 there).
+@testset "located switches at a trial's start and with a jumping function" begin
+    k = [2.0, 50.0]
+    m = _tl_model()
+    m["models"]["Box"]["variables"]["y"]["default"] = 0.5
+    run, pp, _ = _tt_run(_tl_config("locate"), m)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    ex = 0.5 .* exp.(-4 .* k)
+    @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+
+    c, m = _tl_config("locate"), _tl_model()
+    b = m["models"]["Box"]
+    b["variables"]["slow"] = Dict("type" => "unknown", "shape" => ["cell"], "units" => "1")
+    b["variables"]["d"] = Dict("type" => "parameter", "default" => -0.5)
+    b["variables"]["ys"] = Dict("type" => "parameter", "default" => 0.25)
+    push!(
+        b["equations"], Dict(
+            "lhs" => "slow", "rhs" => Dict(
+                "op" => "ifelse", "args" => Any[
+                    Dict("op" => "<", "args" => Any[Dict("op" => "+", "args" => Any["y", Dict("op" => "*", "args" => Any["d", "fast"])]), "ys"]), 1, 0,
+                ]
+            )
+        )
+    )
+    dy = only(e for e in b["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["args"] == ["y"])
+    push!(dy["rhs"]["expr"]["args"][3]["args"], Dict("op" => "index", "args" => Any["slow", "i"]))
+    t = c["schedule"]["sequence"][1]["tolerance"]
+    t["hold"] = ["Box.fast", "Box.on", "Box.slow"]
+    t["locate"] = ["Box.on", "Box.fast", "Box.slow"]
+    run, pp, _ = _tt_run(c, m)
+    @test all(abs.(_tt_values(run, pp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-8)
+    ex = 0.5 .* exp.(-3 .* k .* (2.0 .- log(2.0) ./ k))
+    @test all(abs.(_tt_values(run, pp, "Box.y") .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+end
+
 # A located case with a leading solve: the algebraic z, z + z³ = x per
 # cell, solved at each substep's start (`after`).
 function _tl_with_leading_solve(case)
