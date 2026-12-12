@@ -215,3 +215,81 @@ fn first_pair_is_estimated() {
     let c = counts(&out);
     assert!(c[0][1] >= 2 && c[0][1].is_multiple_of(2), "{c:?}");
 }
+
+#[test]
+fn reused_singular_ros2_half_step_retries_with_a_fresh_jacobian() {
+    use earthsci_integrator::config::RunConfig;
+    use earthsci_integrator::operator::{Call, MatrixStorage, Operator, Structure};
+    use earthsci_integrator::toy::ToyProblem;
+    use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
+    use earthsci_integrator_solvers::tableau::tableau;
+    use std::sync::Arc;
+
+    // J(h) = 2/(gamma*h). The exact W is always nonsingular, but using
+    // J(h) at the first half-step gives W = 1/(gamma*h/2) - J(h) = 0.
+    struct Rate(f64);
+    impl Operator<f64> for Rate {
+        fn name(&self) -> &str {
+            "rate"
+        }
+        fn structure(&self) -> Structure {
+            Structure::Dense
+        }
+        fn depends_on_t(&self) -> bool {
+            false
+        }
+        fn linear_in_u(&self) -> bool {
+            true
+        }
+        fn writes(&self) -> Vec<usize> {
+            vec![0]
+        }
+        fn provides(&self, call: Call) -> bool {
+            matches!(call, Call::Rhs | Call::Jac | Call::JvpU | Call::VjpU)
+        }
+        fn rhs(&self, out: &mut [f64], u: &[f64], p: &[f64], _: f64) {
+            out[0] += (2.0 / (self.0 * p[0])) * (u[0] - 1.0);
+        }
+        fn jac(&self, out: &mut MatrixStorage<f64>, _: &[f64], p: &[f64], _: f64) {
+            out.add(0, 0, 2.0 / (self.0 * p[0]));
+        }
+        fn jvp_u(&self, out: &mut [f64], _: &[f64], p: &[f64], _: f64, v: &[f64]) {
+            out[0] += (2.0 / (self.0 * p[0])) * v[0];
+        }
+        fn vjp_u(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64, v: &[f64]) {
+            self.jvp_u(out, u, p, t, v);
+        }
+    }
+
+    let gamma = Rosenbrock::from_tableau(tableau("ROS2").unwrap())
+        .unwrap()
+        .w_gamma();
+    let problem = ToyProblem {
+        name: "dt_bound_rate".into(),
+        n: 1,
+        param_names: vec!["h".into()],
+        p: vec![1.0],
+        u0: vec![1.0],
+        tspan: (0.0, 1.0),
+        variables: vec!["x".into()],
+        cells: None,
+        operators: vec![Arc::new(Rate(gamma))],
+        maps: vec![],
+        invariants: vec![],
+        extents: Default::default(),
+        algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
+    };
+    let config = RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "toy:dt_bound_rate", "step": {"dt": 1.0},
+        "schedule": {
+            "subcycle": {"leaf": "rate", "alg": "ROS2", "dt": "step", "bind_dt": {"h": "leaf"}},
+            "tolerance": {"reltol": 1e-4, "abstol": 1e-8, "reuse_jacobian": true}
+        }
+    }))
+    .unwrap();
+    let spec = RunSpec::with_problem(problem, &config, (0.0, 1.0), None).unwrap();
+    let out = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+    assert_eq!(out.outputs.last().unwrap().1, [1.0]);
+}

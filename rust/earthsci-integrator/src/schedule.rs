@@ -3554,9 +3554,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // Elements found repeating a switch (a sliding surface) leave them
         // for the rest of the invocation.
         let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
-        // D219: the Jacobians the child's leaves form, reused from one
-        // trial to the next from the same start point.
-        let _reuse = tol.reuse_jacobian.then(crate::leaf::JacReuseScope::enter);
         let (mut a, mut n) = (t0, 0usize);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
@@ -3568,6 +3565,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let mut pre_event: Option<(Regime, Regime)> = None;
         while a != t1 {
             self.check_stop()?;
+            // Keep this start's Jacobians through retries and the locator,
+            // then discard them when an accepted pair moves the start.
+            let _reuse = tol
+                .reuse_jacobian
+                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {

@@ -23,7 +23,10 @@ use earthsci_integrator_solvers::norm::{error_norm, Tolerances};
 use earthsci_integrator_solvers::rosenbrock::{RosForm, RosOutcome, RosWork, Rosenbrock};
 use earthsci_integrator_solvers::scalar::eps_f64;
 use earthsci_integrator_solvers::{NormFn, RhsFn};
+use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
 /// The leaf's method.
@@ -138,32 +141,55 @@ impl LeafMethod {
     }
 }
 
-/// A Jacobian formed in a step-doubling trial (D219): the leaf and its
-/// storage, and the start point's state, time and parameters (before the
-/// step's `bind_dt` bindings), bit for bit.
-struct JacAt {
-    at: (usize, usize),
+/// A Jacobian and the full model state, time and unbound parameters at
+/// which it was formed, compared bit for bit (D219).
+struct JacAt<T> {
     u: Vec<u64>,
     t: u64,
     p: Vec<u64>,
+    matrix: MatrixStorage<T>,
+}
+
+impl<T: Scalar> JacAt<T> {
+    fn matches(&self, u: &[T], t: f64, p: &[f64]) -> bool {
+        self.t == t.to_bits()
+            && self.u.len() == u.len()
+            && self.p.len() == p.len()
+            && self.u.iter().zip(u).all(|(&a, b)| a == b.to_bits_u64())
+            && self.p.iter().zip(p).all(|(&a, b)| a == b.to_bits())
+    }
+}
+
+#[derive(Default)]
+struct LeafJacobians<T> {
+    // The second half must not evict the trial start used by retries.
+    start: Option<Rc<JacAt<T>>>,
+    recent: Option<Rc<JacAt<T>>>,
+}
+
+struct TrialJacobians<T> {
+    start: u64,
+    leaves: HashMap<usize, LeafJacobians<T>>,
 }
 
 thread_local! {
-    /// The Jacobians formed in this thread's current group of
-    /// step-doubling trials with `reuse_jacobian` (D219), else `None`.
-    static JAC_REUSE: RefCell<Option<Vec<JacAt>>> = const { RefCell::new(None) };
+    /// The typed Jacobians of trials from the current substep start (D219).
+    static JAC_REUSE: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }
 
-/// A grouped subcycle's trials with `tolerance.reuse_jacobian` (D219),
-/// while it lives: a W-method leaf of the child forms its Jacobian once
-/// per start point (state, time and parameters, its step's size apart) and
-/// reuses it for every later step from that point, the halves of the trial
-/// and the retries after a rejection.
-pub(crate) struct JacReuseScope(Option<Vec<JacAt>>);
+/// Retains the first and the most recent Jacobian per leaf until a grouped
+/// subcycle accepts a pair from `start` (D219). The matrices are owned by
+/// the scope, since pooled workspaces can be used by another run.
+pub(crate) struct JacReuseScope(Option<Box<dyn Any>>);
 
 impl JacReuseScope {
-    pub(crate) fn enter() -> Self {
-        JacReuseScope(JAC_REUSE.with(|c| c.replace(Some(Vec::new()))))
+    pub(crate) fn enter<T: Scalar>(start: f64) -> Self {
+        JacReuseScope(JAC_REUSE.with(|c| {
+            c.replace(Some(Box::new(TrialJacobians::<T> {
+                start: start.to_bits(),
+                leaves: HashMap::new(),
+            })))
+        }))
     }
 }
 
@@ -187,48 +213,38 @@ pub fn jacobian_reuse_stats() -> (u64, u64) {
     (l(0), l(1))
 }
 
-/// Whether, in a [`JacReuseScope`], the Jacobian storage `at` (the leaf and
-/// its storage's addresses) holds the Jacobian at `(u, t, p)`; when it does
-/// not, records that it is about to.
-fn jac_formed_at<T: Scalar>(at: (usize, usize), u: &[T], t: f64, p: &[f64]) -> bool {
-    JAC_REUSE.with(|c| {
-        let mut c = c.borrow_mut();
-        let Some(formed) = c.as_mut() else {
-            return false;
-        };
-        let same = |j: &JacAt| {
-            j.t == t.to_bits()
-                && j.u.len() == u.len()
-                && j.p.len() == p.len()
-                && j.u.iter().zip(u).all(|(a, b)| *a == b.to_f64().to_bits())
-                && j.p.iter().zip(p).all(|(a, b)| *a == b.to_bits())
-        };
-        let stat = |k: usize| JAC_REUSE_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match formed.iter_mut().find(|j| j.at == at) {
-            Some(j) if same(j) => {
-                stat(1);
-                true
-            }
-            Some(j) => {
-                stat(0);
-                j.u.clear();
-                j.u.extend(u.iter().map(|x| x.to_f64().to_bits()));
-                j.p.clear();
-                j.p.extend(p.iter().map(|x| x.to_bits()));
-                j.t = t.to_bits();
-                false
-            }
-            None => {
-                stat(0);
-                formed.push(JacAt {
-                    at,
-                    u: u.iter().map(|x| x.to_f64().to_bits()).collect(),
-                    t: t.to_bits(),
-                    p: p.iter().map(|x| x.to_bits()).collect(),
-                });
-                false
-            }
+fn trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64]) -> Option<Rc<JacAt<T>>> {
+    JAC_REUSE.with(|cache| {
+        let cache = cache.borrow();
+        let entries = cache.as_ref()?.downcast_ref::<TrialJacobians<T>>()?;
+        let entry = entries.leaves.get(&leaf)?;
+        entry
+            .start
+            .iter()
+            .chain(&entry.recent)
+            .find(|jac| jac.matches(u, t, p))
+            .cloned()
+    })
+}
+
+fn save_trial_jacobian<T: Scalar>(leaf: usize, u: &[T], t: f64, p: &[f64], jac: &MatrixStorage<T>) {
+    JAC_REUSE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entries = cache
+            .as_mut()
+            .and_then(|c| c.downcast_mut::<TrialJacobians<T>>())
+            .expect("the grouped trial has a Jacobian cache");
+        let entry = entries.leaves.entry(leaf).or_default();
+        let at = Rc::new(JacAt {
+            u: u.iter().map(|x| x.to_bits_u64()).collect(),
+            t: t.to_bits(),
+            p: p.iter().map(|x| x.to_bits()).collect(),
+            matrix: jac.clone(),
+        });
+        if at.t == entries.start && entry.start.is_none() {
+            entry.start = Some(Rc::clone(&at));
         }
+        entry.recent = Some(at);
     })
 }
 
@@ -1741,6 +1757,7 @@ impl<T: Scalar> LeafSpec<T> {
         };
         // One step of size h from (u, t) into `w`: E when wanted, the time of
         // its first stage, and whether W was singular.
+        let trial_reuse = call.replay.is_none() && JAC_REUSE.with(|cache| cache.borrow().is_some());
         let take = |w: &mut MethodWork<T>,
                     pbuf: &mut [f64],
                     fsal: &[T],
@@ -1766,11 +1783,12 @@ impl<T: Scalar> LeafSpec<T> {
                 Some(s) => s.rhs_part(Part::All, o, uu, pb, tt),
                 None => b.rhs(o, uu, pb, tt),
             };
-            let tol = &self.tol;
-            let mut norm = |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
-            let norm: Option<&mut NormFn<'_, T>> = if want_err { Some(&mut norm) } else { None };
             match (&self.method, w) {
                 (LeafMethod::Erk(m), MethodWork::Erk(w)) => {
+                    let mut norm =
+                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                    let norm: Option<&mut NormFn<'_, T>> =
+                        if want_err { Some(&mut norm) } else { None };
                     let e = m.step(w, &mut f, u, t, h, reuse.map(|_| fsal), norm);
                     let tk1 = reuse.map_or(m.stage_time(0, t, h), |c| c.0);
                     Attempt {
@@ -1781,31 +1799,59 @@ impl<T: Scalar> LeafSpec<T> {
                     }
                 }
                 (LeafMethod::Ros(m, _), MethodWork::Ros(w)) => {
-                    // D219: in a step-doubling trial with `reuse_jacobian`,
-                    // the Jacobian already formed at this start point.
-                    let reused = call.replay.is_none()
-                        && jac_formed_at(
-                            (
-                                std::ptr::from_ref(self) as usize,
-                                std::ptr::from_ref(&w.jac) as usize,
-                            ),
-                            u,
-                            t,
-                            call.p,
-                        );
-                    let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw {
-                        _ if reused => {}
-                        Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
-                        None => b.jac(o, uu, pb, tt),
-                    };
-                    let mut ftf = |o: &mut [T], uu: &[T], tt: f64| match sw {
-                        Some(s) => s.ft(o, uu, pb, tt),
-                        None => b.ft(o, uu, pb, tt),
-                    };
-                    let ft: Option<&mut RhsFn<'_, T>> =
-                        if forms_ft { Some(&mut ftf) } else { None };
                     let reuse = if m.fsal { reuse } else { None };
-                    let o = m.step(w, &mut f, &mut jac, ft, u, t, h, reuse.map(|_| fsal), norm);
+                    let leaf = std::ptr::from_ref(self) as usize;
+                    let mut step = |w: &mut RosWork<T>, allow_cached| {
+                        let use_cache = trial_reuse && allow_cached;
+                        let mut reused = false;
+                        let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
+                            if use_cache {
+                                let mut cached = None;
+                                b.model(uu, &[], |state, _| {
+                                    cached = trial_jacobian(leaf, state, tt, call.p);
+                                });
+                                if let Some(cached) = cached {
+                                    o.clone_from(&cached.matrix);
+                                    reused = true;
+                                    JAC_REUSE_STATS[1]
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            match sw {
+                                Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
+                                None => b.jac(o, uu, pb, tt),
+                            }
+                            if trial_reuse {
+                                JAC_REUSE_STATS[0]
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if use_cache {
+                                b.model(uu, &[], |state, _| {
+                                    save_trial_jacobian(leaf, state, tt, call.p, o);
+                                });
+                            }
+                        };
+                        let mut ftf = |o: &mut [T], uu: &[T], tt: f64| match sw {
+                            Some(s) => s.ft(o, uu, pb, tt),
+                            None => b.ft(o, uu, pb, tt),
+                        };
+                        let ft: Option<&mut RhsFn<'_, T>> =
+                            if forms_ft { Some(&mut ftf) } else { None };
+                        let mut norm =
+                            |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        let norm: Option<&mut NormFn<'_, T>> =
+                            if want_err { Some(&mut norm) } else { None };
+                        let out =
+                            m.step(w, &mut f, &mut jac, ft, u, t, h, reuse.map(|_| fsal), norm);
+                        (out, reused)
+                    };
+                    let (mut o, reused) = step(w, true);
+                    if reused && o == RosOutcome::Singular {
+                        // No stages have run. Retry with this step's exact
+                        // Jacobian, leaving the cached start intact.
+                        o = step(w, false).0;
+                    }
                     let tk1 = reuse.map_or(t, |c| c.0);
                     match o {
                         RosOutcome::Singular => Attempt {
@@ -1835,7 +1881,8 @@ impl<T: Scalar> LeafSpec<T> {
                     let mut nrm =
                         |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
                     // Newton increments are never the signal's (§6.2).
-                    let mut inc = |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, tol);
+                    let mut inc =
+                        |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, &self.tol);
                     w.reuse = call.reuse_factor;
                     w.keep_stages = call.record_stages || self.integrand.is_some();
                     let o = m.step(
@@ -3044,6 +3091,29 @@ mod tests {
     use crate::planned::load_plan;
     use crate::schedule::RunSpec;
     use std::path::Path;
+
+    #[test]
+    fn trial_jacobian_start_survives_midpoint_evaluations() {
+        let leaf = 1;
+        let t = 0.0;
+        let u = [1.0, 2.0];
+        let p = [3.0];
+        let scope = JacReuseScope::enter::<f64>(t);
+        let mut start = MatrixStorage::zeros(Structure::Dense, 1);
+        start.add(0, 0, 2.0);
+        save_trial_jacobian(leaf, &u, t, &p, &start);
+
+        let midpoint = MatrixStorage::zeros(Structure::Dense, 1);
+        for m in [0.5, 0.25, 0.125] {
+            save_trial_jacobian(leaf, &u, m, &p, &midpoint);
+            assert_eq!(trial_jacobian(leaf, &u, t, &p).unwrap().matrix, start);
+        }
+        // A different model background or unbound parameter is a different start.
+        assert!(trial_jacobian(leaf, &[1.0, 4.0], t, &p).is_none());
+        assert!(trial_jacobian(leaf, &u, t, &[4.0]).is_none());
+        drop(scope);
+        assert!(trial_jacobian(leaf, &u, t, &p).is_none());
+    }
 
     #[test]
     fn dof_names_describe_cells_column_major() {
