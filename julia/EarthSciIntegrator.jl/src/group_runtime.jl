@@ -587,23 +587,15 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
             # D215: a trial tested for crossing is tested at its midpoint
             # too, after the leading nodes there.
-            estimate = event === nothing || probe
-            tested = loc !== nothing && estimate
-            function probe_crosses(probe_ctx, state)
-                endstate, _ = _lead(run, probe_ctx, node, child, state, b)
-                rb = locate_eval(loc, endstate, _params(run, probe_ctx.mode), b)
-                return any(locate_changed(loc, masks, regime, rb))
-            end
+            tested = loc !== nothing && event === nothing
             # y₁, one substep over [a, b], off the tape. At a switch it
             # is compared to y₂ on the pre-switch side of the bracket.
             # D209: the trial's held observeds, from its first step on.
-            y1, y2, nm, nlead2, rmid, whole_crosses = with_trial_holds(node.hold, preset) do
+            y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
                 y1 = nothing
-                whole_crosses = false
-                if estimate
+                if event === nothing || probe
                     scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
                     y1 = _rest(run, scratch, node, child, history, y, a, b)
-                    whole_crosses = probe && probe_crosses(scratch, y1)
                     restore_trial!()
                 end
                 # y₂, two substeps over [a, m] and [m, b], on the tape.
@@ -613,16 +605,12 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 nlead2 = length(tape.records)
                 rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
                 y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
-                y1, y2, nm, nlead2, rmid, whole_crosses
+                y1, y2, nm, nlead2, rmid
             end
-            E = if probe && (whole_crosses || any(locate_changed(loc, masks, regime, rmid)) || probe_crosses(ctx, y2))
-                # This pair cannot measure the smooth error.
-                NaN
-            elseif estimate
-                error_norm(y2 .- y1, y, y2, tol)
-            else
+            # Near a switch at the trial's start, the regime labels can
+            # differ even when the states agree to tolerance.
+            E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
                 all(j -> isfinite(y2[j]), tol.dofs) ? 0.0 : NaN
-            end
             if isfinite(E) && E <= 1
                 if probe
                     discard_trial!()
@@ -630,7 +618,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                     continue
                 end
                 q = E == 0 ? 1 / _GROUP_QMAX : clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
-                if loc !== nothing && event === nothing
+                if tested
                     # D212: a trial not located is tested for crossing at
                     # its end, after the leading nodes the next trial starts
                     # from, and (D215) at its midpoint: a trial whose
