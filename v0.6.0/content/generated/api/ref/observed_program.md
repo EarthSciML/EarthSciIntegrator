@@ -1,0 +1,106 @@
+---
+title: "observed_program"
+description: "Stable type · Other"
+type: "api"
+api_tabs: true
+---
+
+
+**Tier:** stable · **Kind:** type · **Topic:** [Other](/generated/api/topics/other)
+
+| Julia | Rust |
+|---|---|
+| `ObservedDocument` | `earthsci_integrator_planner::numeric::Program` |
+
+
+<div class="api-tabs">
+
+<div class="api-tab" data-lang="julia" data-label="Julia">
+<p class="api-tab-label">Julia</p>
+
+```julia
+struct ObservedDocument
+ObservedDocument(built::EarthSciIntegrator.BuiltDocument, names::Vector{String})
+ObservedDocument(built, names)
+ObservedDocument(doc::AbstractDict, L::EarthSciIntegrator.DofLayout, time)
+```
+
+```julia
+ObservedDocument(doc, L, time)
+```
+
+The document `doc` (a JSON object) built (`build_document`) from
+[`observed_document`](/generated/api/ref/observed_document)`(doc)` for the DOF layout `L`, so that
+[`observed_values`](/generated/api/ref/observed_values) reads every observed of its flattened model
+without making the observed a state; `L` is empty for a document with no
+states (an algebraic assembly). Its right-hand side over `L` is the
+document's own. `names[k]` is the `k`-th observed's flattened name, in
+code-point order. The Rust planner's `numeric::Program::with_observed`.
+
+[Source](https://github.com/EarthSciML/EarthSciIntegrator/blob/e285fb134532a9542b581019718c730d17f48ddb/julia/EarthSciIntegrator.jl/src/planner/evaluate.jl#L442)
+
+</div>
+
+<div class="api-tab" data-lang="rust" data-label="Rust">
+<p class="api-tab-label">Rust</p>
+
+```rust
+pub struct Program {
+    /* private fields */
+}
+
+impl Program { pub fn new<'a>(input: impl Into<ProblemInput<'a>>, tspan: (f64, f64), dofs: &Dofs) -> Result<Program, String> }
+
+impl Program { pub fn with_initial_state(info: &ModelInfo, doc: &Value, tspan: (f64, f64), dofs: &Dofs) -> Result<(Program, Vec<f64>), String> }
+
+impl Program { pub fn from_program(prog: RhsProgram, dofs: &Dofs) -> Result<Program, String> }
+
+impl Program { pub fn with_observed(doc: &Value, tspan: (f64, f64), dofs: &Dofs) -> Result<Program, String> }
+
+impl Program { pub fn observed_names(&self) -> impl Iterator<Item = &str> }
+
+impl Program { pub fn observed(&self, u: &[f64], p: &[f64], t: f64, forcing: Option<&Forcing>) -> Result<BTreeMap<String, Vec<f64>>, String> }
+
+impl Program { pub fn program(&self) -> &RhsProgram }
+
+impl Program { pub fn default_parameters(&self) -> &[f64] }
+
+impl Program { pub fn block_range(&self, name: &str) -> Option<(usize, usize)> }
+
+impl Program { pub fn cell_program(&self, sets: &[String], capacity: usize) -> Option<CellProgram> }
+
+impl Program { pub fn cell_scratch(&self, cp: &CellProgram) -> CellScratch }
+
+impl Program { pub fn eval_cells_with<R>(&self, s: &mut CellScratch, u: impl Fn(usize) -> f64, p: impl Fn(usize) -> f64, t: f64, fs: &ForcingSet, cells: &[i32], g: impl FnOnce(&[f64]) -> R) -> Result<R, String> }
+
+impl Program { pub fn eval_cells_with_extra<R>(&self, s: &mut CellScratch, u: impl Fn(usize) -> f64, p: impl Fn(usize) -> f64, t: f64, fs: &ForcingSet, extra: &[(usize, &[f64])], cells: &[i32], g: impl FnOnce(&[f64]) -> R) -> Result<R, String> }
+
+impl Program { pub fn forcing_slot_names(&self) -> Vec<&str> }
+
+impl Program { pub fn forcing_set(&self, f: &Forcing) -> Result<ForcingSet, String> }
+
+impl Program { pub fn eval_with<R>(&self, u: impl Fn(usize) -> f64, p: impl Fn(usize) -> f64, t: f64, forcing: &Forcing, g: impl FnOnce(&[f64]) -> R) -> Result<R, String> }
+
+impl Program { pub fn eval_with_set<R>(&self, u: impl Fn(usize) -> f64, p: impl Fn(usize) -> f64, t: f64, fs: &ForcingSet, g: impl FnOnce(&[f64]) -> R) -> Result<R, String> }
+
+impl Program { pub fn eval_with_extra<R>(&self, u: impl Fn(usize) -> f64, p: impl Fn(usize) -> f64, t: f64, fs: &ForcingSet, extra: &[(usize, &[f64])], g: impl FnOnce(&[f64]) -> R) -> Result<R, String> }
+
+impl Program { pub fn eval_extra(&self, dofs: &Dofs, u: &[f64], t: f64, forcing: &Forcing, extra: &[(usize, &[f64])]) -> Result<Vec<f64>, String> }
+
+impl Program { pub fn eval(&self, dofs: &Dofs, u: &[f64], t: f64, forcing: &Forcing) -> Result<Vec<f64>, String> }
+
+impl Program { pub fn summand_magnitudes(&self, dofs: &Dofs, vars: &[&str], u: &[f64], t: f64, forcing: &Forcing) -> Result<Vec<f64>, String> }
+
+impl Program { pub fn block<'v>(&self, v: &'v [f64], name: &str) -> Option<&'v [f64]> }
+```
+
+A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
+with the permutation between its own state layout and the canonical
+order. It may be evaluated from several threads at once: each takes a
+workspace from a pool (an `RhsWorkspace` is not `Sync`).
+
+[Source](https://github.com/EarthSciML/EarthSciIntegrator/blob/e285fb134532a9542b581019718c730d17f48ddb/rust/earthsci-integrator-planner/src/numeric.rs#L478) · [Rust docs](https://docs.rs/earthsci-integrator-planner/latest/earthsci_integrator_planner/numeric/struct.Program.html)
+
+</div>
+
+</div>
