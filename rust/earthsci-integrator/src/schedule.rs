@@ -3630,32 +3630,18 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     )));
                 }
                 let mark = self.tape_out.len();
-                let probe_regime = match (probe, loc, &regime) {
-                    (true, Some(l), Some(ra)) => Some((l, ra)),
-                    _ => None,
-                };
-                let probe_crosses = |this: &mut Self, state: &[T]| -> Result<bool, Error> {
-                    let Some((l, ra)) = probe_regime else {
-                        return Ok(false);
-                    };
-                    let mut end = state.to_vec();
-                    this.lead(&gr.child, after, &mut end, b)?;
-                    let rb = l.eval(&end, &this.p, b)?;
-                    Ok(l.changed(&masks, ra, &rb).into_iter().any(|c| c))
-                };
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
-                let (y1, whole_crosses) = if event.is_none() || probe {
+                let y1 = if event.is_none() || probe {
                     let mut y1 = y.clone();
                     self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
-                    let crosses = probe_crosses(self, &y1)?;
                     restore(self, mark);
-                    (Some(y1), crosses)
+                    Some(y1)
                 } else {
-                    (None, false)
+                    None
                 };
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
@@ -3664,10 +3650,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
                 // D215: a trial tested for crossing is tested at its
                 // midpoint too, after the leading nodes there.
-                let rmid = match (loc, &regime) {
-                    (Some(l), Some(_)) if event.is_none() || probe => {
-                        Some(l.eval(&y2, &self.p, m)?)
-                    }
+                let rmid = match (loc, &regime, event) {
+                    (Some(l), Some(_), None) => Some(l.eval(&y2, &self.p, m)?),
                     _ => None,
                 };
                 // The midpoint's leading records belong to the second half.
@@ -3675,19 +3659,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 drop(trial);
-                let e = if let Some(y1) = &y1 {
-                    let midpoint_crosses = match (probe_regime, &rmid) {
-                        (Some((l, ra)), Some(rm)) => {
-                            l.changed(&masks, ra, rm).into_iter().any(|c| c)
-                        }
-                        _ => false,
-                    };
-                    if whole_crosses || midpoint_crosses || probe_crosses(self, &y2)? {
-                        // This pair cannot measure the smooth error.
-                        f64::NAN
-                    } else if gr.err.is_empty() {
-                        0.0
-                    } else {
+                // Near a switch at the trial's start, the regime labels
+                // can differ even when the states agree to tolerance.
+                let e = match &y1 {
+                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
+                    None => f64::NAN,
+                    Some(y1) if !gr.err.is_empty() => {
                         let mut sum = 0.0;
                         for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
                             let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
@@ -3697,10 +3674,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         }
                         (sum / gr.err.len() as f64).sqrt()
                     }
-                } else if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) {
-                    0.0
-                } else {
-                    f64::NAN
+                    Some(_) => 0.0,
                 };
                 let q = if e == 0.0 {
                     1.0 / QMAX
