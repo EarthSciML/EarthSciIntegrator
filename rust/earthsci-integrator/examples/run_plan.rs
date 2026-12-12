@@ -9,23 +9,38 @@
 //! needs its model: `--model <path>` (default: the plan's `inputs.model.path`
 //! relative to the plan directory, when that file exists), and optionally
 //! `--cache-dir <dir>` and `--url <source>=<template>` (EarthSciAST's URL
-//! overrides, repeatable). `--threads <n>` runs a `dt_scope` leaf's units
-//! and a grouped subcycle's groups on `n` threads (D99, D208), which
-//! changes no result.
+//! overrides, repeatable). `--threads <n>` runs a `dt_scope` leaf's units,
+//! a grouped subcycle's groups and a top-level pointwise solve's cells on
+//! `n` threads (D99, D208, D217), which changes no result.
+//!
+//! `--serve` loads the plan once and runs it once per line of standard
+//! input (D218), each line a JSON object `{"values": {name: value, ...},
+//! "json": <file>}`: each name a state (its initial value), a scalar
+//! parameter, or an array parameter, a value a number or an array, nested
+//! arrays with the first index outermost, as a document's `default`.
+//! A run is the run of the plan with those values as the variables'
+//! defaults: its initial state is EarthSciAST's, `ic` equations evaluated
+//! with them, and the other scalar parameters are the plan's; an array
+//! parameter keeps the value last given. Every state at every
+//! output time goes to the `json` file as with `--json`, and one JSON line
+//! `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers
+//! each request on standard output.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::planned::load_plan_with;
+use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator::tape::TapeRecord;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
+    let mut serve = false;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -33,6 +48,7 @@ fn main() {
             "--model" => data.model = Some(PathBuf::from(args.next().expect(usage))),
             "--json" => json_out = Some(PathBuf::from(args.next().expect(usage))),
             "--history" => history = true,
+            "--serve" => serve = true,
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
@@ -62,6 +78,13 @@ fn main() {
         }
     }
     let t0 = Instant::now();
+    if serve {
+        let lp =
+            load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+        eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
+        serve_runs(lp, threads, std::io::stdin().lock(), std::io::stdout());
+        return;
+    }
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
     let dofs = lp.state_dofs.clone();
     let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
@@ -86,19 +109,7 @@ fn main() {
         println!("{v} = {x:?}");
     }
     if let Some(path) = &json_out {
-        // Every state at every output time: {"t": [...], "states": {name: [[...], ...]}}.
-        let mut states = serde_json::Map::new();
-        for (name, js) in &dofs {
-            let rows: Vec<Vec<f64>> = run
-                .outputs
-                .iter()
-                .map(|(_, u)| js.iter().map(|&j| u[j]).collect())
-                .collect();
-            states.insert(name.clone(), serde_json::json!(rows));
-        }
-        let t: Vec<f64> = run.outputs.iter().map(|(t, _)| *t).collect();
-        let doc = serde_json::json!({"t": t, "states": states});
-        std::fs::write(path, doc.to_string()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        write_json(path, &dofs, &run.outputs).unwrap_or_else(|e| panic!("{e}"));
     }
     for r in &run.tape.records {
         if let TapeRecord::Solve { .. } = r {
@@ -106,4 +117,251 @@ fn main() {
         }
     }
     println!("load {tl:.2} s, total {:.2} s", t0.elapsed().as_secs_f64());
+    let (na, ni, nj) = earthsci_integrator::algebraic::newton_stats();
+    if na > 0 {
+        println!("newton: {na} attempts, {ni} iterations, {nj} Jacobians");
+    }
+    let (jf, jr) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    if jf + jr > 0 {
+        println!("trial Jacobians: {jf} formed, {jr} reused");
+    }
+}
+
+/// Every state at every output time: `{"t": [...], "states": {name: [[...], ...]}}`.
+fn write_json(
+    path: &std::path::Path,
+    dofs: &std::collections::BTreeMap<String, Vec<usize>>,
+    outputs: &[(f64, Vec<f64>)],
+) -> Result<(), String> {
+    let mut states = serde_json::Map::new();
+    for (name, js) in dofs {
+        let rows: Vec<Vec<f64>> = outputs
+            .iter()
+            .map(|(_, u)| js.iter().map(|&j| u[j]).collect())
+            .collect();
+        states.insert(name.clone(), serde_json::json!(rows));
+    }
+    let t: Vec<f64> = outputs.iter().map(|(t, _)| *t).collect();
+    let doc = serde_json::json!({"t": t, "states": states});
+    std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A JSON value flattened column-major: a number, or arrays nested with the
+/// first index outermost, as a document's `default`.
+fn flatten(v: &serde_json::Value) -> Result<Vec<f64>, String> {
+    if !v.is_array() {
+        return Ok(vec![v.as_f64().ok_or("neither a number nor an array")?]);
+    }
+    let mut shape = Vec::new();
+    let mut at = v;
+    while let Some(a) = at.as_array() {
+        shape.push(a.len());
+        match a.first() {
+            Some(x) => at = x,
+            None => break,
+        }
+    }
+    let n: usize = shape.iter().product();
+    let mut out = Vec::with_capacity(n);
+    for f in 0..n {
+        // Element f, the first index fastest.
+        let (mut rest, mut x) = (f, v);
+        for &len in &shape {
+            let i = rest % len;
+            rest /= len;
+            x = x
+                .as_array()
+                .and_then(|a| a.get(i))
+                .ok_or("a ragged array")?;
+        }
+        out.push(x.as_f64().ok_or("an array of other than numbers")?);
+    }
+    Ok(out)
+}
+
+/// `--serve` (D218): one run of the loaded plan per request line.
+fn serve_runs(lp: LoadedPlan<f64>, threads: usize, input: impl BufRead, mut output: impl Write) {
+    let dofs = lp.state_dofs.clone();
+    let timeline = lp.timeline.clone();
+    let initial = lp.initial.clone().expect("a plan read from its directory");
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("run spec: {e}"));
+    spec.set_threads(threads);
+    let (u0, p0) = (spec.u0(), spec.problem.p.clone());
+    let names = spec.problem.param_names.clone();
+    let mut array_defaults = serde_json::Map::new();
+    let mut run = |req: &serde_json::Value| -> Result<f64, String> {
+        let t = Instant::now();
+        let values = req["values"].as_object().cloned().unwrap_or_default();
+        // The initial state the plan with these defaults starts from, its
+        // ic equations evaluated with them.
+        let mut defaults = array_defaults.clone();
+        defaults.extend(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        let mut u = if defaults.is_empty() {
+            u0.clone()
+        } else {
+            initial
+                .with_defaults(&defaults)
+                .map_err(|e| format!("initial state: {e}"))?
+        };
+        let mut p = p0.clone();
+        let ti = t.elapsed().as_secs_f64();
+        for (name, value) in &values {
+            let x = flatten(value).map_err(|e| format!("{name}: {e}"))?;
+            if let Some(js) = dofs.get(name) {
+                if x.len() != js.len() {
+                    return Err(format!(
+                        "{name}: {} values for {} elements",
+                        x.len(),
+                        js.len()
+                    ));
+                }
+                for (&j, &v) in js.iter().zip(&x) {
+                    u[j] = v;
+                }
+            } else if let Some(i) = names.iter().position(|n| n == name) {
+                match x[..] {
+                    [v] => p[i] = v,
+                    _ => {
+                        return Err(format!(
+                            "{name}: a scalar parameter given {} values",
+                            x.len()
+                        ))
+                    }
+                }
+            } else {
+                if timeline.set_array_parameter(name, &x)? == 0 {
+                    return Err(format!(
+                        "{name} is no state, scalar parameter or array parameter a document reads"
+                    ));
+                }
+                array_defaults.insert(name.clone(), value.clone());
+            }
+        }
+        let out = spec.forward_with_initial_defaults(&u, &p).map_err(|e| {
+            let faults: Vec<String> = spec
+                .problem
+                .operators
+                .iter()
+                .filter_map(|op| op.fault().map(|f| format!("operator {}: {f}", op.name())))
+                .collect();
+            format!(
+                "forward: {e}{}",
+                faults.iter().map(|f| format!("; {f}")).collect::<String>()
+            )
+        })?;
+        if let Some(path) = req["json"].as_str() {
+            write_json(std::path::Path::new(path), &dofs, &out.outputs)?;
+        }
+        eprintln!(
+            "initial state {ti:.2} s, run {:.2} s",
+            t.elapsed().as_secs_f64() - ti
+        );
+        Ok(t.elapsed().as_secs_f64())
+    };
+    for line in input.lines() {
+        let line = line.unwrap_or_else(|e| panic!("stdin: {e}"));
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<serde_json::Value>(&line)
+            .map_err(|e| format!("request: {e}"))
+            .and_then(|req| run(&req))
+        {
+            Ok(s) => serde_json::json!({"ok": true, "seconds": s}),
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        };
+        writeln!(output, "{answer}")
+            .and_then(|()| output.flush())
+            .unwrap_or_else(|e| panic!("stdout: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    #[test]
+    fn resident_requests_use_retained_arrays_for_initial_equations() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "resident_initial"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {
+                "M": {
+                    "variables": {
+                        "x": {"type": "unknown", "shape": ["cell"]},
+                        "a": {"type": "parameter", "shape": ["cell"], "default": [1, 2]}
+                    },
+                    "equations": [
+                        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "a"},
+                        {"lhs": {"op": "ic", "args": ["x"]}, "rhs": "a"}
+                    ]
+                }
+            },
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        let config = json!({
+            "esm_integrator": "0.1.0",
+            "model": "model.esm",
+            "operators": {"main": {"select": {"components": "M"}}},
+            "step": {"dt": 1},
+            "schedule": {"leaf": "main", "alg": "ForwardEuler", "dt": "step"}
+        });
+        let input = dir.path().join("run.json");
+        std::fs::write(dir.path().join("model.esm"), model.to_string()).unwrap();
+        std::fs::write(&input, config.to_string()).unwrap();
+        let plan_dir = dir.path().join("plan");
+        plan(&input, &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&plan_dir))
+            .unwrap();
+        let lp = load_plan_with_array_inputs::<f64>(&plan_dir, &DataOptions::default()).unwrap();
+
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let input = format!(
+            "{}
+{}
+",
+            json!({"values": {"M.a": [3, 5]}, "json": first}),
+            json!({"json": second}),
+        );
+        let mut reply = Vec::new();
+        serve_runs(lp, 1, input.as_bytes(), &mut reply);
+        let reply = String::from_utf8(reply).unwrap();
+        for line in reply.lines() {
+            let response: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+        }
+        for path in [first, second] {
+            let run: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(run["states"]["M.x"], json!([[3.0, 5.0], [6.0, 10.0]]));
+        }
+    }
+
+    #[test]
+    fn resident_solves_use_the_requests_initial_guess() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_cubic_roots/newton.golden");
+        let mut lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        lp.run_config.schedule["warm_start"] = json!("initial");
+        lp.run_config.schedule["method"]["maxiter"] = json!(1);
+        // These four roots meet the initial residual test. The plan's
+        // original guess of zero cannot converge in a single iteration.
+        let input = json!({"values": {"Cubic.z": [
+            0.6823278038280193, 1.0, 1.2134116627622296, 1.378796700129551
+        ]}});
+        let mut reply = Vec::new();
+        serve_runs(lp, 1, input.to_string().as_bytes(), &mut reply);
+        let response: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+    }
 }

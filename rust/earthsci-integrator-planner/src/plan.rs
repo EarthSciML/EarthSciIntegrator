@@ -960,7 +960,13 @@ fn plan_read(
             let k = ops[o].residuals.len();
             let op = ops.get_mut(o).expect("named");
             op.pairing = pairing[i..i + k].to_vec();
-            op.frozen = frozen.clone();
+            // The first node supplies the shared observeds, followed by
+            // last_pass observeds in schedule order (D221).
+            for observed in &frozen {
+                if !op.frozen.contains(observed) {
+                    op.frozen.push(observed.clone());
+                }
+            }
             op.nfreeze = nfreeze;
             i += k;
         }

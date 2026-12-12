@@ -61,3 +61,7 @@ esio = ["dep:earthsciio", "earthsci-ast/esio"]
 # The whole-step XLA backend ([`xla_step`]): EarthSciAST's `xla` compiler and
 # its emission fragments, and the `xla` crate the step program is built with.
 xla = ["dep:xla", "earthsci-ast/xla"]
+
+[[example]]
+name = "run_plan"
+test = true

@@ -24,7 +24,8 @@ end
 
 The variables the child of subcycle `n` writes, in code-point order: its
 leaves' operators' writes (their `frozen` operators' included), its solves'
-unknowns and its maps' targets (a parameter target included).
+unknowns and relax `last_pass` targets (D221) and its maps' targets (a
+parameter target included).
 """
 function subcycle_writes(ctx, n::SNode)
     out = Set{String}()
@@ -35,6 +36,9 @@ function subcycle_writes(ctx, n::SNode)
             end
         elseif c.kind == "solve"
             union!(out, String.(collect(c.spec["unknowns"])))
+            # D221: a relax method's last_pass targets.
+            lp = get(get(get(c.spec, "method", Dict{String, Any}()), "relax", Dict{String, Any}()), "last_pass", nothing)
+            lp isa AbstractDict && union!(out, String.(collect(keys(lp))))
         elseif c.kind == "map"
             o = String(c.spec["map"])
             haskey(ctx.maps, o) && union!(out, String.(ctx.maps[o]["writes"]))
@@ -157,6 +161,7 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
             out["tolerance"]["locate"] = tol["locate"]
             out["tolerance"]["switching"] = Any[switching_of(m, n.spec)...]
         end
+        haskey(tol, "reuse_jacobian") && (out["tolerance"]["reuse_jacobian"] = tol["reuse_jacobian"])
     end
     return out
 end
