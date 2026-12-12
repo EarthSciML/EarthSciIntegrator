@@ -23,7 +23,7 @@
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
-use earthsci_integrator_planner::numeric::Forcing;
+use earthsci_integrator_planner::numeric::{Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -72,11 +72,72 @@ thread_local! {
 /// observeds the subcycle's `tolerance.hold` names and, per held operator,
 /// the values it first took in the trial.
 struct TrialHolds {
+    masks: Arc<HoldMasks>,
+    /// The located regimes' values at the trial's start (D212), in
+    /// `tolerance.locate` order (empty without any): held in place of a
+    /// leaf's own first sample.
+    preset: Arc<[Vec<f64>]>,
+    values: HashMap<usize, HeldValues>,
+}
+
+/// Which of each held operator's held inputs a subcycle's `tolerance.hold`
+/// names, by the operator's held-state id: worked out at its first trial
+/// and kept for the subcycle's life, so a trial compares no names.
+pub(crate) struct HoldMasks {
     names: Arc<[String]>,
-    /// The located regimes' values at the trial's start (D212), by name:
-    /// held in place of a leaf's own first sample.
-    preset: Arc<HashMap<String, Vec<f64>>>,
-    values: HashMap<usize, Vec<Vec<f64>>>,
+    /// The located regimes (`tolerance.locate`, D212), when there are some.
+    located: Option<Arc<[String]>>,
+    by_id: std::sync::RwLock<HashMap<usize, HoldMask>>,
+}
+
+impl std::fmt::Debug for HoldMasks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldMasks")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per held input whether the hold names it and which located regime it
+/// is, and whether the hold names any or all of them.
+#[derive(Clone)]
+struct HoldMask {
+    held: Arc<[bool]>,
+    located: Arc<[Option<usize>]>,
+    any: bool,
+    all: bool,
+}
+
+impl HoldMasks {
+    pub(crate) fn new(names: Arc<[String]>, located: Option<Arc<[String]>>) -> HoldMasks {
+        HoldMasks {
+            names,
+            located,
+            by_id: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn of(&self, id: usize, inputs: &[String]) -> HoldMask {
+        if let Some(m) = self.by_id.read().expect("hold masks").get(&id) {
+            return m.clone();
+        }
+        let held: Arc<[bool]> = inputs.iter().map(|n| self.names.contains(n)).collect();
+        let located: Arc<[Option<usize>]> = inputs
+            .iter()
+            .map(|n| self.located.as_ref()?.iter().position(|l| l == n))
+            .collect();
+        let m = HoldMask {
+            any: held.contains(&true),
+            all: held.iter().all(|&h| h),
+            held,
+            located,
+        };
+        self.by_id
+            .write()
+            .expect("hold masks")
+            .insert(id, m.clone());
+        m
+    }
 }
 
 /// Marks the calling thread as running one step-doubling trial of a
@@ -89,17 +150,14 @@ pub(crate) struct TrialHoldScope {
 }
 
 impl TrialHoldScope {
-    /// Enters the scope holding `names`, the entries of `preset`
-    /// (spec/methods.md §18.6, D212) held at the values given there instead
-    /// of their first samples.
-    pub(crate) fn enter_with(
-        names: Arc<[String]>,
-        preset: Arc<HashMap<String, Vec<f64>>>,
-    ) -> TrialHoldScope {
+    /// Enters the scope holding the names of `masks`, the entries of
+    /// `preset` (spec/methods.md §18.6, D212) held at the values given there
+    /// instead of their first samples.
+    pub(crate) fn enter_with(masks: Arc<HoldMasks>, preset: Arc<[Vec<f64>]>) -> TrialHoldScope {
         TrialHoldScope {
             prev: TRIAL.with(|c| {
                 c.replace(Some(TrialHolds {
-                    names,
+                    masks,
                     preset,
                     values: HashMap::new(),
                 }))
@@ -116,34 +174,33 @@ impl TrialHoldScope {
         id: usize,
         names: &[String],
         sample: impl FnOnce() -> Result<Vec<Vec<f64>>, String>,
-    ) -> Result<Vec<Vec<f64>>, String> {
+    ) -> Result<HeldValues, String> {
         let pinned = TRIAL.with(|c| {
-            c.borrow().as_ref().map(|tr| {
-                let mask: Vec<bool> = names.iter().map(|n| tr.names.contains(n)).collect();
-                (mask, tr.values.get(&id).cloned())
-            })
+            c.borrow()
+                .as_ref()
+                .map(|tr| (tr.masks.of(id, names), tr.values.get(&id).cloned()))
         });
-        let Some((mask, kept)) = pinned.filter(|(mask, _)| mask.contains(&true)) else {
-            return sample();
+        let Some((mask, kept)) = pinned.filter(|(mask, _)| mask.any) else {
+            return sample().map(HeldValues::from);
         };
         match kept {
-            Some(kept) if mask.iter().all(|&m| m) => Ok(kept),
+            Some(kept) if mask.all => Ok(kept),
             Some(kept) => {
                 let mut v = sample()?;
-                for ((x, k), &m) in v.iter_mut().zip(kept).zip(&mask) {
+                for ((x, k), &m) in v.iter_mut().zip(kept.iter()).zip(mask.held.iter()) {
                     if m {
-                        *x = k;
+                        x.clone_from(k);
                     }
                 }
-                Ok(v)
+                Ok(v.into())
             }
             None => {
                 let mut v = sample()?;
                 // D212: the located regimes take the subcycle's values.
                 let preset = TRIAL.with(|c| c.borrow().as_ref().map(|tr| tr.preset.clone()));
-                if let Some(preset) = preset {
-                    for (x, n) in v.iter_mut().zip(names) {
-                        if let Some(p) = preset.get(n) {
+                if let Some(preset) = preset.filter(|p| !p.is_empty()) {
+                    for ((x, n), at) in v.iter_mut().zip(names).zip(mask.located.iter()) {
+                        if let Some(p) = at.map(|k| &preset[k]) {
                             if p.len() != x.len() {
                                 return Err(format!(
                                     "the located regime {n} has {} values in the switching document and {} as a held input",
@@ -155,6 +212,7 @@ impl TrialHoldScope {
                         }
                     }
                 }
+                let v = HeldValues::from(v);
                 TRIAL.with(|c| {
                     if let Some(tr) = c.borrow_mut().as_mut() {
                         tr.values.insert(id, v.clone());
@@ -453,6 +511,17 @@ pub struct ForcingTimeline {
     /// `k - 1`'s for one with one record, the limit from the left of its
     /// piecewise-constant values. Entry 0 is epoch 0's.
     at_boundary: Vec<Forcing>,
+    /// The run's array parameters: the programs of the plan's documents,
+    /// whose run-time slots take values set between runs (D218).
+    inputs: Arc<ArrayInputsRegistry>,
+}
+
+/// The programs of a plan's documents, and the array parameters a solve
+/// reads at load (a bound or scale), which therefore cannot be set.
+#[derive(Debug, Default)]
+struct ArrayInputsRegistry {
+    programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
+    fixed: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl ForcingTimeline {
@@ -462,7 +531,58 @@ impl ForcingTimeline {
             boundaries: vec![t0],
             epochs: vec![Forcing::empty()],
             at_boundary: vec![Forcing::empty()],
+            inputs: Arc::default(),
         }
+    }
+
+    /// Takes `prog`, a program of one of the plan's documents, among those
+    /// [`set_array_parameter`](Self::set_array_parameter) sets.
+    pub(crate) fn register(&self, prog: &Arc<Program>) {
+        self.inputs
+            .programs
+            .lock()
+            .expect("array inputs")
+            .push(Arc::downgrade(prog));
+    }
+
+    /// Marks the array parameter `name` as read when the plan was loaded,
+    /// for the reason `why`: it cannot be set.
+    pub(crate) fn fix(&self, name: &str, why: String) {
+        self.inputs
+            .fixed
+            .lock()
+            .expect("array inputs")
+            .entry(name.to_string())
+            .or_insert(why);
+    }
+
+    /// Sets the values of the array parameter `name`, column-major, for
+    /// every later evaluation of the plan's documents, in place of its
+    /// `default` (D218): the run-time option to run a loaded plan again
+    /// with other array parameters, as [`crate::schedule::RunSpec::forward`]
+    /// takes other scalar parameters and initial states. The documents read
+    /// array parameters from run-time slots only when the plan binds one by
+    /// `uses_increment` or the plan was loaded with
+    /// [`crate::planned::load_plan_with_array_inputs`]. Returns the number
+    /// of the documents' programs that read it; setting one that a solve
+    /// read when the plan was loaded (a bound or a scale) is an error, as is
+    /// a value of the wrong length.
+    pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
+        if let Some(why) = self.inputs.fixed.lock().expect("array inputs").get(name) {
+            return Err(format!(
+                "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
+            ));
+        }
+        let values: Arc<[f64]> = Arc::from(values);
+        let mut programs = self.inputs.programs.lock().expect("array inputs");
+        programs.retain(|p| p.strong_count() > 0);
+        let mut n = 0;
+        for p in programs.iter().filter_map(std::sync::Weak::upgrade) {
+            if p.set_array_parameter(name, &values)? {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
@@ -539,6 +659,7 @@ impl ForcingTimeline {
             boundaries,
             epochs,
             at_boundary,
+            inputs: Arc::default(),
         }
     }
 

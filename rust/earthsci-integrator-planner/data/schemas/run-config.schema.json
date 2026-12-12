@@ -379,6 +379,10 @@
               "type": "array", "minItems": 1, "uniqueItems": true,
               "items": {"$ref": "#/$defs/qualifiedName"}
             },
+            "reuse_jacobian": {
+              "description": "The child's Rosenbrock leaves, which must use W-methods (ROS2), form their Jacobian once per start point of the step-doubling trials and reuse it for every step from that point: the trial's whole substep and first half, and the retries after a rejection (spec/run-config.md §4.8, spec/methods.md §18.3, D219).",
+              "type": "boolean"
+            },
             "switching": {
               "description": "Written by the planner (spec/plan.md §6.10, §7.1, D212): the located regime of each switching function of the subcycle's switching document, in its order.",
               "type": "array",

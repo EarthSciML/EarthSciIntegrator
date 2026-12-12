@@ -1088,6 +1088,76 @@ pub struct Residual<'a, T: Scalar> {
     pub dofs: &'a [usize],
     pub u: &'a [f64],
     pub t: f64,
+    /// Evaluate `G` and `G_z` on threads, a part of the cells each (D217).
+    pub team: Option<Team<'a>>,
+}
+
+/// A pointwise solve's unknowns by cell along one of its operators' cell
+/// axes (D217): its residual and Jacobian at a cell read only that cell, so
+/// each part of the cells can be evaluated at its cells on its own thread,
+/// as a subcycle's group is (D196, D208), and the results put together.
+#[derive(Debug, Clone)]
+pub struct SolveTeam {
+    /// The axis, as a cell scope's sets.
+    pub sets: Arc<[String]>,
+    /// Per cell along the axis, in order: its 1-based index, and its
+    /// unknowns' positions and DOFs, ascending.
+    pub cells: Vec<(i32, Vec<usize>, Vec<usize>)>,
+}
+
+/// A [`SolveTeam`] and the threads it runs on.
+#[derive(Clone, Copy)]
+pub struct Team<'a> {
+    pub team: &'a SolveTeam,
+    pub threads: usize,
+}
+
+impl Team<'_> {
+    /// The cells cut into `threads` runs of consecutive cells: each run's
+    /// cells, unknowns' positions and DOFs.
+    #[allow(clippy::type_complexity)]
+    fn parts(&self) -> Vec<(Arc<[i32]>, Vec<usize>, Vec<usize>)> {
+        let cells = &self.team.cells;
+        let n = self.threads.min(cells.len()).max(1);
+        (0..n)
+            .map(|k| {
+                let run = &cells[k * cells.len() / n..(k + 1) * cells.len() / n];
+                let at: Arc<[i32]> = run.iter().map(|c| c.0).collect();
+                // The part's unknowns in DOF order, as a solve's are.
+                let mut both: Vec<(usize, usize)> = run
+                    .iter()
+                    .flat_map(|c| c.2.iter().copied().zip(c.1.iter().copied()))
+                    .collect();
+                both.sort_unstable();
+                let (dofs, pos) = both.into_iter().unzip();
+                (at, pos, dofs)
+            })
+            .collect()
+    }
+
+    /// `f` of each part on its own thread, in a scope of the part's cells;
+    /// the results in part order.
+    fn run<R: Send>(&self, f: impl Fn(&[usize], &[usize]) -> R + Sync) -> Vec<(Vec<usize>, R)> {
+        let parts = self.parts();
+        let sets = &self.team.sets;
+        let f = &f;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = parts
+                .into_iter()
+                .map(|(at, pos, dofs)| {
+                    s.spawn(move || {
+                        let _scope = crate::planned::CellScope::enter(sets.clone(), at);
+                        let r = f(&pos, &dofs);
+                        (pos, r)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        })
+    }
 }
 
 impl<T: Scalar> Residual<'_, T> {
@@ -1111,6 +1181,22 @@ impl<T: Scalar> Residual<'_, T> {
     /// `G(z)` (§15.1).
     pub fn g(&self, z: &[f64], p: &[f64]) -> Vec<f64> {
         let x = self.state(z);
+        if let Some(team) = self.team {
+            // D217: each part's elements from an evaluation at its cells.
+            let mut g = vec![0.0; z.len()];
+            for (pos, vals) in team.run(|_, dofs| {
+                let mut out = vec![T::zero(); x.len()];
+                for op in self.ops {
+                    op.rhs(&mut out, &x, p, self.t);
+                }
+                dofs.iter().map(|&d| out[d].to_f64()).collect::<Vec<f64>>()
+            }) {
+                for (&i, v) in pos.iter().zip(vals) {
+                    g[i] = v;
+                }
+            }
+            return g;
+        }
         let mut out = vec![T::zero(); x.len()];
         for op in self.ops {
             op.rhs(&mut out, &x, p, self.t);
@@ -1144,6 +1230,23 @@ impl<T: Scalar> Residual<'_, T> {
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
         let x = self.state(z);
+        if let Some(team) = self.team {
+            // D217: each part's block of entries from an evaluation at its
+            // cells, the part's own positions renumbered.
+            let mut a = Entries::new();
+            for (pos, part) in team.run(|_, dofs| {
+                let mut a = Entries::new();
+                for op in self.ops {
+                    op.jac_entries(dofs, &x, p, self.t, &mut |r, c, v| {
+                        *a.entry((r, c)).or_insert(0.0) += v.to_f64();
+                    });
+                }
+                a
+            }) {
+                a.extend(part.into_iter().map(|((r, c), v)| ((pos[r], pos[c]), v)));
+            }
+            return a;
+        }
         let mut a = Entries::new();
         for op in self.ops {
             op.jac_entries(self.dofs, &x, p, self.t, &mut |r, c, v| {
@@ -2207,6 +2310,61 @@ pub struct SolveSpec<T: Scalar> {
     pub initial: Vec<f64>,
     /// The parameter names (`recover` `scale_param`).
     pub pnames: Vec<String>,
+    /// Its unknowns by cell, when its residual is evaluated on threads at
+    /// the top level (D217).
+    pub team: Option<SolveTeam>,
+}
+
+impl SolveTeam {
+    /// The cells along the cell axis of `ops` with the most cells, when
+    /// every operator is pointwise over cell axes that include it and the
+    /// unknowns `dofs` lie in at least two of its cells.
+    pub fn of<T: Scalar>(ops: &[Arc<dyn Operator<T>>], dofs: &[usize]) -> Option<SolveTeam> {
+        let mut axes: Option<Vec<String>> = None;
+        for op in ops {
+            let Some(Some(a)) = op.cell_axes() else {
+                return None;
+            };
+            axes = Some(match axes {
+                None => a,
+                Some(b) => b.into_iter().filter(|x| a.contains(x)).collect(),
+            });
+        }
+        let mut best: Option<(usize, String, Vec<usize>)> = None;
+        for axis in axes? {
+            let Some(cell) = ops
+                .iter()
+                .map(|op| op.cells_over(dofs, std::slice::from_ref(&axis)))
+                .reduce(|a, b| if a == b { a } else { None })
+                .flatten()
+            else {
+                continue;
+            };
+            let n = cell.iter().max().map_or(0, |&c| c + 1);
+            if best.as_ref().is_none_or(|b| n > b.0) {
+                best = Some((n, axis, cell));
+            }
+        }
+        let (n, axis, cell) = best?;
+        let mut cells: Vec<(i32, Vec<usize>, Vec<usize>)> = (0..n)
+            .map(|c| {
+                (
+                    i32::try_from(c + 1).unwrap_or(i32::MAX),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        for (i, (&c, &d)) in cell.iter().zip(dofs).enumerate() {
+            cells[c].1.push(i);
+            cells[c].2.push(d);
+        }
+        cells.retain(|c| !c.1.is_empty());
+        (cells.len() > 1).then(|| SolveTeam {
+            sets: Arc::from([axis]),
+            cells,
+        })
+    }
 }
 
 /// A `coupled` node with algebraic operators (spec/methods.md §14).
@@ -2625,6 +2783,7 @@ mod relax_cell_tests {
             dofs: &[0, 2],
             u: &[0.0, 2.0 + eps / 4.0, 0.0],
             t: 0.0,
+            team: None,
         };
         let mut x = r.state_f64(&[1.0 + eps / 4.0, 3.0 + eps / 4.0]);
         let mut g = [f64::NAN; 2];
