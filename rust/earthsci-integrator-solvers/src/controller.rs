@@ -270,9 +270,9 @@ impl Controller {
         out
     }
 
-    /// The new size after a step of size `h` was rejected by its error
-    /// estimate. Only KPP's rule keeps rejection history in `s`.
-    pub fn reject(&self, s: &mut ControllerState, ev: &Evaluation, h: f64) -> f64 {
+    /// The new size for a rejection, without advancing the controller history.
+    /// A singular iteration matrix uses this with a synthetic error of 2 (§8.5).
+    pub fn rejection_size(&self, s: &ControllerState, ev: &Evaluation, h: f64) -> f64 {
         match self.kind {
             ControllerKind::PI => h / (1.0 / self.qmin).min(ev.q11 / self.gamma),
             ControllerKind::I => h / ev.q,
@@ -281,16 +281,24 @@ impl Controller {
                 // rosenbrock.f90:650-656: Hnew = H*Fac, or H*FacRej from the
                 // third rejection in a row on.
                 let k = self.kpp.expect("KPP controller has KPP constants");
-                let hn = if s.reject_more {
+                if s.reject_more {
                     h * k.fac_rej
                 } else {
                     h * ev.q
-                };
-                s.reject_more = s.reject_last;
-                s.reject_last = true;
-                hn
+                }
             }
         }
+    }
+
+    /// The new size after a step of size `h` was rejected by its error
+    /// estimate. Only KPP's rule keeps rejection history in `s`.
+    pub fn reject(&self, s: &mut ControllerState, ev: &Evaluation, h: f64) -> f64 {
+        let hn = self.rejection_size(s, ev, h);
+        if self.kind == ControllerKind::KPP {
+            s.reject_more = s.reject_last;
+            s.reject_last = true;
+        }
+        hn
     }
 }
 

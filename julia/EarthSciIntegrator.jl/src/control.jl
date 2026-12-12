@@ -252,14 +252,11 @@ function controller_accept!(cs::ControllerState, kind::ControllerKind, cc::Contr
     end
 end
 
-"""On an error-test rejection: the next attempt's size (§8.2–§8.4, §8.7)."""
-function controller_reject(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h, tab::Tableau)
+"""The next size after a rejection, without advancing the controller history (§8.5)."""
+function controller_rejection_size(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h, tab::Tableau)
     if kind == KPP_CONTROLLER
         # rosenbrock.f90:650-656: H·Fac, or H·FacRej from the third rejection in a row on.
-        hn = cs.reject_more ? h * tab.kpp[3] : h * cs.dt_factor
-        cs.reject_more = cs.reject_last
-        cs.reject_last = true
-        return hn
+        return cs.reject_more ? h * tab.kpp[3] : h * cs.dt_factor
     elseif kind == PI_CONTROLLER
         return h / min(inv(cc.qmin), cs.q11 / cc.gamma)
     elseif kind == I_CONTROLLER
@@ -267,6 +264,16 @@ function controller_reject(cs::ControllerState, kind::ControllerKind, cc::Contro
     else
         return h * cs.dt_factor
     end
+end
+
+"""On an error-test rejection: the next attempt's size (§8.2–§8.4, §8.7)."""
+function controller_reject(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h, tab::Tableau)
+    hn = controller_rejection_size(cs, kind, cc, h, tab)
+    if kind == KPP_CONTROLLER
+        cs.reject_more = cs.reject_last
+        cs.reject_last = true
+    end
+    return hn
 end
 
 """

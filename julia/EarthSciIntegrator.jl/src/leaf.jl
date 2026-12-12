@@ -265,13 +265,15 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         # Limits and return codes (spec/methods.md §12), checked before the attempt
         # in OrdinaryDiffEq's order (SciMLBase `check_error`). A step sized by
         # a located crossing's bracket is not held to dtmin (§16.6).
+        # KPP may start an invocation at exactly dtmin (§8.7).
         if isnan(h)
             rec.retcode = "DtNaN"
             break
         elseif iter > leaf.maxiters
             rec.retcode = "MaxIters"
             break
-        elseif adaptive && ev === nothing && dtmin > 0 && h <= dtmin && (!prev_accepted || t + h < ts)
+        elseif adaptive && ev === nothing && dtmin > 0 && h <= dtmin &&
+                !(kpp_rule && iter == 1 && h == dtmin) && (!prev_accepted || t + h < ts)
             rec.retcode = "DtLessThanMin"
             break
         elseif adaptive && !prev_accepted && h <= eps(abs(t))
@@ -357,7 +359,11 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
                 cs.accepted_any = true
                 hctrl = propose(hhat, tnew, dtmin, dtmax)
             else
-                hctrl = controller_reject(cs, leaf.controller, cc, h, tab)
+                hctrl = if res.singular
+                    controller_rejection_size(cs, leaf.controller, cc, h, tab)
+                else
+                    controller_reject(cs, leaf.controller, cc, h, tab)
+                end
                 rec.rejected += 1
                 prev_accepted = false
                 continue

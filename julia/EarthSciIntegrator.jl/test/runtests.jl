@@ -133,6 +133,27 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test 1.0e-6 < h < 1.0e-1
     end
 
+    @testset "KPP minimum step and singular retry" begin
+        control = Dict{String, Any}("controller" => "KPP", "dtmin" => 0.001)
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+            "schedule" => Dict("leaf" => "decay", "alg" => "KPP_Rodas3", "control" => control),
+            "step" => Dict("dt" => 1.0)
+        )
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [0.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test [first(r.steps) for r in run.tape.records if r isa LeafRecord] == [(0.0, 0.001), (1.0, 0.001)]
+
+        # With h = 1 and gamma = 1/2, the first iteration matrix is zero.
+        # At shorter steps the equilibrium u = 0 has zero estimated error.
+        delete!(control, "dtmin")
+        control["dt0"] = 1.0
+        cfg["step"]["dt"] = 2.0
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [-2.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test (run.accepted, run.rejected) == (2, 1)
+    end
+
     @testset "run configs refused with clear errors" begin
         base = Dict(
             "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
