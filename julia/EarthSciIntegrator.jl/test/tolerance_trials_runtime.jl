@@ -413,3 +413,86 @@ end
     two["schedule"]["sequence"][1]["subcycle"]["sequence"] = [lx, ly]
     @test _tt_order(two) == 1
 end
+
+# toy_regime_jump (spec/toy-problems.md §1.20, D215), as
+# rust/earthsci-integrator/tests/regime_jump.rs tests it: where `poor`
+# switches, the map after the leaf sets `z` to 0, and in the trial's held
+# regime with `z` at 0 the state moves back across the switch. A trial or
+# iterate whose midpoint is past the switch counts as crossed, and the event
+# trial's error is checked on the pre-switch side. Whatever the trial
+# sizes, each cell's switch is located once and the run reaches the exact
+# solution.
+_tj_model() = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_jump.esm"))
+_tj_config(max, reltol) = Dict(
+    "esm_integrator" => "0.1.0",
+    "model" => "model.esm",
+    "operators" => Dict(
+        "dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"])),
+        "expel" => Dict("map" => Dict("Box.z" => "Box.z_kept")),
+    ),
+    "step" => Dict("dt" => 4),
+    "schedule" => Dict(
+        "sequence" => Any[
+            Dict(
+                "id" => "trials",
+                "subcycle" => Dict(
+                    "sequence" => Any[
+                        Dict(
+                            "leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu",
+                            "control" => Dict("dt_scope" => "global")
+                        ),
+                        Dict("map" => "expel"),
+                    ]
+                ),
+                "group" => ["cell"],
+                "limits" => Any[Dict("max" => max)],
+                "resolution" => "none",
+                "tolerance" => Dict(
+                    "reltol" => reltol, "abstol" => 1.0e-8, "hold" => ["Box.poor"], "locate" => ["Box.poor"]
+                ),
+            ),
+        ]
+    ),
+)
+
+@testset "a located switch whose map jumps the state" begin
+    k, xc, T = [1.0e-3, 1.3e-3], 0.99, 20.0
+    ts = log(1 / xc) ./ k
+    exact = xc .* exp.(-k .* (T .- ts) ./ 2)
+    first = nothing
+    for max in (0.5, 0.45, 0.37, 0.3, 0.23, 0.17), reltol in (1.0e-3, 1.0e-4)
+        l0 = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(_tj_config(max, reltol), _tj_model())
+        located = TT.locate_stats()[1] - l0
+        x, z = _tt_values(run, pp, "Box.x"), _tt_values(run, pp, "Box.z")
+        # In the regime poor = 0 with z = 0, x grows.
+        @test all(abs.(x .- exact) .<= 1.0e-9)
+        @test z == [0.0, 0.0]
+        @test located == 2
+        # The outcome does not depend on the trial sizes beyond the
+        # truncation error.
+        first === nothing && (first = x)
+        @test all(abs.(x .- first) .<= 2.0e-9)
+    end
+end
+
+@testset "event error is controlled after a cancelling trial" begin
+    model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_event_error.esm"))
+    rc = Dict(
+        "esm_integrator" => "0.1.0",
+        "model" => "model.esm",
+        "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"]))),
+        "step" => Dict("dt" => 1),
+        "schedule" => Dict(
+            "subcycle" => Dict("leaf" => "dyn", "alg" => "ForwardEuler", "dt" => "step"),
+            "tolerance" => Dict(
+                "reltol" => 1.0e-7, "abstol" => 1.0e-7, "error_outputs" => true,
+                "hold" => ["Box.before"], "locate" => ["Box.before"]
+            ),
+        ),
+    )
+    run, pp, _ = _tt_run(rc, model)
+    # Both first-trial estimates are zero, and an unchecked event trial
+    # would leave z at 3/256 instead of 1/64.
+    @test abs(only(_tt_values(run, pp, "Box.z")) - 1 / 64) < 5.0e-4
+end
