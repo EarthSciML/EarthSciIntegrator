@@ -86,9 +86,8 @@ function _explicit_forcing_shape_conflict(decls, from, to)
 end
 
 """
-Resolve chained parameter maps before flattening. EarthSciAST 0.18 applies
-maps in written order, so a later edge can introduce a read of a parameter
-an earlier edge already removed. Keep the edge positions for provenance.
+Normalize chained parameter maps before flattening, preserving edge positions
+and explicitly declared data-source shapes.
 """
 function resolve_parameter_chains(file::EarthSciAST.EsmFile)
     entries = EarthSciAST.expand_coupling_imports(file)
@@ -135,6 +134,23 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
     late = Dict{String, String}()
     for (i, e) in enumerate(entries)
         _is_parameter_map(e) && haskey(direct, e.to) || continue
+        # EarthSciAST resolves mixed chains using the first binding.
+        if !isempty(mixed)
+            name = e.from
+            while !(name in mixed) && haskey(direct, name)
+                name = last(direct[name])
+            end
+            name in mixed && continue
+        end
+        if haskey(resolved, e.from) && _explicit_forcing_shape_conflict(decls, resolved[e.from], e.to)
+            # A unit-scale named replacement substitutes the same value
+            # without transferring the downstream target's shape.
+            normalized === entries && (normalized = copy(entries))
+            normalized[i] = EarthSciAST.CouplingVariableMap(
+                e.from, e.to, "additive"; factor = 1.0, description = e.description, lifting = e.lifting
+            )
+            continue
+        end
         from = e.from
         # Only bypass a name that an earlier edge removed and that no later
         # named map will rewrite. All other maps keep their written order.
@@ -144,18 +160,9 @@ function resolve_parameter_chains(file::EarthSciAST.EsmFile)
             from = source
         end
         from == e.from && continue
-        # A different named transform can change the value along this path.
-        # Leave that path to EarthSciAST's written-order substitution.
-        if !isempty(mixed)
-            name = e.from
-            while !(name in mixed) && haskey(direct, name)
-                name = last(direct[name])
-            end
-            name in mixed && continue
-        end
         nonpointwise = e.lifting !== nothing && e.lifting != "pointwise"
-        if nonpointwise || _explicit_forcing_shape_conflict(decls, from, e.to)
-            # Keep the authored source for this map's lift mask and shape checks.
+        if nonpointwise
+            # Keep the authored source for this map's lift mask.
             # A unit-scale conversion fixes the dangling reference without
             # re-promoting the already removed parameter or checking units.
             late[e.from] = resolved[e.from]

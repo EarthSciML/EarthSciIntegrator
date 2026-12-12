@@ -2099,7 +2099,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // D209: inside a step-doubling trial, the entries its
             // subcycle's hold names keep the trial's first values.
             let current = match TrialHoldScope::take(id, &h.names, || h.sample(u, p, t)) {
-                Ok(values) => Some(values.into()),
+                Ok(values) => Some(values),
                 Err(e) => {
                     self.record("held-values", e);
                     None
@@ -5360,7 +5360,7 @@ mod tests {
 mod xla_lowering {
     use super::*;
     use crate::xla_step::{HeldLowering, LagLowering, MapLowering, OpLowering, SampleLowering};
-    use earthsci_ast::simulate_array::tape::xla_emit::StateBinding;
+    use earthsci_ast::simulate_array::tape::xla_emit::{ForcingBlock, StateBinding};
 
     /// Each held observed's offset in the operator's held-values vector,
     /// which concatenates them in their order, and the vector's length.
@@ -5412,9 +5412,12 @@ mod xla_lowering {
                 return Err("array parameters fed from p".into());
             }
             let prog = self.prog.program();
-            let frag = prog
-                .xla_fragment()
-                .ok_or("its document was not built by the xla compiler (DataOptions::compiler)")?;
+            if prog.compiler() != earthsci_ast::Compiler::Xla {
+                return Err(
+                    "its document was not built by the xla compiler (DataOptions::compiler)".into(),
+                );
+            }
+            let frag = prog.xla_fragment().map_err(|e| e.to_string())?;
             let (held, binding_kind) = match &self.held {
                 Some((h, b)) => (Some(&**h), Some(b)),
                 None => (None, None),
@@ -5433,7 +5436,12 @@ mod xla_lowering {
                 let arrays = matches!(binding_kind, Some(HeldBinding::Array(_)));
                 let slots = prog.forcing_slots();
                 let mut constant: Option<ForcingSet> = None;
-                for (f, off) in frag.forcing_layout() {
+                for ForcingBlock {
+                    name: f,
+                    offset: off,
+                    ..
+                } in frag.forcing_layout()
+                {
                     let k = slots.iter().position(|s| s.name == f).ok_or_else(|| {
                         format!("its document loads forcing ({f}) that no slot serves")
                     })?;

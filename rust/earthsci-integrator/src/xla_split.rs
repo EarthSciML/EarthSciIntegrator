@@ -836,7 +836,7 @@ fn fast_kind(
     let (jac, points) = po
         .jac_lowering()
         .map_err(|e| refuse(format!("{w}: its Jacobian: {e}")))?;
-    let jac_len = jac.fragment().n_states();
+    let jac_len = jac.fragment().du_len();
     let ne = red.entries().len();
     let mut layers: Vec<Vec<i32>> = Vec::new();
     let dofs: &[usize] = &f.dofs;

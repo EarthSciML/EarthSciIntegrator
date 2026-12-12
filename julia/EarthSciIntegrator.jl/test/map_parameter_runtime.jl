@@ -119,7 +119,7 @@ end
         end
     end
 
-    @testset "named substitutions retain their written order" begin
+    @testset "mixed named substitutions use the first parameter binding" begin
         doc = JSON.parsefile(fixture)
         init = doc["models"]["Init"]
         empty!(init["equations"])
@@ -127,20 +127,20 @@ end
         doc["models"]["Scale"] = Dict("variables" => Dict("q" => Dict("type" => "parameter", "default" => 3.0)), "equations" => [])
         upstream, downstream = doc["coupling"]
         doc["coupling"] = [downstream, edge("Scale.q", "Init.a", "additive"; factor = 3.0), upstream]
-        @test reads(leaf_rhs(doc), "Init.a")
-
-        doc["coupling"] = [upstream, downstream, edge("Scale.q", "Host.p", "additive"; factor = 3.0)]
         rhs = leaf_rhs(doc)
         @test rhs isa EarthSciAST.OpExpr && rhs.op == "*"
         @test rhs.args[1] == EarthSciAST.NumExpr(3.0)
         @test reads(rhs.args[2], "Scale.q")
+
+        doc["coupling"] = [upstream, downstream, edge("Scale.q", "Host.p", "additive"; factor = 3.0)]
+        @test reads(leaf_rhs(doc), "Init.a")
 
         doc["models"]["Relay"] = Dict("variables" => Dict("p" => Dict("type" => "parameter", "default" => 1.0)), "equations" => [])
         doc["coupling"] = [
             edge("Init.a", "Relay.p"), edge("Relay.p", "Host.p"),
             edge("Scale.q", "Relay.p", "additive"; factor = 3.0), downstream,
         ]
-        @test reads(leaf_rhs(doc), "Host.p")
+        @test reads(leaf_rhs(doc), "Init.a")
     end
 
     @testset "constant species can pass through a map chain" begin

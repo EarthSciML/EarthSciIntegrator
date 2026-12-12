@@ -4218,59 +4218,59 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let every_last = &self.every_last;
         let initial_defaults = self.initial_defaults;
         let u0: &[T] = u;
-        let work = || loop {
-            let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
-            // Work is ordered by cost, so a later slot can still name an
-            // earlier group. Skip only the groups after the first failure.
-            if first_failed.load(Ordering::Relaxed) < g {
-                continue;
+        let work = || {
+            while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Work is ordered by cost, so a later slot can still name an
+                // earlier group. Skip only the groups after the first failure.
+                if first_failed.load(Ordering::Relaxed) < g {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let mut uu = u0.to_vec();
+                let mut pp = persist.to_vec();
+                let mut ex = Exec {
+                    sched,
+                    initial_defaults,
+                    p: p.clone(),
+                    macro_index,
+                    macro_dt,
+                    persist: &mut pp,
+                    replay: None,
+                    tape_out: Vec::new(),
+                    adj: None,
+                    stops: Vec::new(),
+                    no_reuse: Vec::new(),
+                    stop_states: Vec::new(),
+                    sample: None,
+                    rhs_calls: 0,
+                    integral: 0.0,
+                    occ: HashMap::new(),
+                    tight_newton,
+                    every_last: every_last.clone(),
+                    t_start,
+                    min_map_time,
+                    stop: Some((&first_failed, g)),
+                };
+                let n = ex.run_group(
+                    &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
+                );
+                if n.is_err() {
+                    first_failed.fetch_min(g, Ordering::Relaxed);
+                }
+                let (tape, occ, rhs_calls, integral) =
+                    (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
+                *slots[g].lock().expect("group slot") = Some(Done {
+                    n,
+                    u: uu,
+                    persist: pp,
+                    tape,
+                    occ,
+                    rhs_calls,
+                    integral,
+                });
             }
-            let started = std::time::Instant::now();
-            let mut uu = u0.to_vec();
-            let mut pp = persist.to_vec();
-            let mut ex = Exec {
-                sched,
-                initial_defaults,
-                p: p.clone(),
-                macro_index,
-                macro_dt,
-                persist: &mut pp,
-                replay: None,
-                tape_out: Vec::new(),
-                adj: None,
-                stops: Vec::new(),
-                no_reuse: Vec::new(),
-                stop_states: Vec::new(),
-                sample: None,
-                rhs_calls: 0,
-                integral: 0.0,
-                occ: HashMap::new(),
-                tight_newton,
-                every_last: every_last.clone(),
-                t_start,
-                min_map_time,
-                stop: Some((&first_failed, g)),
-            };
-            let n = ex.run_group(
-                &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
-            );
-            if n.is_err() {
-                first_failed.fetch_min(g, Ordering::Relaxed);
-            }
-            let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
-            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
-            *slots[g].lock().expect("group slot") = Some(Done {
-                n,
-                u: uu,
-                persist: pp,
-                tape,
-                occ,
-                rhs_calls,
-                integral,
-            });
         };
         // A panic in any group is re-raised here, after every thread ends.
         std::thread::scope(|s| {

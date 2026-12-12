@@ -1156,14 +1156,15 @@ fn plan_read(
                     continue;
                 };
                 let len: usize = ext.iter().product();
-                for d in *first..*first + len {
+                for (offset, name) in numbers.names[*first..*first + len].iter().enumerate() {
+                    let d = *first + offset;
                     let v = jb.get(&(d, d)).copied().unwrap_or(0.0);
                     if v > 0.0 {
                         let i = written.iter().position(|w| w == z).unwrap_or(0);
                         return Err(refuse(
                             codes::SOLVE_BOUNDS_SIGN,
                             crate::error::ptr(&n.key_ptr("unknowns"), i),
-                            format!("the residual paired with {} has the positive diagonal derivative {v} at t = {}; the residual of lhs ~ rhs is rhs - lhs, the pseudo-time rate of its unknown (spec/run-config.md §4.10)", numbers.names[d], s.t),
+                            format!("the residual paired with {name} has the positive diagonal derivative {v} at t = {}; the residual of lhs ~ rhs is rhs - lhs, the pseudo-time rate of its unknown (spec/run-config.md §4.10)", s.t),
                         ));
                     }
                 }

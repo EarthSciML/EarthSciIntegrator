@@ -129,9 +129,9 @@ function Tableau(d::AbstractDict)
         let k = _get(d, "kpp")
             k === nothing ? nothing :
                 (
-                Float64(k["controller"]["fac_min"]), Float64(k["controller"]["fac_max"]),
-                Float64(k["controller"]["fac_rej"]), Float64(k["controller"]["fac_safe"]), Float64(k["elo"]),
-            )
+                    Float64(k["controller"]["fac_min"]), Float64(k["controller"]["fac_max"]),
+                    Float64(k["controller"]["fac_rej"]), Float64(k["controller"]["fac_safe"]), Float64(k["elo"]),
+                )
         end
     )
 end

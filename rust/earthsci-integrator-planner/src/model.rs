@@ -572,8 +572,8 @@ fn parameter_map(entry: &CouplingEntry) -> Option<(&str, &str, Option<&str>)> {
     }
 }
 
-/// Resolve chained parameter maps while keeping authored substitution order,
-/// edge positions, and the shape and lift policy of non-pointwise edges.
+/// Normalize chained parameter maps without changing edge positions or
+/// treating an indirect use as a new declaration of a data source's shape.
 pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
     let Some(authored) = &file.coupling else {
         return Ok(Cow::Borrowed(file));
@@ -591,16 +591,13 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
     let mut direct = BTreeMap::new();
     let mut last_named = BTreeMap::new();
     let mut mixed_targets = BTreeSet::new();
-    let mut named_sources = BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         if let CouplingEntry::VariableMap {
-            from,
             to,
             transform: VariableMapTransform::Named(kind),
             ..
         } = entry
         {
-            named_sources.insert(from.as_str());
             last_named.insert(to.as_str(), index);
             if kind != "param_to_var" {
                 mixed_targets.insert(to.as_str());
@@ -635,11 +632,32 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
     }
     let mut changes = Vec::new();
     let mut late = BTreeMap::new();
+    let mut keep_data_shape = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let Some((from, to, lifting)) = parameter_map(entry) else {
             continue;
         };
         if !direct.contains_key(to) {
+            continue;
+        }
+        // A name-only rewrite cannot carry the transformations of a mixed
+        // chain. Leave those couplings to EarthSciAST.
+        if !mixed_targets.is_empty()
+            && std::iter::successors(Some(from), |name| {
+                direct.get(name).map(|&(_, upstream)| upstream)
+            })
+            .any(|name| mixed_targets.contains(name))
+        {
+            continue;
+        }
+        if resolved
+            .get(from)
+            .is_some_and(|source| conflicts_with_data_shape(file, source, to))
+        {
+            // EarthSciAST 0.20 follows the alias before checking the target
+            // shape. A unit-scale named replacement makes the same
+            // substitution without transferring the target's shape.
+            keep_data_shape.push(index);
             continue;
         }
         // A remaining named substitution will replace a reference introduced
@@ -655,42 +673,15 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
         if source == from {
             continue;
         }
-        // A name-only rewrite cannot carry the ordered transformations of a
-        // mixed chain. Leave those couplings to EarthSciAST's own substitution.
-        if !mixed_targets.is_empty()
-            && std::iter::successors(Some(from), |name| {
-                direct.get(name).map(|&(_, upstream)| upstream)
-            })
-            .any(|name| mixed_targets.contains(name))
-        {
-            continue;
-        }
-        if lifting.is_some_and(|kind| kind != "pointwise")
-            || conflicts_with_data_shape(file, source, to)
-        {
-            // Keep the authored source for the component's lift mask and
-            // the authored target for data shape inference. A final unit-scale
-            // substitution reaches leftover reads after the original map has
-            // already removed this parameter, so it does not inherit a shape.
+        if lifting.is_some_and(|kind| kind != "pointwise") {
+            // Keep the authored source for the component's lift mask.
             late.entry(from.to_owned())
                 .or_insert_with(|| resolved[from].to_owned());
         } else {
             changes.push((index, source.to_owned()));
         }
     }
-    // EarthSciAST 0.19 resolves unscaled aliases ahead of the coupling pass.
-    // An explicit unit factor keeps the already-normalized maps in written
-    // order, so an intermediate data source is not substituted into a shape
-    // check and an earlier named transform does not see a later alias.
-    let ordered_bindings: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let (_, to, _) = parameter_map(entry)?;
-            (direct.contains_key(to) && named_sources.contains(to)).then_some(index)
-        })
-        .collect();
-    if changes.is_empty() && late.is_empty() && ordered_bindings.is_empty() {
+    if changes.is_empty() && late.is_empty() && keep_data_shape.is_empty() {
         return Ok(Cow::Borrowed(file));
     }
     let mut entries = expanded.unwrap_or_else(|| authored.clone());
@@ -699,8 +690,12 @@ pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
             *from = source;
         }
     }
-    for index in ordered_bindings {
-        if let CouplingEntry::VariableMap { factor, .. } = &mut entries[index] {
+    for index in keep_data_shape {
+        if let CouplingEntry::VariableMap {
+            transform, factor, ..
+        } = &mut entries[index]
+        {
+            *transform = VariableMapTransform::Named("additive".into());
             *factor = Some(1.0);
         }
     }
@@ -1370,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_the_order_of_named_substitutions() {
+    fn resolves_mixed_named_substitutions_to_the_first_parameter_binding() {
         let scaled = json!({
             "type": "variable_map", "from": "Extra.r", "to": "Source.q",
             "transform": "additive", "factor": 3.0
@@ -1385,17 +1380,18 @@ mod tests {
             "equations": []
         });
         let flat = flatten_chain(&model);
-        assert_eq!(tendency(&flat, "Host.y"), json!("Source.q"));
-        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
+        for state in ["Host.y", "Leaf.y"] {
+            assert_eq!(
+                tendency(&flat, state),
+                json!({"op": "*", "args": [3, "Extra.r"]})
+            );
+        }
 
         let mut last = scaled;
         last["to"] = json!("Host.p");
         model["coupling"] = json!([map("Source.q", "Host.p"), map("Host.p", "Leaf.p"), last]);
         let flat = flatten_chain(&model);
-        assert_eq!(
-            tendency(&flat, "Leaf.y"),
-            json!({"op": "*", "args": [3, "Extra.r"]})
-        );
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
 
         model["models"]["Middle"] = model["models"]["Host"].clone();
         model["coupling"] = json!([
@@ -1408,7 +1404,7 @@ mod tests {
             map("Host.p", "Leaf.p")
         ]);
         let flat = flatten_chain(&model);
-        assert_eq!(tendency(&flat, "Leaf.y"), json!("Host.p"));
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
     }
 
     #[test]

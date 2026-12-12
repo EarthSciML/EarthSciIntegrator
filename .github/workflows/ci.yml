@@ -29,7 +29,7 @@ jobs:
       # earthsci-ast is EarthSciAST's Python binding, pinned to the release the
       # fixtures are written against (spec/plan.md §0.2): tier 0 loads,
       # validates and flattens every .esm under tests/conformance with it.
-      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.19.0"
+      - run: pip install "jsonschema>=4.18" "earthsci-ast==0.20.1"
       - run: python tests/conformance/validate_schemas.py --require-esm
       - name: M1, M2 and M3 cases are up to date with their generators
         run: |
@@ -166,9 +166,9 @@ jobs:
 
   # The whole-step XLA backend (feature `xla`, D202): the `xla` crate links
   # a prebuilt `xla_extension` release, fetched here and checked against its
-  # SHA-256 (the release and checksum EarthSciAST's scripts/fetch-xla-
-  # extension.sh pins), and its build script runs bindgen, which needs
-  # libclang. The tests run twice: with XLA:CPU kept off FMA3, where the
+  # SHA-256. Match the extension version supported by the locked `xla`
+  # crate. Its build script runs bindgen, which needs libclang.
+  # The tests run twice: with XLA:CPU kept off FMA3, where the
   # lowered run must equal the host's bit for bit (tests/xla_step_m1.rs,
   # `strict`), and as the runner's CPU allows, within their tolerance.
   rust-xla:
@@ -176,8 +176,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      XLA_EXTENSION_VERSION: '0.10.0'
-      XLA_EXTENSION_SHA256: d5a1f138af13795c48c245561dcb76e1007afe5237baad5c828a704de619fc1d
+      XLA_EXTENSION_VERSION: '0.11.0'
+      XLA_EXTENSION_SHA256: f58a65af94e7058a82af7783b657dd4c0b29dc710cb5b8e8e6a0c1dc8f5d3f39
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:

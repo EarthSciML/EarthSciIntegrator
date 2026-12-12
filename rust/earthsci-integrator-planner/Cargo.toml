@@ -21,8 +21,8 @@ repository.workspace = true
 # `neg`/`pow`, canonical unit spelling).
 # 0.15.0: load, flatten and the native build keep operator references, and
 # the merged registry carries their definitions (planner stage C, §4 step 5).
-earthsci-ast = { version = "0.19.0", default-features = false, features = ["solve"] }
-earthsci-astdiff = "0.9.1"
+earthsci-ast = { version = "0.20.0", default-features = false, features = ["solve"] }
+earthsci-astdiff = "0.9.2"
 earthsci-integrator-solvers.workspace = true
 indexmap = "2"
 ndarray = "0.17"

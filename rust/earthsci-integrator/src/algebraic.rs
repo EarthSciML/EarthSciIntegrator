@@ -1610,15 +1610,15 @@ fn rel_met(o: &[f64], prev: &[f64], tol: f64, norm: Option<(usize, usize)>) -> b
     n2(&d) <= tol * n2(&a)
 }
 
+/// The least contraction of `‖R‖∞` per iteration for which `newton.chord`
+/// keeps its Jacobian (D220).
+const CHORD_RATE: f64 = 0.5;
+
 /// One attempt from `z0` with under-relaxation `omega` (§15.2–§15.5). With
 /// `converged.rel_change` it converges when every criterion given is met;
 /// the change is measured from the previous iterate, so the starting
 /// iterate cannot meet it.
 #[allow(clippy::too_many_arguments)]
-/// The least contraction of `‖R‖∞` per iteration for which `newton.chord`
-/// keeps its Jacobian (D220).
-const CHORD_RATE: f64 = 0.5;
-
 fn attempt<T: Scalar>(
     r: &Residual<'_, T>,
     fz: Option<&dyn FrozenEval>,
@@ -1907,9 +1907,10 @@ fn attempt<T: Scalar>(
                 }
                 // Changing the held rows changes the free-row submatrix,
                 // which can be singular with the cached Jacobian.
+                let contracted = n <= CHORD_RATE * n_prev;
                 fresh = chord
                     && (alpha.iter().any(|&x| x != 1.0)
-                        || !(n <= CHORD_RATE * n_prev)
+                        || !contracted
                         || held
                             .iter()
                             .enumerate()

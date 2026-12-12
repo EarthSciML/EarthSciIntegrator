@@ -396,28 +396,28 @@ fn relax_last_pass() {
     assert_eq!(
         refused("Salt.K", "Salt.L", false),
         (
-            "name_wrong_kind".into(),
+            "name_wrong_kind",
             "/schedule/method/relax/last_pass/Salt.K".into()
         )
     );
     assert_eq!(
         refused("Salt.E", "Salt.L", false),
         (
-            "name_wrong_kind".into(),
+            "name_wrong_kind",
             "/schedule/method/relax/last_pass/Salt.E".into()
         )
     );
     assert_eq!(
         refused("Salt.W", "Salt.T", false),
         (
-            "name_wrong_kind".into(),
+            "name_wrong_kind",
             "/schedule/method/relax/last_pass/Salt.W".into()
         )
     );
     assert_eq!(
         refused("Salt.W", "Salt.one", true),
         (
-            "solve_relax_invalid".into(),
+            "solve_relax_invalid",
             "/schedule/method/relax/last_pass/Salt.W".into()
         )
     );

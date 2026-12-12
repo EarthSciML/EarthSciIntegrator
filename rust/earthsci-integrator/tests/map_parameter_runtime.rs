@@ -38,9 +38,9 @@ fn lagged_parameter_follows_the_map() {
     // a = 0.5, c = 2, k_prev(0) = 1, Δ = 0.25 over [0, 2].
     let (a, c, h) = (0.5, 2.0, 0.25);
     let (mut u, mut k) = (1.0f64, 1.0f64);
-    for i in 0..8 {
+    for (i, checkpoint) in run.checkpoints[..8].iter().enumerate() {
         // Each checkpoint holds the parameters its macro step runs with.
-        assert_eq!(run.checkpoints[i].p[ik], k, "checkpoint {i}");
+        assert_eq!(checkpoint.p[ik], k, "checkpoint {i}");
         u += h * (a - k * u);
         k = c * u;
     }
