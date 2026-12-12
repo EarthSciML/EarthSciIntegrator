@@ -3199,6 +3199,9 @@ pub enum AdjRecord<T> {
 /// Executes the schedule over one macro step.
 struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
+    /// The revised initial state used as the default for algebraic solves
+    /// in a resident run.
+    initial_defaults: Option<&'a [T]>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
     p: std::borrow::Cow<'a, [f64]>,
@@ -3935,6 +3938,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let (tight_newton, t_start, min_map_time) =
             (self.tight_newton, self.t_start, self.min_map_time);
         let every_last = &self.every_last;
+        let initial_defaults = self.initial_defaults;
         let u0: &[T] = u;
         let work = || loop {
             let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
@@ -3950,6 +3954,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let mut pp = persist.to_vec();
             let mut ex = Exec {
                 sched,
+                initial_defaults,
                 p: p.clone(),
                 macro_index,
                 macro_dt,
@@ -4026,6 +4031,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         Ok(counts)
     }
 
+    fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
+        match self.initial_defaults {
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            None => Cow::Borrowed(plan),
+        }
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -4065,8 +4077,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         t: t0,
                         team: None,
                     };
+                    let initial = self.solve_initial(&d.info.dofs, &d.initial);
                     let o = run_solve(
-                        &r, &d.info, params, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, params, &d.pnames, &d.init, &warm, &initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -4370,10 +4383,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     None => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-                        let warm: Vec<f64> = if s.warm_initial {
-                            s.initial.clone()
+                        let initial = self.solve_initial(&s.info.dofs, &s.initial);
+                        let warm = if s.warm_initial {
+                            Cow::Borrowed(initial.as_ref())
                         } else {
-                            s.info.dofs.iter().map(|&j| uf[j]).collect()
+                            Cow::Owned(s.info.dofs.iter().map(|&j| uf[j]).collect::<Vec<_>>())
                         };
                         // D217: on the run's threads, outside any cell
                         // scope of a subcycle's group.
@@ -4394,7 +4408,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             team,
                         };
                         let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -5445,6 +5459,31 @@ impl<T: Scalar> RunSpec<T> {
             false,
             self.history || self.functional.is_some(),
             None,
+            false,
+        )
+    }
+
+    /// Runs with revised model defaults, without rebuilding the schedule
+    /// (D218). The supplied initial state also supplies the initial
+    /// guesses for algebraic solves and for warm-start recovery.
+    pub fn forward_with_initial_defaults(
+        &self,
+        u0: &[T],
+        p: &[f64],
+    ) -> Result<ForwardRun<T>, Error> {
+        if u0.len() != self.problem.n {
+            return Err(Error::Config(
+                "initial state does not match the plan's state layout".into(),
+            ));
+        }
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+            None,
+            true,
         )
     }
 
@@ -5479,6 +5518,7 @@ impl<T: Scalar> RunSpec<T> {
                 counts: [0; 3],
                 sinks: None,
             }),
+            false,
         )
     }
 
@@ -5573,7 +5613,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Runs forward and keeps the tape and checkpoints for later replay.
     pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false, true, None)
+        self.run(u0, p, None, false, true, None, false)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -5581,7 +5621,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false, true, None)
+        self.run(u0, p, Some(tape), false, true, None, false)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -5590,9 +5630,10 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true, true, None)
+        self.run(u0, p, Some(tape), true, true, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         u0: &[T],
@@ -5601,6 +5642,7 @@ impl<T: Scalar> RunSpec<T> {
         tight_newton: bool,
         history: bool,
         start: Option<Start<T>>,
+        use_initial_defaults: bool,
     ) -> Result<ForwardRun<T>, Error> {
         if self.backend == crate::xla_step::StepBackend::XlaStep {
             if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
@@ -5830,6 +5872,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
                 sample,
+                use_initial_defaults.then_some(u0),
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -5976,6 +6019,7 @@ impl<T: Scalar> RunSpec<T> {
             Some(every),
             None,
             None,
+            None,
         )
     }
 
@@ -5993,6 +6037,7 @@ impl<T: Scalar> RunSpec<T> {
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
+        initial_defaults: Option<&[T]>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
         let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
@@ -6004,6 +6049,7 @@ impl<T: Scalar> RunSpec<T> {
         let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
+            initial_defaults,
             p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
             macro_dt: delta,

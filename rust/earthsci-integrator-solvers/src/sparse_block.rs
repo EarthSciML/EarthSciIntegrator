@@ -5,7 +5,13 @@ use crate::linalg::{
 };
 use crate::reduction::BlockReduction;
 use crate::Scalar;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+// Bound the total dense allocation per matrix, including when many cells
+// contain independent blocks. Larger layouts use columns that store only
+// assembled entries and factorization fill.
+const DENSE_ENTRY_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Blocks {
@@ -45,20 +51,20 @@ impl<T> PreparedScatter<'_, T> {
     }
 }
 
-/// Sparse storage for independent blocks, assembled in each block's dense
-/// storage with a record of the stored entries, or in slots from a
-/// certified pattern shared by all lanes.
+/// Sparse storage for independent blocks, with dense storage for small
+/// layouts, sparse columns for large layouts, or slots from a certified
+/// pattern shared by all lanes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseBlockMatrix<T> {
     blocks: Blocks,
     /// Uniform and mixed blocks: where each block's dense, column-major
     /// storage starts (the layout's offsets); `None` for a reduction.
     layout: Option<Arc<CellBlockLayout>>,
-    /// Uniform and mixed blocks: the entries stored, by storage offset. The
-    /// diagonal is stored from the start and an entry once added stays
-    /// stored, as a zero after `clear`; the factorization works on exactly
-    /// these entries.
+    /// For dense layouts, which entries are present. The diagonal is stored
+    /// from the start and an entry added once stays stored after `clear`.
     stored: Vec<bool>,
+    /// For large layouts, the stored rows and their offsets for each column.
+    columns: Option<Vec<HashMap<usize, usize>>>,
     pub(crate) data: Vec<T>,
     /// Off-pattern entries within a reduced block become negative zero after -J.
     implicit_zero: T,
@@ -84,6 +90,7 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             blocks: Blocks::Reduced(ncells, pattern),
             layout: None,
             stored: Vec::new(),
+            columns: None,
             data: vec![T::zero(); len],
             implicit_zero: T::zero(),
         }
@@ -91,6 +98,9 @@ impl<T: Scalar> SparseBlockMatrix<T> {
 
     fn new(blocks: Blocks, layout: Arc<CellBlockLayout>) -> Self {
         let len = layout.storage_len();
+        if len > DENSE_ENTRY_LIMIT {
+            return Self::with_sparse_columns(blocks, layout);
+        }
         let mut stored = vec![false; len];
         for d in 0..layout.n() {
             stored[layout.offset(d, d).expect("a DOF's diagonal")] = true;
@@ -99,7 +109,20 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             blocks,
             layout: Some(layout),
             stored,
+            columns: None,
             data: vec![T::zero(); len],
+            implicit_zero: T::zero(),
+        }
+    }
+
+    fn with_sparse_columns(blocks: Blocks, layout: Arc<CellBlockLayout>) -> Self {
+        let n = layout.n();
+        Self {
+            blocks,
+            layout: Some(layout),
+            stored: Vec::new(),
+            columns: Some((0..n).map(|i| HashMap::from([(i, i)])).collect()),
+            data: vec![T::zero(); n],
             implicit_zero: T::zero(),
         }
     }
@@ -199,12 +222,21 @@ impl<T: Scalar> SparseBlockMatrix<T> {
             same_block,
             "sparse Jacobian entry ({row}, {col}) crosses cell blocks"
         );
-        let layout = self.layout.as_ref().expect("block storage");
-        let k = layout.offset(row, col).expect("an entry within its block");
-        if !self.stored[k] {
-            self.stored[k] = true;
-            self.data[k] = T::zero();
-        }
+        let k = if let Some(columns) = &mut self.columns {
+            *columns[col].entry(row).or_insert_with(|| {
+                let slot = self.data.len();
+                self.data.push(T::zero());
+                slot
+            })
+        } else {
+            let layout = self.layout.as_ref().expect("block storage");
+            let k = layout.offset(row, col).expect("an entry within its block");
+            if !self.stored[k] {
+                self.stored[k] = true;
+                self.data[k] = T::zero();
+            }
+            k
+        };
         self.data[k] += value;
     }
 
@@ -256,6 +288,9 @@ impl<T: Scalar> SparseBlockMatrix<T> {
                 .entry_slot(row / ncells, col / ncells)
                 .map_or(zero, |slot| self.data[slot * ncells + row % ncells]);
         }
+        if let Some(columns) = &self.columns {
+            return columns[col].get(&row).map_or(T::zero(), |&k| self.data[k]);
+        }
         let layout = self.layout.as_ref().expect("block storage");
         match layout.offset(row, col) {
             Ok(k) if self.stored[k] => self.data[k],
@@ -290,6 +325,7 @@ impl<T: Scalar> SparseBlockMatrix<T> {
         }
         assert_eq!(self.blocks, jac.blocks);
         self.stored.clone_from(&jac.stored);
+        self.columns.clone_from(&jac.columns);
         self.data.resize(jac.data.len(), T::zero());
         for (a, &j) in self.data.iter_mut().zip(&jac.data) {
             *a = -j;
@@ -297,7 +333,11 @@ impl<T: Scalar> SparseBlockMatrix<T> {
         let layout = jac.layout.as_ref().expect("block storage");
         for d in 0..layout.n() {
             if !mass.is_some_and(|m| m[d]) {
-                let k = layout.offset(d, d).expect("a DOF's diagonal");
+                let k = if jac.columns.is_some() {
+                    d
+                } else {
+                    layout.offset(d, d).expect("a DOF's diagonal")
+                };
                 self.data[k] = sigma - jac.data[k];
             }
         }
@@ -344,6 +384,7 @@ impl<T: Scalar> SparseBlockLu<T> {
             if let Some(original) = &mut self.original {
                 original.data.clone_from(&matrix.data);
                 original.stored.clone_from(&matrix.stored);
+                original.columns.clone_from(&matrix.columns);
                 original.layout.clone_from(&matrix.layout);
                 original.blocks.clone_from(&matrix.blocks);
                 original.implicit_zero = matrix.implicit_zero;
@@ -368,13 +409,21 @@ impl<T: Scalar> SparseBlockLu<T> {
         self.rs.resize(n, T::from_f64(1.0));
         if equilibrate {
             let mut amax = vec![RowRange::default(); n];
-            for (blk, dofs) in layout.blocks().iter().enumerate() {
-                let (m, base) = (dofs.len(), layout.block_offset(blk));
-                for j in 0..m {
-                    for (i, &r) in dofs.iter().enumerate() {
-                        let k = base + j * m + i;
-                        if matrix.stored[k] {
-                            amax[r].add(matrix.data[k]);
+            if let Some(columns) = &matrix.columns {
+                for col in columns {
+                    for (&r, &k) in col {
+                        amax[r].add(matrix.data[k]);
+                    }
+                }
+            } else {
+                for (blk, dofs) in layout.blocks().iter().enumerate() {
+                    let (m, base) = (dofs.len(), layout.block_offset(blk));
+                    for j in 0..m {
+                        for (i, &r) in dofs.iter().enumerate() {
+                            let k = base + j * m + i;
+                            if matrix.stored[k] {
+                                amax[r].add(matrix.data[k]);
+                            }
                         }
                     }
                 }
@@ -389,6 +438,9 @@ impl<T: Scalar> SparseBlockLu<T> {
         self.diag.resize(n, T::zero());
         self.lower.resize_with(n, Vec::new);
         self.upper.resize_with(n, Vec::new);
+        if let Some(columns) = &matrix.columns {
+            return self.factor_sparse_columns(columns, &matrix.data, scaled);
+        }
         // Each block is eliminated in a dense workspace that records which
         // entries a sparse elimination would hold: the stored entries, then
         // the fill. Only those are pivot candidates and updated, in the same
@@ -479,6 +531,92 @@ impl<T: Scalar> SparseBlockLu<T> {
                 }
                 col.sort_unstable_by_key(|&(i, _)| i);
             }
+        }
+        true
+    }
+
+    /// Factor the assembled entries, adding storage only when fill occurs.
+    fn factor_sparse_columns(
+        &mut self,
+        entries: &[HashMap<usize, usize>],
+        data: &[T],
+        scaled: bool,
+    ) -> bool {
+        let mut columns: Vec<HashMap<usize, T>> = entries
+            .iter()
+            .map(|col| {
+                col.iter()
+                    .map(|(&r, &i)| (r, data[i] * self.rs[r]))
+                    .collect()
+            })
+            .collect();
+        let mut row_columns = vec![Vec::new(); entries.len()];
+        for (j, col) in columns.iter().enumerate() {
+            for &i in col.keys() {
+                row_columns[i].push(j);
+            }
+        }
+        let mut position = self.perm.clone();
+        for k in 0..entries.len() {
+            // Remove the pivot row from all trailing columns, so only rows
+            // still eligible for pivoting remain in the next column.
+            let mut col = std::mem::take(&mut columns[k]);
+            let (mut pivot, mut best) = (self.perm[k], 0.0);
+            for (&i, &value) in &col {
+                let magnitude = value.to_f64().abs();
+                if !magnitude.is_finite() {
+                    return false;
+                }
+                if magnitude > best || (magnitude == best && position[i] < position[pivot]) {
+                    (pivot, best) = (i, magnitude);
+                }
+            }
+            if best == 0.0 {
+                return false;
+            }
+            let displaced = self.perm[k];
+            self.perm.swap(k, position[pivot]);
+            position.swap(pivot, displaced);
+            let diagonal = col.remove(&pivot).expect("nonzero pivot");
+            self.diag[k] = diagonal;
+            let inverse = T::from_f64(1.0) / diagonal;
+            let use_inverse = inverse.is_finite();
+
+            let upper = &mut self.upper[k];
+            upper.clear();
+            for &j in &row_columns[pivot] {
+                if j > k {
+                    upper.push((j, columns[j].remove(&pivot).expect("row entry")));
+                }
+            }
+            upper.sort_unstable_by_key(|&(j, _)| j);
+
+            let lower = &mut self.lower[k];
+            lower.clear();
+            for (i, value) in col {
+                let multiple = if use_inverse {
+                    value * inverse
+                } else {
+                    value / diagonal
+                };
+                if scaled && value != T::zero() && multiple == T::zero() {
+                    return false;
+                }
+                lower.push((i, multiple));
+                for &(j, entry) in upper.iter() {
+                    let a = columns[j].entry(i).or_insert_with(|| {
+                        row_columns[i].push(j);
+                        T::zero()
+                    });
+                    *a -= multiple * entry;
+                }
+            }
+        }
+        for col in &mut self.lower {
+            for (i, _) in col.iter_mut() {
+                *i = position[*i];
+            }
+            col.sort_unstable_by_key(|&(i, _)| i);
         }
         true
     }
@@ -728,79 +866,27 @@ mod tests {
         assert_eq!(identity, b);
     }
 
-    /// The elimination over the whole leaf with hashed columns that the
-    /// blocked one reproduces: its pivots and factors, given the stored
-    /// entries `(row, col, value)` (row scales already applied).
-    #[allow(clippy::type_complexity)]
-    fn hashed_elimination(
-        n: usize,
-        entries: &[(usize, usize, f64)],
-    ) -> Option<(
-        Vec<usize>,
-        Vec<f64>,
-        Vec<Vec<(usize, f64)>>,
-        Vec<Vec<(usize, f64)>>,
-    )> {
-        use std::collections::HashMap;
-        let mut columns: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
-        for &(r, c, v) in entries {
-            *columns[c].entry(r).or_insert(0.0) += v;
+    #[test]
+    fn large_sparse_block_does_not_allocate_dense_storage() {
+        let n = 10_000;
+        let mut matrix = SparseBlockMatrix::<f64>::uniform(1, n);
+        for i in 0..n - 1 {
+            matrix.add(i + 1, i, -2.0);
         }
-        let mut row_columns = vec![Vec::new(); n];
-        for (j, col) in columns.iter().enumerate() {
-            for &i in col.keys() {
-                row_columns[i].push(j);
-            }
-        }
-        let mut perm: Vec<usize> = (0..n).collect();
-        let mut position = perm.clone();
-        let (mut diag, mut lower, mut upper) =
-            (vec![0.0; n], vec![Vec::new(); n], vec![Vec::new(); n]);
-        for k in 0..n {
-            let mut col = std::mem::take(&mut columns[k]);
-            let (mut pivot, mut best) = (perm[k], 0.0);
-            for (&i, &value) in &col {
-                let magnitude = f64::abs(value);
-                if magnitude > best || (magnitude == best && position[i] < position[pivot]) {
-                    (pivot, best) = (i, magnitude);
-                }
-            }
-            if best == 0.0 {
-                return None;
-            }
-            let displaced = perm[k];
-            perm.swap(k, position[pivot]);
-            position.swap(pivot, displaced);
-            let diagonal = col.remove(&pivot).unwrap();
-            diag[k] = diagonal;
-            let inverse = 1.0 / diagonal;
-            let mut up: Vec<(usize, f64)> = Vec::new();
-            for &j in &row_columns[pivot] {
-                if j > k {
-                    up.push((j, columns[j].remove(&pivot).unwrap()));
-                }
-            }
-            up.sort_unstable_by_key(|&(j, _)| j);
-            for (i, value) in col {
-                let multiple = value * inverse;
-                lower[k].push((i, multiple));
-                for &(j, entry) in &up {
-                    let a = columns[j].entry(i).or_insert_with(|| {
-                        row_columns[i].push(j);
-                        0.0
-                    });
-                    *a -= multiple * entry;
-                }
-            }
-            upper[k] = up;
-        }
-        for col in &mut lower {
-            for (i, _) in col.iter_mut() {
-                *i = position[*i];
-            }
-            col.sort_unstable_by_key(|&(i, _)| i);
-        }
-        Some((perm, diag, lower, upper))
+        let mut w = matrix.clone();
+        w.shift(&matrix, 2.0, None);
+        assert_eq!(w.data.len(), 2 * n - 1);
+        let mut lu = SparseBlockLu::new();
+        assert!(lu.factor(&w));
+        assert!(lu.work.is_empty());
+        let mut rhs = vec![4.0; n];
+        rhs[0] = 2.0;
+        lu.solve(&mut rhs);
+        assert!(rhs.iter().all(|&x| x == 1.0));
+        rhs.fill(4.0);
+        rhs[n - 1] = 2.0;
+        lu.solve_t(&mut rhs);
+        assert!(rhs.iter().all(|&x| x == 1.0));
     }
 
     #[test]
@@ -823,7 +909,8 @@ mod tests {
             blocks.retain(|b| !b.is_empty());
             let layout = Arc::new(CellBlockLayout::new(n, blocks.clone()).unwrap());
             let mut matrix = SparseBlockMatrix::<f64>::mixed(Arc::clone(&layout));
-            let mut entries: Vec<(usize, usize, f64)> = (0..n).map(|d| (d, d, 0.0)).collect();
+            let mut sparse =
+                SparseBlockMatrix::with_sparse_columns(Blocks::Mixed(Arc::clone(&layout)), layout);
             for b in &blocks {
                 for &r in b {
                     for &c in b {
@@ -836,27 +923,38 @@ mod tests {
                                 _ => (next() % 2001) as f64 / 7.0 - 140.0,
                             } * 10f64.powi((next() % 9) as i32 - 4);
                             matrix.add(r, c, v);
-                            entries.push((r, c, v));
+                            sparse.add(r, c, v);
                         }
                     }
                 }
             }
             let mut lu = SparseBlockLu::new();
-            // Without row scaling, as the reference has none.
-            let ok = lu.factor_impl(&matrix, false);
-            let reference = hashed_elimination(n, &entries);
-            assert_eq!(ok, reference.is_some(), "trial {trial}");
-            let Some((perm, diag, lower, upper)) = reference else {
+            let mut reference = SparseBlockLu::new();
+            let ok = lu.factor(&matrix);
+            assert_eq!(ok, reference.factor(&sparse), "trial {trial}");
+            if !ok {
                 continue;
-            };
+            }
             let bits = |v: &[(usize, f64)]| -> Vec<(usize, u64)> {
                 v.iter().map(|&(i, x)| (i, x.to_bits())).collect()
             };
-            assert_eq!(lu.perm, perm, "trial {trial}");
+            assert_eq!(lu.perm, reference.perm, "trial {trial}");
             for k in 0..n {
-                assert_eq!(lu.diag[k].to_bits(), diag[k].to_bits(), "trial {trial}");
-                assert_eq!(bits(&lu.lower[k]), bits(&lower[k]), "trial {trial}");
-                assert_eq!(bits(&lu.upper[k]), bits(&upper[k]), "trial {trial}");
+                assert_eq!(
+                    lu.diag[k].to_bits(),
+                    reference.diag[k].to_bits(),
+                    "trial {trial}"
+                );
+                assert_eq!(
+                    bits(&lu.lower[k]),
+                    bits(&reference.lower[k]),
+                    "trial {trial}"
+                );
+                assert_eq!(
+                    bits(&lu.upper[k]),
+                    bits(&reference.upper[k]),
+                    "trial {trial}"
+                );
             }
         }
     }
