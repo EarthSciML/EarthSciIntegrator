@@ -112,9 +112,13 @@ pub struct GroupRun {
     /// The group's 1-based indices on the group sets.
     pub cells: Arc<[i32]>,
     /// The error elements (spec/methods.md §18.3): the group's DOFs of the
-    /// states the child's leaves write, ascending, with their `abstol`.
+    /// states the child's leaves write, ascending, but those of the run's
+    /// pure outputs the plan names (D213), with their `abstol`.
     pub err: Vec<usize>,
     pub abstol: Vec<f64>,
+    /// The group's DOFs of the pure outputs left out of `err` (D213): not
+    /// in the norm, but a non-finite value there rejects the trial.
+    pub skipped: Vec<usize>,
     /// The leaves of `child`, whose persistent state a discarded substep
     /// restores.
     pub leaves: Vec<usize>,
@@ -138,8 +142,8 @@ pub struct GroupTolerance {
     /// The observeds `tolerance.hold` names, which every trial holds at
     /// their first values in it (D209).
     pub hold: Arc<[String]>,
-    /// The order `k` of the step-doubling controller: the lowest `order`
-    /// of the child's leaves' methods (D210).
+    /// The order `k` of the step-doubling controller (D210), as
+    /// `Schedule::child_order` gives it.
     pub order: u32,
     /// Its located regimes (`tolerance.locate`, D212), when it has some.
     pub locate: Option<GroupLocate>,
@@ -314,6 +318,17 @@ impl GroupLocate {
         }
         out
     }
+}
+
+/// The location tolerance of a trial from `a` to `b` (spec/methods.md
+/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
+/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
+/// but no finer than `4 eps(T)`, the resolution of the times there. A
+/// trial short next to its time is so located to a fraction of itself, not
+/// to a fixed multiple of the time's resolution.
+pub fn location_tol(a: f64, b: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -1216,7 +1231,7 @@ impl<T: Scalar> Schedule<T> {
             }
             None => (Vec::new(), vec![Vec::new()], vec![None]),
         };
-        let (reltol, abstol) = match tolerance {
+        let (reltol, abstol, uncontrolled) = match tolerance {
             Some(tol) => {
                 let num = |k: &str, d: f64| -> Result<f64, Error> {
                     match tol.get(k) {
@@ -1299,9 +1314,19 @@ impl<T: Scalar> Schedule<T> {
                         of,
                     })
                 };
-                (Some((reltol, hold, locate, reuse_jacobian)), abstol)
+                // D213: the states the plan leaves out of the error
+                // elements, the run's pure outputs.
+                let uncontrolled = names("uncontrolled")?;
+                for n in &uncontrolled {
+                    variable_dofs(pb, n)?;
+                }
+                (
+                    Some((reltol, hold, locate, reuse_jacobian)),
+                    abstol,
+                    uncontrolled,
+                )
             }
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), Vec::new()),
         };
         let mut groups = Vec::with_capacity(members.len());
         for (g, member) in members.into_iter().enumerate() {
@@ -1324,6 +1349,17 @@ impl<T: Scalar> Schedule<T> {
                 .collect();
             err.sort_unstable();
             err.dedup();
+            // D213: without the pure outputs, unless they are all of them.
+            let mut skipped = Vec::new();
+            if !uncontrolled.is_empty()
+                && err
+                    .iter()
+                    .any(|&j| !uncontrolled.contains(&pb.variables[j]))
+            {
+                (skipped, err) = err
+                    .into_iter()
+                    .partition(|&j| uncontrolled.contains(&pb.variables[j]));
+            }
             let abstol = if abstol.is_empty() {
                 Vec::new()
             } else {
@@ -1335,6 +1371,7 @@ impl<T: Scalar> Schedule<T> {
                 cells: Arc::from(cells[g].clone()),
                 err,
                 abstol,
+                skipped,
                 leaves,
                 writes,
                 cost: Arc::default(),
@@ -1350,8 +1387,6 @@ impl<T: Scalar> Schedule<T> {
             )?,
             None => 0,
         };
-        // D210: the controller's order is the lowest of the child's leaves'
-        // methods' (every group's child holds the same leaves).
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
         if let Some((.., true)) = &reltol {
@@ -1375,6 +1410,7 @@ impl<T: Scalar> Schedule<T> {
                 Option<GroupLocate>,
                 bool,
             )| {
+                let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
                 let located = locate.as_ref().map(|l| l.located.clone());
                 GroupTolerance {
@@ -1383,13 +1419,7 @@ impl<T: Scalar> Schedule<T> {
                     hold,
                     locate,
                     reuse_jacobian,
-                    order: groups[0]
-                        .leaves
-                        .iter()
-                        .map(|&k| self.leaves[k].method.order())
-                        .min()
-                        .unwrap_or(1)
-                        .max(1),
+                    order,
                 }
             },
         );
@@ -1401,6 +1431,34 @@ impl<T: Scalar> Schedule<T> {
             after,
             tolerance,
         })
+    }
+
+    /// The order of a grouped subcycle's child for its step-doubling
+    /// controller (spec/methods.md §18.3, D210): its leaf's method's order
+    /// when, after its `after` leading nodes, the child is one leaf that
+    /// freezes no operator (`frozen`, D151) and no observed (`freeze`, D189)
+    /// but the trial-held ones (`hold`); otherwise 1, since a substep split
+    /// among several nodes, or lagging its leaf's own coefficients, is first
+    /// order whatever the leaf's method is. `cfg` is the child as the plan
+    /// writes it, `child` as built.
+    fn child_order(&self, cfg: &Node, child: &SNode, after: usize, hold: &[String]) -> u32 {
+        let rest: &[SNode] = match child {
+            SNode::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let cfg_rest: &[Node] = match cfg {
+            Node::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let ([SNode::Leaf { idx, .. }], [Node::Leaf(ln)]) = (rest, cfg_rest) else {
+            return 1;
+        };
+        let l = &self.leaves[*idx];
+        let freezes = ln.freeze.iter().flatten().any(|o| !hold.contains(o));
+        if freezes || !l.frozen.is_empty() {
+            return 1;
+        }
+        l.method.order().max(1)
     }
 
     /// The DOFs a grouped subcycle's child at a group writes (D208), or
@@ -1946,6 +2004,20 @@ fn build_leaf_at<T: Scalar>(
     let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb)?;
     // Tolerances over the leaf's state vector.
     tol.abstol = dofs.iter().map(|&j| tol.abstol[j]).collect();
+    // D213: the states the plan leaves out of the leaf's error norm, its
+    // pure outputs; none when that would leave none in it.
+    if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
+        for n in names {
+            variable_dofs(pb, n)?;
+        }
+        let skip: Vec<bool> = dofs
+            .iter()
+            .map(|&j| names.iter().any(|n| *n == pb.variables[j]))
+            .collect();
+        if skip.iter().any(|&b| !b) {
+            tol.skip = skip;
+        }
+    }
     // Model DOFs as indices into the leaf's state vector.
     let loc = |j: usize| dofs.binary_search(&j).ok();
     let controller = if method.adaptive() {
@@ -2733,6 +2805,12 @@ fn scope_plan<T: Scalar>(
         method: x.method.clone(),
         dt_mode: x.dt_mode,
         abstol,
+        // D213: a species is a state, so its cells are all left out or none.
+        skip: if x.tol.skip.is_empty() {
+            Vec::new()
+        } else {
+            (0..n).map(|i| x.tol.skip[i * ncells]).collect()
+        },
         reltol: x.tol.reltol,
         controller: x.controller.clone(),
         dt0: x.dt0,
@@ -3188,7 +3266,7 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
     }
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
-        Tolerances { abstol, reltol },
+        Tolerances::new(abstol, reltol),
         kind,
         dur(&c.dt0)?,
         dur(&c.dtmin)?.unwrap_or(0.0),
@@ -3291,6 +3369,20 @@ pub struct MacroOut<T> {
     /// The parameters at its end, when a map with parameter targets changed
     /// them (D146).
     pub p: Option<Vec<f64>>,
+}
+
+/// The first pair's size from its estimate `h` (spec/methods.md §18.3,
+/// D211): `h`, or `hmax` when `[a, a + h]` has no representable midpoint
+/// strictly inside it (a NaN or infinite `h`, or one of about one machine
+/// epsilon of `a`, which a NaN in the estimate's first evaluation gives).
+pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
+    let b = a + h;
+    let mid = a + (b - a) / 2.0;
+    if a < mid && mid < b {
+        h
+    } else {
+        hmax
+    }
 }
 
 /// A record a group made with occurrence numbers from 0 (`local`, its
@@ -3679,6 +3771,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (sum / gr.err.len() as f64).sqrt()
                 };
+                // D213: a pure output is not in the norm, but a non-finite
+                // value of it rejects the trial as a non-finite E does.
+                let e = if gr
+                    .skipped
+                    .iter()
+                    .all(|&j| y1[j].to_f64().is_finite() && y2[j].to_f64().is_finite())
+                {
+                    e
+                } else {
+                    f64::NAN
+                };
                 let q = if e == 0.0 {
                     1.0 / QMAX
                 } else {
@@ -3689,6 +3792,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     // its end, after the leading nodes the next trial
                     // starts from.
                     if let (Some(l), Some(ra), None) = (loc, &regime, event) {
+                        // What the leading nodes at b change besides the
+                        // state, to drop their run when no trial follows.
+                        let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
                         let rb0 = self.tape_out.len();
                         let mut yb = y2.clone();
                         let hb = self.lead(&gr.child, after, &mut yb, b)?;
@@ -3742,12 +3848,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         if slides {
                             LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        u.copy_from_slice(&yb);
                         self.stamp_solves(r0..r1, b - a);
                         proposal = (b - a) / q;
+                        if b == t1 {
+                            // No trial follows in this invocation: the state
+                            // at t1 is y2, as without `locate`, and the run
+                            // of the leading nodes at t1 is dropped (the next
+                            // invocation runs them at its own start).
+                            self.tape_out.truncate(rb0);
+                            self.occ = occ_b;
+                            self.p = p_b;
+                            u.copy_from_slice(&y2);
+                        } else {
+                            u.copy_from_slice(&yb);
+                            carried = Some((hb, rb0, rb1, rb));
+                        }
                         a = b;
                         n += 2;
-                        carried = Some((hb, rb0, rb1, rb));
                         pre_event = None;
                         break;
                     }
@@ -3779,16 +3896,18 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Locates the switch of a trial from `a` to `b` that crossed
     /// (spec/methods.md §18.6, D212): the bracket `(lo, hi]` of trial
-    /// sizes, at most `100 eps(max(|a|, |b|))` wide, such that the second
+    /// sizes, at most [`location_tol`] wide, such that the second
     /// run of a trial of size `lo` ends in the regime `ra` of its start and
     /// that of size `hi` does not. Each iterate runs the two halves from
     /// the state `y` the leading nodes left at `a` (their `history`) under
     /// the trial holds `scope` gives, then the leading nodes at its end,
     /// evaluates the switching document there and is discarded
-    /// (`restore` to `mark`). The Illinois variant of regula falsi on `φ`
-    /// over the monitors `mon`, the bracket kept by whether the regime
-    /// changed; bisection without monitors. Returns `hi` and the regime at
-    /// its iterate (`rb` when no iterate switched).
+    /// (`restore` to `mark`). [`SwitchLocator`](crate::locate::SwitchLocator)
+    /// picks the iterates from `φ` over the monitors `mon`, the bracket kept
+    /// by whether the regime changed. Returns `hi` and the regime at
+    /// its iterate (`rb` when no iterate switched). A bracket still wider
+    /// than the tolerance after 200 iterates ends the run with
+    /// `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
     fn locate_regime(
         &mut self,
@@ -3807,7 +3926,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, Regime), Error> {
-        let tol = crate::leaf::landing_tol(a, b);
+        let tol = location_tol(a, b);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
@@ -3834,6 +3953,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 rhi = r;
             }
         }
+        if loc.hi() - loc.lo() > tol {
+            return Err(Error::Run(format!(
+                "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
+                a + loc.lo(),
+                a + loc.hi(),
+                loc.iterates()
+            )));
+        }
         Ok((loc.hi(), rhi))
     }
 
@@ -3844,6 +3971,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// model state `u` with only the error elements changed, each leaf's
     /// held inputs and frozen operators taken at `u` and its bound
     /// parameters for a node of Δ `hmax`, the first pair's largest size.
+    /// §9's `1e-6` floor is `1e-6 hmax` here, relative to the interval. An
+    /// estimate that is not finite, or too small to halve (a NaN in the
+    /// first evaluation gives about one machine epsilon of `a`), gives
+    /// `hmax`: the pair is tried at the limit and shrunk as a rejection is.
     fn first_pair(
         &mut self,
         gr: &GroupRun,
@@ -3861,10 +3992,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             .map(|&k| sched.leaves[k].estimate_rhs(u, &p, a, hmax, self.macro_dt))
             .collect();
         let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
-        let tol = Tolerances {
-            abstol: gr.abstol.clone(),
-            reltol,
-        };
+        let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
             u0: &u0,
             t0: a,
@@ -3872,6 +4000,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             dtmax: hmax,
             tol: &tol,
             order,
+            small: 1e-6 * hmax,
         };
         let mut um = u.to_vec();
         let mut fm = vec![T::zero(); u.len()];
@@ -3888,7 +4017,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         });
         self.rhs_calls += (nf * evals.len()) as u64;
-        h
+        first_pair_size(a, h, hmax)
     }
 
     /// A safe point of a group run on a thread (D208): an error once a group
