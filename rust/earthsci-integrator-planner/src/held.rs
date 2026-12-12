@@ -194,20 +194,21 @@ fn tolerance_hold(n: &Node) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Per leaf node (by path), the `tolerance.hold` entries of the subcycles
-/// it is in (D209).
-fn trial_holds(root: &Node) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+/// Per leaf node (by path), each subcycle it is in that has
+/// `tolerance.hold` entries (by path), with those entries (D209).
+fn trial_holds(root: &Node) -> BTreeMap<String, Vec<(String, BTreeSet<String>)>> {
+    let mut out: BTreeMap<String, Vec<(String, BTreeSet<String>)>> = BTreeMap::new();
     for n in root.preorder() {
         let hold = tolerance_hold(n);
         if hold.is_empty() {
             continue;
         }
+        let names: BTreeSet<String> = hold.into_iter().map(|(o, _)| o).collect();
         for d in n.preorder() {
             if matches!(d.kind, Kind::Leaf { .. }) {
                 out.entry(d.path.clone())
                     .or_default()
-                    .extend(hold.iter().map(|(o, _)| o.clone()));
+                    .push((n.path.clone(), names.clone()));
             }
         }
     }
@@ -361,7 +362,8 @@ pub(crate) fn held_input_policies(
     // by the leaves of its child, as a `freeze` entry, and read by some
     // operator one of them advances.
     let trial = trial_holds(root);
-    let mut trial_used: BTreeSet<String> = BTreeSet::new();
+    // (subcycle path, entry): an entry read by a leaf of that subcycle.
+    let mut trial_used: BTreeSet<(String, String)> = BTreeSet::new();
     for n in root.preorder() {
         if let Some((o, at)) = tolerance_hold(n).iter().find(|(o, _)| !info.is_observed(o)) {
             return Err(refuse(
@@ -387,7 +389,11 @@ pub(crate) fn held_input_policies(
                     ));
                 }
                 let mut frozen: BTreeSet<String> = freeze.iter().map(|(o, _)| o.clone()).collect();
-                let held_trial = trial.get(&n.path).cloned().unwrap_or_default();
+                let subcycles = trial.get(&n.path).cloned().unwrap_or_default();
+                let held_trial: BTreeSet<String> = subcycles
+                    .iter()
+                    .flat_map(|(_, h)| h.iter().cloned())
+                    .collect();
                 frozen.extend(held_trial.iter().cloned());
                 let mut used = BTreeSet::new();
                 for name in names {
@@ -397,7 +403,13 @@ pub(crate) fn held_input_policies(
                     }
                     let held = held_of(info, &defs, &owners, op, terms, &advanced, &frozen);
                     used.extend(held.intersection(&frozen).cloned());
-                    trial_used.extend(held.intersection(&held_trial).cloned());
+                    for o in held.intersection(&held_trial) {
+                        for (sub, h) in &subcycles {
+                            if h.contains(o) {
+                                trial_used.insert((sub.clone(), o.clone()));
+                            }
+                        }
+                    }
                     policies.push((
                         name,
                         HoldPolicy {
@@ -606,12 +618,13 @@ pub(crate) fn held_input_policies(
             }
         }
     }
-    // D209: each `tolerance.hold` entry is read by an operator of its
-    // child's leaves (not only through another entry, which it then is not).
+    // D209: each `tolerance.hold` entry is read by an operator of its own
+    // child's leaves (not only through another entry, which it then is not;
+    // nor only by a leaf of another subcycle).
     for n in root.preorder() {
         if let Some((o, at)) = tolerance_hold(n)
             .iter()
-            .find(|(o, _)| !trial_used.contains(o))
+            .find(|(o, _)| !trial_used.contains(&(n.path.clone(), o.clone())))
         {
             return Err(refuse(
                 codes::SUBCYCLE_HOLD_INVALID,

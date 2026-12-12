@@ -101,10 +101,12 @@ function _regime_expr(m::PlanModel, memo, written, e, env::Dict{String, Bool})
     op isa AbstractString || (op = "")
     args = get(e, "args", Any[])
     args isa AbstractVector || (args = Any[])
-    each(xs, env) = (for x in xs
-        r = _regime_expr(m, memo, written, x, env)
-        r === nothing || return r
-    end; nothing)
+    each(xs, env) = (
+        for x in xs
+            r = _regime_expr(m, memo, written, x, env)
+            r === nothing || return r
+        end; nothing
+    )
     if op == "ifelse"
         return each(args[2:end], env)
     elseif op in ("<", "<=", ">", ">=", "==", "!=", "and", "or", "not", "sign", "floor", "ceil")
@@ -173,6 +175,7 @@ function _state_dependent(m::PlanModel)
         isempty(grew) && return out
         union!(out, grew)
     end
+    return
 end
 
 mutable struct _SwitchWalker

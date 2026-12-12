@@ -473,6 +473,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "map_limit_runtime.jl",
             "subcycle_groups_runtime.jl",
             "tolerance_trials_runtime.jl",
+            "pure_outputs_runtime.jl",
             "m2.jl",
             "m2_data.jl",
             "m3.jl",

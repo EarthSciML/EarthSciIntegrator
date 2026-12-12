@@ -168,6 +168,10 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     Δ = reference_steps(ctx, root)
     stiff = operator_stiffness!(ctx, root, Δ)
     schedule = resolve_tree(ctx, root, stiff)
+    # D213: the states each error-controlled integration leaves out of its
+    # error norm, the run's pure outputs.
+    outputs = pure_outputs(ctx, root)
+    isempty(outputs) || mark_uncontrolled!(ctx, root, schedule, outputs)
     for n in allnodes(root)
         is_leaflike(n) && get(n.spec, "alg", "auto") == "auto" || continue
         check_rosenbrock_precision(n, _resolved_alg(schedule, n.id), precision[n.id], psources[n.id])

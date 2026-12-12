@@ -147,6 +147,11 @@ pub struct LeafNode {
     pub domain: Option<Domain>,
     #[serde(default)]
     pub frozen: Option<Value>,
+    /// Observeds held at the start of each of its steps (spec/run-config.md
+    /// §4.2, D189); the plan keeps it for a grouped subcycle's controller
+    /// order (D210).
+    #[serde(default)]
+    pub freeze: Option<Vec<String>>,
     #[serde(default)]
     pub partition: Option<Value>,
     #[serde(default)]
@@ -195,6 +200,14 @@ pub struct Control {
     pub dt_scope: Option<String>,
     #[serde(default)]
     pub maxiters: Option<u64>,
+    /// The run config's opt-in to keep the run's pure outputs in the
+    /// leaf's error norm (D213); the planner reads it, a runtime does not.
+    #[serde(default)]
+    pub error_outputs: Option<bool>,
+    /// Written by the planner (spec/plan.md §7.1, D213): the leaf's states
+    /// left out of its error norm, the run's pure outputs.
+    #[serde(default)]
+    pub uncontrolled: Option<Vec<String>>,
 }
 
 /// `domain` (§4.2, spec/methods.md §11).

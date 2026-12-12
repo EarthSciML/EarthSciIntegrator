@@ -24,6 +24,8 @@ One operator `chemistry` selected by component (`Chem`, `Emis`), advanced by `Ts
 
 **The operator.** `locality` `{"class": "pointwise"}`; `writes` `["Chem.A", "Chem.B", "Chem.C", "Chem.q"]`; `reads` `["Chem.A", "Chem.B", "Chem.k", "Chem.q", "Chem.w", "Chem.wet", "Chem.zsel", "Emis.e"]`; `stiffness` `{"class": "nonstiff", "source": "run_config"}`; `structure.class` `block_diagonal`, `linear_in_u` true, `depends_on_t` false; `structure.block` `vars` `["Chem.A", "Chem.B", "Chem.C", "Chem.q"]`, `ordering` `[1, 2, 3, 4]`, `pattern` and `lu_pattern` `[[1, 1], [2, 1], [2, 2], [3, 2], [3, 3], [4, 4]]`. The bands are in EarthSciASTDiff's order over the equations above: `(A, A)`, `(C, B)`, `(q, q)` with `rows` `[[1, 3]]`, `(B, A)`, `(B, B)`.
 
+**The leaf (§7.1, D213).** `Chem.C` is the run's one pure output: only its own term reads `Chem.B`, and no term, map or root reads `Chem.C`. The leaf's `control` so holds `uncontrolled` `["Chem.C"]`, and its error norm runs over `A`, `B` and `q`. `Chem.A` and `Chem.q` read themselves and `Chem.B` is read by `C`'s term (a consumer that writes only a pure output) and by its own, so none of them is one.
+
 **Derived documents (§6).** `derived/chemistry.rhs.esm` declares models `Chem` and `Emis` (`Emis` with no equations: its one equation was merged into `Chem`'s). In `Chem`, the equations are in the order above, and:
 - the `const` tables are written `[100,200,400]` and `[1,2,3]`, integral numbers as integers, as every other integral literal of the model is (§2.2, §10 item 23); the `1.0` of `w > 1.0` is written `1`;
 - `wet` is declared `{"type": "unknown"}`, with no `shape`: its declaration has none, whatever shape a binding's `flatten` infers from `w` (§6.1.1, §10 item 24).
