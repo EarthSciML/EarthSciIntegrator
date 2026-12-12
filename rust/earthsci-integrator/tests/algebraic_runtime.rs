@@ -170,6 +170,34 @@ fn box_scaled() {
     }
 }
 
+#[test]
+fn chord_refreshes_the_jacobian_when_a_bound_releases() {
+    let (run, dofs) = run_variant(
+        "box_scaled",
+        "recover_method",
+        "chord_release",
+        |model, cfg| {
+            let bx = &mut model["models"]["Box"];
+            bx["variables"]["z"]["default"] = json!(1.0);
+            bx["variables"]["zmax"]["default"] = json!([10.0, 10.0]);
+            let dz = json!({"op": "-", "args": [{"op": "index", "args": ["z", "i"]}, 1.0]});
+            bx["equations"][0]["lhs"]["expr"] = json!({"op": "-", "args": [
+                2.0,
+                {"op": "*", "args": [2.25, dz.clone(), dz]}
+            ]});
+            cfg["schedule"]["method"] = json!({
+                "newton": {"chord": true},
+                "converged": {"residual": 1e-12}
+            });
+        },
+    )
+    .unwrap();
+    // The first step moves the held row to zero, reducing the residual norm
+    // from 1 to 0.25. The derivative at the old iterate is zero.
+    let root = 1.0 - (8.0_f64 / 9.0).sqrt();
+    assert!(close(&at_end(&run, &dofs, "Box.z"), &[root, root], 1e-12));
+}
+
 /// A scale that is not positive fails the invocation (spec/methods.md §15.1).
 #[test]
 fn a_scale_that_is_not_positive_fails() {
