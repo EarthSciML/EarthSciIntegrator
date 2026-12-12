@@ -49,6 +49,12 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test p["operators"]["dyn"]["held"] == ["Box.on"]
 end
 
+@testset "tolerance.reuse_jacobian is refused by the Julia runtime" begin
+    c = _tt_config("hold")
+    c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
+    @test_throws TT.ConfigError _tt_run(c)
+end
+
 @testset "tolerance.hold entries are checked" begin
     for name in ("Box.x", "Box.nobody")
         c, m = _tt_config("hold"), _tt_model()

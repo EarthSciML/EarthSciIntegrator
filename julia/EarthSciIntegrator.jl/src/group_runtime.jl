@@ -284,6 +284,9 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
             end
         end
         hold = String.(get(t, "hold", Any[]))
+        get(t, "reuse_jacobian", false) === false || throw(
+            ConfigError("subcycle $id: tolerance.reuse_jacobian is not implemented in the Julia runtime (D219)")
+        )
         # D212: the located regimes, their switching document and the
         # regime of each switching function.
         located = String.(get(t, "locate", Any[]))

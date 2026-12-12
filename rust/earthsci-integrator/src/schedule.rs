@@ -150,7 +150,15 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
+    /// `tolerance.reuse_jacobian` (D219): the child's Rosenbrock leaves
+    /// form their Jacobian once per start point of the trials.
+    pub reuse_jacobian: bool,
 }
+
+/// The Rosenbrock methods whose order holds with any Jacobian
+/// approximation (W-methods), which `tolerance.reuse_jacobian` allows
+/// (D219, spec/methods.md §18.3).
+const W_METHODS: [&str; 1] = ["ROS2"];
 
 /// The process's counts of located switches (spec/methods.md §18.6,
 /// D212): trials that crossed and were located, those of them at a
@@ -1291,6 +1299,15 @@ impl<T: Scalar> Schedule<T> {
                         Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
                     }
                 };
+                let reuse_jacobian = match tol.get("reuse_jacobian") {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(v) => {
+                        return Err(Error::Config(format!(
+                            "subcycle {id}: tolerance.reuse_jacobian {v}"
+                        )))
+                    }
+                };
                 let located = names("locate")?;
                 let locate = if located.is_empty() {
                     None
@@ -1322,7 +1339,11 @@ impl<T: Scalar> Schedule<T> {
                 for n in &uncontrolled {
                     variable_dofs(pb, n)?;
                 }
-                (Some((reltol, hold, locate)), abstol, uncontrolled)
+                (
+                    Some((reltol, hold, locate, reuse_jacobian)),
+                    abstol,
+                    uncontrolled,
+                )
             }
             None => (None, Vec::new(), Vec::new()),
         };
@@ -1385,10 +1406,29 @@ impl<T: Scalar> Schedule<T> {
             )?,
             None => 0,
         };
-        // D210: the controller's order (every group's child has the same
-        // structure).
+        // D219: a Jacobian reused over a trial's start point keeps the
+        // order of a W-method only.
+        if let Some((.., true)) = &reltol {
+            for &k in &groups[0].leaves {
+                if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
+                    if !W_METHODS.contains(&m.name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "subcycle {id}: tolerance.reuse_jacobian needs W-method Rosenbrock leaves ({}); leaf {} uses {}",
+                            W_METHODS.join(", "),
+                            self.leaves[k].id,
+                            m.name
+                        )));
+                    }
+                }
+            }
+        }
         let tolerance = reltol.map(
-            |(reltol, hold, locate): (_, Vec<String>, Option<GroupLocate>)| {
+            |(reltol, hold, locate, reuse_jacobian): (
+                _,
+                Vec<String>,
+                Option<GroupLocate>,
+                bool,
+            )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
                 let located = locate.as_ref().map(|l| l.located.clone());
@@ -1397,6 +1437,7 @@ impl<T: Scalar> Schedule<T> {
                     masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
                     hold,
                     locate,
+                    reuse_jacobian,
                     order,
                 }
             },
@@ -3644,6 +3685,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let mut pre_event: Option<(Regime, Regime)> = None;
         while a != t1 {
             self.check_stop()?;
+            // Keep this start's Jacobians through retries and the locator,
+            // then discard them when an accepted pair moves the start.
+            let _reuse = tol
+                .reuse_jacobian
+                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
