@@ -572,29 +572,38 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             end
         end
         rejected_end = nothing
-        # D212: an event trial's end and the size of the trial that crossed,
-        # whose proposal it keeps.
+        # Verify the error just before the switch before taking the event
+        # pair across it.
         event = nothing
         event_from = nothing
         while true
             # A retry must shorten the interval, even within the landing
             # tolerance; an event trial ends where the location put it.
-            b = event !== nothing ? event[1] :
+            probe = event !== nothing && event.probe !== nothing
+            b = event !== nothing ? (probe ? event.probe : event.stop) :
                 rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
             m = a + (b - a) / 2
             (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
                 throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
             # D215: a trial tested for crossing is tested at its midpoint
             # too, after the leading nodes there.
-            tested = loc !== nothing && event === nothing
-            # y₁, one substep over [a, b], off the tape; an event trial,
-            # accepted without the error test, has none (D215).
+            estimate = event === nothing || probe
+            tested = loc !== nothing && estimate
+            function probe_crosses(probe_ctx, state)
+                endstate, _ = _lead(run, probe_ctx, node, child, state, b)
+                rb = locate_eval(loc, endstate, _params(run, probe_ctx.mode), b)
+                return any(locate_changed(loc, masks, regime, rb))
+            end
+            # y₁, one substep over [a, b], off the tape. At a switch it
+            # is compared to y₂ on the pre-switch side of the bracket.
             # D209: the trial's held observeds, from its first step on.
-            y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
+            y1, y2, nm, nlead2, rmid, whole_crosses = with_trial_holds(node.hold, preset) do
                 y1 = nothing
-                if event === nothing
+                whole_crosses = false
+                if estimate
                     scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
                     y1 = _rest(run, scratch, node, child, history, y, a, b)
+                    whole_crosses = probe && probe_crosses(scratch, y1)
                     restore_trial!()
                 end
                 # y₂, two substeps over [a, m] and [m, b], on the tape.
@@ -604,13 +613,24 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 nlead2 = length(tape.records)
                 rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
                 y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
-                y1, y2, nm, nlead2, rmid
+                y1, y2, nm, nlead2, rmid, whole_crosses
             end
-            E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
+            E = if probe && (whole_crosses || any(locate_changed(loc, masks, regime, rmid)) || probe_crosses(ctx, y2))
+                # This pair cannot measure the smooth error.
+                NaN
+            elseif estimate
+                error_norm(y2 .- y1, y, y2, tol)
+            else
                 all(j -> isfinite(y2[j]), tol.dofs) ? 0.0 : NaN
+            end
             if isfinite(E) && E <= 1
+                if probe
+                    discard_trial!()
+                    event = (stop = event.stop, crossed_size = event.crossed_size, probe = nothing)
+                    continue
+                end
                 q = E == 0 ? 1 / _GROUP_QMAX : clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
-                if tested
+                if loc !== nothing && event === nothing
                     # D212: a trial not located is tested for crossing at
                     # its end, after the leading nodes the next trial starts
                     # from, and (D215) at its midpoint: a trial whose
@@ -639,13 +659,15 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                         for x in locate_monitors(loc, live, changed, regime, rmid)
                             any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
                         end
-                        hi, rhi = _locate_regime(
+                        lo, hi, rhi = _locate_regime(
                             run, ctx, node, child, loc, live, mon, regime, rmid, rb, y, history, a, b, ctrls, preset,
                             restore_trial!, discard_trial!
                         )
                         Threads.atomic_add!(LOCATE_STATS[1], 1)
                         stop = hi == b - a ? b : a + hi
-                        event = (stop, b - a)
+                        left = a + lo
+                        mid = a + (left - a) / 2
+                        event = (stop = stop, crossed_size = b - a, probe = a < mid < left ? left : nothing)
                         event_from = (regime, rhi)
                         h = stop - a
                         continue
@@ -668,7 +690,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 end
                 _solve_dt!(tape, n0, nlead, b - a)
                 _solve_dt!(tape, nm, nlead2, b - m)
-                hhat = event === nothing ? (b - a) / q : event[2]
+                hhat = event === nothing ? (b - a) / q : event.crossed_size
                 pre_event = event_from
                 u, a, n = y2, b, n + 2
                 break
@@ -701,7 +723,7 @@ const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
 locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 
 """
-    _locate_regime(...) -> (hi, rhi)
+    _locate_regime(...) -> (lo, hi, rhi)
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
 §18.6, D212, D214, D215): the bracket `(lo, hi]` of trial sizes, at most
@@ -738,7 +760,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
         locator_update!(sl, x, switched, run_phi(mon, rmx, r))
         switched && (rhi = r)
     end
-    return sl.hi[1], rhi
+    return sl.lo[1], sl.hi[1], rhi
 end
 
 """

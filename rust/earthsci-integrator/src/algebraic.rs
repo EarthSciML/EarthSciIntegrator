@@ -1543,6 +1543,10 @@ fn attempt<T: Scalar>(
         let gu: Vec<f64> = g.iter().zip(d).map(|(a, b)| a / b).collect();
         ninf(&reform(z, &gu, l, h))
     };
+    let at_bound = |i: usize, z: &[f64], g: &[f64]| {
+        let trial = z[i] + g[i];
+        trial <= l[i] || trial >= h[i]
+    };
     let active = fz
         .zip(m.rel_change)
         .and_then(|(f, i)| f.convergence_elements(i));
@@ -1718,9 +1722,7 @@ fn attempt<T: Scalar>(
             MethodKind::Newton | MethodKind::Picard | MethodKind::Relax => {
                 // The generalized Jacobian of R (§15.3); relax returned
                 // above.
-                let held: Vec<bool> = (0..nz)
-                    .map(|i| z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i])
-                    .collect();
+                let held: Vec<bool> = (0..nz).map(|i| at_bound(i, &z, &gk)).collect();
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
                 let step = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
@@ -1800,9 +1802,15 @@ fn attempt<T: Scalar>(
                 if !n.is_finite() {
                     return Ok((z, false, k));
                 }
-                // D220: the next iteration keeps the Jacobian while a full
-                // step at least halves the residual.
-                fresh = alpha.iter().any(|&x| x != 1.0) || !(n <= CHORD_RATE * n_prev);
+                // Changing the held rows changes the free-row submatrix,
+                // which can be singular with the cached Jacobian.
+                fresh = chord
+                    && (alpha.iter().any(|&x| x != 1.0)
+                        || !(n <= CHORD_RATE * n_prev)
+                        || held
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &was_held)| was_held != at_bound(i, &z, &g)));
             }
         }
         if m.rel_change.is_none() {

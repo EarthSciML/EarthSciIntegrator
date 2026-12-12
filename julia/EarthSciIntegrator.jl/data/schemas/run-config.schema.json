@@ -697,7 +697,7 @@
       "additionalProperties": false,
       "properties": {
         "inexact": {"description": "An inexact Newton–Krylov step: GMRES preconditioned by the linsolve, to the Eisenstat–Walker forcing term (spec/methods.md §15.3, D126).", "type": "boolean"},
-        "chord": {"description": "Keep the last formed Jacobian while each full step at least halves the residual's infinity norm, forming a new one after a step the line search cut or that contracted less (spec/methods.md §15.3, D220).", "type": "boolean"}
+        "chord": {"description": "Keep the last formed Jacobian while each full step at least halves the residual's infinity norm and leaves the same rows held at bounds (spec/methods.md §15.3, D220).", "type": "boolean"}
       }
     },
 

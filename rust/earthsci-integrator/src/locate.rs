@@ -78,6 +78,11 @@ impl SwitchLocator {
         self.widths.len() - 1
     }
 
+    /// The bracket's lower end: the largest tried size in the old regime.
+    pub(crate) fn lo(&self) -> f64 {
+        self.lo.x
+    }
+
     /// The bracket's upper end: the smallest size known to switch.
     pub(crate) fn hi(&self) -> f64 {
         self.hi.x

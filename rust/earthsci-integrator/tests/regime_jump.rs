@@ -6,8 +6,8 @@
 //! regime it started in; it counts as crossed all the same, so the outcome
 //! is the exact one whatever the trial sizes. The event trial ends at the
 //! switch, where its single substep and its two halves fall on either side
-//! of it and their difference is the jump of `z`: it is accepted without
-//! the error test, so each cell's switch is located once. The located
+//! of it and their difference is the jump of `z`. Error is tested just
+//! before the switch, so each cell's switch is located once. The located
 //! switches are counted by the process (`locate_stats`), so this file
 //! holds one test.
 
@@ -21,12 +21,6 @@ use std::path::Path;
 const K: [f64; 2] = [1.0e-3, 1.3e-3];
 const XC: f64 = 0.99;
 const T: f64 = 20.0;
-
-fn model() -> Value {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/regime_jump.esm");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
 
 /// spec/toy-problems.md §1.20's run config, with the subcycle's `limits`
 /// and `reltol`.
@@ -54,14 +48,17 @@ fn config(max: f64, reltol: f64) -> Value {
     })
 }
 
-fn run(test: &str, rc: &Value) -> (ForwardRun<f64>, RunSpec<f64>) {
+fn run(test: &str, rc: &Value, model: &str) -> (ForwardRun<f64>, RunSpec<f64>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("regime_jump")
         .join(test);
     let _ = std::fs::remove_dir_all(&dir);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("model.esm"), serde_json::to_vec(&model()).unwrap()).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys")
+        .join(model);
+    std::fs::copy(fixture, src.join("model.esm")).unwrap();
     std::fs::write(src.join("run.json"), serde_json::to_vec(rc).unwrap()).unwrap();
     let out = dir.join("plan");
     plan(&src.join("run.json"), &Options::default(), &AstDiffBands)
@@ -100,7 +97,7 @@ fn a_map_that_jumps_at_the_switch() {
         for reltol in [1e-3f64, 1e-4] {
             let test = format!("max{i}_rel{}", -reltol.log10().round() as i32);
             let (l0, _, _) = locate_stats();
-            let (out, spec) = run(&test, &config(max, reltol));
+            let (out, spec) = run(&test, &config(max, reltol), "regime_jump.esm");
             let (l1, _, _) = locate_stats();
             let x = last(&out, &spec, "Box.x");
             let z = last(&out, &spec, "Box.z");
@@ -136,4 +133,21 @@ fn a_map_that_jumps_at_the_switch() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    event_error_is_controlled_after_a_cancelling_trial();
+}
+
+fn event_error_is_controlled_after_a_cancelling_trial() {
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "model": "model.esm",
+        "operators": {"dyn": {"select": {"variables": ["Box.x", "Box.z"]}}},
+        "step": {"dt": 1},
+        "schedule": {"subcycle": {"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"},
+            "tolerance": {"reltol": 1e-7, "abstol": 1e-7, "hold": ["Box.before"], "locate": ["Box.before"]}}
+    });
+    let (out, spec) = run("cancelled_error", &rc, "regime_event_error.esm");
+    // The first trial spans [0, 1], where both estimates are zero. An
+    // unchecked event trial would give z = 3/256 instead of 1/64.
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - 1.0 / 64.0).abs() < 5e-4, "z = {z}");
 }
