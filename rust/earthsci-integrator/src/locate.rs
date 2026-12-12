@@ -78,14 +78,14 @@ impl SwitchLocator {
         self.widths.len() - 1
     }
 
-    /// The bracket's lower end: the largest tried size in the old regime.
-    pub(crate) fn lo(&self) -> f64 {
-        self.lo.x
-    }
-
     /// The bracket's upper end: the smallest size known to switch.
     pub(crate) fn hi(&self) -> f64 {
         self.hi.x
+    }
+
+    /// The bracket's lower end: the largest size known not to switch.
+    pub(crate) fn lo(&self) -> f64 {
+        self.lo.x
     }
 
     /// The next size to try, `None` once the bracket is at most `tol`
@@ -178,7 +178,7 @@ mod tests {
     type Phi<'a> = &'a dyn Fn(f64, bool) -> f64;
 
     fn tol(a: f64, b: f64) -> f64 {
-        crate::leaf::landing_tol(a, b)
+        crate::schedule::location_tol(a, b)
     }
 
     /// Locates a switch at `r` of a trial `[a, a + h]`, the switched test

@@ -638,8 +638,10 @@ const PLAN_FILES = String[]
                 ["derived/$o.map.esm" for o in maps], ["derived/$o.limit.esm" for o in limits],
                 # §6.10 (D212): each subcycle with `tolerance.locate` has a
                 # switching document.
-                ["derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
-                    if haskey(get(n.spec, "tolerance", Dict()), "locate")]
+                [
+                    "derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
+                        if haskey(get(n.spec, "tolerance", Dict()), "locate")
+                ]
             )
         )
         for o in ops, k in product_kinds(o)
