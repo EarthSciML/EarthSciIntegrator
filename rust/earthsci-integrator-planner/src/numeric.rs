@@ -514,6 +514,18 @@ pub struct CellScratch {
     du: Vec<f64>,
 }
 
+/// A [`Program`]'s recent forcing sets, and the values a caller set for its
+/// array parameters' slots in place of their defaults
+/// ([`Program::set_array_parameter`]).
+#[derive(Default)]
+struct ForcingSets {
+    recent: Vec<(u64, ForcingSet)>,
+    /// Per slot, the value set for it, if any.
+    values: Vec<Option<Arc<[f64]>>>,
+    /// The defaults with the values set, once built.
+    defaults: Option<ForcingSet>,
+}
+
 /// A document's right-hand side, compiled by EarthSciAST (`rhs_program`),
 /// with the permutation between its own state layout and the canonical
 /// order. It may be evaluated from several threads at once: each takes a
@@ -523,8 +535,9 @@ pub struct Program {
     /// The parameters at their defaults, in the program's order.
     p: Vec<f64>,
     forcing: ForcingSet,
-    /// The forcing sets built for recent [`Forcing`]s, by their id.
-    sets: Mutex<Vec<(u64, ForcingSet)>>,
+    /// The forcing sets built for recent [`Forcing`]s, by their id, and
+    /// the array parameters' values set for the run.
+    sets: Mutex<ForcingSets>,
     /// Each variable's block in the program's `u`: (offset, length).
     blocks: BTreeMap<String, (usize, usize)>,
     /// Each canonical state's block: (canonical start, program offset,
@@ -636,7 +649,7 @@ impl Program {
             prog,
             p,
             forcing,
-            sets: Mutex::new(Vec::new()),
+            sets: Mutex::new(ForcingSets::default()),
             blocks,
             map,
             read_map,
@@ -719,7 +732,7 @@ impl Program {
         }
         let fs = match forcing {
             Some(f) => self.forcing_set(f)?,
-            None => self.forcing.clone(),
+            None => self.default_set()?,
         };
         self.eval_with_set(
             |j| u[j],
@@ -867,7 +880,7 @@ impl Program {
             return Ok(self.forcing.clone());
         }
         let mut sets = self.sets.lock().expect("forcing sets");
-        if let Some((_, fs)) = sets.iter().find(|(id, _)| *id == f.id()) {
+        if let Some((_, fs)) = sets.recent.iter().find(|(id, _)| *id == f.id()) {
             return Ok(fs.clone());
         }
         let bufs = self
@@ -877,7 +890,12 @@ impl Program {
             .enumerate()
             .map(|(i, slot)| {
                 if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
-                    return Ok(Arc::from(self.forcing.buffer(i)));
+                    return Ok(sets
+                        .values
+                        .get(i)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| Arc::from(self.forcing.buffer(i))));
                 }
                 f.bufs().get(&slot.name).cloned().ok_or_else(|| {
                     format!(
@@ -889,11 +907,70 @@ impl Program {
             .collect::<Result<Vec<_>, _>>()?;
         let fs = ForcingSet::new(&self.prog, bufs)
             .map_err(|e| format!("EarthSciAST forcing set: {e}"))?;
-        if sets.len() >= 8 {
-            sets.remove(0);
+        if sets.recent.len() >= 8 {
+            sets.recent.remove(0);
         }
-        sets.push((f.id(), fs.clone()));
+        sets.recent.push((f.id(), fs.clone()));
         Ok(fs)
+    }
+
+    /// The default forcing set, with the array parameters' values set by
+    /// [`Program::set_array_parameter`].
+    fn default_set(&self) -> Result<ForcingSet, String> {
+        if self.prog.forcing_slots().is_empty() {
+            return Ok(self.forcing.clone());
+        }
+        let mut sets = self.sets.lock().expect("forcing sets");
+        if sets.values.iter().all(Option::is_none) {
+            return Ok(self.forcing.clone());
+        }
+        if let Some(fs) = &sets.defaults {
+            return Ok(fs.clone());
+        }
+        let bufs = (0..self.prog.forcing_slots().len())
+            .map(|i| {
+                sets.values
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| Arc::from(self.forcing.buffer(i)))
+            })
+            .collect();
+        let fs = ForcingSet::new(&self.prog, bufs)
+            .map_err(|e| format!("EarthSciAST forcing set: {e}"))?;
+        sets.defaults = Some(fs.clone());
+        Ok(fs)
+    }
+
+    /// Sets the values of the array parameter `name` (column-major) for
+    /// every later evaluation, in place of the document's `default`, when
+    /// the program reads it from a run-time slot (EarthSciAST's
+    /// `runtime_array_parameters`). Returns whether it does. A value of
+    /// another length than the slot's is an error.
+    pub fn set_array_parameter(&self, name: &str, values: &Arc<[f64]>) -> Result<bool, String> {
+        let slots = self.prog.forcing_slots();
+        let mut found = false;
+        let mut sets = self.sets.lock().expect("forcing sets");
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.kind != earthsci_ast::SlotKind::ArrayParameter || slot.name != name {
+                continue;
+            }
+            if slot.len() != values.len() {
+                return Err(format!(
+                    "the array parameter {name} has {} elements, the value given {}",
+                    slot.len(),
+                    values.len()
+                ));
+            }
+            sets.values.resize(slots.len(), None);
+            sets.values[i] = Some(Arc::clone(values));
+            found = true;
+        }
+        if found {
+            sets.recent.clear();
+            sets.defaults = None;
+        }
+        Ok(found)
     }
 
     /// Evaluates `f(u, p, t)` with the forcing `forcing`, where `u(j)` is

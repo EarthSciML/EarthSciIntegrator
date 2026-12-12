@@ -129,6 +129,10 @@ pub struct GroupRun {
     /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
     /// with an integrand): such a subcycle's groups run one after another.
     pub writes: Option<Vec<usize>>,
+    /// The wall time of the group's last invocation on threads, in
+    /// nanoseconds (0 before the first): the threads take the costliest
+    /// groups first (D216). A schedule's run time only, never a result.
+    pub cost: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A grouped subcycle's `tolerance` (spec/methods.md §18.3, D196).
@@ -143,6 +147,9 @@ pub struct GroupTolerance {
     pub order: u32,
     /// Its located regimes (`tolerance.locate`, D212), when it has some.
     pub locate: Option<GroupLocate>,
+    /// Which held inputs of each held operator `hold` names and which
+    /// located regime each is, found once for all its trials.
+    pub(crate) masks: Arc<crate::forcing::HoldMasks>,
 }
 
 /// The process's counts of located switches (spec/methods.md §18.6,
@@ -984,14 +991,23 @@ impl<T: Scalar> Schedule<T> {
                             .map(crate::algebraic::RelaxCellsRef);
                     }
                 }
+                let ops = vec![op];
+                // D217: a pointwise solve outside a subcycle's group may be
+                // evaluated on threads, a part of its cells each.
+                let team = self
+                    .restrict
+                    .is_none()
+                    .then(|| crate::algebraic::SolveTeam::of(&ops, &info.dofs))
+                    .flatten();
                 self.solves.push(SolveSpec {
                     id: id.clone(),
-                    ops: vec![op],
+                    ops,
                     initial,
                     pnames: pb.param_names.clone(),
                     info,
                     method,
                     warm_initial: warm == "initial",
+                    team,
                 });
                 SNode::Solve {
                     id,
@@ -1356,6 +1372,7 @@ impl<T: Scalar> Schedule<T> {
                 skipped,
                 leaves,
                 writes,
+                cost: Arc::default(),
             });
         }
         // D182: its leading solves, as step.after's (D138).
@@ -1370,12 +1387,20 @@ impl<T: Scalar> Schedule<T> {
         };
         // D210: the controller's order (every group's child has the same
         // structure).
-        let tolerance = reltol.map(|(reltol, hold, locate)| GroupTolerance {
-            reltol,
-            order: self.child_order(child, &groups[0].child, after, &hold),
-            hold: Arc::from(hold),
-            locate,
-        });
+        let tolerance = reltol.map(
+            |(reltol, hold, locate): (_, Vec<String>, Option<GroupLocate>)| {
+                let order = self.child_order(child, &groups[0].child, after, &hold);
+                let hold: Arc<[String]> = Arc::from(hold);
+                let located = locate.as_ref().map(|l| l.located.clone());
+                GroupTolerance {
+                    reltol,
+                    masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
+                    hold,
+                    locate,
+                    order,
+                }
+            },
+        );
         Ok(SNode::GroupedSubcycle {
             id: id.to_string(),
             sets: Arc::from(sets),
@@ -3025,7 +3050,13 @@ fn cell_block_structure<T: Scalar>(
     }
     blocks.retain(|b| !b.is_empty());
     let layout = CellBlockLayout::new(dofs.len(), blocks)?;
-    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    // Each DOF's place in the leaf, by a table: at a subcycle's group the
+    // band points are the whole operator's and most lie outside the leaf.
+    let mut place = vec![usize::MAX; dofs.last().map_or(0, |&j| j + 1)];
+    for (i, &j) in dofs.iter().enumerate() {
+        place[j] = i;
+    }
+    let leaf = |j: usize| place.get(j).copied().filter(|&i| i != usize::MAX);
     for (k, o) in ops.iter().enumerate() {
         if !in_w(k) {
             continue;
@@ -3263,6 +3294,9 @@ pub enum AdjRecord<T> {
 /// Executes the schedule over one macro step.
 struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
+    /// The revised initial state used as the default for algebraic solves
+    /// in a resident run.
+    initial_defaults: Option<&'a [T]>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
     p: std::borrow::Cow<'a, [f64]>,
@@ -3650,18 +3684,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             };
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<HashMap<String, Vec<f64>>> = Arc::new(match (loc, &regime) {
-                (Some(l), Some(r)) => l
-                    .located
-                    .iter()
-                    .cloned()
-                    .zip(r.values.iter().cloned())
-                    .collect(),
-                _ => HashMap::new(),
-            });
+            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
+                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
+                _ => Arc::from([]),
+            };
             let hold_scope = || {
                 (!tol.hold.is_empty())
-                    .then(|| TrialHoldScope::enter_with(tol.hold.clone(), preset.clone()))
+                    .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
             };
             // D211: the first pair's size is estimated from the child's
             // leaves at the state the leading nodes leave.
@@ -4094,6 +4123,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             rhs_calls: u64,
             integral: f64,
         }
+        // The groups are handed out costliest first by their last
+        // invocation's wall time (D216), in group order before the first and
+        // among equal costs; the merge below is in group order whatever
+        // order they ran in.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(groups[g].cost.load(Ordering::Relaxed)));
         let next = AtomicUsize::new(0);
         // The lowest index of a group that failed, or `usize::MAX`.
         let first_failed = AtomicUsize::new(usize::MAX);
@@ -4103,18 +4138,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let (tight_newton, t_start, min_map_time) =
             (self.tight_newton, self.t_start, self.min_map_time);
         let every_last = &self.every_last;
+        let initial_defaults = self.initial_defaults;
         let u0: &[T] = u;
         let work = || loop {
-            let g = next.fetch_add(1, Ordering::Relaxed);
-            // Groups are taken in order, so once one fails every group not
-            // yet taken comes after it.
-            if g >= groups.len() || first_failed.load(Ordering::Relaxed) < g {
+            let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
+            };
+            // Work is ordered by cost, so a later slot can still name an
+            // earlier group. Skip only the groups after the first failure.
+            if first_failed.load(Ordering::Relaxed) < g {
+                continue;
             }
+            let started = std::time::Instant::now();
             let mut uu = u0.to_vec();
             let mut pp = persist.to_vec();
             let mut ex = Exec {
                 sched,
+                initial_defaults,
                 p: p.clone(),
                 macro_index,
                 macro_dt,
@@ -4142,6 +4182,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 first_failed.fetch_min(g, Ordering::Relaxed);
             }
             let (tape, occ, rhs_calls, integral) = (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
             *slots[g].lock().expect("group slot") = Some(Done {
                 n,
                 u: uu,
@@ -4189,6 +4231,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         Ok(counts)
     }
 
+    fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
+        match self.initial_defaults {
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            None => Cow::Borrowed(plan),
+        }
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -4226,9 +4275,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         dofs: &d.info.dofs,
                         u: &uf,
                         t: t0,
+                        team: None,
                     };
+                    let initial = self.solve_initial(&d.info.dofs, &d.initial);
                     let o = run_solve(
-                        &r, &d.info, params, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, params, &d.pnames, &d.init, &warm, &initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -4520,6 +4571,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 dofs: &s.info.dofs,
                                 u: &uf,
                                 t: t0,
+                                team: None,
                             };
                             crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
                         } else {
@@ -4531,19 +4583,32 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     None => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-                        let warm: Vec<f64> = if s.warm_initial {
-                            s.initial.clone()
+                        let initial = self.solve_initial(&s.info.dofs, &s.initial);
+                        let warm = if s.warm_initial {
+                            Cow::Borrowed(initial.as_ref())
                         } else {
-                            s.info.dofs.iter().map(|&j| uf[j]).collect()
+                            Cow::Owned(s.info.dofs.iter().map(|&j| uf[j]).collect::<Vec<_>>())
                         };
+                        // D217: on the run's threads, outside any cell
+                        // scope of a subcycle's group.
+                        let threads = self
+                            .sched
+                            .group_threads
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let team = s
+                            .team
+                            .as_ref()
+                            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
+                            .map(|team| crate::algebraic::Team { team, threads });
                         let r = Residual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
                             u: &uf,
                             t: t0,
+                            team,
                         };
                         let o = run_solve(
-                            &r, &s.info, params, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -5594,6 +5659,31 @@ impl<T: Scalar> RunSpec<T> {
             false,
             self.history || self.functional.is_some(),
             None,
+            false,
+        )
+    }
+
+    /// Runs with revised model defaults, without rebuilding the schedule
+    /// (D218). The supplied initial state also supplies the initial
+    /// guesses for algebraic solves and for warm-start recovery.
+    pub fn forward_with_initial_defaults(
+        &self,
+        u0: &[T],
+        p: &[f64],
+    ) -> Result<ForwardRun<T>, Error> {
+        if u0.len() != self.problem.n {
+            return Err(Error::Config(
+                "initial state does not match the plan's state layout".into(),
+            ));
+        }
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+            None,
+            true,
         )
     }
 
@@ -5628,6 +5718,7 @@ impl<T: Scalar> RunSpec<T> {
                 counts: [0; 3],
                 sinks: None,
             }),
+            false,
         )
     }
 
@@ -5722,7 +5813,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Runs forward and keeps the tape and checkpoints for later replay.
     pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false, true, None)
+        self.run(u0, p, None, false, true, None, false)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -5730,7 +5821,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false, true, None)
+        self.run(u0, p, Some(tape), false, true, None, false)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -5739,9 +5830,10 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true, true, None)
+        self.run(u0, p, Some(tape), true, true, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         u0: &[T],
@@ -5750,6 +5842,7 @@ impl<T: Scalar> RunSpec<T> {
         tight_newton: bool,
         history: bool,
         start: Option<Start<T>>,
+        use_initial_defaults: bool,
     ) -> Result<ForwardRun<T>, Error> {
         if self.backend == crate::xla_step::StepBackend::XlaStep {
             if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
@@ -5979,6 +6072,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
                 sample,
+                use_initial_defaults.then_some(u0),
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -6125,6 +6219,7 @@ impl<T: Scalar> RunSpec<T> {
             Some(every),
             None,
             None,
+            None,
         )
     }
 
@@ -6142,6 +6237,7 @@ impl<T: Scalar> RunSpec<T> {
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
+        initial_defaults: Option<&[T]>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
         let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
@@ -6153,6 +6249,7 @@ impl<T: Scalar> RunSpec<T> {
         let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
+            initial_defaults,
             p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
