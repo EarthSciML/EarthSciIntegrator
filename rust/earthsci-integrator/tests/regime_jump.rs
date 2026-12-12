@@ -143,7 +143,8 @@ fn event_error_is_controlled_after_a_cancelling_trial() {
         "operators": {"dyn": {"select": {"variables": ["Box.x", "Box.z"]}}},
         "step": {"dt": 1},
         "schedule": {"subcycle": {"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"},
-            "tolerance": {"reltol": 1e-7, "abstol": 1e-7, "hold": ["Box.before"], "locate": ["Box.before"]}}
+            "tolerance": {"reltol": 1e-7, "abstol": 1e-7, "error_outputs": true,
+                "hold": ["Box.before"], "locate": ["Box.before"]}}
     });
     let (out, spec) = run("cancelled_error", &rc, "regime_event_error.esm");
     // The first trial spans [0, 1], where both estimates are zero. An
