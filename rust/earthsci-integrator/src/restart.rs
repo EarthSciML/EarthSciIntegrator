@@ -376,6 +376,8 @@ mod tests {
             eold: e,
             pid_eps: [e / 3.0, -e / 7.0],
             accepted_any: true,
+            reject_last: false,
+            reject_more: false,
         };
         let unit = |c: f64| LeafPersist {
             proposal: Some(c * 1e-3),

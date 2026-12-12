@@ -1,4 +1,5 @@
-//! Step-size controllers (spec/methods.md §8): PI (default), I and PID.
+//! Step-size controllers (spec/methods.md §8): PI (default), I, PID and, for
+//! KPP's Rosenbrock methods, KPP's own rule (§8.7, D222).
 //!
 //! `q` is the factor that divides `h` (OrdinaryDiffEq's convention).
 
@@ -10,6 +11,8 @@ pub enum ControllerKind {
     PI,
     I,
     PID,
+    /// KPP's own rule (`rosenbrock.f90`), for KPP methods only (spec/methods.md §8.7).
+    KPP,
 }
 
 /// The controller's error history, part of a leaf's persistent state
@@ -22,6 +25,12 @@ pub struct ControllerState {
     pub pid_eps: [f64; 2],
     /// Whether the leaf has accepted a step this run (`qmax_first_step` before).
     pub accepted_any: bool,
+    /// KPP: the previous attempt was rejected (KPP's `RejectLastH`).
+    #[serde(default)]
+    pub reject_last: bool,
+    /// KPP: the two previous attempts were rejected (KPP's `RejectMoreH`).
+    #[serde(default)]
+    pub reject_more: bool,
 }
 
 /// The outcome of the controller on one step attempt.
@@ -51,6 +60,18 @@ pub struct Controller {
     pub accept_safety: f64,
     pub order: u32,
     pub embedded_order: u32,
+    /// KPP's `FacMin`, `FacMax`, `FacRej`, `FacSafe` and `ros_ELO` (KPP only).
+    pub kpp: Option<KppConstants>,
+}
+
+/// KPP's step-size constants (spec/methods.md §8.7), from the table's `kpp` entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KppConstants {
+    pub fac_min: f64,
+    pub fac_max: f64,
+    pub fac_rej: f64,
+    pub fac_safe: f64,
+    pub elo: f64,
 }
 
 /// Intermediate values of one evaluation, kept between the decision and the
@@ -68,9 +89,20 @@ pub struct Evaluation {
 
 impl Controller {
     /// The controller for a method's table, or `None` when it has no
-    /// error estimate.
+    /// error estimate, or when `kind` is KPP and the method is not one of
+    /// KPP's (its table has no `kpp` entry).
     pub fn new(kind: ControllerKind, t: &Tableau) -> Option<Self> {
         let c: &ControllerConstants = t.controller.as_ref()?;
+        let kpp = t.kpp.as_ref().map(|k| KppConstants {
+            fac_min: k.controller.fac_min,
+            fac_max: k.controller.fac_max,
+            fac_rej: k.controller.fac_rej,
+            fac_safe: k.controller.fac_safe,
+            elo: k.elo,
+        });
+        if kind == ControllerKind::KPP && kpp.is_none() {
+            return None;
+        }
         Some(Controller {
             kind,
             beta1: c.beta1,
@@ -87,6 +119,7 @@ impl Controller {
             accept_safety: c.pid_accept_safety,
             order: t.order,
             embedded_order: t.embedded_order.unwrap_or(t.order),
+            kpp,
         })
     }
 
@@ -97,6 +130,8 @@ impl Controller {
             eold: self.qoldinit,
             pid_eps: [1.0, 1.0],
             accepted_any: false,
+            reject_last: false,
+            reject_more: false,
         }
     }
 
@@ -153,6 +188,25 @@ impl Controller {
                     eps1: 0.0,
                 }
             }
+            ControllerKind::KPP => {
+                // rosenbrock.f90:631-633: Fac = MIN(FacMax, MAX(FacMin,
+                // FacSafe/Err**(ONE/ros_ELO))); E = 0 gives FacMax. `q` holds
+                // Fac, the factor that MULTIPLIES h.
+                let k = self.kpp.expect("KPP controller has KPP constants");
+                let fac = k
+                    .fac_max
+                    .min(k.fac_min.max(k.fac_safe / e.powf(1.0 / k.elo)));
+                Evaluation {
+                    decision: if e <= 1.0 {
+                        Decision::Accept
+                    } else {
+                        Decision::Reject
+                    },
+                    q11: 0.0,
+                    q: fac,
+                    eps1: 0.0,
+                }
+            }
             ControllerKind::PID => {
                 let k = self.order.min(self.embedded_order) as f64 + 1.0;
                 let ep = e.max(f64::EPSILON);
@@ -200,18 +254,51 @@ impl Controller {
                 s.pid_eps[0] = ev.eps1;
                 h_base * phi
             }
+            ControllerKind::KPP => {
+                // rosenbrock.f90:640-648: Hnew = H*Fac, no larger than H right
+                // after a rejection; both rejection flags cleared.
+                let mut hn = h_base * ev.q;
+                if s.reject_last {
+                    hn = hn.min(h_base);
+                }
+                s.reject_last = false;
+                s.reject_more = false;
+                hn
+            }
         };
         s.accepted_any = true;
         out
     }
 
-    /// The new size after a step of size `h` was rejected by its error estimate.
-    pub fn reject(&self, ev: &Evaluation, h: f64) -> f64 {
+    /// The new size for a rejection, without advancing the controller history.
+    /// A singular iteration matrix uses this with a synthetic error of 2 (§8.5).
+    pub fn rejection_size(&self, s: &ControllerState, ev: &Evaluation, h: f64) -> f64 {
         match self.kind {
             ControllerKind::PI => h / (1.0 / self.qmin).min(ev.q11 / self.gamma),
             ControllerKind::I => h / ev.q,
             ControllerKind::PID => h * ev.q,
+            ControllerKind::KPP => {
+                // rosenbrock.f90:650-656: Hnew = H*Fac, or H*FacRej from the
+                // third rejection in a row on.
+                let k = self.kpp.expect("KPP controller has KPP constants");
+                if s.reject_more {
+                    h * k.fac_rej
+                } else {
+                    h * ev.q
+                }
+            }
         }
+    }
+
+    /// The new size after a step of size `h` was rejected by its error
+    /// estimate. Only KPP's rule keeps rejection history in `s`.
+    pub fn reject(&self, s: &mut ControllerState, ev: &Evaluation, h: f64) -> f64 {
+        let hn = self.rejection_size(s, ev, h);
+        if self.kind == ControllerKind::KPP {
+            s.reject_more = s.reject_last;
+            s.reject_last = true;
+        }
+        hn
     }
 }
 
@@ -233,8 +320,37 @@ mod tests {
         assert!(s.accepted_any);
         let ev = c.evaluate(&s, 4.0);
         assert_eq!(ev.decision, Decision::Reject);
-        let hr = c.reject(&ev, 0.1);
+        let hr = c.reject(&mut s, &ev, 0.1);
         assert_eq!(hr, 0.1 / (5.0f64).min(4.0f64.powf(0.14) / 0.9));
+    }
+
+    #[test]
+    fn kpp_rule() {
+        // rosenbrock.f90's rule on KPP_Rodas3 (ros_ELO = 3).
+        let t = tableau("KPP_Rodas3").unwrap();
+        assert!(Controller::new(ControllerKind::KPP, tableau("Rodas3").unwrap()).is_none());
+        let c = Controller::new(ControllerKind::KPP, t).unwrap();
+        let mut s = c.initial_state();
+        let fac = |e: f64| 6.0f64.min(0.2f64.max(0.9 / e.powf(1.0 / 3.0)));
+        // An accepted step grows by Fac, at most 6.
+        let ev = c.evaluate(&s, 0.5);
+        assert_eq!(ev.decision, Decision::Accept);
+        assert_eq!(c.accept(&mut s, &ev, 0.5, 0.6), 0.6 * fac(0.5));
+        let ev = c.evaluate(&s, 0.0);
+        assert_eq!(c.accept(&mut s, &ev, 0.0, 1.0), 6.0);
+        // Three rejections in a row: Fac, Fac, then FacRej.
+        let ev = c.evaluate(&s, 8.0);
+        assert_eq!(ev.decision, Decision::Reject);
+        assert_eq!(c.reject(&mut s, &ev, 1.0), fac(8.0));
+        assert_eq!(c.reject(&mut s, &ev, 1.0), fac(8.0));
+        assert_eq!(c.reject(&mut s, &ev, 1.0), 0.1);
+        assert!(s.reject_last && s.reject_more);
+        // After a rejection an accepted step does not grow, and the flags clear.
+        let ev = c.evaluate(&s, 0.01);
+        assert_eq!(c.accept(&mut s, &ev, 0.01, 2.0), 2.0);
+        assert!(!s.reject_last && !s.reject_more);
+        let ev = c.evaluate(&s, 0.01);
+        assert_eq!(c.accept(&mut s, &ev, 0.01, 2.0), 2.0 * fac(0.01));
     }
 
     #[test]

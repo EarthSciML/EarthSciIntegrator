@@ -5,7 +5,7 @@
 
 using EarthSciIntegrator
 using EarthSciIntegrator: TABLEAUS, ControllerState, Tolerances, error_norm, controller_factor!, controller_accept!,
-    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, stop_rule, macro_bounds,
+    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, KPP_CONTROLLER, stop_rule, macro_bounds,
     UnsupportedError, ConfigError, LeafRecord, read_tape, tape_string
 using ForwardDiff
 using JSON
@@ -87,12 +87,30 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         cs.accepted_any = true
         q = controller_factor!(cs, PI_CONTROLLER, cc, 4.0, tab)
         @test !accepts(PI_CONTROLLER, cc, 4.0, q)
-        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
+        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1, tab) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
         @test controller_factor!(cs, PI_CONTROLLER, cc, 0.0, tab) == 1 / 10
         qi = controller_factor!(cs, I_CONTROLLER, cc, 2.0, tab)
         @test qi == max(1 / 10, min(5.0, 2.0^(1 / 5) / 0.9))
         φ = controller_factor!(cs, PID_CONTROLLER, cc, 0.5, tab)
         @test φ ≈ 1 + atan(2.0^(0.14 / 5) - 1)
+        # KPP's rule (spec/methods.md §8.7) on KPP_Rodas3 (ros_ELO = 3).
+        kt = TABLEAUS["KPP_Rodas3"]
+        kc = kt.controller
+        ks = ControllerState(kc)
+        fac(E) = min(6.0, max(0.2, 0.9 / E^(1 / 3)))
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.5, kt)
+        @test F == fac(0.5) && accepts(KPP_CONTROLLER, kc, 0.5, F)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.5, F, 0.6) == 0.6 * fac(0.5)
+        @test controller_factor!(ks, KPP_CONTROLLER, kc, 0.0, kt) == 6.0
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 8.0, kt)
+        @test !accepts(KPP_CONTROLLER, kc, 8.0, F)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == 0.1
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.01, kt)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0   # no growth after a rejection
+        @test !ks.reject_last && !ks.reject_more
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0 * fac(0.01)
         @test propose(0.3, 1.0, 0.0, 10.0) == (1.0 + 0.3) - 1.0
         @test propose(0.3, 1.0, 0.0, 0.2) == 0.2
         # Landing on stops (spec/methods.md §10).
@@ -113,6 +131,27 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         h, nf = EarthSciIntegrator.initial_step(f!, prob.u0, 0.0, 5, Tolerances(1.0e-8, fill(1.0e-10, 2)), 0.0, 6.3)
         @test nf == 2
         @test 1.0e-6 < h < 1.0e-1
+    end
+
+    @testset "KPP minimum step and singular retry" begin
+        control = Dict{String, Any}("controller" => "KPP", "dtmin" => 0.001)
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+            "schedule" => Dict("leaf" => "decay", "alg" => "KPP_Rodas3", "control" => control),
+            "step" => Dict("dt" => 1.0)
+        )
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [0.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test [first(r.steps) for r in run.tape.records if r isa LeafRecord] == [(0.0, 0.001), (1.0, 0.001)]
+
+        # With h = 1 and gamma = 1/2, the first iteration matrix is zero.
+        # At shorter steps the equilibrium u = 0 has zero estimated error.
+        delete!(control, "dtmin")
+        control["dt0"] = 1.0
+        cfg["step"]["dt"] = 2.0
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [-2.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test (run.accepted, run.rejected) == (2, 1)
     end
 
     @testset "run configs refused with clear errors" begin

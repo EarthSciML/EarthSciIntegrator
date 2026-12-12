@@ -10,7 +10,7 @@ use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Str
 use crate::planned::{ColumnPoints, PlannedOperator};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
-use earthsci_integrator_solvers::controller::{Controller, Decision};
+use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
 use earthsci_integrator_solvers::erk::{ErkForm, ErkWork, ExplicitRk};
 use earthsci_integrator_solvers::implicit::{
     Implicit, ImplicitForm, ImplicitOutcome, ImplicitWork, NewtonMode, Part,
@@ -2054,9 +2054,20 @@ impl<T: Scalar> LeafSpec<T> {
         } else {
             None
         };
+        // KPP's rule (spec/methods.md §8.7, D222): KPP's INTEGRATE starts
+        // every call afresh, from Hstart and with no rejection history, so
+        // every invocation of the leaf does.
+        let kpp_rule = ctrl.is_some_and(|c| c.kind == ControllerKind::KPP);
+        if kpp_rule {
+            persist.proposal = None;
+            persist.ctrl = ctrl.map(|c| c.initial_state());
+        }
         if adaptive && persist.proposal.is_none() {
             let h0 = match self.dt0 {
                 Some(d) => fix(d, t0),
+                // KPP's own Hstart without RCNTRL(3): MAX(Hmin, DeltaMin),
+                // DeltaMin = 1e-5 (rosenbrock.f90:339-340).
+                None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
                     let pb = self.params(call.p, &mut pbuf, 0.0, call);
@@ -2125,6 +2136,7 @@ impl<T: Scalar> LeafSpec<T> {
             // below dtmin is allowed only when the previous attempt was
             // accepted and this one lands on the stop, or when a located
             // crossing's bracket sized it (spec/methods.md §16.6).
+            // KPP may also start an invocation at exactly dtmin (§8.7).
             if h.is_nan() {
                 out.retcode = Retcode::DtNaN;
                 break;
@@ -2135,6 +2147,7 @@ impl<T: Scalar> LeafSpec<T> {
                 && ev.is_none()
                 && dtmin > 0.0
                 && h <= dtmin
+                && !(kpp_rule && iter == 1 && h == dtmin)
                 && (!prev_accepted || t + h < ts)
             {
                 out.retcode = Retcode::DtLessThanMin;
@@ -2195,8 +2208,10 @@ impl<T: Scalar> LeafSpec<T> {
                     // OrdinaryDiffEq's set_EEst!(integrator, 2). The step is
                     // rejected whatever the controller decides (under PID,
                     // E = 2 can pass accept_safety); the new size is the
-                    // controller's rejection size for E = 2.
-                    Some(ctrl.reject(&ctrl.evaluate(cs, e), h))
+                    // controller's rejection size for E = 2, with no change
+                    // to KPP's rejection flags.
+                    let ev = ctrl.evaluate(cs, e);
+                    Some(ctrl.rejection_size(cs, &ev, h))
                 } else if newton_fail {
                     // spec/methods.md §5.2 step 8, §8.5: h ← h/failfactor
                     // (OrdinaryDiffEqCore src/integrators/controllers.jl:488-491).
@@ -2208,7 +2223,7 @@ impl<T: Scalar> LeafSpec<T> {
                     let ev = ctrl.evaluate(cs, e);
                     match ev.decision {
                         // h is the step attempted, shortened if it was a stop step.
-                        Decision::Reject => Some(ctrl.reject(&ev, h)),
+                        Decision::Reject => Some(ctrl.reject(cs, &ev, h)),
                         Decision::Accept
                             if sw.is_some_and(|s| {
                                 !is_event && {

@@ -1011,6 +1011,9 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
             c == "auto" ? "PI" : c
         end
     )
+    if controller == KPP_CONTROLLER && tab.kpp === nothing
+        throw(ConfigError("leaf $(id): controller \"KPP\" is KPP's own step-size rule, for KPP's Rosenbrock methods only (spec/methods.md §8.7); $(tab.name) is not one"))
+    end
     maxiters = haskey(ctrl, "maxiters") ? Int(ctrl["maxiters"]) : (dt === nothing ? 1_000_000 : typemax(Int))
     dom = get(spec, "domain", nothing)
     nonneg = Int[]

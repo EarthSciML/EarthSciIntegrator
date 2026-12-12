@@ -743,7 +743,7 @@
         "dt0": {"$ref": "#/$defs/duration"},
         "dtmin": {"$ref": "#/$defs/duration"},
         "dtmax": {"$ref": "#/$defs/duration"},
-        "controller": {"enum": ["auto", "PI", "I", "PID"]},
+        "controller": {"enum": ["auto", "PI", "I", "PID", "KPP"]},
         "dt_scope": {
           "description": "Which DOFs share one step-size controller (spec/partitioning.md §2): the leaf, each shard or each cell. auto or omitted: cell for a pointwise leaf with block_diagonal storage and no bind_dt leaf parameter, global otherwise (D17, D97).",
           "enum": ["auto", "global", "shard", "cell"]

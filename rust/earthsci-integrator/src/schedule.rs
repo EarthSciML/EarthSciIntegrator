@@ -2064,6 +2064,12 @@ fn build_leaf_at<T: Scalar>(
     }
     // Model DOFs as indices into the leaf's state vector.
     let loc = |j: usize| dofs.binary_search(&j).ok();
+    if kind == ControllerKind::KPP && tab.kpp.is_none() {
+        return Err(Error::Config(format!(
+            "leaf {id}: controller \"KPP\" is KPP's own step-size rule, for KPP's Rosenbrock \
+             methods only (spec/methods.md §8.7); {alg} is not one"
+        )));
+    }
     let controller = if method.adaptive() {
         Controller::new(kind, tab)
     } else {
@@ -3302,6 +3308,7 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
         None | Some("auto") | Some("PI") => ControllerKind::PI,
         Some("I") => ControllerKind::I,
         Some("PID") => ControllerKind::PID,
+        Some("KPP") => ControllerKind::KPP,
         Some(o) => return Err(Error::Config(format!("leaf {id}: controller {o:?}"))),
     };
     match c.dt_scope.as_deref() {
