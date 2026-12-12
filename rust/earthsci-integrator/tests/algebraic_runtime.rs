@@ -181,9 +181,9 @@ fn chord_refreshes_the_jacobian_when_a_bound_releases() {
             bx["variables"]["z"]["default"] = json!(1.0);
             bx["variables"]["zmax"]["default"] = json!([10.0, 10.0]);
             let dz = json!({"op": "-", "args": [{"op": "index", "args": ["z", "i"]}, 1.0]});
-            bx["equations"][0]["lhs"]["expr"] = json!({"op": "-", "args": [
+            bx["equations"][0]["lhs"]["expr"] = json!({"op": "+", "args": [
                 2.0,
-                {"op": "*", "args": [2.25, dz.clone(), dz]}
+                {"op": "*", "args": [2.25, dz.clone(), dz.clone(), dz]}
             ]});
             cfg["schedule"]["method"] = json!({
                 "newton": {"chord": true},
@@ -194,7 +194,7 @@ fn chord_refreshes_the_jacobian_when_a_bound_releases() {
     .unwrap();
     // The first step moves the held row to zero, reducing the residual norm
     // from 1 to 0.25. The derivative at the old iterate is zero.
-    let root = 1.0 - (8.0_f64 / 9.0).sqrt();
+    let root = 1.0 - (8.0_f64 / 9.0).cbrt();
     assert!(close(&at_end(&run, &dofs, "Box.z"), &[root, root], 1e-12));
 }
 
