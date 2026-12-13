@@ -295,6 +295,33 @@ fn parameter_stencil_keeps_a_block() {
     assert_close(&run, &reference);
 }
 
+#[test]
+fn grouped_parameter_stencil_keeps_a_block() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/parameter_stencil_block");
+    let model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("block.run.json"));
+    config["time"]["end"] = json!(300);
+
+    // Each group's vert leaf holds one level, a proper subset of Col.c.
+    let mut leaf = config["schedule"]["sequence"][0].take();
+    leaf["dt"] = json!("step");
+    leaf["control"]["dt_scope"] = json!("global");
+    leaf["linsolve"] = json!("dense_lu");
+    config["schedule"]["sequence"][0] = json!({
+        "subcycle": leaf,
+        "group": ["lev"],
+        "tolerance": {"reltol": 1e-3}
+    });
+    let (reference, _, _) = run_config("parameter-stencil-grouped-dense", &model, &config);
+    for solver in ["block_lu", "sparse_block_lu"] {
+        config["schedule"]["sequence"][0]["subcycle"]["linsolve"] = json!(solver);
+        let (run, _, _) =
+            run_config(&format!("parameter-stencil-grouped-{solver}"), &model, &config);
+        assert_close(&run, &reference);
+    }
+}
+
 fn assert_close(run: &ForwardRun<f64>, reference: &ForwardRun<f64>) {
     let solution = run.final_state();
     assert_eq!(solution.len(), reference.final_state().len());

@@ -86,6 +86,7 @@ const CASES: &[(&str, &str)] = &[
     ("box_state_scale", "state_scale"),
     ("box_state_scale", "late_scale"),
     ("box_state_bound", "state_bound"),
+    ("box_held_step", "held_step"),
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),
@@ -125,6 +126,9 @@ const CASES: &[(&str, &str)] = &[
     ("map_parameter", "lagged"),
     ("mapped_unknown", "solved"),
     ("mapped_unknown", "mapped"),
+    ("no_operators", "auto"),
+    ("no_operators", "empty"),
+    ("no_states", "auto"),
     ("toy_source_decay_map", "limits"),
     ("toy_source_decay_map", "subcycle"),
     ("picard_pairing", "picard"),
@@ -1096,7 +1100,7 @@ fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
     // argument bands (D105), so `argument_bands` and
-    // `argument_behind_observed` (D226) are too, and none for
+    // `argument_behind_observed` (D227) are too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
     // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums

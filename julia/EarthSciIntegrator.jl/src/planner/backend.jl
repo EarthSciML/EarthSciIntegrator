@@ -2,6 +2,9 @@
 # §5.2.2), operator structure (§5.4), the Gershgorin bound (§5.4, §5.5.2), the
 # derived documents (§6) and validation (§8).
 
+"""The path of the state document (spec/plan.md §6.11, D226) in a plan directory."""
+const STATE_DOCUMENT = "derived/state.esm"
+
 """
     DerivedDocument
 
@@ -417,7 +420,7 @@ such variables, batched as the probes are ([`probe_batches`](@ref)). A
 batch whose argument probe fails is split in halves, down to single terms;
 a single term's that fails is `band_model_failed`, naming the term. Then
 the bands with respect to the parameters behind its observed arguments
-([`behind_variables`](@ref), D226), from behind probes: the same argument
+([`behind_variables`](@ref), D227), from behind probes: the same argument
 probe documents with those parameters as the states, so the observed
 arguments keep their definitions; batched and searched the same way.
 """
@@ -431,7 +434,7 @@ function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     for r in probe_batches(sub)
         _argument_bands!(out, b, ctx, terms, args, idx[r])
     end
-    # The behind probes (D226): the observed arguments keep their
+    # The behind probes (D227): the observed arguments keep their
     # definitions, and the parameters behind them are states, so what those
     # definitions read at other cells is counted.
     behind = [behind_variables(m, ctx.axes, a) for a in args]
@@ -729,11 +732,16 @@ The observed a named intermediate of EarthSciASTDiff stands for
 function intermediate_observed(n::AbstractString)
     i = findlast('.', n)
     scope, base = i === nothing ? ("", n) : (n[1:i], n[(i + 1):end])
-    (length(base) > 4 && base[1:4] in ("_du_", "_dp_", "_df_")) || return String(n)
-    rest = rstrip(base[5:end], '_')
+    pre = findfirst(p -> startswith(base, p), ("_du_", "_dp_", "_df_"))
+    pre === nothing && return String(n)
+    # Byte-index arithmetic stays on char boundaries (`prevind`/`nextind`)
+    # so non-ASCII names such as `η_ω` pass through.
+    rest = rstrip(SubString(base, 5), '_')
     j = findlast('_', rest)
-    (j === nothing || j == 1 || j == length(rest) || !all(isdigit, rest[(j + 1):end])) && return String(n)
-    return scope * rest[1:(j - 1)]
+    j === nothing && return String(n)
+    mid, k = SubString(rest, 1, prevind(rest, j)), SubString(rest, nextind(rest, j))
+    (isempty(mid) || isempty(k) || !all(isdigit, k)) && return String(n)
+    return scope * mid
 end
 
 """
@@ -741,14 +749,16 @@ end
 definition references a state, transitively (§5.4). A named intermediate
 counts as the observed it stands for.
 """
-function linear_in_u(m::PlanModel, entries)
-    names = Set{String}(intermediate_observed(n) for en in entries for n in EarthSciAST.free_variables(en.band.coef))
-    return state_independent(m, names)
+function linear_in_u(m::PlanModel, sv, entries)
+    names = (n for en in entries for n in EarthSciAST.free_variables(en.band.coef))
+    return state_independent(m, sv, names)
 end
 
-function state_independent(m::PlanModel, names)
-    any(n -> is_state(m, n), names) && return false
-    for o in live_observeds(m, names), r in get(m.observed_rhs, o, ASTExpr[])
+function state_independent(m::PlanModel, sv, names)
+    # ASTDiff avoids collisions with declarations in the differentiated system.
+    resolved = Set{String}(haskey(sv.variables, n) ? n : intermediate_observed(n) for n in names)
+    any(n -> is_state(m, n), resolved) && return false
+    for o in live_observeds(m, resolved), r in get(m.observed_rhs, o, ASTExpr[])
         any(n -> is_state(m, n), EarthSciAST.free_variables(r)) && return false
     end
     return true
@@ -759,7 +769,7 @@ Linearity from the local derivatives before recurrence composition (§5.4).
 A path through a recurrence is linear if its incoming bands and the lag
 bands along the path are state-independent.
 """
-function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
+function pattern_linearity(m::PlanModel, sv, ext::EarthSciASTDiff.ExtendedBands)
     recurrence_rows = Dict(r.name => EarthSciASTDiff.JacEntry[] for r in ext.recurrences)
     for en in ext.rec_rows
         push!(recurrence_rows[en.u], en)
@@ -799,7 +809,7 @@ function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
     for en in ext.rows
         reaches_state(en.v) && record_band!(en.band)
     end
-    return state_independent(m, Set{String}(intermediate_observed(n) for n in names))
+    return state_independent(m, sv, names)
 end
 
 function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
@@ -810,7 +820,7 @@ function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
         refuse_failing_term(b, ctx, op.terms)
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate operator $(op.name): " * sprint(showerror, e))
     end
-    return pattern_linearity(ctx.model, ext)
+    return pattern_linearity(ctx.model, sv, ext)
 end
 
 """`true` when the operator's right-hand-side document references `t` in a state equation or in the definition of an observed it keeps (§5.4)."""
@@ -1055,7 +1065,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),
-        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.entries)),
+        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.sv, a.entries)),
         "depends_on_t" => depends_on_t(m, op),
         "bands" => Any[a.band_dicts...]
     )
@@ -1242,6 +1252,13 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             b.observed_docs[path] = d
             derived[path] = Dict{String, Any}("kind" => "switching", "operator" => n.id, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
         end
+    end
+    # §6.11 (D226): with no right-hand-side or residual document, the state
+    # document, from which a runtime takes the layout, u0 and parameters.
+    if isempty(names)
+        d = DerivedDocument(rhs_document(m, "state", Term[]))
+        b.observed_docs[STATE_DOCUMENT] = d
+        derived[STATE_DOCUMENT] = Dict{String, Any}("kind" => "state", "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
     end
     # D196: the coupling test of each subcycle with group, after the map and
     # limit documents, before pass 8.

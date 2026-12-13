@@ -959,6 +959,56 @@ fn whole_scheme_converges() {
     }
 }
 
+#[test]
+fn automatic_theta_keeps_independent_tracers_in_scalar_blocks() {
+    use earthsci_integrator::planned::load_plan;
+    use earthsci_integrator_planner::astdiff::AstDiffBands;
+    use earthsci_integrator_planner::{plan, Options};
+    use serde_json::Value;
+    use std::path::Path;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/parameter_stencil_block");
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(fixture.join(name)).unwrap()).unwrap()
+    };
+    let mut model = read("model.esm");
+    let col = &mut model["models"]["Col"];
+    let tracer = col["variables"]["c"].clone();
+    col["variables"]["tracer"] = tracer;
+    // Give the tracer the same parameter-only stencil as c, with its own
+    // diagonal state Jacobian and no dependence on c.
+    let equations = col["equations"].as_array_mut().unwrap();
+    let mut tracer_eq = equations[1].clone();
+    tracer_eq["lhs"]["args"][0] = json!("tracer");
+    tracer_eq["rhs"] = tracer_eq["rhs"]["args"][0].clone();
+    tracer_eq["rhs"]["expr"]["args"][1]["args"][0] = json!("tracer");
+    equations.push(tracer_eq);
+
+    let mut config = read("block.run.json");
+    config["schedule"] = json!({"split_explicit": {
+        "slow": ["horiz", "chemistry"], "fast": ["vert"], "alg": "WRF_RK3", "substeps": 2
+    }});
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("case.run.json");
+    std::fs::write(dir.path().join("model.esm"), model.to_string()).unwrap();
+    std::fs::write(&input, config.to_string()).unwrap();
+    let planned = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    assert!(planned.structures["vert"].block.is_some());
+    planned.write(dir.path()).unwrap();
+    let lp = load_plan::<f64>(dir.path()).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let fast = &spec.schedule.splits[0].fast[0];
+    assert_eq!(fast.dofs.len(), 2 * 5 * 3 * 4);
+    assert_eq!(
+        fast.structure,
+        Structure::BlockDiagonal {
+            ncells: fast.dofs.len(),
+            n: 1,
+        }
+    );
+}
+
 /// Planned end to end: a model whose fast part is a damped oscillator in
 /// each of three cells (`Fu`: u' = −ω p, `Fp`: p' = ω u − c p, coupled to
 /// its own state, so a θ-step) and whose slow part is a tracer that decays

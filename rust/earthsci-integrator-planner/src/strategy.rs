@@ -244,7 +244,7 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
         // A column leaf whose operators all keep their couplings inside a
         // cell (each has `structure.block`, D224) takes the block row when
         // its states allow block storage: its column locality comes from
-        // what it reads at other cells, not from its Jacobian (D226).
+        // what it reads at other cells, not from its Jacobian (D227).
         Class::Column => {
             let storage =
                 (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
@@ -598,7 +598,7 @@ mod tests {
         assert_eq!(r.linsolve, Some(json!({"banded": {}})));
         assert_eq!(r.dt_scope, "global");
         // One column only by what it reads at other cells, every operator
-        // with a block, takes the block row (D226).
+        // with a block, takes the block row (D227).
         let r = resolve_leaf(&auto, &facts(Class::Column, true), "/s").unwrap();
         assert_eq!(r.alg, "TRBDF2");
         assert_eq!(

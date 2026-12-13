@@ -26,6 +26,42 @@ function with_observed_shape_variant(f, edit, fixture, case)
     end
 end
 
+@testset "Unicode band coefficient names preserve linearity" begin
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "end" => 1),
+        "operators" => Dict("runoff" => Dict("select" => Dict("components" => "Runoff"))),
+        "schedule" => Dict("leaf" => "runoff", "alg" => "auto"), "step" => Dict("dt" => 0.1),
+    )
+    # The first coefficient used to split a UTF-8 character. The last
+    # two use a declared variable whose name looks like an intermediate.
+    for (state, coefficient, linear) in (("h", "ηℓ_ω_s", true), ("_du_η_1", "_du_η_1", false), ("η", "_du_η_1", true))
+        variables = Dict(state => Dict("type" => "unknown", "default" => 1.0))
+        if state != coefficient
+            variables[coefficient] = Dict("type" => "parameter", "default" => 0.5)
+        end
+        model = Dict(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "non-ascii"),
+            "models" => Dict(
+                "Runoff" => Dict(
+                    "variables" => variables,
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => [state], "wrt" => "t"),
+                            "rhs" => Dict("op" => "*", "args" => [Dict("op" => "-", "args" => [coefficient]), state]),
+                        ),
+                    ],
+                ),
+            ),
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "runoff.run.json")
+            write(path, JSON.json(config))
+            @test EarthSciIntegrator.plan(path).ctx.ops["runoff"].structure["linear_in_u"] == linear
+        end
+    end
+end
+
 @testset "frozen-only bands retain nested contraction sites" begin
     # The table's bracket condition reads a[j], but its derivative is zero.
     # A frozen-only operator reports the structural site alongside the
@@ -641,7 +677,10 @@ const PLAN_FILES = String[]
                 [
                     "derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
                         if haskey(get(n.spec, "tolerance", Dict()), "locate")
-                ]
+                ],
+                # §6.11 (D226): with no right-hand-side or residual document,
+                # the state document.
+                isempty(ops) ? ["derived/state.esm"] : String[]
             )
         )
         for o in ops, k in product_kinds(o)
@@ -654,7 +693,10 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
+            if x["kind"] == "state"
+                @test !haskey(x, "operator")
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => "state")
+            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and

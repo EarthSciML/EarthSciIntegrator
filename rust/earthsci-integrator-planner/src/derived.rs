@@ -500,7 +500,7 @@ pub fn argument_variables(
 }
 
 /// The parameters behind term `t`'s observed argument variables (§5.2.2,
-/// D226): every parameter with a declared shape that has a dimension on a
+/// D227): every parameter with a declared shape that has a dimension on a
 /// horizontal or the vertical axis or on a declared face set, that the
 /// definition of an observed of `args` (the term's
 /// [`argument_variables`]) reads, directly or through other observeds'

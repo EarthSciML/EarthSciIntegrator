@@ -467,7 +467,7 @@ end
     behind_variables(m, axes, args) -> Vector{String}
 
 The parameters behind a term's observed argument variables `args` (§5.2.2,
-D226): every parameter with a declared shape that has a dimension on a
+D227): every parameter with a declared shape that has a dimension on a
 horizontal or the vertical axis or on a declared face set, that the
 definition of an observed of `args` reads, directly or through other
 observeds' definitions (a held observed's is not followed). The argument

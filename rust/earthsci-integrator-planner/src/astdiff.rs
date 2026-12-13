@@ -190,7 +190,7 @@ pub(crate) fn pattern_linearity(
         std::iter::once(&band.coef)
             .chain(&band.cidx)
             .chain(&band.guard)
-            .all(|expr| crate::structure::state_independent(expr, state_dependent))
+            .all(|expr| crate::structure::state_independent(expr, sv, state_dependent))
     };
     let mut memo = HashMap::new();
     Ok(ext.rows.iter().all(|en| {
@@ -610,7 +610,7 @@ impl BandSource for AstDiffBands {
     /// A batch whose argument probe fails is split in halves, down to single
     /// terms; a single term's that fails is `band_model_failed` for it. Then
     /// the bands with respect to the parameters behind its observed
-    /// arguments ([`derived::behind_variables`], D226), from behind probes:
+    /// arguments ([`derived::behind_variables`], D227), from behind probes:
     /// the same argument probe documents with those parameters as the
     /// states, so the observed arguments keep their definitions; batched and
     /// searched the same way.
@@ -630,7 +630,7 @@ impl BandSource for AstDiffBands {
         for r in probe_batches(&sub, LARGE_TERM_NODES) {
             argument_search(info, terms, &args, &idx[r], &mut out)?;
         }
-        // The behind probes (D226): the observed arguments keep their
+        // The behind probes (D227): the observed arguments keep their
         // definitions, and the parameters behind them are states, so what
         // those definitions read at other cells is counted.
         let behind: Vec<BTreeSet<String>> = args
