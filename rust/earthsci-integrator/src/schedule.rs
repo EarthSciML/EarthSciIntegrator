@@ -1866,25 +1866,37 @@ fn build_leaf_at<T: Scalar>(
                     }
                 }
             }
-            // A Theta leaf can read a neighbouring column through a state that
-            // is fixed during the solve. Only edges between unknowns enter W.
+            // Only edges between unknowns enter a Theta leaf's W. Refine
+            // even the cell blocks of a nonpointwise operator: a parameter
+            // stencil can leave its unknowns independent within each cell.
             let auto_solver = l.linsolve.as_ref().is_none_or(|v| v == "auto");
             if tab.family == Family::Theta && in_w(0) && auto_solver && l.coupled.is_none() {
-                if let (Structure::Dense, [op]) = (structure, ops.as_slice()) {
-                    if let Some(planned) = op
-                        .as_any()
-                        .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                let planned = match ops.as_slice() {
+                    [op]
+                        if structure == Structure::Dense
+                            || op.locality_class() != Some("pointwise") =>
                     {
-                        structure = interleaved_blocks(&dofs, &planned.points).unwrap_or(structure);
-                        if let Structure::BlockDiagonal { ncells, n } = structure {
-                            let edges = planned.points.iter().filter_map(|&(_, row, col)| {
-                                Some((
-                                    dofs.binary_search(&row).ok()? / ncells,
-                                    dofs.binary_search(&col).ok()? / ncells,
-                                ))
-                            });
-                            block_reduction = earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(n, edges).map(Arc::new);
-                        }
+                        op.as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                    }
+                    _ => None,
+                };
+                if let Some(planned) = planned {
+                    if let Some(Structure::BlockDiagonal { ncells, n }) =
+                        interleaved_blocks(&dofs, &planned.points)
+                    {
+                        structure = Structure::BlockDiagonal { ncells, n };
+                        let edges = planned.points.iter().filter_map(|&(_, row, col)| {
+                            Some((
+                                dofs.binary_search(&row).ok()? / ncells,
+                                dofs.binary_search(&col).ok()? / ncells,
+                            ))
+                        });
+                        block_reduction =
+                            earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(
+                                n, edges,
+                            )
+                            .map(Arc::new);
                     }
                 }
             }

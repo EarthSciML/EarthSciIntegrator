@@ -1598,33 +1598,43 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         if !self.blockable {
             return Ok(Structure::Dense);
         }
-        // The leaf's own states: those with a DOF in `dofs`. Each must be
-        // whole (every DOF of it in the leaf) and they must make up the
-        // leaf, so that, states being contiguous in canonical order, the
-        // leaf's state vector is species-major with ncells cells: leaf index
-        // k·ncells + c is cell c of the k-th own state.
-        let mut own: Vec<&Vec<usize>> = Vec::new();
-        let mut whole = 0;
+        // Each state must have the same shape and contribute the same cells.
+        // A grouped subcycle (D196) can contribute a subset of those cells.
+        // In canonical order the leaf is still species-major: leaf index
+        // k·ncells + c is cell c of the k-th state.
+        let mut layout: Option<(&[usize], usize, &[usize])> = None;
+        let mut covered = 0;
+        let mut n = 0;
         for (start, ext) in &self.states {
             let len: usize = ext.iter().product();
             let lo = dofs.partition_point(|&j| j < *start);
             let hi = dofs.partition_point(|&j| j < start + len);
-            if hi > lo {
-                if hi - lo != len {
-                    return Ok(Structure::Dense);
-                }
-                own.push(ext);
-                whole += len;
+            if lo == hi {
+                continue;
             }
+            let cells = &dofs[lo..hi];
+            let (shape, first_start, first_cells) = *layout.get_or_insert((ext, *start, cells));
+            if ext.as_slice() != shape
+                || cells.len() != first_cells.len()
+                || (cells.len() != len
+                    && !cells
+                        .iter()
+                        .map(|&j| j - *start)
+                        .eq(first_cells.iter().map(|&j| j - first_start)))
+            {
+                return Ok(Structure::Dense);
+            }
+            covered += cells.len();
+            n += 1;
         }
-        let Some(&shape) = own.first() else {
+        let Some((_, _, first_cells)) = layout else {
             return Ok(Structure::Dense);
         };
-        let ncells: usize = shape.iter().product();
-        if whole != dofs.len() || own.iter().any(|e| *e != shape) {
+        if covered != dofs.len() {
             return Ok(Structure::Dense);
         }
-        // A pointwise operator's entries in the leaf stay inside their cell.
+        let ncells = first_cells.len();
+        // The operator's Jacobian entries in the leaf stay inside their cell.
         let loc = |j: usize| dofs.binary_search(&j).ok();
         for &(_, r, c) in &self.points {
             if let (Some(lr), Some(lc)) = (loc(r), loc(c)) {
@@ -1636,10 +1646,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 }
             }
         }
-        Ok(Structure::BlockDiagonal {
-            ncells,
-            n: own.len(),
-        })
+        Ok(Structure::BlockDiagonal { ncells, n })
     }
     fn locality_class(&self) -> Option<&str> {
         Some(&self.class)
