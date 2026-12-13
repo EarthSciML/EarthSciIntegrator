@@ -1229,7 +1229,7 @@ function plan_problem(
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
-    # document instead (spec/plan.md §6.11, D223).
+    # document instead (spec/plan.md §6.11, D226).
     isempty(names) && !haskey(plan["derived"], STATE_DOCUMENT) &&
         throw(ConfigError("the plan's schedule advances no operator and the plan has no state document"))
     function checked_rel(rel, what)

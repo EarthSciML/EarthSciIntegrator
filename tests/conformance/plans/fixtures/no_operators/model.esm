@@ -2,7 +2,7 @@
   "esm": "1.3.0",
   "metadata": {
     "name": "no_operators",
-    "description": "M2 planner fixture: states whose equations have no right-hand-side terms (D(x) = 0, D(y) = 0), so the model has no operator and the auto schedule is the empty sequence (D223)."
+    "description": "M2 planner fixture: states whose equations have no right-hand-side terms (D(x) = 0, D(y) = 0), so the model has no operator and the auto schedule is the empty sequence (D226)."
   },
   "models": {
     "M": {

@@ -65,7 +65,7 @@ impl Validate {
     }
 }
 
-/// The path of the state document (§6.11, D223) in a plan directory.
+/// The path of the state document (§6.11, D226) in a plan directory.
 pub const STATE_DOCUMENT: &str = "derived/state.esm";
 
 /// An operator's derived documents (§6), as written.
@@ -140,7 +140,7 @@ pub struct Planned {
     /// are not in `operators`.
     pub mapped: BTreeMap<String, Value>,
     /// The map and limit documents (§6.8, D132), and the state document
-    /// (§6.11, D223), whose operator is empty: (path, kind, operator, bytes).
+    /// (§6.11, D226), whose operator is empty: (path, kind, operator, bytes).
     pub observed_docs: Vec<(String, &'static str, String, Vec<u8>)>,
     /// Pass 4: each operator's structure.
     pub structures: BTreeMap<String, Structure>,
@@ -1527,7 +1527,7 @@ fn plan_read(
         ));
     }
 
-    // §6.11 (D223): with no right-hand-side or residual document, the state
+    // §6.11 (D226): with no right-hand-side or residual document, the state
     // document, from which a runtime takes the layout, u0 and parameters.
     if planned.documents.is_empty() {
         let doc = derived::rhs_document(&info, "state", &[]);

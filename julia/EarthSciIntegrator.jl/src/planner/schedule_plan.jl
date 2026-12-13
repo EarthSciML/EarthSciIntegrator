@@ -74,7 +74,7 @@ spec/plan.md §5.5.5 (D21, D72): one leaf per non-empty locality class, its
 operators sorted by name, in the order global, stencil, column, pointwise,
 every option `"auto"` (omitted); one leaf is the root, two or more a
 `sequence`, or a `strang` when the model's `solver.splitting` is `"strang"`;
-none, in a model with no operator, the empty `sequence` (D223).
+none, in a model with no operator, the empty `sequence` (D226).
 """
 function auto_schedule(ops::Dict{String, PlanOperator}, splitting)
     any(is_algebraic, values(ops)) && refuse(

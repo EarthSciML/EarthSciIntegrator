@@ -1,4 +1,4 @@
-//! A model with no operator (D223): its schedule is the empty `sequence`
+//! A model with no operator (D226): its schedule is the empty `sequence`
 //! (spec/run-config.md §4.1, §4.7), and its plan's state document gives the
 //! layout, initial state and parameters (spec/plan.md §6.11). The run
 //! records its outputs, every state keeps its initial value, a model with no
@@ -97,6 +97,14 @@ fn a_model_with_no_state_runs_over_the_empty_state() {
     let lp = load_plan::<f64>(&dir).unwrap();
     assert_eq!(lp.problem.n, 0);
     assert!(lp.state_dofs.is_empty());
+    let defaults = serde_json::json!({"S.a": 3.0});
+    assert!(lp
+        .initial
+        .as_ref()
+        .unwrap()
+        .with_defaults(defaults.as_object().unwrap())
+        .unwrap()
+        .is_empty());
     let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, Some(&[0.5])).unwrap();
     let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
     let times: Vec<f64> = run.outputs.iter().map(|(t, _)| *t).collect();

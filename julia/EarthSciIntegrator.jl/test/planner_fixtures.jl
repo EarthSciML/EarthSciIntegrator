@@ -642,7 +642,7 @@ const PLAN_FILES = String[]
                     "derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
                         if haskey(get(n.spec, "tolerance", Dict()), "locate")
                 ],
-                # §6.11 (D223): with no right-hand-side or residual document,
+                # §6.11 (D226): with no right-hand-side or residual document,
                 # the state document.
                 isempty(ops) ? ["derived/state.esm"] : String[]
             )

@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "The empty sequence on a model that has an operator: it never advances default_pointwise (D223).",
+  "description": "The empty sequence on a model that has an operator: it never advances default_pointwise (D226).",
   "model": "../../fixtures/inverse_decay/model.esm",
   "schedule": {
     "sequence": []

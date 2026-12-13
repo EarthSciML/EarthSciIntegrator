@@ -1,4 +1,4 @@
-# A model with no operator (D223): its schedule is the empty `sequence`
+# A model with no operator (D226): its schedule is the empty `sequence`
 # (spec/run-config.md §4.1, §4.7), and its plan's state document gives the
 # layout, initial state and parameters (spec/plan.md §6.11). The run records
 # its outputs, every state keeps its initial value, a model with no state has

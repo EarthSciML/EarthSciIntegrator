@@ -191,7 +191,7 @@ fn parse(v: &Value, path: String, pointer: String, generated: bool) -> Node {
 /// stencil, column, pointwise, every option `"auto"`; one leaf is the root,
 /// two or more a `sequence`, or a `strang` when the model's
 /// `solver.splitting` is `"strang"`; none, in a model with no operator, the
-/// empty `sequence` (D223).
+/// empty `sequence` (D226).
 pub fn tree(rc: &RunConfig, info: &ModelInfo, ops: &BTreeMap<String, Operator>) -> Node {
     let schedule = rc.at("/schedule").cloned().unwrap_or(Value::Null);
     if schedule.as_str() != Some("auto") {
@@ -215,7 +215,7 @@ pub fn tree(rc: &RunConfig, info: &ModelInfo, ops: &BTreeMap<String, Operator>) 
         }
     }
     let generated = match leaves.len() {
-        // A model with no operator (D223).
+        // A model with no operator (D226).
         0 => json!({"sequence": []}),
         1 => leaves.pop().unwrap_or_default(),
         _ => {

@@ -2289,6 +2289,11 @@ impl InitialStates {
         if let Some(why) = &self.refused {
             return Err(Error::Unimplemented(why.clone()));
         }
+        // A stateless plan has no initial values to recompute. Its on-disk
+        // state document has no RHS for EarthSciAST to compile.
+        if self.dofs.n == 0 {
+            return Ok(Vec::new());
+        }
         let doc = match self.doc.get() {
             Some(d) => d.clone(),
             None => {
@@ -2522,7 +2527,7 @@ fn load_plan_from<T: Scalar>(
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
-    // document instead (spec/plan.md §6.11, D223).
+    // document instead (spec/plan.md §6.11, D226).
     let state_path = plan["derived"]
         .as_object()
         .into_iter()

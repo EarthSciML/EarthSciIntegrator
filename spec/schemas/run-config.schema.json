@@ -328,7 +328,7 @@
       "additionalProperties": false,
       "properties": {
         "id": {"$ref": "#/$defs/nodeId"},
-        "sequence": {"description": "The children, in order. Empty only where nothing needs advancing (spec/run-config.md §4.7, D223).", "type": "array", "items": {"$ref": "#/$defs/node"}}
+        "sequence": {"description": "The children, in order. Empty only where nothing needs advancing (spec/run-config.md §4.7, D226).", "type": "array", "items": {"$ref": "#/$defs/node"}}
       }
     },
     "strangNode": {

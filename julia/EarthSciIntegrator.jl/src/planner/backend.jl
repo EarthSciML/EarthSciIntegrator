@@ -2,7 +2,7 @@
 # §5.2.2), operator structure (§5.4), the Gershgorin bound (§5.4, §5.5.2), the
 # derived documents (§6) and validation (§8).
 
-"""The path of the state document (spec/plan.md §6.11, D223) in a plan directory."""
+"""The path of the state document (spec/plan.md §6.11, D226) in a plan directory."""
 const STATE_DOCUMENT = "derived/state.esm"
 
 """
@@ -1215,7 +1215,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             derived[path] = Dict{String, Any}("kind" => "switching", "operator" => n.id, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
         end
     end
-    # §6.11 (D223): with no right-hand-side or residual document, the state
+    # §6.11 (D226): with no right-hand-side or residual document, the state
     # document, from which a runtime takes the layout, u0 and parameters.
     if isempty(names)
         d = DerivedDocument(rhs_document(m, "state", Term[]))

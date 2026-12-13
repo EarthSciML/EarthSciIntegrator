@@ -1,6 +1,6 @@
 # no_operators: expected plan contents
 
-A model with no operator (D223): `M.x` (`default` 2.0) and `M.y` (no `default`, `ic(M.y) = 2 M.k`, so 3.0) have `D(x) = 0` and `D(y) = 0`, so no term; `M.k` = 1.5 is a parameter and `M.z = k x y` an observed. `solver.time_span` is 0–1.
+A model with no operator (D226): `M.x` (`default` 2.0) and `M.y` (no `default`, `ic(M.y) = 2 M.k`, so 3.0) have `D(x) = 0` and `D(y) = 0`, so no term; `M.k` = 1.5 is a parameter and `M.z = k x y` an observed. `solver.time_span` is 0–1.
 
 ## auto
 

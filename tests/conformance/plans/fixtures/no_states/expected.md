@@ -1,6 +1,6 @@
 # no_states: expected plan contents
 
-A model with nothing to integrate (D223): the parameter `S.a` = 2.0 and the observed `S.b = a a + t`, no state. `solver.time_span` is 0–1.
+A model with nothing to integrate (D226): the parameter `S.a` = 2.0 and the observed `S.b = a a + t`, no state. `solver.time_span` is 0–1.
 
 ## auto
 
