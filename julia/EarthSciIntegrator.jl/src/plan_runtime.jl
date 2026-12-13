@@ -1892,10 +1892,12 @@ function plan_problem(
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
     # Each array state's index sets (spec/run-config.md §7.2's `where`), as
-    # the first operator's right-hand-side document declares them.
-    rjson = JSON.parsefile(joinpath(dir, "derived/$(first(names)).$(first_kind(first(names))).esm"))
+    # the first operator's right-hand-side document declares them. A plan
+    # with no operators declares none.
     dims = Dict{String, Vector{Pair{String, Int}}}()
-    for x in keys(L.offset)
+    rjson = isempty(names) ? nothing :
+        JSON.parsefile(joinpath(dir, "derived/$(first(names)).$(first_kind(first(names))).esm"))
+    rjson === nothing || for x in keys(L.offset)
         isempty(L.extents[x]) && continue
         sets = declared_shape(rjson, x, first(names))
         length(sets) == length(L.extents[x]) && (dims[x] = [s => e for (s, e) in zip(sets, L.extents[x])])
