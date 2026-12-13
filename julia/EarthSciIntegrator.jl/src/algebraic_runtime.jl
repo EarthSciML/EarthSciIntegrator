@@ -975,7 +975,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
             all(isfinite, s) || return z, false, k
-            # A held component takes s_i = 0 exactly (D223): the pivoted,
+            # A held component takes s_i = 0 exactly (D225): the pivoted,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
             znew = _proj(z .+ ω .* s, l, h)
@@ -1006,7 +1006,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
-            # A held row is the identity's: s_i = -R_i exactly (D223).
+            # A held row is the identity's: s_i = -R_i exactly (D225).
             s[held] .= .-rk[held]
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10

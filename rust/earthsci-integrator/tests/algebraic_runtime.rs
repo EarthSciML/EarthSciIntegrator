@@ -290,7 +290,7 @@ fn box_state_bound() {
 }
 
 /// A component held at its bound by an outward rate takes a zero pseudo-time
-/// step exactly (D223), here beside an upper bound that reads a state (D171).
+/// step exactly (D225), here beside an upper bound that reads a state (D171).
 /// z[1] is held at 0 at every step and the LU pivots on row 2; at the seventh
 /// step the solved s_1 is 4.6e-18. Kept, it moved z[1] off its bound and the
 /// next step, with z[1] free, threw the iterate to (10, 0), where the attempt

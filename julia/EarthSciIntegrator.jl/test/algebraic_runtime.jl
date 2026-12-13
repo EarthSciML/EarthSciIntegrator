@@ -203,7 +203,7 @@ end
         @test _solve_record(run).active["Box.z"][1] == [1]
         @test _solve_record(run).active["Box.z"][2] == [0]
     end
-    @testset "box_held_step: a held component's step is zero exactly (D223)" begin
+    @testset "box_held_step: a held component's step is zero exactly (D225)" begin
         # z[1] is held at 0 at every pseudo-time step and the LU pivots on
         # row 2; at the seventh step the solved s_1 is 4.6e-18. Kept, it moved
         # z[1] off its bound and the next step threw the iterate to (10, 0),

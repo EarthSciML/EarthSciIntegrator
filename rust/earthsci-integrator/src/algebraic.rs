@@ -1799,7 +1799,7 @@ fn attempt<T: Scalar>(
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
                 }
-                // A held component takes s_i = 0 exactly (D223): the pivoted,
+                // A held component takes s_i = 0 exactly (D225): the pivoted,
                 // row-scaled LU leaves a roundoff step on its identity row.
                 for (x, &hi) in s.iter_mut().zip(&held) {
                     if hi {
@@ -1855,7 +1855,7 @@ fn attempt<T: Scalar>(
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
                 }
-                // A held row is the identity's: s_i = -R_i exactly (D223).
+                // A held row is the identity's: s_i = -R_i exactly (D225).
                 for i in 0..nz {
                     if held[i] {
                         s[i] = b[i];
