@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex};
 /// The model component that holds a Jacobian document's band fields
 /// (spec/plan.md §6.2).
 const JACOBIAN_MODEL: &str = earthsci_integrator_planner::derived::JACOBIAN_MODEL;
+const FROZEN_MODEL: &str = earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
 /// Build an EarthSciAST program (§8.1): the document as a native problem,
 /// whose program `compiler` compiles (`native`, or `xla`). Shaped step inputs
@@ -358,6 +359,30 @@ struct SwitchingPrograms {
     rhs: Option<RhsProgram>,
     jac: Option<RhsProgram>,
     time: Option<RhsProgram>,
+}
+
+/// The placeholder state of the state document's build (spec/plan.md
+/// §6.11), in the reserved component `FrozenEval` (§6.1.4).
+const STATE_ANCHOR: &str = "state_anchor";
+
+/// The state document `doc` with the constant placeholder state
+/// `FrozenEval.state_anchor` (`D(state_anchor) = 0`), so that EarthSciAST
+/// builds a program of it even when it declares no state.
+fn with_state_anchor(doc: &Value) -> Value {
+    let mut doc = doc.clone();
+    doc["models"][FROZEN_MODEL] = serde_json::json!({
+        "variables": {STATE_ANCHOR: {"type": "unknown", "default": 0.0}},
+        "equations": [{
+            "lhs": {"op": "D", "args": [state_anchor()], "wrt": "t"},
+            "rhs": 0.0,
+        }],
+    });
+    doc
+}
+
+/// The placeholder state's qualified name.
+fn state_anchor() -> String {
+    format!("{FROZEN_MODEL}.{STATE_ANCHOR}")
 }
 
 /// The canonical order of a program's states, leaving out the names `skip`
@@ -2496,8 +2521,18 @@ fn load_plan_from<T: Scalar>(
     let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
-    if names.is_empty() {
-        return Err(cfg("plan.json: the schedule names no operator".into()));
+    // A plan with no right-hand-side or residual document has the state
+    // document instead (spec/plan.md §6.11, D223).
+    let state_path = plan["derived"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, d)| d["kind"].as_str() == Some("state"))
+        .map(|(path, _)| path.clone());
+    if names.is_empty() && state_path.is_none() {
+        return Err(cfg(
+            "plan.json: the schedule names no operator and the plan has no state document".into(),
+        ));
     }
     // Map operators are built from their map documents below (§6.8, D132),
     // not as term operators.
@@ -2511,10 +2546,15 @@ fn load_plan_from<T: Scalar>(
     }
 
     // The canonical order, parameters, initial state and index sets come
-    // from the first operator's right-hand-side document; every derived
+    // from the first operator's right-hand-side document, or from the state
+    // document of a plan with none (spec/plan.md §6.11); every derived
     // document of a plan declares the same states (§8.2), so the others
     // must agree.
     struct Model {
+        /// The document they come from, relative to the plan directory.
+        path: String,
+        /// The names its `ic` equations read (§8.4.5).
+        ic_reads: BTreeSet<String>,
         dofs: Dofs,
         params: Vec<String>,
         p: Vec<f64>,
@@ -2527,6 +2567,49 @@ fn load_plan_from<T: Scalar>(
         ncells: Option<usize>,
     }
     let forcing = plan_forcing(&plan).map_err(cfg)?;
+    let new_model = |path: &str,
+                     prob: &earthsci_ast::EsmProblem,
+                     prog: &RhsProgram,
+                     this: Dofs,
+                     sizes: BTreeMap<String, usize>|
+     -> Result<Model, String> {
+        let p = prog
+            .parameter_vector(&HashMap::new())
+            .map_err(|e| format!("parameters: {e}"))?;
+        // p is the scalar parameters other than data-fed ones (§8.2).
+        let (mut params, mut p): (Vec<String>, Vec<f64>) = prog
+            .parameters()
+            .iter()
+            .map(|ps| ps.name.clone())
+            .zip(p)
+            .filter(|(n, _)| !forcing.contains_key(n))
+            .unzip();
+        let defaults = prog.default_forcing();
+        for (i, slot) in prog.forcing_slots().iter().enumerate() {
+            if slot.kind == SlotKind::ArrayParameter && increment_params.contains(&slot.name) {
+                params.extend((0..slot.len()).map(|j| increment_element(&slot.name, j)));
+                p.extend_from_slice(defaults.buffer(i));
+            }
+        }
+        let u0 = initial_state(prob, &this)?;
+        let shapes = state_shapes(prog.flattened(), &this)?;
+        let exts: BTreeSet<&Vec<usize>> = this.states.values().map(|(_, e)| e).collect();
+        let ncells = match exts.len() {
+            1 => exts.first().map(|e| e.iter().product::<usize>()),
+            _ => None,
+        };
+        Ok(Model {
+            path: path.to_string(),
+            ic_reads: earthsci_integrator_planner::model::ic_reads(prog.flattened()),
+            dofs: this,
+            params,
+            p,
+            u0,
+            shapes,
+            sizes,
+            ncells,
+        })
+    };
     let mut model: Option<Model> = None;
     // Every operator's programs first: their forcing slots are what the
     // data layer fills (§8.4.2 item 3).
@@ -2702,43 +2785,10 @@ fn load_plan_from<T: Scalar>(
         }
         match &model {
             None => {
-                let p = rhs_prog
-                    .parameter_vector(&HashMap::new())
-                    .map_err(|e| refuse(name, &rhs_path, format!("parameters: {e}")))?;
-                // p is the scalar parameters other than data-fed ones (§8.2).
-                let (mut params, mut p): (Vec<String>, Vec<f64>) = rhs_prog
-                    .parameters()
-                    .iter()
-                    .map(|ps| ps.name.clone())
-                    .zip(p)
-                    .filter(|(n, _)| !forcing.contains_key(n))
-                    .unzip();
-                let defaults = rhs_prog.default_forcing();
-                for (i, slot) in rhs_prog.forcing_slots().iter().enumerate() {
-                    if slot.kind == SlotKind::ArrayParameter
-                        && increment_params.contains(&slot.name)
-                    {
-                        params.extend((0..slot.len()).map(|j| increment_element(&slot.name, j)));
-                        p.extend_from_slice(defaults.buffer(i));
-                    }
-                }
-                let u0 = initial_state(&rhs_prob, &this).map_err(|e| refuse(name, &rhs_path, e))?;
-                let shapes = state_shapes(rhs_prog.flattened(), &this)
-                    .map_err(|e| refuse(name, &rhs_path, e))?;
-                let exts: BTreeSet<&Vec<usize>> = this.states.values().map(|(_, e)| e).collect();
-                let ncells = match exts.len() {
-                    1 => exts.first().map(|e| e.iter().product::<usize>()),
-                    _ => None,
-                };
-                model = Some(Model {
-                    dofs: this,
-                    params,
-                    p,
-                    u0,
-                    shapes,
-                    sizes,
-                    ncells,
-                });
+                model = Some(
+                    new_model(&rhs_path, &rhs_prob, &rhs_prog, this, sizes)
+                        .map_err(|e| refuse(name, &rhs_path, e))?,
+                );
             }
             Some(m) if m.dofs.states != this.states => {
                 return Err(refuse(
@@ -2777,7 +2827,30 @@ fn load_plan_from<T: Scalar>(
             .map_err(|e| refuse(name, path, e))?;
         limit_programs.insert(path.as_str(), prog);
     }
-    let mut m = model.expect("at least one operator");
+    let mut m = match (model, &state_path) {
+        (Some(m), _) => m,
+        (None, Some(path)) => {
+            let what = |e: String| cfg(format!("the state document {path}: {e}"));
+            let doc = files.doc(path).map_err(what)?;
+            // EarthSciAST builds no program of a document with no state (a
+            // model of parameters and observeds only), so the document is
+            // built with one constant placeholder state in the reserved
+            // component, which the layout leaves out.
+            let anchor = state_anchor();
+            let (prob, prog) = files
+                .build_json(&with_state_anchor(&doc), path, tspan)
+                .map_err(what)?;
+            register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &mut slots)
+                .map_err(what)?;
+            let this = program_dofs(&prog, |n| n == anchor);
+            new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?
+        }
+        (None, None) => {
+            return Err(cfg(
+                "plan.json: no operator has a right-hand-side or residual document, and the plan has no state document".into(),
+            ))
+        }
+    };
 
     // The data (§8.4): the plan's model, its providers, the forcing epochs
     // and, when an `ic` equation reads data, the initial state at t0.
@@ -2814,16 +2887,14 @@ fn load_plan_from<T: Scalar>(
         let timeline = md
             .timeline(&read, &slots, tspan, data)
             .map_err(|e| cfg(format!("the data: {e}")))?;
-        let first = built.first().expect("at least one operator");
-        let ic_reads = earthsci_integrator_planner::model::ic_reads(first.rhs_prog.flattened());
-        if forcing.keys().any(|name| ic_reads.contains(name)) {
+        if forcing.keys().any(|name| m.ic_reads.contains(name)) {
             ic_reads_data = true;
             // §8.4.5: the initial state of EarthSciAST's Problem of the first
             // operator's derived document with the model's providers,
             // permuted into canonical order. Its initial conditions include
             // the solved-unknown guesses the planner promoted (D167).
             let prob = md
-                .derived_problem(&dir.join(&first.rhs_path), &forcing, tspan, data)
+                .derived_problem(&dir.join(&m.path), &forcing, tspan, data)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
@@ -2837,7 +2908,7 @@ fn load_plan_from<T: Scalar>(
     // operator's right-hand-side document.
     let initial = match src {
         PlanFiles::Dir(dir, arrays) => Some(InitialStates {
-            path: dir.join(&built.first().expect("at least one operator").rhs_path),
+            path: dir.join(&m.path),
             tspan,
             arrays,
             dofs: Arc::new(m.dofs.clone()),

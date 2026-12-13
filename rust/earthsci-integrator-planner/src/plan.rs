@@ -65,6 +65,9 @@ impl Validate {
     }
 }
 
+/// The path of the state document (§6.11, D223) in a plan directory.
+pub const STATE_DOCUMENT: &str = "derived/state.esm";
+
 /// An operator's derived documents (§6), as written.
 #[derive(Debug, Clone)]
 pub struct Documents {
@@ -136,7 +139,8 @@ pub struct Planned {
     /// The mapped algebraic operators' plan entries (§5.9.8, D200); they
     /// are not in `operators`.
     pub mapped: BTreeMap<String, Value>,
-    /// The map and limit documents (§6.8, D132): (path, kind, operator, bytes).
+    /// The map and limit documents (§6.8, D132), and the state document
+    /// (§6.11, D223), whose operator is empty: (path, kind, operator, bytes).
     pub observed_docs: Vec<(String, &'static str, String, Vec<u8>)>,
     /// Pass 4: each operator's structure.
     pub structures: BTreeMap<String, Structure>,
@@ -1523,6 +1527,18 @@ fn plan_read(
         ));
     }
 
+    // §6.11 (D223): with no right-hand-side or residual document, the state
+    // document, from which a runtime takes the layout, u0 and parameters.
+    if planned.documents.is_empty() {
+        let doc = derived::rhs_document(&info, "state", &[]);
+        planned.observed_docs.push((
+            STATE_DOCUMENT.to_string(),
+            "state",
+            String::new(),
+            derived::to_bytes(&doc),
+        ));
+    }
+
     // D196: the coupling test of each subcycle with `group`, in tree order.
     check_group_coupling(&planned, &bands)?;
 
@@ -2467,10 +2483,12 @@ impl Planned {
     pub fn derived_json(&self) -> Value {
         let mut out = Map::new();
         for (path, kind, op, bytes) in &self.observed_docs {
-            out.insert(
-                path.clone(),
-                json!({"kind": kind, "operator": op, "sha256": settings::sha256_hex(bytes)}),
-            );
+            let mut entry = json!({"kind": kind, "sha256": settings::sha256_hex(bytes)});
+            // The state document belongs to no operator (§6.11).
+            if !op.is_empty() {
+                entry["operator"] = json!(op);
+            }
+            out.insert(path.clone(), entry);
         }
         for (op, d) in &self.documents {
             for (kind, bytes) in d.kinds() {

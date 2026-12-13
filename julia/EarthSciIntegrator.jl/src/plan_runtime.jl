@@ -1228,18 +1228,21 @@ function plan_problem(
     arrays && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(schedule)
-    isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
-    function checked_path(op, kind)
-        rel = "derived/$op.$kind.esm"
+    # A plan with no right-hand-side or residual document has the state
+    # document instead (spec/plan.md §6.11, D223).
+    isempty(names) && !haskey(plan["derived"], STATE_DOCUMENT) &&
+        throw(ConfigError("the plan's schedule advances no operator and the plan has no state document"))
+    function checked_rel(rel, what)
         entry = get(plan["derived"], rel, nothing)
-        entry === nothing && throw(ConfigError("operator '$op': the plan lists no derived document $rel"))
+        entry === nothing && throw(ConfigError("$what: the plan lists no derived document $rel"))
         path = joinpath(dir, rel)
-        isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
+        isfile(path) || throw(ConfigError("$what: $rel is missing from the plan directory"))
         bytes = read(path)
         h = bytes2hex(sha256(bytes))
-        h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
+        h == entry["sha256"] || throw(ConfigError("$what: $rel does not match the plan's hash (the plan is stale)"))
         return path, h, bytes
     end
+    checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
     # Each derived document is built once (§8.1), whichever reader asks first.
     function build_doc(op, kind)
         path, h, _ = checked_path(op, kind)
@@ -1319,15 +1322,20 @@ function plan_problem(
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
     )
-    # The layout comes from the first operator's right-hand side; every other
+    # The layout comes from the first operator's right-hand side, or the
+    # state document of a plan with none (spec/plan.md §6.11); every other
     # document must declare the same states (§8.2). The parameters are the
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
-    first_rhs = built[first(names)][1]
+    state_doc = if isempty(names)
+        path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
+        build_plan_document(path, "state", tspan; arrays)
+    end
+    first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
-    L = canonical_layout(first_rhs; skip = held_of(first(names)))
+    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : held_of(first(names)))
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -1337,7 +1345,10 @@ function plan_problem(
     end
     defaults = Dict{String, Float64}()
     alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
-    for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
+    for (n, d) in vcat(
+                [(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed],
+                state_doc === nothing ? [] : [("state", state_doc)]
+            ),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
             throw(ConfigError("operator '$n': parameter $(s.name) of $(basename(d.path)) has no default (spec/operator-interface.md §8.2)"))
@@ -1390,6 +1401,7 @@ function plan_problem(
         for ((n, _), d) in observed
             check_slots(n, d, true)
         end
+        state_doc === nothing || check_slots("state", state_doc, true)
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
     end
@@ -1519,6 +1531,10 @@ function plan_problem(
             op = _with_forcing(op, F)
         end
         push!(ops, n => op)
+    end
+    if state_doc !== nothing
+        r = bind_document(state_doc, L, pnames, "state")
+        u0 = r.u0[r.perm]
     end
     # §8.4.5: use the first operator's derived document to detect and
     # evaluate initial conditions that read data. It also holds the
