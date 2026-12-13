@@ -1,4 +1,4 @@
-//! A located switch at a jump (spec/methods.md §18.6, D227) on
+//! A located switch at a jump (spec/methods.md §18.6, D228) on
 //! toy_regime_fold (spec/toy-problems.md §1.21): `path`'s comparison reads
 //! the regime `code`, so its switching function jumps where `x` crosses
 //! `xc`, and `late` switches `eps` past it, the same threshold written

@@ -108,7 +108,7 @@ fn leaf_reads(
     seen
 }
 
-/// Rule 23's `tolerance.locate` checks (D212, D227), for the subcycles in
+/// Rule 23's `tolerance.locate` checks (D212, D228), for the subcycles in
 /// tree order, each list in written order: an entry `tolerance.hold` does
 /// not name that an operator of a leaf of the child reads other than
 /// through `hold` entries, then one that is not a regime (§6.10), is
@@ -132,7 +132,7 @@ pub fn check(
             crate::schedule::Kind::Subcycle(child) => crate::groups::child_writes(child, ops, maps),
             _ => BTreeSet::new(),
         };
-        // D227: a located regime no leaf reads but through held ones (a
+        // D228: a located regime no leaf reads but through held ones (a
         // regime a held regime's definition reads) need not be held.
         let read = match &n.kind {
             crate::schedule::Kind::Subcycle(child) => leaf_reads(child, info, ops, terms, &hold),
@@ -144,7 +144,7 @@ pub fn check(
                 return Err(refuse(
                     codes::SUBCYCLE_LOCATE_INVALID,
                     at,
-                    format!("tolerance.locate names {o}, which tolerance.hold does not name and a leaf of the subcycle reads; a located regime a leaf reads is held over each trial (spec/run-config.md §4.8, D212, D227)"),
+                    format!("tolerance.locate names {o}, which tolerance.hold does not name and a leaf of the subcycle reads; a located regime a leaf reads is held over each trial (spec/run-config.md §4.8, D212, D228)"),
                 ));
             }
             if let Err(why) = regimes.observed(&o) {

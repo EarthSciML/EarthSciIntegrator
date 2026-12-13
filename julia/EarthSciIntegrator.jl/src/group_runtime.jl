@@ -842,7 +842,7 @@ const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:4]
 """`(located, sliding, iterates)`: [`LOCATE_STATS`](@ref)'s counts."""
 locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 
-"""The locations at a jump (D227): [`LOCATE_STATS`](@ref)'s fourth count."""
+"""The locations at a jump (D228): [`LOCATE_STATS`](@ref)'s fourth count."""
 located_jumps() = LOCATE_STATS[4][]
 
 """
@@ -859,7 +859,7 @@ midpoint and at its end, and is discarded. `SwitchLocator` picks the
 iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
 and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
 regime at the end of the `hi` iterate (`rb` while none switched), or, at a
-jump ([`at_jump`](@ref), D227), the regime at the end of an iterate
+jump ([`at_jump`](@ref), D228), the regime at the end of an iterate
 `w = sqrt(tol h)` past `hi` when that has switched. A bracket still wider than the tolerance after the locator's 200 iterates ends the
 run with `LocationFailure` (spec/methods.md §12).
 """
@@ -905,7 +905,7 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
             "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
-    # D227: a switch at a jump of every monitor, where no switching function
+    # D228: a switch at a jump of every monitor, where no switching function
     # crosses zero in the bracket, takes the regime past the jump by
     # `w = sqrt(tol h)`: there rounding no longer decides which of the
     # switches at the jump an iterate sees.
@@ -924,7 +924,7 @@ end
 """
     at_jump(mon, ra, rb, rlo, rhi, ρ) -> Bool
 
-Whether a location's bracket is at a jump (spec/methods.md §18.6, D227): it
+Whether a location's bracket is at a jump (spec/methods.md §18.6, D228): it
 has monitors, and none crosses zero continuously in it, from `σ g > 0` at the
 end of the bracket's unswitched iterate (`rlo`) to `σ g ≤ 0` at the end of
 its switched one (`rhi`) with `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`.

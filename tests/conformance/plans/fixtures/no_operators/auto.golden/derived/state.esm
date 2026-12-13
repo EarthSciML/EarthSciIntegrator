@@ -1,0 +1,1 @@
+{"esm":"2.6.0","index_sets":{},"metadata":{"name":"state"},"models":{"M":{"equations":[{"lhs":{"args":["M.x"],"op":"D","wrt":"t"},"rhs":0.0},{"lhs":{"args":["M.y"],"op":"D","wrt":"t"},"rhs":0.0},{"lhs":{"args":["M.y"],"op":"ic"},"rhs":{"args":[2,"M.k"],"op":"*"}}],"variables":{"k":{"default":1.5,"type":"parameter"},"x":{"default":2.0,"type":"unknown"},"y":{"type":"unknown"}}}}}

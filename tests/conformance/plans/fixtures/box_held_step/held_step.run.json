@@ -1,0 +1,52 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "Uncapped pseudo-time from z = 0 on a box whose upper bound reads the state x (D171): z[1] starts and stays at its lower bound, held by an outward rate, and its step must be zero exactly (D225). A roundoff step from the pivoted LU used to move it off the bound, after which the next step, with z[1] free, threw the iterate to z = (10, 0) and the attempt stalled there.",
+  "operators": {
+    "box": {
+      "select": {
+        "variables": "Box.z"
+      }
+    },
+    "decay": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "time": {
+    "start": 0,
+    "end": 1
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "decay",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      },
+      {
+        "solve": "box",
+        "unknowns": [
+          "Box.z"
+        ],
+        "method": {
+          "ptc": {
+            "dt0": 0.1,
+            "growth": "uncapped"
+          },
+          "converged": {
+            "residual": 1e-12
+          },
+          "maxiter": 200
+        }
+      }
+    ]
+  }
+}

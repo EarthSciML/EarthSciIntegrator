@@ -163,7 +163,7 @@ const W_METHODS: [&str; 1] = ["ROS2"];
 /// The process's counts of located switches (spec/methods.md §18.6,
 /// D212): trials that crossed and were located, those of them at a
 /// sliding surface (taken held), location iterates, and locations at a
-/// jump (D227).
+/// jump (D228).
 static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -171,7 +171,7 @@ static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// [`LOCATE_STATS`]: the locations at a jump (D227).
+/// [`LOCATE_STATS`]: the locations at a jump (D228).
 pub fn located_jumps() -> u64 {
     LOCATE_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -364,7 +364,7 @@ fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
 }
 
 /// Whether a location's bracket is at a jump (spec/methods.md §18.6,
-/// D227): it has monitors, and none crosses zero continuously in it, from
+/// D228): it has monitors, and none crosses zero continuously in it, from
 /// `σ g > 0` at the end of the bracket's unswitched iterate (`rlo`) to
 /// `σ g ≤ 0` at the end of its switched one (`rhi`) with
 /// `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`, `ρ = sqrt(tol / h)`.
@@ -4131,7 +4131,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
     /// and end `rb`). Returns the bracket and the regime at the end of the
     /// `hi` iterate (`rb` when no iterate switched), or, at a jump
-    /// ([`at_jump`], D227), the regime at the end of an iterate `w` past
+    /// ([`at_jump`], D228), the regime at the end of an iterate `w` past
     /// `hi` when that has switched. A bracket still wider
     /// than the tolerance after 200 iterates ends the run with
     /// `LocationFailure` (spec/methods.md §12).
@@ -4197,7 +4197,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.iterates()
             )));
         }
-        // D227: a switch at a jump of every monitor, where no switching
+        // D228: a switch at a jump of every monitor, where no switching
         // function crosses zero in the bracket, takes the regime past the
         // jump by `w = sqrt(tol h)`: there rounding no longer decides
         // which of the switches at the jump an iterate sees.

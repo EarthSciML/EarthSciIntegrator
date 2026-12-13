@@ -505,7 +505,7 @@ end
     end
 end
 
-# toy_regime_fold (spec/toy-problems.md §1.21, D227), as
+# toy_regime_fold (spec/toy-problems.md §1.21, D228), as
 # rust/earthsci-integrator/tests/regime_fold.rs tests it: `path`'s comparison
 # reads the regime `code`, so its switching function jumps where `x` crosses
 # `xc`, and `late` switches `eps` past it. The switched iterate at the
