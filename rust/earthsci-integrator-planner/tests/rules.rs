@@ -41,6 +41,74 @@ fn refused(case: &str, model: Option<&Value>, rc: Value) -> (&'static str, Strin
     }
 }
 
+#[test]
+fn chained_parameter_maps_are_order_independent() {
+    let mut model: Value = serde_json::from_slice(
+        &std::fs::read(conformance().join("toys/chained_parameters.esm")).unwrap(),
+    )
+    .unwrap();
+    let mut config: Value = serde_json::from_slice(
+        &std::fs::read(conformance().join("run-configs/valid/chained-parameters.run.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    config["model"] = json!("model.esm");
+    let forward = run("chained_parameters", Some(&model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+    model["coupling"].as_array_mut().unwrap().reverse();
+    let reverse = run("chained_parameters_reverse", Some(&model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+
+    let library = json!({
+        "esm": "2.6.0",
+        "metadata": { "name": "chained_parameter_map" },
+        "coupling_roles": { "Host": {}, "Leaf": {} },
+        "coupling": [model["coupling"][0]],
+    });
+    let imported_case = "chained_parameters_imported";
+    std::fs::write(
+        dir(imported_case).join("chain.esm"),
+        serde_json::to_vec(&library).unwrap(),
+    )
+    .unwrap();
+    let mut imported_model = model.clone();
+    imported_model["coupling"].as_array_mut().unwrap().reverse();
+    imported_model["coupling"][1] = json!({
+        "type": "coupling_import",
+        "ref": "./chain.esm",
+        "bind": { "Host": "Host", "Leaf": "Leaf" },
+    });
+    let imported = run(imported_case, Some(&imported_model), config.clone())
+        .unwrap()
+        .files()
+        .unwrap();
+
+    for path in ["derived/leaf.rhs.esm", "derived/map.map.esm"] {
+        assert_eq!(forward[path], reverse[path], "{path}");
+        assert_eq!(forward[path], imported[path], "{path}");
+        let doc: Value = serde_json::from_slice(&forward[path]).unwrap();
+        earthsci_ast::esm_problem(
+            &doc,
+            (0.0, 2.0),
+            earthsci_ast::ProblemOptions {
+                compiler: Some(earthsci_ast::Compiler::Interpreter),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+
+    model["coupling"][1]["from"] = json!("Leaf.p");
+    assert_eq!(
+        refused("chained_parameters_cycle", Some(&model), config),
+        (codes::MODEL_FLATTEN_FAILED, "/model".to_string())
+    );
+}
+
 fn robertson() -> String {
     conformance()
         .join("toys/robertson.esm")
@@ -227,8 +295,9 @@ fn rule_2_names() {
     );
 }
 
-/// §7.1: observed limits come after the schedule's unsupported constructs,
-/// and a limit's name is resolved before it is refused.
+/// §7.1: observed limits are resolved after the schedule's unsupported
+/// constructs and before the operator rules: a map node naming a term
+/// operator is reported only after the limit (D132).
 #[test]
 fn step_limits() {
     let solve = json!({"sequence": [
@@ -238,10 +307,7 @@ fn step_limits() {
     rc["schedule"] = solve;
     assert_eq!(
         refused("limits-after-solve", None, rc),
-        (
-            codes::UNSUPPORTED_MAP_OPERATOR,
-            "/schedule/sequence/0".into()
-        )
+        (codes::NAME_WRONG_KIND, "/step/limits/0".into())
     );
     assert_eq!(
         refused(
@@ -548,7 +614,7 @@ fn lift_onto_declared_unnamed_grid() {
     let sets = json!({"cell": {"kind": "interval", "size": 4}});
     for (op, d) in &p.documents {
         let rhs: Value = serde_json::from_slice(&d.rhs).unwrap();
-        let jac: Value = serde_json::from_slice(&d.jacobian).unwrap();
+        let jac: Value = serde_json::from_slice(d.jacobian.as_ref().unwrap()).unwrap();
         assert_eq!(rhs["index_sets"], sets, "{op}.rhs index_sets");
         assert_eq!(jac["index_sets"], sets, "{op}.jacobian index_sets");
         for eq in rhs["models"]["Chem"]["equations"].as_array().unwrap() {
@@ -562,15 +628,15 @@ fn lift_onto_declared_unnamed_grid() {
 }
 
 /// §5.5.3, D97: `cell` and `shard` plan on a pointwise leaf with
-/// block_diagonal storage, and an omitted or `"auto"` `dt_scope` resolves to
-/// `cell` there; rule 19 refuses `cell` with a `bind_dt: "leaf"` parameter
+/// block_diagonal storage; an omitted or `"auto"` `dt_scope` resolves to
+/// `global` on this leaf of scalars, which has no cells (D147); rule 19 refuses `cell` with a `bind_dt: "leaf"` parameter
 /// and a `reshard` without `shard` scope, at the leaf's pointers.
 #[test]
 fn dt_scope_at_m3() {
     for (case, control, want) in [
         ("dt-scope-global", json!({"dt_scope": "global"}), "global"),
-        ("dt-scope-auto", json!({"dt_scope": "auto"}), "cell"),
-        ("dt-scope-omitted", json!({}), "cell"),
+        ("dt-scope-auto", json!({"dt_scope": "auto"}), "global"),
+        ("dt-scope-omitted", json!({}), "global"),
         ("dt-scope-cell", json!({"dt_scope": "cell"}), "cell"),
         ("dt-scope-shard", json!({"dt_scope": "shard"}), "shard"),
     ] {
@@ -733,6 +799,27 @@ fn diagonal_pairs_on_differently_named_index_sets() {
     assert_eq!(got, ["Box.y", "Box.x"]);
 }
 
+#[test]
+fn residual_rounding_uses_the_residual_magnitude() {
+    // The finite-difference perturbation of x is only a few ulps of the
+    // residual. With a zero rounding floor the planner refuses its
+    // exact band coefficient.
+    let model = json!({
+        "esm": "2.1.0", "metadata": {"name": "residual_rounding"},
+        "models": {"Box": {
+            "variables": {"x": {"type": "unknown", "default": 1.0}},
+            "equations": [{"lhs": 0.0, "rhs": {"op": "+", "args": [1e10, "x"]}}]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "step": {"dt": 1},
+        "operators": {"box": {"select": {"components": "Box"}}},
+        "schedule": {"solve": "box", "unknowns": ["Box.x"], "method": {"newton": {}}}
+    });
+    run("residual_rounding", Some(&model), rc).expect("the residual band passes validation");
+}
+
 /// spec/plan.md §7.1: the consistent initialization of a coupled node with
 /// two algebraic operators (the refusal fixture dae-initialize-two-operators
 /// with other `initialize` methods): `picard`, `converged.rel_change` and a
@@ -788,4 +875,64 @@ fn dae_initialize_two_operators() {
         p.plan_json()["schedule"]["initialize"]["linsolve"],
         json!({"dense_lu": {}})
     );
+}
+
+/// D144, §5.1.2 rule 2: an inline observed that a term keeps as a reference
+/// (one summand, inside a product) counts as the names its definition reads,
+/// so `Asm.rho · Asm.th_phys` with `Asm.th_phys = Rad.heat` is owned by
+/// `Rad`, not by the inline assembly.
+#[test]
+fn inline_reference_owned_through_its_definition() {
+    let p = |d: f64| json!({"type": "parameter", "default": d});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "inline_ref"},
+        "models": {
+            "Asm": {
+                "variables": {
+                    "T": {"type": "unknown", "default": 290.0},
+                    "rho": p(1.2), "rad_heat": p(0.0), "pbl_heat": p(0.0),
+                    "dT": {"type": "unknown"}, "th_phys": {"type": "unknown"}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["T"], "wrt": "t"}, "rhs": "dT"},
+                    {"lhs": "th_phys", "rhs": "rad_heat"},
+                    {"lhs": "dT", "rhs": {"op": "+", "args": [{"op": "*", "args": ["rho", "th_phys"]}, "pbl_heat"]}}
+                ]
+            },
+            "Rad": {
+                "variables": {"k": p(0.0002), "T_in": p(290.0), "heat": {"type": "unknown"}},
+                "equations": [{"lhs": "heat", "rhs": {"op": "*", "args": [-1, "k", {"op": "-", "args": ["T_in", 250]}]}}]
+            },
+            "Pbl": {
+                "variables": {"k": p(0.0001), "T_in": p(290.0), "heat": {"type": "unknown"}},
+                "equations": [{"lhs": "heat", "rhs": {"op": "*", "args": [-1, "k", {"op": "-", "args": ["T_in", 280]}]}}]
+            }
+        },
+        "coupling": [
+            {"type": "variable_map", "from": "Asm.T", "to": "Rad.T_in", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Asm.T", "to": "Pbl.T_in", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Rad.heat", "to": "Asm.rad_heat", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Pbl.heat", "to": "Asm.pbl_heat", "transform": "param_to_var"}
+        ],
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "inline": ["Asm"],
+        "operators": {
+            "radiation": {"select": {"components": "Rad"}},
+            "pbl": {"select": {"components": "Pbl"}}
+        },
+        "step": {"dt": 60},
+        "schedule": {"leaf": ["radiation", "pbl"], "alg": "ForwardEuler", "dt": "step"}
+    });
+    let planned = run("inline_reference_owner", Some(&model), rc).unwrap_or_else(|e| panic!("{e}"));
+    let owners: Vec<(String, Option<String>)> = planned
+        .terms
+        .iter()
+        .map(|t| (serde_json::to_string(&t.expr).unwrap(), t.owner.clone()))
+        .collect();
+    assert_eq!(owners.len(), 2, "{owners:?}");
+    assert_eq!(owners[0].1.as_deref(), Some("Rad"), "{owners:?}");
+    assert_eq!(owners[1].1.as_deref(), Some("Pbl"), "{owners:?}");
 }

@@ -12,11 +12,18 @@ pub mod codes {
     pub const UNSUPPORTED_PARAMETER_UPDATE: &str = "unsupported_parameter_update";
     pub const UNSUPPORTED_FORCING: &str = "unsupported_forcing";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
-    pub const UNSUPPORTED_MAP_OPERATOR: &str = "unsupported_map_operator";
-    pub const UNSUPPORTED_STEP_LIMIT: &str = "unsupported_step_limit";
+    pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
+    pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";
+    pub const UNSUPPORTED_MAP_ADJOINT: &str = "unsupported_map_adjoint";
+    pub const INCREMENT_SOURCE_INVALID: &str = "increment_source_invalid";
+    pub const INCREMENT_BINDING_INVALID: &str = "increment_binding_invalid";
+    pub const UNSUPPORTED_INCREMENT_ADJOINT: &str = "unsupported_increment_adjoint";
+    pub const MAP_SHAPE_MISMATCH: &str = "map_shape_mismatch";
     pub const UNSUPPORTED_SPLIT_EXPLICIT: &str = "unsupported_split_explicit";
+    pub const SPLIT_EXPLICIT_INVALID: &str = "split_explicit_invalid";
     pub const UNSUPPORTED_CROSSING_UPDATE: &str = "unsupported_crossing_update";
     pub const UNSUPPORTED_DT_SCOPE: &str = "unsupported_dt_scope";
+    pub const UNSUPPORTED_HELD_INPUTS: &str = "unsupported_held_inputs";
     pub const DT_SCOPE_NOT_LOCAL: &str = "dt_scope_not_local";
     pub const DT_SCOPE_BIND_DT: &str = "dt_scope_bind_dt";
     pub const RESHARD_WITHOUT_SHARD_SCOPE: &str = "reshard_without_shard_scope";
@@ -28,6 +35,8 @@ pub mod codes {
     pub const SELECTOR_MATCHES_NOTHING: &str = "selector_matches_nothing";
     pub const AMBIGUOUS_TERM_OWNER: &str = "ambiguous_term_owner";
     pub const TERM_ORIGIN_UNKNOWN: &str = "term_origin_unknown";
+    pub const INLINE_COMPONENT_UNRESOLVED: &str = "inline_component_unresolved";
+    pub const INLINE_NOT_LINEAR: &str = "inline_not_linear";
     pub const OPERATOR_NOT_ADVANCED: &str = "operator_not_advanced";
     pub const OPERATOR_ADVANCED_TWICE: &str = "operator_advanced_twice";
     pub const IMEX_PARTITION_INVALID: &str = "imex_partition_invalid";
@@ -43,12 +52,17 @@ pub mod codes {
     pub const WRT_MATCHES_NOTHING: &str = "wrt_matches_nothing";
     pub const WRT_BOUND_PARAMETER: &str = "wrt_bound_parameter";
     pub const STEP_CONTROL_MISSING: &str = "step_control_missing";
+    pub const STEP_AFTER_INVALID: &str = "step_after_invalid";
+    pub const FREEZE_INVALID: &str = "freeze_invalid";
+    pub const LIMIT_EXPR_INVALID: &str = "limit_expr_invalid";
     pub const ADAPTIVE_WITHOUT_ERROR_ESTIMATE: &str = "adaptive_without_error_estimate";
     pub const TIME_INTERVAL_MISSING: &str = "time_interval_missing";
     pub const TIME_INTERVAL_EMPTY: &str = "time_interval_empty";
     pub const TIME_INVALID_DATE: &str = "time_invalid_date";
     pub const TIME_ORIGIN_INVALID: &str = "time_origin_invalid";
     pub const BIND_DT_LEAF_WITHOUT_DT0: &str = "bind_dt_leaf_without_dt0";
+    pub const BIND_DT_CONFLICT: &str = "bind_dt_conflict";
+    pub const UNSUPPORTED_OPERATOR_BIND_DT: &str = "unsupported_operator_bind_dt";
     pub const AUTO_STRATEGY_UNAVAILABLE: &str = "auto_strategy_unavailable";
     pub const BAND_MODEL_FAILED: &str = "band_model_failed";
     pub const RESERVED_COMPONENT_NAME: &str = "reserved_component_name";
@@ -65,11 +79,15 @@ pub mod codes {
     pub const SOLVE_BOUNDS_INVALID: &str = "solve_bounds_invalid";
     pub const SOLVE_BOUNDS_SIGN: &str = "solve_bounds_sign";
     pub const SOLVE_SCALE_INVALID: &str = "solve_scale_invalid";
+    pub const SOLVE_RELAX_INVALID: &str = "solve_relax_invalid";
     pub const OPERATOR_MIXES_KINDS: &str = "operator_mixes_kinds";
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
     pub const ALGEBRAIC_UNKNOWN_UNSOLVED: &str = "algebraic_unknown_unsolved";
     pub const ALGEBRAIC_UNKNOWN_SOLVED_TWICE: &str = "algebraic_unknown_solved_twice";
+    pub const SOLVE_NODES_INCONSISTENT: &str = "solve_nodes_inconsistent";
     pub const SOLVE_STRUCTURALLY_SINGULAR: &str = "solve_structurally_singular";
+    pub const MAPPED_UNKNOWN_INVALID: &str = "mapped_unknown_invalid";
+    pub const SEEDED_UNKNOWN_INVALID: &str = "seeded_unknown_invalid";
     pub const SOLVE_PAIRING_AMBIGUOUS: &str = "solve_pairing_ambiguous";
     pub const DAE_METHOD_INVALID: &str = "dae_method_invalid";
     pub const UNSUPPORTED_SOLVE_PAIRING: &str = "unsupported_solve_pairing";
@@ -77,6 +95,12 @@ pub mod codes {
     pub const UNSUPPORTED_DAE_INITIALIZE: &str = "unsupported_dae_initialize";
     pub const UNSUPPORTED_SOLVE_OPTION: &str = "unsupported_solve_option";
     pub const UNSUPPORTED_BOUND_REFERENCE: &str = "unsupported_bound_reference";
+    pub const UNSUPPORTED_RELAX_ADJOINT: &str = "unsupported_relax_adjoint";
+    pub const UNSUPPORTED_SUBCYCLE_ADJOINT: &str = "unsupported_subcycle_adjoint";
+    pub const SUBCYCLE_GROUP_INVALID: &str = "subcycle_group_invalid";
+    pub const SUBCYCLE_GROUP_COUPLED: &str = "subcycle_group_coupled";
+    pub const SUBCYCLE_HOLD_INVALID: &str = "subcycle_hold_invalid";
+    pub const SUBCYCLE_LOCATE_INVALID: &str = "subcycle_locate_invalid";
 
     /// Every code above, for the test that checks them against
     /// spec/planner-errors.json.
@@ -91,11 +115,17 @@ pub mod codes {
         UNSUPPORTED_PARAMETER_UPDATE,
         UNSUPPORTED_FORCING,
         UNSUPPORTED_INDEX_SET,
-        UNSUPPORTED_MAP_OPERATOR,
-        UNSUPPORTED_STEP_LIMIT,
+        UNSUPPORTED_MAP_PARAMETER_TARGET,
+        MAP_PARAMETER_TARGET_INVALID,
+        UNSUPPORTED_MAP_ADJOINT,
+        MAP_SHAPE_MISMATCH,
+        INCREMENT_SOURCE_INVALID,
+        INCREMENT_BINDING_INVALID,
+        UNSUPPORTED_INCREMENT_ADJOINT,
         UNSUPPORTED_SPLIT_EXPLICIT,
         UNSUPPORTED_CROSSING_UPDATE,
         UNSUPPORTED_DT_SCOPE,
+        UNSUPPORTED_HELD_INPUTS,
         DT_SCOPE_NOT_LOCAL,
         DT_SCOPE_BIND_DT,
         RESHARD_WITHOUT_SHARD_SCOPE,
@@ -107,6 +137,8 @@ pub mod codes {
         SELECTOR_MATCHES_NOTHING,
         AMBIGUOUS_TERM_OWNER,
         TERM_ORIGIN_UNKNOWN,
+        INLINE_COMPONENT_UNRESOLVED,
+        INLINE_NOT_LINEAR,
         OPERATOR_NOT_ADVANCED,
         OPERATOR_ADVANCED_TWICE,
         IMEX_PARTITION_INVALID,
@@ -127,6 +159,8 @@ pub mod codes {
         TIME_INVALID_DATE,
         TIME_ORIGIN_INVALID,
         BIND_DT_LEAF_WITHOUT_DT0,
+        BIND_DT_CONFLICT,
+        UNSUPPORTED_OPERATOR_BIND_DT,
         AUTO_STRATEGY_UNAVAILABLE,
         BAND_MODEL_FAILED,
         RESERVED_COMPONENT_NAME,
@@ -143,11 +177,15 @@ pub mod codes {
         SOLVE_BOUNDS_INVALID,
         SOLVE_BOUNDS_SIGN,
         SOLVE_SCALE_INVALID,
+        SOLVE_RELAX_INVALID,
         OPERATOR_MIXES_KINDS,
         OPERATOR_KIND_MISMATCH,
         ALGEBRAIC_UNKNOWN_UNSOLVED,
         ALGEBRAIC_UNKNOWN_SOLVED_TWICE,
+        SOLVE_NODES_INCONSISTENT,
         SOLVE_STRUCTURALLY_SINGULAR,
+        MAPPED_UNKNOWN_INVALID,
+        SEEDED_UNKNOWN_INVALID,
         SOLVE_PAIRING_AMBIGUOUS,
         DAE_METHOD_INVALID,
         UNSUPPORTED_SOLVE_PAIRING,
@@ -155,6 +193,12 @@ pub mod codes {
         UNSUPPORTED_DAE_INITIALIZE,
         UNSUPPORTED_SOLVE_OPTION,
         UNSUPPORTED_BOUND_REFERENCE,
+        UNSUPPORTED_RELAX_ADJOINT,
+        UNSUPPORTED_SUBCYCLE_ADJOINT,
+        SUBCYCLE_GROUP_INVALID,
+        SUBCYCLE_GROUP_COUPLED,
+        SUBCYCLE_HOLD_INVALID,
+        SUBCYCLE_LOCATE_INVALID,
     ];
 }
 

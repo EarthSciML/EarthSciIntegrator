@@ -6,6 +6,19 @@ abstract type Node end
 """How a leaf binds parameters to step sizes (spec/run-config.md §4.4): parameter index => :leaf, :node or :macro."""
 const Bindings = Vector{Pair{Int, Symbol}}
 
+"""Inverse DOF lookup for a leaf whose DOFs cover a small part of the model."""
+struct LeafDofMap <: AbstractVector{Int}
+    dofs::Vector{Int}
+    n::Int
+end
+Base.size(l::LeafDofMap) = (l.n,)
+Base.IndexStyle(::Type{LeafDofMap}) = IndexLinear()
+function Base.getindex(l::LeafDofMap, d::Int)
+    @boundscheck checkbounds(l, d)
+    i = searchsortedfirst(l.dofs, d)
+    return i <= length(l.dofs) && l.dofs[i] == d ? i : 0
+end
+
 """
     LeafState
 
@@ -20,7 +33,7 @@ hold as their background.
 """
 struct LeafState
     dofs::Vector{Int}
-    loc::Vector{Int}
+    loc::Union{Vector{Int}, LeafDofMap}
 end
 
 """
@@ -33,6 +46,7 @@ is a [`ConfigError`](@ref).
 function leaf_state(ops, N, id)
     dofs = sort!(unique!(reduce(vcat, (writes(o, N) for o in ops); init = Int[])))
     isempty(dofs) && throw(ConfigError("leaf $id: its operators write nothing"))
+    length(dofs) < N ÷ 2 && return LeafState(dofs, LeafDofMap(dofs, N))
     loc = zeros(Int, N)
     loc[dofs] = 1:length(dofs)
     return LeafState(dofs, loc)
@@ -93,15 +107,36 @@ rosenbrock_context(l::LeafNode) = RosenbrockContext(
     l.check_stages ? l.nonnegative : Int[], l.dae === nothing ? nothing : l.dae.mass
 )
 
+"""The contexts with the leaf's operators in the mode of its switching state `sw` (spec/methods.md §16.3); `sw === nothing` is the leaf's own."""
+rosenbrock_context(l::LeafNode, ::Nothing) = rosenbrock_context(l)
+rosenbrock_context(l::LeafNode, sw) = RosenbrockContext(
+    Switched(l.ops, sw), l.linsolve, structure(l.ops), depends_on_t(l.ops),
+    l.check_stages ? l.nonnegative : Int[], nothing
+)
+implicit_context(l::LeafNode, ::Nothing) = implicit_context(l)
+implicit_context(l::LeafNode, sw) = l.imex === nothing ?
+    ImplicitContext(Switched(l.ops, sw), nothing, Switched(l.ops, sw), l.linsolve, structure(l.ops), something(l.tol), nothing) :
+    ImplicitContext(
+        Switched(l.ops, sw), l.imex[1] === nothing ? nothing : Switched(l.imex[1], sw), Switched(l.imex[2], sw),
+        l.linsolve, structure(l.ops), something(l.tol)
+    )
+
 """The [`ImplicitContext`](@ref) of an SDIRK, θ-method or IMEX Euler leaf."""
 implicit_context(l::LeafNode) = l.imex === nothing ?
     ImplicitContext(l.ops, nothing, l.ops, l.linsolve, structure(l.ops), something(l.tol), l.dae === nothing ? nothing : l.dae.mass) :
     ImplicitContext(l.ops, l.imex[1], l.imex[2], l.linsolve, structure(l.ops), something(l.tol))
 
+"""The state elements a sequence snapshots and the parameter slots that read them."""
+struct SequenceIncrements
+    capture::Vector{Vector{Int}}
+    read::Vector{Vector{NTuple{3, Int}}}
+end
+
 """`sequence`: the children in order over the whole interval (Lie–Trotter)."""
 struct SequenceNode <: Node
     id::String
     children::Vector{Node}
+    increments::Union{Nothing, SequenceIncrements}
 end
 
 """`strang`: `c₁(Δ/2) … cₙ₋₁(Δ/2) cₙ(Δ) cₙ₋₁(Δ/2) … c₁(Δ/2)`."""
@@ -117,6 +152,32 @@ struct SubcycleNode <: Node
     n::Int
 end
 
+"""
+`subcycle` under `limits` (spec/run-config.md §4.8, §5, D132): the child over
+substeps each the smallest of its limits at the substep's start, floored at
+`step.resolution` (set when the run is built), up to the end of the interval.
+"""
+mutable struct AdaptiveSubcycleNode <: Node
+    id::String
+    child::Node
+    limits::Any                      # a LimitSpec (interpreter.jl)
+    resolution::Any                  # its own resolution (D142): seconds, :none, or nothing for step.resolution
+    after::Int                       # D182: leading solves of its sequence run before the limits; 0 for none
+end
+
+"""
+`every` (spec/run-config.md §4.9, D48, D50): the child fires on the
+invocation `[t, t+Δ]` that contains some `phase + k·period` (`k ≥ 0`), over
+the time since the end of its previous firing (or the run's start), ending at
+`t+Δ`; otherwise it is the identity. `hold: "tendency"` is not implemented.
+"""
+struct EveryNode <: Node
+    id::String
+    child::Node
+    period::Float64
+    phase::Float64
+end
+
 """`map`: applies a map operator (spec/run-config.md §4.10, operator-interface.md §7)."""
 struct MapNode{O <: AbstractMapOperator} <: Node
     id::String
@@ -127,6 +188,9 @@ end
 
 children(::LeafNode) = Node[]
 children(::MapNode) = Node[]
+children(n::AdaptiveSubcycleNode) = Node[n.child]
+children(n::EveryNode) = Node[n.child]
+nodekind(::EveryNode) = "every"
 children(n::Union{SequenceNode, StrangNode}) = n.children
 children(n::SubcycleNode) = Node[n.child]
 
@@ -144,6 +208,7 @@ nodekind(::MapNode) = "map"
 nodekind(::SequenceNode) = "sequence"
 nodekind(::StrangNode) = "strang"
 nodekind(::SubcycleNode) = "subcycle"
+nodekind(::AdaptiveSubcycleNode) = "subcycle"
 
 # ---------------------------------------------------------------------------
 # Durations (spec/run-config.md §2.2)
@@ -180,10 +245,13 @@ end
 # ---------------------------------------------------------------------------
 # Building nodes
 
+# `freeze` (D189) is the plan's: its held inputs reach the runtime as the
+# operators' `held`, and a grouped subcycle's controller reads the list
+# (D210).
 const _LEAF_KEYS = Set(
     [
         "leaf", "coupled", "initialize", "id", "alg", "theta", "implicit_solve", "dt", "control", "jacobian", "linsolve",
-        "imex", "domain", "frozen", "partition", "bind_dt",
+        "imex", "domain", "frozen", "freeze", "partition", "bind_dt", "uses_increment",
     ]
 )
 const _COMBINATORS = ("leaf", "coupled", "sequence", "strang", "subcycle", "every", "split_explicit", "map", "solve")
@@ -206,6 +274,77 @@ function _dofs(prob, names)
     return sort!(unique!(reduce(vcat, (variable_dofs(prob, n) for n in names); init = Int[])))
 end
 
+increment_element(name, i) = "$name[$i]"
+
+recovery_scales(actions, name) = any(a -> a isa AbstractDict && get(a, "scale_param", nothing) == name, actions)
+
+"""The contiguous runtime slots of an increment-bound array."""
+function increment_range(names, name, n)
+    n > 0 || return nothing
+    start = findfirst(==(increment_element(name, 1)), names)
+    start === nothing && return nothing
+    stop = start + n - 1
+    get(names, stop, nothing) == increment_element(name, n) || return nothing
+    get(names, stop + 1, nothing) == increment_element(name, n + 1) && return nothing
+    return start:stop
+end
+
+function sequence_increments(specs, children, prob)
+    any(s -> haskey(s, "uses_increment"), specs) || return nothing
+    capture = [Int[] for _ in children]
+    capture_index = [Dict{Int, Int}() for _ in children]
+    pindex = Dict(name => i for (i, name) in enumerate(prob.pnames))
+    read = [NTuple{3, Int}[] for _ in children]
+    for (i, (spec, child)) in enumerate(zip(specs, children))
+        haskey(spec, "uses_increment") || continue
+        bindings = spec["uses_increment"]
+        invalid(detail) = ConfigError("node $(child.id): uses_increment $detail")
+        (bindings isa AbstractVector && !isempty(bindings)) || throw(invalid("needs at least one binding"))
+        bound = child isa Union{LeafNode, MapNode} ? first.(child.bindings) : Int[]
+        method = if child isa SolveNode
+            child.method
+        elseif child isa LeafNode && child.dae !== nothing
+            child.dae.init
+        end
+        used = Set{String}()
+        for b in bindings
+            source = findfirst(c -> c.id == b["from"], view(children, 1:(i - 1)))
+            source === nothing && throw(invalid("source $(b["from"]) must be an earlier child of the sequence"))
+            states = b["states"]
+            (states isa AbstractDict && !isempty(states)) || throw(invalid("needs at least one state"))
+            for (param, state) in states
+                method !== nothing && recovery_scales(method.recover, param) &&
+                    throw(invalid("cannot bind $param, which recover scales"))
+                dofs = variable_dofs(prob, state)
+                scalar = get(pindex, param, nothing)
+                params = scalar === nothing ?
+                    [get(pindex, increment_element(param, j), nothing) for j in eachindex(dofs)] : [scalar]
+                too_many = scalar === nothing && haskey(pindex, increment_element(param, length(dofs) + 1))
+                (length(params) == length(dofs) && !too_many && all(j -> j !== nothing && !(j in bound), params) && !(param in used)) ||
+                    throw(invalid("$param must be an unbound parameter with the shape of $state"))
+                push!(used, param)
+                for (dof, j) in zip(dofs, params)
+                    slot = get!(capture_index[source], dof) do
+                        push!(capture[source], dof)
+                        length(capture[source])
+                    end
+                    push!(read[i], (j, source, slot))
+                end
+            end
+        end
+    end
+    return SequenceIncrements(capture, read)
+end
+
+has_increments(nodes) = any(n -> n isa SequenceNode && n.increments !== nothing, nodes)
+
+struct ForwardWorkspacePools
+    shu_osher::Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}
+    rosenbrock::ForwardWorkspacePool{BlockRosenbrockWorkspace}
+end
+
+ForwardWorkspacePools() = ForwardWorkspacePools(Dict{Int, ForwardWorkspacePool{ShuOsherWorkspace}}(), ForwardWorkspacePool{BlockRosenbrockWorkspace}())
+
 """
     build_node(spec, prob, path) -> Node
 
@@ -216,42 +355,68 @@ child of a `sequence` or `strang` and `<path>.subcycle` for a `subcycle`'s
 child. The path is built from positions alone, whatever ids the ancestors
 have: the unnamed first child of a node `transport` at `root.0` is `root.0.0`.
 """
-function build_node(spec::AbstractDict, prob::ToyProblem, path::String)
+function build_node(spec::AbstractDict, prob::ToyProblem, path::String, workspace_pools = ForwardWorkspacePools(); in_sequence = false)
     kinds = [k for k in _COMBINATORS if haskey(spec, k)]
     length(kinds) == 1 || throw(ConfigError("schedule node at $path has $(length(kinds)) combinator keys"))
     kind = only(kinds)
     id = haskey(spec, "id") ? String(spec["id"]) : path
+    haskey(spec, "uses_increment") && !(in_sequence && kind in ("leaf", "coupled", "map", "solve")) &&
+        throw(ConfigError("node $id: uses_increment needs a leaf, coupled, map or solve with an earlier sibling in a sequence"))
     if kind == "leaf"
-        return build_leaf(spec, prob, id)
+        return build_leaf(spec, prob, id, workspace_pools)
     elseif kind == "sequence" || kind == "strang"
         for k in keys(spec)
             k in ("id", kind) || throw(ConfigError("unknown key '$k' on $kind node $id"))
         end
-        kids = Node[build_node(c, prob, "$path.$(i - 1)") for (i, c) in enumerate(spec[kind])]
+        kids = Node[build_node(c, prob, "$path.$(i - 1)", workspace_pools; in_sequence = kind == "sequence") for (i, c) in enumerate(spec[kind])]
         kind == "strang" && length(kids) < 2 && throw(ConfigError("strang node $id needs at least two children"))
-        return kind == "sequence" ? SequenceNode(id, kids) : StrangNode(id, kids)
+        return kind == "sequence" ? SequenceNode(id, kids, sequence_increments(spec[kind], kids, prob)) : StrangNode(id, kids)
     elseif kind == "subcycle"
-        haskey(spec, "limits") && throw(UnsupportedError("subcycle with limits (node $id): step limits need observed limit operators, which arrive with the planner"))
+        # D196: one substep sequence per group, or substeps by step doubling.
+        (haskey(spec, "group") || haskey(spec, "tolerance")) &&
+            return build_grouped_subcycle(spec, prob, id, path, workspace_pools)
+        if haskey(spec, "limits")
+            haskey(spec, "n") && throw(ConfigError("subcycle node $id has both n and limits"))
+            r = get(spec, "resolution", nothing)
+            res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
+            child = build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools)
+            # D182: its leading solves, as step.after's (D138).
+            after = haskey(spec, "after") ? after_count(child, String(spec["after"]), "subcycle $id: after") : 0
+            return AdaptiveSubcycleNode(id, child, limit_spec(spec["limits"], prob, "subcycle $id"), res, after)
+        end
         haskey(spec, "n") || throw(ConfigError("subcycle node $id needs n or limits"))
+        haskey(spec, "after") && throw(ConfigError("subcycle $id: after needs limits (spec/run-config.md §4.8, D182)"))
         n = spec["n"]
         (n isa Integer && !(n isa Bool) && n >= 1) ||
             throw(ConfigError("subcycle $id: n = $(repr(n)); it must be an integer of at least 1 (run-config §4.8)"))
-        return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle"), Int(n))
+        return SubcycleNode(id, build_node(spec["subcycle"], prob, "$path.subcycle", workspace_pools), Int(n))
+    elseif kind == "every"
+        for k in keys(spec)
+            k in ("id", "every", "period", "phase", "hold") || throw(ConfigError("unknown key '$k' on every node $id"))
+        end
+        get(spec, "hold", "none") == "none" ||
+            throw(UnsupportedError("every node $id: hold \"tendency\" is not implemented in this stage"))
+        P = parse_duration(spec["period"], prob, "every $id: period")
+        φ = get(spec, "phase", 0) == 0 ? 0.0 : parse_duration(spec["phase"], prob, "every $id: phase")
+        return EveryNode(id, build_node(spec["every"], prob, "$path.every", workspace_pools), P, φ)
+    elseif kind == "split_explicit"
+        return build_split(spec[kind], prob, id, workspace_pools)
     elseif kind == "solve"
         return build_solve(spec, prob, id)
     elseif kind == "coupled"
-        return build_leaf(spec, prob, id)
+        return build_leaf(spec, prob, id, workspace_pools)
     elseif kind == "map"
         name = String(spec["map"])
         haskey(prob.maps, name) || throw(ConfigError("map node $id names '$name', which is not a map operator of $(prob.name)"))
-        return MapNode(id, name, prob.maps[name], Bindings())
+        # A plan writes the map operator's bind_dt on the node (D132).
+        return MapNode(id, name, prob.maps[name], _bindings(spec, prob))
     else
         throw(UnsupportedError("schedule node '$kind' (node $id) is not implemented in this stage"))
     end
 end
 
 """
-    bind_leaf(ops, prob, id) -> nothing or (ops′, LeafState)
+    bind_leaf(ops, prob, id; nown, jac_indices, block_solver = nothing) -> nothing or (ops′, LeafState)
 
 A leaf's operators bound to the leaf's own state, the union of their
 `writes` (spec/operator-interface.md §1, §8.2): planned operators by
@@ -260,8 +425,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -359,6 +524,14 @@ depends_on_t(o::PartOperator) = depends_on_t(o.op)
 linear_in_u(o::PartOperator) = linear_in_u(o.op)
 writes(o::PartOperator, N) = o.writes
 provides(o::PartOperator, call::Symbol) = provides(o.op, call)
+holds(o::PartOperator) = holds(o.op)
+unlocated_switching(o::PartOperator) = unlocated_switching(o.op)
+function hold!(o::PartOperator, u, p, t)
+    holds(o.op) || return nothing
+    full = copy(o.background)
+    full[o.dofs] = u
+    return hold!(o.op, full, p, t)
+end
 # reads, unlike writes, are DOFs of the model state, the wrapped operator's (§1).
 reads(o::PartOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::PartOperator) = ft_refused_on_rosenbrock(o.op)
@@ -493,11 +666,95 @@ function bind_part_leaf(ops, prob, id)
     return bound, S
 end
 
-function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
+"""
+    FrozenTendency
+
+A leaf's `frozen` operators (spec/run-config.md §4.6, D145) as one operator of
+the leaf's sum: [`freeze!`](@ref) evaluates their sum once at each step's start
+state, and every right-hand side of the step adds it as a constant (WRF
+`rk_addtend_dry`). Its Jacobian is zero. It provides no vector-Jacobian
+products: the frozen sum depends on each step's start state, whose adjoint is
+not implemented, so an adjoint through it is refused.
+"""
+mutable struct FrozenTendency{S} <: AbstractOperator
+    inner::S                                         # OperatorSum of the frozen operators
+    c::Vector{Float64}                               # their sum at the current step's start
+    structure::Structure
+    every::Vector{Union{Nothing, Tuple{Float64, Float64}}}  # per operator: (period, phase) of a held entry
+    held::Vector{Any}                                # per operator: (t, tendency) at its last firing on an accepted step, shared across invocations
+    pending::Vector{Any}                             # per operator: (t, tendency) of a firing on the current attempt, held once it is accepted
+end
+FrozenTendency(inner, c, st, every, held) = FrozenTendency(inner, c, st, every, held, Any[nothing for _ in inner.ops])
+FrozenTendency(inner, c, st) = FrozenTendency(inner, c, st, Union{Nothing, Tuple{Float64, Float64}}[nothing for _ in inner.ops], Any[nothing for _ in inner.ops])
+opname(::FrozenTendency) = "frozen"
+structure(f::FrozenTendency) = f.structure
+depends_on_t(::FrozenTendency) = false
+linear_in_u(::FrozenTendency) = true
+writes(f::FrozenTendency, N) = writes(f.inner, N)
+rhs!(f::FrozenTendency, out, u, p, t) = (out .+= f.c; out)
+jvp_u!(f::FrozenTendency, out, u, p, t, v) = out
+jac!(f::FrozenTendency, out, u, p, t) = out
+ft!(f::FrozenTendency, out, u, p, t) = out
+with_background(f::FrozenTendency, u) =
+    FrozenTendency(OperatorSum(map(o -> with_background(o, u), f.inner.ops)), zeros(length(f.c)), f.structure, f.every, f.held, f.pending)
+
+"""Whether some `phase + k·period`, `k ≥ 0`, lies in `[a, b)` (spec/run-config.md §4.9)."""
+function fires_in(period, phase, a, b)
+    k = max(ceil((a - phase) / period), 0.0)
+    tf = phase + k * period
+    return tf >= a && tf < b
+end
+
+"""
+`freeze!(ops, u, p, t, h)`: evaluate the frozen sums among `ops` at the step's
+start state (D145). An `every` entry is re-evaluated on a step `[t, t + h)` that
+contains a firing time, on the first accepted step of a run, and held otherwise.
+A firing's tendency is pending until the step is accepted
+([`commit_frozen!`](@ref)), so a rejected attempt does not change what later
+steps hold.
+"""
+function freeze!(f::FrozenTendency, u, p, t, h)
+    fill!(f.c, 0.0)
+    fill!(f.pending, nothing)
+    for (k, op) in enumerate(f.inner.ops)
+        ev, hk = f.every[k], f.held[k]
+        if ev === nothing || hk === nothing || t < hk[1] || fires_in(ev[1], ev[2], t, t + h)
+            ck = rhs!(op, zeros(length(f.c)), u, p, t)
+            ev === nothing || (f.pending[k] = (t, ck))
+            f.c .+= ck
+        else
+            f.c .+= hk[2]
+        end
+    end
+    return nothing
+end
+holds(f::FrozenTendency) = any(holds, f.inner.ops)
+hold!(f::FrozenTendency, u, p, t) = (foreach(op -> hold!(op, u, p, t), f.inner.ops); nothing)
+function freeze!(s::OperatorSum, u, p, t, h)
+    # §5.4.1 (D165): the held inputs of the leaf's operators, and of its
+    # frozen ones, at the step's start state, before the frozen sums.
+    foreach(op -> hold!(op, u, p, t), s.ops)
+    foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops)
+    return nothing
+end
+
+"""
+`commit_frozen!(ops)`: the step whose attempt [`freeze!`](@ref) last prepared
+was accepted, so its firings become the held tendencies (D145).
+"""
+function commit_frozen!(f::FrozenTendency)
+    for k in eachindex(f.pending)
+        f.pending[k] === nothing || (f.held[k] = f.pending[k]; f.pending[k] = nothing)
+    end
+    return nothing
+end
+commit_frozen!(s::OperatorSum) = (foreach(op -> op isa FrozenTendency && commit_frozen!(op), s.ops); nothing)
+has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
+
+function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_pools = ForwardWorkspacePools(); split = false)
     for k in keys(spec)
         k in _LEAF_KEYS || throw(ConfigError("unknown key '$k' on leaf $id"))
     end
-    haskey(spec, "frozen") && throw(UnsupportedError("leaf option 'frozen' (leaf $id) is not implemented in this stage"))
     lk = haskey(spec, "coupled") ? "coupled" : "leaf"
     names = spec[lk] isa AbstractString ? [String(spec[lk])] : String.(spec[lk])
     ops = AbstractOperator[]
@@ -505,21 +762,39 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         haskey(prob.operators, n) || throw(ConfigError("leaf $id names operator '$n', which $(prob.name) does not define"))
         push!(ops, prob.operators[n])
     end
-    # A leaf's operators are bound to the leaf's own state, the union of their
-    # writes (spec/operator-interface.md §1, §8.2), unless that is the whole
-    # state (`bind_leaf` returns nothing).
-    bound = bind_leaf(ops, prob, id)
-    leafstate = bound === nothing ? nothing : bound[2]
-    bound === nothing || (ops = bound[1])
-    opof = Dict{String, AbstractOperator}(zip(names, ops))
-    N = leafstate === nothing ? prob.N : length(leafstate.dofs)
-    # Model DOFs (of variables a run config names) as the leaf's own. A DOF
-    # the leaf does not advance is a constant of the leaf (§1): a tolerance
-    # or bound on it means nothing here, and is dropped, as one shared by
-    # every leaf of a schedule names states other leaves advance.
-    function leafdofs(d)
-        leafstate === nothing && return d
-        return Int[leafstate.loc[j] for j in d if leafstate.loc[j] > 0]
+    # `frozen` (spec/run-config.md §4.6, D145): operators evaluated once per
+    # step at its start state, their sum added to every stage; `every` entries
+    # only on steps that contain a firing time.
+    fnames = String[]
+    fevery = Union{Nothing, Tuple{Float64, Float64}}[]
+    if haskey(spec, "frozen")
+        fz = spec["frozen"]
+        fz isa AbstractVector || throw(ConfigError("leaf $id: frozen is a list of operator names"))
+        for e in fz
+            # A name, or {"every": op, "period": P, "phase": φ, "hold": "tendency"}.
+            if e isa AbstractDict
+                for k in keys(e)
+                    k in ("every", "period", "phase", "hold") || throw(ConfigError("leaf $id: unknown key '$k' on a frozen entry"))
+                end
+                get(e, "hold", nothing) == "tendency" ||
+                    throw(ConfigError("leaf $id: a frozen entry with every holds its tendency (hold \"tendency\")"))
+                haskey(e, "period") || throw(ConfigError("leaf $id: a frozen every entry needs a period"))
+                push!(
+                    fevery, (
+                        parse_duration(e["period"], prob, "leaf $id: frozen period"),
+                        get(e, "phase", 0) == 0 ? 0.0 : parse_duration(e["phase"], prob, "leaf $id: frozen phase"),
+                    )
+                )
+                e = e["every"]
+            elseif e isa AbstractString
+                push!(fevery, nothing)
+            else
+                throw(ConfigError("leaf $id: a frozen entry is an operator name or an every object"))
+            end
+            haskey(prob.operators, e) || throw(ConfigError("leaf $id: frozen names operator '$e', which $(prob.name) does not define"))
+            push!(fnames, String(e))
+        end
+        lk == "coupled" && throw(UnsupportedError("leaf $id: frozen on a coupled node is not implemented"))
     end
     alg = String(get(spec, "alg", "auto"))
     alg == "auto" && throw(UnsupportedError("alg \"auto\" (leaf $id) needs the planner's strategy rules (M2)"))
@@ -535,8 +810,11 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         throw(ConfigError("leaf $id: implicit_solve $(repr(isolve)) (\"converged\" or \"linearized\")"))
     haskey(spec, "implicit_solve") && !(tab.family in (:imex, :theta, :sdirk)) &&
         throw(ConfigError("leaf $id: implicit_solve is an option of implicit methods, not $alg"))
-    isolve == "linearized" && tab.family !== :imex &&
-        throw(UnsupportedError("leaf $id: implicit_solve \"linearized\" is implemented for IMEXEuler only (D43)"))
+    # D43: IMEX Euler's; D166: BackwardEuler as one linearly implicit step.
+    isolve == "linearized" && tab.family !== :imex && tab.name != "BackwardEuler" &&
+        throw(UnsupportedError("leaf $id: implicit_solve \"linearized\" is implemented for IMEXEuler and BackwardEuler only (D43, D166)"))
+    isolve == "linearized" && tab.name == "BackwardEuler" && !haskey(spec, "dt") &&
+        throw(ConfigError("leaf $id: a linearized BackwardEuler step has no error estimate, so the leaf needs dt (D166)"))
     theta = NaN
     if tab.family === :theta
         haskey(spec, "theta") || throw(ConfigError("leaf $id: the Theta method needs the leaf option theta (spec/methods.md §6)"))
@@ -545,7 +823,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         theta = Float64(th)
         0 <= theta <= 1 || throw(ConfigError("leaf $id: theta = $theta is outside [0, 1]"))
     end
-    imex = nothing
+    impl = expl = nothing
     if tab.family === :imex
         haskey(spec, "imex") || throw(ConfigError("leaf $id: IMEXEuler needs the leaf option imex (spec/run-config.md §4.5)"))
         spec["imex"] isa AbstractDict || throw(ConfigError("leaf $id: imex must be an object with implicit and explicit parts"))
@@ -575,16 +853,76 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
             count(==(n), vcat(impl, expl)) == 1 ||
                 throw(ConfigError("leaf $id: imex puts operator '$n' in $(count(==(n), vcat(impl, expl))) parts; every term must be in exactly one"))
         end
+    end
+    jac_indices = if impl !== nothing
+        findall(in(impl), names)
+    elseif tab.family === :explicit_rk || (tab.family === :theta && iszero(theta))
+        Int[]
+    else
+        eachindex(names)
+    end
+    nleaf = length(ops)
+    append!(ops, AbstractOperator[prob.operators[n] for n in fnames])
+    # A leaf's operators are bound to the leaf's own state, the union of their
+    # writes (spec/operator-interface.md §1, §8.2), a frozen operator's
+    # included (D145), unless that is the whole state (`bind_leaf` returns
+    # nothing).
+    # A block solver needs a planned leaf's cell partition (D179).
+    ls = get(spec, "linsolve", nothing)
+    kind = ls isa AbstractDict && length(ls) == 1 ? only(keys(ls)) : ls
+    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu") ? kind : nothing
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver)
+    leafstate = bound === nothing ? nothing : bound[2]
+    bound === nothing || (ops = bound[1])
+    frozen_ops = ops[(nleaf + 1):end]
+    ops = ops[1:nleaf]
+    opof = Dict{String, AbstractOperator}(zip(names, ops))
+    N = leafstate === nothing ? prob.N : length(leafstate.dofs)
+    # Model DOFs (of variables a run config names) as the leaf's own. A DOF
+    # the leaf does not advance is a constant of the leaf (§1): a tolerance
+    # or bound on it means nothing here, and is dropped, as one shared by
+    # every leaf of a schedule names states other leaves advance.
+    function leafdofs(d)
+        leafstate === nothing && return d
+        return Int[leafstate.loc[j] for j in d if leafstate.loc[j] > 0]
+    end
+    imex = nothing
+    if impl !== nothing
         # Each part sums its operators in the leaf's declared order.
         opsI = OperatorSum([opof[n] for n in names if n in impl])
         opsE = isempty(expl) ? nothing : OperatorSum([opof[n] for n in names if n in expl])
         imex = (opsE, opsI)
     end
-    method = method_for(tab; theta, linearized = isolve == "linearized")
+    method = method_for(tab; theta, linearized = isolve == "linearized", workspace_pools)
+    # D166: BackwardEuler solved as one linearly implicit step is the
+    # linearized IMEX Euler step with every term implicit.
+    isolve == "linearized" && tab.name == "BackwardEuler" && (method = IMEXEulerMethod(tab, true))
     implicit = method isa ImplicitMethod
     opsum = OperatorSum(ops)
-    for op in ops, call in (:rhs, :jvp_u, :vjp_u)
+    # Split stages have no adjoint and the fast implicit stages form their
+    # Jacobian directly. Explicit split operators may provide only their RHS.
+    required_calls = split ? (:rhs,) : (:rhs, :jvp_u, :vjp_u)
+    for op in ops, call in required_calls
         provides(op, call) || throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide $call"))
+    end
+    # D145: the frozen sum joins the leaf's sum (and an IMEX leaf's explicit
+    # part) as one constant operator, after the checks above: it provides no
+    # vjp, so an adjoint through it is refused where the adjoint needs one.
+    if !isempty(frozen_ops)
+        get(get(spec, "control", Dict{String, Any}()), "dt_scope", "auto") in ("cell", "shard") &&
+            throw(UnsupportedError("leaf $id: frozen operators on a cell or shard scoped leaf are not implemented (D145)"))
+        ft = FrozenTendency(OperatorSum(frozen_ops), zeros(N), structure(opsum), fevery, Any[nothing for _ in frozen_ops])
+        ops = vcat(ops, ft)
+        opsum = OperatorSum(ops)
+        imex === nothing || (imex = (imex[1] === nothing ? OperatorSum(AbstractOperator[ft]) : OperatorSum(vcat(collect(imex[1].ops), ft)), imex[2]))
+    end
+    # §5.4.1 (D165): held inputs are not implemented on a scoped leaf, nor
+    # switching surfaces of an operator with held inputs on an adaptive one.
+    if any(holds, ops)
+        get(get(spec, "control", Dict{String, Any}()), "dt_scope", "auto") in ("cell", "shard") &&
+            throw(UnsupportedError("leaf $id: operators with held inputs on a cell or shard scoped leaf are not implemented (spec/plan.md §5.4.1)"))
+        !haskey(spec, "dt") && any(unlocated_switching, ops) &&
+            throw(UnsupportedError("leaf $id: an adaptive leaf of an operator with held inputs and switching surfaces is not implemented (spec/plan.md §5.4.1, spec/methods.md §16)"))
     end
     jacobian = String(get(spec, "jacobian", "auto"))
     jacobian in ("auto", "symbolic", "ad", "fd") || throw(ConfigError("leaf $id: jacobian '$jacobian'"))
@@ -593,11 +931,21 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
         # At M1 the toy operators' hand-derived `jac` is the symbolic Jacobian.
         jacobian in ("auto", "symbolic") ||
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
-        linsolve = parse_linsolve(get(spec, "linsolve", nothing), structure(opsum), id)
-        # operator-interface.md §3: `jac` from the operators whose Jacobian the method
-        # forms (all of them, except IMEX Euler's explicit part and every operator of
-        # a θ = 0 leaf), `ft` for Rosenbrock leaves whose operators depend on t.
-        jac_ops = imex !== nothing ? collect(imex[2].ops) : (method isa ThetaMethod && method.theta == 0) ? [] : ops
+        st = structure(opsum)
+        auto_banded = split && ls === nothing && st isa ColumnStructure
+        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id)
+        # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
+        # sum (operator-interface.md §3, D145).
+        jac_ops = ops[jac_indices]
+        # D131: a banded W holds the couplings inside each column only.
+        if linsolve.kind === :banded
+            for op in jac_ops
+                c = op isa LeafOperator ? op.op.class : ""
+                c in ("pointwise", "column") || throw(
+                    ConfigError("leaf $id: linsolve banded factors columns, and operator '$(opname(op))' (locality $(isempty(c) ? "unknown" : c)) is differentiated by $alg (operator-interface.md §8.3)")
+                )
+            end
+        end
         for op in ops
             op in jac_ops && !provides(op, :jac) &&
                 throw(ConfigError("operator '$(opname(op))' of leaf $id does not provide jac, which $alg needs"))
@@ -619,7 +967,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
     end
     ctrl = get(spec, "control", Dict{String, Any}())
     for k in keys(ctrl)
-        k in ("reltol", "abstol", "dt0", "dtmin", "dtmax", "controller", "dt_scope", "maxiters") ||
+        k in ("reltol", "abstol", "dt0", "dtmin", "dtmax", "controller", "dt_scope", "maxiters", "error_outputs", "uncontrolled") ||
             throw(ConfigError("unknown control key '$k' on leaf $id"))
     end
     scope = get(ctrl, "dt_scope", "auto")
@@ -647,13 +995,25 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String)
                 abstol[leafdofs(variable_dofs(prob, name))] .= Float64(v)
             end
         end
-        tol = Tolerances(reltol, abstol, writes(opsum, N))
+        dofs, skipped = writes(opsum, N), Int[]
+        # D213: the states the plan leaves out of the leaf's error norm, its
+        # pure outputs; none when they would be all of them.
+        unc = String.(get(ctrl, "uncontrolled", Any[]))
+        if !isempty(unc)
+            out = Set{Int}(j for n in unc for j in leafdofs(variable_dofs(prob, n)))
+            kept = Int[j for j in dofs if !(j in out)]
+            isempty(kept) || ((dofs, skipped) = (kept, Int[j for j in dofs if j in out]))
+        end
+        tol = Tolerances(reltol, abstol, dofs, nothing, skipped)
     end
     controller = controller_kind(
         let c = get(ctrl, "controller", "auto")
             c == "auto" ? "PI" : c
         end
     )
+    if controller == KPP_CONTROLLER && tab.kpp === nothing
+        throw(ConfigError("leaf $(id): controller \"KPP\" is KPP's own step-size rule, for KPP's Rosenbrock methods only (spec/methods.md §8.7); $(tab.name) is not one"))
+    end
     maxiters = haskey(ctrl, "maxiters") ? Int(ctrl["maxiters"]) : (dt === nothing ? 1_000_000 : typemax(Int))
     dom = get(spec, "domain", nothing)
     nonneg = Int[]

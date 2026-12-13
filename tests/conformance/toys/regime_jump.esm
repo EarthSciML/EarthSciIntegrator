@@ -1,0 +1,257 @@
+{
+ "esm": "2.4.0",
+ "metadata": {
+  "name": "regime_jump",
+  "description": "spec/toy-problems.md \u00a71.19 (D215): two cells; state x, x(0) = 1, and state z, z(0) = 1, z' = 0; the regime poor = ifelse(x < xc, 1, 0) written elementwise (xc = 0.99); x' = -k x ((2 z - 1)(1 - poor) + poor/2) per cell (k = (1e-3, 1.3e-3)); the observed z_kept = z (1 - poor), which the map after the leaf assigns to z, so z jumps to 0 where poor switches. Exactly: x = exp(-k t) until t* = ln(1/xc)/k, then x = xc exp(-k (t - t*)/2), and z = 1 until t*, then 0. In the regime poor = 0 with z = 0, x grows: x' = k x."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 20
+  }
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "z": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "poor": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "the regime: 1 where x < xc, else 0, elementwise"
+    },
+    "z_kept": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "z where poor is 0, else 0: the map's source, evaluated afresh at every map (maps are not held)"
+    },
+    "xc": {
+     "type": "parameter",
+     "default": 0.99
+    },
+    "k": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.001,
+      0.0013
+     ]
+    }
+   },
+   "equations": [
+    {
+     "lhs": "poor",
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "x",
+         "xc"
+        ]
+       },
+       1,
+       0
+      ]
+     }
+    },
+    {
+     "lhs": "z_kept",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        {
+         "op": "index",
+         "args": [
+          "z",
+          "i"
+         ]
+        },
+        {
+         "op": "-",
+         "args": [
+          1,
+          {
+           "op": "index",
+           "args": [
+            "poor",
+            "i"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "k",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "x",
+          "i"
+         ]
+        },
+        {
+         "op": "+",
+         "args": [
+          {
+           "op": "*",
+           "args": [
+            {
+             "op": "-",
+             "args": [
+              {
+               "op": "*",
+               "args": [
+                2,
+                {
+                 "op": "index",
+                 "args": [
+                  "z",
+                  "i"
+                 ]
+                }
+               ]
+              },
+              1
+             ]
+            },
+            {
+             "op": "-",
+             "args": [
+              1,
+              {
+               "op": "index",
+               "args": [
+                "poor",
+                "i"
+               ]
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "op": "*",
+           "args": [
+            0.5,
+            {
+             "op": "index",
+             "args": [
+              "poor",
+              "i"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "z"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        0,
+        {
+         "op": "index",
+         "args": [
+          "z",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,55 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/regime_switch.esm",
+  "description": "tolerance.hold names the state Box.x, not an observed (D209).",
+  "operators": {
+    "dyn": {
+      "select": {
+        "variables": [
+          "Box.x",
+          "Box.y"
+        ]
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "trials",
+        "subcycle": {
+          "sequence": [
+            {
+              "leaf": "dyn",
+              "alg": "ROS2",
+              "dt": "step",
+              "linsolve": "dense_lu",
+              "control": {
+                "dt_scope": "global"
+              }
+            }
+          ]
+        },
+        "group": [
+          "cell"
+        ],
+        "limits": [
+          {
+            "max": 0.5
+          }
+        ],
+        "resolution": "none",
+        "tolerance": {
+          "reltol": 0.0001,
+          "abstol": 1e-08,
+          "hold": [
+            "Box.on",
+            "Box.x"
+          ]
+        }
+      }
+    ]
+  }
+}

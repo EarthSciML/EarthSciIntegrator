@@ -34,7 +34,7 @@ The model: reaction system `Chem` (NO2 + hν → NO + O3, rate `j`; NO + O3 → 
 
 **Derived documents (§6).** `derived/<op>.rhs.esm` declares models `Chem` (unknowns `NO`, `NO2`, `O3`, shape `["cell"]`, defaults 5.5, 10.5, 40.5; parameters `j`, `k`) and `Dep` (parameters `cellw`, `kd`); index set `cell` of size 4. Each species equation is `D(Chem.X) = faq{output_idx ["i"], ranges {"i": {"from": "cell"}}, expr: (t1 + t2) + t3}` (ranges built from the shape `["cell"]`, §6.1.2), the fold of that species' three terms. No `ic` equations (none in the model). `derived/<op>.jacobian.esm` (EarthSciASTDiff's evaluation document, §6.2) zeroes the species equations and adds model `JacobianEval` with one `J_k` per band, each of shape `["cell"]`.
 
-**Validation (§8).** `[{"check": "rhs_sum", "passed": true}, {"check": "band_model", "operator": <op>, "passed": true}, {"check": "non_empty", "operator": <op>, "passed": true}]`.
+**Validation (§8; no `band_model` entry, D188).** `[{"check": "rhs_sum", "passed": true}, {"check": "non_empty", "operator": <op>, "passed": true}]`.
 
 **Time.** `{"start": 0, "end": 3600}` from `solver.time_span`.
 

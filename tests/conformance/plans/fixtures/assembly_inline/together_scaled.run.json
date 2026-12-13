@@ -1,0 +1,50 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D152: case together with per-state sampling scales: the planner's checks sample Asm.q around 0.002 and Asm.T around 300 instead of around their initial values; the plan differs from together's only in inputs.run_config, and the band-value files record the scaled samples.",
+  "model": "model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "radiation",
+          "pbl"
+        ],
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  },
+  "sampling_scale": {
+    "Asm.T": 300,
+    "Asm.q": 0.002
+  }
+}

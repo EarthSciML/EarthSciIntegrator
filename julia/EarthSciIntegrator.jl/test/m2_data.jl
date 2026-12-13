@@ -55,6 +55,25 @@ function decay_step_doc()
     return doc
 end
 
+function decay_observed_doc()
+    doc = decay_step_doc()
+    m = doc["models"]["Decay"]
+    m["variables"]["G"] = Dict("type" => "unknown", "units" => "1/s", "shape" => ["x"])
+    ix(n) = Dict("op" => "index", "args" => [n, "i"])
+    push!(
+        m["equations"], Dict(
+            "lhs" => "G",
+            "rhs" => Dict(
+                "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 3]),
+                "expr" => Dict("op" => "*", "args" => [ix("Decay.s"), ix("Decay.F_k")])
+            )
+        )
+    )
+    m["equations"][1]["rhs"]["values"][1]["expr"] =
+        Dict("op" => "-", "args" => [Dict("op" => "*", "args" => [ix("Decay.G"), ix("Decay.u")])])
+    return doc
+end
+
 """Every refresh time strictly inside some accepted step of `run`'s tape: none when no step crosses an epoch boundary."""
 crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord for (t, h) in r.steps for B in epochs if t < B < t + h]
 
@@ -81,6 +100,55 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test mine["Decay.s"] == [1.0, 1.25, 1.5]
     end
 
+    @testset "a forcing epoch refreshes only the providers whose records change" begin
+        doc = toy_doc("data_decay.esm")
+        # Use the same files for the scale, sampling only the even hours.
+        scale = deepcopy(doc["data_sources"]["Rate"])
+        scale["temporal"]["frequency"] = "PT2H"
+        scale["temporal"]["records_per_file"] = 12
+        doc["data_sources"]["Scale"] = scale
+        doc["models"]["Decay"]["variables"]["s"]["update"]["from"]["file_variable"] = "K"
+        dir = plan_data_case("data.decay.mixed_cadences", decay_config(write_toy("data_decay_mixed_cadences.esm", doc)), tspan)
+        F = plan_problem(dir).forcing
+        @test F.epochs == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+        @test F.discrete == Set(["Decay.F_k", "Decay.s"])
+
+        midnight = EarthSciIntegrator.epoch_buffers(F, 3)
+        scale_at_midnight = copy(midnight["Decay.s"])
+        nreads = length(F.report)
+        one_am = EarthSciIntegrator.epoch_buffers(F, 4)
+        @test one_am["Decay.s"] === midnight["Decay.s"]
+        @test one_am["Decay.F_k"] != midnight["Decay.F_k"]
+        @test F.report[(nreads + 1):end] == [(90000.0, "Decay.F_k")]
+
+        # Seek back to the uncached 23:00 epoch. Its scale comes from 22:00,
+        # and the arrays already handed out for midnight retain their values.
+        earlier = EarthSciIntegrator.epoch_buffers(F, 2)
+        @test earlier["Decay.s"] == EarthSciIntegrator.sample_buffer(F, "Decay.s", 79200.0)
+        @test earlier["Decay.s"] != scale_at_midnight
+        @test midnight["Decay.s"] == scale_at_midnight
+    end
+
+    @testset "a frozen observed reads data at each step start" begin
+        model = write_toy("data_decay_frozen.esm", decay_observed_doc())
+        rc = decay_config(model)
+        rc["step"] = Dict("dt" => 3600, "hit" => ["forcing_refresh"])
+        rc["schedule"] = Dict(
+            "leaf" => "decay", "alg" => "BackwardEuler", "implicit_solve" => "linearized",
+            "dt" => "step", "control" => Dict("dt_scope" => "global"), "freeze" => ["Decay.G"]
+        )
+        dir = plan_data_case("data.decay_frozen", rc, tspan)
+        run, pp = build_plan_run(dir; tspan)
+        @test pp.plan["operators"]["decay"]["forcing"] == ["Decay.F_k", "Decay.s"]
+        @test pp.plan["operators"]["decay"]["reads"] == ["Decay.G", "Decay.u"]
+        @test pp.forcing.epochs == [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+        forward!(run)
+        @test run.retcode == "Success"
+        K(h, i) = 1.0e-4 * (1 + (i - 1) / 2 + (h % 5) / 4)
+        expected = [prod(inv(1 + 3600 * s * K(h, i)) for h in 22:25) for (i, s) in enumerate([1.0, 1.25, 1.5])]
+        @test last(run.outputs)[2] ≈ expected rtol = 1.0e-12
+    end
+
     @testset "an initial condition that reads data starts from the data (§8.4.5)" begin
         dir = plan_data_case("data.decay_ic", decay_config("data_decay_ic.esm"), tspan)
         run, pp = build_plan_run(dir; saveat, tspan)
@@ -92,6 +160,96 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
             i = findfirst(==(t), Float64.(ref["t"]))
             @test i !== nothing && maximum(abs.(u .- Float64.(ref["u"][i])) ./ [1.0, 1.25, 1.5]) <= 1.0e-6
         end
+    end
+
+    @testset "a map source alone reads discrete data (D193)" begin
+        doc = decay_step_doc()
+        m = doc["models"]["Decay"]
+        # Keep the leaf independent of both data-fed parameters. The map
+        # replaces z at each step start; its leaf tendency is zero.
+        m["variables"]["dtrec"] = Dict("type" => "parameter", "units" => "s", "default" => 3600.0)
+        m["equations"][1]["rhs"]["values"][1]["expr"] =
+            Dict("op" => "/", "args" => [Dict("op" => "-", "args" => [Dict("op" => "index", "args" => ["Decay.u", "i"])]), "Decay.dtrec"])
+        m["variables"]["from_file"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
+        m["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"], "default" => 0.0)
+        push!(m["equations"], Dict("lhs" => "from_file", "rhs" => Dict("op" => "*", "args" => ["Decay.F_k", "Decay.dtrec"])))
+        push!(
+            m["equations"], Dict(
+                "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
+                "rhs" => Dict("op" => "/", "args" => [Dict("op" => "*", "args" => [0.0, "Decay.z"]), "Decay.dtrec"])
+            )
+        )
+        rc = decay_config(write_toy("data_map_source.esm", doc))
+        rc["operators"]["set_z"] = Dict("map" => Dict("Decay.z" => "Decay.from_file"))
+        rc["schedule"] = Dict("sequence" => [Dict("map" => "set_z"), rc["schedule"]])
+        rc["step"] = Dict("limits" => [Dict("max" => 7200)], "hit" => ["forcing_refresh"])
+        dir = plan_data_case("data.map_source", rc, tspan)
+        run, pp = build_plan_run(dir)
+        @test collect(keys(pp.plan["forcing"])) == ["Decay.F_k"]
+        @test pp.forcing.names == ["Decay.F_k"]
+        forward!(run; history = true)
+        @test run.retcode == "Success"
+        @test run.bounds == [79200.0; saveat]
+        z = EarthSciIntegrator.layout_dofs(pp, ["Decay.z"])
+        for (start, finish) in zip(run.checkpoints, Iterators.drop(run.checkpoints, 1))
+            hour = floor(Int, start.t / 3600)
+            @test finish.u[z] == [(1.0e-4 * (1 + i / 2 + (hour % 5) / 4)) * 3600 for i in 0:2]
+        end
+        @test first(EarthSciIntegrator.replay(run)) == run.u
+        empty!(rc["step"]["hit"])
+        err = try
+            plan_data_case("data.map_source.no_refresh", rc, tspan)
+            nothing
+        catch e
+            e
+        end
+        @test err isa EarthSciIntegrator.PlannerRefusal && err.code == "forcing_refresh_not_hit"
+    end
+
+    @testset "initial conditions follow assigned fields to their data" begin
+        doc = toy_doc("data_decay_ic.esm")
+        m = doc["models"]["Decay"]
+        m["equations"][end]["rhs"] = "Decay.seed"
+        for (name, input) in (("pressure", "Decay.s"), ("seed", "Decay.pressure"))
+            m["variables"][name] = Dict("type" => "unknown", "units" => "1", "shape" => ["x"])
+            rhs = Dict(
+                "op" => "faq", "args" => [input], "ranges" => Dict("i" => Dict("from" => "x")),
+                "output_idx" => ["i"], "expr" => Dict("op" => "index", "args" => [input, "i"])
+            )
+            push!(m["equations"], Dict("lhs" => name, "rhs" => rhs))
+        end
+        rc = decay_config(write_toy("data_ic_chain.esm", doc))
+        dir = plan_data_case("data.ic_chain", rc, tspan)
+        run, _ = build_plan_run(dir)
+        @test run.u0 == [1.0, 1.25, 1.5]
+    end
+
+    @testset "a mapped guess reads data at the start of the run" begin
+        fixture = joinpath(REPO, "tests", "conformance", "plans", "fixtures", "guess_start")
+        doc = JSON.parsefile(joinpath(fixture, "model.esm"))
+        decay = toy_doc("data_decay_ic.esm")
+        doc["domain"] = decay["domain"]
+        doc["data_sources"] = Dict("Scale" => decay["data_sources"]["Scale"])
+        doc["index_sets"]["cell"]["size"] = 3
+        vars = doc["models"]["Cubic"]["variables"]
+        vars["c"]["default"] = 1.0
+        vars["z0"]["default"] = 0.5
+        doc["models"]["Seed"] = Dict(
+            "variables" => Dict(
+                "z0" => Dict(
+                    "type" => "parameter", "shape" => ["cell"], "default" => 0.5,
+                    "update" => decay["models"]["Decay"]["variables"]["s"]["update"]
+                )
+            ),
+            "equations" => []
+        )
+        doc["coupling"] = [
+            Dict("type" => "variable_map", "from" => "Seed.z0", "to" => "Cubic.z0", "transform" => "param_to_var"),
+        ]
+        rc = JSON.parsefile(joinpath(fixture, "newton.run.json"))
+        rc["model"] = "../toys/$(write_toy("mapped_guess.esm", doc))"
+        dir = plan_data_case("data.mapped_guess", rc, [0, 1])
+        @test plan_problem(dir).prob.u0 == [1.0, 1.25, 1.5]
     end
 
     # The same initial state in a fresh session that loads EarthSciIntegrator
@@ -123,6 +281,29 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test run.u0 == [1.0, 1.25, 1.5]
         forward!(run)
         @test run.retcode == "Success"
+    end
+
+    # §8.4.5 with an algebraic equation in the model (D140): the initial
+    # state with data comes from a derived document, which holds the model's
+    # `ic` equations and builds whatever the model's implicit equations are.
+    @testset "an initial condition that reads data, with an algebraic equation (D140)" begin
+        doc = toy_doc("data_decay_ic.esm")
+        doc["models"]["Alg"] = Dict(
+            "variables" => Dict("z" => Dict("type" => "unknown", "default" => 0.0), "c" => Dict("type" => "parameter", "default" => 1.0)),
+            "equations" => [Dict("lhs" => Dict("op" => "+", "args" => ["z", Dict("op" => "^", "args" => ["z", 3])]), "rhs" => "c")]
+        )
+        rc = decay_config(write_toy("data_decay_ic_alg.esm", doc))
+        rc["operators"]["alg"] = Dict("select" => Dict("components" => "Alg"))
+        rc["step"]["dt"] = 3600    # the hourly data's refresh times are on the macro steps
+        rc["schedule"] = Dict(
+            "sequence" => [
+                Dict("solve" => "alg", "unknowns" => ["Alg.z"], "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12))),
+                rc["schedule"],
+            ]
+        )
+        dir = plan_data_case("data.decay_ic_alg", rc, tspan)
+        run, pp = build_plan_run(dir; tspan)
+        @test run.u0 == [0.0, 1.0, 1.25, 1.5]     # Alg.z's default, then S_i
     end
 
     @testset "an extent the data contradicts refuses the run before its first step (§8.4.2 step 4)" begin
@@ -203,22 +384,7 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
     # again reads each epoch's data; a cached value carried across epochs
     # fails here.
     @testset "a data-only observed is recomputed at each forcing epoch (§8.4.3, D102)" begin
-        doc = decay_step_doc()
-        m = doc["models"]["Decay"]
-        m["variables"]["G"] = Dict("type" => "unknown", "units" => "1/s", "shape" => ["x"])
-        ix(n) = Dict("op" => "index", "args" => [n, "i"])
-        push!(
-            m["equations"], Dict(
-                "lhs" => "G",
-                "rhs" => Dict(
-                    "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 3]),
-                    "expr" => Dict("op" => "*", "args" => [ix("Decay.s"), ix("Decay.F_k")])
-                )
-            )
-        )
-        m["equations"][1]["rhs"]["values"][1]["expr"] =
-            Dict("op" => "-", "args" => [Dict("op" => "*", "args" => [ix("Decay.G"), ix("Decay.u")])])
-        model = write_toy("data_decay_observed.esm", doc)
+        model = write_toy("data_decay_observed.esm", decay_observed_doc())
         rc = Dict(
             "esm_integrator" => "0.1.0", "model" => "../toys/$model",
             "operators" => Dict("decay" => Dict("select" => Dict("components" => "Decay"))),
@@ -304,7 +470,7 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         )
         run = build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
         @test run.tstops == B[2:end]
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         @test isempty(crossed(run, B))
         # Without forcing_refresh in step.hit the run is refused, as the

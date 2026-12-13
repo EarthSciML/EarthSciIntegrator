@@ -1,0 +1,59 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "As bordered with no horizontal axis: x is an other axis, so the leaf is one column whose levels hold every x and whose border holds every Ts and Tsk.",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "mix": {
+      "select": {
+        "variables": [
+          "Col.n",
+          "Col.r",
+          "Col.w"
+        ]
+      }
+    },
+    "land": {
+      "select": {
+        "variables": [
+          "Col.Ts",
+          "Col.Tsk"
+        ]
+      }
+    },
+    "phys": {
+      "select": {
+        "variables": [
+          "Col.q"
+        ]
+      }
+    }
+  },
+  "schedule": {
+    "leaf": [
+      "mix",
+      "land"
+    ],
+    "frozen": [
+      "phys"
+    ],
+    "alg": "TRBDF2",
+    "dt": "step",
+    "linsolve": {
+      "banded": {}
+    },
+    "control": {
+      "reltol": 1e-10,
+      "abstol": 1e-12
+    }
+  },
+  "step": {
+    "dt": 0.25
+  }
+}

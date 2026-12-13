@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "A relax group whose index set is not in the unknown's shape: solve_relax_invalid at /schedule/method/relax/group/0 (D174).",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.E"
+    ],
+    "method": {
+      "relax": {
+        "capacity": {
+          "Salt.E": "Salt.L"
+        },
+        "measure": {
+          "Salt.E": "Salt.phi"
+        },
+        "snap": {
+          "Salt.E": "Salt.small"
+        },
+        "stop": {
+          "Salt.E": "Salt.full"
+        },
+        "group": [
+          "phase"
+        ]
+      },
+      "converged": {
+        "residual": 0.01
+      },
+      "maxiter": 80
+    },
+    "warm_start": "initial"
+  }
+}

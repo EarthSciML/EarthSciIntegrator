@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "spec/toy-problems.md §1.12: issue #81's sliding mode on TRBDF2.",
+  "model": "../toys/switch_slide.esm",
+  "operators": {
+    "m": {
+      "select": {
+        "components": "M"
+      }
+    }
+  },
+  "step": {
+    "dt": 50
+  },
+  "schedule": {
+    "leaf": "m",
+    "alg": "TRBDF2",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "control": {
+      "reltol": 1e-8,
+      "abstol": 1e-10,
+      "dt_scope": "global"
+    }
+  }
+}

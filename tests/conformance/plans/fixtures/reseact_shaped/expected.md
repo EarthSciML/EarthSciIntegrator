@@ -58,7 +58,7 @@ The Transport contribution splits at its `+` into two terms with one provenance 
 - `step` `{"dt": 300, "hit": []}`.
 - `partition` `{"halo": {"lat": 1, "lon": 3}, "ranks": [1, 1], "shards": {"root.1": 1, "root.2": 1}, "tiles": [1, 1]}`.
 - `precision`: `root.0`, `root.1`, `root.2`, each with all five roles `"f64"`.
-- `derived`: six documents; `validation`: `rhs_sum`, then `band_model` and `non_empty` for `default_column`, `default_pointwise`, `default_stencil` in that order.
+- `derived`: six documents; `validation`: `rhs_sum`, then `non_empty` (no `band_model`, D188) for `default_column`, `default_pointwise`, `default_stencil` in that order.
 
 ## named
 

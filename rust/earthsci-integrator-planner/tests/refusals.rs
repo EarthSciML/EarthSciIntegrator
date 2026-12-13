@@ -7,7 +7,7 @@ use common::conformance;
 use earthsci_integrator_planner::astdiff::{self, testing, AstDiffBands, Mode};
 use earthsci_integrator_planner::error::codes;
 use earthsci_integrator_planner::locality::{BandSourceError, NoBands};
-use earthsci_integrator_planner::{model, plan, runconfig, terms, Options, PlanError};
+use earthsci_integrator_planner::{model, plan, runconfig, terms, Options, PlanError, Validate};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -38,7 +38,21 @@ fn refusal_fixtures() {
     let mut passed = 0;
     for (name, want) in expected.as_object().unwrap() {
         let path = dir.join(name).join("run.json");
-        let got = plan(&path, &Options::default(), &AstDiffBands);
+        // `validate` (D188): a refusal of a check that runs only under
+        // `validate: "full"` is planned without it.
+        let validate = want.get("validate").map_or(Validate::Structural, |v| {
+            Validate::parse(v.as_str().unwrap()).unwrap()
+        });
+        let options = Options {
+            validate,
+            ..Options::default()
+        };
+        let got = plan(&path, &options, &AstDiffBands);
+        if validate != Validate::Structural
+            && plan(&path, &Options::default(), &AstDiffBands).is_err()
+        {
+            failures.push(format!("{name}: want a plan without validate: \"full\""));
+        }
         let (code, at) = (want["code"].as_str().unwrap(), want["at"].as_str().unwrap());
         // A refusal only other planners raise (`planners` in
         // spec/planner-errors.json, tests/conformance/README.md): this
@@ -97,40 +111,27 @@ fn planners_field() {
 }
 
 /// `band_model_failed` (§5.2.2) is reported against the term it concerns.
-/// The third term's `erf` has no derivative rule, and EarthSciASTDiff's
-/// structure-only mode refuses what the full mode refuses (esm-jacobian-spec
-/// §2.1, EarthSciASTDiff 0.4.0), so pass 2's probe fails and its halving
-/// search names the third term. The full mode finds the same term, and so
-/// does pass 4's search when it is run alone.
+/// EarthSciASTDiff can find the third term's `gamma` sparsity, but cannot
+/// emit its coefficient. Pass 4's search must name the same term as a
+/// coefficient request on that term's own document.
 #[test]
 fn band_model_failed_names_its_term() {
     let path = conformance().join("plans/refusals/band-model-failed/run.json");
     let rc = runconfig::read(&path).unwrap();
     let info = model::read(&rc).unwrap();
     let ts = terms::terms(&info).unwrap();
-    let probe = testing::probe(&info, &ts).unwrap();
-    assert!(probe.is_err(), "the probe document's structure succeeds");
-    let mut found = None;
-    for mode in [Mode::Structure, Mode::Full] {
-        // The same halving search, in every batch size and in either mode,
-        // finds the third term, as each term's own document does.
-        let each = match testing::each_term(&info, &ts, mode) {
-            Err(BandSourceError::Failed(f)) => f,
-            other => panic!("{mode:?}: want the third term's failure, got {other:?}"),
-        };
-        assert_eq!(each.term, 2);
-        for large in [0, 1, 3] {
-            match testing::in_batches(&info, &ts, large, mode) {
-                Err(BandSourceError::Failed(f)) => assert_eq!(f, each, "{mode:?}, large = {large}"),
-                other => panic!(
-                    "{mode:?}, large = {large}: want the third term's failure, got {other:?}"
-                ),
-            }
+    assert!(testing::probe(&info, &ts).unwrap().is_ok());
+    let full = match testing::each_term(&info, &ts, Mode::Full) {
+        Err(BandSourceError::Failed(f)) => f,
+        other => panic!("want the third term's failure, got {other:?}"),
+    };
+    assert_eq!(full.term, 2);
+    for large in [0, 1, 3] {
+        match testing::in_batches(&info, &ts, large, Mode::Full) {
+            Err(BandSourceError::Failed(f)) => assert_eq!(f, full, "large = {large}"),
+            other => panic!("large = {large}: want the third term's failure, got {other:?}"),
         }
-        assert!(found.as_ref().is_none_or(|f| *f == each));
-        found = Some(each);
     }
-    let full = found.unwrap();
     assert_eq!(astdiff::first_failing_term(&info, &ts), Some(full.clone()));
     // Every term here has one operator node, so the bounds 0 and 1 give
     // single-term batches, 2 gives [t0, t1] [t2], and 3 one batch of all
@@ -157,7 +158,7 @@ fn band_model_failed_names_its_term() {
                 (codes::BAND_MODEL_FAILED, "/model")
             );
             assert!(r.message.starts_with("term (K.y, 0, 1): "), "{}", r.message);
-            assert!(r.message.contains("erf"), "{}", r.message);
+            assert!(r.message.contains("gamma"), "{}", r.message);
         }
         other => panic!("want band_model_failed, got {other:?}"),
     }

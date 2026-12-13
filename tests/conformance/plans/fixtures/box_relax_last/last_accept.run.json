@@ -1,0 +1,46 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As box_relax's relax_accept (3 passes, on_maxiter accept), with last_pass: Salt.W is Salt.L at the iterate the third pass started from for the cells still taking passes (D221).",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.E"
+    ],
+    "method": {
+      "relax": {
+        "capacity": {
+          "Salt.E": "Salt.L"
+        },
+        "measure": {
+          "Salt.E": "Salt.phi"
+        },
+        "snap": {
+          "Salt.E": "Salt.small"
+        },
+        "stop": {
+          "Salt.E": "Salt.full"
+        },
+        "last_pass": {
+          "Salt.W": "Salt.L"
+        }
+      },
+      "converged": {
+        "residual": 0.01
+      },
+      "maxiter": 3,
+      "on_maxiter": "accept"
+    },
+    "warm_start": "initial"
+  }
+}

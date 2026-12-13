@@ -22,8 +22,10 @@ pub mod implicit;
 pub mod initdt;
 pub mod linalg;
 pub mod norm;
+pub mod reduction;
 pub mod rosenbrock;
 pub mod scalar;
+mod sparse_block;
 pub mod tableau;
 
 pub use scalar::Scalar;

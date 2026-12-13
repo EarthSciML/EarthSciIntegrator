@@ -1,0 +1,122 @@
+{
+  "plan_output": {
+    "sinks": [
+      {
+        "axes": {
+          "x": {
+            "attrs": {
+              "axis": "X",
+              "units": "m"
+            },
+            "length": 2,
+            "node": "x",
+            "values": [
+              10,
+              13
+            ]
+          },
+          "y": {
+            "attrs": {
+              "axis": "Y",
+              "units": "m"
+            },
+            "length": 3,
+            "node": "y",
+            "values": [
+              30,
+              35,
+              42
+            ]
+          }
+        },
+        "group": "grids/air",
+        "path": "/RUN_CONFIG_DIR/results.zarr",
+        "times": [
+          0.1,
+          0.2,
+          0.3
+        ],
+        "variables": {
+          "Air.T": {
+            "axes": [
+              "x",
+              "y"
+            ],
+            "node": "Air.T",
+            "units": "K"
+          }
+        }
+      },
+      {
+        "axes": {
+          "basin": {
+            "length": 4,
+            "node": "basin",
+            "values": [
+              1,
+              4,
+              9,
+              16
+            ]
+          }
+        },
+        "group": "grids/sea",
+        "path": "/RUN_CONFIG_DIR/results.zarr",
+        "times": [
+          0.15,
+          0.3
+        ],
+        "variables": {
+          "Sea.height": {
+            "axes": [
+              "basin"
+            ],
+            "node": "Sea.height",
+            "units": "m"
+          }
+        }
+      }
+    ],
+    "stream_only": true,
+    "time_units": "seconds since 2001-02-03T04:05:06Z",
+    "times": [
+      0.1,
+      0.2,
+      0.3
+    ]
+  },
+  "records": {
+    "grids/air": {
+      "base": [
+        100,
+        102,
+        104,
+        110,
+        112,
+        114
+      ],
+      "rate": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    "grids/sea": {
+      "base": [
+        20,
+        21,
+        24,
+        29
+      ],
+      "rate": [
+        2,
+        3,
+        5,
+        7
+      ]
+    }
+  }
+}

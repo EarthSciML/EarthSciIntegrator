@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// §7.3: `step` with `dt` or `limits` (each `{"max": seconds}`) when given,
 /// `hit` always (sorted), and `hit_multiples` and `resolution` when given.
-/// An observed limit is `unsupported_step_limit`. Rules 9 and 12 are
+/// An observed limit is written as given (D132). Rules 9 and 12 are
 /// checked with the schedule.
 pub fn step(rc: &RunConfig, info: &ModelInfo) -> Result<Value> {
     let given = rc
@@ -34,13 +34,7 @@ pub fn step(rc: &RunConfig, info: &ModelInfo) -> Result<Value> {
             let at = ptr("/step/limits", i);
             match l.get("max") {
                 Some(m) => list.push(json!({"max": duration(m, &ptr(&at, "max"), info)?})),
-                None => {
-                    return Err(refuse(
-                        codes::UNSUPPORTED_STEP_LIMIT,
-                        at,
-                        format!("the observed step limit {l} needs a limit operator (U6, M4b)"),
-                    ))
-                }
+                None => list.push(l.clone()),
             }
         }
         out.insert("limits".into(), Value::Array(list));
@@ -60,6 +54,9 @@ pub fn step(rc: &RunConfig, info: &ModelInfo) -> Result<Value> {
         if let Some(v) = given.get(k) {
             out.insert(k.into(), json!(duration(v, &ptr("/step", k), info)?));
         }
+    }
+    if let Some(a) = given.get("after") {
+        out.insert("after".into(), a.clone());
     }
     Ok(Value::Object(out))
 }

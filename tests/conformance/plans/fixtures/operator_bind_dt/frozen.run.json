@@ -1,0 +1,11 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "An operator's bind_dt on a frozen entry: it joins the bindings of the leaf that freezes it, so the frozen tendency (target - x)/dt at the step's start, with dt the leaf's step, lands x on target.",
+  "model": "model.esm",
+  "operators": {
+    "relax": {"select": {"components": "Relax"}, "bind_dt": {"Relax.dt": "leaf"}},
+    "decay": {"select": {"components": "Decay"}}
+  },
+  "step": {"dt": 0.25},
+  "schedule": {"leaf": "decay", "alg": "ForwardEuler", "dt": "step", "frozen": ["relax"]}
+}

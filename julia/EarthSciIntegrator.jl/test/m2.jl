@@ -64,7 +64,7 @@ function m1_result(id, m1cases)
     res, tp = joinpath(RESULTS_DIR, "$id.json"), joinpath(RESULTS_DIR, "$id.tape.jsonl")
     if !(isfile(res) && isfile(tp))
         case = only(filter(c -> c["id"] == id, m1cases))
-        run = forward!(build_case(case))
+        run = forward!(build_case(case); history = true)
         run.retcode == "Success" || error("M1 case $id ended with $(run.retcode)")
         grad = run.functional === nothing ? nothing : gradient(run)
         mkpath(RESULTS_DIR)
@@ -109,7 +109,7 @@ function run_m2_case(case, m1cases, cache)
         plandir = joinpath(M2_PLANS, id)
         write_plan(draft, plandir)
         run, pp = build_plan_run(plandir; saveat = get(case, "saveat", nothing), tspan = case["tspan"], cache)
-        forward!(run)
+        forward!(run; history = true)
         @test run.retcode == "Success"
         run.retcode == "Success" || return
         write(joinpath(RESULTS_DIR, "$id.json"), result_json(id, run; dofs = layout_dofs(pp, case["layout"])))
@@ -254,8 +254,10 @@ EarthSciIntegrator.depends_on_t(::M2TimeDependentOp) = true
         # §8.3 refuses that leaf under any Rosenbrock method; an operator
         # written by hand needs ft only when the method forms f_t (§3).
         rodas4 = EarthSciIntegrator.RosenbrockMethod(EarthSciIntegrator.TABLEAUS["Rodas4"])
-        fields = [getfield(rodas4, f) for f in fieldnames(EarthSciIntegrator.RosenbrockMethod)]
-        no_ft = EarthSciIntegrator.RosenbrockMethod(fields[1:(end - 1)]..., false)
+        fields = map(fieldnames(typeof(rodas4))) do f
+            f === :uses_ft ? false : getfield(rodas4, f)
+        end
+        no_ft = EarthSciIntegrator.RosenbrockMethod(fields...)
         decay = pp.prob.operators["decay"]
         hand = M2TimeDependentOp()
         @test EarthSciIntegrator.depends_on_t(decay) && EarthSciIntegrator.depends_on_t(hand)
@@ -330,7 +332,69 @@ end
         write(joinpath(dir, "plan", "plan.json"), JSON.json(plan))
         pp = EarthSciIntegrator.plan_problem(joinpath(dir, "plan"))
         @test pp.prob.p[findfirst(==("Decay.k"), pp.prob.pnames)] === 2.0
+        # Advance the same plan with a global explicit method. A checkpoint
+        # user can still ask for its derivative after the plan directory is gone.
+        lazyplan = mktempdir(RESULTS_DIR) do temp
+            target = joinpath(temp, "plan")
+            cp(joinpath(dir, "plan"), target)
+            plan["schedule"] = Dict(
+                "leaf" => ["decay"], "alg" => "RK4", "dt" => 0.1,
+                "control" => Dict("dt_scope" => "global")
+            )
+            planpath = joinpath(target, "plan.json")
+            write(planpath, JSON.json(plan))
+            run, _ = build_plan_run(target)
+            _, validated = build_plan_run(target; eager_jacobians = true)
+            @test getfield(validated.prob.operators["decay"], :jac) isa EarthSciIntegrator.PlanDocument
+
+            rel = "derived/decay.jacobian.esm"
+            jacpath = joinpath(target, rel)
+            function replace_jacobian(src)
+                write(jacpath, src)
+                plan["derived"][rel]["sha256"] = bytes2hex(EarthSciIntegrator.sha256(src))
+                write(planpath, JSON.json(plan))
+                return nothing
+            end
+            broken = JSON.parsefile(jacpath)
+            broken["index_sets"]["cell"] = Dict("kind" => "interval", "size" => 1)
+            fields = broken["models"]["JacobianEval"]
+            fields["variables"]["missing"] = Dict("type" => "parameter", "shape" => ["cell"])
+            only(fields["equations"])["rhs"] = Dict("op" => "index", "args" => ["missing", 1])
+            replace_jacobian(JSON.json(broken))
+            _, lazy_broken = build_plan_run(target)
+            @test_throws ConfigError lazy_broken.prob.operators["decay"].jac
+            @test_throws ConfigError build_plan_run(target; eager_jacobians = true)
+
+            replace_jacobian("{")
+            @test_throws r"operator 'decay': building decay\.jacobian\.esm failed" build_plan_run(target)
+            return run
+        end
+        d_op = lazyplan.prob.operators["decay"]
+        handle = getfield(d_op, :jac)
+        @test handle isa EarthSciIntegrator.DeferredBuild
+        @test handle.value === nothing
+        @test EarthSciIntegrator.reads(d_op, lazyplan.prob.N) == [1]
+        @test handle.value === nothing
+        @test forward!(lazyplan).retcode == "Success"
+        @test handle.value === nothing
+        u, p, t = pp.prob.u0, pp.prob.p, first(pp.prob.tspan)
+        v = ones(length(u))
+        eager = pp.prob.operators["decay"]
+        expected = jvp_u!(eager, zero(u), u, p, t, v)
+        js = [Threads.@spawn(jvp_u!(d_op, zero(u), u, p, t, v)) for _ in 1:2]
+        @test all(x -> fetch(x) == expected, js)
+        @test handle.value !== nothing
+        @test d_op.jac === handle.value
+        @test vjp_u!(d_op, zero(u), u, p, t, v) == vjp_u!(eager, zero(u), u, p, t, v)
         rm(dir; recursive = true)
+        cache = Dict{Any, Any}()
+        serial = plan_problem(plandir; cache, threads = 1).prob.operators["decay"].rhs
+        parallel = plan_problem(plandir; cache, threads = 2).prob.operators["decay"].rhs
+        expected_threads = applicable(EarthSciIntegrator.EarthSciAST.rhs_workspace, serial.prog, 2) ? min(2, Threads.nthreads()) : 1
+        @test serial.threads == 1
+        @test parallel.threads == expected_threads
+        @test (serial.pool === parallel.pool) == (expected_threads == 1)
+        @test_throws ConfigError plan_problem(plandir; threads = 0)
         # Two callers holding workspaces at once get their own auxiliary
         # buffers, as well as their slot buffers.
         d = EarthSciIntegrator.plan_problem(plandir).prob.operators["decay"].rhs

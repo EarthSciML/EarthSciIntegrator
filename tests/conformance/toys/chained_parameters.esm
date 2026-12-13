@@ -1,0 +1,42 @@
+{
+  "esm": "2.6.0",
+  "metadata": {
+    "name": "chained_parameters",
+    "description": "A parameter chain through a host whose parameter is removed while flattening."
+  },
+  "models": {
+    "Init": {
+      "variables": {
+        "a": { "type": "unknown" },
+        "c": { "type": "parameter", "default": 2.0 }
+      },
+      "equations": [
+        { "lhs": "a", "rhs": { "op": "*", "args": ["c", 3.0] } }
+      ]
+    },
+    "Host": {
+      "variables": {
+        "p": { "type": "parameter", "default": 0.0 },
+        "x": { "type": "unknown", "default": 1.0 }
+      },
+      "equations": [
+        { "lhs": { "op": "D", "args": ["x"], "wrt": "t" }, "rhs": { "op": "*", "args": ["p", 0.0] } }
+      ]
+    },
+    "Leaf": {
+      "variables": {
+        "p": { "type": "parameter", "default": 0.0 },
+        "y": { "type": "unknown", "default": 0.0 },
+        "out": { "type": "unknown" }
+      },
+      "equations": [
+        { "lhs": { "op": "D", "args": ["y"], "wrt": "t" }, "rhs": "p" },
+        { "lhs": "out", "rhs": { "op": "+", "args": ["p", "y"] } }
+      ]
+    }
+  },
+  "coupling": [
+    { "type": "variable_map", "from": "Init.a", "to": "Host.p", "transform": "param_to_var" },
+    { "type": "variable_map", "from": "Host.p", "to": "Leaf.p", "transform": "param_to_var" }
+  ]
+}

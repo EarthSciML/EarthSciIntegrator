@@ -30,6 +30,23 @@ nptr(n::SNode, toks...) = n.auto ? "/schedule" : jptr(n.ptr, toks...)
 is_leaflike(n::SNode) = n.kind == "leaf" || n.kind == "coupled"
 leaf_ops(n::SNode) = _as_list(n.spec[n.kind])
 
+is_split(n::SNode) = n.kind == "split_explicit"
+
+function split_refs(n::SNode, part)
+    v = get(n.spec["split_explicit"], part, String[])
+    at = nptr(n, "split_explicit", part)
+    return v isa AbstractString ? [(String(v), at)] :
+        [(String(x), jptr(at, i - 1)) for (i, x) in enumerate(v)]
+end
+
+function split_after_refs(n::SNode)
+    at = nptr(n, "split_explicit", "implicit_after")
+    return [(String(e["op"]), jptr(at, i - 1, "op")) for (i, e) in enumerate(split_after(n.spec["split_explicit"]))]
+end
+
+map_refs(n::SNode) = is_split(n) ? split_refs(n, "stage_map") :
+    n.kind == "map" ? [(String(n.spec["map"]), nptr(n, "map"))] : Tuple{String, String}[]
+
 function build_snode(spec::AbstractDict, path::String, ptr::String, auto::Bool)
     kind = only(k for k in _NODE_KINDS if haskey(spec, k))
     kids = SNode[]
@@ -79,6 +96,10 @@ end
 function operator_refs(n::SNode)
     refs = Tuple{String, String}[]
     n.kind == "solve" && return [(String(n.spec["solve"]), nptr(n, "solve"))]
+    if is_split(n)
+        # scalar_last may repeat scalar operators within this invocation.
+        return unique(first, vcat(reduce(vcat, (split_refs(n, part) for part in SPLIT_OPERATOR_PARTS)), split_after_refs(n)))
+    end
     is_leaflike(n) || return refs
     v = n.spec[n.kind]
     if v isa AbstractString
@@ -91,14 +112,53 @@ function operator_refs(n::SNode)
     return refs
 end
 
+"""Operators used exclusively by split nodes and their implicit fast subset."""
+function split_jacobian_uses(root::SNode, self_coupled)
+    split, implicit, ordinary = Set{String}(), Set{String}(), Set{String}()
+    for n in allnodes(root)
+        if is_split(n)
+            union!(split, first.(operator_refs(n)))
+            body = n.spec["split_explicit"]
+            if get(split_fast_algorithm(body), "vertical", "implicit") == "implicit"
+                union!(implicit, (o for (o, _) in split_refs(n, "fast") if self_coupled(o)))
+            end
+            union!(implicit, first.(split_after_refs(n)))
+        else
+            union!(ordinary, first.(operator_refs(n)))
+        end
+    end
+    return setdiff(split, ordinary), implicit
+end
+
+has_own_jacobian_column(writes, structure) = any(b -> b["col"] in writes, structure["bands"])
+
 function frozen_refs(n::SNode)
     refs = Tuple{String, String}[]
-    haskey(n.spec, "frozen") || return refs
-    for (i, f) in enumerate(n.spec["frozen"])
-        f isa AbstractString ? push!(refs, (String(f), nptr(n, "frozen", i - 1))) :
-            push!(refs, (String(f["every"]), nptr(n, "frozen", i - 1, "every")))
+    body = is_split(n) ? n.spec["split_explicit"] : n.spec
+    at = is_split(n) ? nptr(n, "split_explicit", "frozen") : nptr(n, "frozen")
+    for (i, f) in enumerate(get(body, "frozen", Any[]))
+        f isa AbstractString ? push!(refs, (String(f), jptr(at, i - 1))) :
+            push!(refs, (String(f["every"]), jptr(at, i - 1, "every")))
     end
+    is_split(n) && append!(refs, split_refs(n, "frozen_first"))
     return refs
+end
+
+"""
+    frozen_only(root) -> Set{String}
+
+The operators the schedule runs only frozen (D145, D151, D186): each is named
+by a `frozen` or `frozen_first` list and by no other advancing role. Such an
+operator's tendency is a constant of each step it is added to, so nothing
+reads its Jacobian.
+"""
+function frozen_only(root::SNode)
+    frozen, advanced = Set{String}(), Set{String}()
+    for n in allnodes(root)
+        foreach(r -> push!(frozen, r[1]), frozen_refs(n))
+        foreach(r -> push!(advanced, r[1]), operator_refs(n))
+    end
+    return setdiff(frozen, advanced)
 end
 
 """
@@ -121,22 +181,72 @@ function imex_refs(n::SNode)
     return refs
 end
 
-"""The bound parameters of a leaf: its own `bind_dt` and its operators'."""
+"""
+    leaf_bindings(n, ops) -> Vector{Tuple{String, String, String}}
+
+A leaf's or coupled node's bindings (spec/run-config.md §4.4), each
+(parameter, kind, pointer of the `bind_dt` that gives it): its own `bind_dt`,
+then each operator's it advances, in node order, then each operator's its
+`frozen` list names, in written order; keys of each `bind_dt` in code-point
+order.
+"""
 function leaf_bindings(n::SNode, ops)
-    b = Tuple{String, String, String}[]       # (parameter, kind, pointer)
-    if haskey(n.spec, "bind_dt")
-        for (p, k) in n.spec["bind_dt"]
-            push!(b, (String(p), String(k), nptr(n, "bind_dt")))
+    b = Tuple{String, String, String}[]
+    function add(bd, at)
+        bd === nothing && return
+        for p in sort!(String.(collect(keys(bd))))
+            push!(b, (p, String(bd[p]), at))
         end
+        return
     end
-    for o in leaf_ops(n)
+    add(get(n.spec, "bind_dt", nothing), nptr(n, "bind_dt"))
+    for o in vcat(leaf_ops(n), first.(frozen_refs(n)))
         op = get(ops, o, nothing)
-        (op === nothing || op.bind_dt === nothing) && continue
-        for (p, k) in op.bind_dt
-            push!(b, (String(p), String(k), jptr(op.pointer, "bind_dt")))
-        end
+        op === nothing || add(op.bind_dt, jptr(op.pointer, "bind_dt"))
     end
     return b
+end
+
+"""
+    check_rule_24(ctx, nodes)
+
+Rule 24 (spec/run-config.md §4.4), nodes in tree order: an operator with a
+`bind_dt` that a `solve` node solves, or that a `split_explicit` node names in
+`slow`, `fast`, `frozen` or `frozen_first` (`unsupported_operator_bind_dt`, at
+the operator's `bind_dt`); then a parameter that a leaf's or coupled node's
+bindings give two kinds (`bind_dt_conflict`, at the later binding's key).
+"""
+function check_rule_24(ctx, nodes)
+    binds(o) = (op = get(ctx.ops, o, nothing); op !== nothing && op.bind_dt !== nothing && !isempty(op.bind_dt))
+    for n in nodes
+        named = if n.kind == "solve"
+            _as_list(n.spec["solve"])
+        elseif is_split(n)
+            vcat(first.(split_refs(n, "slow")), first.(split_refs(n, "fast")), first.(frozen_refs(n)))
+        else
+            String[]
+        end
+        for o in named
+            binds(o) && refuse(
+                "unsupported_operator_bind_dt", jptr(ctx.ops[o].pointer, "bind_dt"),
+                "operator $o has a bind_dt, and node $(n.id) runs it where no step size is specified for it"
+            )
+        end
+        is_leaflike(n) || continue
+        seen = Dict{String, Tuple{String, String}}()
+        for (p, k, at) in leaf_bindings(n, ctx.ops)
+            if haskey(seen, p)
+                k0, at0 = seen[p]
+                k0 == k || refuse(
+                    "bind_dt_conflict", jptr(at, p),
+                    "node $(n.id) binds $p to \"$k0\" ($at0) and to \"$k\" ($at); its operators share one parameter vector"
+                )
+            else
+                seen[p] = (k, at)
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -257,6 +367,9 @@ function tstops_known(ctx)
             end
         end
     end
+    for (d, at) in sink_cadences(m, get(config, "output", Dict()))
+        append!(out, [(τ, at) for τ in output_times(d, t0, tf)])
+    end
     return out
 end
 
@@ -312,15 +425,15 @@ function node_durations(n::SNode)
     n.kind == "every" && haskey(spec, "phase") && spec["phase"] != 0 && push!(out, (spec["phase"], nptr(n, "phase")))
     if n.kind == "subcycle"
         for (i, l) in enumerate(get(spec, "limits", Any[]))
-            l isa AbstractDict && push!(out, (l["max"], nptr(n, "limits", i - 1, "max")))
+            l isa AbstractDict && haskey(l, "max") && push!(out, (l["max"], nptr(n, "limits", i - 1, "max")))
         end
     end
-    if is_leaflike(n)
-        for (i, f) in enumerate(get(spec, "frozen", Any[]))
-            f isa AbstractDict || continue
-            push!(out, (f["period"], nptr(n, "frozen", i - 1, "period")))
-            haskey(f, "phase") && f["phase"] != 0 && push!(out, (f["phase"], nptr(n, "frozen", i - 1, "phase")))
-        end
+    body = is_split(n) ? spec["split_explicit"] : spec
+    at = is_split(n) ? nptr(n, "split_explicit", "frozen") : nptr(n, "frozen")
+    for (i, f) in enumerate(get(body, "frozen", Any[]))
+        f isa AbstractDict || continue
+        push!(out, (f["period"], jptr(at, i - 1, "period")))
+        haskey(f, "phase") && f["phase"] != 0 && push!(out, (f["phase"], jptr(at, i - 1, "phase")))
     end
     return out
 end
@@ -350,7 +463,7 @@ function check_names(ctx, nodes)
     step = get(config, "step", Dict{String, Any}())
     haskey(step, "dt") && plan_duration(m, step["dt"], "/step/dt")
     for (i, l) in enumerate(get(step, "limits", Any[]))
-        l isa AbstractDict && plan_duration(m, l["max"], jptr("/step/limits", i - 1, "max"))
+        l isa AbstractDict && haskey(l, "max") && plan_duration(m, l["max"], jptr("/step/limits", i - 1, "max"))
     end
     haskey(step, "hit_multiples") && plan_duration(m, step["hit_multiples"], "/step/hit_multiples")
     haskey(step, "resolution") && plan_duration(m, step["resolution"], "/step/resolution")
@@ -363,10 +476,14 @@ function check_names(ctx, nodes)
         for (d, at) in node_durations(n)
             plan_duration(m, d, at)
         end
-        is_leaflike(n) || continue
-        for k in sort!(String.(collect(keys(get(n.spec, "bind_dt", Dict{String, Any}())))))
-            need_kind(m, k, :parameter, nptr(n, "bind_dt", k), "bind_dt key")
+        body = is_split(n) ? n.spec["split_explicit"] : n.spec
+        at = is_split(n) ? nptr(n, "split_explicit", "bind_dt") : nptr(n, "bind_dt")
+        if is_split(n) || is_leaflike(n)
+            for k in sort!(collect(keys(get(body, "bind_dt", Dict()))))
+                need_kind(m, k, :parameter, jptr(at, k), "bind_dt key")
+            end
         end
+        is_leaflike(n) || continue
         abstol = get(get(n.spec, "control", Dict{String, Any}()), "abstol", nothing)
         if abstol isa AbstractDict
             for k in sort!(String.(collect(keys(abstol))))
@@ -390,6 +507,50 @@ function check_names(ctx, nodes)
     return nothing
 end
 
+"""Validate increment bindings against the earlier children of their sequence."""
+function check_increments(ctx, n::SNode, earlier = SNode[])
+    seen = Set{String}()
+    m = ctx.model
+    method = get(n.spec, n.kind == "solve" ? "method" : "initialize", Dict())
+    recover = get(method, "recover", Any[])
+    for (i, binding) in enumerate(get(n.spec, "uses_increment", Any[]))
+        at = nptr(n, "uses_increment", i - 1)
+        from = binding["from"]
+        any(c -> c.id == from, earlier) || refuse(
+            "increment_source_invalid", jptr(at, "from"), "$from is not an earlier child of the same sequence"
+        )
+        states = binding["states"]
+        for param in sort!(String.(collect(keys(states))))
+            loc = jptr(at, "states", param)
+            state = String(states[param])
+            need_kind(m, param, :parameter, loc, "increment parameter")
+            need_kind(m, state, :state, loc, "increment state")
+            step_bound = if n.kind == "map"
+                haskey(get(ctx.maps[n.spec["map"]], "bind_dt", Dict()), param)
+            elseif is_leaflike(n)
+                any(b -> b[1] == param, leaf_bindings(n, ctx.ops))
+            else
+                false
+            end
+            (
+                haskey(get(n.spec, "bind_dt", Dict()), param) || step_bound || param in seen || is_forcing(m, param) ||
+                    get(m.shapes, param, String[]) != get(m.shapes, state, String[])
+            ) && refuse(
+                "increment_binding_invalid", loc,
+                "increment $state needs a parameter $param with the same shape and no other binding in this node"
+            )
+            recovery_scales(recover, param) && refuse(
+                "increment_binding_invalid", loc, "recover cannot scale the increment-bound parameter $param"
+            )
+            push!(seen, param)
+        end
+    end
+    for (i, child) in enumerate(n.children)
+        check_increments(ctx, child, n.kind == "sequence" ? view(n.children, 1:(i - 1)) : SNode[])
+    end
+    return nothing
+end
+
 """
     check_schedule(ctx, root)
 
@@ -400,14 +561,36 @@ rules 2, 3, 5–9, 12, 13, 15 and 19 in rule order.
 function check_schedule(ctx, root::SNode)
     m, ops, config = ctx.model, ctx.ops, ctx.config
     nodes = allnodes(root)
+    # §7.1 (D132): an observed limit resolves to a scalar observed, and gets a
+    # limit document (§6.8).
     function observed_limit(l, at)
         need_kind(m, l, :observed, at, "step limit")
-        return refuse("unsupported_step_limit", at, "observed step limits need limit operators, U6 (M4b)")
+        isempty(observed_shape(m, String(l))) ||
+            refuse("name_wrong_kind", at, "step limit $l is an array observed; a limit is a scalar")
+        String(l) in ctx.limits || push!(ctx.limits, String(l))
+        return nothing
+    end
+    if haskey(config, "adjoint")
+        for n in nodes
+            haskey(n.spec, "uses_increment") && refuse(
+                "unsupported_increment_adjoint", nptr(n, "uses_increment"), "an adjoint through a step increment is not implemented"
+            )
+        end
     end
     # Unsupported constructs, tree order (§0.1).
     for n in nodes
-        n.kind == "map" && refuse("unsupported_map_operator", nptr(n), "map nodes need U6 (M4b)")
-        n.kind == "split_explicit" && refuse("unsupported_split_explicit", nptr(n), "split_explicit arrives at M7")
+        n.kind == "map" && haskey(config, "adjoint") && refuse(
+            "unsupported_map_adjoint", nptr(n),
+            "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)"
+        )
+        is_split(n) && haskey(config, "adjoint") && refuse(
+            "unsupported_split_explicit", nptr(n), "the adjoint of split_explicit is not implemented (spec/adjoint.md §5.9)"
+        )
+        # D196: the reverse pass through each group's substeps is not specified.
+        is_grouped_subcycle(n) && haskey(config, "adjoint") && refuse(
+            "unsupported_subcycle_adjoint", nptr(n, haskey(n.spec, "group") ? "group" : "tolerance"),
+            "subcycle $(n.id) has group or tolerance, and the run has an adjoint; the reverse pass through its groups' substeps is not implemented (D196)"
+        )
         # §0.1, D97: column lane pools are specified but not yet implemented
         # (spec/partitioning.md §2.5).
         if n.kind == "leaf"
@@ -427,32 +610,95 @@ function check_schedule(ctx, root::SNode)
     for (i, l) in enumerate(get(step, "limits", Any[]))
         l isa AbstractString && observed_limit(l, jptr("/step/limits", i - 1))
     end
+    sort!(ctx.limits)
+    # §7.1 (D182): the expression limits, step.limits then the subcycles' in
+    # tree order, entries in written order.
+    seen = Set{String}()
+    lists = Any[(get(step, "limits", Any[]), "/step/limits", String[])]
+    for n in nodes
+        n.kind == "subcycle" && haskey(n.spec, "limits") && push!(lists, (n.spec["limits"], nptr(n, "limits"), subcycle_group(n)))
+    end
+    for (list, base, G) in lists, (i, l) in enumerate(list)
+        (l isa AbstractDict && haskey(l, "expr")) || continue
+        at = jptr(base, i - 1)
+        name = String(get(l, "name", ""))
+        name in seen && refuse("limit_expr_invalid", jptr(at, "name"), "the expression limit name $name is used twice")
+        push!(seen, name)
+        r = expr_limit_top_shape(m, l["expr"], Set{String}())
+        r isa Tuple && refuse(r[1], jptr(at, "expr"), r[2])
+        # D196: an array limit of a grouped subcycle holds each group set once.
+        why = grouped_limit_invalid(m, r, G)
+        why === nothing || refuse("limit_expr_invalid", jptr(at, "expr"), why)
+    end
     # Rule 2: names.
     check_names(ctx, nodes)
     # Rule 3: operator names, per node its leaf list, frozen entries, then imex
     # entries (every leaf, whatever its alg; §7.1).
     for n in nodes, (o, p) in vcat(operator_refs(n), frozen_refs(n), imex_refs(n))
+        haskey(ctx.maps, o) && refuse(
+            "operator_kind_mismatch", p, "operator $o is a map operator; only a map node applies it (spec/plan.md §5.1.5)"
+        )
         haskey(ops, o) || refuse(
             "operator_undefined", p,
             "the schedule names operator $o, which is neither defined in the run config nor an existing default operator"
         )
     end
+    # Rule 3 for a map node (D132) or a split node's stage map (D184).
+    for n in nodes, (o, at) in map_refs(n)
+        haskey(ctx.maps, o) && continue
+        haskey(ops, o) && refuse("operator_kind_mismatch", at, "a map operator is required, and $o resolves to a term or algebraic operator")
+        refuse("operator_undefined", at, "the run config does not define map operator $o")
+    end
+    for n in nodes
+        is_split(n) || continue
+        body = n.spec["split_explicit"]
+        for key in ("scalar_bind_dt", "finish_bind_dt", "stage_map_bind_dt", "implicit_after_bind_dt")
+            haskey(body, key) && refuse("run_config_invalid", nptr(n, "split_explicit", key), "$key is written by the planner")
+        end
+        for (o, at) in split_after_refs(n)
+            is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "implicit_after operator $o is algebraic")
+        end
+        for (o, at) in split_refs(n, "frozen_first")
+            is_algebraic(ops[o]) && refuse("operator_kind_mismatch", at, "frozen_first operator $o is algebraic")
+        end
+        check_split_roles(body, o -> ops[o].writes) do msg, keys...
+            refuse("split_explicit_invalid", nptr(n, "split_explicit", keys...), msg)
+        end
+        for (o, at) in split_refs(n, "frozen_first")
+            haskey(ctx.held, o) && refuse("split_explicit_invalid", at, "frozen_first operator $o has held inputs in another node")
+        end
+    end
     # Rule 5 (§7.1, D84): advanced somewhere (a frozen entry counts), and named by
-    # at most one leaf or coupled node (a frozen entry does not count).
+    # at most one leaf or coupled node (a frozen entry does not count); several
+    # solve nodes may re-solve an algebraic operator (D201).
     advanced = Set{String}()
     for n in nodes, (o, _) in vcat(operator_refs(n), frozen_refs(n))
         push!(advanced, o)
     end
-    for o in sort!(collect(keys(ops)))
+    mapped = Set{String}(o for n in nodes for (o, _) in map_refs(n))
+    for o in sort!(vcat(collect(keys(ops)), collect(keys(ctx.maps))))
+        haskey(ctx.maps, o) && (
+            o in mapped || refuse(
+                "operator_not_advanced", jptr("/operators", o), "map operator $o is applied by no map node of the schedule"
+            )
+        )
+        haskey(ctx.maps, o) && continue
+        # D200: maps provide a mapped operator's unknowns; it is not solved.
+        haskey(get(get(config, "operators", Dict{String, Any}()), o, Dict{String, Any}()), "mapped") && continue
         o in advanced || refuse(
             "operator_not_advanced", isempty(ops[o].pointer) ? "/schedule" : ops[o].pointer,
             "operator $o is advanced by no node of the schedule"
         )
     end
+    # D201: an algebraic operator may be named by several solve nodes, each a
+    # re-solve, but not by a solve node and another node.
     named = Set{String}()
+    solved = Set{String}()
     for n in nodes, (o, p) in operator_refs(n)
+        n.kind == "solve" && o in solved && continue
         o in named && refuse("operator_advanced_twice", p, "operator $o is advanced twice in one invocation")
         push!(named, o)
+        n.kind == "solve" && push!(solved, o)
     end
     # Rule 19 (spec/plan.md §7.1, §5.9.2), then rule 18's checks that need no derivative.
     check_algebraic_schedule(ctx, nodes)
@@ -488,6 +734,27 @@ function check_schedule(ctx, root::SNode)
             refuse("hold_tendency_child_not_leaf", nptr(n, "every"), "an every with hold: tendency needs a single leaf as its child")
     end
     # Rule 9: tstops on a fixed step.dt (§7.3's test).
+    if !isempty(sink_cadences(m, get(ctx.config, "output", Dict()))) && !("output" in get(step, "hit", []))
+        refuse("run_config_invalid", "/step/hit", "configured sink times require output in step.hit")
+    end
+    # Restart times (D198) are tstops named by `restart` in step.hit, and a
+    # restart is taken at a macro-step boundary, so under `dt` each falls on
+    # one even when the root lands on stops itself.
+    restart_every = get(get(ctx.config, "restart", Dict()), "every", nothing)
+    if restart_every !== nothing && !("restart" in get(step, "hit", []))
+        refuse("run_config_invalid", "/step/hit", "restart times require restart in step.hit")
+    end
+    if haskey(step, "dt") && restart_every !== nothing
+        dt = plan_duration(m, step["dt"], "/step/dt")
+        d = plan_duration(m, restart_every, "/restart/every")
+        t0, tf = ctx.time
+        for τ in output_times(d, t0, tf)
+            on_fixed_step(t0, tf, dt, τ) || refuse(
+                "tstop_off_fixed_step", "/restart/every",
+                "restart time $τ s is off the fixed step $dt s"
+            )
+        end
+    end
     if haskey(step, "dt")
         dt = plan_duration(m, step["dt"], "/step/dt")
         lands_inside = is_leaflike(root) && (!haskey(root.spec, "dt") || !(root.spec["dt"] in ("step", "accumulated")))
@@ -508,6 +775,43 @@ function check_schedule(ctx, root::SNode)
             "step has neither dt nor limits, and the schedule root is not a single adaptive leaf or coupled node"
         )
     end
+    # A leading node (D182, D196): a solve, or a map without a bind_dt (on
+    # the node, its map operator's entry or the run config's operator), which
+    # needs no step size.
+    opdefs = get(config, "operators", Dict{String, Any}())
+    nonempty(x) = x isa AbstractDict && !isempty(x)
+    leading(c) = c.kind == "solve" || (
+        c.kind == "map" && !nonempty(get(c.spec, "bind_dt", nothing)) &&
+            !nonempty(get(get(ctx.maps, String(c.spec["map"]), Dict{String, Any}()), "bind_dt", nothing)) &&
+            !nonempty(get(get(opdefs, String(c.spec["map"]), Dict{String, Any}()), "bind_dt", nothing))
+    )
+    # Rule 12 (D182): a subcycle's after names a child of its sequence, a
+    # leading node with only leading nodes before it.
+    for n in nodes
+        (n.kind == "subcycle" && haskey(n.spec, "after")) || continue
+        a, at, c1 = String(n.spec["after"]), nptr(n, "after"), n.children[1]
+        j = c1.kind == "sequence" ? findfirst(c -> c.id == a, c1.children) : nothing
+        j === nothing && refuse("step_after_invalid", at, "the subcycle's after $a is not a child of its sequence")
+        for c in c1.children[1:j]
+            leading(c) || refuse(
+                "step_after_invalid", at,
+                "node $(c.id), at or before the subcycle's after $a in its sequence, is not a solve node or a map node without bind_dt: it would run before its substep's size is known"
+            )
+        end
+    end
+    # Rule 12: step.after names a child of the root sequence, a leading node
+    # with only leading nodes before it (D138).
+    if haskey(step, "after")
+        a = String(step["after"])
+        j = root.kind == "sequence" ? findfirst(c -> c.id == a, root.children) : nothing
+        j === nothing && refuse("step_after_invalid", "/step/after", "step.after $a is not a child of the schedule's root sequence")
+        for c in root.children[1:j]
+            leading(c) || refuse(
+                "step_after_invalid", "/step/after",
+                "node $(c.id), at or before step.after $a in the root sequence, is not a solve node or a map node without bind_dt: it would run before its step size is known"
+            )
+        end
+    end
     # §7.3 (rule 17): an operator that reads a discrete data-fed parameter
     # needs forcing_refresh in step.hit, checked after rule 12.
     check_forcing_refresh(ctx, step)
@@ -516,7 +820,9 @@ function check_schedule(ctx, root::SNode)
         is_leaflike(n) || continue
         alg = get(n.spec, "alg", "auto")
         (alg == "auto" || haskey(n.spec, "dt")) && continue
-        has_error_estimate(TABLEAUS[alg]) || refuse(
+        # D166: BackwardEuler solved as one linearly implicit step has none.
+        linearized = alg == "BackwardEuler" && get(n.spec, "implicit_solve", "converged") == "linearized"
+        has_error_estimate(TABLEAUS[alg]) && !linearized || refuse(
             "adaptive_without_error_estimate", nptr(n, "alg"),
             "$alg has no embedded error estimate, so the leaf must give dt (D52)"
         )
@@ -533,6 +839,10 @@ function check_schedule(ctx, root::SNode)
         end
     end
     check_rule_19(ctx, nodes)
+    check_rule_24(ctx, nodes)
+    check_increments(ctx, root)
+    # Rule 23 (D196), right after rule 21.
+    check_groups(ctx, nodes)
     return nothing
 end
 
@@ -556,25 +866,65 @@ function leaf_class(ctx, n::SNode)
 end
 
 """
-Whether a leaf's Jacobian storage is `block_diagonal`
-(spec/operator-interface.md §8.3): a pointwise `leaf` (not `coupled`) whose
-operators all have `structure.block` and whose states are all of one shape.
+The `structure.block` of each of a leaf's operators, or `nothing` when one
+has none (only a test backend gives no structure; such an operator has no
+block, as one without `structure.block`).
 """
-function block_storage(ctx, n::SNode)
-    n.kind == "leaf" || return false
-    leaf_class(ctx, n) === :pointwise || return false
-    names = leaf_ops(n)
-    for o in names
+function leaf_blocks(ctx, n::SNode)
+    blocks = Any[]
+    for o in leaf_ops(n)
         op = get(ctx.ops, o, nothing)
-        op === nothing && return false
+        op === nothing && return nothing
         s = op.structure
-        # Only a test backend gives no structure; such an operator has no
-        # block, as one without `structure.block`.
-        (s === nothing || !haskey(s, "block")) && return false
+        (s === nothing || !haskey(s, "block")) && return nothing
+        push!(blocks, s["block"])
     end
-    written = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in names); init = String[])))
-    return length(unique([get(ctx.model.shapes, s, String[]) for s in written])) <= 1
+    return blocks
 end
+
+"""The states the leaf advances, including frozen-only writes, in code-point order."""
+function leaf_written(ctx, n::SNode)
+    names = vcat(leaf_ops(n), first.(frozen_refs(n)))
+    return sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in names); init = String[])))
+end
+
+"""
+    block_storage_kind(ctx, n) -> Symbol or nothing
+
+The block storage a leaf's operators and states allow (spec/operator-interface.md
+§8.3), whatever its class and kind: `:block_diagonal` when every operator has
+a `structure.block` of class `block_diagonal` (one that names no cell axes)
+and the leaf's states are all of one shape; else `:cell_block` (D179) when
+every operator has a `structure.block`, those of class `cell_block` all name
+the same cell axes (and there is at least one), and each of the leaf's
+states holds every cell axis at exactly one dimension, with the same extents
+along them; else `nothing`.
+"""
+function block_storage_kind(ctx, n::SNode)
+    blocks = leaf_blocks(ctx, n)
+    blocks === nothing && return nothing
+    written = leaf_written(ctx, n)
+    named = unique([String.(b["cell_axes"]) for b in blocks if haskey(b, "cell_axes")])
+    if isempty(named)
+        return length(unique([get(ctx.model.shapes, s, String[]) for s in written])) <= 1 ? :block_diagonal : nothing
+    end
+    length(named) == 1 || return nothing
+    axes = only(named)
+    exts = Set{Vector{Int}}()
+    for x in written
+        sh = get(ctx.model.shapes, x, String[])
+        all(a -> count(==(a), sh) == 1, axes) || return nothing
+        push!(exts, [ctx.model.sizes[a] for a in axes])
+    end
+    return length(exts) <= 1 ? :cell_block : nothing
+end
+
+"""
+Whether a leaf's Jacobian storage is `block_diagonal`
+(spec/operator-interface.md §8.3): a pointwise `leaf` (not `coupled`) of
+[`block_storage_kind`](@ref) `:block_diagonal`.
+"""
+block_storage(ctx, n::SNode) = n.kind == "leaf" && leaf_class(ctx, n) === :pointwise && block_storage_kind(ctx, n) === :block_diagonal
 
 """Whether a leaf has a `bind_dt: "leaf"` parameter, its own or an operator's."""
 binds_leaf_step(ctx, n::SNode) = any(b -> b[2] == "leaf", leaf_bindings(n, ctx.ops))
@@ -584,7 +934,37 @@ The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97): `cell`
 for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"` parameter
 (one scalar cannot hold several cells' step sizes), `global` otherwise.
 """
-default_dt_scope(ctx, n::SNode) = block_storage(ctx, n) && !binds_leaf_step(ctx, n) ? "cell" : "global"
+function default_dt_scope(ctx, n::SNode)
+    # D196: inside a subcycle with group or tolerance the group steps alone.
+    n.path in ctx.grouped_leaves && return "global"
+    any(o -> haskey(ctx.held, o), leaf_ops(n)) && return "global"
+    any(r -> haskey(ctx.held, first(r)), frozen_refs(n)) && return "global"
+    return block_storage(ctx, n) && !binds_leaf_step(ctx, n) && lanes_cover(ctx, n) && has_cells(ctx, n) ? "cell" : "global"
+end
+
+"""Whether the leaf's state variables have index sets, so that it has cells to step alone (D147); a leaf of scalars has none."""
+function has_cells(ctx, n::SNode)
+    written = unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n) if haskey(ctx.ops, o)); init = String[]))
+    return any(x -> !isempty(get(ctx.model.shapes, x, String[])), written)
+end
+
+"""
+Whether every array state of the model is over the index sets of the leaf's
+state variables (D135): EarthSciAST's cell lanes need every state the
+derived documents hold over the lane sets, and those hold every model state
+(§6.1.2). The first array state over other index sets, or `nothing`.
+"""
+function lanes_uncovered(ctx, n::SNode)
+    written = unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n) if haskey(ctx.ops, o)); init = String[]))
+    isempty(written) && return nothing
+    sets = get(ctx.model.shapes, first(written), String[])
+    for s in sort(collect(ctx.model.states))
+        sh = get(ctx.model.shapes, s, String[])
+        (isempty(sh) || Set(sh) == Set(sets)) || return s
+    end
+    return nothing
+end
+lanes_cover(ctx, n::SNode) = lanes_uncovered(ctx, n) === nothing
 
 """
     check_rule_19(ctx, nodes)
@@ -603,6 +983,7 @@ function check_rule_19(ctx, nodes)
             why = n.kind == "coupled" ? "a coupled node is not sharded" :
                 cls in (:stencil, :global) ? "its cells read each other within a step" :
                 cls === :pointwise && !block_storage(ctx, n) ? "its Jacobian storage is not block_diagonal, so it has no cells" :
+                !lanes_cover(ctx, n) ? "the model's state $(lanes_uncovered(ctx, n)) is not over the leaf's cells, which cell lanes need (D135)" :
                 nothing
             why === nothing || refuse("dt_scope_not_local", at, "node $(n.id): dt_scope \"$scope\": $why")
             binds_leaf_step(ctx, n) && refuse(
@@ -640,7 +1021,7 @@ function reference_steps(ctx, root::SNode)
     m = ctx.model
     step = get(ctx.config, "step", Dict{String, Any}())
     t0, tf = ctx.time
-    maxes(ls, base) = [plan_duration(m, l["max"], jptr(base, i - 1, "max")) for (i, l) in enumerate(ls) if l isa AbstractDict]
+    maxes(ls, base) = [plan_duration(m, l["max"], jptr(base, i - 1, "max")) for (i, l) in enumerate(ls) if l isa AbstractDict && haskey(l, "max")]
     Δroot = if haskey(step, "dt")
         plan_duration(m, step["dt"], "/step/dt")
     elseif haskey(step, "limits") && !isempty(maxes(step["limits"], "/step/limits"))
@@ -663,7 +1044,7 @@ function reference_steps(ctx, root::SNode)
             if haskey(n.spec, "n")
                 walk(n.children[1], Δ / n.spec["n"])
             else
-                ms = maxes(n.spec["limits"], nptr(n, "limits"))
+                ms = maxes(get(n.spec, "limits", Any[]), nptr(n, "limits"))
                 walk(n.children[1], isempty(ms) ? Δ : min(Δ, minimum(ms)))
             end
         elseif n.kind == "every"
@@ -705,11 +1086,17 @@ bound from the backend).
 """
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
+    fonly = frozen_only(root)
+    split = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in vcat(operator_refs(n), frozen_refs(n)))
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
         op = ctx.ops[o]
         is_algebraic(op) && continue            # an algebraic operator has no stiffness (§5.5.2)
+        if !haskey(leaf_of, o) && o in split
+            stiff[o] = (:nonstiff, "split_explicit")
+            continue
+        end
         n = leaf_of[o]
         alg = get(n.spec, "alg", "auto")
         stiff[o] = if alg != "auto"
@@ -721,8 +1108,13 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
             (:stiff, "reaction_systems")
         elseif need_locality(op) === :pointwise && hint == "high"
             (:stiff, "solver_hint")
+        elseif o in fonly
+            # D151: an operator run only frozen has no Jacobian, so no
+            # Gershgorin bound; its tendency is an explicit constant of each
+            # step, and no leaf's strategy reads its stiffness.
+            (:nonstiff, "frozen")
         else
-            rf = jacobian_reads_forcing(ctx.backend, ctx, op)
+            rf = with_op_model(() -> jacobian_reads_forcing(ctx.backend, ctx, op), ctx, op.name)
             rf === nothing && throw(PlannerStageError("whether operator $o's Jacobian reads data needs its EarthSciASTDiff bands"))
             rf && refuse(
                 "auto_stiffness_reads_forcing", nptr(n),
@@ -740,29 +1132,28 @@ end
 """
     leaf_block_size(ctx, n, at) -> Int
 
-The number of variables in the union of the leaf's operators' `structure.block`
-variables (§5.5.3), when the leaf's Jacobian storage is `block_diagonal`:
-every operator has `structure.block`, and the leaf's state variables (the
-states its operators write, §5.5.3) are all arrays of one shape or all scalars. Otherwise `auto_strategy_unavailable`.
+The number of scalar unknowns per block (§5.5.3). A block holds one element
+per written state with block_diagonal storage, or every element of those
+states at one cell of the shared cell axes with cell_block storage (D179).
 """
 function leaf_block_size(ctx, n::SNode, at)
-    vars = Set{String}()
     for o in leaf_ops(n)
         s = ctx.ops[o].structure
         s === nothing && throw(PlannerStageError("the block size of leaf $(n.id) needs operator $o's structure (EarthSciASTDiff)"))
         haskey(s, "block") || refuse(
             "auto_strategy_unavailable", at,
-            "operator $o has no structure.block, so leaf $(n.id) has no block_diagonal storage for block_lu"
+            "operator $o has no structure.block, so leaf $(n.id) has no block_diagonal or cell_block storage for block_lu"
         )
-        union!(vars, String.(s["block"]["vars"]))
     end
-    written = sort!(unique!(reduce(vcat, (ctx.ops[o].writes for o in leaf_ops(n)); init = String[])))
-    shapes = unique([get(ctx.model.shapes, s, String[]) for s in written])
-    length(shapes) == 1 || refuse(
+    storage = block_storage_kind(ctx, n)
+    storage === nothing && refuse(
         "auto_strategy_unavailable", at,
-        "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, so it has no block_diagonal storage for block_lu"
+        "leaf $(n.id)'s states are neither all scalars nor all arrays of one shape, nor all over its operators' cell axes, so it has no block_diagonal or cell_block storage for block_lu"
     )
-    return length(vars)
+    written = leaf_written(ctx, n)
+    storage === :block_diagonal && return length(written)
+    axes = first(b["cell_axes"] for b in leaf_blocks(ctx, n) if haskey(b, "cell_axes"))
+    return sum(x -> prod((ctx.model.sizes[a] for a in ctx.model.shapes[x] if !(a in axes)); init = 1), written)
 end
 
 _pointwise_linsolve(size::Int) = size <= 16 ? Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0)) :
@@ -811,7 +1202,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 # time-derivative documents (§6.7, D102).
                 alg = reltol >= 1.0e-3 ? "Rosenbrock23" : "Rodas4"
                 jac === nothing && (jac = "symbolic")
-                # The row needs block_diagonal storage even when linsolve is given.
+                # The row needs block_diagonal or cell_block storage even
+                # when linsolve is given.
                 bsize = leaf_block_size(ctx, n, at)
                 ls === nothing && (ls = _pointwise_linsolve(bsize))
             else
@@ -846,6 +1238,15 @@ function resolve_leaf(ctx, n::SNode, stiff)
         end
     end
     formsJ = forms_jacobian(alg)
+    # D143: an IMEXEuler leaf whose implicit part is column operators (with
+    # any pointwise ones) defaults to the per-column banded solve.
+    if formsJ && ls === nothing && alg == "IMEXEuler" && haskey(spec, "imex")
+        impl = last(expand_imex(n, ctx.ops))
+        locs = [need_locality(ctx.ops[o]) for o in impl]
+        if any(==(:column), locs) && all(l -> l in (:column, :pointwise), locs)
+            ls = Dict{String, Any}("banded" => Dict{String, Any}())
+        end
+    end
     if formsJ
         jac === nothing && (jac = "symbolic")
         if ls === nothing
@@ -894,6 +1295,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
         out["imex"] = Dict{String, Any}("explicit" => expl, "implicit" => impl)
         out["implicit_solve"] = get(spec, "implicit_solve", "converged")
     end
+    # D166, D199: a BackwardEuler or Theta leaf solved as one linearly implicit step says so.
+    alg in ("BackwardEuler", "Theta") && haskey(spec, "implicit_solve") && (out["implicit_solve"] = spec["implicit_solve"])
     alg == "Theta" && (out["theta"] = spec["theta"])
     if haskey(spec, "frozen")
         out["frozen"] = Any[
@@ -901,7 +1304,12 @@ function resolve_leaf(ctx, n::SNode, stiff)
                 for (i, f) in enumerate(spec["frozen"])
         ]
     end
-    haskey(spec, "bind_dt") && (out["bind_dt"] = Dict{String, Any}(String(k) => v for (k, v) in spec["bind_dt"]))
+    # Its own bindings and its operators' (spec/run-config.md §4.4).
+    bindings = leaf_bindings(n, ctx.ops)
+    isempty(bindings) || (out["bind_dt"] = Dict{String, Any}(p => k for (p, k, _) in bindings))
+    # D189, D210: its `freeze`, as given; a grouped subcycle's controller
+    # reads it to find a lagged child.
+    haskey(spec, "freeze") && (out["freeze"] = Any[String(o) for o in spec["freeze"]])
     if dae
         algs = node_algebraic_ops(ctx, n)
         meth = get(spec, "initialize", DEFAULT_INITIALIZE)
@@ -932,21 +1340,41 @@ The resolved schedule (spec/plan.md §7.1): every node with its `id`, leaves by
 with `period`, `phase` (default 0) and `hold` (default `none`).
 """
 function resolve_tree(ctx, n::SNode, stiff)
-    is_leaflike(n) && return resolve_leaf(ctx, n, stiff)
-    n.kind == "solve" && return resolve_solve(ctx, n)
     out = Dict{String, Any}("id" => n.id)
-    if n.kind == "sequence" || n.kind == "strang"
+    if is_leaflike(n)
+        out = resolve_leaf(ctx, n, stiff)
+    elseif is_split(n)
+        out["split_explicit"] = resolve_split(ctx, n)
+    elseif n.kind == "solve"
+        out = resolve_solve(ctx, n)
+    elseif n.kind == "sequence" || n.kind == "strang"
         out[n.kind] = Any[resolve_tree(ctx, c, stiff) for c in n.children]
     elseif n.kind == "subcycle"
         out["subcycle"] = resolve_tree(ctx, n.children[1], stiff)
         if haskey(n.spec, "n")
             out["n"] = n.spec["n"]
         else
-            out["limits"] = Any[
-                Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
-                    for (i, l) in enumerate(n.spec["limits"])
-            ]
+            haskey(n.spec, "limits") && (
+                out["limits"] = Any[
+                    l isa AbstractString ? String(l) : haskey(l, "expr") ? l :
+                        Dict{String, Any}("max" => plan_duration(ctx.model, l["max"], nptr(n, "limits", i - 1, "max")))
+                        for (i, l) in enumerate(n.spec["limits"])
+                ]
+            )
+            resolve_subcycle_groups!(ctx, n, out)
+            # Its leading solves (D182), as given.
+            haskey(n.spec, "after") && (out["after"] = n.spec["after"])
+            # Its own resolution (D142): seconds, or "none".
+            if haskey(n.spec, "resolution")
+                r = n.spec["resolution"]
+                out["resolution"] = r == "none" ? "none" : plan_duration(ctx.model, r, nptr(n, "resolution"))
+            end
         end
+    elseif n.kind == "map"
+        # §7.1 (D132): the operator's bind_dt on the node.
+        o = String(n.spec["map"])
+        out["map"] = o
+        haskey(ctx.maps[o], "bind_dt") && (out["bind_dt"] = ctx.maps[o]["bind_dt"])
     elseif n.kind == "every"
         out["every"] = resolve_tree(ctx, n.children[1], stiff)
         out["period"] = plan_duration(ctx.model, n.spec["period"], nptr(n, "period"))
@@ -954,6 +1382,7 @@ function resolve_tree(ctx, n::SNode, stiff)
         out["phase"] = ph == 0 ? 0 : plan_duration(ctx.model, ph, nptr(n, "phase"))
         out["hold"] = get(n.spec, "hold", "none")
     end
+    haskey(n.spec, "uses_increment") && (out["uses_increment"] = n.spec["uses_increment"])
     return out
 end
 
@@ -969,7 +1398,7 @@ function check_forcing_refresh(ctx, step::AbstractDict)
     isempty(m.forcing) && return nothing
     hit = get(step, "hit", nothing)
     hit !== nothing && "forcing_refresh" in hit && return nothing
-    for o in sort!(collect(keys(ctx.ops))), n in forcing_among(m, ctx.ops[o].reads)
+    for o in sort!(collect(keys(ctx.ops))), n in operator_forcing_reads(m, ctx.ops[o], get(ctx.held, o, nothing))
         m.forcing[n].cadence == "discrete" || continue
         refuse(
             "forcing_refresh_not_hit", hit === nothing ? "/step" : "/step/hit",
@@ -977,5 +1406,234 @@ function check_forcing_refresh(ctx, step::AbstractDict)
                 "a step must not cross a forcing epoch (spec/plan.md §7.3)"
         )
     end
+    for (kind, readers) in (("step limit", limit_forcing(m, ctx.config)), ("map operator", map_forcing(m, ctx.config))), n in readers
+        m.forcing[n].cadence == "discrete" || continue
+        refuse(
+            "forcing_refresh_not_hit", hit === nothing ? "/step" : "/step/hit",
+            "a $kind reads the time-varying data-fed parameter $n, so step.hit must name forcing_refresh"
+        )
+    end
     return nothing
+end
+
+
+# ---------------------------------------------------------------------------
+# Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
+
+"""The limits of the macro step and every adaptive subcycle."""
+limit_lists(config) = first.(limit_lists_grouped(config))
+
+"""The limits of the macro step and every adaptive subcycle, each list with its subcycle's `group` sets (none for the step's)."""
+function limit_lists_grouped(config)
+    lists = Any[(get(get(config, "step", Dict{String, Any}()), "limits", Any[]), String[])]
+    function walk(x)
+        if x isa AbstractDict
+            haskey(x, "subcycle") && haskey(x, "limits") &&
+                push!(lists, (x["limits"], String[String(g) for g in get(x, "group", Any[])]))
+            foreach(walk, values(x))
+        elseif x isa AbstractVector
+            foreach(walk, x)
+        end
+        return nothing
+    end
+    walk(get(config, "schedule", nothing))
+    return lists
+end
+
+"""Every expression limit `(name, expr, group)` in code-point order of name, `group` its subcycle's group sets (D196; none for an ungrouped one)."""
+function expr_limits(config)
+    out = Dict{String, Any}()
+    for (list, G) in limit_lists_grouped(config), l in list
+        l isa AbstractDict && haskey(l, "expr") && (out[String(l["name"])] = (l["expr"], G))
+    end
+    return Tuple{String, Any, Vector{String}}[(k, out[k]...) for k in sort!(collect(keys(out)))]
+end
+
+"""Data-fed parameters used by observed or expression step limits."""
+function limit_forcing(m::PlanModel, config)
+    isempty(m.forcing) && return String[]
+    refs = Set{String}()
+    for list in limit_lists(config), l in list
+        if l isa AbstractString
+            push!(refs, String(l))
+        elseif haskey(l, "expr")
+            expression_refs = Set{String}()
+            shape = expr_limit_top_shape(m, l["expr"], expression_refs)
+            shape isa Tuple || union!(refs, expression_refs)
+        end
+    end
+    return sort!(forcing_among(m, observed_closure(m, sort!(collect(refs)))))
+end
+
+"""
+    expr_limit_shape(m, e, bound, refs) -> Vector{String} or (code, message)
+
+The shape of an expression limit (D182), the model names it reads added to
+`refs`: a number, `t` and an index name bound by an enclosing `faq` are
+scalars; a model name has its variable's shape; `index` is a scalar; a `faq`
+is one when it has no output indices (an array-valued `faq` is refused); any
+other operator has the one shape of its array arguments, which must agree.
+"""
+function expr_limit_shape(m::PlanModel, e, bound::Set{String}, refs::Set{String})
+    function name(s)
+        (s in bound || s == "t") && return String[]
+        name_kind(m, s) === nothing && return ("name_unresolved", "$s is not a name of the flattened model")
+        push!(refs, s)
+        return _name_shape(m, s)
+    end
+    e isa Number && return String[]
+    e isa AbstractString && return name(String(e))
+    e isa AbstractDict || return ("limit_expr_invalid", "$(JSON.json(e)) is not an expression")
+    op = String(get(e, "op", ""))
+    args = get(e, "args", Any[])
+    if op == "index"
+        if !isempty(args) && args[1] isa AbstractString
+            r = name(String(args[1]))
+            r isa Tuple && return r
+        end
+        for a in args[2:end]
+            r = expr_limit_shape(m, a, bound, refs)
+            r isa Tuple && return r
+        end
+        return String[]
+    elseif op == "faq"
+        isempty(get(e, "output_idx", Any[])) || return (
+            "limit_expr_invalid",
+            "an expression limit's faq has output indices; reduce it over every index (a limit is one value)",
+        )
+        b = union(bound, Set{String}(String.(collect(keys(get(e, "ranges", Dict{String, Any}()))))))
+        for k in ("expr", "filter")
+            haskey(e, k) || continue
+            r = expr_limit_shape(m, e[k], b, refs)
+            r isa Tuple && return r
+        end
+        return String[]
+    elseif op == "makearray"
+        return ("limit_expr_invalid", "an expression limit cannot contain makearray")
+    end
+    shape = String[]
+    bindings = get(e, "bindings", Dict{String, Any}())
+    for a in Iterators.flatten((args, values(bindings)))
+        s = expr_limit_shape(m, a, bound, refs)
+        s isa Tuple && return s
+        isempty(s) && continue
+        if isempty(shape)
+            shape = s
+        elseif shape != s
+            return ("limit_expr_invalid", "an expression limit combines arrays of shapes $(repr(shape)) and $(repr(s)); its arrays must have one shape")
+        end
+    end
+    return shape
+end
+
+"""
+    expr_limit_top_shape(m, e, refs) -> Vector{String} or (code, message)
+
+The shape of an expression limit (spec/run-config.md §3.4), the model names
+it reads added to `refs`: [`expr_limit_shape`](@ref)'s, except that a `faq`
+with output indices at the top (D196) has the shape of its output symbols'
+index sets, each output symbol ranging `{"from": X}` over an index set, no
+set twice.
+"""
+function expr_limit_top_shape(m::PlanModel, e, refs::Set{String})
+    (e isa AbstractDict && get(e, "op", "") == "faq" && !isempty(get(e, "output_idx", Any[]))) ||
+        return expr_limit_shape(m, e, Set{String}(), refs)
+    bad(why) = ("limit_expr_invalid", "an expression limit's faq with output indices $why")
+    ranges = get(e, "ranges", Dict{String, Any}())
+    shape = String[]
+    for s in e["output_idx"]
+        s isa AbstractString || return bad("has the output index $(JSON.json(s)), not a symbol")
+        r = get(ranges, s, nothing)
+        (r isa AbstractDict && length(r) == 1 && get(r, "from", nothing) isa AbstractString && haskey(m.sizes, r["from"])) ||
+            return bad("ranges its output index $s over $(JSON.json(r)), not {\"from\": X} over a whole index set")
+        X = String(r["from"])
+        X in shape && return bad("ranges two output indices over the index set $X")
+        push!(shape, X)
+    end
+    inner = Dict{String, Any}(k => v for (k, v) in e)
+    inner["output_idx"] = Any[]
+    r = expr_limit_shape(m, inner, Set{String}(), refs)
+    r isa Tuple && return r
+    return shape
+end
+
+"""
+    expr_limit_rhs(m, e, G = String[]) -> expression
+
+`D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182,
+D196): the expression when it is a scalar; else the `faq` that takes the
+minimum over the cells of its shape of the expression read cell by cell
+(each array name outside an `index` or `faq` read at the cell), or, for a
+`faq` with output indices, of that `faq` at each cell reduced over its
+other ranges (with none left, its `expr`, its `filter` the outer one's). For the limit of a subcycle with group sets `G`, the `faq`
+keeps the group sets as its output indices, in `G`'s order: the limit's
+value at each group.
+"""
+function expr_limit_rhs(m::PlanModel, e, G::Vector{String} = String[])
+    shape = expr_limit_top_shape(m, e, Set{String}())
+    (shape isa Tuple || isempty(shape)) && return e
+    if get(e, "op", "") == "faq"
+        names = String[String(s) for s in e["output_idx"]]
+        inner = Dict{String, Any}(k => v for (k, v) in e)
+        inner["output_idx"] = Any[]
+        inner["ranges"] = Dict{String, Any}(k => v for (k, v) in e["ranges"] if !(k in names))
+        # With no range left, the expression itself, its filter the outer faq's.
+        body = isempty(inner["ranges"]) ? e["expr"] : inner
+        flt = isempty(inner["ranges"]) ? get(e, "filter", nothing) : nothing
+    else
+        names = ["_l$k" for k in eachindex(shape)]
+        function at_cell(x)
+            x isa AbstractString && !isempty(_name_shape(m, x)) && return Dict{String, Any}("op" => "index", "args" => Any[String(x), names...])
+            x isa AbstractDict || return x
+            op = get(x, "op", "")
+            (op == "index" || op == "faq") && return x
+            y = Dict{String, Any}(k => v for (k, v) in x)
+            haskey(y, "args") && (y["args"] = Any[at_cell(a) for a in y["args"]])
+            haskey(y, "bindings") && (y["bindings"] = Dict{String, Any}(k => at_cell(v) for (k, v) in y["bindings"]))
+            return y
+        end
+        body = at_cell(e)
+        flt = nothing
+    end
+    out = Dict{String, Any}(
+        "op" => "faq", "args" => Any[], "output_idx" => Any[(names[findfirst(==(x), shape)] for x in G)...], "reduce" => "min",
+        "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
+        "expr" => body
+    )
+    flt === nothing || (out["filter"] = flt)
+    return out
+end
+
+
+"""Resolve the split node's ordered roles, defaults, durations and per-operator step bindings."""
+function resolve_split(ctx, n::SNode)
+    body = n.spec["split_explicit"]
+    out = Dict{String, Any}(body)
+    for part in (SPLIT_OPERATOR_PARTS..., "frozen_first")
+        haskey(body, part) && (out[part] = first.(split_refs(n, part)))
+    end
+    fb = split_fast_algorithm(body)
+    fbr = Dict{String, Any}("vertical" => get(fb, "vertical", "implicit"), "epssm" => get(fb, "epssm", 0.1))
+    # D199: written only when given, so no existing golden changes.
+    for k in ("implicit_solve", "jacobian")
+        haskey(fb, k) && (fbr[k] = fb[k])
+    end
+    out["fast_alg"] = Dict("forward_backward" => fbr)
+    if haskey(body, "frozen")
+        out["frozen"] = Any[
+            f isa AbstractString ? f : _frozen_entry(ctx.model, f, nptr(n, "split_explicit", "frozen", i - 1))
+                for (i, f) in enumerate(body["frozen"])
+        ]
+    end
+    for (key, parts) in (("scalar_bind_dt", ("scalar", "scalar_last")), ("finish_bind_dt", ("finish_last",)))
+        binds = Dict(o => ctx.ops[o].bind_dt for part in parts for (o, _) in split_refs(n, part) if ctx.ops[o].bind_dt !== nothing)
+        isempty(binds) || (out[key] = binds)
+    end
+    stage_maps = map_refs(n)
+    isempty(stage_maps) || (out["stage_map"] = first.(stage_maps))
+    stage_binds = Dict(o => ctx.maps[o]["bind_dt"] for (o, _) in stage_maps if haskey(ctx.maps[o], "bind_dt"))
+    isempty(stage_binds) || (out["stage_map_bind_dt"] = stage_binds)
+    after_binds = Dict(o => ctx.ops[o].bind_dt for (o, _) in split_after_refs(n) if ctx.ops[o].bind_dt !== nothing)
+    isempty(after_binds) || (out["implicit_after_bind_dt"] = after_binds)
+    return out
 end

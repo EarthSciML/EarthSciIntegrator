@@ -1,9 +1,13 @@
 //! The tape, checkpoints and the JSON Lines form (spec/tape.md).
 
-use crate::Scalar;
+use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::ControllerState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// A leaf's return code (spec/methods.md §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +65,10 @@ pub enum TapeRecord {
         dt: f64,
         /// Number of substeps.
         n: usize,
+        /// With `group` or `tolerance` (D196), each group's number of
+        /// substeps, in group order; `n` is their sum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<Vec<usize>>,
     },
     Map {
         path: String,
@@ -70,6 +78,9 @@ pub enum TapeRecord {
         dt: f64,
         /// The map's recorded discrete decisions.
         mask: Vec<u8>,
+        /// Evaluation time when it differs from the interval start `t`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eval_time: Option<f64>,
     },
     Macro {
         path: String,
@@ -94,6 +105,10 @@ pub enum TapeRecord {
         recover: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         active: BTreeMap<String, ActiveSet>,
+        /// A relax method's `last_pass` observeds (D221): each target's
+        /// observed, all its elements, in the targets' code-point order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        last_pass: Vec<f64>,
     },
 }
 
@@ -199,23 +214,43 @@ impl TapeRecord {
                     })
             }
             (
-                R::Subcycle { path, t, dt, n },
+                R::Subcycle {
+                    path,
+                    t,
+                    dt,
+                    n,
+                    groups,
+                },
                 R::Subcycle {
                     path: path2,
                     t: t2,
                     dt: dt2,
                     n: n2,
+                    groups: groups2,
                 },
-            ) => path == path2 && b(t, t2) && b(dt, dt2) && n == n2,
+            ) => path == path2 && b(t, t2) && b(dt, dt2) && n == n2 && groups == groups2,
             (
-                R::Map { path, t, dt, mask },
+                R::Map {
+                    path,
+                    t,
+                    dt,
+                    mask,
+                    eval_time,
+                },
                 R::Map {
                     path: path2,
                     t: t2,
                     dt: dt2,
                     mask: mask2,
+                    eval_time: eval_time2,
                 },
-            ) => path == path2 && b(t, t2) && b(dt, dt2) && mask == mask2,
+            ) => {
+                path == path2
+                    && b(t, t2)
+                    && b(dt, dt2)
+                    && mask == mask2
+                    && eval_time.map(f64::to_bits) == eval_time2.map(f64::to_bits)
+            }
             (
                 R::Macro {
                     path,
@@ -239,6 +274,7 @@ impl TapeRecord {
                     iterations,
                     recover,
                     active,
+                    last_pass,
                 },
                 R::Solve {
                     path: path2,
@@ -248,6 +284,7 @@ impl TapeRecord {
                     iterations: iterations2,
                     recover: recover2,
                     active: active2,
+                    last_pass: last_pass2,
                 },
             ) => {
                 path == path2
@@ -258,6 +295,8 @@ impl TapeRecord {
                     && iterations == iterations2
                     && recover == recover2
                     && active == active2
+                    && last_pass.len() == last_pass2.len()
+                    && last_pass.iter().zip(last_pass2).all(|(x, y)| b(x, y))
             }
             _ => false,
         }
@@ -428,7 +467,7 @@ pub struct ShardRecord {
 }
 
 /// A leaf's persistent state (spec/methods.md §8.6), part of checkpoints.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeafPersist {
     /// The proposed next step; `None` before the leaf's first step.
     pub proposal: Option<f64>,
@@ -453,6 +492,9 @@ pub struct LeafPersist {
     /// by shard: a record lists a shard's cells only on its first record or
     /// when they changed since (spec/partitioning.md §11).
     pub recorded: Vec<Vec<usize>>,
+    /// Each held frozen entry's tendency over the leaf's DOFs (spec/run-config.md
+    /// §4.6, D145), by entry; `None` before its first firing.
+    pub held: Vec<Option<Vec<f64>>>,
 }
 
 impl LeafPersist {
@@ -466,6 +508,7 @@ impl LeafPersist {
             signal: Vec::new(),
             signal_step: None,
             recorded: Vec::new(),
+            held: Vec::new(),
         }
     }
 
@@ -474,7 +517,12 @@ impl LeafPersist {
         let b = |x: f64| x.to_bits();
         let ob = |x: Option<f64>| x.map(f64::to_bits);
         let cs = |c: &Option<ControllerState>| {
-            c.map(|c| (b(c.eold), b(c.pid_eps[0]), b(c.pid_eps[1]), c.accepted_any))
+            c.map(|c| {
+                (
+                    (b(c.eold), b(c.pid_eps[0]), b(c.pid_eps[1])),
+                    (c.accepted_any, c.reject_last, c.reject_more),
+                )
+            })
         };
         ob(self.proposal) == ob(o.proposal)
             && cs(&self.ctrl) == cs(&o.ctrl)
@@ -493,18 +541,40 @@ impl LeafPersist {
                 .all(|(x, y)| b(*x) == b(*y))
             && self.signal_step == o.signal_step
             && self.recorded == o.recorded
+            && self.held.len() == o.held.len()
+            && self.held.iter().zip(&o.held).all(|(x, y)| match (x, y) {
+                (Some(x), Some(y)) => {
+                    x.len() == y.len() && x.iter().zip(y).all(|(a, c)| b(*a) == b(*c))
+                }
+                (None, None) => true,
+                _ => false,
+            })
     }
 }
 
 /// A checkpoint at a macro-step boundary (spec/tape.md §4).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint<T> {
     /// Index of the macro step that starts here.
     pub macro_index: usize,
     pub t: f64,
     pub u: Vec<T>,
-    /// Per leaf, in schedule order.
+    /// Per ordinary leaf in schedule order, followed by the slow leaf of
+    /// each split-explicit node.
     pub leaves: Vec<LeafPersist>,
+    /// The parameters the macro step that starts here runs with: the
+    /// declared ones, as maps with parameter targets have left them (D146).
+    pub p: Vec<f64>,
+    /// Per `every` node id, the end of its last firing before this
+    /// boundary (an `every` node that has not fired is absent: its window
+    /// starts at the run's start). Serialized in id order, so that a
+    /// checkpoint written twice is the same bytes (restart files, §6).
+    #[serde(serialize_with = "sorted_every")]
+    pub every: HashMap<String, f64>,
+}
+
+fn sorted_every<S: serde::Serializer>(m: &HashMap<String, f64>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(m.iter().collect::<BTreeMap<_, _>>())
 }
 
 impl<T: Scalar> Checkpoint<T> {
@@ -524,6 +594,72 @@ impl<T: Scalar> Checkpoint<T> {
                 .iter()
                 .zip(&o.leaves)
                 .all(|(a, b)| a.bitwise_eq(b))
+            && self.p.len() == o.p.len()
+            && self
+                .p
+                .iter()
+                .zip(&o.p)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.every.len() == o.every.len()
+            && self
+                .every
+                .iter()
+                .all(|(id, t)| o.every.get(id).is_some_and(|s| s.to_bits() == t.to_bits()))
+    }
+}
+
+/// Run-local scratch storage with one (time, byte offset) entry per boundary.
+#[derive(Debug, Clone)]
+pub(crate) struct FileCheckpoints {
+    file: Arc<Mutex<File>>,
+    pub(crate) boundaries: Vec<(f64, u64)>,
+}
+
+impl FileCheckpoints {
+    pub(crate) fn open(dir: &Path) -> Result<Self, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = tempfile::tempfile_in(dir).map_err(|e| {
+                Error::Run(format!(
+                    "cannot create checkpoints in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            Ok(Self {
+                file: Arc::new(Mutex::new(file)),
+                boundaries: Vec::new(),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::Unimplemented(format!(
+            "disk checkpoints are unavailable on wasm32 ({})",
+            dir.display()
+        )))
+    }
+
+    pub(crate) fn push<T: Scalar>(&mut self, cp: &Checkpoint<T>) -> Result<(), Error> {
+        let error = |e: &dyn std::fmt::Display| {
+            Error::Run(format!("writing checkpoint {}: {e}", cp.macro_index))
+        };
+        let mut file = self.file.lock().map_err(|e| error(&e))?;
+        let offset = file.stream_position().map_err(|e| error(&e))?;
+        let mut writer = BufWriter::new(&mut *file);
+        rmp_serde::encode::write(&mut writer, cp).map_err(|e| error(&e))?;
+        writer.flush().map_err(|e| error(&e))?;
+        self.boundaries.push((cp.t, offset));
+        Ok(())
+    }
+
+    pub(crate) fn read<T: Scalar>(&self, index: usize) -> Result<Checkpoint<T>, Error> {
+        let error =
+            |e: &dyn std::fmt::Display| Error::Run(format!("reading checkpoint {index}: {e}"));
+        let &(_, offset) = self
+            .boundaries
+            .get(index)
+            .ok_or_else(|| error(&"index out of bounds"))?;
+        let mut file = self.file.lock().map_err(|e| error(&e))?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| error(&e))?;
+        rmp_serde::from_read(BufReader::new(&mut *file)).map_err(|e| error(&e))
     }
 }
 
@@ -552,12 +688,14 @@ mod tests {
                     t: 0.0,
                     dt: 0.1,
                     mask: vec![],
+                    eval_time: Some(0.1 / 3.0),
                 },
                 TapeRecord::Subcycle {
                     path: "0/root.2".into(),
                     t: 0.0,
                     dt: 0.1,
                     n: 4,
+                    groups: None,
                 },
                 TapeRecord::Macro {
                     path: "0".into(),

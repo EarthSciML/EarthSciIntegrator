@@ -1,0 +1,50 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "assembly_inline/together with a sampling_scale key that names nothing in the flattened model: name_unresolved at /sampling_scale/Asm.nope (spec/plan.md \u00a75.5.1, D152).",
+  "model": "../../fixtures/assembly_inline/model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "radiation",
+          "pbl"
+        ],
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  },
+  "sampling_scale": {
+    "Asm.nope": 1.0,
+    "Asm.q": 0.002
+  }
+}

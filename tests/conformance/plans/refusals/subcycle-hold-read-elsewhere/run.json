@@ -1,0 +1,88 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/regime_switch.esm",
+  "description": "The first subcycle's tolerance.hold names Box.on, which no operator of its own leaves reads; only the second subcycle's leaf reads it (D209: the check is per subcycle).",
+  "operators": {
+    "ydyn": {
+      "select": {
+        "variables": "Box.y"
+      }
+    },
+    "xdyn": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "ytrials",
+        "subcycle": {
+          "sequence": [
+            {
+              "leaf": "ydyn",
+              "alg": "ROS2",
+              "dt": "step",
+              "linsolve": "dense_lu",
+              "control": {
+                "dt_scope": "global"
+              }
+            }
+          ]
+        },
+        "group": [
+          "cell"
+        ],
+        "limits": [
+          {
+            "max": 0.5
+          }
+        ],
+        "resolution": "none",
+        "tolerance": {
+          "reltol": 0.0001,
+          "abstol": 1e-08,
+          "hold": [
+            "Box.on"
+          ]
+        }
+      },
+      {
+        "id": "xtrials",
+        "subcycle": {
+          "sequence": [
+            {
+              "leaf": "xdyn",
+              "alg": "ROS2",
+              "dt": "step",
+              "linsolve": "dense_lu",
+              "control": {
+                "dt_scope": "global"
+              }
+            }
+          ]
+        },
+        "group": [
+          "cell"
+        ],
+        "limits": [
+          {
+            "max": 0.5
+          }
+        ],
+        "resolution": "none",
+        "tolerance": {
+          "reltol": 0.0001,
+          "abstol": 1e-08,
+          "hold": [
+            "Box.on"
+          ]
+        }
+      }
+    ]
+  }
+}

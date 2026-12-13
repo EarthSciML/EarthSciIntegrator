@@ -1,0 +1,56 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "As mixed with BackwardEuler as one linearly implicit step (D166).",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "mix": {
+      "select": {
+        "variables": [
+          "Col.n",
+          "Col.r",
+          "Col.w"
+        ]
+      }
+    },
+    "land": {
+      "select": {
+        "variables": [
+          "Col.Ts",
+          "Col.Tsk"
+        ]
+      }
+    },
+    "phys": {
+      "select": {
+        "variables": [
+          "Col.q"
+        ]
+      }
+    }
+  },
+  "schedule": {
+    "leaf": "mix",
+    "frozen": [
+      "land",
+      "phys"
+    ],
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "linsolve": {
+      "banded": {}
+    }
+  },
+  "step": {
+    "dt": 0.25
+  }
+}

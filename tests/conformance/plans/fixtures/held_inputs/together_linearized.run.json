@@ -1,0 +1,33 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D166: as together, solved as one linearly implicit step; the step is nonlinear in T through Rad.heat, so it differs from the converged one.",
+  "model": "model.esm",
+  "inline": [
+    "Asm"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "leaf": [
+      "pbl",
+      "radiation"
+    ],
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "linsolve": "dense_lu",
+    "implicit_solve": "linearized"
+  }
+}

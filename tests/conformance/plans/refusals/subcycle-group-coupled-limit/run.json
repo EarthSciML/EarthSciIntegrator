@@ -1,0 +1,108 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/subcycle_groups.esm",
+  "description": "A limit of a subcycle grouped by cell that reduces over the cells: its value at each group reads every cell's k (D196).",
+  "operators": {
+    "alg": {
+      "select": {
+        "variables": "Box.z"
+      }
+    },
+    "decay": {
+      "select": {
+        "variables": "Box.x"
+      }
+    },
+    "mix": {
+      "select": {
+        "variables": "Box.w"
+      }
+    },
+    "vdecay": {
+      "select": {
+        "variables": "Box.v"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "groups",
+        "subcycle": {
+          "sequence": [
+            {
+              "id": "z_solve",
+              "solve": "alg",
+              "unknowns": [
+                "Box.z"
+              ],
+              "method": {
+                "newton": {},
+                "converged": {
+                  "residual": 1e-12
+                },
+                "maxiter": 50
+              }
+            },
+            {
+              "leaf": "decay",
+              "alg": "ForwardEuler",
+              "dt": "step",
+              "control": {
+                "dt_scope": "global"
+              }
+            }
+          ]
+        },
+        "group": [
+          "cell"
+        ],
+        "limits": [
+          {
+            "name": "xlim_min",
+            "expr": {
+              "op": "/",
+              "args": [
+                0.1,
+                {
+                  "op": "faq",
+                  "output_idx": [],
+                  "args": [],
+                  "ranges": {
+                    "i": {
+                      "from": "cell"
+                    }
+                  },
+                  "reduce": "max",
+                  "expr": {
+                    "op": "index",
+                    "args": [
+                      "Box.k",
+                      "i"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "after": "z_solve",
+        "resolution": "none"
+      },
+      {
+        "leaf": [
+          "mix",
+          "vdecay"
+        ],
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      }
+    ]
+  }
+}

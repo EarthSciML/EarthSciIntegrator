@@ -187,6 +187,37 @@ fn references(e: &Expr, names: &BTreeSet<&str>) -> bool {
     found
 }
 
+/// The offset of the column index `c` from the row name `r` (§5.2.3, D133):
+/// `r` itself is 0; `+(a, k)` and `+(k, a)` add the integer constant `k` to
+/// the offset of `a`, and `-(a, k)` subtracts it, so nested offsets such as
+/// `(r + 1) + 1` fold to 2. Exact in 64-bit signed integers; an overflow, or
+/// any other form, is `None`.
+fn name_offset(c: &Expr, r: &str) -> Option<i64> {
+    if let Expr::Variable(v) = c {
+        return (v == r).then_some(0);
+    }
+    let n = node(c)?;
+    let [a, b] = n.args.as_slice() else {
+        return None;
+    };
+    match n.op.as_str() {
+        "+" => {
+            if let (Some(da), Some(kb)) = (name_offset(a, r), int_const(b)) {
+                return da.checked_add(kb);
+            }
+            if let (Some(ka), Some(db)) = (int_const(a), name_offset(b, r)) {
+                return ka.checked_add(db);
+            }
+            None
+        }
+        "-" => match (name_offset(a, r), int_const(b)) {
+            (Some(da), Some(kb)) => da.checked_sub(kb),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The raw offsets of a column index `c` against the row index `r` on one
 /// dimension whose row range is `range`; `None` when the reach covers the
 /// index set ("anything else", §5.2.3).
@@ -196,28 +227,10 @@ fn raw_offsets(c: &Expr, r: &RowIdx, range: (i64, i64)) -> Option<BTreeSet<i64>>
         (Expr::Variable(v), RowIdx::Name(n)) if v == n => return Some([0].into()),
         _ => {}
     }
-    // c of the form r + δ, r − δ or δ + r, δ an integer literal.
-    if let (Some(n), RowIdx::Name(rn)) = (node(c), r) {
-        let is_r = |e: &Expr| matches!(e, Expr::Variable(v) if v == rn);
-        if let [a, b] = n.args.as_slice() {
-            match n.op.as_str() {
-                "+" if is_r(a) => {
-                    if let Some(d) = int_lit(b) {
-                        return Some([d].into());
-                    }
-                }
-                "+" if is_r(b) => {
-                    if let Some(d) = int_lit(a) {
-                        return Some([d].into());
-                    }
-                }
-                "-" if is_r(a) => {
-                    if let Some(d) = int_lit(b) {
-                        return Some([-d].into());
-                    }
-                }
-                _ => {}
-            }
+    // c an offset of r, nested offsets folded (D133).
+    if let RowIdx::Name(rn) = r {
+        if let Some(d) = name_offset(c, rn) {
+            return Some([d].into());
         }
     }
     // c an integer constant k.
@@ -432,6 +445,41 @@ mod tests {
 
     fn name(s: &str) -> RowIdx {
         RowIdx::Name(s.into())
+    }
+
+    /// Nested offsets fold (§5.2.3, D133); a float or a non-constant does not.
+    #[test]
+    fn nested_offsets_fold() {
+        let r = name("j");
+        let off = |s: &str| raw_offsets(&e(s), &r, (1, 8));
+        let one = |d: i64| Some(BTreeSet::from([d]));
+        assert_eq!(
+            off(r#"{"op": "+", "args": [{"op": "+", "args": ["j", 1]}, 1]}"#),
+            one(2)
+        );
+        assert_eq!(
+            off(
+                r#"{"op": "-", "args": [{"op": "+", "args": [{"op": "-", "args": ["j", 1]}, 1]}, 1]}"#
+            ),
+            one(-1)
+        );
+        assert_eq!(
+            off(r#"{"op": "+", "args": [2, {"op": "-", "args": ["j", 3]}]}"#),
+            one(-1)
+        );
+        assert_eq!(
+            off(r#"{"op": "+", "args": ["j", {"op": "*", "args": [2, 3]}]}"#),
+            one(6)
+        );
+        assert_eq!(
+            off(r#"{"op": "+", "args": [{"op": "+", "args": ["j", 1]}, 1.0]}"#),
+            None
+        );
+        assert_eq!(off(r#"{"op": "-", "args": [3, "j"]}"#), None);
+        assert_eq!(
+            off(r#"{"op": "+", "args": [{"op": "+", "args": ["j", 9223372036854775807]}, 1]}"#),
+            None
+        );
     }
 
     struct Grid {

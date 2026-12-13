@@ -22,12 +22,18 @@ pub mod conformance_m3;
 pub mod forcing;
 pub mod lanes;
 pub mod leaf;
+mod locate;
 pub mod operator;
+mod output;
 pub mod planned;
+pub mod restart;
 pub mod schedule;
 pub mod scope;
+pub mod split;
+pub mod switching;
 pub mod tape;
 pub mod toy;
+pub mod xla_step;
 
 pub use earthsci_integrator_solvers::Scalar;
 

@@ -17,6 +17,8 @@ the forward pass reached it with (the last step that ends at it).
 """
 function leaf_adjoint!(entry, λ, p̄, seeds)
     leaf = entry[2]
+    any(holds, leaf.ops.ops) &&
+        throw(UnsupportedError("adjoint: a leaf has operators with held inputs, whose adjoint is not implemented (spec/plan.md §5.4.1)"))
     leaf.state === nothing && return _leaf_adjoint!(entry, λ, p̄, seeds)
     # A leaf that advances part of the model state is reversed over its own
     # state vector. The states it does not advance are unchanged by it, and
@@ -102,6 +104,7 @@ returns the cotangent at its start and its contribution to `p̄` (all
 parameters, bound ones included; [`gradient`](@ref) drops those).
 """
 function macro_adjoint(run::Run, k::Integer, λ::Vector{Float64}; seeds = Dict{Float64, Vector{Float64}}())
+    has_increments(allnodes(run.root)) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     cp = run.checkpoints[k + 1]
     trace = Any[]
     replay_macro(run, k, copy(cp.u), run.p; trace)
@@ -133,7 +136,8 @@ function gradient(run::Run)
     g = phi_gradient(F, N)
     # Over time, J = q(t_f) and q̄ ≡ 1 is carried by the integrating leaf's
     # adjoint steps (spec/adjoint.md §2.1); there are no point terms.
-    seedtimes = F.over === :final ? [run.tspan[2]] : F.over === :time ? Float64[] : run.output_times
+    saveat = run.planned_output === nothing ? run.output_times : run.planned_output.times
+    seedtimes = F.over === :final ? [run.tspan[2]] : F.over === :time ? Float64[] : saveat
     seeds = Dict{Float64, Vector{Float64}}(τ => g for τ in seedtimes)
     λ = zeros(N)
     p̄ = zeros(P)

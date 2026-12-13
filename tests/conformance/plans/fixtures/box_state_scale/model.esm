@@ -1,0 +1,166 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "box_state_scale",
+    "description": "spec/toy-problems.md \u00a71.8's bounded box (z >= 0, no upper bound) beside a decaying state x' = -x, x(0) = 1, with two observed scales that read the state and not the unknowns (D169): zscale = 0.5 + x, and zlate = x - 0.5, positive at the start and -0.5 after one forward-Euler step of size 1. The solution is z = (0.5, 0)."
+  },
+  "index_sets": {
+    "k": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "k"
+          ],
+          "default": 0.0,
+          "lb": 0
+        },
+        "zmax": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            0.25,
+            10.0
+          ]
+        },
+        "b": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            1.0,
+            -2.0
+          ]
+        },
+        "x": {
+          "type": "unknown",
+          "default": 1.0,
+          "description": "a state, x' = -x"
+        },
+        "zscale": {
+          "type": "unknown",
+          "description": "an observed scale that reads the state x, 0.5 + x"
+        },
+        "zlate": {
+          "type": "unknown",
+          "description": "an observed scale that reads the state x, x - 0.5"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "k"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "faq",
+                  "output_idx": [],
+                  "args": [],
+                  "ranges": {
+                    "j": {
+                      "from": "k"
+                    }
+                  },
+                  "expr": {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "ifelse",
+                        "args": [
+                          {
+                            "op": "==",
+                            "args": [
+                              "i",
+                              "j"
+                            ]
+                          },
+                          2.0,
+                          1.0
+                        ]
+                      },
+                      {
+                        "op": "index",
+                        "args": [
+                          "z",
+                          "j"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "b",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "x"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              "x"
+            ]
+          }
+        },
+        {
+          "lhs": "zscale",
+          "rhs": {
+            "op": "+",
+            "args": [
+              0.5,
+              "x"
+            ]
+          }
+        },
+        {
+          "lhs": "zlate",
+          "rhs": {
+            "op": "-",
+            "args": [
+              "x",
+              0.5
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

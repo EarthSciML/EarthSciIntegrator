@@ -1,0 +1,23 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D163: the two terms that read x as a whole array are written cell by cell; the bare source is not.",
+  "model": "model.esm",
+  "time": {
+    "start": 0,
+    "end": 10
+  },
+  "operators": {
+    "decay": {
+      "select": {
+        "components": "Box"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "decay",
+    "alg": "Rodas4"
+  }
+}

@@ -87,10 +87,17 @@ pub fn resolve(rc: &RunConfig, info: &ModelInfo) -> Result<Axes> {
             }
             names
         }
+        // D148: the face sets `axes.faces` names are not horizontal axes.
         _ => info
             .index_sets
             .keys()
             .filter(|set| vertical.as_deref() != Some(set.as_str()))
+            .filter(|set| {
+                !given
+                    .and_then(|a| a.get("faces"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|f| f.contains_key(set.as_str()))
+            })
             .filter(|set| info.shapes.values().any(|s| s.contains(set)))
             .cloned()
             .collect(),

@@ -1,0 +1,29 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/freeze_relax.esm",
+  "description": "freeze names a parameter, not an observed (D189).",
+  "operators": {
+    "relax": {
+      "select": {
+        "components": "Box"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "relax",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "control": {
+      "dt_scope": "global"
+    },
+    "freeze": [
+      "Box.k"
+    ]
+  }
+}

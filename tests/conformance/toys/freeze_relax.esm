@@ -1,0 +1,133 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "freeze_relax",
+  "description": "spec/toy-problems.md \u00a71.15: a gas g relaxing toward one particle's surface value heff a, a' = k (g - heff a), g' = -a', with the effective Henry's constant heff = H0 (1 + c a) depending on the particle (D189)."
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "a": {
+     "type": "unknown",
+     "default": 1.0,
+     "description": "the particle's dissolved amount"
+    },
+    "g": {
+     "type": "unknown",
+     "default": 3.0,
+     "description": "the gas"
+    },
+    "k": {
+     "type": "parameter",
+     "default": 0.5,
+     "description": "mass-transfer rate"
+    },
+    "H0": {
+     "type": "parameter",
+     "default": 2.0,
+     "description": "effective Henry's constant at a = 0"
+    },
+    "c": {
+     "type": "parameter",
+     "default": 0.3,
+     "description": "its dependence on a (acidity)"
+    },
+    "heff": {
+     "type": "unknown",
+     "description": "the effective Henry's constant H0 (1 + c a)"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "a"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "*",
+      "args": [
+       "k",
+       {
+        "op": "-",
+        "args": [
+         "g",
+         {
+          "op": "*",
+          "args": [
+           "heff",
+           "a"
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "g"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "-",
+      "args": [
+       {
+        "op": "*",
+        "args": [
+         "k",
+         {
+          "op": "-",
+          "args": [
+           "g",
+           {
+            "op": "*",
+            "args": [
+             "heff",
+             "a"
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "lhs": "heff",
+     "rhs": {
+      "op": "*",
+      "args": [
+       "H0",
+       {
+        "op": "+",
+        "args": [
+         1.0,
+         {
+          "op": "*",
+          "args": [
+           "c",
+           "a"
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ }
+}

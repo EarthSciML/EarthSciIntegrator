@@ -111,7 +111,9 @@ pub fn run_plan_with(
     .map_err(|e| e.to_string())?;
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let fwd = spec
+        .forward_with_history(&u0, &p)
+        .map_err(|e| e.to_string())?;
     let result = json!({
         "case": case.id,
         "producer": "rust",
@@ -133,7 +135,9 @@ pub fn run_m1_forward(case: &conformance::Case) -> Result<RunResult, String> {
         .map_err(|e| e.to_string())?;
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let fwd = spec
+        .forward_with_history(&u0, &p)
+        .map_err(|e| e.to_string())?;
     let result = json!({
         "case": case.id,
         "producer": "rust",

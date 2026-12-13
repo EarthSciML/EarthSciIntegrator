@@ -1,0 +1,36 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/picard_faces.esm",
+  "operators": {
+    "picard": {
+      "select": {
+        "components": "Picard"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "description": "spec/toy-problems.md \u00a71.11 over cell \u00d7 face by Picard, converged on the relative change of nu in PISM's norm: the 2-norm over faces of each face's 1-norm (D137).",
+  "schedule": {
+    "solve": "picard",
+    "unknowns": [
+      "Picard.z"
+    ],
+    "method": {
+      "picard": {
+        "freeze": [
+          "Picard.nu"
+        ]
+      },
+      "converged": {
+        "rel_change": "Picard.nu",
+        "tol": 1e-12,
+        "norm": {
+          "l1_by": "face"
+        }
+      },
+      "maxiter": 200
+    }
+  }
+}

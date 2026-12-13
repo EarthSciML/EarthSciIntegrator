@@ -23,6 +23,8 @@ pub trait Scalar:
     + AddAssign
     + SubAssign
     + MulAssign
+    + serde::Serialize
+    + serde::de::DeserializeOwned
     + 'static
 {
     /// The type's name, `"f32"` or `"f64"`.

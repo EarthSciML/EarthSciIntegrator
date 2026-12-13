@@ -1,0 +1,42 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {
+          "id": "decay_first",
+          "map": "decay"
+        },
+        {
+          "leaf": "source",
+          "alg": "ForwardEuler",
+          "dt": "step"
+        }
+      ]
+    },
+    "limits": [
+      "Box.dtcap"
+    ],
+    "after": "decay_first"
+  },
+  "description": "The subcycle's after names a map node whose operator binds dt to the node's step: it would read a step size that is not yet known when the leading nodes run (D196)."
+}

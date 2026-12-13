@@ -35,6 +35,12 @@
       "$.step.hit[0]"
     ]
   },
+  "implicit-after-without-after.json": {
+    "keyword": "required",
+    "at": [
+      "$.schedule.split_explicit.implicit_after[0]"
+    ]
+  },
   "locality-as-operator-name.json": {
     "keyword": "not",
     "at": [

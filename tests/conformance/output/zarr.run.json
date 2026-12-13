@@ -1,0 +1,16 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "axes": {"horizontal": ["x", "y"]},
+  "operators": {"trend": {"select": {"components": ["Air", "Sea"]}}},
+  "schedule": {"leaf": "trend", "alg": "ForwardEuler", "dt": 0.04},
+  "step": {"dt": 0.2, "hit": ["output"]},
+  "output": {
+    "saveat": 0.1,
+    "stream_only": true,
+    "sinks": [
+      {"format": "zarr", "path": "results.zarr", "group": "grids/air", "variables": ["Air.T"]},
+      {"format": "zarr", "path": "./results.zarr", "group": "grids/sea", "variables": ["Sea.height"], "saveat": 0.15}
+    ]
+  }
+}

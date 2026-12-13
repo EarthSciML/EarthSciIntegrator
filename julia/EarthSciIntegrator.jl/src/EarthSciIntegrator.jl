@@ -32,13 +32,16 @@ module EarthSciIntegrator
 using JSON
 using LinearAlgebra: dot
 using OrderedCollections: OrderedDict
+using Serialization: serialize, deserialize
 using SHA: sha256
+import TOML
 import EarthSciAST
 import EarthSciASTDiff
 import ForwardDiff
 # EarthSciAST's providers from an esm document (`providers_from_document`, its
 # EarthSciIO extension) are what a plan that reads data runs on
 # (spec/operator-interface.md §8.4.2).
+import Blosc
 import EarthSciIO
 # DiffEqCallbacks and SciMLBase are loaded so that EarthSciAST's data-refresh
 # extension (EarthSciASTDataRefreshExt) is active in every session: building a
@@ -94,11 +97,14 @@ include("tableaus.jl")
 include("control.jl")
 include("erk.jl")
 include("linsolve.jl")
+include("sparse_block.jl")
 include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
+include("switching.jl")
 include("tape.jl")
 include("leaf.jl")
+include("output.jl")
 include("interpreter.jl")
 include("adjoint.jl")
 include("results.jl")
@@ -122,16 +128,24 @@ include("planner/evaluate.jl")
 include("planner/backend.jl")
 include("planner/sumcheck.jl")
 include("planner/time.jl")
+include("planner/output.jl")
 include("planner/schedule_plan.jl")
+include("planner/groups.jl")
+include("planner/held.jl")
+include("planner/locate.jl")
+include("planner/outputs.jl")
 include("planner/settings.jl")
 include("planner/planner.jl")
+include("planner/cache.jl")
 
 # Executing a plan (spec/operator-interface.md §8): operators built from the
 # plan's derived documents, run by the schedule interpreter above.
 include("forcing_runtime.jl")
 include("plan_runtime.jl")
+include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
+include("group_runtime.jl")
 
 """
     odefunction(ops::OperatorSum; inplace=true)
@@ -150,6 +164,7 @@ export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_
 export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
 export plan_problem, build_plan_run, PlannedOperator
-export plan, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
+export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
+export observed_document, ObservedDocument, observed_values, observed_names
 
 end

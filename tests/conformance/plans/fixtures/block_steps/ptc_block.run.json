@@ -1,0 +1,33 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Pseudo-time stepping with one pseudo-time step per cell block (step_scope block, D172).",
+  "model": "model.esm",
+  "operators": {
+    "pair": {
+      "select": {
+        "components": "Pair"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "pair",
+    "unknowns": [
+      "Pair.z"
+    ],
+    "method": {
+      "ptc": {
+        "dt0": 1,
+        "growth": 2
+      },
+      "step_scope": "block",
+      "converged": {
+        "residual": 1e-12
+      },
+      "maxiter": 200
+    },
+    "warm_start": "initial"
+  }
+}

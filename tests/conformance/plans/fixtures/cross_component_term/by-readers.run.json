@@ -1,0 +1,43 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D162: the O3 sink reads Dep and Met and has no owner; scavenging lists both components, so it takes the sink (variables keeps the NO sink, owned by Dep, out of it).",
+  "model": "model.esm",
+  "operators": {
+    "chemistry": {
+      "select": {
+        "components": "Chem"
+      }
+    },
+    "deposition": {
+      "select": {
+        "components": "Dep"
+      }
+    },
+    "scavenging": {
+      "select": {
+        "components": [
+          "Dep",
+          "Met"
+        ],
+        "variables": [
+          "Chem.O3"
+        ]
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "chemistry",
+          "deposition",
+          "scavenging"
+        ],
+        "alg": "Rodas4"
+      }
+    ]
+  }
+}

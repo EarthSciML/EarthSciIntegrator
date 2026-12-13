@@ -4,6 +4,9 @@
 //! compares a case with the one that differs only in `dt_scope`.
 //! `cross_language` runs in CI on both implementations' result files.
 
+// These models read data, which needs EarthSciIO (the `esio` feature).
+#![cfg(feature = "esio")]
+
 use earthsci_integrator::conformance::Outcome;
 use earthsci_integrator::conformance_m2::{write_result, Case, Check, RunResult};
 use earthsci_integrator::conformance_m3::{
@@ -15,25 +18,54 @@ use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn cases() -> Vec<Value> {
-    let v: Value = serde_json::from_str(
-        &std::fs::read_to_string(repo().join("tests/conformance/m3/cases.json")).unwrap(),
-    )
-    .unwrap();
-    v["cases"].as_array().unwrap().clone()
+fn cases() -> &'static [Value] {
+    static CASES: OnceLock<Vec<Value>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(repo().join("tests/conformance/m3/cases.json")).unwrap(),
+        )
+        .unwrap();
+        v["cases"].as_array().unwrap().clone()
+    })
 }
 
 fn case_json(id: &str) -> Value {
     cases()
-        .into_iter()
+        .iter()
         .find(|c| c["id"] == id)
         .unwrap_or_else(|| panic!("no M3 case {id}"))
+        .clone()
+}
+
+/// Plain result used by the case, scope and lane comparisons. Serialize only
+/// the first build of each case so parallel tests never rewrite its plan.
+fn baseline(c: &Value) -> &'static RunResult {
+    static BASELINES: OnceLock<HashMap<String, OnceLock<RunResult>>> = OnceLock::new();
+    let baselines = BASELINES.get_or_init(|| {
+        cases()
+            .iter()
+            .map(|case| (case["id"].as_str().unwrap().to_owned(), OnceLock::new()))
+            .collect()
+    });
+    baselines[c["id"].as_str().unwrap()].get_or_init(|| run(c, Variant::default(), "base"))
+}
+
+fn lane_result(c: &Value, variant: Variant, tag: &str) -> Cow<'static, RunResult> {
+    let config = &c["run_config"];
+    if variant.threads.unwrap_or(1) == 1 && variant.run_config(config) == *config {
+        Cow::Borrowed(baseline(c))
+    } else {
+        Cow::Owned(run(c, variant, tag))
+    }
 }
 
 /// Plans case `c` with variant `v`'s partition into the target's directory
@@ -95,6 +127,7 @@ fn plan_case(c: &Value, v: Variant, tag: &str) -> (PathBuf, DataOptions) {
     let tspan = &c["tspan"];
     let options = Options {
         time: Some(json!({"start": tspan[0], "end": tspan[1]})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
@@ -132,23 +165,23 @@ fn run_spec(c: &Value, v: Variant, tag: &str) -> RunSpec<f64> {
 fn check_case(id: &str) {
     let c = case_json(id);
     let case: Case = serde_json::from_value(c.clone()).unwrap();
-    let base = run(&c, Variant::default(), "base");
+    let base = baseline(&c);
     // Result files for `cross_language`, beside M2's.
     let result_dir = std::env::var_os("ESI_RESULT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("results-m3"));
     let paths = earthsci_integrator::conformance::default_paths(&repo(), result_dir);
-    write_result(&base, &paths).unwrap();
+    write_result(base, &paths).unwrap();
     let mut notes = Vec::new();
     for check in &case.checks {
         match check {
             Check::Invariance { variants } => {
-                let runs: Vec<(Variant, RunResult)> = variants
+                let runs: Vec<_> = variants
                     .iter()
                     .enumerate()
                     .map(|(k, v)| {
                         let v = Variant::from_json(v);
-                        (v, run(&c, v, &format!("v{k}")))
+                        (v, lane_result(&c, v, &format!("v{k}")))
                     })
                     .collect();
                 for (v, r) in &runs[1..] {
@@ -159,8 +192,8 @@ fn check_case(id: &str) {
                 notes.push(format!("invariance over {} variants", runs.len()));
             }
             Check::ScopeAgreement { against, rtol } => {
-                let other = run(&case_json(against), Variant::default(), "base");
-                match scope_agreement(&base, &other, *rtol) {
+                let other = baseline(&case_json(against));
+                match scope_agreement(base, other, *rtol) {
                     Outcome::Pass(m) => notes.push(format!("scope_agreement with {against}: {m}")),
                     o => panic!("{id}: scope_agreement with {against}: {o:?}"),
                 }
@@ -225,7 +258,7 @@ fn lanes_equal_the_whole_domain_program() {
         ),
     ] {
         let c = case_json(id);
-        let lanes = run_as(&c, v, "lanes", false);
+        let lanes = lane_result(&c, v, "lanes");
         let whole = run_as(&c, v, "whole", true);
         if let Err(e) = bitwise_same(&lanes, &whole) {
             panic!("{id}: lane programs differ from the whole-domain program: {e}");
@@ -510,6 +543,7 @@ fn invoke_root(
         record_stages: false,
         tight_newton: false,
         macro_step: 0,
+        reuse_factor: None,
     };
     leaf.invoke(&mut u, &mut persist, &call)
 }
@@ -570,6 +604,65 @@ fn a_failed_unit_leaves_the_merge_aligned_and_thread_independent() {
             }
         }
         spec.set_test_error(None);
+    }
+}
+
+/// A fixed-step scoped leaf that goes Unstable names the model's state:
+/// a unit's leaf indices are local, its model DOFs those its unit holds.
+/// `Mix.a` and `Mix.u` over 6 cells (`Mix.u` at model DOFs 6..12), and
+/// Forward Euler at dt 1 overflows `Mix.u` at cell 5 (rate 1000).
+#[test]
+fn a_scoped_fixed_step_leaf_names_the_model_state_on_unstable() {
+    let idx = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let decay = |rate: Value, v: &str| {
+        json!({"lhs": {"op": "D", "args": [v], "wrt": "t"},
+               "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                  "ranges": {"i": {"from": "cell"}},
+                  "expr": {"op": "*", "args": [-1, rate, idx(v)]}}})
+    };
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "unstable_cell"},
+        "index_sets": {"cell": {"kind": "interval", "size": 6}},
+        "models": {"Mix": {
+            "variables": {
+                "a": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "u": {"type": "unknown", "shape": ["cell"], "default": 1.5},
+                "r": {"type": "parameter", "shape": ["cell"],
+                      "default": [0.01, 0.02, 0.03, 0.04, 1000.0, 0.05]}
+            },
+            "equations": [decay(json!(0.1), "a"), decay(idx("r"), "u")]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 200}}
+    });
+    for scope in ["cell", "shard"] {
+        let c = written_case(
+            &format!("m3.unstable_{scope}"),
+            &model,
+            json!({
+                "operators": {"decay": {"select": {"components": "Mix"}}},
+                "schedule": {
+                    "leaf": "decay",
+                    "alg": "ForwardEuler",
+                    "dt": 1,
+                    "control": {"dt_scope": scope},
+                    "partition": {"shards": 2}
+                },
+                "step": {"dt": 200, "hit": ["output"]},
+                "output": {"saveat": 200}
+            }),
+            [0.0, 200.0],
+            &[200.0],
+        );
+        let spec = run_spec(&c, lanes_threads(1, 1), &format!("unstable_{scope}"));
+        let out = invoke_root(&spec).expect("an invocation with a failed unit returns");
+        assert_eq!(out.retcode, earthsci_integrator::tape::Retcode::Unstable);
+        let failure = out.failure.unwrap_or_default();
+        assert!(
+            failure.contains("first non-finite state Mix.u[5] = ")
+                && failure.contains("(model DOF 10;"),
+            "{scope}: {failure}"
+        );
     }
 }
 

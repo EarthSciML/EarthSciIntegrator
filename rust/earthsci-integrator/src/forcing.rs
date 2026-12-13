@@ -19,10 +19,11 @@
 //! step that ends on a boundary does not lend its last stage to the next
 //! (the leaf's `no_reuse`).
 
+#[cfg(feature = "esio")]
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
-use earthsci_ast::{forcing_from_sample, ForcingSlot};
-use earthsci_integrator_planner::numeric::Forcing;
+use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
+use earthsci_integrator_planner::numeric::{Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,363 @@ thread_local! {
     /// The step of the leaf call the calling thread is making, for the
     /// duration of that call only ([`StepScope`]); `None` outside one.
     static STEP: Cell<Option<StepSpan>> = const { Cell::new(None) };
+    static HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The held inputs an enclosing `split_explicit` node evaluated at the
+    /// current RK stage's predictor (D176), for the duration of the stage's
+    /// substeps only ([`StageHoldScope`]); `None` outside one.
+    static STAGE_HOLDS: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The carried inputs an enclosing `split_explicit` node's step has
+    /// kept from its last substep (D177), for the duration of the step
+    /// ([`CarryScope`]); `None` outside one.
+    static CARRIED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The sums of the averaged inputs an enclosing `split_explicit` node's
+    /// stage has accumulated over its substeps so far (D178), for the
+    /// duration of the stage ([`AverageScope`]); `None` outside one.
+    static AVERAGED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The step-start inputs an enclosing `split_explicit` node's scalar
+    /// operators took at the step's start state (D181), for the duration of
+    /// the step ([`StartScope`]); `None` outside one.
+    static STARTED: RefCell<Option<StepHolds>> = const { RefCell::new(None) };
+    /// The trial-held inputs of the step-doubling trial the calling thread
+    /// is running (D209), for the duration of the trial only
+    /// ([`TrialHoldScope`]); `None` outside one.
+    static TRIAL: RefCell<Option<TrialHolds>> = const { RefCell::new(None) };
+}
+
+/// One step-doubling trial's held inputs (spec/methods.md §18.3, D209): the
+/// observeds the subcycle's `tolerance.hold` names and, per held operator,
+/// the values it first took in the trial.
+struct TrialHolds {
+    masks: Arc<HoldMasks>,
+    /// The located regimes' values at the trial's start (D212), in
+    /// `tolerance.locate` order (empty without any): held in place of a
+    /// leaf's own first sample.
+    preset: Arc<[Vec<f64>]>,
+    values: HashMap<usize, HeldValues>,
+}
+
+/// Which of each held operator's held inputs a subcycle's `tolerance.hold`
+/// names, by the operator's held-state id: worked out at its first trial
+/// and kept for the subcycle's life, so a trial compares no names.
+pub(crate) struct HoldMasks {
+    names: Arc<[String]>,
+    /// The located regimes (`tolerance.locate`, D212), when there are some.
+    located: Option<Arc<[String]>>,
+    by_id: std::sync::RwLock<HashMap<usize, HoldMask>>,
+}
+
+impl std::fmt::Debug for HoldMasks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldMasks")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per held input whether the hold names it and which located regime it
+/// is, and whether the hold names any or all of them.
+#[derive(Clone)]
+struct HoldMask {
+    held: Arc<[bool]>,
+    located: Arc<[Option<usize>]>,
+    any: bool,
+    all: bool,
+}
+
+impl HoldMasks {
+    pub(crate) fn new(names: Arc<[String]>, located: Option<Arc<[String]>>) -> HoldMasks {
+        HoldMasks {
+            names,
+            located,
+            by_id: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn of(&self, id: usize, inputs: &[String]) -> HoldMask {
+        if let Some(m) = self.by_id.read().expect("hold masks").get(&id) {
+            return m.clone();
+        }
+        let held: Arc<[bool]> = inputs.iter().map(|n| self.names.contains(n)).collect();
+        let located: Arc<[Option<usize>]> = inputs
+            .iter()
+            .map(|n| self.located.as_ref()?.iter().position(|l| l == n))
+            .collect();
+        let m = HoldMask {
+            any: held.contains(&true),
+            all: held.iter().all(|&h| h),
+            held,
+            located,
+        };
+        self.by_id
+            .write()
+            .expect("hold masks")
+            .insert(id, m.clone());
+        m
+    }
+}
+
+/// Marks the calling thread as running one step-doubling trial of a
+/// subcycle with `tolerance.hold` (spec/methods.md §18.3, D209) until it is
+/// dropped: the first time a held operator takes its held inputs in the
+/// trial, those the hold names are kept, and every later time in the trial
+/// (the steps of the half substeps) takes the kept ones instead.
+pub(crate) struct TrialHoldScope {
+    prev: Option<TrialHolds>,
+}
+
+impl TrialHoldScope {
+    /// Enters the scope holding the names of `masks`, the entries of
+    /// `preset` (spec/methods.md §18.6, D212) held at the values given there
+    /// instead of their first samples.
+    pub(crate) fn enter_with(masks: Arc<HoldMasks>, preset: Arc<[Vec<f64>]>) -> TrialHoldScope {
+        TrialHoldScope {
+            prev: TRIAL.with(|c| {
+                c.replace(Some(TrialHolds {
+                    masks,
+                    preset,
+                    values: HashMap::new(),
+                }))
+            }),
+        }
+    }
+
+    /// The held inputs `names` of the held operator `id`, `sample` evaluating
+    /// them at the current state: outside a trial, or when the hold names
+    /// none of them, `sample()`. Inside one, the held entries take the values
+    /// of the operator's first evaluation in the trial; `sample` is not
+    /// called when every entry is held and kept.
+    pub(crate) fn take(
+        id: usize,
+        names: &[String],
+        sample: impl FnOnce() -> Result<Vec<Vec<f64>>, String>,
+    ) -> Result<HeldValues, String> {
+        let pinned = TRIAL.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|tr| (tr.masks.of(id, names), tr.values.get(&id).cloned()))
+        });
+        let Some((mask, kept)) = pinned.filter(|(mask, _)| mask.any) else {
+            return sample().map(HeldValues::from);
+        };
+        match kept {
+            Some(kept) if mask.all => Ok(kept),
+            Some(kept) => {
+                let mut v = sample()?;
+                for ((x, k), &m) in v.iter_mut().zip(kept.iter()).zip(mask.held.iter()) {
+                    if m {
+                        x.clone_from(k);
+                    }
+                }
+                Ok(v.into())
+            }
+            None => {
+                let mut v = sample()?;
+                // D212: the located regimes take the subcycle's values.
+                let preset = TRIAL.with(|c| c.borrow().as_ref().map(|tr| tr.preset.clone()));
+                if let Some(preset) = preset.filter(|p| !p.is_empty()) {
+                    for ((x, n), at) in v.iter_mut().zip(names).zip(mask.located.iter()) {
+                        if let Some(p) = at.map(|k| &preset[k]) {
+                            if p.len() != x.len() {
+                                return Err(format!(
+                                    "the located regime {n} has {} values in the switching document and {} as a held input",
+                                    p.len(),
+                                    x.len()
+                                ));
+                            }
+                            x.clone_from(p);
+                        }
+                    }
+                }
+                let v = HeldValues::from(v);
+                TRIAL.with(|c| {
+                    if let Some(tr) = c.borrow_mut().as_mut() {
+                        tr.values.insert(id, v.clone());
+                    }
+                });
+                Ok(v)
+            }
+        }
+    }
+}
+
+impl Drop for TrialHoldScope {
+    fn drop(&mut self) {
+        TRIAL.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Marks the calling thread as running a `split_explicit` step whose scalar
+/// operators take some inputs at the step's start state (D181), until it is
+/// dropped: the operators keep those values here when the step starts and
+/// read them in every stage.
+pub(crate) struct StartScope {
+    prev: Option<StepHolds>,
+}
+
+impl StartScope {
+    pub(crate) fn enter() -> StartScope {
+        StartScope {
+            prev: STARTED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The step's step-start values, if the thread is inside a step.
+    pub(crate) fn current() -> Option<StepHolds> {
+        STARTED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for StartScope {
+    fn drop(&mut self) {
+        STARTED.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Marks the calling thread as running the substeps of a `split_explicit`
+/// stage whose scalar operators average some of their inputs (D178), until
+/// it is dropped: the scalar operators add their averaged inputs' values at
+/// the end of each substep here, and the node divides the sums by the
+/// stage's substep count once the substeps are done.
+pub(crate) struct AverageScope {
+    prev: Option<StepHolds>,
+}
+
+impl AverageScope {
+    pub(crate) fn enter() -> AverageScope {
+        AverageScope {
+            prev: AVERAGED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The stage's sums so far, if the thread is inside a stage.
+    pub(crate) fn current() -> Option<StepHolds> {
+        AVERAGED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for AverageScope {
+    fn drop(&mut self) {
+        AVERAGED.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Marks the calling thread as running a `split_explicit` step (D177)
+/// until it is dropped: the fast operators keep their carried inputs here
+/// at the end of each substep, across the step's stages, and read them at
+/// the start of the next.
+pub(crate) struct CarryScope {
+    prev: Option<StepHolds>,
+}
+
+impl CarryScope {
+    pub(crate) fn enter() -> CarryScope {
+        CarryScope {
+            prev: CARRIED.with(|c| c.replace(Some(StepHolds::default()))),
+        }
+    }
+
+    /// The step's carried values, if the thread is inside a step.
+    pub(crate) fn current() -> Option<StepHolds> {
+        CARRIED.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for CarryScope {
+    fn drop(&mut self) {
+        CARRIED.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Marks the calling thread as running the substeps of a `split_explicit`
+/// stage (spec/methods.md §17.3, D176) until it is dropped: every leaf
+/// bound meanwhile reads its operators' held inputs from `holds`, which the
+/// node evaluated once at the stage's predictor, and does not evaluate
+/// them again at the start of its own steps.
+pub(crate) struct StageHoldScope {
+    prev: Option<StepHolds>,
+}
+
+impl StageHoldScope {
+    pub(crate) fn enter(holds: StepHolds) -> StageHoldScope {
+        StageHoldScope {
+            prev: STAGE_HOLDS.with(|c| c.replace(Some(holds))),
+        }
+    }
+
+    /// The current stage's held inputs, if the thread is inside a stage.
+    pub(crate) fn current() -> Option<StepHolds> {
+        STAGE_HOLDS.with(|c| c.borrow().clone())
+    }
+}
+
+impl Drop for StageHoldScope {
+    fn drop(&mut self) {
+        STAGE_HOLDS.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+pub(crate) type HeldValues = Rc<[Vec<f64>]>;
+
+/// One bound leaf invocation's held inputs, keyed by its held operators;
+/// and, inside a `split_explicit` stage, each lagged operator's lagged
+/// values at the start of the last substep (D177).
+#[derive(Clone, Default)]
+pub(crate) struct StepHolds(Rc<RefCell<HeldBuffers>>);
+
+#[derive(Default)]
+struct HeldBuffers {
+    values: HashMap<usize, HeldValues>,
+    last: HashMap<usize, HeldValues>,
+    /// Per held operator, the base forcing epoch and its set with sampled
+    /// inputs. A native program's base set has a process-unique epoch.
+    sets: HashMap<usize, (u64, ForcingSet)>,
+}
+
+impl StepHolds {
+    pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
+        self.0.borrow().values.get(&id).cloned()
+    }
+
+    /// The lagged values sampled at the start of the last substep (D177).
+    pub(crate) fn last(&self, id: usize) -> Option<HeldValues> {
+        self.0.borrow().last.get(&id).cloned()
+    }
+
+    pub(crate) fn set_last(&self, id: usize, values: HeldValues) {
+        self.0.borrow_mut().last.insert(id, values);
+    }
+
+    /// The native forcing set carrying these held values over this base
+    /// forcing epoch. A fresh sample invalidates the set even at equal time.
+    pub(crate) fn forcing_set(
+        &self,
+        id: usize,
+        epoch: u64,
+        fill: impl FnOnce() -> Result<ForcingSet, String>,
+    ) -> Result<ForcingSet, String> {
+        let mut held = self.0.borrow_mut();
+        if let Some((e, fs)) = held.sets.get(&id) {
+            if *e == epoch {
+                return Ok(fs.clone());
+            }
+        }
+        let fs = fill()?;
+        held.sets.insert(id, (epoch, fs.clone()));
+        Ok(fs)
+    }
+
+    pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {
+        let mut held = self.0.borrow_mut();
+        held.sets.remove(&id);
+        match values {
+            Some(v) => {
+                held.values.insert(id, v);
+            }
+            None => {
+                held.values.remove(&id);
+            }
+        }
+    }
 }
 
 /// Marks the calling thread as making a leaf's call inside the step `span`
@@ -52,19 +410,26 @@ thread_local! {
 /// which take only `t`, find the step it belongs to.
 pub(crate) struct StepScope {
     prev: Option<StepSpan>,
+    prev_holds: Option<StepHolds>,
 }
 
 impl StepScope {
-    pub(crate) fn enter(span: Option<StepSpan>) -> StepScope {
+    pub(crate) fn enter(span: Option<StepSpan>, holds: Option<&StepHolds>) -> StepScope {
         StepScope {
             prev: STEP.with(|c| c.replace(span)),
+            prev_holds: HOLDS.with(|c| c.replace(holds.cloned())),
         }
+    }
+
+    pub(crate) fn holds() -> Option<StepHolds> {
+        HOLDS.with(|c| c.borrow().clone())
     }
 }
 
 impl Drop for StepScope {
     fn drop(&mut self) {
         STEP.with(|c| c.set(self.prev));
+        HOLDS.with(|c| c.replace(self.prev_holds.take()));
     }
 }
 
@@ -83,6 +448,15 @@ pub struct DataOptions {
     /// Source name to replacement URL template (EarthSciAST's
     /// `url_overrides`).
     pub url_overrides: HashMap<String, String>,
+    /// The EarthSciAST compiler that builds each operator's right-hand side
+    /// (spec/operator-interface.md §8.1); `None` is `native`. Under `xla`
+    /// every document is still built and checked as a `native` problem, and
+    /// its whole-domain program is then lowered to XLA
+    /// (`earthsci_ast::rhs_program_compiled`). Like the rest of these
+    /// options it is in neither the run config nor the plan: it changes how
+    /// the right-hand sides are evaluated, not what they are (results agree
+    /// with `native` to the XLA emitter's tolerance, not bit for bit).
+    pub compiler: Option<earthsci_ast::Compiler>,
 }
 
 /// One data-fed parameter of the plan's `forcing` (spec/plan.md §3).
@@ -137,6 +511,17 @@ pub struct ForcingTimeline {
     /// `k - 1`'s for one with one record, the limit from the left of its
     /// piecewise-constant values. Entry 0 is epoch 0's.
     at_boundary: Vec<Forcing>,
+    /// The run's array parameters: the programs of the plan's documents,
+    /// whose run-time slots take values set between runs (D218).
+    inputs: Arc<ArrayInputsRegistry>,
+}
+
+/// The programs of a plan's documents, and the array parameters a solve
+/// reads at load (a bound or scale), which therefore cannot be set.
+#[derive(Debug, Default)]
+struct ArrayInputsRegistry {
+    programs: std::sync::Mutex<Vec<std::sync::Weak<Program>>>,
+    fixed: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl ForcingTimeline {
@@ -146,7 +531,58 @@ impl ForcingTimeline {
             boundaries: vec![t0],
             epochs: vec![Forcing::empty()],
             at_boundary: vec![Forcing::empty()],
+            inputs: Arc::default(),
         }
+    }
+
+    /// Takes `prog`, a program of one of the plan's documents, among those
+    /// [`set_array_parameter`](Self::set_array_parameter) sets.
+    pub(crate) fn register(&self, prog: &Arc<Program>) {
+        self.inputs
+            .programs
+            .lock()
+            .expect("array inputs")
+            .push(Arc::downgrade(prog));
+    }
+
+    /// Marks the array parameter `name` as read when the plan was loaded,
+    /// for the reason `why`: it cannot be set.
+    pub(crate) fn fix(&self, name: &str, why: String) {
+        self.inputs
+            .fixed
+            .lock()
+            .expect("array inputs")
+            .entry(name.to_string())
+            .or_insert(why);
+    }
+
+    /// Sets the values of the array parameter `name`, column-major, for
+    /// every later evaluation of the plan's documents, in place of its
+    /// `default` (D218): the run-time option to run a loaded plan again
+    /// with other array parameters, as [`crate::schedule::RunSpec::forward`]
+    /// takes other scalar parameters and initial states. The documents read
+    /// array parameters from run-time slots only when the plan binds one by
+    /// `uses_increment` or the plan was loaded with
+    /// [`crate::planned::load_plan_with_array_inputs`]. Returns the number
+    /// of the documents' programs that read it; setting one that a solve
+    /// read when the plan was loaded (a bound or a scale) is an error, as is
+    /// a value of the wrong length.
+    pub fn set_array_parameter(&self, name: &str, values: &[f64]) -> Result<usize, String> {
+        if let Some(why) = self.inputs.fixed.lock().expect("array inputs").get(name) {
+            return Err(format!(
+                "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
+            ));
+        }
+        let values: Arc<[f64]> = Arc::from(values);
+        let mut programs = self.inputs.programs.lock().expect("array inputs");
+        programs.retain(|p| p.strong_count() > 0);
+        let mut n = 0;
+        for p in programs.iter().filter_map(std::sync::Weak::upgrade) {
+            if p.set_array_parameter(name, &values)? {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
@@ -223,6 +659,7 @@ impl ForcingTimeline {
             boundaries,
             epochs,
             at_boundary,
+            inputs: Arc::default(),
         }
     }
 
@@ -258,6 +695,12 @@ impl ModelData {
     pub fn load(path: &Path) -> Result<ModelData, String> {
         let file = earthsci_ast::load_path(path)
             .map_err(|e| format!("EarthSciAST load of {}: {e}", path.display()))?;
+        let file = match earthsci_integrator_planner::model::resolve_parameter_chains(&file)
+            .map_err(|e| e.to_string())?
+        {
+            std::borrow::Cow::Borrowed(_) => file,
+            std::borrow::Cow::Owned(normalized) => normalized,
+        };
         let doc = serde_json::to_value(&file)
             .map_err(|e| format!("serializing the loaded model: {e}"))?;
         let origin = earthsci_ast::time_origin(&file)
@@ -336,6 +779,28 @@ impl ModelData {
         if names.is_empty() {
             return Ok(HashMap::new());
         }
+        #[cfg(not(feature = "esio"))]
+        {
+            let _ = (tspan, opts);
+            let (name, f) = names.iter().next().expect("not empty");
+            Err(format!(
+                "the data-fed parameter {name} reads the data source {}, and this build of \
+                 earthsci-integrator cannot read data: build it with the `esio` feature",
+                f.source
+            ))
+        }
+        #[cfg(feature = "esio")]
+        self.providers_esio(names, tspan, opts)
+    }
+
+    /// [`providers`](Self::providers), through EarthSciIO.
+    #[cfg(feature = "esio")]
+    fn providers_esio(
+        &self,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<HashMap<String, Box<dyn DataProvider>>, String> {
         let sources: BTreeSet<String> = names.values().map(|f| f.source.clone()).collect();
         let cache = opts.cache_dir.clone().unwrap_or_else(earthsciio::data_dir);
         let built = providers_from_document_with(
@@ -425,6 +890,34 @@ impl ModelData {
         Ok(ForcingTimeline::with_boundaries(boundaries, epochs, &two))
     }
 
+    /// The options EarthSciAST builds the model's and the derived documents'
+    /// Problems with: the native compiler and the providers of `names`. On
+    /// wasm32 EarthSciAST takes no providers, so there any provider is
+    /// refused.
+    fn problem_options(
+        &self,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<earthsci_ast::ProblemOptions, String> {
+        let providers = self.providers(names, tspan, opts)?;
+        // EarthSciAST takes no providers on wasm32: a model built without
+        // the data it reads would run wrong, so it is refused.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = providers.keys().min() {
+            return Err(format!(
+                "the data-fed parameter {name} needs a data provider, which EarthSciAST does not have on wasm32 (D149)"
+            ));
+        }
+        Ok(earthsci_ast::ProblemOptions {
+            base_path: self.path.parent().map(Path::to_path_buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            providers,
+            compiler: Some(earthsci_ast::Compiler::Native),
+            ..Default::default()
+        })
+    }
+
     /// EarthSciAST's Problem of the model over `tspan` with the providers of
     /// `names` (§8.4.2 item 3, §8.4.5), as EarthSciAST's own solve of the
     /// model builds it.
@@ -437,14 +930,29 @@ impl ModelData {
         earthsci_ast::esm_problem(
             earthsci_ast::ProblemInput::File(&self.file),
             tspan,
-            earthsci_ast::ProblemOptions {
-                base_path: self.path.parent().map(Path::to_path_buf),
-                providers: self.providers(names, tspan, opts)?,
-                compiler: Some(earthsci_ast::Compiler::Native),
-                ..Default::default()
-            },
+            self.problem_options(names, tspan, opts)?,
         )
         .map_err(|e| format!("EarthSciAST esm_problem of the model: {e}"))
+    }
+
+    /// EarthSciAST's problem of a derived document of the plan (`doc`, at
+    /// `path`) with the model's providers: the initial state with data
+    /// (§8.4.5). Every derived document holds the model's `ic` equations
+    /// (spec/plan.md §6.1.2) and builds, where the model may not (an
+    /// implicit equation a native compile refuses, D140).
+    pub fn derived_problem(
+        &self,
+        path: &Path,
+        names: &BTreeMap<String, PlanForcing>,
+        tspan: (f64, f64),
+        opts: &DataOptions,
+    ) -> Result<earthsci_ast::EsmProblem, String> {
+        earthsci_ast::esm_problem(
+            earthsci_ast::ProblemInput::Path(path),
+            tspan,
+            self.problem_options(names, tspan, opts)?,
+        )
+        .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
     }
 
     /// Whether an `ic` equation of the model reads one of `names`, directly
@@ -509,7 +1017,7 @@ mod tests {
         assert_eq!(sel(span(5.0, 4.0), 9.0), (0.0, 0.0));
         assert_eq!(sel(span(10.0, 10.0), 20.0), (2.0, -1.0));
         {
-            let _s = StepScope::enter(span(10.0, 2.0));
+            let _s = StepScope::enter(span(10.0, 2.0), None);
             assert_eq!(at(10.0), (1.0, -1.0));
         }
         assert_eq!(at(10.0), (1.0, -1.0));

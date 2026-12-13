@@ -7,9 +7,13 @@ use crate::derived::JACOBIAN_MODEL;
 use crate::error::{codes, refuse, PlanError, Result};
 use crate::operator_refs::OperatorRefs;
 use crate::runconfig::RunConfig;
-use earthsci_ast::{EsmFile, Expr, FlattenedSystem};
+use earthsci_ast::{
+    CouplingEntry, EsmFile, Expr, ExpressionNode, FlattenedSystem, HasSubsystems,
+    ParameterUpdateSpec, VariableMapTransform, VariableType,
+};
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -37,6 +41,12 @@ pub struct ModelInfo {
     /// non-empty one. Pass 2's locality reads it, an argument band's column
     /// being a parameter or observed (spec/plan.md §5.2.2, D105).
     pub array_shapes: BTreeMap<String, Vec<String>>,
+    /// The index sets of each observed declared without a shape whose
+    /// definition spans named index sets (esm-spec §4.3.4, "An undeclared
+    /// result takes the union"), as EarthSciASTDiff's band context infers
+    /// them: a 0-D component's coefficients lifted over a column by its
+    /// couplings. §5.1.1's cell form reads them (D163).
+    pub undeclared_axes: BTreeMap<String, Vec<String>>,
     /// Observed definitions: observed name → its right-hand side.
     pub observed_defs: BTreeMap<String, Expr>,
     /// The merged operator registry the flattened model's references
@@ -61,6 +71,14 @@ pub struct ModelInfo {
     /// equation reads, directly or through observeds. They are among
     /// `states`.
     pub solved: BTreeSet<String>,
+    /// The run config's `inline` components (spec/run-config.md §3.5,
+    /// D144), in written order; empty when it has none.
+    pub inline: Vec<String>,
+    /// The held observeds of the operator this view is built for
+    /// (spec/plan.md §5.4.1, D165): each is a state with the zero
+    /// right-hand side in that operator's documents, and its definition is
+    /// not followed. Empty for the model itself ([`ModelInfo::with_held`]).
+    pub held: BTreeSet<String>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -170,6 +188,21 @@ impl ModelInfo {
         }
     }
 
+    /// The model as an operator with the held observeds `held` sees it
+    /// (spec/plan.md §5.4.1, D165): their definitions are dropped, so no
+    /// closure over observeds follows them, and the derived documents
+    /// built from it declare each as a state with the zero right-hand side
+    /// in place of its definition. Its states, shapes and DOFs are the
+    /// model's: a held observed is not a state of the plan.
+    pub fn with_held(&self, held: &BTreeSet<String>) -> ModelInfo {
+        let mut out = self.clone();
+        for o in held {
+            out.observed_defs.remove(o);
+        }
+        out.held = held.clone();
+        out
+    }
+
     /// Whether `name` is a state of the flattened model.
     pub fn is_state(&self, name: &str) -> bool {
         self.shapes.contains_key(name)
@@ -207,6 +240,43 @@ impl ModelInfo {
         let mut out = BTreeSet::new();
         let v = serde_json::to_value(e).unwrap_or(Value::Null);
         collect_strings(&v, &mut |s| {
+            if self.is_name(s) {
+                out.insert(s.to_string());
+            }
+        });
+        out
+    }
+
+    /// The names `e` references outside the condition of every `ifelse`:
+    /// those whose values can move `e` continuously. A name read only in a
+    /// condition gives `e` a piecewise-constant dependence, a switching
+    /// surface (spec/methods.md §16), whose derivative is zero on each side.
+    pub fn names_outside_conditions(&self, e: &Expr) -> BTreeSet<String> {
+        // `operator_refs::for_each_read_string`, leaving out every
+        // `ifelse`'s first argument.
+        fn walk(v: &Value, f: &mut impl FnMut(&str)) {
+            match v {
+                Value::String(s) => f(s),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
+                Value::Object(m) => {
+                    let reference = crate::operator_refs::is_reference(m);
+                    let ifelse = m.get("op").and_then(Value::as_str) == Some("ifelse");
+                    for (k, x) in m {
+                        if reference && k == "name" {
+                            continue;
+                        }
+                        match (ifelse && k == "args", x) {
+                            (true, Value::Array(a)) => a.iter().skip(1).for_each(|y| walk(y, f)),
+                            _ => walk(x, f),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = BTreeSet::new();
+        let v = serde_json::to_value(e).unwrap_or(Value::Null);
+        walk(&v, &mut |s| {
             if self.is_name(s) {
                 out.insert(s.to_string());
             }
@@ -392,7 +462,298 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
     let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
     let bytes = std::fs::read(&path)
         .map_err(|e| load_failed(format!("cannot read {}: {e}", path.display())))?;
-    let file = earthsci_ast::load_path(&path).map_err(|e| {
+    read_loaded(rc, path, bytes, None)
+}
+
+/// [`read`] of the model's `bytes` already in hand, loaded from memory. A
+/// model that refers to other files is refused: there are none to read
+/// (D149). References to EarthSciAST's bundled standard library (`esm:`)
+/// need no file, so they are kept.
+pub fn read_bytes(rc: &RunConfig, bytes: Vec<u8>) -> Result<ModelInfo> {
+    if rc.model().starts_with("toy:") {
+        return read(rc);
+    }
+    let path = rc.dir().join(rc.model());
+    let text = String::from_utf8(bytes.clone()).map_err(|e| {
+        refuse(
+            codes::MODEL_LOAD_FAILED,
+            "/model",
+            format!("the model is not UTF-8: {e}"),
+        )
+    })?;
+    read_loaded(rc, path, bytes, Some(text))
+}
+
+/// The first reference to another file in the document `doc`, if any: a
+/// `ref` (a subsystem, a template import or a coupling import) that does
+/// not name EarthSciAST's bundled standard library (`esm:`). A document
+/// held in memory has no directory to read such a file from (D149).
+pub fn file_reference(doc: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match doc {
+        Value::Object(m) => {
+            if let Some(Value::String(r)) = m.get("ref") {
+                if !r.starts_with("esm:") {
+                    return Some(r.clone());
+                }
+            }
+            m.values().find_map(file_reference)
+        }
+        Value::Array(a) => a.iter().find_map(file_reference),
+        _ => None,
+    }
+}
+
+struct ParameterDeclaration<'a> {
+    shape: Option<&'a [String]>,
+    update: Option<&'a ParameterUpdateSpec>,
+}
+
+fn declared_parameter<'a>(file: &'a EsmFile, name: &str) -> Option<ParameterDeclaration<'a>> {
+    let path: Vec<_> = name.split('.').collect();
+    let (variable, components) = path.split_last()?;
+    let (root, subsystems) = components.split_first()?;
+    if let Some(model) = file.models.as_ref().and_then(|m| m.get(*root)) {
+        let v = model
+            .inline_subsystem_at(subsystems)?
+            .variables
+            .get(*variable)?;
+        return (v.var_type == VariableType::Parameter).then_some(ParameterDeclaration {
+            shape: v.shape.as_deref(),
+            update: v.update.as_ref(),
+        });
+    }
+    let system = file
+        .reaction_systems
+        .as_ref()
+        .and_then(|systems| systems.get(*root))
+        .and_then(|system| system.inline_subsystem_at(subsystems))?;
+    if let Some(p) = system.parameters.get(*variable) {
+        return Some(ParameterDeclaration {
+            shape: p.shape.as_deref(),
+            update: p.update.as_ref(),
+        });
+    }
+    (system.species.get(*variable)?.constant == Some(true)).then_some(ParameterDeclaration {
+        shape: None,
+        update: None,
+    })
+}
+
+fn conflicts_with_data_shape(file: &EsmFile, source: &str, target: &str) -> bool {
+    let (Some(source), Some(target)) = (
+        declared_parameter(file, source),
+        declared_parameter(file, target),
+    ) else {
+        return false;
+    };
+    source
+        .shape
+        .zip(target.shape)
+        .is_some_and(|(source, target)| !target.is_empty() && source != target)
+        && source.update.is_some_and(|update| {
+            update.rules().iter().any(|rule| {
+                rule.data_source().is_some() && rule.value().is_some_and(|v| v.from.is_some())
+            })
+        })
+}
+
+fn parameter_map(entry: &CouplingEntry) -> Option<(&str, &str, Option<&str>)> {
+    match entry {
+        CouplingEntry::VariableMap {
+            from,
+            to,
+            transform: VariableMapTransform::Named(kind),
+            factor: None,
+            lifting,
+            ..
+        } if kind == "param_to_var" => Some((from, to, lifting.as_deref())),
+        _ => None,
+    }
+}
+
+/// Normalize chained parameter maps without changing edge positions or
+/// treating an indirect use as a new declaration of a data source's shape.
+pub fn resolve_parameter_chains(file: &EsmFile) -> Result<Cow<'_, EsmFile>> {
+    let Some(authored) = &file.coupling else {
+        return Ok(Cow::Borrowed(file));
+    };
+    let expanded = if authored
+        .iter()
+        .any(|edge| matches!(edge, CouplingEntry::CouplingImport { .. }))
+    {
+        earthsci_ast::expand_coupling_imports(file, &Default::default())
+            .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?
+    } else {
+        None
+    };
+    let entries = expanded.as_ref().unwrap_or(authored);
+    let mut direct = BTreeMap::new();
+    let mut last_named = BTreeMap::new();
+    let mut mixed_targets = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let CouplingEntry::VariableMap {
+            to,
+            transform: VariableMapTransform::Named(kind),
+            ..
+        } = entry
+        {
+            last_named.insert(to.as_str(), index);
+            if kind != "param_to_var" {
+                mixed_targets.insert(to.as_str());
+            }
+        }
+        let Some((from, to, _)) = parameter_map(entry) else {
+            continue;
+        };
+        if declared_parameter(file, to).is_some() {
+            direct.entry(to).or_insert((index, from));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for &target in direct.keys() {
+        let mut path = BTreeSet::new();
+        let mut source = target;
+        while let Some(&(_, from)) = direct.get(source) {
+            if let Some(&known) = resolved.get(source) {
+                source = known;
+                break;
+            }
+            if !path.insert(source) {
+                return Err(refuse(
+                    codes::MODEL_FLATTEN_FAILED,
+                    "/model",
+                    format!("cyclic param_to_var chain through {source} has no surviving source"),
+                ));
+            }
+            source = from;
+        }
+        resolved.extend(path.into_iter().map(|name| (name, source)));
+    }
+    let mut changes = Vec::new();
+    let mut late = BTreeMap::new();
+    let mut keep_data_shape = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some((from, to, lifting)) = parameter_map(entry) else {
+            continue;
+        };
+        if !direct.contains_key(to) {
+            continue;
+        }
+        // A name-only rewrite cannot carry the transformations of a mixed
+        // chain. Leave those couplings to EarthSciAST.
+        if !mixed_targets.is_empty()
+            && std::iter::successors(Some(from), |name| {
+                direct.get(name).map(|&(_, upstream)| upstream)
+            })
+            .any(|name| mixed_targets.contains(name))
+        {
+            continue;
+        }
+        if resolved
+            .get(from)
+            .is_some_and(|source| conflicts_with_data_shape(file, source, to))
+        {
+            // EarthSciAST 0.20 follows the alias before checking the target
+            // shape. A unit-scale named replacement makes the same
+            // substitution without transferring the target's shape.
+            keep_data_shape.push(index);
+            continue;
+        }
+        // A remaining named substitution will replace a reference introduced
+        // here. Follow only the aliases that have already disappeared and
+        // would otherwise survive this pass as dangling references.
+        let mut source = from;
+        while let Some(&(binding, upstream)) = direct.get(source) {
+            if binding >= index || last_named[source] > index {
+                break;
+            }
+            source = upstream;
+        }
+        if source == from {
+            continue;
+        }
+        if lifting.is_some_and(|kind| kind != "pointwise") {
+            // Keep the authored source for the component's lift mask.
+            late.entry(from.to_owned())
+                .or_insert_with(|| resolved[from].to_owned());
+        } else {
+            changes.push((index, source.to_owned()));
+        }
+    }
+    if changes.is_empty() && late.is_empty() && keep_data_shape.is_empty() {
+        return Ok(Cow::Borrowed(file));
+    }
+    let mut entries = expanded.unwrap_or_else(|| authored.clone());
+    for (index, source) in changes {
+        if let CouplingEntry::VariableMap { from, .. } = &mut entries[index] {
+            *from = source;
+        }
+    }
+    for index in keep_data_shape {
+        if let CouplingEntry::VariableMap {
+            transform, factor, ..
+        } = &mut entries[index]
+        {
+            *transform = VariableMapTransform::Named("additive".into());
+            *factor = Some(1.0);
+        }
+    }
+    entries.extend(
+        late.into_iter()
+            .map(|(to, from)| CouplingEntry::VariableMap {
+                from,
+                to,
+                transform: VariableMapTransform::Named("conversion_factor".into()),
+                factor: Some(1.0),
+                lifting: None,
+                description: None,
+            }),
+    );
+    let mut normalized = file.clone();
+    normalized.coupling = Some(entries);
+    Ok(Cow::Owned(normalized))
+}
+
+/// Steps 3–6 once the model's bytes are read: loaded from `path` (`text`
+/// `None`), or from `text`, as EarthSciAST loads the file at `path`.
+fn read_loaded(
+    rc: &RunConfig,
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    text: Option<String>,
+) -> Result<ModelInfo> {
+    let load_failed = |m: String| refuse(codes::MODEL_LOAD_FAILED, "/model", m);
+    let loaded = match &text {
+        None => earthsci_ast::load_path(&path),
+        Some(text) => match earthsci_ast::document_json_text(text, &path) {
+            Err(e) => Err(e),
+            Ok(json) => {
+                // Refused before EarthSciAST loads it, which would read the file
+                // (from the host's filesystem on a native build).
+                if let Some(r) = serde_json::from_str(&json)
+                    .ok()
+                    .as_ref()
+                    .and_then(file_reference)
+                {
+                    return Err(load_failed(format!(
+                    "the model refers to the file {r}, and a model planned from memory cannot refer to other files (D149)"
+                )));
+                }
+                // The base EarthSciAST's `load_path` takes: the model's own
+                // directory. Only bundled references remain, which do not read it.
+                let base = path.parent().map(Path::to_path_buf);
+                earthsci_ast::load_string_with_options(
+                    &json,
+                    &earthsci_ast::LoadOptions {
+                        base_path: base,
+                        ..Default::default()
+                    },
+                )
+            }
+        },
+    };
+    let file = loaded.map_err(|e| {
         // A `solver.time_span` EarthSciAST rejects at load takes its rule-14
         // code (spec/plan.md §7.2).
         serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -416,7 +777,7 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
     // removed op). Operator references are kept, never expanded: they
     // resolve against the merged registry `flatten` carries
     // (operator_refs.rs).
-    let flat = earthsci_ast::flatten(&file)
+    let flat = earthsci_ast::flatten(resolve_parameter_chains(&file)?.as_ref())
         .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
     let operators = OperatorRefs::new(&flat.template_registry);
 
@@ -574,6 +935,7 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         states: states.into_iter().collect(),
         shapes: BTreeMap::new(),
         array_shapes: BTreeMap::new(),
+        undeclared_axes: BTreeMap::new(),
         observed_defs,
         operators,
         domain: None,
@@ -581,9 +943,23 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
         used: BTreeSet::new(),
         residuals: Vec::new(),
         solved: BTreeSet::new(),
+        inline: rc
+            .at("/inline")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        held: BTreeSet::new(),
     };
     // §4: the solved unknowns are states of the plan (D121).
     info.solved = crate::algebraic::solved_unknowns(&info);
+    let mut starts = guess_starts(&info.flat, &info.solved);
+    rewrite_mapped_guesses(&info.file, &info.flat, &mut starts)?;
+    info.flat.field_ics.extend(starts);
     for z in info.solved.clone() {
         if !info.states.contains(&z) {
             info.states.push(z);
@@ -634,9 +1010,31 @@ pub fn read(rc: &RunConfig) -> Result<ModelInfo> {
     }
     arrays.extend(info.shapes.iter().map(|(k, v)| (k.clone(), v.clone())));
     info.array_shapes = arrays;
+    info.undeclared_axes = undeclared_axes(&info.flat)?;
     check_shapes(&info)?;
     info.residuals = crate::algebraic::residuals(&info)?;
     Ok(info)
+}
+
+/// [`ModelInfo::undeclared_axes`]: EarthSciASTDiff's band context over the
+/// flattened model, restricted to observeds declared without a shape.
+fn undeclared_axes(flat: &FlattenedSystem) -> Result<BTreeMap<String, Vec<String>>> {
+    if flat.observed_variables.values().all(|v| v.shape.is_some()) {
+        return Ok(BTreeMap::new());
+    }
+    let sv = crate::astdiff::sysview(flat)
+        .map_err(|e| PlanError::Internal(format!("sysview_flat: {}", e.0)))?;
+    let ctx = earthsci_astdiff::ctx_of(&sv)
+        .map_err(|e| PlanError::Internal(format!("ctx_of: {}", e.0)))?;
+    Ok(ctx
+        .axes
+        .into_iter()
+        .filter(|(n, _)| {
+            flat.observed_variables
+                .get(n)
+                .is_some_and(|v| v.shape.is_none())
+        })
+        .collect())
 }
 
 /// The shapes the derived documents read hold together (§6.1.2, §6.1.3):
@@ -684,6 +1082,104 @@ fn check_shapes(info: &ModelInfo) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The starting value of each solved unknown (§4) that no `field_ics` entry
+/// starts but a `guesses` entry does (spec/plan.md §6.1.2, D167): its guess,
+/// as the `ic` equation every derived document writes, the solved unknowns
+/// in code-point order. A model with no time derivative spells such a guess
+/// as an initialization equation (esm-spec §11.4.4: MOSAIC Kelvin's
+/// `aw ~ aw0`), and EarthSciAST's `z0` reads it (API_SPEC §5.8); the derived
+/// documents carry only `field_ics`, so without it the unknown would have no
+/// starting value. An integer guess is written as a number, as Julia's
+/// `guesses` hold it.
+pub fn guess_starts(flat: &FlattenedSystem, solved: &BTreeSet<String>) -> Vec<(String, Expr)> {
+    let started: BTreeSet<&str> = flat.field_ics.iter().map(|(x, _)| x.as_str()).collect();
+    solved
+        .iter()
+        .filter(|z| !started.contains(z.as_str()))
+        .filter_map(|z| {
+            let g = flat.guesses.get(z)?;
+            let g = match g {
+                Expr::Integer(i) => Expr::Number(*i as f64),
+                other => other.clone(),
+            };
+            Some((z.clone(), g))
+        })
+        .collect()
+}
+
+/// EarthSciAST 0.17.0 applies named variable maps to equations but skips
+/// guesses (EarthSciAST#846). Replay those substitutions in coupling order
+/// before a guess becomes an initial condition. Expression transforms
+/// retain the target's name as an observed and need no substitution.
+fn rewrite_mapped_guesses(
+    file: &EsmFile,
+    flat: &FlattenedSystem,
+    starts: &mut [(String, Expr)],
+) -> Result<()> {
+    if earthsci_ast::LIBRARY_VERSION != "0.17.0"
+        || starts.is_empty()
+        || flat.metadata.bound_inputs.is_empty()
+    {
+        return Ok(());
+    }
+    let coupling = earthsci_ast::expand_coupling_imports(file, &Default::default())
+        .map_err(|e| refuse(codes::MODEL_FLATTEN_FAILED, "/model", e.to_string()))?;
+    let merged = &flat.metadata.merged_variable_renames;
+    for entry in coupling.iter().flatten() {
+        let CouplingEntry::VariableMap {
+            from,
+            to,
+            transform: VariableMapTransform::Named(_),
+            factor,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let from = merged.get(from).unwrap_or(from);
+        let to = merged.get(to).unwrap_or(to);
+        let source = Expr::Variable(from.clone());
+        let replacement = match factor {
+            Some(factor) if *factor != 1.0 => Expr::operator(ExpressionNode {
+                op: "*".into(),
+                args: vec![Expr::Number(*factor), source],
+                ..Default::default()
+            }),
+            _ => source,
+        };
+        let substitutions = std::iter::once((to.clone(), replacement)).collect();
+        for (_, guess) in starts.iter_mut() {
+            *guess =
+                rename_guess_join_refs(&earthsci_ast::substitute(guess, &substitutions), to, from);
+        }
+    }
+    Ok(())
+}
+
+// Join clauses store references as strings outside the expression children.
+fn rename_guess_join_refs(expr: &Expr, to: &str, from: &str) -> Expr {
+    let Expr::Operator(node) = expr else {
+        return expr.clone();
+    };
+    let mut out = node.map_children(&mut |child| rename_guess_join_refs(child, to, from));
+    let rename = |name: &mut String| {
+        if name == to {
+            *name = from.into();
+        }
+    };
+    for join in out.join.iter_mut().flatten() {
+        join.on.iter_mut().flatten().for_each(rename);
+        if let Some(overlap) = &mut join.overlap {
+            overlap
+                .src_env
+                .iter_mut()
+                .chain(&mut overlap.tgt_env)
+                .for_each(rename);
+        }
+    }
+    Expr::operator(out)
 }
 
 /// Step 4 of spec/plan.md §4: the model's `solver.external`, resolved with
@@ -734,6 +1230,202 @@ fn check_external(rc: &RunConfig, file: &EsmFile, model_path: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn chain_model(coupling: Value) -> Value {
+        json!({
+            "esm": "2.6.0",
+            "metadata": {"name": "parameter_chain"},
+            "models": {
+                "Source": {
+                    "variables": {"q": {"type": "parameter", "default": 2.0}},
+                    "equations": []
+                },
+                "Host": {
+                    "variables": {
+                        "p": {"type": "parameter", "default": 1.0},
+                        "y": {"type": "unknown", "default": 0.0}
+                    },
+                    "equations": [{"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": "p"}]
+                },
+                "Leaf": {
+                    "variables": {
+                        "p": {"type": "parameter", "default": 1.0},
+                        "y": {"type": "unknown", "default": 0.0}
+                    },
+                    "equations": [{"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": "p"}]
+                }
+            },
+            "coupling": coupling
+        })
+    }
+
+    fn map(from: &str, to: &str) -> Value {
+        json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"})
+    }
+
+    fn flatten_chain(model: &Value) -> FlattenedSystem {
+        let file = earthsci_ast::load_string(&model.to_string()).unwrap();
+        let resolved = resolve_parameter_chains(&file).unwrap();
+        earthsci_ast::flatten(resolved.as_ref()).unwrap()
+    }
+
+    fn tendency(flat: &FlattenedSystem, state: &str) -> Value {
+        let rhs = &flat
+            .equations
+            .iter()
+            .find(|eq| differentiated(&eq.lhs) == Some(state))
+            .unwrap()
+            .rhs;
+        serde_json::to_value(rhs).unwrap()
+    }
+
+    #[test]
+    fn repairs_out_of_order_chains() {
+        let edges = [
+            map("Source.q", "Host.p"),
+            map("Host.p", "Other.p"),
+            map("Other.p", "Leaf.p"),
+        ];
+        let mut model = chain_model(json!([]));
+        model["models"]["Other"] = model["models"]["Host"].clone();
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            model["coupling"] = json!(order.map(|i| &edges[i]));
+            let flat = flatten_chain(&model);
+            for state in ["Host.y", "Other.y", "Leaf.y"] {
+                assert_eq!(tendency(&flat, state), json!("Source.q"), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_chain_keeps_an_independent_pointwise_route() {
+        let mut broadcast = map("Host.p", "Leaf.unused");
+        broadcast["lifting"] = json!("broadcast");
+        let mut model = chain_model(json!([
+            map("Source.q", "Host.p"),
+            broadcast,
+            map("Source.q", "Leaf.p")
+        ]));
+        model["index_sets"] = json!({"x": {"kind": "interval", "size": 2}});
+        model["models"]["Source"]["variables"]["q"]["shape"] = json!(["x"]);
+        model["models"]["Leaf"]["variables"]["unused"] =
+            json!({"type": "parameter", "default": 1.0});
+        for _ in 0..2 {
+            let flat = flatten_chain(&model);
+            assert_eq!(flat.state_variables["Leaf.y"].shape, Some(vec!["x".into()]));
+            model["coupling"].as_array_mut().unwrap().swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn chain_respects_authored_data_shapes() {
+        let first = map("Source.q", "Host.p");
+        let second = map("Host.p", "Leaf.p");
+        let mut model = chain_model(json!([]));
+        model["index_sets"] = json!({"x": {"kind": "interval", "size": 2}});
+        model["data_sources"] = json!({"Inputs": {
+            "kind": "static", "source": {"url_template": "unused.nc"},
+            "metadata": {"esio_format": "netcdf"}
+        }});
+        model["models"]["Source"]["variables"]["q"]["shape"] = json!([]);
+        model["models"]["Source"]["variables"]["q"]["update"] = json!({
+            "kind": "data", "source": "Inputs", "from": {"file_variable": "q"}
+        });
+        model["models"]["Leaf"]["variables"]["p"]["shape"] = json!(["x"]);
+        model["models"]["Leaf"]["variables"]["y"]["shape"] = json!(["x"]);
+        for lifting in [None, Some("broadcast")] {
+            let mut edge = second.clone();
+            if let Some(lifting) = lifting {
+                edge["lifting"] = json!(lifting);
+            }
+            for coupling in [json!([&first, &edge]), json!([&edge, &first])] {
+                model["coupling"] = coupling;
+                let flat = flatten_chain(&model);
+                assert_eq!(flat.parameters["Source.q"].shape, Some(vec![]));
+                assert_eq!(flat.loader_fields[0].records_per_sample, 1);
+                assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
+            }
+        }
+
+        model["models"]["Source"]["variables"]["q"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shape");
+        model["coupling"] = json!([first, second]);
+        let flat = flatten_chain(&model);
+        assert_eq!(flat.parameters["Source.q"].shape, Some(vec!["x".into()]));
+    }
+
+    #[test]
+    fn resolves_mixed_named_substitutions_to_the_first_parameter_binding() {
+        let scaled = json!({
+            "type": "variable_map", "from": "Extra.r", "to": "Source.q",
+            "transform": "additive", "factor": 3.0
+        });
+        let mut model = chain_model(json!([
+            map("Host.p", "Leaf.p"),
+            &scaled,
+            map("Source.q", "Host.p")
+        ]));
+        model["models"]["Extra"] = json!({
+            "variables": {"r": {"type": "parameter", "default": 3.0}},
+            "equations": []
+        });
+        let flat = flatten_chain(&model);
+        for state in ["Host.y", "Leaf.y"] {
+            assert_eq!(
+                tendency(&flat, state),
+                json!({"op": "*", "args": [3, "Extra.r"]})
+            );
+        }
+
+        let mut last = scaled;
+        last["to"] = json!("Host.p");
+        model["coupling"] = json!([map("Source.q", "Host.p"), map("Host.p", "Leaf.p"), last]);
+        let flat = flatten_chain(&model);
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
+
+        model["models"]["Middle"] = model["models"]["Host"].clone();
+        model["coupling"] = json!([
+            map("Source.q", "Middle.p"),
+            map("Middle.p", "Host.p"),
+            {
+                "type": "variable_map", "from": "Extra.r", "to": "Middle.p",
+                "transform": "additive", "factor": 3.0
+            },
+            map("Host.p", "Leaf.p")
+        ]);
+        let flat = flatten_chain(&model);
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
+    }
+
+    #[test]
+    fn repairs_a_chain_through_a_reservoir_species() {
+        let mut model = chain_model(json!([
+            map("Source.q", "Chem.reservoir"),
+            map("Chem.reservoir", "Leaf.p")
+        ]));
+        model["reaction_systems"] = json!({"Chem": {
+            "species": {"reservoir": {"constant": true, "default": 1.0}, "product": {"default": 0.0}},
+            "parameters": {},
+            "reactions": [{
+                "id": "R1", "rate": 1.0,
+                "substrates": [{"species": "reservoir", "stoichiometry": 1}],
+                "products": [{"species": "product", "stoichiometry": 1}]
+            }]
+        }});
+        let flat = flatten_chain(&model);
+        assert!(!flat.parameters.contains_key("Chem.reservoir"));
+        assert_eq!(tendency(&flat, "Leaf.y"), json!("Source.q"));
+    }
 
     #[test]
     #[should_panic(expected = "differ in length")]

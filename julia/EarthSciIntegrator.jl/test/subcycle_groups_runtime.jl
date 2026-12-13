@@ -1,0 +1,321 @@
+# Subcycles with group or tolerance (D196; spec/run-config.md §4.8,
+# spec/methods.md §18) on toy_subcycle_groups (spec/toy-problems.md §1.16):
+# each cell's result against a serial run of a one-cell model with that
+# cell's parameters.
+
+using EarthSciIntegrator
+using Test
+using JSON
+@isdefined(REPO) || include("paths.jl")
+
+const SG = EarthSciIntegrator
+const SG_FIX = joinpath(PFIX, "toy_subcycle_groups")
+const SG_C = [0.25, 2.0]
+const SG_S = [1.0, 40.0]
+
+"""Write a run config and its model together in a temporary directory."""
+function _sg_inputs(config, model)
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    c = deepcopy(config)
+    c["model"] = "model.esm"
+    rc = joinpath(dir, "run.json")
+    write(rc, JSON.json(c))
+    return rc
+end
+
+"""Plan and run `config` on `model` and retain the tape."""
+function _sg_run(config, model)
+    rc = _sg_inputs(config, model)
+    dir = dirname(rc)
+    out = joinpath(dir, "plan")
+    mkpath(out)
+    SG.write_plan(SG.plan(rc), out)
+    run, pp = SG.build_plan_run(out)
+    SG.forward!(run; history = true)
+    return run, pp
+end
+
+_sg_model() = JSON.parsefile(joinpath(SG_FIX, JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))["model"]))
+
+"""The model with one cell, of cell `g`'s parameters."""
+function _sg_cell_model(g)
+    m = _sg_model()
+    m["index_sets"]["cell"]["size"] = 1
+    v = m["models"]["Box"]["variables"]
+    v["c"]["default"] = [SG_C[g]]
+    v["s"]["default"] = [SG_S[g]]
+    return m
+end
+
+"""The subcycle node of a run config (the first child of the root sequence)."""
+_sg_subcycle(c) = c["schedule"]["sequence"][1]
+
+"""Variable `x`'s values in the final state."""
+function _sg_values(run, pp, x)
+    o, e = pp.layout.offset[x], prod(pp.layout.extents[x])
+    return run.u[(o + 1):(o + e)]
+end
+
+"""The subcycle records of the tape, in order."""
+_sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
+
+@testset "documents with held values or switching shifts at group cells" begin
+    state = Dict("type" => "unknown", "shape" => ["cell", "level"], "default" => 0.0)
+    rate(name, expr) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => expr)
+    function document(vars, equations)
+        return Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "group-inputs"),
+            "index_sets" => Dict(s => Dict("kind" => "interval", "size" => 2) for s in ("cell", "level")),
+            "models" => Dict("Z" => Dict("variables" => vars, "equations" => equations))
+        )
+    end
+    build(doc) = SG.build_plan_document("group.esm", "group", (0.0, 1.0); json = JSON.json(doc))
+    bind(d, L) = SG.bind_document(d, L, String[], "group")
+    cmp = Dict("op" => "<", "args" => Any["Z.x", 0.5])
+    cmp2 = Dict("op" => ">", "args" => Any["Z.x", -0.5])
+    tail = Dict("op" => "ifelse", "args" => Any[cmp2, 2.0, 3.0])
+    sw_doc = document(Dict("x" => state), [rate("Z.x", Dict("op" => "ifelse", "args" => Any[cmp, 1.0, tail]))])
+    raw = build(sw_doc)
+    L = SG.canonical_layout(raw)
+    # Program layout orders g_10 before g_2, unlike the plan's site order.
+    sites = [k => s for (k, s) in zip([2, 10], SG.discover(sw_doc))]
+    shifted = bind(build(SG.with_shifts(sw_doc, sites)), L)
+    remap = similar(raw.perm, raw.nslots)
+    for (name, slot) in raw.slots
+        remap[slot] = shifted.slots[name]
+    end
+    shifts = [(shifted.slots["SwitchingEval.shift_$k[1,1]"], 4 * i - 3, 4) for (i, (k, _)) in enumerate(sites)]
+    sd = SG.ShiftedDoc(shifted, shifts, remap)
+    g = bind(build(SG.switching_document(sw_doc, sites)), L)
+    gs = [g.slots["SwitchingEval.g_$k[1,1]"] for (k, _) in sites]
+    @test gs[1] > gs[2]
+    gsites = [(4 * i - 3, slot, 4) for (i, slot) in enumerate(gs)]
+    sw = SG.SwitchingDocs(gsites, Int8[s.zero for (_, s) in sites], 0, g, sd, nothing, nothing, ntuple(_ -> SG.EpochSetRef(), 4)...)
+    op = (sw = sw, forcing = nothing)
+    zero = Dict("op" => "makearray", "args" => [], "regions" => [[[1, 2], [1, 2]]], "values" => [0.0])
+    hd = bind(build(document(Dict("x" => state, "h" => state), [rate("Z.x", "Z.h"), rate("Z.h", zero)])), L)
+    h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[3.0, 5.0, 7.0, 11.0]], nothing)
+    held = SG.with_held(hd, h, "group")
+    u, p = [0.0, 1.0, 0.25, -1.0], [Inf, Inf, -Inf]
+    full = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+    @test full == [1.0, 1.0, 2.0, 1.0]
+    full_g = SG.evaluate(du -> [du[slot + i] for slot in gs for i in 0:3], g, u, Float64[], 0.0)
+    cps = SG.CellPrograms(["cell"])
+    for (cell, within, outside) in [(2, [2, 4], [1, 3]), (1, [1, 3], [2, 4])]
+        scope = SG.GroupCells(cps, reshape(Int32[cell], 1, 1))
+        points = Tuple{Int, Int}[]
+        SG.foreach_switching_point((slot, off) -> push!(points, (slot, off)), sw, scope)
+        @test points == [(4 * i + j, gs[i + 1] + j - 1) for i in 0:1 for j in within]
+        task_local_storage(:esi_group_cells, scope) do
+            for d in (held, shifted)
+                fill!(only(d.pool).du, NaN)
+            end
+            dout = SG.evaluate(du -> du[held.perm], held, u, Float64[], 0.0)
+            sout = SG.evaluate_kind(copy, op, :rhs, u, p, 0.0)
+            @test SG.bitwise_same(dout[within], h.initial[1][within])
+            @test SG.bitwise_same(sout[within], full[within])
+            if isdefined(SG.EarthSciAST, :cell_program)
+                @test haskey(cps.progs, held.prog) && haskey(cps.progs, shifted.prog)
+                @test cps.progs[held.prog] === nothing || all(isnan, dout[outside])
+                @test cps.progs[shifted.prog] === nothing || all(isnan, sout[outside])
+            end
+            reported = Int[]
+            gc = SG.switching_cells(sw)
+            SG.evaluate(g, u, Float64[], 0.0; at_cells = gc !== nothing) do du
+                SG.foreach_switching_point(sw, gc) do slot, off
+                    push!(reported, slot)
+                    @test du[off] === full_g[slot]
+                end
+            end
+            @test reported == (gc === nothing ? collect(1:8) : vcat(within, within .+ 4))
+        end
+    end
+    # A shifted document without a cell program may still read shifts at
+    # other cells. Keep all monitors even if g has a cell program.
+    cps.progs[shifted.prog] = nothing
+    task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
+        @test SG.switching_cells(sw) === nothing
+    end
+
+    # A held state may repeat a group axis even though the evolved state
+    # carries it once. Reading the diagonal must still use both strides.
+    repeated = merge(state, Dict("shape" => ["cell", "cell"]))
+    diag = Dict(
+        "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+        "ranges" => Dict("i" => Dict("from" => "cell"), "j" => Dict("from" => "level")),
+        "expr" => Dict("op" => "index", "args" => ["Z.h", "i", "i"])
+    )
+    hd = bind(build(document(Dict("x" => state, "h" => repeated), [rate("Z.x", diag), rate("Z.h", zero)])), L)
+    h = SG.HeldInputs(["Z.h"], nothing, nothing, nothing, [[1.0, 2.0, 5.0, 7.0]], nothing)
+    repeated_held = SG.with_held(hd, h, "group")
+    task_local_storage(:esi_group_cells, SG.GroupCells(cps, reshape(Int32[2], 1, 1))) do
+        @test SG.group_cell_program(repeated_held.prog) === nothing
+        @test SG.evaluate(du -> du[repeated_held.perm], repeated_held, u, Float64[], 0.0) == [1.0, 7.0, 1.0, 7.0]
+    end
+end
+
+@testset "subcycle groups (D196)" begin
+    for case in ("limits", "faq", "tolerance")
+        @testset "$case" begin
+            config = JSON.parsefile(joinpath(SG_FIX, "$case.run.json"))
+            run, pp = _sg_run(config, _sg_model())
+            @test run.retcode == "Success"
+            recs = _sg_records(run)
+            @test length(recs) == 1
+            rec = only(recs)
+            @test length(rec.groups) == 2
+            @test rec.n == sum(rec.groups)
+            # The stiff second cell takes many more substeps.
+            @test rec.groups[2] > 10 * rec.groups[1]
+            # Each cell against a run of a one-cell model with its parameters,
+            # the subcycle without group.
+            serial = deepcopy(config)
+            delete!(_sg_subcycle(serial), "group")
+            for g in 1:2
+                srun, spp = _sg_run(serial, _sg_cell_model(g))
+                @test srun.retcode == "Success"
+                @test only(_sg_records(srun)).n == rec.groups[g]
+                for x in ("Box.x", "Box.z")
+                    @test _sg_values(run, pp, x)[g] ≈ only(_sg_values(srun, spp, x)) rtol = 1.0e-13 atol = 1.0e-300
+                end
+            end
+            if case != "tolerance"
+                # Under limits each substep but the last is 0.1/k at its cell,
+                # k = s z: the solve records carry each substep's Δ.
+                z = _sg_values(run, pp, "Box.z")
+                dts = [r.dt for r in run.tape.records if r isa SG.SolveRecord && occursin("z_solve", r.path)]
+                @test length(dts) == rec.n
+                for (g, range) in ((1, 1:rec.groups[1]), (2, (rec.groups[1] + 1):rec.n))
+                    for d in dts[range[1:(end - 1)]]
+                        @test d ≈ 0.1 / (SG_S[g] * z[g]) rtol = 1.0e-12
+                    end
+                end
+            else
+                # Step doubling: every group takes pairs of substeps.
+                @test all(iseven, rec.groups)
+                @test run.accepted == sum(r.accepted for r in run.tape.records if r isa SG.LeafRecord)
+                x = _sg_values(run, pp, "Box.x")
+                z = _sg_values(run, pp, "Box.z")
+                for g in 1:2
+                    @test abs(x[g] - exp(-SG_S[g] * z[g])) <= 1.0e-2 * exp(-SG_S[g] * z[g]) + 1.0e-6
+                end
+            end
+        end
+    end
+    @testset "a block-solved leaf at each group" begin
+        # The decay leaf as a linearized BackwardEuler step with block_lu:
+        # each group's leaf holds its own cell's elements in its blocks.
+        config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+        leaf = _sg_subcycle(config)["subcycle"]["sequence"][2]
+        leaf["alg"] = "BackwardEuler"
+        leaf["implicit_solve"] = "linearized"
+        leaf["linsolve"] = Dict("block_lu" => Dict())
+        run, pp = _sg_run(config, _sg_model())
+        @test run.retcode == "Success"
+        rec = only(_sg_records(run))
+        sub = run.root.children[1]
+        leaves = [child.children[2] for child in sub.children]
+        @test all(l -> l.state.loc isa SG.LeafDofMap, leaves)
+        ops = [only(l.ops.ops) for l in leaves]
+        @test all(o -> o.background === run.prob.u0 && isempty(o.pool), ops)
+        @test ops[1].op.cache === ops[2].op.cache
+        serial = deepcopy(config)
+        delete!(_sg_subcycle(serial), "group")
+        for g in 1:2
+            srun, spp = _sg_run(serial, _sg_cell_model(g))
+            @test only(_sg_records(srun)).n == rec.groups[g]
+            for x in ("Box.x", "Box.z")
+                @test _sg_values(run, pp, x)[g] ≈ only(_sg_values(srun, spp, x)) rtol = 1.0e-13 atol = 1.0e-300
+            end
+        end
+    end
+    @testset "tolerance without group" begin
+        config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
+        run, pp = _sg_run(config, _sg_model())
+        @test run.retcode == "Success"
+        rec = only(_sg_records(run))
+        @test rec.groups == [rec.n]
+        @test iseven(rec.n)
+        x = _sg_values(run, pp, "Box.x")
+        z = _sg_values(run, pp, "Box.z")
+        for g in 1:2
+            @test abs(x[g] - exp(-SG_S[g] * z[g])) <= 1.0e-2 * exp(-SG_S[g] * z[g]) + 1.0e-5
+        end
+    end
+end
+
+@testset "step-doubling retry inside the landing tolerance" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
+    model = _sg_model()
+    a = 1.0e9
+    b = nextfloat(a, 32)
+    model["solver"]["time_span"] = Dict("start" => a, "end" => b)
+    model["models"]["Box"]["variables"]["s"]["default"] = [1.0e6, 1.0e6]
+    config["step"]["dt"] = b - a
+    _sg_subcycle(config)["tolerance"]["reltol"] = 0.05
+    run, _ = _sg_run(config, model)
+    @test run.retcode == "Success"
+    @test only(_sg_records(run)).n > 2
+    @test last(run.outputs)[1] == b
+end
+
+@testset "discarded trials restore scheduled frozen tendencies" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "tolerance_whole.run.json"))
+    model = _sg_model()
+    model["models"]["Box"]["variables"]["s"]["default"] = [0.1, 0.1]
+    config["step"]["dt"] = 0.5
+    sub = _sg_subcycle(config)
+    sub["tolerance"]["reltol"] = 0.1
+    # An abstol far above the states makes the first-pair estimate (D211)
+    # the whole macro step and accepts every pair, so each macro step is
+    # one pair, two substeps of 0.25.
+    sub["tolerance"]["abstol"] = 1.0e3
+    sub["subcycle"]["sequence"][2]["frozen"] = [
+        Dict("every" => "vdecay", "period" => 100, "phase" => 0.875, "hold" => "tendency"),
+    ]
+    config["schedule"]["sequence"][2]["leaf"] = "mix"
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    @test [r.n for r in _sg_records(run)] == [2, 2]
+    k = 0.1 * first(_sg_values(run, pp, "Box.z"))
+    # The committed refresh is at the start of the second half, at 0.75.
+    x = (1 - 0.25k)^3
+    v = 0.925 * (1 - 0.025x)
+    @test _sg_values(run, pp, "Box.v") ≈ [v, v]
+end
+
+@testset "group-local solve convergence" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+    model = _sg_model()
+    box = model["models"]["Box"]
+    box["variables"]["w"]["default"] = 1.0e8
+    box["variables"]["convergence"] = Dict("type" => "unknown", "shape" => ["cell"])
+    push!(
+        box["equations"], JSON.parse(
+            """
+            {"lhs":"convergence","rhs":{
+              "op":"faq","args":[],"output_idx":["i"],"ranges":{"i":{"from":"cell"}},
+              "expr":{"op":"+","args":[{"op":"index","args":["z","i"]},
+                {"op":"*","args":[{"op":"-","args":["i",1]},{"op":"index","args":["w",1]}]}]}
+            }}
+            """
+        )
+    )
+    sub = _sg_subcycle(config)
+    sub["limits"] = [Dict("max" => 1.0)]
+    method = sub["subcycle"]["sequence"][1]["method"]
+    method["scale"] = Dict("Box.z" => "Box.s")
+    method["converged"] = Dict("rel_change" => "Box.convergence", "tol" => 1.0e-4)
+    run, pp = _sg_run(config, model)
+    @test run.retcode == "Success"
+    z = first(_sg_values(run, pp, "Box.z"))
+    @test abs(z + z^3 - 0.25) < 1.0e-8
+end
+
+@testset "grouped subcycles refuse increment bindings" begin
+    config = JSON.parsefile(joinpath(SG_FIX, "limits.run.json"))
+    leaf = _sg_subcycle(config)["subcycle"]["sequence"][2]
+    leaf["uses_increment"] = [Dict("from" => "z_solve", "states" => Dict("Box.s" => "Box.z"))]
+    @test_throws r"subcycle_group_invalid.*uses_increment" SG.plan(_sg_inputs(config, _sg_model()))
+end

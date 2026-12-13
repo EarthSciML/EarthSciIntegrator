@@ -142,15 +142,17 @@ pub fn zero(info: &ModelInfo, state: &str) -> Value {
     json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]})
 }
 
-/// The left fold `((t_1 + t_2) + t_3) + …` of `terms` as nested binary `+`
-/// (§6.1.2); `None` for no term.
+/// The sum `t_1 + t_2 + …` of `terms` as one n-ary `+` in term order, or
+/// the one term itself (§6.1.2, D164); `None` for no term. One node keeps
+/// the document's nesting independent of the number of terms, within what
+/// EarthSciAST reads back from text.
 fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
-    terms.into_iter().fold(None, |acc, t| {
-        Some(match acc {
-            None => expr_json(t),
-            Some(a) => json!({"op": "+", "args": [a, expr_json(t)]}),
-        })
-    })
+    let mut args: Vec<Value> = terms.into_iter().map(expr_json).collect();
+    match args.len() {
+        0 => None,
+        1 => args.pop(),
+        _ => Some(json!({"op": "+", "args": args})),
+    }
 }
 
 /// A state equation's left-hand side, `D(x)` on the whole state.
@@ -194,7 +196,7 @@ fn state_rhs_of<'a>(
 pub fn live_observeds(info: &ModelInfo, names: &BTreeSet<String>) -> BTreeSet<String> {
     info.close_over_observeds(names)
         .into_iter()
-        .filter(|n| info.is_observed(n))
+        .filter(|n| info.is_observed(n) && !info.held.contains(n))
         .collect()
 }
 
@@ -210,6 +212,7 @@ fn tree(
 ) -> Tree {
     let flat = &info.flat;
     let mut tree = Tree::default();
+    let mut held_done: BTreeSet<String> = BTreeSet::new();
     for s in &info.states {
         tree.declare(s, variable_json(&flat.state_variables[s], &info.shapes[s]));
     }
@@ -247,6 +250,17 @@ fn tree(
                 o,
                 json!({"lhs": expr_json(&eq.lhs), "rhs": expr_json(&eq.rhs)}),
             );
+        } else if let Some(o) = defined_observed(&eq.lhs).filter(|o| info.held.contains(*o)) {
+            // §5.4.1 (D165): a held observed is a state with the zero
+            // right-hand side, in place of its definition.
+            if !held_done.contains(o) {
+                held_done.insert(o.to_string());
+                tree.declare(o, crate::algebraic::frozen_declaration(info, o));
+                tree.push(
+                    o,
+                    json!({"lhs": d_of(o), "rhs": crate::algebraic::frozen_zero(info, o)}),
+                );
+            }
         }
     }
     // §6.1.2: each solved unknown's state equation, after the flattened
@@ -476,6 +490,7 @@ pub fn argument_variables(
         .into_iter()
         .filter(|s| {
             (info.is_observed(s) || info.is_parameter(s))
+                && !info.held.contains(s)
                 && info.array_shapes.get(s).is_some_and(|sh| {
                     sh.iter()
                         .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)
@@ -681,25 +696,22 @@ pub fn hvp_product(
     doc: &Value,
     wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
     stages: usize,
+    parameters: Option<&[String]>,
 ) -> std::result::Result<(Value, Value), String> {
     let view = crate::astdiff::FlatView::of_document(doc.clone())?;
     let sv = view.sysview().map_err(|e| e.0)?;
-    // The second-order bands must name the flattened view's variables, as
-    // Julia's `hvp_document(flat)` does. EarthSciASTDiff 0.8.0's Rust
-    // binding computes them only from a document's one model, unflattened
-    // (`jacobian_bands2`), whose local names the view's `hvp_document`
-    // does not declare: every contraction would come out zero. Its
-    // `jacobian_bands2_view` (fork branch rust-bands2-view, unreleased)
-    // closes the gap; until it is released this planner refuses.
-    let _ = (&sv, wrt, stages);
-    Err(
-        "the second-order products need EarthSciASTDiff's Rust jacobian_bands2_view \
-         (not in 0.8.0; EarthSciASTDiff branch rust-bands2-view)"
-            .into(),
-    )
+    // The parameters axis is restricted to the parameters adjoint.wrt
+    // names, as Julia's `hvp_document(flat; parameters)` restricts it.
+    let sv = match parameters {
+        Some(ps) if wrt.1 == earthsci_astdiff::Wrt::Parameters => sv.with_parameters(Some(ps)),
+        _ => sv,
+    };
+    // The second-order bands name the flattened view's variables, as
+    // Julia's `hvp_document(flat)` does (EarthSciASTDiff#95).
+    let entries = earthsci_astdiff::jacobian_bands2_view(&sv, wrt, None).map_err(|e| e.0)?;
+    hvp_product_view(&sv, &entries, wrt, stages)
 }
 
-#[allow(dead_code)]
 fn hvp_product_view(
     sv: &earthsci_astdiff::SysView,
     entries: &[earthsci_astdiff::JacEntry2],
@@ -811,7 +823,13 @@ fn solved_document(
     extra: &[(String, Value, Value)],
     refs: &BTreeSet<String>,
 ) -> Value {
-    let live = live_observeds(info, refs);
+    // §6.1.1: the observeds `refs` reach and those every `ic` equation (all
+    // are written, a solved unknown's guess among them, D167) references.
+    let mut live_roots = refs.clone();
+    for (_, e) in &info.flat.field_ics {
+        live_roots.extend(info.names_in(e));
+    }
+    let live = live_observeds(info, &live_roots);
     let forcing = forcing_of(info, refs);
     let rhs = |i: usize, x: &str| state_rhs(info, i, x, &[]);
     let mut tree = tree(info, &live, &forcing, &rhs, zrhs);

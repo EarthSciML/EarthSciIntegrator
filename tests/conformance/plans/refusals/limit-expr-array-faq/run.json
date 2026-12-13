@@ -1,0 +1,86 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/subcycle_limit.esm",
+  "description": "An expression limit with a faq with output indices inside it: only the faq at an expression limit's top may have output indices (D182, D196); any other is refused, a limit being one value per cell of its shape.",
+  "operators": {
+    "alg": {
+      "select": {
+        "variables": "Box.z"
+      }
+    },
+    "decay": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {
+          "id": "z_solve",
+          "solve": "alg",
+          "unknowns": [
+            "Box.z"
+          ],
+          "method": {
+            "newton": {},
+            "converged": {
+              "residual": 1e-12
+            },
+            "maxiter": 50
+          }
+        },
+        {
+          "leaf": "decay",
+          "alg": "ForwardEuler",
+          "dt": "step",
+          "control": {
+            "dt_scope": "global"
+          }
+        }
+      ]
+    },
+    "limits": [
+      {
+        "name": "zlim",
+        "expr": {
+          "op": "*",
+          "args": [
+            1,
+            {
+              "op": "faq",
+              "output_idx": [
+                "i"
+              ],
+              "args": [],
+              "ranges": {
+                "i": {
+                  "from": "cell"
+                }
+              },
+              "expr": {
+                "op": "/",
+                "args": [
+                  0.1,
+                  {
+                    "op": "index",
+                    "args": [
+                      "Box.k",
+                      "i"
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "resolution": 0.01,
+    "after": "z_solve"
+  }
+}

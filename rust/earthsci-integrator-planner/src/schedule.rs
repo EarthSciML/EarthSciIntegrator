@@ -2,7 +2,7 @@
 //! composition, node ids, the checks of spec/run-config.md §8 that concern
 //! the schedule, the resolved tree and the reference step (§5.5.4).
 
-use crate::error::{codes, ptr, refuse, Result};
+use crate::error::{codes, ptr, refuse, PlanError, Result};
 use crate::locality::Class;
 use crate::model::ModelInfo;
 use crate::operators::Operator;
@@ -295,33 +295,130 @@ pub struct CheckContext<'a> {
     /// The operators that have `structure.block` (§5.4), for rule 19's
     /// storage test.
     pub blocks: &'a BTreeSet<String>,
+    /// The map operators' plan entries (§5.1.5, D132).
+    pub maps: &'a BTreeMap<String, Value>,
+    /// The operators with held inputs anywhere in the schedule (§5.4.1).
+    pub held: &'a BTreeMap<String, Vec<String>>,
 }
 
 /// spec/plan.md §7.1: the unsupported nodes of §0.1 in tree order, then
-/// spec/run-config.md §8 rules 3, 5–9, 12, 13 and 15, in rule order.
+/// spec/run-config.md §8 rules 3, 5–9, 12, 13, 15, 19 and 24, in rule order.
 pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     check_unsupported(root, cx)?;
     check_step_limits(cx)?;
+    check_expr_limits(root, cx)?;
     rule_2(root, cx)?;
     rule_3(root, cx)?;
     rule_5(root, cx)?;
     // Rule 19, then rule 18's checks that need no derivative (spec/plan.md §7.1).
-    crate::algebraic::check_schedule(root, cx.ops, cx.info)?;
+    crate::algebraic::check_schedule(
+        root,
+        cx.ops,
+        cx.info,
+        cx.rc.at("/adjoint").is_some(),
+        cx.rc,
+        cx.maps,
+    )?;
     rule_6(root, cx)?;
     rule_7(root)?;
     rule_8(root)?;
     rule_9(root, cx)?;
     rule_12(root, cx)?;
-    forcing_refresh_hit(cx)?;
+    forcing_refresh_hit(root, cx)?;
     rule_13(root)?;
     rule_15(root, cx)?;
     rule_19(root, cx)?;
+    rule_24(root, cx)?;
+    check_increments(root, &[], cx)?;
+    // Rule 23's structural checks (D196), right after rule 21's.
+    crate::groups::check(root, cx.info, cx.ops, cx.maps)
+}
+
+/// Bindings are scoped to one invocation of the enclosing sequence.
+fn check_increments(n: &Node, earlier: &[Node], cx: &CheckContext) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let method_key = if matches!(n.kind, Kind::Solve) {
+        "method"
+    } else {
+        "initialize"
+    };
+    let recover = n
+        .value
+        .get(method_key)
+        .and_then(|method| method.get("recover"))
+        .and_then(Value::as_array);
+    for (i, binding) in n
+        .value
+        .get("uses_increment")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let at = ptr(&n.key_ptr("uses_increment"), i);
+        let from = binding["from"].as_str().expect("schema");
+        if !earlier.iter().any(|node| node.id() == from) {
+            return Err(refuse(
+                codes::INCREMENT_SOURCE_INVALID,
+                ptr(&at, "from"),
+                format!("{from} is not an earlier child of the same sequence"),
+            ));
+        }
+        let states = binding["states"].as_object().expect("schema");
+        for param in states.keys().collect::<BTreeSet<_>>() {
+            let at = ptr(&ptr(&at, "states"), param);
+            let state = states[param].as_str().expect("schema");
+            must_be_parameter(param, at.clone(), cx.info)?;
+            must_be_state(state, at.clone(), cx.info)?;
+            let node_dt = n.value.get("bind_dt").and_then(|d| d.get(param));
+            let operator_dt = match &n.kind {
+                Kind::Map => cx.maps[n.value["map"].as_str().expect("schema")]
+                    .get("bind_dt")
+                    .and_then(|d| d.get(param))
+                    .is_some(),
+                Kind::Leaf { .. } => node_bindings(n, cx.ops).iter().any(|(q, _, _)| q == param),
+                _ => false,
+            };
+            if !seen.insert(param)
+                || node_dt.is_some()
+                || operator_dt
+                || cx.info.data_fed.contains_key(param)
+                || cx
+                    .info
+                    .array_shapes
+                    .get(param)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    != cx.info.shapes[state]
+            {
+                return Err(refuse(codes::INCREMENT_BINDING_INVALID, at,
+                    format!("increment {state} needs a parameter {param} with the same shape and no other binding in this node")));
+            }
+            if recover.into_iter().flatten().any(|action| {
+                action.get("scale_param").and_then(Value::as_str) == Some(param.as_str())
+            }) {
+                return Err(refuse(
+                    codes::INCREMENT_BINDING_INVALID,
+                    at,
+                    format!("recover cannot scale the increment-bound parameter {param}"),
+                ));
+            }
+        }
+    }
+    if let Kind::Sequence(children) = &n.kind {
+        for (i, child) in children.iter().enumerate() {
+            check_increments(child, &children[..i], cx)?;
+        }
+    } else {
+        for child in n.children() {
+            check_increments(child, &[], cx)?;
+        }
+    }
     Ok(())
 }
 
-/// A name in a `limits` list: resolved first (`name_unresolved`;
-/// `name_wrong_kind` when it is not an observed), then refused,
-/// `unsupported_step_limit`, at its pointer (§7.1).
+/// A name in a `limits` list (§7.1, D132): `name_unresolved`, or
+/// `name_wrong_kind` when it is not a scalar observed, at its pointer.
 fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
     let name = l.as_str().unwrap_or_default();
     if !info.is_name(name) {
@@ -338,11 +435,34 @@ fn observed_limit(l: &Value, at: String, info: &ModelInfo) -> Result<()> {
             format!("the step limit {name} is not an observed"),
         ));
     }
-    Err(refuse(
-        codes::UNSUPPORTED_STEP_LIMIT,
-        at,
-        format!("the observed step limit {name} needs a limit operator (U6, M4b)"),
-    ))
+    if !crate::algebraic::observed_shape(info, name).is_empty() {
+        return Err(refuse(
+            codes::NAME_WRONG_KIND,
+            at,
+            format!("the step limit {name} is an array observed; a limit is a scalar"),
+        ));
+    }
+    Ok(())
+}
+
+/// Every observed step limit, `step.limits` and every `subcycle`'s, each
+/// once, in code-point order (§6.8, D132).
+pub fn observed_limits(root: &Node, rc: &RunConfig) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |v: Option<&Value>| {
+        for l in v.and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = l.as_str() {
+                out.insert(s.to_string());
+            }
+        }
+    };
+    add(rc.at("/step/limits"));
+    for n in root.preorder() {
+        if matches!(n.kind, Kind::Subcycle(_)) {
+            add(n.value.get("limits"));
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The observeds in `step.limits`, entries in written order, after the
@@ -363,6 +483,19 @@ fn check_step_limits(cx: &CheckContext) -> Result<()> {
 /// (`coupled` with algebraic operators cannot occur: algebraic equations were
 /// refused at §4 step 6.)
 fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
+    if cx.rc.at("/adjoint").is_some() {
+        if let Some(n) = root
+            .preorder()
+            .into_iter()
+            .find(|n| n.value.contains_key("uses_increment"))
+        {
+            return Err(refuse(
+                codes::UNSUPPORTED_INCREMENT_ADJOINT,
+                n.key_ptr("uses_increment"),
+                "an adjoint through a step increment is not implemented",
+            ));
+        }
+    }
     for n in root.preorder() {
         match n.kind {
             Kind::Leaf { coupled: false, .. } => {
@@ -381,21 +514,38 @@ fn check_unsupported(root: &Node, cx: &CheckContext) -> Result<()> {
                     }
                 }
             }
-            Kind::Map => {
+            Kind::Map if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
-                    codes::UNSUPPORTED_MAP_OPERATOR,
+                    codes::UNSUPPORTED_MAP_ADJOINT,
                     n.pointer.clone(),
-                    "map nodes need U6 (M4b)",
+                    "the run config has adjoint and the schedule has a map node; a map's map_vjp needs its map document's Jacobian, which is not yet emitted (spec/plan.md §6.8)",
                 ))
             }
-            Kind::SplitExplicit => {
+            // D175: the forward runs in the Rust runtime; its adjoint
+            // (spec/adjoint.md §5.9) is not implemented.
+            Kind::SplitExplicit if cx.rc.at("/adjoint").is_some() => {
                 return Err(refuse(
                     codes::UNSUPPORTED_SPLIT_EXPLICIT,
                     n.pointer.clone(),
-                    "split_explicit nodes arrive at M7",
+                    "the run config has adjoint and the schedule has a split_explicit node, whose adjoint is not implemented (spec/adjoint.md §5.9)",
                 ))
             }
+            Kind::SplitExplicit => check_split(n, cx)?,
             Kind::Subcycle(_) => {
+                // D196: the reverse pass through each group's substeps is
+                // not specified yet.
+                if cx.rc.at("/adjoint").is_some() && crate::groups::is_grouped(n) {
+                    let key = if n.value.contains_key("group") {
+                        "group"
+                    } else {
+                        "tolerance"
+                    };
+                    return Err(refuse(
+                        codes::UNSUPPORTED_SUBCYCLE_ADJOINT,
+                        n.key_ptr(key),
+                        format!("the run config has adjoint and subcycle {} has {key}, whose adjoint is not implemented", n.id()),
+                    ));
+                }
                 if let Some(Value::Array(limits)) = n.value.get("limits") {
                     for (i, l) in limits.iter().enumerate() {
                         if l.is_string() {
@@ -542,6 +692,24 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
         node_durations(n, info)?;
         bind_dt_keys(n.value.get("bind_dt"), &n.key_ptr("bind_dt"), info)?;
+        if let Some(split) = n.value.get("split_explicit") {
+            let at = n.key_ptr("split_explicit");
+            bind_dt_keys(split.get("bind_dt"), &ptr(&at, "bind_dt"), info)?;
+            for key in [
+                "scalar_bind_dt",
+                "finish_bind_dt",
+                "stage_map_bind_dt",
+                "implicit_after_bind_dt",
+            ] {
+                if split.get(key).is_some() {
+                    return Err(refuse(
+                        codes::RUN_CONFIG_INVALID,
+                        ptr(&at, key),
+                        format!("use an operator's bind_dt to set its own bindings; {key} is written by the planner"),
+                    ));
+                }
+            }
+        }
         let control = n.key_ptr("control");
         if let Some(Value::Object(abstol)) = n.value.get("control").and_then(|c| c.get("abstol")) {
             let keys: BTreeSet<&String> = abstol.keys().collect();
@@ -572,12 +740,70 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
     Ok(())
 }
 
-/// The operator names a node's `frozen` list holds, with their pointers.
-fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+/// The operators the schedule runs only frozen (D145, D151). The schedule
+/// names each in a `frozen` or `frozen_first` list and gives it no other
+/// advancing role, so its tendency is constant and needs no Jacobian.
+pub fn frozen_only(root: &Node) -> BTreeSet<String> {
+    let mut frozen = BTreeSet::new();
+    let mut advanced = BTreeSet::new();
+    for n in root.preorder() {
+        frozen.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
+        match &n.kind {
+            Kind::Leaf { ops, .. } => advanced.extend(ops.iter().cloned()),
+            Kind::Solve => {
+                advanced.insert(crate::algebraic::solve_op(n));
+            }
+            Kind::SplitExplicit => advanced.extend(split_ops(n).into_iter().map(|(o, _)| o)),
+            _ => {}
+        }
+    }
+    frozen.difference(&advanced).cloned().collect()
+}
+
+/// The operator names a `split_explicit` node's `frozen_first` list holds
+/// (D186), with their pointers, in written order.
+pub fn frozen_first_ops(n: &Node) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Some(Value::Array(list)) = n.value.get("frozen") {
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "frozen_first");
+    match b.get("frozen_first") {
+        Some(Value::String(s)) => out.push((s.clone(), at)),
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                if let Some(s) = e.as_str() {
+                    out.push((s.to_string(), ptr(&at, i)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers,
+/// and for a `split_explicit` node then its `frozen_first` ones (D186),
+/// which are frozen operators too (rules 3 and 5, D151).
+pub(crate) fn frozen_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = plain_frozen_ops(n);
+    out.extend(frozen_first_ops(n));
+    out
+}
+
+/// The operator names a node's `frozen` list holds, with their pointers.
+fn plain_frozen_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // A split_explicit node's frozen list is inside its body (D175).
+    let (list, base) = match (&n.kind, n.value.get("split_explicit")) {
+        (Kind::SplitExplicit, Some(b)) => {
+            (b.get("frozen"), ptr(&n.key_ptr("split_explicit"), "frozen"))
+        }
+        _ => (n.value.get("frozen"), n.key_ptr("frozen")),
+    };
+    if let Some(Value::Array(list)) = list {
         for (i, f) in list.iter().enumerate() {
-            let at = ptr(&n.key_ptr("frozen"), i);
+            let at = ptr(&base, i);
             match f {
                 Value::String(s) => out.push((s.clone(), at)),
                 Value::Object(o) => {
@@ -588,6 +814,439 @@ fn frozen_ops(n: &Node) -> Vec<(String, String)> {
                 _ => {}
             }
         }
+    }
+    out
+}
+
+/// A `split_explicit` node's own rules (spec/run-config.md §4.11, D175):
+/// `substeps` even, no operator both slow and fast, and no state written by
+/// two fast operators.
+fn check_split(n: &Node, cx: &CheckContext) -> Result<()> {
+    let body = &n.value["split_explicit"];
+    let at = n.key_ptr("split_explicit");
+    let ns = body.get("substeps").and_then(Value::as_u64).unwrap_or(0);
+    if !ns.is_multiple_of(2) {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&at, "substeps"),
+            format!("substeps = {ns}; it must be even, so that the second stage's ns/2 substeps span Δ/2"),
+        ));
+    }
+    // D199: a linearized θ-step needs the implicit vertical, and a
+    // stage Jacobian a linearized θ-step.
+    let fb = body.get("fast_alg").and_then(|f| f.get("forward_backward"));
+    let opt = |k: &str| fb.and_then(|f| f.get(k)).and_then(Value::as_str);
+    let fb_at = ptr(&ptr(&at, "fast_alg"), "forward_backward");
+    if opt("implicit_solve") == Some("linearized") && opt("vertical") == Some("explicit") {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&fb_at, "implicit_solve"),
+            "implicit_solve \"linearized\" applies to vertical \"implicit\" only".to_string(),
+        ));
+    }
+    if opt("jacobian") == Some("stage") && opt("implicit_solve") != Some("linearized") {
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            ptr(&fb_at, "jacobian"),
+            "jacobian \"stage\" needs implicit_solve \"linearized\"".to_string(),
+        ));
+    }
+    let ops = split_ops(n);
+    let slow: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "slow")))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let mut written: BTreeMap<&str, &str> = BTreeMap::new();
+    for (o, p) in ops.iter().filter(|(_, p)| p.starts_with(&ptr(&at, "fast"))) {
+        if slow.contains(o.as_str()) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p.clone(),
+                format!("{o} is both slow and fast"),
+            ));
+        }
+        if let Some(op) = cx.ops.get(o) {
+            for st in &op.writes {
+                if let Some(prev) = written.insert(st.as_str(), o.as_str()) {
+                    return Err(refuse(
+                        codes::SPLIT_EXPLICIT_INVALID,
+                        p.clone(),
+                        format!("fast operators {prev} and {o} both write {st}; a substep advances each fast state once"),
+                    ));
+                }
+            }
+        }
+    }
+    // D178: a scalar operator is neither slow nor fast and writes no state a
+    // fast operator writes (it updates its states once per stage, after the
+    // substeps, as WRF's rk_update_scalar does).
+    let fast: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| p.starts_with(&ptr(&at, "fast")))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let scalar_ptr = ptr(&at, "scalar");
+    let last_ptr = ptr(&at, "scalar_last");
+    for (o, p) in &ops {
+        let part = if in_part(p, &scalar_ptr) {
+            "scalar"
+        } else if in_part(p, &last_ptr) {
+            "scalar_last"
+        } else {
+            continue;
+        };
+        if slow.contains(o.as_str()) || fast.contains(o.as_str()) {
+            let other = if slow.contains(o.as_str()) {
+                "slow"
+            } else {
+                "fast"
+            };
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p.clone(),
+                format!("{o} is both {part} and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        if let Some(op) = cx.ops.get(o) {
+            if let Some(st) = op
+                .writes
+                .iter()
+                .find(|st| written.contains_key(st.as_str()))
+            {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    p.clone(),
+                    format!("{part} operator {o} writes {st}, which fast operator {} writes; a scalar operator's states are updated once per stage, after the substeps", written[st.as_str()]),
+                ));
+            }
+        }
+    }
+    // D183: a last-stage finishing operator is none of the node's other
+    // parts. It may write fast states: its increment is added once, after
+    // the last stage's substeps (WRF's small_step_finish).
+    let finish_ptr = ptr(&at, "finish_last");
+    let scalars: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| in_part(p, &scalar_ptr) || in_part(p, &last_ptr))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let frozen: BTreeSet<String> = plain_frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    // D186: a first-stage frozen operator is none of the node's other parts
+    // (the schema's unique items list it once): it is added to the first stage's slow tendency
+    // only (WRF's relax_bdy_dry on mu_tend, rk_step == 1).
+    let finishing: BTreeSet<&str> = ops
+        .iter()
+        .filter(|(_, p)| in_part(p, &finish_ptr))
+        .map(|(o, _)| o.as_str())
+        .collect();
+    let after_ptr = ptr(&at, "implicit_after");
+    for (o, p) in frozen_first_ops(n) {
+        if cx.ops.get(&o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                p,
+                format!("frozen_first operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o.as_str()) {
+            Some("slow")
+        } else if fast.contains(o.as_str()) {
+            Some("fast")
+        } else if scalars.contains(o.as_str()) {
+            Some("scalar")
+        } else if finishing.contains(o.as_str()) {
+            Some("finish_last")
+        } else if frozen.contains(&o) {
+            Some("frozen")
+        } else if ops
+            .iter()
+            .any(|(name, at)| name == &o && in_part(at, &after_ptr))
+        {
+            Some("implicit_after")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("{o} is both frozen_first and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        // Each plan has one set of sampling policies per operator, even
+        // when an operator is used by more than one node.
+        if cx.held.contains_key(&o) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                p,
+                format!("frozen_first operator {o} has held inputs in another node (spec/run-config.md §4.11)"),
+            ));
+        }
+    }
+    for (o, p) in ops.iter().filter(|(_, p)| in_part(p, &finish_ptr)) {
+        if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                p.clone(),
+                format!("finish_last operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o.as_str()) {
+            "slow"
+        } else if fast.contains(o.as_str()) {
+            "fast"
+        } else if scalars.contains(o.as_str()) {
+            "scalar"
+        } else if frozen.contains(o) {
+            "frozen"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            codes::SPLIT_EXPLICIT_INVALID,
+            p.clone(),
+            format!("{o} is both finish_last and {other} (spec/run-config.md §4.11)"),
+        ));
+    }
+    // D185: an implicit_after operator follows one fast operator, is none of
+    // the node's other parts, writes only states that operator writes, and
+    // the states it re-forms are that operator's and not its own.
+    let mut seen_after: BTreeSet<&str> = BTreeSet::new();
+    for (i, e) in body
+        .get("implicit_after")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let eat = ptr(&after_ptr, i);
+        let o = e.get("op").and_then(Value::as_str).unwrap_or_default();
+        let a = e.get("after").and_then(Value::as_str).unwrap_or_default();
+        if !fast.contains(a) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "after"),
+                format!("implicit_after entry {i} follows {a}, which is not a fast operator of the node (spec/run-config.md §4.11)"),
+            ));
+        }
+        if cx.ops.get(o).is_some_and(Operator::is_algebraic) {
+            return Err(refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                ptr(&eat, "op"),
+                format!("implicit_after operator {o} is algebraic; a solve node or a coupled node advances it"),
+            ));
+        }
+        let other = if slow.contains(o) {
+            Some("slow")
+        } else if fast.contains(o) {
+            Some("fast")
+        } else if scalars.contains(o) {
+            Some("scalar")
+        } else if frozen.contains(o) {
+            Some("frozen")
+        } else if ops.iter().any(|(x, p)| x == o && in_part(p, &finish_ptr)) {
+            Some("finish_last")
+        } else if !seen_after.insert(o) {
+            Some("in an earlier implicit_after entry")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "op"),
+                format!("{o} is both implicit_after and {other} (spec/run-config.md §4.11)"),
+            ));
+        }
+        let (Some(op), Some(after)) = (cx.ops.get(o), cx.ops.get(a)) else {
+            continue;
+        };
+        if let Some(st) = op.writes.iter().find(|st| !after.writes.contains(st)) {
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                ptr(&eat, "op"),
+                format!("implicit_after operator {o} writes {st}, which {a} does not write; it may write only states of the fast operator it follows"),
+            ));
+        }
+        for (k, r) in e
+            .get("reform")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let r = r.as_str().unwrap_or_default();
+            if !after.writes.iter().any(|st| st == r) {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    ptr(&ptr(&eat, "reform"), k),
+                    format!("implicit_after entry {i} re-forms {r}, which {a} does not write"),
+                ));
+            }
+            if op.writes.iter().any(|st| st == r) {
+                return Err(refuse(
+                    codes::SPLIT_EXPLICIT_INVALID,
+                    ptr(&ptr(&eat, "reform"), k),
+                    format!("implicit_after entry {i} re-forms {r}, which its operator {o} writes"),
+                ));
+            }
+        }
+    }
+    // D181: the last-stage scalar operators replace the scalar ones on the
+    // step's last stage, so they write exactly the states those write.
+    let writes_of = |part: &str| -> BTreeSet<String> {
+        ops.iter()
+            .filter(|(_, p)| in_part(p, &ptr(&at, part)))
+            .filter_map(|(o, _)| cx.ops.get(o))
+            .flat_map(|op| op.writes.iter().cloned())
+            .collect()
+    };
+    if ops.iter().any(|(_, p)| in_part(p, &last_ptr)) {
+        let (sc, last) = (writes_of("scalar"), writes_of("scalar_last"));
+        if sc != last {
+            let odd: Vec<&String> = sc.symmetric_difference(&last).collect();
+            return Err(refuse(
+                codes::SPLIT_EXPLICIT_INVALID,
+                last_ptr,
+                format!("the scalar_last operators write {last:?} and the scalar operators {sc:?} (differing in {odd:?}); the last-stage operators replace the scalar ones on the step's last stage, so they write the same states"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the pointer `p` is the part `part_ptr` itself or one of its
+/// entries (`.../scalar` is not a part of `.../scalar_last`).
+pub(crate) fn in_part(p: &str, part_ptr: &str) -> bool {
+    p == part_ptr || p.starts_with(&format!("{part_ptr}/"))
+}
+
+/// Strongest derivative requirement of all advancing uses of a named operator.
+/// Frozen uses do not increase it. An ordinary leaf keeps its full interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JacobianUse {
+    RhsOnly,
+    ImplicitSplit,
+    Full,
+}
+
+/// Accepts either the written or resolved schedule (single names or lists).
+/// Only schedule edges are traversed, so other keys that name states or
+/// observeds cannot be mistaken for operator uses.
+pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
+    use JacobianUse::*;
+    let names = |v: Option<&Value>| crate::operators::strings(v).is_some_and(|ns| ns.contains(&op));
+    if ["leaf", "coupled", "solve"]
+        .iter()
+        .any(|k| names(node.get(k)))
+    {
+        return Some(Full);
+    }
+    if let Some(b) = node.get("split_explicit") {
+        if names(b.get("fast")) {
+            return Some(
+                if b.pointer("/fast_alg/forward_backward/vertical")
+                    .and_then(Value::as_str)
+                    == Some("explicit")
+                {
+                    RhsOnly
+                } else {
+                    ImplicitSplit
+                },
+            );
+        }
+        // D185: an implicit_after operator takes backward-Euler steps.
+        if b.get("implicit_after")
+            .and_then(Value::as_array)
+            .is_some_and(|es| {
+                es.iter()
+                    .any(|e| e.get("op").and_then(Value::as_str) == Some(op))
+            })
+        {
+            return Some(Full);
+        }
+        return (names(b.get("slow"))
+            || names(b.get("scalar"))
+            || names(b.get("scalar_last"))
+            || names(b.get("finish_last")))
+        .then_some(RhsOnly);
+    }
+    if let Some(children) = node
+        .get("sequence")
+        .or_else(|| node.get("strang"))
+        .and_then(Value::as_array)
+    {
+        return children.iter().filter_map(|c| jacobian_use(c, op)).max();
+    }
+    node.get("subcycle")
+        .or_else(|| node.get("every"))
+        .and_then(|c| jacobian_use(c, op))
+}
+
+impl JacobianUse {
+    pub fn rhs_only(self, self_coupled: bool) -> bool {
+        self == Self::RhsOnly || (self == Self::ImplicitSplit && !self_coupled)
+    }
+}
+
+/// The operators a `split_explicit` node advances (D175), with their
+/// pointers: `slow`, then `fast`, then `scalar` (D178), each a name or a
+/// list in written order.
+pub fn split_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let body = n.key_ptr("split_explicit");
+    for part in ["slow", "fast", "scalar", "scalar_last", "finish_last"] {
+        let at = ptr(&body, part);
+        match b.get(part) {
+            Some(Value::String(s)) => out.push((s.clone(), at)),
+            Some(Value::Array(list)) => {
+                for (i, e) in list.iter().enumerate() {
+                    if let Some(s) = e.as_str() {
+                        out.push((s.to_string(), ptr(&at, i)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // D185: each implicit_after entry's operator, at `<entry>/op`.
+    let at = ptr(&body, "implicit_after");
+    for (i, e) in b
+        .get("implicit_after")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(s) = e.get("op").and_then(Value::as_str) {
+            out.push((s.to_string(), ptr(&ptr(&at, i), "op")));
+        }
+    }
+    out
+}
+
+/// The map operators a `split_explicit` node applies to each stage's
+/// result (D184), with their pointers, in written order.
+pub fn stage_map_ops(n: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (Kind::SplitExplicit, Some(b)) = (&n.kind, n.value.get("split_explicit")) else {
+        return out;
+    };
+    let at = ptr(&n.key_ptr("split_explicit"), "stage_map");
+    match b.get("stage_map") {
+        Some(Value::String(s)) => out.push((s.clone(), at)),
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                if let Some(s) = e.as_str() {
+                    out.push((s.to_string(), ptr(&at, i)));
+                }
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -637,9 +1296,17 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
         if matches!(n.kind, Kind::Solve) {
             named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
         }
+        named.extend(split_ops(n));
         named.extend(frozen_ops(n));
         named.extend(imex_ops(n));
         for (op, at) in named {
+            if cx.maps.contains_key(&op) {
+                return Err(refuse(
+                    codes::OPERATOR_KIND_MISMATCH,
+                    at,
+                    format!("operator {op} is a map operator; only a map node applies it (spec/plan.md §5.1.5)"),
+                ));
+            }
             if !cx.ops.contains_key(&op) {
                 return Err(refuse(
                     codes::OPERATOR_UNDEFINED,
@@ -655,11 +1322,60 @@ fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
 /// Rule 5 (spec/plan.md §7.1, D84): every operator is advanced somewhere (a
 /// `leaf` or `coupled` node, or a `frozen` entry of one, names it), and no
 /// operator is named by two `leaf` or `coupled` nodes (`frozen` entries do
-/// not count toward "twice"). A default operator advanced nowhere is
+/// not count toward "twice"). An algebraic operator may be named by several
+/// `solve` nodes, each a re-solve (D201), but not by a `solve` node and
+/// another kind of node. A default operator advanced nowhere is
 /// reported at `/schedule`.
 fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
+    // Rule 3 for map nodes (§5.1.5, D132): a map operator.
+    for n in root.preorder() {
+        if !matches!(n.kind, Kind::Map) {
+            continue;
+        }
+        let o = n.value["map"].as_str().unwrap_or_default();
+        if cx.maps.contains_key(o) {
+            continue;
+        }
+        return Err(if cx.ops.contains_key(o) {
+            refuse(
+                codes::OPERATOR_KIND_MISMATCH,
+                n.key_ptr("map"),
+                format!("a map node applies a map operator, and {o} is not one"),
+            )
+        } else {
+            refuse(
+                codes::OPERATOR_UNDEFINED,
+                n.key_ptr("map"),
+                format!("the map node names operator {o}, which the run config does not define"),
+            )
+        });
+    }
+    // D184: a split_explicit node's stage maps are map operators.
+    for n in root.preorder() {
+        for (o, at) in stage_map_ops(n) {
+            if cx.maps.contains_key(&o) {
+                continue;
+            }
+            return Err(if cx.ops.contains_key(&o) {
+                refuse(
+                    codes::OPERATOR_KIND_MISMATCH,
+                    at,
+                    format!("a stage_map entry is a map operator, and {o} is not one"),
+                )
+            } else {
+                refuse(
+                    codes::OPERATOR_UNDEFINED,
+                    at,
+                    format!("stage_map names operator {o}, which the run config does not define"),
+                )
+            });
+        }
+    }
     let mut advanced: BTreeSet<String> = BTreeSet::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
+    // D201: the operators only `solve` nodes have named so far; another
+    // `solve` node may solve them again, any other node may not.
+    let mut solved: BTreeSet<String> = BTreeSet::new();
     for n in root.preorder() {
         if let Kind::Leaf { ops, .. } = &n.kind {
             for (i, op) in ops.iter().enumerate() {
@@ -675,6 +1391,10 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
         }
         if matches!(n.kind, Kind::Solve) {
             let op = crate::algebraic::solve_op(n);
+            if solved.contains(&op) {
+                // D201: a re-solve at this node's point of the schedule.
+                continue;
+            }
             if first.insert(op.clone(), n.id().to_string()).is_some() {
                 return Err(refuse(
                     codes::OPERATOR_ADVANCED_TWICE,
@@ -682,12 +1402,61 @@ fn rule_5(root: &Node, cx: &CheckContext) -> Result<()> {
                     format!("{op} is advanced by two nodes"),
                 ));
             }
+            solved.insert(op.clone());
+            advanced.insert(op);
+        }
+        // D181: `scalar_last` may list the node's scalar operators again.
+        let scalar_at = ptr(&n.key_ptr("split_explicit"), "scalar");
+        let last_at = ptr(&n.key_ptr("split_explicit"), "scalar_last");
+        let split = split_ops(n);
+        let scalar: BTreeSet<&str> = split
+            .iter()
+            .filter(|(_, p)| in_part(p, &scalar_at))
+            .map(|(o, _)| o.as_str())
+            .collect();
+        for (op, at) in split.iter().cloned() {
+            if in_part(&at, &last_at) && scalar.contains(op.as_str()) {
+                continue;
+            }
+            if first.insert(op.clone(), n.id().to_string()).is_some() {
+                return Err(refuse(
+                    codes::OPERATOR_ADVANCED_TWICE,
+                    at,
+                    format!("{op} is advanced by two nodes"),
+                ));
+            }
             advanced.insert(op);
         }
         advanced.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
     }
-    for (name, op) in cx.ops {
-        if !advanced.contains(name) {
+    let mut mapped: BTreeSet<String> = root
+        .preorder()
+        .into_iter()
+        .filter(|n| matches!(n.kind, Kind::Map))
+        .filter_map(|n| n.value["map"].as_str())
+        .map(str::to_string)
+        .collect();
+    // D184: a stage map applies its map operator too.
+    for n in root.preorder() {
+        mapped.extend(stage_map_ops(n).into_iter().map(|(o, _)| o));
+    }
+    let mut all: Vec<&String> = cx.ops.keys().chain(cx.maps.keys()).collect();
+    all.sort();
+    for name in all {
+        if cx.maps.contains_key(name) {
+            if !mapped.contains(name.as_str()) {
+                return Err(refuse(
+                    codes::OPERATOR_NOT_ADVANCED,
+                    ptr("/operators", name),
+                    format!("map operator {name} is applied by no map node of the schedule"),
+                ));
+            }
+            continue;
+        }
+        let op = &cx.ops[name];
+        // D200: maps provide a mapped operator's unknowns; it is not solved.
+        let unsolved = cx.rc.at(&ptr(&ptr("/operators", name), "mapped")).is_some();
+        if !advanced.contains(name) && !unsolved {
             let at = if op.is_default {
                 "/schedule".to_string()
             } else {
@@ -836,7 +1605,7 @@ fn eps(x: f64) -> f64 {
 }
 
 /// `λ(a, b)` of spec/plan.md §7.3: `|a − b| ≤ 100 ε(max(|a|, |b|))`.
-fn lands(a: f64, b: f64) -> bool {
+pub(crate) fn lands(a: f64, b: f64) -> bool {
     (a - b).abs() <= 100.0 * eps(a.abs().max(b.abs()))
 }
 
@@ -869,10 +1638,10 @@ fn on_fixed_boundary(tau: f64, t0: f64, tf: f64, dt: f64) -> bool {
 /// excluded; the others are kept when they lie in `(t0, tf]` (D83, the
 /// "Fixed boundaries" landing rule of spec/run-config.md §5). So `m` 0.1 on
 /// `[0, 0.3]` gives 0.1, 0.2 and 0.3, not 0.30000000000000004.
-fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
+pub(crate) fn multiples(m: f64, iv: Interval) -> impl Iterator<Item = f64> {
     // One candidate either side of the quotients, filtered by the products.
     let first = (iv.start / m).floor() as i64;
-    let last = (iv.end / m).floor() as i64 + 1;
+    let last = ((iv.end / m).floor() as i64).saturating_add(1);
     (first..=last).filter_map(move |j| {
         let t = j as f64 * m;
         if lands(t, iv.end) {
@@ -904,14 +1673,53 @@ fn root_lands_itself(root: &Node) -> bool {
 /// SPEC FINDING (§7.3): "the adjoint's key" for an observation time off the
 /// step is read as `/adjoint/functional/over`.
 fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
+    let sinks = cx.rc.at("/output/sinks").and_then(Value::as_array);
+    if let Some(sinks) = sinks {
+        let configured = sinks.iter().any(|s| s.get("saveat").is_some())
+            || (!sinks.is_empty() && cx.rc.at("/output/saveat").is_some());
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if configured && !hit.is_some_and(|h| h.iter().any(|v| v == "output")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "configured sink times require output in step.hit",
+            ));
+        }
+    }
+    // Restart times (D198) are tstops, named by `restart` in step.hit like
+    // output times; a restart is taken at a macro-step boundary, so under
+    // `dt` each must fall on one even when the root lands on stops itself.
+    let restart_every = cx.rc.at("/restart/every");
+    if restart_every.is_some() {
+        let hit = cx.rc.at("/step/hit").and_then(Value::as_array);
+        if !hit.is_some_and(|h| h.iter().any(|v| v == "restart")) {
+            return Err(refuse(
+                codes::RUN_CONFIG_INVALID,
+                "/step/hit",
+                "restart times require restart in step.hit",
+            ));
+        }
+    }
     let Some(dt) = cx.rc.at("/step/dt") else {
         return Ok(());
     };
+    let iv = cx.interval;
+    if let Some(every) = restart_every {
+        let dt = duration(dt, "/step/dt", cx.info)?;
+        let every = duration(every, "/restart/every", cx.info)?;
+        if let Some(t) = multiples(every, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+        {
+            return Err(refuse(
+                codes::TSTOP_OFF_FIXED_STEP,
+                "/restart/every",
+                format!("restart time {t} s is off the fixed step {dt} s"),
+            ));
+        }
+    }
     if root_lands_itself(root) {
         return Ok(());
     }
     let dt = duration(dt, "/step/dt", cx.info)?;
-    let iv = cx.interval;
     if let Some(m) = cx.rc.at("/step/hit_multiples") {
         let m = duration(m, "/step/hit_multiples", cx.info)?;
         if let Some(tau) = multiples(m, iv).find(|t| !on_fixed_boundary(*t, iv.start, iv.end, dt)) {
@@ -936,13 +1744,116 @@ fn rule_9(root: &Node, cx: &CheckContext) -> Result<()> {
             }
         }
     }
+    if let Some(sinks) = sinks.filter(|s| !s.is_empty()) {
+        let cadence = cx
+            .rc
+            .at("/output/saveat")
+            .map(|v| duration(v, "/output/saveat", cx.info))
+            .transpose()?;
+        let check = |d, at: &str| {
+            if let Some(t) = multiples(d, iv).find(|&t| !on_fixed_boundary(t, iv.start, iv.end, dt))
+            {
+                return Err(refuse(
+                    codes::TSTOP_OFF_FIXED_STEP,
+                    at,
+                    format!("output time {t} s is off the fixed step {dt} s"),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(d) = cadence {
+            check(d, "/output/saveat")?;
+        }
+        for (i, sink) in sinks.iter().enumerate() {
+            if let Some(v) = sink.get("saveat") {
+                let at = format!("/output/sinks/{i}/saveat");
+                check(duration(v, &at, cx.info)?, &at)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// A leading node (`after`, D138, D182, D196) runs at the step's start
+/// before the step's size is known: a solve node, or a map node that binds
+/// no step size (no `bind_dt` on the node or on its map operator), a state
+/// edit that reads no Δ.
+fn leading(c: &Node, cx: &CheckContext) -> bool {
+    let binds = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|b| !b.is_empty());
+    match c.kind {
+        Kind::Solve => true,
+        Kind::Map => {
+            let op = c.value["map"].as_str().unwrap_or_default();
+            !binds(c.value.get("bind_dt"))
+                && !binds(cx.maps.get(op).and_then(|m| m.get("bind_dt")))
+                && !binds(cx.rc.at(&format!("/operators/{op}/bind_dt")))
+        }
+        _ => false,
+    }
 }
 
 /// Rule 12: with neither `step.dt` nor `step.limits`, the root is a single
 /// adaptive `leaf` or `coupled` node.
 fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
     let has = |k: &str| cx.rc.at(&format!("/step/{k}")).is_some();
+    // A subcycle's `after` (D182) names a child of its sequence, which with
+    // every child before it is a leading node, as step.after does the
+    // root's.
+    for n in root.preorder() {
+        let (Kind::Subcycle(child), Some(a)) = (&n.kind, n.value.get("after")) else {
+            continue;
+        };
+        let a = a.as_str().unwrap_or_default();
+        let at = n.key_ptr("after");
+        let kids = if matches!(child.kind, Kind::Sequence(_)) {
+            child.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!("the subcycle's after {a} is not a child of its sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !leading(c, cx)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                at,
+                format!(
+                    "node {}, at or before the subcycle's after {a} in its sequence, is not a solve node or a map node without bind_dt: it would run before its substep's size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
+    // step.after names a child of the root sequence, which with every child
+    // before it is a leading node (D138).
+    if let Some(a) = cx.rc.at("/step/after").and_then(Value::as_str) {
+        let kids = if matches!(root.kind, Kind::Sequence(_)) {
+            root.children()
+        } else {
+            vec![]
+        };
+        let Some(j) = kids.iter().position(|c| c.id() == a) else {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!("step.after {a} is not a child of the schedule's root sequence"),
+            ));
+        };
+        if let Some(c) = kids[..=j].iter().find(|c| !leading(c, cx)) {
+            return Err(refuse(
+                codes::STEP_AFTER_INVALID,
+                "/step/after",
+                format!(
+                    "node {}, at or before step.after {a} in the root sequence, is not a solve node or a map node without bind_dt: it would run before its step size is known",
+                    c.id()
+                ),
+            ));
+        }
+    }
     if has("dt") || has("limits") {
         return Ok(());
     }
@@ -959,13 +1870,25 @@ fn rule_12(root: &Node, cx: &CheckContext) -> Result<()> {
 /// spec/plan.md §7.3 (rule 17, D87): when some operator reads a data-fed
 /// parameter of `discrete` cadence, `step.hit` names `forcing_refresh`, so
 /// no step crosses a forcing epoch. Checked after rule 12.
-fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
-    let discrete = cx.ops.values().flat_map(|o| &o.forcing).find(|p| {
+fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
+    let is_discrete = |p: &String| {
         cx.info
             .data_fed
-            .get(*p)
+            .get(p)
             .is_some_and(|d| d.cadence == "discrete")
-    });
+    };
+    let discrete = cx
+        .ops
+        .values()
+        .flat_map(|o| &o.forcing)
+        .find(|p| is_discrete(p))
+        .cloned()
+        .or_else(|| {
+            limit_forcing(root, cx.rc, cx.info)
+                .into_iter()
+                .find(is_discrete)
+        })
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
     let Some(p) = discrete else {
         return Ok(());
     };
@@ -980,7 +1903,7 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
         codes::FORCING_REFRESH_NOT_HIT,
         if hit.is_some() { "/step/hit" } else { "/step" },
         format!(
-            "an operator reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
+            "an operator or step limit reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
         ),
     ))
 }
@@ -989,7 +1912,10 @@ fn forcing_refresh_hit(cx: &CheckContext) -> Result<()> {
 fn rule_13(root: &Node) -> Result<()> {
     for n in root.leaves() {
         let alg = n.value.get("alg").and_then(Value::as_str).unwrap_or("auto");
-        if alg != "auto" && !n.dt_given() && !has_error_estimate(alg) {
+        // D166: BackwardEuler solved as one linearly implicit step has none.
+        let linearized = alg == "BackwardEuler"
+            && n.value.get("implicit_solve").and_then(Value::as_str) == Some("linearized");
+        if alg != "auto" && !n.dt_given() && (!has_error_estimate(alg) || linearized) {
             return Err(refuse(
                 codes::ADAPTIVE_WITHOUT_ERROR_ESTIMATE,
                 n.key_ptr("alg"),
@@ -1000,36 +1926,134 @@ fn rule_13(root: &Node) -> Result<()> {
     Ok(())
 }
 
-/// Rule 15: an adaptive leaf that binds a parameter to its step gives
-/// `control.dt0`. The leaf's own `bind_dt` is checked first, then its
-/// operators', in leaf order.
-fn rule_15(root: &Node, cx: &CheckContext) -> Result<()> {
-    let binds_leaf = |b: Option<&Value>| {
-        b.and_then(Value::as_object)
-            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
+/// A leaf's or coupled node's bindings (spec/run-config.md §4.4): its own
+/// `bind_dt` (keys in code-point order), then each operator's it advances,
+/// in node order, then each operator's its `frozen` list names, in written
+/// order (keys in code-point order); each as (parameter, kind, pointer of
+/// the `bind_dt` that gives it). Empty for any other node.
+pub(crate) fn node_bindings(
+    n: &Node,
+    ops: &BTreeMap<String, Operator>,
+) -> Vec<(String, String, String)> {
+    let Kind::Leaf { ops: names, .. } = &n.kind else {
+        return Vec::new();
     };
-    for n in root.leaves() {
-        let Kind::Leaf { ops, .. } = &n.kind else {
-            continue;
+    let mut out = Vec::new();
+    let mut add = |b: Option<&Value>, at: String| {
+        let Some(m) = b.and_then(Value::as_object) else {
+            return;
         };
+        let mut keys: Vec<&String> = m.keys().collect();
+        keys.sort();
+        for k in keys {
+            let kind = m[k].as_str().unwrap_or_default().to_string();
+            out.push((k.clone(), kind, at.clone()));
+        }
+    };
+    add(n.value.get("bind_dt"), n.key_ptr("bind_dt"));
+    let frozen: Vec<String> = plain_frozen_ops(n).into_iter().map(|(o, _)| o).collect();
+    for o in names.iter().chain(&frozen) {
+        add(
+            ops.get(o).and_then(|op| op.bind_dt.as_ref()),
+            ptr(&ptr("/operators", o), "bind_dt"),
+        );
+    }
+    out
+}
+
+/// A leaf's or coupled node's resolved `bind_dt` (spec/plan.md §7.1): its
+/// bindings (rule 24 has refused two kinds for one parameter), or `None`.
+fn resolved_bindings(n: &Node, ops: &BTreeMap<String, Operator>) -> Option<Value> {
+    let mut m = Map::new();
+    for (p, k, _) in node_bindings(n, ops) {
+        m.insert(p, json!(k));
+    }
+    (!m.is_empty()).then_some(Value::Object(m))
+}
+
+/// Rule 15: an adaptive leaf that binds a parameter to its step gives
+/// `control.dt0`. The pointer is the first `"leaf"` binding's, in
+/// [`node_bindings`] order.
+fn rule_15(root: &Node, cx: &CheckContext) -> Result<()> {
+    for n in root.leaves() {
         if n.dt_given() || n.value.get("control").and_then(|c| c.get("dt0")).is_some() {
             continue;
         }
-        let mut at = None;
-        if binds_leaf(n.value.get("bind_dt")) {
-            at = Some(n.key_ptr("bind_dt"));
-        } else if let Some(op) = ops
-            .iter()
-            .find(|o| binds_leaf(cx.ops.get(*o).and_then(|op| op.bind_dt.as_ref())))
+        if let Some((_, _, at)) = node_bindings(n, cx.ops)
+            .into_iter()
+            .find(|(_, k, _)| k == "leaf")
         {
-            at = Some(ptr(&ptr("/operators", op), "bind_dt"));
-        }
-        if let Some(at) = at {
             return Err(refuse(
                 codes::BIND_DT_LEAF_WITHOUT_DT0,
                 at,
                 "an adaptive leaf binds a parameter to its step but gives no control.dt0",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Rule 24 (spec/run-config.md §4.4), nodes in tree order: an operator with
+/// a `bind_dt` that a `solve` node solves, or that a `split_explicit` node
+/// names in `slow`, `fast`, `frozen` or `frozen_first`
+/// (`unsupported_operator_bind_dt`, at the operator's `bind_dt`); then a
+/// parameter that a leaf's or coupled node's bindings give two kinds
+/// (`bind_dt_conflict`, at the later binding's key).
+fn rule_24(root: &Node, cx: &CheckContext) -> Result<()> {
+    for n in root.preorder() {
+        let named: Vec<String> = match &n.kind {
+            Kind::Solve => crate::operators::strings(n.value.get("solve"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Kind::SplitExplicit => {
+                let body = n.key_ptr("split_explicit");
+                let mut v: Vec<String> = split_ops(n)
+                    .into_iter()
+                    .filter(|(_, p)| {
+                        in_part(p, &ptr(&body, "slow")) || in_part(p, &ptr(&body, "fast"))
+                    })
+                    .map(|(o, _)| o)
+                    .collect();
+                v.extend(frozen_ops(n).into_iter().map(|(o, _)| o));
+                v
+            }
+            _ => Vec::new(),
+        };
+        if let Some(o) = named.iter().find(|o| {
+            cx.ops
+                .get(*o)
+                .and_then(|op| op.bind_dt.as_ref())
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        }) {
+            let place = if matches!(n.kind, Kind::Solve) {
+                "a solve node"
+            } else {
+                "a split_explicit node's slow, fast, frozen or frozen_first operators"
+            };
+            return Err(refuse(
+                codes::UNSUPPORTED_OPERATOR_BIND_DT,
+                ptr(&ptr("/operators", o), "bind_dt"),
+                format!("operator {o} has a bind_dt, and node {} runs it where no step size is specified for it ({place})", n.id()),
+            ));
+        }
+        let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (p, k, at) in node_bindings(n, cx.ops) {
+            match seen.get(&p) {
+                Some((k0, at0)) if *k0 != k => {
+                    return Err(refuse(
+                        codes::BIND_DT_CONFLICT,
+                        ptr(&at, &p),
+                        format!("node {} binds {p} to \"{k0}\" ({at0}) and to \"{k}\" ({at}); its operators share one parameter vector", n.id()),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(p, (k, at));
+                }
+            }
         }
     }
     Ok(())
@@ -1067,18 +2091,30 @@ fn block_storage(n: &Node, cx: &CheckContext) -> bool {
 /// `bind_dt` or an operator's. Such a leaf's omitted or `"auto"`
 /// `dt_scope` resolves to `global` (§5.5.3, D97), and a given `cell` or
 /// `shard` is refused (rule 19).
+/// The first array state of the model, in canonical order, that is not over
+/// the index sets of the leaf's state variables (D135): EarthSciAST's cell
+/// lanes need every state the derived documents hold over the lane sets, and
+/// those hold every model state (spec/plan.md §6.1.2). `None` when there is
+/// none.
+pub fn lanes_uncovered(
+    n: &Node,
+    ops: &BTreeMap<String, Operator>,
+    info: &ModelInfo,
+) -> Option<String> {
+    let written = crate::settings::leaf_states(n, ops);
+    let sets = info.shapes.get(written.first()?)?;
+    info.states
+        .iter()
+        .find(|s| {
+            !info.shapes.get(*s).is_some_and(|sh| {
+                sh.is_empty() || (sh.len() == sets.len() && sh.iter().all(|x| sets.contains(x)))
+            })
+        })
+        .cloned()
+}
+
 pub fn binds_leaf_step(n: &Node, ops: &BTreeMap<String, Operator>) -> bool {
-    let binds_leaf = |b: Option<&Value>| {
-        b.and_then(Value::as_object)
-            .is_some_and(|m| m.values().any(|v| v.as_str() == Some("leaf")))
-    };
-    let Kind::Leaf { ops: names, .. } = &n.kind else {
-        return false;
-    };
-    binds_leaf(n.value.get("bind_dt"))
-        || names
-            .iter()
-            .any(|o| binds_leaf(ops.get(o).and_then(|op| op.bind_dt.as_ref())))
+    node_bindings(n, ops).iter().any(|(_, k, _)| k == "leaf")
 }
 
 /// Rule 19 (spec/partitioning.md §2.1, §6.2; D97, D104), nodes in tree
@@ -1095,13 +2131,15 @@ fn rule_19(root: &Node, cx: &CheckContext) -> Result<()> {
         if let Some(scope) = local_scope(n) {
             let class = leaf_class(n, cx.ops);
             let why = if *coupled {
-                Some("a coupled node is not sharded")
+                Some("a coupled node is not sharded".to_string())
             } else if matches!(class, Class::Stencil | Class::Global) {
-                Some("its cells read each other within a step")
+                Some("its cells read each other within a step".to_string())
             } else if class == Class::Pointwise && !storage {
-                Some("its Jacobian storage is not block_diagonal, so it has no cells")
+                Some("its Jacobian storage is not block_diagonal, so it has no cells".to_string())
             } else {
-                None
+                lanes_uncovered(n, cx.ops, cx.info).map(|s| {
+                    format!("the model's state {s} is not over the leaf's cells, which cell lanes need (D135)")
+                })
             };
             if let Some(why) = why {
                 return Err(refuse(
@@ -1177,18 +2215,26 @@ pub fn write(
     n: &Node,
     info: &ModelInfo,
     ops: &BTreeMap<String, Operator>,
+    maps: &BTreeMap<String, Value>,
     strategy: &dyn Fn(&Node) -> Result<LeafStrategy>,
     algebraic: &BTreeMap<String, Value>,
 ) -> Result<Value> {
     // A resolved `solve` node, or a DAE's `initialize`, by node id
     // (spec/plan.md §7.1), resolved by the caller.
-    if matches!(n.kind, Kind::Solve) {
-        return algebraic.get(n.id()).cloned().ok_or_else(|| {
-            crate::error::PlanError::Internal(format!("solve node {} is not resolved", n.id()))
-        });
-    }
     let mut out = Map::new();
+    if matches!(n.kind, Kind::Solve) {
+        out = algebraic
+            .get(n.id())
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| {
+                crate::error::PlanError::Internal(format!("solve node {} is not resolved", n.id()))
+            })?;
+    }
     out.insert("id".into(), json!(n.id()));
+    if let Some(bindings) = n.value.get("uses_increment") {
+        out.insert("uses_increment".into(), bindings.clone());
+    }
     let dur = |v: &Value, at: String| duration(v, &at, info).map(|x| json!(x));
     match &n.kind {
         Kind::Leaf {
@@ -1296,6 +2342,13 @@ pub fn write(
                         .unwrap_or(json!("converged")),
                 );
             }
+            // D166, D199: a BackwardEuler or Theta leaf solved as one
+            // linearly implicit step says so.
+            if s.alg == "BackwardEuler" || s.alg == "Theta" {
+                if let Some(x) = given("implicit_solve") {
+                    out.insert("implicit_solve".into(), x.clone());
+                }
+            }
             if s.alg == "Theta" {
                 if let Some(t) = given("theta") {
                     out.insert("theta".into(), t.clone());
@@ -1325,8 +2378,14 @@ pub fn write(
                 }
                 out.insert("frozen".into(), Value::Array(list));
             }
-            if let Some(b) = given("bind_dt") {
-                out.insert("bind_dt".into(), b.clone());
+            // Its own bindings and its operators' (spec/run-config.md §4.4).
+            if let Some(b) = resolved_bindings(n, ops) {
+                out.insert("bind_dt".into(), b);
+            }
+            // D189, D210: its `freeze`, as given; a grouped subcycle's
+            // controller reads it to find a lagged child.
+            if let Some(f) = given("freeze") {
+                out.insert("freeze".into(), f.clone());
             }
             if let Some(init) = algebraic.get(n.id()) {
                 out.insert("initialize".into(), init.clone());
@@ -1340,14 +2399,14 @@ pub fn write(
             };
             let list: Result<Vec<Value>> = children
                 .iter()
-                .map(|c| write(c, info, ops, strategy, algebraic))
+                .map(|c| write(c, info, ops, maps, strategy, algebraic))
                 .collect();
             out.insert(key.into(), Value::Array(list?));
         }
         Kind::Subcycle(child) => {
             out.insert(
                 "subcycle".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             if let Some(k) = n.value.get("n") {
                 out.insert("n".into(), k.clone());
@@ -1355,16 +2414,67 @@ pub fn write(
             if let Some(Value::Array(limits)) = n.value.get("limits") {
                 let mut list = Vec::new();
                 for (i, l) in limits.iter().enumerate() {
+                    if l.is_string() || l.get("expr").is_some() {
+                        // An observed limit, or an expression limit (D182),
+                        // as written (§7.1, D132).
+                        list.push(l.clone());
+                        continue;
+                    }
                     let at = ptr(&ptr(&n.key_ptr("limits"), i), "max");
                     list.push(json!({"max": dur(&l["max"], at)?}));
                 }
                 out.insert("limits".into(), Value::Array(list));
+                // Its own resolution (D142): seconds, or "none".
+                if let Some(r) = n.value.get("resolution") {
+                    let v = if r.as_str() == Some("none") {
+                        json!("none")
+                    } else {
+                        json!(dur(r, n.key_ptr("resolution"))?)
+                    };
+                    out.insert("resolution".into(), v);
+                }
+                // Its leading solves (D182), as given.
+                if let Some(a) = n.value.get("after") {
+                    out.insert("after".into(), a.clone());
+                }
+            }
+            // D196: its groups, with each written variable's group
+            // dimensions, and its tolerance with the defaults.
+            if let Some(g) = n.value.get("group") {
+                out.insert("group".into(), g.clone());
+                out.insert(
+                    "group_dims".into(),
+                    Value::Object(crate::groups::group_dims(n, info, ops, maps)),
+                );
+            }
+            if let Some(tol) = n.value.get("tolerance") {
+                let mut t = json!({
+                    "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
+                    "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
+                });
+                // D209: its trial-held observeds, as given.
+                if let Some(h) = tol.get("hold") {
+                    t["hold"] = h.clone();
+                }
+                // D212: its located regimes, as given, and the located
+                // regime of each switching function of its switching
+                // document (§6.10), in the document's order.
+                if let Some(l) = tol.get("locate") {
+                    t["locate"] = l.clone();
+                    let of = crate::locate::functions_of(info, n)
+                        .map_err(|m| PlanError::Internal(format!("subcycle {}: {m}", n.id())))?;
+                    t["switching"] = json!(of);
+                }
+                if let Some(reuse) = tol.get("reuse_jacobian") {
+                    t["reuse_jacobian"] = reuse.clone();
+                }
+                out.insert("tolerance".into(), t);
             }
         }
         Kind::Every(child) => {
             out.insert(
                 "every".into(),
-                write(child, info, ops, strategy, algebraic)?,
+                write(child, info, ops, maps, strategy, algebraic)?,
             );
             out.insert(
                 "period".into(),
@@ -1381,8 +2491,168 @@ pub fn write(
                 n.value.get("hold").cloned().unwrap_or(json!("none")),
             );
         }
-        // Refused by `check`.
-        Kind::SplitExplicit | Kind::Map | Kind::Solve => {}
+        // §7.1 (D132): the map operator's bind_dt on the node.
+        Kind::Map => {
+            let o = n.value["map"].as_str().unwrap_or_default();
+            out.insert("map".into(), json!(o));
+            if let Some(b) = maps.get(o).and_then(|e| e.get("bind_dt")) {
+                out.insert("bind_dt".into(), b.clone());
+            }
+        }
+        // D175: the body as written, its operator references as lists,
+        // `fast_alg` with its defaults, and frozen durations in seconds.
+        Kind::SplitExplicit => {
+            let at = n.key_ptr("split_explicit");
+            let b = &n.value["split_explicit"];
+            let mut body = Map::new();
+            for part in ["slow", "fast", "scalar", "scalar_last", "finish_last"] {
+                let names: Vec<Value> = split_ops(n)
+                    .into_iter()
+                    .filter(|(_, p)| in_part(p, &ptr(&at, part)))
+                    .map(|(o, _)| json!(o))
+                    .collect();
+                // D178, D181: `scalar` and `scalar_last` only when the node
+                // has such operators.
+                // D183: `finish_last` likewise.
+                if !(part.starts_with("scalar") || part == "finish_last") || !names.is_empty() {
+                    body.insert(part.into(), Value::Array(names));
+                }
+            }
+            body.insert("alg".into(), b["alg"].clone());
+            body.insert("substeps".into(), b["substeps"].clone());
+            let fb = b
+                .get("fast_alg")
+                .and_then(|f| f.get("forward_backward"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut fbr = json!({
+                "vertical": fb.get("vertical").cloned().unwrap_or(json!("implicit")),
+                "epssm": fb.get("epssm").cloned().unwrap_or(json!(0.1)),
+            });
+            // D199: written only when given, so no existing golden changes.
+            for k in ["implicit_solve", "jacobian"] {
+                if let Some(x) = fb.get(k) {
+                    fbr[k] = x.clone();
+                }
+            }
+            body.insert("fast_alg".into(), json!({ "forward_backward": fbr }));
+            // D186: the first stage's frozen operators, as a list.
+            let first = frozen_first_ops(n);
+            if !first.is_empty() {
+                body.insert(
+                    "frozen_first".into(),
+                    Value::Array(first.into_iter().map(|(o, _)| json!(o)).collect()),
+                );
+            }
+            if let Some(Value::Array(frozen)) = b.get("frozen") {
+                let mut list = Vec::new();
+                for (i, f) in frozen.iter().enumerate() {
+                    let fat = ptr(&ptr(&at, "frozen"), i);
+                    list.push(match f {
+                        Value::Object(o) => {
+                            let mut e = o.clone();
+                            for k in ["period", "phase"] {
+                                if let Some(v) = o.get(k) {
+                                    let x = if v.as_i64() == Some(0) {
+                                        json!(0)
+                                    } else {
+                                        dur(v, ptr(&fat, k))?
+                                    };
+                                    e.insert(k.into(), x);
+                                }
+                            }
+                            Value::Object(e)
+                        }
+                        other => other.clone(),
+                    });
+                }
+                body.insert("frozen".into(), Value::Array(list));
+            }
+            // D176: the observeds the fast operators hold at each stage's
+            // predictor (the operators' plan entries list them as `held`).
+            if let Some(h) = b.get("hold") {
+                body.insert("hold".into(), h.clone());
+            }
+            // D197: the hold entries read in the first stage only.
+            if let Some(h) = b.get("hold_first") {
+                body.insert("hold_first".into(), h.clone());
+            }
+            // D177: the observeds they take a substep late (the operators'
+            // plan entries list them as `lagged`).
+            if let Some(l) = b.get("lag") {
+                body.insert("lag".into(), l.clone());
+            }
+            if let Some(c) = b.get("carry") {
+                body.insert("carry".into(), c.clone());
+            }
+            // D178: the observeds the scalar operators take at their mean
+            // over the stage's substeps (their plan entries list them as
+            // `averaged`).
+            if let Some(a) = b.get("average") {
+                body.insert("average".into(), a.clone());
+            }
+            // D181: and those they take at the step's start state (their
+            // plan entries list them as `step_start`).
+            if let Some(a) = b.get("step_start") {
+                body.insert("step_start".into(), a.clone());
+            }
+            // D185: the operators applied by backward Euler after a fast
+            // operator's step, as written.
+            if let Some(e) = b.get("implicit_after") {
+                body.insert("implicit_after".into(), e.clone());
+            }
+            if let Some(bind) = b.get("bind_dt") {
+                body.insert("bind_dt".into(), bind.clone());
+            }
+            // Keep operator-specific bindings separate from the scalar defaults.
+            let scalar_at = ptr(&at, "scalar");
+            let last_at = ptr(&at, "scalar_last");
+            let finish_at = ptr(&at, "finish_last");
+            let after_at = ptr(&at, "implicit_after");
+            let mut scalar_binds = Map::new();
+            let mut finish_binds = Map::new();
+            let mut after_binds = Map::new();
+            for (o, p) in split_ops(n) {
+                let Some(bind) = ops.get(&o).and_then(|op| op.bind_dt.clone()) else {
+                    continue;
+                };
+                if in_part(&p, &scalar_at) || in_part(&p, &last_at) {
+                    scalar_binds.insert(o, bind);
+                } else if in_part(&p, &finish_at) {
+                    finish_binds.insert(o, bind);
+                } else if in_part(&p, &after_at) {
+                    after_binds.insert(o, bind);
+                }
+            }
+            // D184: the stage maps, in order, with each map operator's
+            // bind_dt kept on that map.
+            let stage = stage_map_ops(n);
+            let mut stage_binds = Map::new();
+            for (o, _) in &stage {
+                if let Some(b) = maps.get(o).and_then(|e| e.get("bind_dt")) {
+                    stage_binds.insert(o.clone(), b.clone());
+                }
+            }
+            if !stage.is_empty() {
+                body.insert(
+                    "stage_map".into(),
+                    Value::Array(stage.into_iter().map(|(o, _)| json!(o)).collect()),
+                );
+            }
+            for (key, binds) in [
+                ("scalar_bind_dt", scalar_binds),
+                ("finish_bind_dt", finish_binds),
+                ("stage_map_bind_dt", stage_binds),
+                ("implicit_after_bind_dt", after_binds),
+            ] {
+                if !binds.is_empty() {
+                    body.insert(key.into(), Value::Object(binds));
+                }
+            }
+            out.insert("split_explicit".into(), Value::Object(body));
+        }
+        // Written elsewhere.
+        Kind::Solve => {}
     }
     Ok(Value::Object(out))
 }
@@ -1565,5 +2835,421 @@ mod tests {
             }
         )
         .all(|t| on_fixed_boundary(t, 0.0, 0.3, 0.1)));
+    }
+}
+
+#[cfg(test)]
+mod split_derivative_tests {
+    use super::*;
+    #[test]
+    fn strongest_advancing_use_wins_across_nested_nodes() {
+        use JacobianUse::*;
+        let split = json!({"split_explicit":{"slow":"s","fast":["f","g"]}});
+        let explicit = json!({"split_explicit":{"slow":"g","fast":"h",
+            "fast_alg":{"forward_backward":{"vertical":"explicit"}}}});
+        let node = json!({"sequence":[split,{"subcycle":{"strang":[explicit,{"leaf":"f","frozen":["s"]}]}}]});
+        assert_eq!(jacobian_use(&node, "s"), Some(RhsOnly));
+        assert_eq!(jacobian_use(&node, "f"), Some(Full));
+        assert_eq!(jacobian_use(&node, "g"), Some(ImplicitSplit));
+        assert_eq!(jacobian_use(&node, "h"), Some(RhsOnly));
+        assert_eq!(jacobian_use(&node, "absent"), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression limits (spec/run-config.md §3.4, spec/plan.md §6.8, D182)
+
+/// Every `limits` list of the run config with its pointer and its group
+/// (a subcycle's `group` index sets, D196; empty for `step.limits` and an
+/// ungrouped subcycle): `step.limits`, then each subcycle's, in tree order.
+fn limit_lists<'a>(
+    root: &'a Node,
+    rc: &'a RunConfig,
+) -> Vec<(&'a Vec<Value>, String, Vec<String>)> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(l)) = rc.at("/step/limits") {
+        out.push((l, "/step/limits".to_string(), vec![]));
+    }
+    for n in root.preorder() {
+        if let (Kind::Subcycle(_), Some(Value::Array(l))) = (&n.kind, n.value.get("limits")) {
+            out.push((l, n.key_ptr("limits"), crate::groups::group_sets(n)));
+        }
+    }
+    out
+}
+
+/// Data-fed parameters used by observed or expression step limits.
+pub fn limit_forcing(root: &Node, rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut refs: BTreeSet<String> = observed_limits(root, rc).into_iter().collect();
+    for (_, expr, _) in expr_limits(root, rc) {
+        let mut expression_refs = BTreeSet::new();
+        if limit_shape(&expr, info, &mut expression_refs).is_ok() {
+            refs.extend(expression_refs);
+        }
+    }
+    crate::derived::forcing_of(info, &refs)
+}
+
+/// Data-fed parameters read by map sources, directly or through observeds (D193).
+pub(crate) fn map_forcing(rc: &RunConfig, info: &ModelInfo) -> BTreeSet<String> {
+    if info.data_fed.is_empty() {
+        return BTreeSet::new();
+    }
+    let sources = rc
+        .at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|ops| ops.values())
+        .filter_map(|op| op.get("map").and_then(Value::as_object))
+        .flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_string))
+        .collect();
+    crate::derived::forcing_of(info, &sources)
+}
+
+/// Every expression limit, `(name, expr, group)`, in code-point order of
+/// name (§6.8, D182); `group` is its subcycle's `group` (D196), empty when
+/// it has none.
+pub fn expr_limits(root: &Node, rc: &RunConfig) -> Vec<(String, Value, Vec<String>)> {
+    let mut out = BTreeMap::new();
+    for (list, _, group) in limit_lists(root, rc) {
+        for l in list {
+            if let (Some(n), Some(e)) = (l.get("name").and_then(Value::as_str), l.get("expr")) {
+                out.insert(n.to_string(), (e.clone(), group.clone()));
+            }
+        }
+    }
+    out.into_iter().map(|(n, (e, g))| (n, e, g)).collect()
+}
+
+/// §7.1 (D182): each expression limit, `step.limits` then the subcycles' in
+/// tree order, entries in written order: its name is an identifier without
+/// a dot used by no other expression limit (`limit_expr_invalid` at
+/// `name`); its expression's names resolve (`name_unresolved` at `expr`) and
+/// its shape is one ([`limit_shape`]; `limit_expr_invalid` at `expr`); in a
+/// subcycle with `group`, an array one's shape holds each group set exactly
+/// once (D196).
+fn check_expr_limits(root: &Node, cx: &CheckContext) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (list, base, group) in limit_lists(root, cx.rc) {
+        for (i, l) in list.iter().enumerate() {
+            let Some(e) = l.get("expr") else { continue };
+            let at = ptr(&base, i);
+            let name = l.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !seen.insert(name.to_string()) {
+                return Err(refuse(
+                    codes::LIMIT_EXPR_INVALID,
+                    ptr(&at, "name"),
+                    format!("the expression limit name {name} is used twice"),
+                ));
+            }
+            let shape = limit_shape(e, cx.info, &mut BTreeSet::new())
+                .map_err(|(code, m)| refuse(code, ptr(&at, "expr"), m))?;
+            // A group entry that is not an index set is rule 23's.
+            let sets_known = group
+                .iter()
+                .all(|x| cx.info.index_sets.contains_key(x.as_str()));
+            if !shape.is_empty()
+                && sets_known
+                && crate::groups::group_positions(&shape, &group).is_none()
+            {
+                return Err(refuse(
+                    codes::LIMIT_EXPR_INVALID,
+                    ptr(&at, "expr"),
+                    format!("the expression limit {name} has the shape {shape:?}, which does not hold each of its subcycle's group sets {group:?} exactly once"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+type ShapeError = (&'static str, String);
+
+/// The output symbols and their index sets of an expression limit that is,
+/// at its top, a `faq` with output indices (D196); `None` for any other
+/// expression.
+fn output_faq(e: &Value) -> Option<Vec<(String, Value)>> {
+    let o = e.as_object()?;
+    if o.get("op").and_then(Value::as_str) != Some("faq") {
+        return None;
+    }
+    let out = o.get("output_idx").and_then(Value::as_array)?;
+    if out.is_empty() {
+        return None;
+    }
+    let ranges = o.get("ranges");
+    Some(
+        out.iter()
+            .map(|s| {
+                let s = s.as_str().unwrap_or_default().to_string();
+                let r = ranges
+                    .and_then(|r| r.get(&s))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                (s, r)
+            })
+            .collect(),
+    )
+}
+
+/// The shape of an expression limit (spec/run-config.md §3.4), and the
+/// model names it reads, into `refs`: at its top a `faq` with output
+/// indices (D196) has the shape of the index sets its output symbols range
+/// over, each `{"from": X}` with no set twice; any other expression has
+/// [`expr_shape`]'s.
+pub fn limit_shape(
+    e: &Value,
+    info: &ModelInfo,
+    refs: &mut BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ShapeError> {
+    let Some(outputs) = output_faq(e) else {
+        return expr_shape(e, info, &BTreeSet::new(), refs);
+    };
+    let mut shape = Vec::new();
+    for (sym, r) in &outputs {
+        let set = r
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get("from"))
+            .and_then(Value::as_str)
+            .filter(|x| info.index_sets.contains_key(*x))
+            .ok_or_else(|| {
+                (
+                    codes::LIMIT_EXPR_INVALID,
+                    format!("the expression limit's faq output index {sym:?} does not range over an index set ({{\"from\": X}})"),
+                )
+            })?;
+        if shape.iter().any(|x| x == set) {
+            return Err((
+                codes::LIMIT_EXPR_INVALID,
+                format!("the expression limit's faq output indices range over the index set {set} twice"),
+            ));
+        }
+        shape.push(set.to_string());
+    }
+    let o = e.as_object().expect("a faq");
+    let mut b = BTreeSet::new();
+    if let Some(r) = o.get("ranges").and_then(Value::as_object) {
+        b.extend(r.keys().cloned());
+    }
+    for k in ["expr", "filter"] {
+        if let Some(x) = o.get(k) {
+            expr_shape(x, info, &b, refs)?;
+        }
+    }
+    Ok(shape)
+}
+
+/// The shape of an expression limit (D182), and the model names it reads,
+/// into `refs`: a number, `t` and an index name bound by an enclosing `faq`
+/// are scalars; a model name has its variable's shape; `index` is a scalar;
+/// a `faq` is one when it has no output indices (an array-valued `faq` is
+/// refused: its `reduce` gives the minimum over cells); any other operator
+/// has the one shape of its array arguments, which must agree.
+pub fn expr_shape(
+    e: &Value,
+    info: &ModelInfo,
+    bound: &BTreeSet<String>,
+    refs: &mut BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ShapeError> {
+    let name =
+        |s: &str, refs: &mut BTreeSet<String>| -> std::result::Result<Vec<String>, ShapeError> {
+            if bound.contains(s) || s == "t" {
+                return Ok(vec![]);
+            }
+            if !info.is_name(s) {
+                return Err((
+                    codes::NAME_UNRESOLVED,
+                    format!("{s} is not a name of the flattened model"),
+                ));
+            }
+            refs.insert(s.to_string());
+            Ok(info
+                .array_shapes
+                .get(s)
+                .or_else(|| info.undeclared_axes.get(s))
+                .cloned()
+                .unwrap_or_default())
+        };
+    match e {
+        Value::Number(_) => Ok(vec![]),
+        Value::String(s) => name(s, refs),
+        Value::Object(o) => {
+            let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+            let args = o
+                .get("args")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            match op {
+                "index" => {
+                    if let Some(Value::String(v)) = args.first() {
+                        name(v, refs)?;
+                    }
+                    for a in args.iter().skip(1) {
+                        expr_shape(a, info, bound, refs)?;
+                    }
+                    Ok(vec![])
+                }
+                "faq" => {
+                    let out_idx = o
+                        .get("output_idx")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if out_idx > 0 {
+                        return Err((
+                            codes::LIMIT_EXPR_INVALID,
+                            "an expression limit's faq has output indices; reduce it over every index (a limit is one value)".into(),
+                        ));
+                    }
+                    let mut b = bound.clone();
+                    if let Some(r) = o.get("ranges").and_then(Value::as_object) {
+                        b.extend(r.keys().cloned());
+                    }
+                    for k in ["expr", "filter"] {
+                        if let Some(x) = o.get(k) {
+                            expr_shape(x, info, &b, refs)?;
+                        }
+                    }
+                    Ok(vec![])
+                }
+                "makearray" => Err((
+                    codes::LIMIT_EXPR_INVALID,
+                    "an expression limit cannot contain makearray".into(),
+                )),
+                _ => {
+                    let mut shape: Vec<String> = vec![];
+                    let bindings = o
+                        .get("bindings")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(Map::values);
+                    for a in args.iter().chain(bindings) {
+                        let s = expr_shape(a, info, bound, refs)?;
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if shape.is_empty() {
+                            shape = s;
+                        } else if shape != s {
+                            return Err((
+                                codes::LIMIT_EXPR_INVALID,
+                                format!(
+                                    "an expression limit combines arrays of shapes {shape:?} and {s:?}; its arrays must have one shape"
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(shape)
+                }
+            }
+        }
+        _ => Err((
+            codes::LIMIT_EXPR_INVALID,
+            format!("{e} is not an expression"),
+        )),
+    }
+}
+
+/// `D(FrozenEval.frozen_1)` of an expression limit's document (§6.8, D182):
+/// the expression itself when it is a scalar, else the minimum over the
+/// cells of its shape of the expression read cell by cell, each array
+/// name outside a `faq` read at the cell; a `faq` with output indices
+/// (D196) is reduced over its output symbols instead. With a subcycle's
+/// `group` (D196), the minimum is taken per group: the `faq` keeps as
+/// output indices the symbols of the dimensions holding the group sets, in
+/// the group's order.
+pub fn expr_limit_rhs(e: &Value, info: &ModelInfo, group: &[String]) -> Value {
+    let shape = limit_shape(e, info, &mut BTreeSet::new()).unwrap_or_default();
+    if shape.is_empty() {
+        return e.clone();
+    }
+    fn at_cell(e: &Value, info: &ModelInfo, names: &[String]) -> Value {
+        let is_array =
+            |s: &str| info.array_shapes.contains_key(s) || info.undeclared_axes.contains_key(s);
+        match e {
+            Value::String(s) if is_array(s) => {
+                let mut args = vec![json!(s)];
+                args.extend(names.iter().map(|x| json!(x)));
+                json!({"op": "index", "args": args})
+            }
+            Value::Object(o) => {
+                let op = o.get("op").and_then(Value::as_str).unwrap_or_default();
+                if op == "index" || op == "faq" {
+                    return e.clone();
+                }
+                let mut o = o.clone();
+                if let Some(Value::Array(a)) = o.get("args") {
+                    let a: Vec<Value> = a.iter().map(|x| at_cell(x, info, names)).collect();
+                    o.insert("args".into(), Value::Array(a));
+                }
+                if let Some(Value::Object(bindings)) = o.get_mut("bindings") {
+                    for arg in bindings.values_mut() {
+                        *arg = at_cell(arg, info, names);
+                    }
+                }
+                Value::Object(o)
+            }
+            _ => e.clone(),
+        }
+    }
+    let mut filter = None;
+    let (names, expr): (Vec<String>, Value) = match output_faq(e) {
+        Some(outputs) => {
+            let names: Vec<String> = outputs.into_iter().map(|(s, _)| s).collect();
+            let mut inner = e.as_object().cloned().unwrap_or_default();
+            inner.insert("output_idx".into(), json!([]));
+            if let Some(Value::Object(r)) = inner.get_mut("ranges") {
+                for s in &names {
+                    r.remove(s);
+                }
+            }
+            // With no range left, its `expr` itself, its `filter` the
+            // outer faq's: a faq over no range is not a reduction.
+            let empty = inner
+                .get("ranges")
+                .and_then(Value::as_object)
+                .is_none_or(Map::is_empty);
+            if empty {
+                filter = inner.remove("filter");
+                (names, inner.remove("expr").unwrap_or(Value::Null))
+            } else {
+                (names, Value::Object(inner))
+            }
+        }
+        None => {
+            let names: Vec<String> = (1..=shape.len()).map(|k| format!("_l{k}")).collect();
+            let expr = at_cell(e, info, &names);
+            (names, expr)
+        }
+    };
+    let ranges: Map<String, Value> = names
+        .iter()
+        .zip(&shape)
+        .map(|(n, s)| (n.clone(), json!({"from": s})))
+        .collect();
+    let output_idx: Vec<&String> = group
+        .iter()
+        .filter_map(|x| shape.iter().position(|s| s == x).map(|d| &names[d]))
+        .collect();
+    let mut out = json!({"op": "faq", "args": [], "output_idx": output_idx, "ranges": ranges, "reduce": "min", "expr": expr});
+    if let Some(f) = filter {
+        out["filter"] = f;
+    }
+    out
+}
+
+/// The declaration of an expression limit's `FrozenEval.frozen_1` (§6.8):
+/// a scalar, or, for an array limit of a subcycle with `group` (D196), an
+/// array over the group sets holding each group's value.
+pub fn expr_limit_declaration(e: &Value, info: &ModelInfo, group: &[String]) -> Value {
+    let shape = limit_shape(e, info, &mut BTreeSet::new()).unwrap_or_default();
+    if shape.is_empty() || group.is_empty() {
+        json!({"type": "unknown", "default": 0.0})
+    } else {
+        json!({"type": "unknown", "shape": group, "default": 0.0})
     }
 }

@@ -1,0 +1,44 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D144: Asm and Conv inlined; one operator per process, advanced together by one leaf.",
+  "model": "model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": [
+          "radiation",
+          "pbl"
+        ],
+        "alg": "Rodas4"
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "Rodas4"
+      }
+    ]
+  }
+}

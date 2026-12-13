@@ -1,0 +1,28 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As rodas4, linsolve dense_lu: the reference for rodas4's block solve.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev"
+  },
+  "operators": {
+    "cond": {
+      "select": {
+        "components": "Cond"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "cond",
+    "alg": "Rodas4",
+    "control": {
+      "reltol": 1e-06,
+      "abstol": 1e-09
+    },
+    "linsolve": "dense_lu"
+  }
+}

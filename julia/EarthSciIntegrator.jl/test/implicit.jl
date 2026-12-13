@@ -239,7 +239,26 @@ EarthSciIntegrator.vjp_p!(::NoJacDecay, out, u, p, t, w) = out
             "schedule" => Dict("leaf" => "decay", "alg" => "IMEXEuler", "dt" => 0.1, "imex" => Dict("implicit" => "decay")),
             "step" => Dict("dt" => 2), "adjoint" => Dict("functional" => Dict("sum" => "u", "over" => "time"), "wrt" => ["u0"])
         )
-        @test_throws UnsupportedError build_run(imex; tspan = (0, 2))
+        for solve in ("converged", "linearized")
+            imex["schedule"]["implicit_solve"] = solve
+            @test_throws UnsupportedError build_run(imex; tspan = (0, 2))
+        end
+    end
+
+    @testset "linearized BackwardEuler integral adjoint" begin
+        dt = 0.05
+        cfg = Dict{String, Any}(
+            "esm_integrator" => "0.1.0", "model" => "toy:van_der_pol/nonstiff",
+            "schedule" => Dict("leaf" => "oscillator", "alg" => "BackwardEuler", "implicit_solve" => "linearized", "dt" => dt),
+            "step" => Dict("dt" => dt),
+            "adjoint" => Dict("functional" => Dict("sum" => "y", "over" => "time"), "wrt" => ["u0", "params:numeric"])
+        )
+        run = forward!(build_run(cfg; tspan = (0, dt)))
+        @test isapprox(run.q, dt * run.outputs[end][2][1]; atol = 1.0e-14, rtol = 0)
+        @test replay(run)[3] == run.q
+        _, ū0, p̄ = gradient(run)
+        g = ForwardDiff.gradient(x -> replay(run, x[1:2], x[3:3])[3], vcat(run.u0, run.p))
+        @test isapprox(vcat(ū0, p̄), g; rtol = 1.0e-12)
     end
 
     @testset "jac only from operators whose Jacobian is formed" begin

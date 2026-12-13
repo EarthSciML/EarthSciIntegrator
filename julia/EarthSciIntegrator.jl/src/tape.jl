@@ -49,15 +49,19 @@ struct MapRecord <: TapeRecord
     t::Float64
     dt::Float64
     mask::Vector{Bool}
+    eval_time::Union{Nothing, Float64}
 end
+MapRecord(path, t, dt, mask) = MapRecord(path, t, dt, mask, nothing)
 
-"""A `subcycle` invocation and its number of substeps."""
+"""A `subcycle` invocation and its number of substeps; with `group` or `tolerance` (D196), each group's, in group order (`groups`, empty otherwise)."""
 struct SubcycleRecord <: TapeRecord
     path::String
     t::Float64
     dt::Float64
     n::Int
+    groups::Vector{Int}
 end
+SubcycleRecord(path, t, dt, n) = SubcycleRecord(path, t, dt, n, Int[])
 
 """A macro step: its start, size, and the reason for the size (spec/run-config.md §5)."""
 struct MacroRecord <: TapeRecord
@@ -127,13 +131,18 @@ function _jline(io::IO, r::LeafRecord)
     end
     return print(io, "}")
 end
-_jline(io::IO, r::MapRecord) = print(
-    io, "{\"path\": ", _jstr(r.path), ", \"node\": \"map\", \"t\": ", _jnum(r.t),
-    ", \"dt\": ", _jnum(r.dt), ", \"mask\": [", join(map(_jbool, r.mask), ", "), "]}"
-)
+function _jline(io::IO, r::MapRecord)
+    print(
+        io, "{\"path\": ", _jstr(r.path), ", \"node\": \"map\", \"t\": ", _jnum(r.t),
+        ", \"dt\": ", _jnum(r.dt), ", \"mask\": [", join(map(_jbool, r.mask), ", "), "]"
+    )
+    r.eval_time === nothing || print(io, ", \"eval_time\": ", _jnum(r.eval_time))
+    return print(io, "}")
+end
 _jline(io::IO, r::SubcycleRecord) = print(
     io, "{\"path\": ", _jstr(r.path), ", \"node\": \"subcycle\", \"t\": ",
-    _jnum(r.t), ", \"dt\": ", _jnum(r.dt), ", \"n\": ", r.n, "}"
+    _jnum(r.t), ", \"dt\": ", _jnum(r.dt), ", \"n\": ", r.n,
+    isempty(r.groups) ? "" : ", \"groups\": [" * join(r.groups, ", ") * "]", "}"
 )
 _jline(io::IO, r::MacroRecord) = print(
     io, "{\"path\": ", _jstr(r.path), ", \"node\": \"macro\", \"t\": ", _jnum(r.t),
@@ -180,9 +189,10 @@ function read_tape(io::IO)
             end
             push!(tape, rec)
         elseif node == "map"
-            push!(tape, MapRecord(d["path"], _f(d["t"]), _f(d["dt"]), Bool.(d["mask"])))
+            eval_time = haskey(d, "eval_time") ? _f(d["eval_time"]) : nothing
+            push!(tape, MapRecord(d["path"], _f(d["t"]), _f(d["dt"]), Bool.(d["mask"]), eval_time))
         elseif node == "subcycle"
-            push!(tape, SubcycleRecord(d["path"], _f(d["t"]), _f(d["dt"]), Int(d["n"])))
+            push!(tape, SubcycleRecord(d["path"], _f(d["t"]), _f(d["dt"]), Int(d["n"]), Int.(get(d, "groups", Int[]))))
         elseif node == "macro"
             push!(tape, MacroRecord(d["path"], _f(d["t"]), _f(d["dt"]), d["reason"]))
         elseif node == "solve"
@@ -190,7 +200,7 @@ function read_tape(io::IO)
                 String(z) => (Int.(get(a, "lower", Int[])), Int.(get(a, "upper", Int[])), Int.(get(a, "degenerate", Int[])))
                     for (z, a) in get(d, "active", Dict{String, Any}())
             )
-            push!(tape, SolveRecord(d["path"], _f(d["t"]), _f(d["dt"]), Float64.(d["z"]), Int(d["iterations"]), String.(d["recover"]), active))
+            push!(tape, SolveRecord(d["path"], _f(d["t"]), _f(d["dt"]), Float64.(d["z"]), Int(d["iterations"]), String.(d["recover"]), active, Float64[_f(x) for x in get(d, "last_pass", Any[])]))
         else
             error("unknown tape node kind '$node'")
         end
@@ -219,5 +229,41 @@ struct Checkpoint
     # A `dt_scope` `cell` or `shard` leaf's per-unit controller states and,
     # under `shard`, its composition (spec/partitioning.md §11), by leaf id.
     units::Dict{String, Any}
+    # The parameters the macro step that starts here runs with, when maps
+    # with parameter targets have changed them (D146); `nothing` otherwise.
+    p::Union{Nothing, Vector{Float64}}
+    # Each frozen `every` entry's held tendency (D145), by leaf id, in the
+    # order of the leaf's frozen operators.
+    frozen::Dict{String, Vector{Any}}
 end
+Checkpoint(index, t, u, controllers, units, p) = Checkpoint(index, t, u, controllers, units, p, Dict{String, Vector{Any}}())
+Checkpoint(index, t, u, controllers, units) = Checkpoint(index, t, u, controllers, units, nothing)
 Checkpoint(index, t, u, controllers) = Checkpoint(index, t, u, controllers, Dict{String, Any}())
+
+"""Indexed process-local checkpoints in a temporary file; only offsets stay in memory."""
+struct FileCheckpoints <: AbstractVector{Checkpoint}
+    path::String
+    offsets::Vector{Int64}
+end
+Base.size(c::FileCheckpoints) = (length(c.offsets),)
+Base.IndexStyle(::Type{FileCheckpoints}) = IndexLinear()
+function Base.getindex(c::FileCheckpoints, i::Int)
+    pos = c.offsets[i]
+    return open(c.path, "r") do io
+        seek(io, pos)
+        deserialize(io)::Checkpoint
+    end
+end
+
+save_checkpoint!(checkpoints, ::Nothing, cp) = push!(checkpoints, cp)
+function save_checkpoint!(checkpoints::FileCheckpoints, io::IO, cp)
+    # Serialize first so a single write reports how much of the record reached the stream.
+    buffer = IOBuffer()
+    serialize(buffer, cp)
+    record = take!(buffer)
+    pos = position(io)
+    written = write(io, record)
+    written == length(record) || error("short write to checkpoint file $(checkpoints.path): wrote $written of $(length(record)) bytes")
+    flush(io)
+    return push!(checkpoints.offsets, pos)
+end

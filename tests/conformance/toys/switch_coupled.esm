@@ -1,0 +1,102 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "switch_coupled",
+  "description": "spec/toy-problems.md \u00a71.13: x' = a below 1 and -a above, y' = 2a below x and -2a above, x(0) = 0.6, y(0) = 0. x slides on x = 1 from t = 40; y reaches x at t = 50, where both sides point into y = x too, but x's switch moves y - x: a sliding mode on two coupled surfaces, which the runtime refuses (spec/methods.md \u00a716.7)."
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.6,
+     "description": "first state"
+    },
+    "y": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "second state"
+    },
+    "a": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 0.01,
+     "description": "rate"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "x",
+         1.0
+        ]
+       },
+       "a",
+       {
+        "op": "-",
+        "args": [
+         "a"
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "y"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "y",
+         "x"
+        ]
+       },
+       {
+        "op": "*",
+        "args": [
+         2,
+         "a"
+        ]
+       },
+       {
+        "op": "*",
+        "args": [
+         -2,
+         "a"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 200
+  }
+ }
+}

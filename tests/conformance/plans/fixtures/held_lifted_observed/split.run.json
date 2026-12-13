@@ -1,0 +1,40 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "The particles' and gas's linearized BackwardEuler step (D166) holds Mtc.kg at the step's start (D165): Mtc's operator is not advanced by the leaf. Then Mtc's ForwardEuler step.",
+  "operators": {
+    "transfer": {
+      "select": {
+        "components": [
+          "Host",
+          "Rates"
+        ]
+      }
+    },
+    "mtc": {
+      "select": {
+        "components": "Mtc"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "transfer",
+        "alg": "BackwardEuler",
+        "dt": "step",
+        "implicit_solve": "linearized",
+        "jacobian": "symbolic",
+        "linsolve": "dense_lu"
+      },
+      {
+        "leaf": "mtc",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

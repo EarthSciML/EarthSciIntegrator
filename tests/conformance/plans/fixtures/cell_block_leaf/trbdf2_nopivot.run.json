@@ -1,0 +1,32 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "TRBDF2 with block_lu without pivoting on the cell blocks (D179).",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev"
+  },
+  "operators": {
+    "cond": {
+      "select": {
+        "components": "Cond"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "cond",
+    "alg": "TRBDF2",
+    "control": {
+      "reltol": 1e-06,
+      "abstol": 1e-09
+    },
+    "linsolve": {
+      "block_lu": {
+        "pivot": false
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As box_relax's relax, with last_pass: Salt.W is set to Salt.L at the iterate each cell's last pass started from (D221).",
+  "model": "model.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "solve": "salt",
+    "unknowns": [
+      "Salt.E"
+    ],
+    "method": {
+      "relax": {
+        "capacity": {
+          "Salt.E": "Salt.L"
+        },
+        "measure": {
+          "Salt.E": "Salt.phi"
+        },
+        "snap": {
+          "Salt.E": "Salt.small"
+        },
+        "stop": {
+          "Salt.E": "Salt.full"
+        },
+        "last_pass": {
+          "Salt.W": "Salt.L"
+        }
+      },
+      "converged": {
+        "residual": 0.01
+      },
+      "maxiter": 80
+    },
+    "warm_start": "initial"
+  }
+}

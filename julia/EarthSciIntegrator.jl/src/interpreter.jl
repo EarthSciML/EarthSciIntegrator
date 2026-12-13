@@ -38,8 +38,8 @@ end
     Run
 
 A run of a schedule on a toy problem: the configuration, and after
-[`forward!`](@ref) the tape, the checkpoints (one per macro-step boundary, in
-memory, spec/tape.md §4), the outputs and the statistics.
+[`forward!`](@ref) the checkpoints, the outputs and the statistics. Runs
+with history also keep the tape and all macro-step boundaries (spec/tape.md §4).
 """
 mutable struct Run
     prob::ToyProblem
@@ -60,8 +60,11 @@ mutable struct Run
     # Filled by forward!
     controllers::Dict{String, ControllerState}
     tape::Tape
-    checkpoints::Vector{Checkpoint}
+    checkpoints::Union{Vector{Checkpoint}, FileCheckpoints}
     outputs::Vector{Tuple{Float64, Vector{Float64}}}
+    pending_outputs::Vector{Tuple{Float64, Vector{Float64}}}
+    planned_output::Union{Nothing, PlannedOutput}
+    output_reduction::Float64
     u::Vector{Float64}
     accepted::Int
     rejected::Int
@@ -69,12 +72,137 @@ mutable struct Run
     retcode::String
     failure::String
     q::Float64                        # the integrated functional q(t_f) of a functional over time
+    # `step.limits` (spec/run-config.md §5, D132): the macro steps are then
+    # found as the run goes, from `bounds = [t₀]`; `nothing` under `step.dt`.
+    limits::Any
+    # `every` nodes (spec/run-config.md §4.9): the end of each one's last
+    # firing, by node id, and its value at the start of each macro step (so a
+    # macro step reruns or replays from its checkpoint alone).
+    every_last::Dict{String, Float64}
+    every_at::Vector{Dict{String, Float64}}
+    # The parameters as maps with parameter targets leave them (D146); `nothing`
+    # until one runs in a forward run, which then reads these instead of `p`.
+    pcur::Union{Nothing, Vector{Float64}}
+end
+
+"""
+The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
+product then sum) at or after `t`, of an `every` node.
+"""
+function next_firing(n::EveryNode, t::Float64)
+    k = max(0, floor(Int, (t - n.phase) / n.period) - 1)
+    while n.phase + k * n.period < t
+        k += 1
+    end
+    return n.phase + k * n.period
+end
+
+
+# ---------------------------------------------------------------------------
+# Step limits (spec/run-config.md §5, §4.8; D132)
+
+"""
+A `limits` list: each entry an observed's name or a `{"max": d}`'s `d`, and
+`step.resolution`; for `step.limits`, `after`, the number of leading
+children of the root sequence run before the limits are evaluated (D138),
+0 for none.
+"""
+mutable struct LimitSpec
+    entries::Vector{Any}
+    resolution::Union{Nothing, Float64}
+    after::Int
+end
+
+"""
+`step.after` (spec/run-config.md §5, D138) and a subcycle's `after` (§4.8,
+D182): the position of child `id` of `seq`, the root or the subcycle's child,
+which must be a `sequence`, every child up to it a `solve` node. `what` names
+the key in messages.
+"""
+function after_count(seq, id::String, what::String = "step.after")
+    seq isa SequenceNode || throw(ConfigError("$what: $id needs a sequence"))
+    j = findfirst(c -> c.id == id, seq.children)
+    j === nothing && throw(ConfigError("$what: $id is not a child of the sequence"))
+    for c in seq.children[1:j]
+        # A leading node: a solve, or a map that binds no step size (D196).
+        (c isa SolveNode || (c isa MapNode && isempty(c.bindings))) ||
+            throw(ConfigError("$what: child $(c.id) of the sequence, at or before $id, is not a solve node or a map node without bind_dt"))
+    end
+    return j
+end
+
+"""A leading node's record (a solve's or a map's) with the step's Δ `dt`, which is known only after it ran (D182, D196); another record as it is."""
+stamp_dt(r::TapeRecord, dt) = r
+stamp_dt(r::MapRecord, dt) = MapRecord(r.path, r.t, dt, r.mask, r.eval_time)
+
+"""The [`LimitSpec`](@ref) of a resolved `limits` list (`resolution` set by [`build_run`](@ref))."""
+function limit_spec(list, prob::ToyProblem, what)
+    entries = Any[]
+    for l in list
+        # An expression limit (D182) has the limit document of its name.
+        l isa AbstractDict && haskey(l, "name") && (l = String(l["name"]))
+        if l isa AbstractString
+            haskey(prob.limits, l) ||
+                throw(ConfigError("$what: step limit $l has no limit document; observed limits come from a plan (spec/plan.md §6.8)"))
+            push!(entries, String(l))
+        else
+            push!(entries, parse_duration(l["max"], prob, "$what: limits max"))
+        end
+    end
+    return LimitSpec(entries, nothing, 0)
+end
+
+"""
+    limit_step(prob, L, u, p, t, τ, tail) -> (h, reason, isstop)
+
+spec/run-config.md §5, "The step under limits, exactly": the smallest limit at
+`(u, p, t)` (entries in written order, `<`), floored at the resolution, against
+`τ − t`; the reason is the smallest entry's (its name, or `"max"`), or `tail`
+(`"tstop"`, or `"remaining"` for a subcycle) when `τ` is closer; then the stop
+rule of spec/methods.md §10. A NaN limit is `DtNaN`; a non-positive one, or a
+step that is not a stop and does not advance `t` (`t + h == t`), is
+`DtLessThanMin` (spec/methods.md §12).
+"""
+function limit_step(prob::ToyProblem, L::LimitSpec, u, p, t::Float64, τ::Float64, tail::String)
+    best, src = limit_value(prob, L, u, p, t; tail)
+    h, reason = best <= τ - t ? (best, src) : (τ - t, tail)
+    h, isstop = stop_rule(t, h, τ)
+    # A step too small to move the clock at `t` would never advance it.
+    !isstop && t + h == t &&
+        throw(RunFailure("DtLessThanMin", "step limit $reason gives h = $h, which does not advance t = $t"))
+    return h, reason, isstop
+end
+
+"""
+    limit_value(prob, L, u, p, t; tail = "") -> (value, reason)
+
+The smallest limit of `L` at `(u, p, t)` (entries in written order, `<`),
+floored at the resolution, and the entry that gave it (its name, or
+`"max"`); `(Inf, tail)` with no entries. A NaN limit is `DtNaN`, a
+non-positive one `DtLessThanMin`.
+"""
+function limit_value(prob::ToyProblem, L::LimitSpec, u, p, t::Float64; tail::String = "")
+    best, src = Inf, tail
+    uf, pf = map(_f64, u), map(_f64, p)
+    for e in L.entries
+        v, s = e isa String ? (only(only(frozen_values(prob.limits[e], uf, pf, t))), e) : (Float64(e), "max")
+        isnan(v) && throw(RunFailure("DtNaN", "step limit $s is NaN at t = $t"))
+        v <= 0 && throw(RunFailure("DtLessThanMin", "step limit $s is $v at t = $t"))
+        if v < best
+            best, src = v, s
+        end
+    end
+    if L.resolution !== nothing && isfinite(best)
+        r = L.resolution
+        best = max(r, r * floor(best / r))
+    end
+    return best, src
 end
 
 const _TOP_KEYS = Set(
     [
         "esm_integrator", "model", "operators", "schedule", "step", "partition", "precision",
-        "adjoint", "output", "restart",
+        "adjoint", "output", "restart", "backend",
     ]
 )
 
@@ -89,7 +217,8 @@ come from the conformance case (spec/toy-problems.md §2). Raises
 function build_run(
         config::AbstractDict; tspan, saveat = nothing, prob::ToyProblem = toy_problem(config["model"]),
         p::AbstractVector = prob.p, u0::AbstractVector = prob.u0, tstops::AbstractVector = Float64[],
-        partition::Union{Nothing, AbstractDict} = nothing, threads::Integer = 1, whole_state::Bool = false
+        partition::Union{Nothing, AbstractDict} = nothing, threads::Integer = 1, whole_state::Bool = false,
+        planned_output::Union{Nothing, PlannedOutput} = nothing
     )
     for k in keys(config)
         k in _TOP_KEYS || throw(ConfigError("unknown top-level key '$k'"))
@@ -101,6 +230,9 @@ function build_run(
         haskey(config, k) && throw(UnsupportedError("run-config key '$k' is not implemented in this stage"))
     end
     config["schedule"] == "auto" && throw(UnsupportedError("schedule \"auto\" needs the planner (M2)"))
+    # run-config §7.5, D202: the Julia runtime steps on the host only.
+    get(config, "backend", "host") == "host" ||
+        throw(UnsupportedError("backend \"$(config["backend"])\" is not implemented in the Julia runtime (run-config §7.5)"))
     root = build_node(config["schedule"], prob, "root")
     nodes = allnodes(root)
     ids = [n.id for n in nodes]
@@ -132,8 +264,28 @@ function build_run(
 
     step = get(config, "step", Dict{String, Any}())
     for k in keys(step)
-        k in ("dt", "hit") || throw(UnsupportedError("step.$k is not implemented in this stage"))
+        k in ("dt", "hit", "limits", "resolution", "hit_multiples", "after") || throw(UnsupportedError("step.$k is not implemented in this stage"))
     end
+    # spec/run-config.md §5 (D132): limits, the resolution (which also
+    # floors adaptive subcycles' substeps, §4.8), multiples as tstops.
+    res = haskey(step, "resolution") ? parse_duration(step["resolution"], prob, "step.resolution") : nothing
+    for n in nodes
+        # A subcycle's own resolution, or none, else step.resolution (D142).
+        n isa AdaptiveSubcycleNode && (n.limits.resolution = n.resolution === nothing ? res : n.resolution === :none ? nothing : n.resolution)
+        if n isa GroupedSubcycleNode
+            for L in n.limits
+                L.resolution = n.resolution === nothing ? res : n.resolution === :none ? nothing : n.resolution
+            end
+        end
+    end
+    limits = nothing
+    if haskey(step, "limits")
+        haskey(step, "dt") && throw(ConfigError("step has both dt and limits"))
+        limits = limit_spec(step["limits"], prob, "step")
+        limits.resolution = res
+        haskey(step, "after") && (limits.after = after_count(root, String(step["after"])))
+    end
+    haskey(step, "after") && limits === nothing && throw(ConfigError("step.after needs step.limits (spec/run-config.md §5)"))
     # A plan writes `hit` always, `[]` by default (spec/plan.md §7.3). Its
     # entries name tstop sources (spec/run-config.md §5). The output times
     # are always tstops here, so `output` asks for nothing more; the other
@@ -146,38 +298,90 @@ function build_run(
             throw(ConfigError("step.hit: unknown tstop source '$h' (forcing_refresh, output, restart or events)"))
         h == "output" || h == "forcing_refresh" || throw(UnsupportedError("step.hit '$h' is not implemented in this stage"))
     end
-    haskey(step, "dt") || throw(UnsupportedError("a step without dt (macro steps from the root leaf's accepted steps, D49) is not implemented in this stage"))
-    dt = parse_duration(step["dt"], prob, "step.dt")
+    (haskey(step, "dt") || limits !== nothing) ||
+        throw(UnsupportedError("a step without dt or limits (macro steps from the root leaf's accepted steps, D49) is not implemented in this stage"))
+    dt = limits === nothing ? parse_duration(step["dt"], prob, "step.dt") : NaN
     t0, tf = Float64(tspan[1]), Float64(tspan[2])
 
     # Output times are exactly the listed ones, t_f alone by default; t_f is not
     # added to a list that omits it, and a listed t₀ adds nothing, since the
     # initial state is always reported (spec/run-config.md §7.3).
+    saveat === nothing && planned_output !== nothing && (saveat = planned_output.times)
     outs = saveat === nothing ? [tf] : sort!(unique!(Float64[Float64(x) for x in saveat]))
     for τ in outs
         (t0 <= τ <= tf) || throw(ConfigError("output time $τ outside [$t0, $tf]"))
     end
     filter!(!=(t0), outs)
-    # The forcing epochs of the data the schedule's operators read
+    # The forcing epochs of data the schedule's operators and step limits read
     # (spec/operator-interface.md §8.4.3) are tstops, however the run is
     # built: no step crosses one. They need forcing_refresh in step.hit, as
     # the planner requires (spec/plan.md §7.3). They and the caller's tstops
     # are tstops like the output times, and are not reported.
-    epochs = sort!(unique!(reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])))
+    epochs = reduce(vcat, (forcing_epochs(l.ops) for l in values(leaves)); init = Float64[])
+    for n in nodes
+        if n isa SplitNode
+            append!(epochs, split_forcing_epochs(n))
+        elseif n isa MapNode
+            append!(epochs, forcing_epochs(n.op))
+        end
+    end
+    for l in values(prob.limits)
+        append!(epochs, forcing_epochs(l))
+    end
+    sort!(unique!(epochs))
     filter!(x -> t0 < x <= tf, epochs)
     isempty(epochs) || "forcing_refresh" in hit || throw(
-        ConfigError("an operator of the schedule reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
+        ConfigError("an operator or step limit reads discrete data, so step.hit must list forcing_refresh: no step may cross a forcing refresh time (spec/operator-interface.md §8.4.3, spec/plan.md §7.3)")
     )
     stops = sort!(unique!(vcat(outs, epochs, Float64[Float64(x) for x in tstops if t0 < x <= tf])))
-    bounds, reasons = macro_bounds(t0, tf, dt, stops)
-    for τ in stops
-        # Output times are tstops. Under a fixed step.dt they must be macro-step
-        # boundaries (spec/run-config.md §8 rule 9), except that when the root is a
-        # single leaf they are stops inside its interval (spec/methods.md §10).
-        # A leaf with dt "step" or "accumulated" takes exactly one step of its
-        # interval (spec/run-config.md §4.2), so it cannot land on one.
-        τ in bounds || (root isa LeafNode && (root.dt === nothing || root.dt isa Float64)) ||
-            throw(ConfigError("tstop $τ is not a multiple of step.dt = $dt, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"))
+    # `hit_multiples` (spec/run-config.md §5): every multiple k·m of it from
+    # model time zero in (t₀, t_f], each the binary64 product.
+    if haskey(step, "hit_multiples")
+        m = parse_duration(step["hit_multiples"], prob, "step.hit_multiples")
+        k = floor(Int, t0 / m)
+        while k * m <= tf
+            k * m > t0 && push!(stops, k * m)
+            k += 1
+        end
+        sort!(unique!(stops))
+    end
+    if limits !== nothing
+        # The macro steps are found as the run goes (forward!); every tstop
+        # is landed on, and t_f is the last.
+        bounds, reasons = [t0], String[]
+        stops = sort!(unique!(vcat(stops, tf)))
+        # Under limits the firing times of `every` nodes are tstops
+        # (spec/run-config.md §4.9, §5).
+        for n in nodes
+            n isa EveryNode || continue
+            τ = next_firing(n, t0)
+            while τ <= tf
+                τ > t0 && push!(stops, τ)
+                τ = next_firing(n, nextfloat(τ))
+            end
+        end
+        sort!(unique!(stops))
+    end
+    root_substeps = root isa LeafNode && (root.dt === nothing || root.dt isa Float64)
+    can_add_stops = limits !== nothing || root_substeps
+    if planned_output !== nothing
+        if haskey(config, "adjoint") && config["adjoint"]["functional"]["over"] == "saveat"
+            append!(stops, planned_output.times)
+            sort!(unique!(stops))
+        end
+        can_add_stops && (planned_output = merge_sink_stops!(stops, planned_output, tf))
+    end
+    if limits === nothing
+        bounds, reasons = macro_bounds(t0, tf, dt, stops)
+        if !root_substeps
+            for τ in stops
+                τ in bounds ||
+                    throw(ConfigError("tstop $τ is not a multiple of step.dt = $dt, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"))
+            end
+            if planned_output !== nothing
+                planned_output = merge_sink_stops!(bounds[2:end], planned_output, tf; allow_interior = false)
+            end
+        end
     end
 
     functional = nothing
@@ -190,11 +394,19 @@ function build_run(
     end
     sort!(unique!(bound))
     if haskey(config, "adjoint")
+        any(n -> n isa SplitNode, nodes) && throw(UnsupportedError("the adjoint of split_explicit is not implemented"))
+        has_increments(nodes) && throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
         adj = config["adjoint"]
+        any(n -> n isa EveryNode, nodes) &&
+            throw(UnsupportedError("the adjoint through an every node is not implemented in this stage"))
         for n in nodes
             n isa LeafNode && n.scope !== nothing && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
             )
+            # The frozen sum depends on each step's start state; its adjoint
+            # is not implemented (D145).
+            n isa LeafNode && has_frozen(n.ops) &&
+                throw(UnsupportedError("leaf $(n.id) has frozen operators, whose adjoint is not implemented (D145)"))
         end
         # The reverse of a leaf that advances part of the model state carries
         # the other states' cotangents through unchanged, which is exact when
@@ -208,7 +420,7 @@ function build_run(
                     throw(UnsupportedError("leaf $(n.id): operator $(opname(op)) may read states the leaf does not advance; the adjoint of a leaf through its constants is not implemented (operator-interface.md §1)"))
             end
         end
-        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: M1 checkpoints every macro step in memory"))
+        haskey(adj, "checkpoint") && throw(UnsupportedError("adjoint.checkpoint: pass checkpoint_dir to forward! to store checkpoints on disk"))
         functional = build_functional(adj["functional"], prob)
         if functional.over === :time
             # spec/adjoint.md §2.1: the auxiliary state q' = ψ(u) is integrated by
@@ -218,7 +430,8 @@ function build_run(
                 throw(UnsupportedError("functional.integrate_in naming a leaf other than the root is not implemented in this stage"))
             root isa LeafNode ||
                 throw(UnsupportedError("a functional over \"time\" is implemented for single-leaf schedules only in this stage"))
-            root.method isa IMEXEulerMethod &&
+            # Linearized BackwardEuler uses this method too, with every term implicit.
+            root.imex !== nothing &&
                 throw(UnsupportedError("a functional over \"time\" on an IMEX Euler leaf is not implemented: spec/adjoint.md §2.1 does not say which part integrates q"))
             root.method isa ShuOsherERK &&
                 throw(UnsupportedError("a functional over \"time\" on a Shu–Osher leaf ($(root.tab.name)) is not implemented in this stage"))
@@ -241,7 +454,7 @@ function build_run(
                 wrt_u0 = true
             elseif startswith(w, "params:")
                 pat = w[8:end]
-                # A gridded field's elements (`f[i,j]`, M4) are `fields:`'s.
+                # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
                 scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
                 sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
                 # A name refers to one parameter, refused when bound by bind_dt
@@ -277,7 +490,7 @@ function build_run(
             need = isempty(wrt_p) ? Symbol[] : [:vjp_p]
             # hess_u is zero for an operator linear in u, and is not called
             # for it (operator-interface.md §3).
-            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && op in leaf.imex[2].ops
+            if leaf.method isa IMEXEulerMethod && leaf.method.linearized && (leaf.imex === nothing || op in leaf.imex[2].ops)
                 # The linearized step's adjoint is a one-stage Rosenbrock adjoint (D43).
                 linear_in_u(op) || push!(need, :hess_u)
                 isempty(wrt_p) || push!(need, :hess_p)
@@ -299,7 +512,9 @@ function build_run(
     return Run(
         prob, collect(Float64, p), collect(Float64, u0), root, leaves, (t0, tf), dt, bounds, reasons, outs, stops,
         functional, wrt_u0, wrt_p, bound, Dict{String, ControllerState}(), Tape(), Checkpoint[],
-        Tuple{Float64, Vector{Float64}}[], Float64[], 0, 0, 0, "Default", "", 0.0
+        Tuple{Float64, Vector{Float64}}[], Tuple{Float64, Vector{Float64}}[], planned_output, 0.0,
+        Float64[], 0, 0, 0, "Default", "", 0.0, limits,
+        Dict{String, Float64}(), Dict{String, Float64}[], nothing
     )
 end
 
@@ -378,7 +593,12 @@ mutable struct ExecCtx{M}
     Δmacro::Float64
     occ::Dict{String, Int}
     mode::M
+    increment_params::Union{Nothing, AbstractVector}
+    sample::Union{Nothing, Function}
+    # A map cannot read a time before an enclosing every invocation started.
+    min_map_time::Float64
 end
+ExecCtx(k, Δ, occ, mode, increments = nothing, sample = nothing) = ExecCtx(k, Δ, occ, mode, increments, sample, -Inf)
 
 """Forward mode: controllers on, records written to `tape`."""
 struct ForwardMode
@@ -407,9 +627,45 @@ function next_path!(ctx::ExecCtx, id::String)
     return invocation_path(ctx.k, id, occ)
 end
 
-_params(run::Run, ::ForwardMode) = run.p
+_params(run::Run, ::ForwardMode) = run.pcur === nothing ? run.p : run.pcur
 _params(run::Run, m::ReplayMode) = m.p
+_params(run::Run, ctx::ExecCtx) = ctx.increment_params === nothing ? _params(run, ctx.mode) : ctx.increment_params
+"""The forward run's current parameters for a checkpoint: a copy once a map has changed them (D146), else `nothing`."""
+_pcopy(run::Run) = run.pcur === nothing ? nothing : copy(run.pcur)
 
+"""The frozen tendency operators by owning schedule node."""
+function frozen_operators(run, nodes = allnodes(run.root))
+    result = Dict{String, Vector{FrozenTendency}}()
+    for n in nodes
+        leaf = n isa SplitNode ? n.slow : n
+        leaf isa LeafNode || continue
+        ops = FrozenTendency[f for f in leaf.ops.ops if f isa FrozenTendency]
+        isempty(ops) || (result[n.id] = ops)
+    end
+    return result
+end
+
+split_frozen_operators(run) = frozen_operators(run, filter(n -> n isa SplitNode, allnodes(run.root)))
+
+"""Each node's held frozen tendencies (D145), by id, for a checkpoint."""
+frozen_checkpoint(run) = Dict{String, Vector{Any}}(
+    id => Any[copy(f.held) for f in ops] for (id, ops) in frozen_operators(run)
+)
+
+"""Put back the held frozen tendencies saved at a checkpoint."""
+function restore_frozen!(run, saved, operators = frozen_operators(run))
+    for (id, fs) in operators, (k, f) in enumerate(fs)
+        if haskey(saved, id)
+            copyto!(f.held, saved[id][k])
+        else
+            fill!(f.held, nothing)
+        end
+        fill!(f.pending, nothing)
+    end
+    return nothing
+end
+
+"""An integration failure with its run retcode and diagnostic."""
 struct RunFailure <: Exception
     retcode::String
     msg::String
@@ -468,17 +724,23 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
         visit = outer === nothing ? nothing : (t, x) -> outer(t, _scatter(S, u, x))
         mode = ReplayMode(mode.tape, mode.p, mode.trace, visit, mode.qacc)
     end
-    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode)
-    n0 = length(run.outputs)
+    sample = if ctx.sample === nothing || node !== run.root
+        nothing
+    else
+        full = copy(u)
+        (t, x) -> ctx.sample(t, place!(full, S.dofs, x))
+    end
+    sub = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, mode, ctx.increment_params, sample)
+    n0 = length(run.pending_outputs)
     # The integrand's part over states the leaf does not advance, constant
     # over [ta, tb] (spec/adjoint.md §2.1), added to the invocation's q.
     ψ = node.ψ
     qheld = (ψ === nothing || isempty(ψ.held)) ? nothing : held_integral(ψ, u, tb - ta)
     # `bound` is a new node; whether the leaf is the root is the original's.
     x = _advance!(run, sub, bound, u[S.dofs], ta, tb, node === run.root; qheld, model = u)
-    for i in (n0 + 1):length(run.outputs)
-        t, xi = run.outputs[i]
-        run.outputs[i] = (t, _scatter(S, u, xi))
+    for i in (n0 + 1):length(run.pending_outputs)
+        t, xi = run.pending_outputs[i]
+        run.pending_outputs[i] = (t, _scatter(S, u, xi))
     end
     return _scatter(S, u, x)
 end
@@ -489,7 +751,7 @@ function _advance!(
     )
     path = next_path!(ctx, node.id)
     nb = filter(b -> b.second !== :leaf, node.bindings)
-    pinv = apply_bindings(_params(run, ctx.mode), nb, 0.0, tb - ta, ctx.Δmacro)
+    pinv = apply_bindings(_params(run, ctx), nb, 0.0, tb - ta, ctx.Δmacro)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
     if node.scope !== nothing
@@ -498,14 +760,14 @@ function _advance!(
             throw(UnsupportedError("leaf $(node.id): replaying a dt_scope cell or shard leaf from the tape arrives with M4 (spec/partitioning.md §11)"))
         out = scoped_forward(
             node, node.scope, collect(Float64, u), collect(Float64, model), pinv, ta, tb, path, ctx.Δmacro, stops, ctx.k,
-            run.prob.pnames, run.tspan
+            run.prob.pnames, run.tspan; sample = ctx.sample
         )
         push!(mode.tape, out.record)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
             run.nf += out.nf
-            append!(run.outputs, out.interior)
+            out.record.retcode == "Success" && append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" || throw(
             RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))")
@@ -514,14 +776,14 @@ function _advance!(
     end
     if mode isa ForwardMode
         cs = get!(() -> ControllerState(node.tab.controller), mode.controllers, node.id)
-        out = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops)
+        out = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
         push!(mode.tape, out.record)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
             run.nf += out.nf
             run.q += qheld === nothing ? out.q : out.q + qheld
-            append!(run.outputs, out.interior)
+            append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" ||
             throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)"))
@@ -555,26 +817,58 @@ end
 function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Float64)
     path = next_path!(ctx, node.id)
     Δ = tb - ta
-    p = apply_bindings(_params(run, ctx.mode), node.bindings, Δ, Δ, ctx.Δmacro)
+    p = apply_bindings(_params(run, ctx), node.bindings, Δ, Δ, ctx.Δmacro)
     mode = ctx.mode
     if mode isa ForwardMode
+        t = max(ta, ctx.min_map_time)
         mask = Vector{Bool}(undef, mask_length(node.op, length(u)))
         out = copy(u)               # entries the map does not write stay as they were
-        apply!(node.op, out, mask, u, p, ta, Δ)
-        push!(mode.tape, MapRecord(path, ta, Δ, mask))
+        apply!(node.op, out, mask, u, p, t, Δ)
+        # D146: parameter targets, from the same pre-map state.
+        if !isempty(param_writes(node.op))
+            pn = copy(_params(run, mode))
+            apply_params!(node.op, pn, u, p, t, Δ)
+            run.pcur = pn
+        end
+        # The interval boundary serves subcycle replay.
+        push!(mode.tape, MapRecord(path, ta, Δ, mask, isequal(t, ta) ? nothing : t))
         return out
     else
         rec = tape_record(mode.tape, path, MapRecord, ta, tb)
-        mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, ta))
-        return apply_frozen(node.op, u, p, ta, Δ, rec.mask)
+        t = something(rec.eval_time, ta)
+        mode.trace === nothing || push!(mode.trace, (:map, node, rec, copy(u), p, t))
+        isempty(param_writes(node.op)) ||
+            throw(UnsupportedError("map $(opname(node.op)): replaying a map with parameter targets is not implemented in Julia (D146)"))
+        return apply_frozen(node.op, u, p, t, Δ, rec.mask)
     end
 end
 
-function advance!(run::Run, ctx::ExecCtx, node::SequenceNode, u, ta::Float64, tb::Float64)
-    for c in node.children
-        u = advance!(run, ctx, c, u, ta, tb)
+function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
+    inc = node.increments
+    for i in range
+        child = node.children[i]
+        if inc === nothing
+            u = advance!(run, ctx, child, u, ta, tb)
+            continue
+        end
+        before = u[inc.capture[i]]
+        call = ctx
+        if !isempty(inc.read[i])
+            base = _params(run, ctx.mode)
+            p = Vector{promote_type(eltype(base), eltype(u))}(base)
+            for (j, source, slot) in inc.read[i]
+                p[j] = history[source][slot]
+            end
+            call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
+        end
+        u = advance!(run, call, child, u, ta, tb)
+        push!(history, u[inc.capture[i]] .- before)
     end
     return u
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::SequenceNode, u, ta::Float64, tb::Float64)
+    return advance_sequence!(run, ctx, node, eachindex(node.children), Vector{eltype(u)}[], u, ta, tb)
 end
 
 function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::Float64)
@@ -586,6 +880,71 @@ function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::
     u = advance!(run, ctx, node.children[n], u, ta, tb)
     for i in (n - 1):-1:1
         u = advance!(run, ctx, node.children[i], u, tm, tb)
+    end
+    return u
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::Float64)
+    next_firing(node, ta) < tb || return u
+    a = get(run.every_last, node.id, run.tspan[1])
+    child_ctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, ctx.increment_params, ctx.sample, max(ctx.min_map_time, ta))
+    u = advance!(run, child_ctx, node.child, u, a, tb)
+    run.every_last[node.id] = tb
+    return u
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Float64, tb::Float64)
+    path = next_path!(ctx, node.id)
+    p = _params(run, ctx.mode)
+    a, n = ta, 0
+    mode = ctx.mode
+    recorded = mode isa ReplayMode && node.after > 0 ? tape_record(mode.tape, path, SubcycleRecord, ta, tb) : nothing
+    while a != tb
+        if node.after > 0
+            # D182: the leading solves at the substep's start, then the limits
+            # on the state they leave; their records carry the substep's Δ.
+            seq = node.child
+            history = Vector{eltype(u)}[]
+            if mode isa ForwardMode
+                n0 = length(ctx.mode.tape.records)
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, a)
+                h, _, isstop = limit_step(run.prob, node.limits, u, _params(run, ctx.mode), a, tb, "remaining")
+                b = isstop ? tb : a + h
+                for i in (n0 + 1):length(ctx.mode.tape.records)
+                    r = ctx.mode.tape.records[i]
+                    ctx.mode.tape.records[i] = stamp_dt(r, b - a)
+                end
+            else
+                n < recorded.n || throw(ReplayMismatchError("subcycle $path ended early on the tape"))
+                if n + 1 == recorded.n
+                    b = tb
+                else
+                    # The next leading solve carries the exact boundary. Adding
+                    # the current solve's dt can lose it to floating-point rounding.
+                    s1 = seq.children[1].id
+                    next = invocation_path(ctx.k, s1, get(ctx.occ, s1, 0) + 1)
+                    haskey(mode.tape, next) || throw(ReplayMismatchError("the tape has no record $next"))
+                    r = mode.tape[next]
+                    (r isa Union{SolveRecord, MapRecord} && a < r.t < tb) ||
+                        throw(ReplayMismatchError("the tape record $next is not a solve or map at the next substep boundary"))
+                    b = r.t
+                end
+                u = advance_sequence!(run, ctx, seq, 1:node.after, history, u, a, b)
+            end
+            u = advance_sequence!(run, ctx, seq, (node.after + 1):length(seq.children), history, u, a, b)
+            a, n = b, n + 1
+            continue
+        end
+        h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
+        b = isstop ? tb : a + h
+        u = advance!(run, ctx, node.child, u, a, b)
+        a, n = b, n + 1
+    end
+    if mode isa ForwardMode
+        push!(mode.tape, SubcycleRecord(path, ta, tb - ta, n))
+    else
+        rec = recorded === nothing ? tape_record(mode.tape, path, SubcycleRecord, ta, tb) : recorded
+        rec.n == n || throw(ReplayMismatchError("subcycle $path: tape has $(rec.n) substeps, the replay $n"))
     end
     return u
 end
@@ -609,17 +968,83 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
 end
 
 """
-    forward!(run) -> run
+    forward!(run; history=false, checkpoint_dir=nothing) -> run
 
 Run the schedule forward over the case's interval with every leaf's
-controller on, recording the tape, a checkpoint at every macro-step boundary,
-and the outputs. A non-success return code from any leaf ends the run with
-that code (spec/methods.md §12), stored in `run.retcode` and `run.failure`.
+controller on, recording the outputs and step counts. Adjoint runs, or runs
+with `history=true`, keep the tape and a checkpoint at every macro-step
+boundary. Other runs keep just the initial and final checkpoints.
+A non-success return code from any leaf ends the run with that code
+(spec/methods.md §12), stored in `run.retcode` and `run.failure`.
+
+Pass `checkpoint_dir` to enable history and store its checkpoints in a unique
+temporary file in that directory. Indexed reads load one checkpoint at a time.
+The directory must exist and remain available while using the run. Julia
+removes the temporary file on normal process exit. Each solve uses a new file.
+An error writing the file throws and marks the run unsuccessful.
 """
-function forward!(run::Run)
+function forward!(run::Run; history::Bool = false, checkpoint_dir::Union{Nothing, AbstractString} = nothing)
+    return try
+        checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing, history || run.functional !== nothing)
+        path, io = mktemp(abspath(checkpoint_dir))
+        try
+            return _forward!(run, FileCheckpoints(path, Int64[]), io, true)
+        finally
+            close(io)
+        end
+    catch err
+        run.retcode = "Failure"
+        run.failure = sprint(showerror, err)
+        empty!(run.pending_outputs)
+        rethrow()
+    end
+end
+
+function record_output!(run, streams, stream_only, t, u)
+    stream_sample!(streams, t, u)
+    i = searchsortedfirst(run.output_times, t)
+    memory_time = i <= length(run.output_times) && run.output_times[i] == t
+    if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
+        obs = run.planned_output.times
+        j = searchsortedfirst(obs, t)
+        j <= length(obs) && obs[j] == t && (run.output_reduction += phi(run.functional, u))
+    end
+    if stream_only
+        t == run.tspan[2] && push!(run.outputs, (t, copy(u)))
+    elseif memory_time
+        push!(run.outputs, (t, copy(u)))
+    end
+    return nothing
+end
+
+function drain_output!(run, streams, stream_only)
+    for (t, u) in run.pending_outputs
+        record_output!(run, streams, stream_only, t, u)
+    end
+    empty!(run.pending_outputs)
+    return nothing
+end
+
+function _forward!(run::Run, checkpoints, io, keep_history)
+    streams = open_streams(run.planned_output, run.tspan[1])
+    stream_only = run.planned_output !== nothing && run.planned_output.stream_only
+    stream_sample!(streams, run.tspan[1], run.u0)
+    sample = run.planned_output === nothing ? nothing :
+        (t, u) -> record_output!(run, streams, stream_only, t, u)
+    empty!(run.pending_outputs)
+    run.output_reduction = 0.0
+    run.pcur = nothing
+    restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
+    for n in allnodes(run.root)
+        n isa GroupedSubcycleNode || continue
+        for (child, controllers) in zip(n.children, n.controllers)
+            empty!(controllers)
+            restore_frozen!(run, Dict(), frozen_operators(run, allnodes(child)))
+        end
+    end
     run.tape = Tape()
-    run.checkpoints = Checkpoint[]
+    run.checkpoints = checkpoints
     run.outputs = [(run.tspan[1], copy(run.u0))]
     run.accepted = run.rejected = run.nf = 0
     run.q = 0.0
@@ -628,20 +1053,93 @@ function forward!(run::Run)
     for l in values(run.leaves)
         l.scope === nothing || reset!(l.scope)
     end
+    if run.limits !== nothing
+        # Under step.limits the macro steps are found from the state (D132).
+        resize!(run.bounds, 1)
+        empty!(run.reasons)
+    end
+    empty!(run.every_last)
+    empty!(run.every_at)
+    function checkpoint!(k, t, state)
+        ctrls = Dict(id => copy(c) for (id, c) in run.controllers)
+        cp = Checkpoint(k, t, copy(state), ctrls, scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run))
+        return save_checkpoint!(checkpoints, io, cp)
+    end
     try
-        for k in 0:(length(run.bounds) - 2)
-            ta, tb = run.bounds[k + 1], run.bounds[k + 2]
-            push!(run.checkpoints, Checkpoint(k, ta, copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
-            ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode)
-            u = advance!(run, ctx, run.root, u, ta, tb)
-            push!(run.tape, MacroRecord(string(k), ta, tb - ta, run.reasons[k + 1]))
-            tb in run.output_times && push!(run.outputs, (tb, copy(u)))
+        k = 0
+        ta = run.tspan[1]
+        keep_history || checkpoint!(k, ta, u)
+        while true
+            if run.limits === nothing
+                k + 2 > length(run.bounds) && break
+            else
+                ta == run.tspan[2] && break
+            end
+            if keep_history
+                push!(run.every_at, copy(run.every_last))
+                checkpoint!(k, ta, u)
+            end
+            lead = 0
+            if run.limits !== nothing
+                lead = run.limits.after
+                if lead > 0
+                    # step.after (D138): the leading solve nodes run first,
+                    # at ta, and the limits are evaluated on their result.
+                    ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
+                    n0 = length(run.tape.records)
+                    history = Vector{eltype(u)}[]
+                    u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
+                end
+                τ = next_stop(run.tstops, ta)
+                # The parameters as maps have left them (D146), as Rust's limits read.
+                h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
+                tb = isstop ? τ : ta + h
+                if keep_history
+                    push!(run.bounds, tb)
+                    push!(run.reasons, reason)
+                end
+                if lead > 0
+                    # The leading nodes' records carry the macro step's Δ.
+                    for i in (n0 + 1):length(run.tape.records)
+                        r = run.tape.records[i]
+                        run.tape.records[i] = stamp_dt(r, tb - ta)
+                    end
+                end
+            else
+                tb = run.bounds[k + 2]
+                reason = run.reasons[k + 1]
+            end
+            if lead == 0
+                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
+                u = advance!(run, ctx, run.root, u, ta, tb)
+            else
+                ctx.Δmacro = tb - ta
+                u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+            end
+            keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
+            drain_output!(run, streams, stream_only)
+            record_output!(run, streams, stream_only, tb, u)
+            if !keep_history
+                empty!(run.tape.records)
+                empty!(run.tape.index)
+            end
+            k += 1
+            ta = tb
         end
-        K = length(run.bounds) - 1
-        push!(run.checkpoints, Checkpoint(K, run.bounds[end], copy(u), Dict(id => copy(c) for (id, c) in run.controllers), scope_checkpoint(run)))
+        if !keep_history && run.limits !== nothing && k > 0
+            push!(run.bounds, ta)
+        end
+        (keep_history || k > 0) && checkpoint!(k, ta, u)
+        close_streams!(streams, run.tspan[2])
         run.retcode = "Success"
+        run.failure = ""
     catch e
         e isa RunFailure || rethrow()
+        if !keep_history
+            empty!(run.tape.records)
+            empty!(run.tape.index)
+        end
+        drain_output!(run, streams, stream_only)
         run.retcode = e.retcode
         run.failure = e.msg
     end
@@ -689,18 +1187,29 @@ re-shards exactly as the run did (spec/partitioning.md §6.2, §11). The run's
 own scope states are put back afterwards.
 """
 function rerun_macro(run::Run, k::Integer)
-    cp = run.checkpoints[k + 1]
+    checkbounds(Bool, run.reasons, k + 1) || throw(ReplayMismatchError("no recorded boundary for macro step $k"))
+    cp = get(run.checkpoints, k + 1, nothing)
+    (cp === nothing || cp.index != k) && throw(ReplayMismatchError("no checkpoint for macro step $k; use forward!(run; history=true)"))
     ctrls = Dict(id => copy(c) for (id, c) in cp.controllers)
     tape = Tape()
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
+    run.every_last = isempty(run.every_at) ? Dict{String, Float64}() : copy(run.every_at[k + 1])
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ForwardMode(tape, ctrls))
     held = scope_checkpoint(run)
     for (id, saved) in cp.units
         restore!(run.leaves[id].scope, saved)
     end
+    # The parameters as maps had left them at the checkpoint (D146), and the
+    # held frozen tendencies (D145).
+    pend = run.pcur
+    run.pcur = cp.p === nothing ? nothing : copy(cp.p)
+    fend = frozen_checkpoint(run)
+    restore_frozen!(run, cp.frozen)
     u = try
         advance!(run, ctx, run.root, copy(cp.u), ta, tb)
     finally
+        run.pcur = pend
+        restore_frozen!(run, fend)
         for (id, saved) in held
             restore!(run.leaves[id].scope, saved)
         end
@@ -716,11 +1225,25 @@ Replay macro step `k` from state `u` with parameters `p` (any element types)
 using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
-function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing)
+function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+    isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]
     tape_record(tape, "macro:$k", MacroRecord, ta, tb)
+    isempty(run.every_at) || (run.every_last = copy(run.every_at[k + 1]))
     ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), ReplayMode(tape, p, trace, visit, qacc))
+    if split_history
+        frozen = split_frozen_operators(run)
+        if !isempty(frozen)
+            finish = frozen_checkpoint(run)
+            restore_frozen!(run, run.checkpoints[k + 1].frozen, frozen)
+            try
+                return advance!(run, ctx, run.root, u, ta, tb)
+            finally
+                restore_frozen!(run, finish, frozen)
+            end
+        end
+    end
     return advance!(run, ctx, run.root, u, ta, tb)
 end
 
@@ -733,19 +1256,37 @@ time, in order; `q` is the integrated functional of a functional over time
 (`nothing` otherwise).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+    K = length(run.bounds) - 1
+    if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
+        throw(ReplayMismatchError("replay requires a recorded tape"))
+    end
     T = promote_type(eltype(u0), eltype(p))
     u = convert(Vector{T}, copy(u0))
     pp = convert(Vector{T}, copy(p))
     outputs = Tuple{Float64, Vector{T}}[]
-    visit = (t, x) -> (t in run.output_times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
-    K = length(run.bounds) - 1
+    times = run.output_times
+    if run.planned_output !== nothing && run.functional !== nothing && run.functional.over === :saveat
+        times = sort!(unique!(vcat(times, run.planned_output.times)))
+    end
+    visit = (t, x) -> (t in times && !(t in run.bounds) && push!(outputs, (t, copy(x))))
     haskey(tape, "macro:$K") && throw(ReplayMismatchError("the tape has more than the run's $K macro steps"))
     timefun = run.functional !== nothing && run.functional.over === :time
     qacc = timefun ? Ref{Any}(zero(T)) : nothing
-    for k in 0:(K - 1)
-        u = replay_macro(run, k, u, pp; tape, visit, qacc)
-        tb = run.bounds[k + 2]
-        tb in run.output_times && push!(outputs, (tb, copy(u)))
+    frozen = split_frozen_operators(run)
+    finish = isempty(frozen) ? nothing : frozen_checkpoint(run)
+    restore_frozen!(run, Dict(), frozen)
+    # An external tape can replay a run that kept no per-macro firing state.
+    every_last = run.every_last
+    run.every_last = Dict{String, Float64}()
+    try
+        for k in 0:(K - 1)
+            u = replay_macro(run, k, u, pp; tape, visit, qacc, split_history = false)
+            tb = run.bounds[k + 2]
+            tb in times && push!(outputs, (tb, copy(u)))
+        end
+    finally
+        run.every_last = every_last
+        finish === nothing || restore_frozen!(run, finish, frozen)
     end
     sort!(outputs; by = first)
     return u, outputs, (timefun ? qacc[] : nothing)
@@ -765,6 +1306,9 @@ function functional_value(run::Run, u, outputs, q = run.q)
         return q
     elseif F.over === :final
         return phi(F, u)
+    elseif run.planned_output !== nothing
+        outputs === run.outputs && return run.output_reduction
+        return sum(phi(F, u) for (t, u) in outputs if t in run.planned_output.times)
     else
         return sum(phi(F, u) for (t, u) in outputs if t > run.tspan[1])
     end

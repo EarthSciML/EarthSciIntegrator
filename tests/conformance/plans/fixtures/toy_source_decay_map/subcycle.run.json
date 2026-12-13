@@ -1,0 +1,40 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "subcycle": {
+          "leaf": "source",
+          "alg": "ForwardEuler",
+          "dt": "step"
+        },
+        "limits": [
+          "Box.dtcap"
+        ]
+      },
+      {
+        "map": "decay"
+      }
+    ]
+  },
+  "description": "The source leaf subcycled adaptively under the observed limit Box.dtcap inside a fixed macro step, then the map (spec/run-config.md \u00a74.8, D132)."
+}

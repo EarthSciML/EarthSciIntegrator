@@ -1,0 +1,266 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "cell_block_leaf",
+    "description": "D179: a gas g over lev condenses onto particle masses r over lev x bin at rates k (stiff in bin 2) toward the equilibrium r = K g, with a source s per level. Each level's gas and particle masses form one 3 x 3 cell block of the Jacobian; the levels do not couple. The leaf's states have mixed shapes, so its storage is cell_block, not block_diagonal."
+  },
+  "index_sets": {
+    "lev": {
+      "kind": "interval",
+      "size": 3
+    },
+    "bin": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Cond": {
+      "variables": {
+        "r": {
+          "type": "unknown",
+          "shape": [
+            "lev",
+            "bin"
+          ],
+          "default": 0.1,
+          "description": "particle mass"
+        },
+        "g": {
+          "type": "unknown",
+          "shape": [
+            "lev"
+          ],
+          "default": 1.0,
+          "description": "gas"
+        },
+        "k": {
+          "type": "parameter",
+          "shape": [
+            "bin"
+          ],
+          "default": [
+            5.0,
+            50.0
+          ],
+          "description": "condensation rate"
+        },
+        "K": {
+          "type": "parameter",
+          "shape": [
+            "bin"
+          ],
+          "default": [
+            1.0,
+            2.0
+          ],
+          "description": "equilibrium ratio"
+        },
+        "s": {
+          "type": "parameter",
+          "shape": [
+            "lev"
+          ],
+          "default": [
+            0.1,
+            0.5,
+            1.0
+          ],
+          "description": "gas source"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "r"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l",
+              "b"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              },
+              "b": {
+                "from": "bin"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "k",
+                    "b"
+                  ]
+                },
+                {
+                  "op": "-",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g",
+                        "l"
+                      ]
+                    },
+                    {
+                      "op": "/",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "r",
+                            "l",
+                            "b"
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "K",
+                            "b"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "+",
+                  "args": [
+                    1,
+                    {
+                      "op": "index",
+                      "args": [
+                        "r",
+                        "l",
+                        "b"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "g"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "faq",
+            "args": [],
+            "output_idx": [
+              "l"
+            ],
+            "ranges": {
+              "l": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "s",
+                    "l"
+                  ]
+                },
+                {
+                  "op": "faq",
+                  "args": [],
+                  "output_idx": [],
+                  "ranges": {
+                    "b": {
+                      "from": "bin"
+                    }
+                  },
+                  "expr": {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "index",
+                        "args": [
+                          "k",
+                          "b"
+                        ]
+                      },
+                      {
+                        "op": "-",
+                        "args": [
+                          {
+                            "op": "index",
+                            "args": [
+                              "g",
+                              "l"
+                            ]
+                          },
+                          {
+                            "op": "/",
+                            "args": [
+                              {
+                                "op": "index",
+                                "args": [
+                                  "r",
+                                  "l",
+                                  "b"
+                                ]
+                              },
+                              {
+                                "op": "index",
+                                "args": [
+                                  "K",
+                                  "b"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "+",
+                        "args": [
+                          1,
+                          {
+                            "op": "index",
+                            "args": [
+                              "r",
+                              "l",
+                              "b"
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 10
+    }
+  }
+}

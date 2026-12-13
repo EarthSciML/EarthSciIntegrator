@@ -1,0 +1,54 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "vertical": {
+      "select": {
+        "locality": "column"
+      }
+    },
+    "horizontal": {
+      "select": {
+        "locality": "stencil"
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "description": "An implicit column leaf (vertical diffusion and the pointwise exchange, Rodas4 with a banded solve, D131) after an explicit stencil leaf.",
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "horizontal",
+        "alg": "SSPRK33",
+        "dt": 0.05
+      },
+      {
+        "leaf": [
+          "vertical",
+          "chemistry"
+        ],
+        "alg": "Rodas4",
+        "linsolve": {
+          "banded": {}
+        },
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-10
+        }
+      }
+    ]
+  }
+}

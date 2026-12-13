@@ -38,7 +38,7 @@ pub struct OperatorRefs {
 }
 
 /// Whether the JSON object `m` is an operator reference.
-fn is_reference(m: &Map<String, Value>) -> bool {
+pub(crate) fn is_reference(m: &Map<String, Value>) -> bool {
     m.get("op").and_then(Value::as_str) == Some(APPLY_OPERATOR)
 }
 

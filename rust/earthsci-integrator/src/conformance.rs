@@ -181,7 +181,7 @@ pub fn run_case(case: &Case, paths: &Paths) -> CaseReport {
     };
     let u0 = spec.u0();
     let p = spec.problem.p.clone();
-    let fwd = match spec.forward(&u0, &p) {
+    let fwd = match spec.forward_with_history(&u0, &p) {
         Ok(f) => f,
         Err(e) => {
             rep.error = Some(e.to_string());
@@ -550,7 +550,11 @@ fn check_exact_discrete(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, rtol: f64) -
             spec.problem.name
         ));
     }
-    let n = fwd.checkpoints.len() - 1;
+    let n = fwd
+        .checkpoints
+        .last()
+        .expect("a run has checkpoints")
+        .macro_index;
     let exact = source_decay_map_exact(spec.problem.u0[0], &spec.problem.p, spec.macro_dt, n);
     let got = fwd.final_state()[0];
     let e = rel(got, exact);
@@ -640,15 +644,19 @@ pub fn check_fd(
     let scale = |x: f64| if x != 0.0 { x.abs() } else { 1.0 };
     // The size of each state component over the run, for those starting at 0.
     let mut usize_ = vec![0.0f64; nu];
-    for u in fwd
-        .checkpoints
-        .iter()
-        .map(|c| &c.u)
-        .chain(fwd.outputs.iter().map(|o| &o.1))
-    {
+    let mut measure = |u: &[f64]| {
         for (m, x) in usize_.iter_mut().zip(u) {
             *m = m.max(x.abs());
         }
+    };
+    for i in 0..fwd.checkpoint_count() {
+        match fwd.checkpoint(i) {
+            Ok(cp) => measure(&cp.u),
+            Err(e) => return Outcome::Fail(e.to_string()),
+        }
+    }
+    for (_, u) in &fwd.outputs {
+        measure(u);
     }
     let uscale = |j: usize| {
         if u0[j] != 0.0 {
@@ -775,7 +783,14 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             return Outcome::Fail(format!("replay differs at {}", a.path()));
         }
     }
-    for (a, b) in rep.checkpoints.iter().zip(&fwd.checkpoints) {
+    if rep.checkpoint_count() != fwd.checkpoint_count() {
+        return Outcome::Fail("replay produced a different number of checkpoints".into());
+    }
+    for i in 0..fwd.checkpoint_count() {
+        let (a, b) = match (rep.checkpoint(i), fwd.checkpoint(i)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Outcome::Fail(e.to_string()),
+        };
         if a.t.to_bits() != b.t.to_bits() || !same(&a.u, &b.u) {
             return Outcome::Fail(format!(
                 "replayed state differs at macro step {}",
@@ -789,18 +804,33 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
         }
     }
     let index = fwd.tape.index();
-    let nmacro = fwd.checkpoints.len() - 1;
+    let nmacro = fwd.checkpoint_count() - 1;
     for k in 0..nmacro {
-        let cp = &fwd.checkpoints[k];
+        let (cp, expected) = match (fwd.checkpoint(k), fwd.checkpoint(k + 1)) {
+            (Ok(cp), Ok(expected)) => (cp, expected),
+            (Err(e), _) | (_, Err(e)) => return Outcome::Fail(e.to_string()),
+        };
         let (t0, delta) = match index.get(k.to_string().as_str()) {
             Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
             _ => return Outcome::Fail(format!("no macro record {k}")),
         };
-        let t1 = fwd.checkpoints[k + 1].t;
+        let t1 = expected.t;
         let mut u = cp.u.clone();
         let mut persist = cp.leaves.clone();
-        let recs = match spec.macro_step(k, &mut u, &mut persist, p, t0, t1, delta, None, None) {
-            Ok(mo) => mo.records,
+        let mut every = cp.every.clone();
+        let (recs, pnext) = match spec.macro_step(
+            k,
+            &mut u,
+            &mut persist,
+            &cp.p,
+            t0,
+            t1,
+            delta,
+            None,
+            None,
+            &mut every,
+        ) {
+            Ok(mo) => (mo.records, mo.p.unwrap_or_else(|| cp.p.clone())),
             Err(e) => return Outcome::Fail(format!("controller-on replay of macro step {k}: {e}")),
         };
         let seg = fwd.tape.macro_segment(k);
@@ -815,17 +845,110 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             t: t1,
             u,
             leaves: persist,
+            p: pnext,
+            every,
         };
-        if !next.bitwise_eq(&fwd.checkpoints[k + 1]) {
+        if !next.bitwise_eq(&expected) {
             return Outcome::Fail(format!(
                 "controller-on replay of macro step {k} does not reproduce the next checkpoint bitwise"
             ));
         }
     }
     let (acc, _) = fwd.tape.step_counts();
+    let resumed = match check_resume(spec, fwd) {
+        Ok(n) => n,
+        Err(e) => return Outcome::Fail(e),
+    };
     Outcome::Pass(format!(
-        "{nmacro} macro steps, {acc} accepted steps, end state bitwise equal; checkpoints reproduced with the controller on"
+        "{nmacro} macro steps, {acc} accepted steps, end state bitwise equal; checkpoints reproduced with the controller on; resumed from {resumed} checkpoints bitwise"
     ))
+}
+
+/// A run resumed from a checkpoint of `fwd`, a forward run of `spec` with
+/// history, is the rest of `fwd` bitwise (spec/tape.md §6, D198): every
+/// later checkpoint, the tape from there on, the outputs after it and the
+/// step counts. Tries up to five checkpoints spread over the run, the
+/// first and last interior ones included. Returns how many it tried.
+pub fn check_resume<T: crate::Scalar>(
+    spec: &RunSpec<T>,
+    fwd: &ForwardRun<T>,
+) -> Result<usize, String> {
+    let n = fwd.checkpoint_count();
+    if n < 3 {
+        return Ok(0);
+    }
+    let interior = n - 2;
+    let picks: Vec<usize> = if interior <= 5 {
+        (1..=interior).collect()
+    } else {
+        (0..5).map(|j| 1 + j * (interior - 1) / 4).collect()
+    };
+    for &i in &picks {
+        let cp = fwd.checkpoint(i).map_err(|e| e.to_string())?;
+        let r = spec
+            .forward_from_with_history(&cp)
+            .map_err(|e| format!("resume at macro step {}: {e}", cp.macro_index))?;
+        let at = |m: &str| {
+            format!(
+                "resumed at macro step {} (t = {}): {m}",
+                cp.macro_index, cp.t
+            )
+        };
+        if r.checkpoint_count() != n - i {
+            return Err(at("a different number of checkpoints"));
+        }
+        for j in 0..n - i {
+            let (a, b) = (
+                r.checkpoint(j).map_err(|e| e.to_string())?,
+                fwd.checkpoint(i + j).map_err(|e| e.to_string())?,
+            );
+            if !a.bitwise_eq(&b) {
+                return Err(at(&format!("checkpoint {} differs", b.macro_index)));
+            }
+        }
+        // The tape after macro step i - 1's record.
+        let prev = (cp.macro_index - 1).to_string();
+        let from = fwd
+            .tape
+            .records
+            .iter()
+            .position(|x| matches!(x, crate::tape::TapeRecord::Macro { path, .. } if *path == prev))
+            .map_or(0, |p| p + 1);
+        let tail = &fwd.tape.records[from..];
+        if r.tape.records.len() != tail.len()
+            || !r
+                .tape
+                .records
+                .iter()
+                .zip(tail)
+                .all(|(a, b)| a.bitwise_eq(b))
+        {
+            return Err(at("the tape differs"));
+        }
+        let (acc, rej) = Tape {
+            records: tail.to_vec(),
+        }
+        .step_counts();
+        if (r.accepted, r.rejected) != (acc, rej) {
+            return Err(at("the step counts differ"));
+        }
+        let same = |a: &(f64, Vec<T>), b: &(f64, Vec<T>)| {
+            a.0.to_bits() == b.0.to_bits()
+                && a.1.len() == b.1.len()
+                && a.1
+                    .iter()
+                    .zip(&b.1)
+                    .all(|(x, y)| x.to_bits_u64() == y.to_bits_u64())
+        };
+        let later: Vec<_> = fwd.outputs.iter().filter(|o| o.0 > cp.t).collect();
+        if r.outputs.len() != later.len() + 1
+            || !same(&r.outputs[0], &(cp.t, cp.u.clone()))
+            || !r.outputs[1..].iter().zip(&later).all(|(a, b)| same(a, b))
+        {
+            return Err(at("the outputs differ"));
+        }
+    }
+    Ok(picks.len())
 }
 
 /// Default paths relative to the repository root.

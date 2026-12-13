@@ -1,0 +1,74 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "switch_cross",
+  "description": "spec/toy-problems.md \u00a71.12, the control of issue #81: x' = a below x_c and 10 a above, x(0) = 0, so x crosses x_c once at t = 100 s: x = a t up to t = 100, then x_c + 10 a (t - 100)."
+ },
+ "models": {
+  "M": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "units": "1",
+     "default": 0.0,
+     "description": "state"
+    },
+    "a": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 0.01,
+     "description": "rate below the threshold"
+    },
+    "b": {
+     "type": "parameter",
+     "units": "1/s",
+     "default": 0.01,
+     "description": "rate above the threshold"
+    },
+    "x_c": {
+     "type": "parameter",
+     "units": "1",
+     "default": 1.0,
+     "description": "threshold"
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "x",
+         "x_c"
+        ]
+       },
+       "a",
+       {
+        "op": "*",
+        "args": [
+         10,
+         "a"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 200
+  }
+ }
+}

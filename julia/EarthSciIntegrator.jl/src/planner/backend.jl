@@ -78,7 +78,7 @@ EarthSciASTDiff refusal is `band_model_failed` at `/model`, naming `what`.
 """
 function document_bands(flat::EarthSciAST.FlattenedSystem, what::AbstractString; coefficients::Bool = true)
     try
-        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(flat); wrt = :states, coefficients)
+        return EarthSciASTDiff.jacobian_bands(EarthSciASTDiff.sysview(diff_flat(flat)); wrt = :states, coefficients)
     catch e
         e isa PlannerRefusal && rethrow()
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate $what: " * sprint(showerror, e))
@@ -126,6 +126,10 @@ mutable struct OperatorArtifacts
     time_entries::Union{Nothing, Vector{EarthSciASTDiff.JacEntry}}
     time::Union{Nothing, DerivedDocument}
     time_built::Union{Nothing, BuiltDocument}
+    # An operator with held observeds (§5.4.1, §6.9): its held-values
+    # document and its build.
+    held::Union{Nothing, DerivedDocument}
+    held_built::Union{Nothing, BuiltDocument}
 end
 
 """
@@ -155,13 +159,29 @@ mutable struct DiffBackend <: PlanBackend
     # An algebraic operator's parameter products (spec/plan.md §6.6, D127),
     # by operator: (kind, document) pairs, and each product's plan-entry io.
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
+    # The map and limit documents (spec/plan.md §6.8, D132), by derived path.
+    observed_docs::Dict{String, Any}
+    # Which of pass 8's checks run (spec/plan.md §8.1, D188): "structural",
+    # or "full", which adds `band_model` and `time_band_model`.
+    validate::String
 end
-DiffBackend() = DiffBackend(
+DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
     Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(),
-    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}()
+    Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate)
 )
+
+"""
+    check_validate(v) -> String
+
+The `validate` option (spec/plan.md §8.1, D188): `"structural"`, the
+default, or `"full"`; anything else is an `ArgumentError`.
+"""
+function check_validate(v::AbstractString)
+    v in ("structural", "full") || throw(ArgumentError("validate must be \"structural\" or \"full\", not $(repr(v))"))
+    return String(v)
+end
 
 """Bind `b` to the planning context `ctx`, dropping everything derived from another one."""
 function bind!(b::DiffBackend, ctx)
@@ -175,6 +195,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.frozen)
     empty!(b.frozen_bands)
     empty!(b.products)
+    empty!(b.observed_docs)
     return b
 end
 
@@ -467,13 +488,17 @@ function refuse_failing_term(b::DiffBackend, ctx, terms::AbstractVector{Term})
     return nothing
 end
 
-"""The operator's artifacts, building its right-hand-side document and bands on first use."""
-function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
+"""The operator's artifacts. Pass 4 selects the band mode on first use."""
+function artifacts!(b::DiffBackend, ctx, op::PlanOperator; coefficients::Bool = true)
     bind!(b, ctx)
     haskey(b.ops, op.name) && return b.ops[op.name]
-    d = DerivedDocument(is_algebraic(op) ? residual_document(ctx.model, op.name, op) : rhs_document(ctx.model, op.name, op.terms))
+    # §5.4.1: an operator with held observeds sees the model with them as
+    # states.
+    om = is_algebraic(op) ? ctx.model : op_model(ctx, op.name)
+    d = DerivedDocument(is_algebraic(op) ? residual_document(ctx.model, op.name, op) : rhs_document(om, op.name, op.terms))
     entries = try
-        document_bands(d.flat, "operator $(op.name)")
+        # A band into a held observed is a constant of the step (§5.4.1).
+        filter!(en -> !(String(en.v) in om.held), document_bands(d.flat, "operator $(op.name)"; coefficients))
     catch e
         (e isa PlannerRefusal && e.code == "band_model_failed") || rethrow()
         # Pass 2 read the terms' structure only; a term whose full mode
@@ -485,8 +510,8 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator)
     end
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
-        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(d.flat),
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing
+        d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(diff_flat(d.flat)),
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a
 end
@@ -530,9 +555,56 @@ function time_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.time_built === nothing
         L = layout!(b, ctx)
-        a.time_built = build_document(time_document!(b, ctx, op).flat, L, ctx.time; fields = time_fields(L, a.time_entries))
+        a.time_built = build_document(
+            time_document!(b, ctx, op).flat, L, ctx.time; fields = time_fields(L, a.time_entries), probes = held_probes(ctx, op)
+        )
     end
     return a.time_built
+end
+
+"""The held states of operator `op`'s documents (§5.4.1), each with its extents, in order: the `probes` its builds keep the slots of."""
+held_probes(ctx, op::PlanOperator) = Pair{String, Vector{Int}}[
+    o => Int[ctx.model.sizes[X] for X in observed_shape(ctx.model, o)] for o in get(ctx.held, op.name, String[])
+]
+
+"""
+    held_document!(b, ctx, op) -> Union{Nothing, DerivedDocument}
+
+§6.9 (D165): the held-values document of an operator with held observeds,
+built on first use: §6.5's frozen residual document of them, `FrozenEval.frozen_k`
+the `k`-th; `nothing` for an operator without held observeds.
+"""
+function held_document!(b::DiffBackend, ctx, op::PlanOperator)
+    haskey(ctx.held, op.name) || return nothing
+    a = artifacts!(b, ctx, op)
+    a.held === nothing && (a.held = observed_document(ctx.model, op.name, ctx.held[op.name]))
+    return a.held
+end
+
+"""
+    hold!(b, ctx, op, u, t, F)
+
+Sets the held states of operator `op`'s built documents (§5.4.1) to the
+held observeds' values at `(u, t)` with forcing `F`, from its held-values
+document; a no-op for an operator without held observeds.
+"""
+function hold!(b::DiffBackend, ctx, op::PlanOperator, u, t, F)
+    d = held_document!(b, ctx, op)
+    d === nothing && return
+    a = b.ops[op.name]
+    if a.held_built === nothing
+        probes = Pair{String, Vector{Int}}[
+            frozen_state(k) => last(p) for (k, p) in enumerate(held_probes(ctx, op))
+        ]
+        a.held_built = build_document(d.flat, layout!(b, ctx), ctx.time; probes)
+    end
+    H = a.held_built
+    du = eval_slots(H, u, t, F)
+    vals = Vector{Float64}[du[s] for s in H.probes]
+    for B in (a.rhs_built, a.jac_built, a.time_built)
+        B === nothing || (B.held[] = vals)
+    end
+    return
 end
 
 layout!(b::DiffBackend, ctx) = (bind!(b, ctx); b.layout === nothing ? (b.layout = DofLayout(ctx.model)) : b.layout)
@@ -573,7 +645,18 @@ end
 function samples!(b::DiffBackend, ctx)
     bind!(b, ctx)
     b.samples === nothing || return b.samples
-    return b.samples = sampled_states(initial_state!(b, ctx), ctx.time)
+    u0 = initial_state!(b, ctx)
+    scales = get(ctx.config, "sampling_scale", Dict{String, Any}())     # D152
+    L = layout!(b, ctx)
+    samples = sampled_states(u0, ctx.time; base = sampling_base(u0, L, scales))
+    for (t, u) in samples
+        i = findfirst(x -> !isfinite(x), u)
+        i === nothing || refuse(
+            "validation_band_model_failed", "/model",
+            "sampled state $(L.names[i]) at t = $t is non-finite ($(u[i]))"
+        )
+    end
+    return b.samples = samples
 end
 
 """
@@ -586,7 +669,7 @@ is first does not matter.
 function rhs_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.rhs_built === nothing
-        a.rhs_built = build_document(a.rhs.flat, layout!(b, ctx), ctx.time)
+        a.rhs_built = build_document(a.rhs.flat, layout!(b, ctx), ctx.time; probes = held_probes(ctx, op))
         u0 = a.rhs_built.u0[a.rhs_built.perm]
         if b.u0 === nothing
             b.u0 = u0
@@ -615,8 +698,10 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
-        a.jac_built = build_document(jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands))
-        a.points = band_points(L, a.bands)
+        a.jac_built = build_document(
+            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands), probes = held_probes(ctx, op)
+        )
+        a.points = band_points(L, a.bands; operators = a.rhs.flat.template_registry)
     end
     return a.jac_built
 end
@@ -646,11 +731,74 @@ counts as the observed it stands for.
 """
 function linear_in_u(m::PlanModel, entries)
     names = Set{String}(intermediate_observed(n) for en in entries for n in EarthSciAST.free_variables(en.band.coef))
+    return state_independent(m, names)
+end
+
+function state_independent(m::PlanModel, names)
     any(n -> is_state(m, n), names) && return false
     for o in live_observeds(m, names), r in get(m.observed_rhs, o, ASTExpr[])
         any(n -> is_state(m, n), EarthSciAST.free_variables(r)) && return false
     end
     return true
+end
+
+"""
+Linearity from the local derivatives before recurrence composition (§5.4).
+A path through a recurrence is linear if its incoming bands and the lag
+bands along the path are state-independent.
+"""
+function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
+    recurrence_rows = Dict(r.name => EarthSciASTDiff.JacEntry[] for r in ext.recurrences)
+    for en in ext.rec_rows
+        push!(recurrence_rows[en.u], en)
+    end
+    names = Set{String}()
+    function record_band!(band)
+        union!(names, EarthSciAST.free_variables(band.coef))
+        for index in band.cidx
+            union!(names, EarthSciAST.free_variables(index))
+        end
+        band.guard === nothing || union!(names, EarthSciAST.free_variables(band.guard))
+        return nothing
+    end
+
+    # Collect all bands on paths to an unheld state before walking the
+    # observed definitions, so shared dependencies are visited once.
+    memo = Dict{String, Bool}()
+    function reaches_state(column)
+        rows = get(recurrence_rows, column, nothing)
+        rows === nothing && return !(column in m.held)
+        return get!(memo, column) do
+            reachable = false
+            for en in rows
+                en.v == column && continue
+                reaches_state(en.v) || continue
+                record_band!(en.band)
+                reachable = true
+            end
+            if reachable
+                for en in rows
+                    en.v == column && record_band!(en.band)
+                end
+            end
+            return reachable
+        end
+    end
+    for en in ext.rows
+        reaches_state(en.v) && record_band!(en.band)
+    end
+    return state_independent(m, Set{String}(intermediate_observed(n) for n in names))
+end
+
+function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
+    ext = try
+        EarthSciASTDiff.extended_bands(sv)
+    catch e
+        e isa InterruptException && rethrow()
+        refuse_failing_term(b, ctx, op.terms)
+        refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate operator $(op.name): " * sprint(showerror, e))
+    end
+    return pattern_linearity(ctx.model, ext)
 end
 
 """`true` when the operator's right-hand-side document references `t` in a state equation or in the definition of an observed it keeps (§5.4)."""
@@ -719,18 +867,147 @@ function check_full_locality(op::PlanOperator, bands, m::PlanModel, axes::Axes)
     return nothing
 end
 
-function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
-    a = artifacts!(b, ctx, op)
-    m, axes = ctx.model, ctx.axes
-    # The cells are the run config's horizontal and vertical axes (§5.4, D123).
-    cax = cell_axes(axes)
-    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv; cell_axes = cax)
-    s = Dict{String, Any}(
-        "class" => String(cls),
-        "linear_in_u" => linear_in_u(m, a.entries),
-        "depends_on_t" => depends_on_t(m, op),
-        "bands" => Any[a.band_dicts...]
+struct CellBandVariable
+    extents::Vector{Int}
+    cell_dims::Vector{Int}
+    inner_dims::Vector{Int}
+    offset::Int
+end
+
+function local_element(variable::CellBandVariable, point)
+    index, stride = variable.offset + 1, 1
+    for d in variable.inner_dims
+        index += (point[d] - 1) * stride
+        stride *= variable.extents[d]
+    end
+    return index
+end
+
+# Check the guarded band points before any factorization. For a pointwise
+# operator, keep just the distinct off-diagonal couplings in the cell.
+function sparse_cell_blocks(a::OperatorArtifacts, axes, collect_pattern)
+    names = sort!(unique([n for en in a.entries for n in (en.u, en.v)]))
+    sizes = EarthSciASTDiff._ctx(a.sv).index_sets
+    vars = Dict{String, CellBandVariable}()
+    size = 0
+    for name in names
+        variable = get(a.sv.variables, name, nothing)
+        (variable === nothing || variable.shape === nothing) && return nothing
+        shape = variable.shape
+        cell_dims = Int[]
+        for axis in axes
+            dims = findall(==(axis), shape)
+            length(dims) == 1 || return nothing
+            push!(cell_dims, only(dims))
+        end
+        inner_dims = setdiff(eachindex(shape), cell_dims)
+        extents = Int[sizes[d] for d in shape]
+        vars[name] = CellBandVariable(extents, cell_dims, inner_dims, size)
+        size += prod(d -> extents[d], inner_dims; init = 1)
+    end
+    pattern = Set{Tuple{Int, Int}}()
+    for (k, en) in enumerate(a.entries)
+        row, col = vars[en.u], vars[en.v]
+        function visit(r, _, c)
+            length(c) == length(col.extents) || return false
+            all(d -> 1 <= c[d] <= col.extents[d], eachindex(c)) || return true
+            all(d -> r[row.cell_dims[d]] == c[col.cell_dims[d]], eachindex(axes)) || return false
+            if collect_pattern
+                i, j = local_element(row, r), local_element(col, c)
+                i == j || push!(pattern, (i, j))
+            end
+            return true
+        end
+        same_cell = if band_has_references(a.band_dicts[k])
+            walk_band_points(visit, a.bands[k], a.rhs.flat.template_registry)
+        else
+            EarthSciASTDiff._all_points(visit, en.band)
+        end
+        same_cell || return nothing
+    end
+    return (; axes, names, vars, size, pattern)
+end
+
+# The leaves store each index's current Markowitz cost. Internal nodes
+# store the cheapest descendant, with ties resolved by natural index.
+function update_pivot_cost!(tree, at, value)
+    tree[at] = value
+    while at > 1
+        at ÷= 2
+        tree[at] = min(tree[2 * at], tree[2 * at + 1])
+    end
+    return
+end
+
+function sparse_markowitz(size, pattern)
+    rows = [Set{Int}() for _ in 1:size]
+    columns = [Set{Int}() for _ in 1:size]
+    for (i, j) in pattern
+        push!(rows[i], j)
+        push!(columns[j], i)
+    end
+    cost(i) = (widemul(length(rows[i]), length(columns[i])), i)
+    capacity = nextpow(2, max(size, 1))
+    absent = (typemax(Int128), typemax(Int))
+    candidates = fill(absent, 2 * capacity - 1)
+    for i in 1:size
+        candidates[capacity + i - 1] = cost(i)
+    end
+    for i in (capacity - 1):-1:1
+        candidates[i] = min(candidates[2 * i], candidates[2 * i + 1])
+    end
+    ordering = Int[]
+    lu_fill = Set{Tuple{Int, Int}}()
+    for _ in 1:size
+        _, pivot = candidates[1]
+        push!(ordering, pivot)
+        update_pivot_cost!(candidates, capacity + pivot - 1, absent)
+        right, below = rows[pivot], columns[pivot]
+        for j in right
+            delete!(columns[j], pivot)
+        end
+        for i in below
+            delete!(rows[i], pivot)
+            for j in right
+                if i != j && j ∉ rows[i]
+                    push!(rows[i], j)
+                    push!(columns[j], i)
+                    push!(lu_fill, (i, j))
+                end
+            end
+        end
+        for i in union(right, below)
+            update_pivot_cost!(candidates, capacity + i - 1, cost(i))
+        end
+    end
+    return ordering, lu_fill
+end
+
+# Keep the same ordering, element list and sorted nonzero pairs as
+# EarthSciASTDiff's dense cell-block plan.
+function sparse_cell_block_plan(blocks)
+    ordering, fill = sparse_markowitz(blocks.size, blocks.pattern)
+    position = invperm(ordering)
+    permute(pairs) = [(position[i], position[j]) for (i, j) in pairs]
+    pattern = permute(blocks.pattern)
+    append!(pattern, [(i, i) for i in 1:blocks.size]) # W = I − γJ
+    elements = Any[]
+    for name in blocks.names
+        var = blocks.vars[name]
+        for cell in CartesianIndices(Tuple(var.extents[var.inner_dims]))
+            push!(elements, Any[name, collect(Int, Tuple(cell))])
+        end
+    end
+    return Dict{String, Any}(
+        "vars" => blocks.names, "cell_axes" => blocks.axes, "elements" => elements[ordering],
+        "ordering" => ordering, "pattern" => [Any[p...] for p in sort!(pattern)],
+        "lu_pattern" => [Any[p...] for p in sort!(vcat(pattern, permute(fill)))]
     )
+end
+
+function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
+    a = artifacts!(b, ctx, op; coefficients = !frozen_only)
+    m, axes = ctx.model, ctx.axes
     if is_algebraic(op)
         # §6.4: an algebraic operator's class and radius from its residual
         # document's bands, which are also its pattern.
@@ -738,23 +1015,53 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator)
         op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
     end
     loc = need_locality(op)
-    is_algebraic(op) || check_full_locality(op, a.bands, m, axes)
+    # The class and factorization use the same cell layout. An operator
+    # run only frozen has no Jacobian to factor (D151, D195).
+    cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
+    blocks = nothing
+    if !frozen_only && !(cls in (:empty, :block_diagonal))
+        cax = cell_axes(axes, a)
+        cax === nothing || (blocks = sparse_cell_blocks(a, cax, loc === :pointwise))
+    end
+    blocks === nothing || (cls = :cell_block)
+    s = Dict{String, Any}(
+        "class" => String(cls),
+        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.entries)),
+        "depends_on_t" => depends_on_t(m, op),
+        "bands" => Any[a.band_dicts...]
+    )
+    is_algebraic(op) || frozen_only || check_full_locality(op, a.bands, m, axes)
     # The footprint and the bandwidth read the pattern the locality and radius
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
-    if loc === :pointwise && cls in (:block_diagonal, :cell_block)
-        p = EarthSciASTDiff.serialize_plan(EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls, cell_axes = cax))
+    if loc === :pointwise && cls === :cell_block
+        s["block"] = sparse_cell_block_plan(blocks)
+    elseif loc === :pointwise && cls === :block_diagonal
+        factorization = EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls)
+        p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
             "vars" => Any[p["block_vars"]...], "ordering" => Any[p["ordering"]...],
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
         )
-        if cls === :cell_block
-            s["block"]["cell_axes"] = p["cell_axes"]
-            s["block"]["elements"] = p["elements"]
-        end
     elseif loc === :column
-        kl, ku = column_bandwidth(pattern(), m, axes)
+        # Only bands into the operator's own states set the bandwidth: a
+        # state it only reads is held during its step (D143).
+        w = Set(op.writes)
+        kl, ku = column_bandwidth(BandEntry[x for x in pattern() if x.col in w], m, axes)
         s["column"] = Dict{String, Any}("axis" => axes.vertical, "kl" => kl, "ku" => ku)
+        # The face sets of the vertical axis, which a banded leaf's columns
+        # hold beside it (D153).
+        fs = sort!([f for (f, c) in axes.faces if c == axes.vertical])
+        isempty(fs) || (s["column"]["faces"] = Any[fs...])
+        # The other axes of the model's states (D191): a banded leaf's columns
+        # keep their elements inside a level, or in a border.
+        os = sort!(
+            [
+                X for X in keys(m.sizes) if axis_role(axes, X) === :other && !haskey(axes.faces, X) &&
+                    any(x -> X in get(m.shapes, x, String[]), m.states)
+            ]
+        )
+        isempty(os) || (s["column"]["other"] = Any[os...])
     elseif loc === :stencil
         s["stencil"] = Dict{String, Any}("footprint" => stencil_footprint(pattern(), m, axes))
     end
@@ -782,7 +1089,10 @@ function gershgorin_bound(b::DiffBackend, ctx, op::PlanOperator)
     a = b.ops[op.name]
     rows = state_dofs(layout!(b, ctx), op.writes)
     ρ = maximum(
-        gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows) for (s, (t, u)) in enumerate(samples!(b, ctx))
+        (
+            hold!(b, ctx, op, u, t, sample_forcing(b, ctx, s));
+            gershgorin(band_jacobian(B, a.points, u, t, sample_forcing(b, ctx, s)), rows)
+        ) for (s, (t, u)) in enumerate(samples!(b, ctx))
     )
     get!(b.report, "gershgorin", Dict{String, Any}())[op.name] = ρ
     return ρ
@@ -848,19 +1158,39 @@ function rosenbrock_stages(ctx, schedule)
     return out
 end
 
-function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
+function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
     rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
+    # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
+    rhs_only = Set{String}()
+    if schedule !== nothing
+        root = build_snode(schedule, "root", "/schedule", false)
+        split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
+        union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
+    end
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
-        docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs), ("jacobian", jacobian_document!(b, ctx, op))]
+        docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
+        o in rhs_only || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
             op.structure["time_bands"] = Any[band_json(en) for en in b.ops[o].time_entries]
+        end
+        # §6.9 (D165): the held-values document.
+        hd = held_document!(b, ctx, op)
+        hd === nothing || push!(docs, ("held", hd))
+        samples = get(ctx.split_samples, o, Dict())
+        prior = vcat(get(samples, "lagged", String[]), get(samples, "carried", String[]))
+        if !isempty(prior)
+            other = setdiff(ctx.held[o], prior)
+            # Keep the predictor-held states in scope when sampling a prior substep.
+            d = observed_document(with_held(m, other), o, prior)
+            b.observed_docs["derived/$o.lagged.esm"] = d
+            push!(docs, ("lagged", d))
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
         product_documents!(b, ctx, op)
@@ -876,24 +1206,69 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
             )
         end
     end
+    # §6.8 (D132): each map operator's document, of its sources in target
+    # order, and each observed step limit's.
+    for (kind, o, obs) in vcat(
+            Any[("map", o, Any[e["map"][t] for t in e["writes"]]) for (o, e) in ctx.maps],
+            Any[("limit", l, Any[l]) for l in ctx.limits]
+        )
+        d = observed_document(m, o, String.(obs))
+        path = "derived/$o.$kind.esm"
+        b.observed_docs[path] = d
+        derived[path] = Dict{String, Any}("kind" => kind, "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+    end
+    # §6.8 (D182): each expression limit's document, `D(frozen_1)` its
+    # expression (the minimum over its cells for an array one).
+    for (o, e, G) in expr_limits(ctx.config)
+        refs = Set{String}()
+        shape = expr_limit_top_shape(m, e, refs)
+        decl = Dict{String, Any}("type" => "unknown", "default" => 0.0)
+        # D196: a grouped array limit holds its value at each group.
+        isempty(G) || isempty(shape) || (decl["shape"] = Any[G...])
+        extra = Any[(frozen_state(1), decl, expr_limit_rhs(m, e, G))]
+        d = DerivedDocument(_rhs_document(m, o, Term[], false; extra, extra_refs = sort!(collect(refs))))
+        path = "derived/$o.limit.esm"
+        b.observed_docs[path] = d
+        derived[path] = Dict{String, Any}("kind" => "limit", "operator" => o, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+    end
+    # §6.10 (D212): each subcycle's switching document, of its located
+    # regimes and then their switching functions, in tree order.
+    if schedule !== nothing
+        for n in allnodes(build_snode(schedule, "root", "/schedule", false))
+            located = String[o for (o, _) in tolerance_locate(n)]
+            isempty(located) && continue
+            d = switching_document(m, n.id, located)
+            path = "derived/$(n.id).switching.esm"
+            b.observed_docs[path] = d
+            derived[path] = Dict{String, Any}("kind" => "switching", "operator" => n.id, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
+        end
+    end
+    # D196: the coupling test of each subcycle with group, after the map and
+    # limit documents, before pass 8.
+    check_coupling(b, ctx, schedule)
     # §8.1, in the order validation lists the checks; the first failure refuses.
     # `rhs_sum` is structural: it builds and evaluates nothing (D91).
     b.report["rhs_sum"] = Dict{String, Any}(
-        "summands" => rhs_sum_check(m, [(o, b.ops[o].rhs.flat) for o in names if !is_algebraic(ctx.ops[o])])
+        "summands" => rhs_sum_check(
+            m, [(o, b.ops[o].rhs.flat) for o in names if !is_algebraic(ctx.ops[o])];
+            expanded = ctx.terms, inline = !isempty(get(ctx.config, "inline", Any[])), held = ctx.held
+        )
     )
     validation = Any[Dict{String, Any}("check" => "rhs_sum", "passed" => true)]
     for o in names
         op = ctx.ops[o]
         # `non_empty` runs first, so an operator that reads a state but has
         # no band is `validation_empty_operator` rather than a `band_model`
-        # failure; `validation` still lists `band_model` first.
+        # failure.
         non_empty_check(b, ctx, op)
-        band_model_check!(b, ctx, op)
-        push!(validation, Dict{String, Any}("check" => "band_model", "operator" => o, "passed" => true))
         push!(validation, Dict{String, Any}("check" => "non_empty", "operator" => o, "passed" => true))
+        # D188: the numerical checks of the bands run only with
+        # `validate = "full"`, and the plan's `validation` lists neither
+        # (their results are in the report), so the plan is the same.
+        validate == "full" || continue
+        o in rhs_only || band_model_check!(b, ctx, op)
         # `time_band_model` (§8.1, D107): made here because Julia
-        # differentiates exactly in t; a planner that cannot skips it, so the
-        # plan's `validation` does not list it (its result is in the report).
+        # differentiates exactly in t; a planner that cannot skips it.
         o in timed && time_band_model_check!(b, ctx, op)
     end
     return derived, validation
@@ -927,6 +1302,7 @@ function time_band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
     values = Vector{Vector{Float64}}()
     for (s, (t, u)) in enumerate(samples!(b, ctx))
         F = sample_forcing(b, ctx, s)
+        hold!(b, ctx, op, u, t, F)
         du = eval_slots(T, u, t, F)
         fB = zeros(length(u))
         for (k, rs) in places
@@ -987,6 +1363,8 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
     samples = BandValueSample[]
     for (s, (t, u)) in enumerate(samples!(b, ctx))
         F = sample_forcing(b, ctx, s)
+        # §5.4.1: the held values stay those of the sampled state.
+        hold!(b, ctx, op, u, t, F)
         JB = band_values(B, P, a.points, u, t, F)
         # A non-finite band value fails the check whatever the independent
         # Jacobian says: every comparison with NaN is false.
@@ -1009,6 +1387,10 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
             rng = entry_range(P, r)
             Mr = 0.0
             for i in rng
+                isfinite(JI[i]) || refuse(
+                    "validation_band_model_failed", "/model",
+                    "operator $(op.name) at t = $t: ForwardDiff's Jacobian entry ($(L.names[r]), $(L.names[P.cols[i]])) is non-finite ($(JI[i]))"
+                )
                 Mr = max(Mr, abs(JB[i]), abs(JI[i]))
             end
             for i in rng
@@ -1076,14 +1458,16 @@ function bandvalues_json(b::DiffBackend, ctx, v::BandValues)
     return Dict{String, Any}("samples" => out)
 end
 
-"""§8.1 `non_empty`: the operator has a term, and a band when any of its terms references a state."""
+"""§8.1 `non_empty`: the operator has a term, and a band when any of its terms references a state outside an `ifelse` condition."""
 function non_empty_check(b::DiffBackend, ctx, op::PlanOperator)
     if is_algebraic(op)
         isempty(b.ops[op.name].entries) && refuse("validation_empty_operator", "/model", "algebraic operator $(op.name) has no band")
         return
     end
     isempty(op.terms) && refuse("validation_empty_operator", "/model", "operator $(op.name) has no term")
-    reads_state = any(t -> any(n -> is_state(ctx.model, n), t.refs), op.terms)
+    # A state read only in an `ifelse` condition gives a piecewise-constant
+    # term, with no band (spec/methods.md §16).
+    reads_state = any(t -> any(n -> is_state(ctx.model, n), names_outside_conditions(ctx.model, t.expr)), op.terms)
     reads_state && isempty(b.ops[op.name].entries) && refuse(
         "validation_empty_operator", "/model",
         "operator $(op.name) has no band although its terms reference a state"
@@ -1110,6 +1494,7 @@ function derived_files(b::DiffBackend)
         out["derived/$o.$(is_algebraic(b.ctx.ops[o]) ? "residual" : "rhs").esm"] = a.rhs.bytes
         a.jac === nothing || (out["derived/$o.jacobian.esm"] = a.jac.bytes)
         a.time === nothing || (out["derived/$o.time_derivative.esm"] = a.time.bytes)
+        a.held === nothing || (out["derived/$o.held.esm"] = a.held.bytes)
     end
     for (o, docs) in b.frozen, (kind, d) in docs
         out["derived/$o.$kind.esm"] = d.bytes
@@ -1117,13 +1502,19 @@ function derived_files(b::DiffBackend)
     for (o, (docs, _)) in b.products, (kind, d) in docs
         out["derived/$o.$kind.esm"] = d.bytes
     end
+    for (path, d) in b.observed_docs
+        out[path] = d.bytes
+    end
     return out
 end
 derived_files(::PlanBackend) = nothing
 
-"""The cell axes the structure reads (§5.4, D123): the horizontal axes in order, then the vertical one; `nothing` when there are none."""
-function cell_axes(axes::Axes)
+"""The cell axes the structure reads (§5.4): the horizontal axes in order, then the vertical one if any band endpoint uses it or one of its face sets; `nothing` when there are none."""
+function cell_axes(axes::Axes, a::OperatorArtifacts)
     c = String[axes.horizontal...]
-    axes.vertical === nothing || push!(c, axes.vertical)
+    if axes.vertical !== nothing
+        uses_vertical(name) = any(d -> cell_axis(axes, d) == axes.vertical, something(a.sv.variables[name].shape, ()))
+        any(en -> uses_vertical(en.u) || uses_vertical(en.v), a.entries) && push!(c, axes.vertical)
+    end
     return isempty(c) ? nothing : c
 end

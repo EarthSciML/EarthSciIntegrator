@@ -1,0 +1,53 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model_stored.esm",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "vertical": {
+      "select": {
+        "locality": "column"
+      }
+    },
+    "horizontal": {
+      "select": {
+        "locality": "stencil"
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "description": "As imex on a model whose vertical term also reads a stored field S at the bottom level: the bandwidth counts only bands into the operator's own states, so kl = ku = 1 (D143).",
+  "schedule": {
+    "leaf": [
+      "horizontal",
+      "vertical",
+      "chemistry"
+    ],
+    "alg": "IMEXEuler",
+    "dt": 0.05,
+    "imex": {
+      "implicit": [
+        "vertical",
+        "chemistry"
+      ]
+    },
+    "linsolve": {
+      "banded": {}
+    },
+    "control": {
+      "reltol": 1e-08,
+      "abstol": 1e-10
+    }
+  }
+}

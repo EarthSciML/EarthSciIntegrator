@@ -1,0 +1,541 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "box_relax_group",
+    "description": "box_relax over two index sets, for the relax method's group (D174): a solid E[cell, salt] (bounded below by 0) exchanges with a liquid L = T - E, saturation S = L/K, rate S - 1, each element on its own (the residual couples no two elements). The relax observeds are box_relax's: the liquid (capacity), the scaled residual (S - 1)/max(S, 1) (measure), a small undersaturated solid (snap), and a solid holding 98% of its total (stop). Cell 1: salt 1 (T = 10, K = 4) relaxes towards E = 6, salt 2 (T = 10, K = 0.1) reaches 98% solid and stops; cell 2: salt 1 starts at E = 0.005, small and undersaturated, and snaps to 0, salt 2 (T = 5, K = 2) relaxes towards E = 3. Grouped by cell, salt 2's stop in cell 1 stops salt 1 there too, as MOSAIC's all-solid test stops a whole size section; without group the blocks are the operator's block structure. The measure is zero where the solid is absent and undersaturated, as MOSAIC's is, so a snapped salt does not hold its cell open."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 2
+    },
+    "salt": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Salt": {
+      "variables": {
+        "E": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "lb": 0.0,
+          "description": "the solid (algebraic unknown), from its guess E0"
+        },
+        "T": {
+          "type": "parameter",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "default": [
+            [
+              10.0,
+              10.0
+            ],
+            [
+              1.0,
+              5.0
+            ]
+          ],
+          "description": "the total"
+        },
+        "K": {
+          "type": "parameter",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "default": [
+            [
+              4.0,
+              0.1
+            ],
+            [
+              2.0,
+              2.0
+            ]
+          ],
+          "description": "the saturation amount"
+        },
+        "E0": {
+          "type": "parameter",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "default": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.005,
+              0.0
+            ]
+          ],
+          "description": "the starting solid"
+        },
+        "L": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "the liquid, T - E: relax's capacity"
+        },
+        "S": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "the saturation ratio L/K"
+        },
+        "g": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "S - 1, the same as E's residual 0 = (T - E)/K - 1"
+        },
+        "phi": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "the scaled residual (S - 1)/max(S, 1), 0 for an absent undersaturated solid (MOSAIC's zero flux there): relax's measure"
+        },
+        "small": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "1 for a solid that is undersaturated and under 1% of the total: relax's snap"
+        },
+        "full": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "salt"
+          ],
+          "description": "1 for a solid holding 98% of the total: relax's stop"
+        }
+      },
+      "equations": [
+        {
+          "lhs": "L",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "T",
+                    "i",
+                    "j"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "E",
+                    "i",
+                    "j"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "S",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "/",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "L",
+                    "i",
+                    "j"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "K",
+                    "i",
+                    "j"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "g",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "S",
+                    "i",
+                    "j"
+                  ]
+                },
+                1.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "phi",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "ifelse",
+              "args": [
+                {
+                  "op": "and",
+                  "args": [
+                    {
+                      "op": "<=",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        0.0
+                      ]
+                    },
+                    {
+                      "op": "<",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "S",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        1.0
+                      ]
+                    }
+                  ]
+                },
+                0.0,
+                {
+                  "op": "/",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "g",
+                        "i",
+                        "j"
+                      ]
+                    },
+                    {
+                      "op": "max",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "S",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        1.0
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "small",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "ifelse",
+              "args": [
+                {
+                  "op": "and",
+                  "args": [
+                    {
+                      "op": ">",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        0.0
+                      ]
+                    },
+                    {
+                      "op": "<",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "S",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        1.0
+                      ]
+                    },
+                    {
+                      "op": "<",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        {
+                          "op": "*",
+                          "args": [
+                            0.01,
+                            {
+                              "op": "index",
+                              "args": [
+                                "T",
+                                "i",
+                                "j"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "full",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "ifelse",
+              "args": [
+                {
+                  "op": ">=",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "E",
+                        "i",
+                        "j"
+                      ]
+                    },
+                    {
+                      "op": "*",
+                      "args": [
+                        0.98,
+                        {
+                          "op": "index",
+                          "args": [
+                            "T",
+                            "i",
+                            "j"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "j"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "j": {
+                "from": "salt"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                1.0,
+                {
+                  "op": "/",
+                  "args": [
+                    {
+                      "op": "-",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "T",
+                            "i",
+                            "j"
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i",
+                            "j"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "K",
+                        "i",
+                        "j"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        }
+      ],
+      "guesses": {
+        "E": "E0"
+      }
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

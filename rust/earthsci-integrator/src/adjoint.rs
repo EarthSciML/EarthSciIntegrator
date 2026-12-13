@@ -4,9 +4,8 @@
 //! (§5.1–§5.4, §5.8) and the accumulation of `ū0` and `p̄` (§6).
 //!
 //! The reverse pass runs macro steps last first. For each it restores the
-//! checkpoint at the macro step's start (spec/tape.md §4: M1 checkpoints
-//! every macro step in memory), replays the step from the tape recording
-//! every invocation's stage values, and then applies the adjoint of each
+//! checkpoint at the macro step's start (spec/tape.md §4), replays the step
+//! from the tape to recover the stage values, and applies the adjoint of each
 //! invocation in reverse execution order. The reverse of `sequence`,
 //! `strang` and `subcycle` is that reversal (§5.2–§5.4); `bind_dt`
 //! parameters are tape constants and get no cotangent (§5.8).
@@ -39,13 +38,7 @@ impl<T: Scalar> RunSpec<T> {
             .ok_or_else(|| Error::Config("the run config has no adjoint functional".into()))?;
         let mut j = 0.0;
         for &tau in &f.times {
-            let u = run
-                .checkpoints
-                .iter()
-                .find(|c| c.t == tau)
-                .map(|c| &c.u)
-                .ok_or_else(|| Error::Run(format!("no state at observation time {tau}")))?;
-            j += f.phi(u);
+            j += f.phi(&run.checkpoint_at_time(tau)?.u);
         }
         if f.integral {
             j += run.integral;
@@ -64,7 +57,8 @@ impl<T: Scalar> RunSpec<T> {
         let mut lam = vec![0.0f64; n];
         let mut pbar = vec![0.0f64; p.len()];
         let index = run.tape.index();
-        let ncp = run.checkpoints.len();
+        let ncp = run.checkpoint_count();
+        let functional = self.functional_value(run)?;
         // Parameters bound by bind_dt get no cotangent (§5.8).
         let mut bound = vec![false; p.len()];
         for l in &self.schedule.leaves {
@@ -81,16 +75,17 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
         };
+        let mut t1 = run.checkpoints.last().expect("a run has checkpoints").t;
         for k in (0..ncp - 1).rev() {
-            let cp = &run.checkpoints[k];
-            let t1 = run.checkpoints[k + 1].t;
+            let cp = run.checkpoint(k)?.into_owned();
             add_obs(&mut lam, t1);
             let (t0, delta) = match index.get(k.to_string().as_str()) {
                 Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
                 _ => return Err(Error::Run(format!("adjoint: no macro record {k}"))),
             };
-            let mut u = cp.u.clone();
-            let mut persist = cp.leaves.clone();
+            let mut u = cp.u;
+            let mut persist = cp.leaves;
+            let mut every = cp.every;
             let mut recs = Vec::new();
             self.macro_step(
                 k,
@@ -102,6 +97,7 @@ impl<T: Scalar> RunSpec<T> {
                 delta,
                 Some(&index),
                 Some(&mut recs),
+                &mut every,
             )?;
             for rec in recs.iter().rev() {
                 match rec {
@@ -155,6 +151,7 @@ impl<T: Scalar> RunSpec<T> {
                             dofs: &s.info.dofs,
                             u: u_before,
                             t: *t,
+                            team: None,
                         };
                         let mut pc = vec![0.0; p.len()];
                         crate::algebraic::solve_adjoint(
@@ -187,6 +184,7 @@ impl<T: Scalar> RunSpec<T> {
                             dofs: &d.info.dofs,
                             u: u_before,
                             t: *t,
+                            team: None,
                         };
                         let mut pc = vec![0.0; p.len()];
                         crate::algebraic::solve_adjoint(
@@ -204,6 +202,7 @@ impl<T: Scalar> RunSpec<T> {
                     }
                 }
             }
+            t1 = cp.t;
         }
         add_obs(&mut lam, self.tspan.0);
         let u0 = if self.wrt_u0 { lam } else { vec![0.0; n] };
@@ -213,7 +212,7 @@ impl<T: Scalar> RunSpec<T> {
             .map(|(&g, &w)| if w { g } else { 0.0 })
             .collect();
         Ok(Gradient {
-            functional: self.functional_value(run)?,
+            functional,
             u0,
             p: pg,
         })
@@ -273,6 +272,20 @@ fn leaf_adjoint<T: Scalar>(
     pbar: &mut [f64],
     bound: &[bool],
 ) -> Result<(), Error> {
+    // The frozen sum depends on each step's start state; its adjoint is
+    // not implemented yet (D145).
+    if leaf.ops.iter().any(|o| o.holds()) {
+        return Err(Error::Unimplemented(format!(
+            "adjoint: leaf {} has operators with held inputs, whose adjoint is not implemented (spec/plan.md §5.4.1)",
+            leaf.id
+        )));
+    }
+    if !leaf.frozen.is_empty() {
+        return Err(Error::Unimplemented(format!(
+            "adjoint: leaf {} has frozen operators, whose adjoint is not implemented (D145)",
+            leaf.id
+        )));
+    }
     let partial = leaf.is_partial();
     let mut l: Vec<T> = if partial {
         leaf.dofs.iter().map(|&j| T::from_f64(lam[j])).collect()
@@ -784,7 +797,15 @@ pub fn imp_adjoint_step<T: Scalar>(
                 pc = sum_ascending(pcs, np);
             }
         }
-        ImplicitForm::Theta { theta } => {
+        ImplicitForm::Theta {
+            linearized: true, ..
+        } => {
+            unreachable!("the build refuses the adjoint of a linearized Theta step (D199)")
+        }
+        ImplicitForm::Theta {
+            theta,
+            linearized: false,
+        } => {
             let th = *theta;
             let (un, unew) = (&st.y[0], &st.y[1]);
             let mut om = lam.to_vec();
@@ -836,11 +857,16 @@ pub fn imp_adjoint_step<T: Scalar>(
             let un = &st.y[0];
             // Ŵ = σI − J_I(u_n) with σ = 1/h is the forward factorization, bit
             // for bit, as for Rosenbrock (spec/adjoint.md §3).
-            refactor(leaf, m, w, Part::Implicit, un, p, t, h)?;
+            let sigma = refactor(leaf, m, w, Part::Implicit, un, p, t, h)?;
             let mut mu = lam.to_vec();
+            // Linearized BackwardEuler's integrated state adds the same
+            // cotangent to Δ and u_n (spec/adjoint.md §2.1).
+            let mu_q = 1.0 / sigma;
+            add_psi_grad(&mut mu, leaf, mu_q);
             w.lu.solve_t(&mut mu);
             let mut s1 = vec![T::zero(); n];
             leaf.vjp_u(&mut s1, un, p, t, &mu);
+            add_psi_grad(&mut s1, leaf, mu_q);
             for (l, &x) in lam.iter_mut().zip(&s1) {
                 *l += x;
             }

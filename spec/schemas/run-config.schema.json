@@ -19,6 +19,12 @@
     },
     "time": {"$ref": "#/$defs/time"},
     "axes": {"$ref": "#/$defs/axes"},
+    "inline": {
+      "description": "Assembly components whose observeds the planner expands through sums and linear factors when it forms terms, so that each term is owned by the component it reads (spec/run-config.md §3.5, D144).",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
     "operators": {
       "type": "object",
       "propertyNames": {
@@ -32,8 +38,15 @@
       "oneOf": [{"$ref": "#/$defs/node"}, {"$ref": "#/$defs/auto"}]
     },
     "step": {"$ref": "#/$defs/step"},
+    "sampling_scale": {
+      "description": "Per-state sampling scales for the planner's checks (spec/plan.md §5.5.1, D152): a state named here is sampled around this magnitude at every element instead of around its initial value (or 1 where that is zero). Keys are states of the flattened model.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+      "additionalProperties": {"type": "number", "exclusiveMinimum": 0}
+    },
     "partition": {"$ref": "#/$defs/partition"},
     "precision": {"$ref": "#/$defs/precision"},
+    "backend": {"$ref": "#/$defs/backend"},
     "adjoint": {"$ref": "#/$defs/adjoint"},
     "output": {"$ref": "#/$defs/output"},
     "restart": {"$ref": "#/$defs/restart"}
@@ -119,12 +132,12 @@
     },
 
     "axes": {
-      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): one or two horizontal axes, in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one, horizontal; no face sets.",
+      "description": "The roles of the model's index sets (spec/run-config.md §6.1, D67): zero, one or two horizontal axes (an empty list: none, D148), in the order partition.ranks and partition.tiles divide them, and at most one vertical axis. Defaults: no vertical axis; every index set that shapes a state, other than the vertical one and the face sets, horizontal; no face sets.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {
-        "horizontal": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "minItems": 1, "maxItems": 2, "uniqueItems": true},
+        "horizontal": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "maxItems": 2, "uniqueItems": true},
         "vertical": {"$ref": "#/$defs/identifier"},
         "faces": {
           "description": "Face index sets, each mapped to the horizontal or vertical axis it staggers off: cell i owns face i, its low face, and a face set has one element more than its axis (spec/plan.md §5.2.1, §5.2.3; D105).",
@@ -149,7 +162,19 @@
       "additionalProperties": false,
       "properties": {
         "select": {"$ref": "#/$defs/selector"},
-        "bind_dt": {"$ref": "#/$defs/bindDt"}
+        "bind_dt": {"$ref": "#/$defs/bindDt"},
+        "mapped": {
+          "description": "An algebraic operator's unknowns that map nodes provide in this run instead of a solve (spec/run-config.md §3.1, D200): the operator is not solved, and its residuals do not constrain them.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/qualifiedName"}
+        },
+        "seeded": {
+          "description": "An algebraic operator's solved unknowns that map nodes may write between its solve nodes, setting where the next solve starts under warm_start previous (spec/run-config.md §3.1, D207): the operator is still solved.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/qualifiedName"}
+        }
       }
     },
     "selector": {
@@ -235,6 +260,26 @@
         {"type": "array", "items": {"$ref": "#/$defs/operatorName"}, "minItems": 1, "uniqueItems": true}
       ]
     },
+    "usesIncrement": {
+      "description": "Bind the net state changes of earlier children of this sequence to this node's model parameters (spec/run-config.md §4.12).",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "states"],
+        "properties": {
+          "from": {"$ref": "#/$defs/nodeId"},
+          "states": {
+            "description": "Consumer parameter name to source state name.",
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+            "additionalProperties": {"$ref": "#/$defs/qualifiedName"}
+          }
+        }
+      }
+    },
     "leafOptions": {
       "description": "Options shared by leaf and coupled nodes.",
       "type": "object",
@@ -244,7 +289,7 @@
         "id": {"$ref": "#/$defs/nodeId"},
         "alg": {"$ref": "#/$defs/alg"},
         "theta": {"description": "Off-centring of the Theta method, in [0, 1]. Required when alg is Theta.", "type": "number", "minimum": 0, "maximum": 1},
-        "implicit_solve": {"description": "How an IMEX or implicit Euler step solves its implicit part: to convergence (default), or one linearized step (D43).", "enum": ["converged", "linearized"]},
+        "implicit_solve": {"description": "How an IMEX Euler, BackwardEuler or Theta step solves its implicit part: to convergence (default), or one linearized (linearly implicit) step (D43, D166, D199).", "enum": ["converged", "linearized"]},
         "dt": {
           "description": "Fixed substep, or 'step' (one step of the node's Δ), or 'accumulated' (one step of the time since this leaf last ran). Omitted: adaptive under control.",
           "oneOf": [{"$ref": "#/$defs/duration"}, {"enum": ["step", "accumulated"]}]
@@ -255,6 +300,8 @@
         "imex": {"$ref": "#/$defs/imex"},
         "domain": {"$ref": "#/$defs/domain"},
         "frozen": {"$ref": "#/$defs/frozenList"},
+        "freeze": {"description": "Observeds held at the start of the node's step, constants of its operators' Jacobians: held inputs (D165) whoever owns them (spec/run-config.md §4.2, D189).", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/qualifiedName"}},
+        "uses_increment": {"$ref": "#/$defs/usesIncrement"},
         "bind_dt": {"$ref": "#/$defs/bindDt"}
       }
     },
@@ -301,9 +348,62 @@
         "id": {"$ref": "#/$defs/nodeId"},
         "subcycle": {"$ref": "#/$defs/node"},
         "n": {"type": "integer", "minimum": 1},
-        "limits": {"$ref": "#/$defs/limits"}
+        "limits": {"$ref": "#/$defs/limits"},
+        "resolution": {"description": "With limits: the substeps' resolution, a duration or \"none\"; default step.resolution (spec/run-config.md §4.8, D142).", "anyOf": [{"$ref": "#/$defs/duration"}, {"const": "none"}]},
+        "after": {"description": "With limits: the id of a child of the subcycle's sequence, a solve node with only solve nodes before it; each substep runs them first and evaluates the limits on the state they leave (spec/run-config.md §4.8, D182).", "$ref": "#/$defs/identifier"},
+        "group": {"description": "Index sets held by every state the child writes: each group (a cell of the sets) runs its own substep sequence, its limits taken at the group (spec/run-config.md §4.8, D196).", "type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "group_dims": {"description": "Written by the planner (spec/plan.md §7.1, D196): each variable the child writes to the 1-based positions of the group's index sets in its shape.", "type": "object", "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}},
+        "tolerance": {
+          "description": "Substeps sized by step doubling against these tolerances, on the states the child's leaves write; limits, when given, cap each substep (spec/run-config.md §4.8, spec/methods.md §18.3, D196).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reltol": {"$ref": "#/$defs/positiveNumber"},
+            "abstol": {
+              "oneOf": [
+                {"$ref": "#/$defs/positiveNumber"},
+                {
+                  "type": "object", "minProperties": 1,
+                  "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+                  "additionalProperties": {"$ref": "#/$defs/positiveNumber"}
+                }
+              ]
+            },
+            "hold": {
+              "description": "Observeds held over each step-doubling trial: every leaf of the child that reads one holds it, as a freeze entry, at its value at the start of the leaf's first step in the trial, through the whole substep and both halves (spec/run-config.md §4.8, spec/methods.md §18.3, D209).",
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"$ref": "#/$defs/qualifiedName"}
+            },
+            "locate": {
+              "description": "Entries of hold that are regimes, piecewise constant in the state: a trial whose end is in another regime than its start is not taken, and the switch is located instead (spec/run-config.md §4.8, spec/methods.md §18.6, D212).",
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"$ref": "#/$defs/qualifiedName"}
+            },
+            "reuse_jacobian": {
+              "description": "The child's Rosenbrock leaves, which must use W-methods (ROS2), form their Jacobian once per start point of the step-doubling trials and reuse it for every step from that point: the trial's whole substep and first half, and the retries after a rejection (spec/run-config.md §4.8, spec/methods.md §18.3, D219).",
+              "type": "boolean"
+            },
+            "switching": {
+              "description": "Written by the planner (spec/plan.md §6.10, §7.1, D212): the located regime of each switching function of the subcycle's switching document, in its order.",
+              "type": "array",
+              "items": {"$ref": "#/$defs/qualifiedName"}
+            },
+            "error_outputs": {
+              "description": "true keeps the run's pure outputs (D213) among the error elements; default false, which leaves them out (spec/run-config.md §4.8, spec/methods.md §18.3).",
+              "type": "boolean"
+            },
+            "uncontrolled": {
+              "description": "Written by the planner (spec/plan.md §7.1, D213): the states the child's leaves write left out of the error elements, the run's pure outputs among them, in code-point order.",
+              "type": "array",
+              "items": {"$ref": "#/$defs/qualifiedName"}
+            }
+          }
+        }
       },
-      "oneOf": [{"required": ["n"]}, {"required": ["limits"]}]
+      "if": {"required": ["n"]},
+      "then": {"not": {"anyOf": [{"required": ["limits"]}, {"required": ["tolerance"]}, {"required": ["group"]}]}},
+      "else": {"anyOf": [{"required": ["limits"]}, {"required": ["tolerance"]}]},
+      "dependentRequired": {"resolution": ["limits"], "after": ["limits"], "group_dims": ["group"]}
     },
     "everyNode": {
       "type": "object",
@@ -351,6 +451,25 @@
           "properties": {
             "slow": {"$ref": "#/$defs/operatorRefs"},
             "fast": {"$ref": "#/$defs/operatorRefs"},
+            "scalar": {"$ref": "#/$defs/operatorRefs"},
+            "scalar_last": {"$ref": "#/$defs/operatorRefs"},
+            "finish_last": {"$ref": "#/$defs/operatorRefs"},
+            "stage_map": {"$ref": "#/$defs/operatorRefs"},
+            "frozen_first": {"$ref": "#/$defs/operatorRefs"},
+            "implicit_after": {
+              "description": "Operators applied by backward Euler inside every substep, right after the fast operator they follow, with that operator's reform states formed again from its step at the state they leave (D185).",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["op", "after"],
+                "additionalProperties": false,
+                "properties": {
+                  "op": {"$ref": "#/$defs/operatorName"},
+                  "after": {"$ref": "#/$defs/operatorName"},
+                  "reform": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+                }
+              }
+            },
             "alg": {"const": "WRF_RK3"},
             "substeps": {"type": "integer", "minimum": 1},
             "fast_alg": {
@@ -363,12 +482,70 @@
                   "additionalProperties": false,
                   "properties": {
                     "vertical": {"enum": ["implicit", "explicit"]},
-                    "epssm": {"type": "number", "minimum": 0, "maximum": 1}
+                    "epssm": {"type": "number", "minimum": 0, "maximum": 1},
+                    "implicit_solve": {"description": "How each vertically implicit θ-step is solved: to convergence (default), or as one linearly implicit step (D199).", "enum": ["converged", "linearized"]},
+                    "jacobian": {"description": "Where a linearized θ-step forms and factors its Jacobian: at every substep (default), or once per stage, at the stage's first substep (D199). \"stage\" needs implicit_solve \"linearized\".", "enum": ["substep", "stage"]}
                   }
                 }
               }
             },
-            "frozen": {"$ref": "#/$defs/frozenList"}
+            "frozen": {"$ref": "#/$defs/frozenList"},
+            "hold": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "hold_first": {
+              "description": "Observeds among `hold` that the fast operators read as held in the first stage only and as zero in the later stages (D197).",
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "lag": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "carry": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "average": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "step_start": {
+              "type": "array",
+              "items": {"type": "string"},
+              "uniqueItems": true
+            },
+            "bind_dt": {"description": "Default bindings for all scalar operators.", "$ref": "#/$defs/bindDt"},
+            "scalar_bind_dt": {
+              "description": "Operator-specific scalar bindings written by the planner. These override the node's defaults for that operator.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "finish_bind_dt": {
+              "description": "Operator-specific finish_last bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "stage_map_bind_dt": {
+              "description": "Map-specific stage_map bindings written by the planner (D184).",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            },
+            "implicit_after_bind_dt": {
+              "description": "Operator-specific implicit_after bindings written by the planner.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/operatorName"},
+              "additionalProperties": {"$ref": "#/$defs/bindDt"}
+            }
           }
         }
       }
@@ -379,7 +556,9 @@
       "additionalProperties": false,
       "properties": {
         "id": {"$ref": "#/$defs/nodeId"},
-        "map": {"$ref": "#/$defs/operatorName"}
+        "map": {"$ref": "#/$defs/operatorName"},
+        "uses_increment": {"$ref": "#/$defs/usesIncrement"},
+        "bind_dt": {"description": "Written by the planner from the map operator's bind_dt (spec/plan.md §7.1, D132); a run config may give it too.", "$ref": "#/$defs/bindDt"}
       }
     },
     "solveNode": {
@@ -391,7 +570,8 @@
         "solve": {"$ref": "#/$defs/operatorName"},
         "unknowns": {"type": "array", "items": {"$ref": "#/$defs/qualifiedName"}, "minItems": 1, "uniqueItems": true},
         "method": {"$ref": "#/$defs/nonlinearMethod"},
-        "warm_start": {"enum": ["previous", "initial"]}
+        "warm_start": {"enum": ["previous", "initial"]},
+        "uses_increment": {"$ref": "#/$defs/usesIncrement"}
       }
     },
     "nonlinearMethod": {
@@ -421,6 +601,21 @@
             }
           }
         },
+        "relax": {
+          "description": "Explicit relaxation by per-unknown steps, MOSAIC's mesa_ptc (spec/methods.md §15.9, D173, D174). Each map takes unknowns of the node to observeds, scalar or of the unknown's shape, evaluated at every iterate.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capacity"],
+          "properties": {
+            "capacity": {"description": "The amount each element's step is a fraction of: a growing element steps by a fraction of its capacity, a shrinking one by a fraction of the lesser of its capacity and its distance to the lower bound. Names every unknown of the node.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "measure": {"description": "The relative residual the step fraction adapts to and the convergence test reads; an unknown it does not name uses its rate.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "snap": {"description": "Where nonzero, the element is set to its lower bound at the start of the pass and takes no step.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "stop": {"description": "Where nonzero at any element of a block, the block stops iterating.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "last_pass": {"description": "Target states to observeds of the same shape: after the solve each target is set to its observed at the iterate each block's last pass started from, before that pass's snaps; the iterate the solve returns for a block that stopped, the one before the last step for a block still taking passes at maxiter (D221). MOSAIC's mesa_ptc leaves its water so.", "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"$ref": "#/$defs/qualifiedName"}},
+            "group": {"description": "Index sets in the shape of every unknown of the node: the blocks the passes stop by are the groups of elements sharing their indices on these sets (D174), instead of the operator's block structure.", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+            "group_dims": {"description": "Written by the planner (spec/plan.md §7.1, D174): each unknown's 1-based positions of the group's index sets in its shape.", "type": "object", "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}}
+          }
+        },
         "linsolve": {"$ref": "#/$defs/linsolve"},
         "linesearch": {"enum": ["none", "backtracking", "strong_wolfe"]},
         "anderson": {"type": "integer", "minimum": 0},
@@ -430,9 +625,16 @@
           "properties": {
             "residual": {"$ref": "#/$defs/positiveNumber"},
             "rel_change": {"$ref": "#/$defs/qualifiedName"},
-            "tol": {"$ref": "#/$defs/positiveNumber"}
+            "tol": {"$ref": "#/$defs/positiveNumber"},
+            "norm": {
+              "description": "The rel_change norm: 'l2' (default), or the 2-norm over the slices along one of the observed's index sets of each slice's 1-norm (spec/methods.md §15.2, D137).",
+              "oneOf": [
+                {"const": "l2"},
+                {"type": "object", "additionalProperties": false, "required": ["l1_by"], "properties": {"l1_by": {"type": "string", "minLength": 1}, "stride": {"description": "Written by the planner (spec/plan.md §7.1).", "type": "integer", "minimum": 1}, "count": {"description": "Written by the planner.", "type": "integer", "minimum": 1}}}
+              ]
+            }
           },
-          "dependentRequired": {"rel_change": ["tol"]}
+          "dependentRequired": {"rel_change": ["tol"], "norm": ["rel_change"]}
         },
         "maxiter": {"type": "integer", "minimum": 1},
         "scale": {
@@ -440,6 +642,14 @@
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/qualifiedName"},
           "additionalProperties": {"oneOf": [{"type": "number", "exclusiveMinimum": 0}, {"$ref": "#/$defs/qualifiedName"}]}
+        },
+        "step_scope": {
+          "description": "The step control's scope: 'global' (default), one line search or pseudo-time step for every unknown; 'block', one per block of the node's linsolve (spec/methods.md §15.3, §15.4, D172).",
+          "enum": ["global", "block"]
+        },
+        "on_maxiter": {
+          "description": "What reaching maxiter does: 'fail' (default), a failed attempt; 'accept', the last iterate is the solution (relax only; spec/methods.md §15.9, D173).",
+          "enum": ["fail", "accept"]
         },
         "recover": {
           "description": "Ladder tried in order when an attempt fails (§6.3).",
@@ -449,6 +659,15 @@
               {
                 "type": "object", "required": ["underrelax"], "additionalProperties": false,
                 "properties": {"underrelax": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}}
+              },
+              {
+                "description": "A picard attempt that under-relaxes the listed picard.freeze observeds, each by its factor (spec/methods.md §15.7, D139).",
+                "type": "object", "required": ["underrelax_frozen"], "additionalProperties": false,
+                "properties": {"underrelax_frozen": {
+                  "type": "object", "minProperties": 1,
+                  "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+                  "additionalProperties": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+                }}
               },
               {
                 "type": "object", "required": ["scale_param", "by"], "additionalProperties": false,
@@ -482,14 +701,16 @@
       "oneOf": [
         {"required": ["newton"]},
         {"required": ["picard"]},
-        {"required": ["ptc"]}
+        {"required": ["ptc"]},
+        {"required": ["relax"]}
       ]
     },
     "newtonOptions": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "inexact": {"description": "An inexact Newton–Krylov step: GMRES preconditioned by the linsolve, to the Eisenstat–Walker forcing term (spec/methods.md §15.3, D126).", "type": "boolean"}
+        "inexact": {"description": "An inexact Newton–Krylov step: GMRES preconditioned by the linsolve, to the Eisenstat–Walker forcing term (spec/methods.md §15.3, D126).", "type": "boolean"},
+        "chord": {"description": "Keep the last formed Jacobian while each full step at least halves the residual's infinity norm and leaves the same rows held at bounds (spec/methods.md §15.3, D220).", "type": "boolean"}
       }
     },
 
@@ -522,12 +743,21 @@
         "dt0": {"$ref": "#/$defs/duration"},
         "dtmin": {"$ref": "#/$defs/duration"},
         "dtmax": {"$ref": "#/$defs/duration"},
-        "controller": {"enum": ["auto", "PI", "I", "PID"]},
+        "controller": {"enum": ["auto", "PI", "I", "PID", "KPP"]},
         "dt_scope": {
           "description": "Which DOFs share one step-size controller (spec/partitioning.md §2): the leaf, each shard or each cell. auto or omitted: cell for a pointwise leaf with block_diagonal storage and no bind_dt leaf parameter, global otherwise (D17, D97).",
           "enum": ["auto", "global", "shard", "cell"]
         },
-        "maxiters": {"type": "integer", "minimum": 1}
+        "maxiters": {"type": "integer", "minimum": 1},
+        "error_outputs": {
+          "description": "true keeps the run's pure outputs (states that only outputs and other pure outputs read, D213) in the leaf's error norm; default false, which leaves them out (spec/run-config.md §4.2, spec/methods.md §7).",
+          "type": "boolean"
+        },
+        "uncontrolled": {
+          "description": "Written by the planner (spec/plan.md §7.1, D213): the leaf's states left out of its error norm, the run's pure outputs among them, in code-point order.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/qualifiedName"}
+        }
       }
     },
     "linsolve": {
@@ -603,7 +833,7 @@
     },
 
     "limits": {
-      "description": "Step limits: the qualified name of an observed giving a maximum step in seconds, or a fixed maximum.",
+      "description": "Step limits: the qualified name of an observed giving a maximum step in seconds, a fixed maximum, or an expression limit (D182).",
       "type": "array",
       "minItems": 1,
       "items": {
@@ -612,6 +842,14 @@
           {
             "type": "object", "required": ["max"], "additionalProperties": false,
             "properties": {"max": {"$ref": "#/$defs/duration"}}
+          },
+          {
+            "description": "An expression limit (spec/run-config.md §3.4, D182): an expression over the flattened model's qualified names, its value in seconds, the minimum over its cells when it reads arrays outside a faq.",
+            "type": "object", "required": ["name", "expr"], "additionalProperties": false,
+            "properties": {
+              "name": {"description": "The limit's name: its limit document is derived/<name>.limit.esm and a step it sizes records it as its reason.", "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "not": {"const": "auto"}},
+              "expr": {"description": "An esm expression (a number, a qualified name, or an operator node)."}
+            }
           }
         ]
       }
@@ -628,9 +866,11 @@
           "items": {"enum": ["forcing_refresh", "output", "restart", "events"]}
         },
         "hit_multiples": {"$ref": "#/$defs/duration"},
-        "resolution": {"$ref": "#/$defs/duration"}
+        "resolution": {"$ref": "#/$defs/duration"},
+        "after": {"description": "With limits: the id of a child of the root sequence, a solve node with only solve nodes before it, after which the limits are evaluated (spec/run-config.md §5, D138).", "$ref": "#/$defs/identifier"}
       },
-      "not": {"required": ["dt", "limits"]}
+      "not": {"required": ["dt", "limits"]},
+      "dependentRequired": {"after": ["limits"]}
     },
 
     "partition": {
@@ -673,6 +913,10 @@
       "maxItems": 2
     },
 
+    "backend": {
+      "description": "The stepper (§7.5, D202). 'host': the schedule runs on the host, each operator's documents evaluated by the loader's compiler. 'xla_step': the whole step is lowered to one XLA program per run of steps. Default 'host'.",
+      "enum": ["host", "xla_step"]
+    },
     "precision": {
       "description": "Precision roles (architecture §8, D18, D29). Keys are 'default', operator names or node ids.",
       "type": "object",
@@ -761,12 +1005,15 @@
             "additionalProperties": false,
             "properties": {
               "path": {"type": "string", "minLength": 1},
+              "format": {"const": "zarr", "default": "zarr"},
+              "group": {"type": "string", "minLength": 1},
               "variables": {"type": "array", "items": {"$ref": "#/$defs/qualifiedName"}, "minItems": 1, "uniqueItems": true},
               "saveat": {"$ref": "#/$defs/duration"}
             }
           }
         },
         "saveat": {"$ref": "#/$defs/duration"},
+        "stream_only": {"type": "boolean", "default": false},
         "accumulators": {
           "description": "Time-integrated diagnostics the planner adds as states (D26): name ← observed to integrate.",
           "type": "object",
@@ -776,6 +1023,7 @@
       }
     },
     "restart": {
+      "description": "Restart files for a forward run split across jobs (spec/run-config.md §7.3, D198): the directory they are written to, relative to the run config; the cadence of restart times, counted from model time zero (default: the end of the run alone), which needs 'restart' in step.hit; and 'latest' or a restart file to resume from.",
       "type": "object",
       "additionalProperties": false,
       "required": ["path"],

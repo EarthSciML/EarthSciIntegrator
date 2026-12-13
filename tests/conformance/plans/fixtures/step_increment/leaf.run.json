@@ -1,0 +1,21 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "operators": {
+    "grow": {"select": {"variables": "Box.mass"}},
+    "remap_rate": {"select": {"variables": "Box.count"}}
+  },
+  "step": {"dt": 0.25},
+  "schedule": {
+    "sequence": [
+      {"leaf": "grow", "id": "growth", "alg": "ForwardEuler", "dt": "step"},
+      {
+        "leaf": "remap_rate",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {"dt_scope": "cell"},
+        "uses_increment": [{"from": "growth", "states": {"Box.growth": "Box.mass"}}]
+      }
+    ]
+  }
+}

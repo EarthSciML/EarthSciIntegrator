@@ -1,0 +1,1061 @@
+# Subcycles with `group` or `tolerance` (spec/run-config.md §4.8,
+# spec/methods.md §18, D196): one substep sequence per group, the child
+# restricted to the group, its substeps under the limits at the group or by
+# step doubling.
+
+"""The expression limits of every subcycle with `group` in a resolved schedule: each holds one value per group (D196)."""
+function grouped_limit_names(schedule)
+    out = Set{String}()
+    function walk(x)
+        if x isa AbstractDict
+            if haskey(x, "subcycle") && haskey(x, "group")
+                for l in get(x, "limits", Any[])
+                    l isa AbstractDict && haskey(l, "name") && push!(out, String(l["name"]))
+                end
+            end
+            foreach(walk, values(x))
+        elseif x isa AbstractVector
+            foreach(walk, x)
+        end
+        return nothing
+    end
+    walk(schedule)
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# The child at a group (spec/methods.md §18.1)
+
+"""
+    restrict_operator(op, keep)
+
+A planned operator that writes only its DOFs in `keep`:
+its documents, caches and band points are the operator's own, so it
+evaluates as the operator does, and a leaf or solve bound to it advances
+only the group's elements. Another operator is returned as it is.
+"""
+function restrict_operator(op::PlannedOperator, keep::Set{Int})
+    w = Int[d for d in op.writes if d in keep]
+    field(f) = f === :writes ? w : getfield(op, f)
+    return PlannedOperator((field(f) for f in fieldnames(PlannedOperator))...)
+end
+restrict_operator(op, keep) = op
+
+"""
+    restrict_info(info, keep) -> AlgebraicInfo
+
+A solve's unknowns restricted to the DOFs in `keep` (D196): the group's
+elements of its unknowns, in their order, with their bounds, their element
+within each variable, the blocks among them and the frozen Jacobian's points
+among them.
+"""
+function restrict_info(info::AlgebraicInfo, keep::Set{Int})
+    sel = findall(in(keep), info.dofs)
+    pos = zeros(Int, length(info.dofs))
+    pos[sel] = 1:length(sel)
+    blocks = info.blocks === nothing ? nothing :
+        filter!(!isempty, [Int[pos[i] for i in b if pos[i] > 0] for b in info.blocks])
+    F = info.frozen
+    if F isa FrozenDocs && !isempty(F.points)
+        pts = NTuple{3, Int}[(s, pos[r], pos[c]) for (s, r, c) in F.points if pos[r] > 0 && pos[c] > 0]
+        F = FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, pts)
+    end
+    return AlgebraicInfo(
+        info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
+        info.vjp, info.fvjp, element_offsets(info)[sel], keep
+    )
+end
+
+"""A map operator restricted to a group (D196): it assigns the group's elements of its targets (`keep`, model DOFs) and leaves the others as they are."""
+struct GroupMap{M <: AbstractMapOperator} <: AbstractMapOperator
+    op::M
+    keep::Vector{Int}
+end
+opname(g::GroupMap) = opname(g.op)
+mask_length(g::GroupMap, N) = mask_length(g.op, N)
+param_writes(::GroupMap) = Int[]
+forcing_epochs(g::GroupMap) = forcing_epochs(g.op)
+function apply!(g::GroupMap, out, mask, u, p, t, Δ)
+    full = copy(out)
+    apply!(g.op, full, mask, u, p, t, Δ)
+    out[g.keep] = full[g.keep]
+    return out
+end
+
+"""
+A limit at group `γ` of `n` (spec/run-config.md §3.4, D196): a grouped array
+limit's document holds the value at each group, in group order, and the
+group reads its own; a scalar limit is every group's.
+"""
+struct GroupLimit
+    inner::Any
+    γ::Int
+    n::Int
+end
+function frozen_values(g::GroupLimit, u, p, t)
+    v = frozen_values(g.inner, u, p, t)
+    x = only(v)
+    length(x) == 1 && return v
+    length(x) == g.n || error("limit document holds $(length(x)) values for $(g.n) groups")
+    return [Float64[x[g.γ]]]
+end
+forcing_epochs(g::GroupLimit) = forcing_epochs(g.inner)
+
+"""
+    restrict_problem(prob, keep, γ, n) -> ToyProblem
+
+The problem as the child at group `γ` of `n` sees it (spec/methods.md
+§18.1): its planned operators write the group's DOFs `keep`, its solves'
+unknowns are the group's, its maps assign the group's targets and its
+limits take their values at the group.
+"""
+function restrict_problem(prob::ToyProblem, kept::Vector{Int}, γ::Int, n::Int)
+    keep = Set(kept)
+    ops = Dict{String, AbstractOperator}(k => restrict_operator(o, keep) for (k, o) in prob.operators)
+    alg = Dict{String, Any}(k => restrict_info(i, keep) for (k, i) in prob.algebraic)
+    maps = Dict{String, AbstractMapOperator}(k => GroupMap(m, kept) for (k, m) in prob.maps)
+    lims = Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits)
+    return ToyProblem(
+        prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan, ops, maps, prob.variables,
+        prob.invariants, prob.exact, prob.stiff, alg, lims, prob.switching
+    )
+end
+
+"""The model's canonical layout, from its planned operators: a grouped subcycle runs on a plan."""
+function problem_layout(prob::ToyProblem, id)
+    for o in values(prob.operators)
+        o isa PlannedOperator && return o.layout
+    end
+    throw(UnsupportedError("subcycle $id: group runs on a plan's operators (D196)"))
+end
+
+"""
+    group_dofs(L, dims) -> (Vector{Vector{Int}}, sizes)
+
+Each group's model DOFs, and the group sets' extents, groups in column-major order of the group sets
+(spec/methods.md §18.1): of each variable of `dims` (the plan's `group_dims`),
+the elements whose indices at the group positions are the group's.
+"""
+function group_dofs(L::DofLayout, dims::AbstractDict, id)
+    sizes = nothing
+    out = Vector{Vector{Int}}()
+    for x in sort!(String.(collect(keys(dims))))
+        haskey(L.offset, x) || throw(ConfigError("subcycle $id: group_dims names $x, which is not a state of the model"))
+        ext, pos = L.extents[x], Int.(dims[x])
+        all(p -> 1 <= p <= length(ext), pos) || throw(ConfigError("subcycle $id: group_dims of $x lies outside its shape"))
+        s = ext[pos]
+        sizes === nothing && (sizes = s; out = [Int[] for _ in 1:prod(s; init = 1)])
+        s == sizes || throw(ConfigError("subcycle $id: the group sets have extents $s in $x and $sizes elsewhere"))
+        for (f, c) in enumerate(cells(ext))
+            g = 1
+            stride = 1
+            for (i, p) in enumerate(pos)
+                g += (c[p] - 1) * stride
+                stride *= s[i]
+            end
+            push!(out[g], L.offset[x] + f)
+        end
+    end
+    sizes === nothing && throw(ConfigError("subcycle $id: group needs group_dims (the planner writes it)"))
+    return [sort!(d) for d in out], sizes
+end
+
+"""
+    GroupedSubcycleNode
+
+An adaptive `subcycle` with `group` or `tolerance` (spec/run-config.md §4.8,
+spec/methods.md §18, D196): per group, its child restricted to the group,
+its limits at the group, the error elements (the group's elements of the
+states its leaves write) and its leaves' controllers, which are the group's
+own; `after`, `resolution` as an adaptive subcycle's; `tol` the
+`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
+trial-held observeds (D209), `locate` its located regimes (D212) or
+`nothing`, and `order` the child's order ([`_child_order`](@ref), D210).
+"""
+mutable struct GroupedSubcycleNode <: Node
+    id::String
+    children::Vector{Node}
+    probs::Vector{ToyProblem}
+    limits::Vector{LimitSpec}
+    resolution::Any
+    after::Int
+    tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    hold::Vector{String}
+    locate::Any                      # a GroupLocate, or nothing
+    order::Int
+    errdofs::Vector{Vector{Int}}
+    skipdofs::Vector{Vector{Int}}    # per group, the pure outputs left out of errdofs (D213)
+    controllers::Vector{Dict{String, ControllerState}}
+    cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
+end
+# The groups' children have the same ids; the tree lists the first group's.
+children(n::GroupedSubcycleNode) = Node[n.children[1]]
+nodekind(::GroupedSubcycleNode) = "subcycle"
+
+const _GROUP_CHILD_NODES = Union{SequenceNode, StrangNode, LeafNode, SolveNode, MapNode, SubcycleNode}
+
+"""The model DOFs the leaves of `n` write (the error elements of spec/methods.md §18.3), ascending."""
+function _leaf_dofs(n::Node, N, acc = Set{Int}())
+    n isa _GROUP_CHILD_NODES || throw(ConfigError("node $(n.id): a $(nodekind(n)) node is not allowed in a subcycle with group or tolerance (D196)"))
+    if n isa LeafNode
+        union!(acc, n.state === nothing ? (1:N) : n.state.dofs)
+    end
+    foreach(c -> _leaf_dofs(c, N, acc), children(n))
+    return acc
+end
+
+"""
+    _child_order(child, cspec, after, hold) -> Int
+
+The order of a grouped subcycle's child for its step-doubling controller
+(spec/methods.md §18.3, D210): its leaf's method's order when, after its
+`after` leading nodes, the child is one leaf that freezes no operator
+(`frozen`, D151) and no observed (`freeze`, D189) but the trial-held ones
+(`hold`); otherwise 1, since a substep split among several nodes, or lagging
+its leaf's own coefficients, is first order whatever the leaf's method is.
+`cspec` is the child as the plan writes it, `child` as built.
+"""
+function _child_order(child, cspec, after, hold)
+    rest = child isa SequenceNode ? child.children[(min(after, length(child.children)) + 1):end] : Node[child]
+    specs = haskey(cspec, "sequence") ? cspec["sequence"][(min(after, length(cspec["sequence"])) + 1):end] : Any[cspec]
+    (length(rest) == 1 && rest[1] isa LeafNode && length(specs) == 1) || return 1
+    leaf = rest[1]
+    freezes = any(o -> !(o in hold), String.(get(specs[1], "freeze", Any[])))
+    frozen = any(op -> op isa FrozenTendency, leaf.ops.ops)
+    return freezes || frozen ? 1 : max(1, leaf.tab.order)
+end
+
+"""
+    build_grouped_subcycle(spec, prob, id, path, pools) -> GroupedSubcycleNode
+
+A subcycle with `group` or `tolerance` (D196): its child built once per
+group from the problem restricted to the group ([`restrict_problem`](@ref)),
+or once over the whole model without `group`.
+"""
+function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String, path::String, pools)
+    haskey(spec, "n") && throw(ConfigError("subcycle node $id: n with group or tolerance"))
+    r = get(spec, "resolution", nothing)
+    res = r === nothing ? nothing : r == "none" ? :none : parse_duration(r, prob, "subcycle $id: resolution")
+    keeps, gcells = nothing, Any[nothing]
+    if haskey(spec, "group")
+        haskey(spec, "group_dims") || throw(ConfigError("subcycle $id: group needs group_dims (the planner writes it)"))
+        L = problem_layout(prob, id)
+        keeps, sizes = group_dofs(L, spec["group_dims"], id)
+        cps = CellPrograms(String.(spec["group"]))
+        gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
+    end
+    ng = keeps === nothing ? 1 : length(keeps)
+    probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng) for γ in 1:ng]
+    kids = Node[build_node(spec["subcycle"], probs[γ], "$path.subcycle", pools) for γ in 1:ng]
+    keeps !== nothing && has_increments(allnodes(kids[1])) &&
+        throw(ConfigError("subcycle $id: uses_increment inside a grouped subcycle (subcycle_group_invalid)"))
+    after = haskey(spec, "after") ? after_count(kids[1], String(spec["after"]), "subcycle $id: after") : 0
+    lims = LimitSpec[limit_spec(get(spec, "limits", Any[]), probs[γ], "subcycle $id") for γ in 1:ng]
+    errdofs = Vector{Int}[]
+    skipdofs = Vector{Int}[]
+    for (γ, k) in enumerate(kids)
+        d = sort!(collect(_leaf_dofs(k, prob.N)))
+        keeps === nothing || issubset(d, keeps[γ]) ||
+            throw(ConfigError("subcycle $id: a leaf of its child writes outside group $γ; group runs on a plan's operators (D196)"))
+        push!(errdofs, d)
+        push!(skipdofs, Int[])
+    end
+    tol, hold, locate = nothing, String[], nothing
+    if haskey(spec, "tolerance")
+        t = spec["tolerance"]
+        reltol = Float64(get(t, "reltol", 1.0e-3))
+        at = get(t, "abstol", 1.0e-6)
+        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, prob.N)
+        if at isa AbstractDict
+            for (name, v) in at
+                abstol[variable_dofs(prob, name)] .= Float64(v)
+            end
+        end
+        any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
+        tol = (reltol, abstol)
+        # D213: the states the plan leaves out of the error elements, the
+        # run's pure outputs; none when they would be all of them.
+        unc = String.(get(t, "uncontrolled", Any[]))
+        if !isempty(unc)
+            out = Set{Int}(j for n in unc for j in variable_dofs(prob, n))
+            for γ in eachindex(errdofs)
+                kept = Int[j for j in errdofs[γ] if !(j in out)]
+                isempty(kept) || ((errdofs[γ], skipdofs[γ]) = (kept, Int[j for j in errdofs[γ] if j in out]))
+            end
+        end
+        hold = String.(get(t, "hold", Any[]))
+        get(t, "reuse_jacobian", false) === false || throw(
+            ConfigError("subcycle $id: tolerance.reuse_jacobian is not implemented in the Julia runtime (D219)")
+        )
+        # D212: the located regimes, their switching document and the
+        # regime of each switching function.
+        located = String.(get(t, "locate", Any[]))
+        if !isempty(located)
+            haskey(prob.switching, id) || throw(
+                ConfigError("subcycle $id: tolerance.locate without a switching document; located regimes come from a plan (spec/plan.md §6.10)")
+            )
+            of = map(String.(get(t, "switching", Any[]))) do o
+                k = findfirst(==(o), located)
+                k === nothing && throw(ConfigError("subcycle $id: tolerance.switching names $o, which tolerance.locate does not"))
+                k
+            end
+            locate = GroupLocate(prob.switching[id], located, of)
+        end
+    end
+    order = _child_order(kids[1], spec["subcycle"], after, hold)
+    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, hold, locate, order, errdofs, skipdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+end
+
+# ---------------------------------------------------------------------------
+# Evaluation at the group's cells (spec/methods.md §18.5)
+
+"""
+The cell programs over a subcycle's group sets, by program (`nothing` for a
+program that has none). The groups share the programs, their workspaces and
+the full-state buffers used when evaluating a restricted leaf.
+"""
+struct CellPrograms
+    sets::Vector{String}
+    progs::IdDict{Any, Any}
+    state_buffers::Vector{Vector{Float64}}
+    lock::ReentrantLock
+end
+CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), Vector{Float64}[], ReentrantLock())
+
+"""One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
+struct GroupCells
+    programs::CellPrograms
+    cells::Matrix{Int32}
+end
+
+"""
+    group_cell_program(prog) -> Union{Nothing, Tuple}
+
+Inside a group's run ([`GroupedSubcycleNode`](@ref)), the cell program of
+`prog` over the group sets with the group's cell, or `nothing`: outside a
+group, or for a program with no cell program over the sets (a rule that
+reads another cell along a set, a state the program writes that lacks a set,
+or a state with a repeated group set). Those programs are evaluated over
+the whole domain.
+"""
+function group_cell_program(prog)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
+    cps = gc.programs
+    entry = lock(cps.lock) do
+        get!(cps.progs, prog) do
+            # EarthSciAST's cell copy keeps one stride per group set and
+            # would read or write the wrong slot if that set repeats.
+            layout = EarthSciAST.tile_layout(prog)
+            for blocks in (layout.u, layout.aux), block in blocks
+                any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
+            end
+            try
+                (EarthSciAST.cell_program(prog, cps.sets), Any[])
+            catch err
+                err isa EarthSciAST.EarthSciASTError || rethrow()
+                nothing
+            end
+        end
+    end
+    entry === nothing && return nothing
+    return (entry..., cps.lock, gc.cells)
+end
+
+"""The slots of a solve's convergence observed that belong to the current group."""
+function group_convergence_elements(F::FrozenDocs, observed::Int)
+    gc = get(task_local_storage(), :esi_group_cells, nothing)
+    gc === nothing && return nothing
+    slots = F.fdofs[observed]
+    slot = F.resid.perm[first(slots)]
+    for block in EarthSciAST.tile_layout(F.resid.prog).u
+        block.base == slot || continue
+        stride = 1
+        axes = Tuple{Int, Int, Int, Int}[]
+        for (set, range) in zip(block.sets, block.storage)
+            i = findfirst(==(set), gc.programs.sets)
+            i === nothing || push!(axes, (stride, length(range), first(range), gc.cells[i]))
+            stride *= length(range)
+        end
+        isempty(axes) && return nothing
+        return [all(a -> a[3] + (e ÷ a[1]) % a[2] == a[4], axes) for e in 0:(length(slots) - 1)]
+    end
+    return nothing
+end
+
+"""The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
+function group_cells_rhs!(gc, du, U, aux, P, t, set)
+    cp, pool, lk, cells = gc
+    cw = lock(() -> isempty(pool) ? EarthSciAST.rhs_workspace(cp) : pop!(pool), lk)
+    try
+        EarthSciAST.rhs!(du, cp, cw, U, aux, P, t, set, cells)
+    finally
+        lock(() -> push!(pool, cw), lk)
+    end
+    return du
+end
+
+"""Each group's cell (its index on each group set, the first fastest) of groups of `sizes`."""
+function group_cells(sizes::Vector{Int})
+    out = Matrix{Int32}[]
+    for c in cells(sizes)
+        push!(out, reshape(Int32[c...], :, 1))
+    end
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# Running the groups (spec/methods.md §18.2–§18.4)
+
+"""Remove the tape's records after the first `n`."""
+function truncate_tape!(tape::Tape, n::Int)
+    for i in (n + 1):length(tape.records)
+        r = tape.records[i]
+        delete!(tape.index, r isa MacroRecord ? "macro:" * r.path : r.path)
+    end
+    resize!(tape.records, n)
+    return tape
+end
+
+"""The leading nodes' records since record `n0` with the substep's Δ (D182)."""
+function _solve_dt!(tape::Tape, n0::Int, n1::Int, dt::Float64)
+    for i in (n0 + 1):n1
+        tape.records[i] = stamp_dt(tape.records[i], dt)
+    end
+    return tape
+end
+
+"""One substep of the child after its leading solves: the rest of its sequence (with `after`) or the child, over `[a, b]`."""
+function _rest(run, ctx, node::GroupedSubcycleNode, child, history, u, a, b)
+    node.after > 0 || return advance!(run, ctx, child, u, a, b)
+    return advance_sequence!(run, ctx, child, (node.after + 1):length(child.children), copy(history), u, a, b)
+end
+
+"""The leading solves at `a` (with `after`), their sequence history."""
+function _lead(run, ctx, node::GroupedSubcycleNode, child, u, a)
+    history = Vector{eltype(u)}[]
+    node.after > 0 && (u = advance_sequence!(run, ctx, child, 1:node.after, history, u, a, a))
+    return u, history
+end
+
+function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Float64, tb::Float64)
+    path = next_path!(ctx, node.id)
+    mode = ctx.mode
+    mode isa ForwardMode || throw(
+        UnsupportedError("subcycle $(node.id): replaying a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint, D196)")
+    )
+    counts = Int[]
+    for γ in eachindex(node.children)
+        gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb) : _group_tolerance!(run, gctx, node, γ, u, ta, tb)
+        # The group's documents are evaluated at its cells (§18.5).
+        u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
+        push!(counts, n)
+    end
+    push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
+    return u
+end
+
+"""Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+    child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
+    a, n = ta, 0
+    while a != tb
+        n0 = length(tape.records)
+        u, history = _lead(run, ctx, node, child, u, a)
+        h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
+        b = isstop ? tb : a + h
+        _solve_dt!(tape, n0, length(tape.records), b - a)
+        u = _rest(run, ctx, node, child, history, u, a, b)
+        a, n = b, n + 1
+    end
+    return u, n
+end
+
+const _GROUP_GAMMA = 0.9
+const _GROUP_QMIN = 0.2
+const _GROUP_QMAX = 10.0
+
+"""
+    _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
+
+The size of a group's first step-doubling pair (spec/methods.md §18.3,
+D211): the first step of spec/methods.md §9 over the error elements
+`tol.dofs`, with the subcycle's tolerances and the child's `order`, its
+right-hand side the sum of the child's leaves' at the model state with
+only the error elements changed, each leaf's other states, held inputs and
+frozen operators taken at `u` and its parameters bound for a node of Δ
+`hmax`, the first pair's largest size. §9's `1e-6` floor is `1e-6 hmax`
+here, relative to the interval. An estimate that is not finite, or too small
+to halve, gives `hmax`.
+"""
+function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
+    leaves = [l for l in allnodes(child) if l isa LeafNode]
+    return with_held_inputs() do
+        evals = map(leaves) do leaf
+            nb = filter(b -> b.second !== :leaf, leaf.bindings)
+            lb = filter(b -> b.second === :leaf, leaf.bindings)
+            pl = apply_bindings(apply_bindings(p, nb, 0.0, hmax, ctx.Δmacro), lb, hmax, 0.0, 0.0)
+            bound = with_background(leaf, u)
+            S = leaf.state
+            x = S === nothing ? copy(u) : u[S.dofs]
+            with_step_start(a) do
+                freeze!(bound.ops, x, pl, a, hmax)
+            end
+            (bound, S, pl)
+        end
+        function f!(out, x, t)
+            fill!(out, 0.0)
+            with_step_start(a) do
+                for (bound, S, pl) in evals
+                    xs = S === nothing ? x : x[S.dofs]
+                    fl = zeros(length(xs))
+                    eval_rhs!(fl, bound.ops, xs, pl, t)
+                    if S === nothing
+                        out .+= fl
+                    else
+                        out[S.dofs] .+= fl
+                    end
+                end
+            end
+            return out
+        end
+        h, nf = initial_step(f!, collect(Float64, u), a, order, tol, 0.0, hmax; small = 1.0e-6 * hmax)
+        run.nf += nf * length(evals)
+        _first_pair_size(a, h, hmax)
+    end
+end
+
+"""
+    _first_pair_size(a, h, hmax) -> Float64
+
+The first pair's size from its estimate `h` (spec/methods.md §18.3, D211):
+`h`, or `hmax` when `[a, a + h]` has no representable midpoint strictly
+inside it (a NaN or infinite `h`, or one of about one machine epsilon of `a`,
+which a NaN in the estimate's first evaluation gives). The pair is then
+tried at the limit and shrunk as a rejection is.
+"""
+function _first_pair_size(a, h, hmax)
+    b = a + h
+    return a < a + (b - a) / 2 < b ? h : hmax
+end
+
+"""
+Group `γ`'s substeps by step doubling (spec/methods.md §18.3): from `a`, the
+pair of one substep over `[a, b]` and two over its halves, accepted when the
+scaled RMS of their difference over the error elements is at most 1. The
+single substep runs on a scratch tape, and a rejected pair's records are
+removed; their changes to persistent state and run statistics are discarded.
+"""
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+    child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
+    reltol, abstol = node.tol
+    tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
+    ctrls = node.controllers[γ]
+    frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
+    a, n, hhat = ta, 0, NaN
+    expo = 1 / (node.order + 1)        # D210
+    loc = node.locate
+    # D212: the group's elements of the switching document's entries.
+    masks = loc === nothing ? nothing : locate_masks(loc)
+    # D212: the leading nodes' run at the end of an accepted trial that was
+    # tested for crossing, which the next trial starts from: the state, their
+    # history, their records' range and the regime they leave.
+    carried = nothing
+    # D212: after an accepted event trial, `(pre, post)`: the regime at the
+    # start of the trial that crossed and that of the switched iterate the
+    # event trial repeats; `nothing` otherwise.
+    pre_event = nothing
+    while a != tb
+        if carried === nothing
+            n0 = length(tape.records)
+            y, history = _lead(run, ctx, node, child, u, a)
+            nlead = length(tape.records)
+            # After an event, the regime of the switched iterate the event
+            # trial repeats: its end is in it by construction, which a fresh
+            # evaluation need not confirm where the regime comes of a solve
+            # converged only to its tolerance.
+            regime = loc === nothing ? nothing :
+                pre_event !== nothing ? deepcopy(pre_event[2]) : locate_eval(loc, y, _params(run, ctx.mode), a)
+        else
+            y, history, n0, nlead, regime = carried
+            carried = nothing
+        end
+        p = _params(run, ctx.mode)
+        Lv = first(limit_value(prob, L, y, p, a))
+        # D211: the first pair's size is estimated from the child's leaves
+        # at the state the leading nodes leave.
+        isnan(hhat) && (hhat = _first_pair(run, ctx, child, y, p, a, min(Lv, tb - a), tol, node.order))
+        h = min(hhat, Lv, tb - a)
+        saved = Dict(k => copy(v) for (k, v) in ctrls)
+        held = [copy(f.held) for f in frozen]
+        occ, pcur = copy(ctx.occ), _pcopy(run)
+        summary = (run.accepted, run.rejected, run.nf, run.q)
+        outputs = length(run.pending_outputs)
+        function restore_trial!()
+            empty!(ctrls)
+            for (k, v) in saved
+                ctrls[k] = copy(v)
+            end
+            for (f, v) in zip(frozen, held)
+                copyto!(f.held, v)
+                fill!(f.pending, nothing)
+            end
+            run.pcur = pcur === nothing ? nothing : copy(pcur)
+            return nothing
+        end
+        # Nothing of a trial remains: rejected, crossed, or a location iterate.
+        function discard_trial!()
+            truncate_tape!(tape, nlead)
+            empty!(ctx.occ)
+            merge!(ctx.occ, occ)
+            restore_trial!()
+            run.accepted, run.rejected, run.nf, run.q = summary
+            resize!(run.pending_outputs, outputs)
+            return nothing
+        end
+        # D212: every leaf holds the located regimes at their values at the
+        # trial's start.
+        preset = Dict{String, Vector{Float64}}()
+        if loc !== nothing
+            for (k, o) in enumerate(loc.located)
+                preset[o] = copy(regime[k])
+            end
+        end
+        rejected_end = nothing
+        # Verify the error just before the switch before taking the event
+        # pair across it.
+        event = nothing
+        event_from = nothing
+        while true
+            # A retry must shorten the interval, even within the landing
+            # tolerance; an event trial ends where the location put it.
+            probe = event !== nothing && event.probe !== nothing
+            b = event !== nothing ? (probe ? event.probe : event.stop) :
+                rejected_end === nothing && last(stop_rule(a, h, tb)) ? tb : a + h
+            m = a + (b - a) / 2
+            (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
+                throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
+            # D215: a trial tested for crossing is tested at its midpoint
+            # too, after the leading nodes there.
+            tested = loc !== nothing && event === nothing
+            # y₁, one substep over [a, b], off the tape. At a switch it
+            # is compared to y₂ on the pre-switch side of the bracket.
+            # D209: the trial's held observeds, from its first step on.
+            y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
+                y1 = nothing
+                if event === nothing || probe
+                    scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
+                    y1 = _rest(run, scratch, node, child, history, y, a, b)
+                    restore_trial!()
+                end
+                # y₂, two substeps over [a, m] and [m, b], on the tape.
+                ym = _rest(run, ctx, node, child, history, y, a, m)
+                nm = length(tape.records)
+                ym, hist2 = _lead(run, ctx, node, child, ym, m)
+                nlead2 = length(tape.records)
+                rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
+                y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
+                y1, y2, nm, nlead2, rmid
+            end
+            # Near a switch at the trial's start, the regime labels can
+            # differ even when the states agree to tolerance.
+            E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
+                all(j -> isfinite(y2[j]), tol.dofs) && all(j -> isfinite(y2[j]), tol.skipped) ? 0.0 : NaN
+            if isfinite(E) && E <= 1
+                if probe
+                    discard_trial!()
+                    event = (stop = event.stop, crossed_size = event.crossed_size, probe = nothing)
+                    continue
+                end
+                q = E == 0 ? 1 / _GROUP_QMAX : clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                if tested
+                    # D212: a trial not located is tested for crossing at
+                    # its end, after the leading nodes the next trial starts
+                    # from, and (D215) at its midpoint: a trial whose
+                    # midpoint is past a switch can end in the regime it
+                    # started in, its maps and solves having taken the new
+                    # one at the midpoint and its leaves the held one after
+                    # it.
+                    # What the leading nodes at b change besides the state,
+                    # to drop their run when no trial follows.
+                    occ_b, p_b = copy(ctx.occ), _pcopy(run)
+                    summary_b, outputs_b = (run.accepted, run.rejected, run.nf, run.q), length(run.pending_outputs)
+                    rb0 = length(tape.records)
+                    yb, hb = _lead(run, ctx, node, child, y2, b)
+                    rb1 = length(tape.records)
+                    rb = locate_eval(loc, yb, _params(run, ctx.mode), b)
+                    # Right after an event, the elements it changed that
+                    # change again are taken held, for the rest of the
+                    # invocation.
+                    all_changed = locate_changed(loc, masks, regime, rb) .| locate_changed(loc, masks, regime, rmid)
+                    if pre_event !== nothing
+                        masks = locate_without_repeats(loc, masks, pre_event, regime, rb)
+                        masks = locate_without_repeats(loc, masks, pre_event, regime, rmid)
+                    end
+                    live = masks
+                    changed = locate_changed(loc, live, regime, rb) .| locate_changed(loc, live, regime, rmid)
+                    if any(changed)
+                        # It crossed: located, neither accepted nor rejected.
+                        discard_trial!()
+                        mon = locate_monitors(loc, live, changed, regime, rb)
+                        for x in locate_monitors(loc, live, changed, regime, rmid)
+                            any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
+                        end
+                        lo, hi, rhi = _locate_regime(
+                            run, ctx, node, child, loc, live, mon, regime, rmid, rb, y, history, a, b, ctrls, preset,
+                            restore_trial!, discard_trial!
+                        )
+                        Threads.atomic_add!(LOCATE_STATS[1], 1)
+                        stop = hi == b - a ? b : a + hi
+                        left = a + lo
+                        mid = a + (left - a) / 2
+                        event = (stop = stop, crossed_size = b - a, probe = a < mid < left ? left : nothing)
+                        event_from = (regime, rhi)
+                        h = stop - a
+                        continue
+                    end
+                    # Not crossed, or, right after an event, crossed only
+                    # the switches it took again: back (a sliding surface,
+                    # where both regimes drive the state to the switch) or
+                    # once more (a switch the event did not take, as where
+                    # the regime comes of a solve converged only to its
+                    # tolerance). That trial is taken held, as without
+                    # `locate` (D209).
+                    any(all_changed) && Threads.atomic_add!(LOCATE_STATS[2], 1)
+                    _solve_dt!(tape, n0, nlead, b - a)
+                    _solve_dt!(tape, nm, nlead2, b - m)
+                    hhat = (b - a) / q
+                    if b == tb
+                        # No trial follows in this invocation: the state at
+                        # tb is y₂, as without `locate`, and the run of the
+                        # leading nodes at tb is dropped (the next invocation
+                        # runs them at its own start).
+                        truncate_tape!(tape, rb0)
+                        empty!(ctx.occ)
+                        merge!(ctx.occ, occ_b)
+                        run.pcur = p_b === nothing ? nothing : copy(p_b)
+                        run.accepted, run.rejected, run.nf, run.q = summary_b
+                        resize!(run.pending_outputs, outputs_b)
+                        u = y2
+                    else
+                        u = yb
+                        carried = (yb, hb, rb0, rb1, rb)
+                    end
+                    a, n = b, n + 2
+                    pre_event = nothing
+                    break
+                end
+                _solve_dt!(tape, n0, nlead, b - a)
+                _solve_dt!(tape, nm, nlead2, b - m)
+                hhat = event === nothing ? (b - a) / q : event.crossed_size
+                pre_event = event_from
+                u, a, n = y2, b, n + 2
+                break
+            end
+            # Rejected: nothing of the pair remains.
+            discard_trial!()
+            rejected_end = b
+            event = nothing
+            event_from = nothing
+            if isfinite(E)
+                q = clamp(E^expo / _GROUP_GAMMA, 1 / _GROUP_QMAX, 1 / _GROUP_QMIN)
+                hhat = (b - a) / q
+            else
+                hhat = (b - a) * _GROUP_QMIN
+            end
+            h = min(hhat, Lv, tb - a)
+        end
+    end
+    return u, n
+end
+
+"""
+    location_tol(a, b) -> Float64
+
+The location tolerance of a trial from `a` to `b` (spec/methods.md §18.6):
+`100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10, where that is
+at most `1e-8` of the trial; otherwise `1e-8` of the trial, but no finer than
+`4 eps(T)`, the resolution of the times there.
+"""
+function location_tol(a, b)
+    e = eps(max(abs(a), abs(b)))
+    return max(min(100 * e, 1.0e-8 * (b - a)), 4 * e)
+end
+
+"""
+The process's counts of located switches (spec/methods.md §18.6): trials
+that crossed and were located, those of them at a sliding surface (taken
+held), and location iterates.
+"""
+const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
+
+"""`(located, sliding, iterates)`: [`LOCATE_STATS`](@ref)'s counts."""
+locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
+
+"""
+    _locate_regime(...) -> (lo, hi, rhi)
+
+Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
+§18.6, D212, D214, D215): the bracket `(lo, hi]` of trial sizes, at most
+[`location_tol`](@ref) wide, such that the second run of a trial of size
+`lo` is in the regime `ra` of its start at its midpoint and its end and that
+of size `hi` is not. Each iterate runs the two halves from the state `y` the
+leading nodes left at `a` (their `history`) off the tape under the trial
+holds, evaluates the switching document after the leading nodes at its
+midpoint and at its end, and is discarded. `SwitchLocator` picks the
+iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
+and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
+regime at the end of the `hi` iterate (`rb` while none switched). A bracket
+still wider than the tolerance after the locator's 200 iterates ends the
+run with `LocationFailure` (spec/methods.md §12).
+"""
+function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
+    tol = location_tol(a, b)
+    sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
+    rhi = rb
+    while true
+        x = locator_next(sl)
+        x === nothing && break
+        Threads.atomic_add!(LOCATE_STATS[3], 1)
+        bx, mx = a + x, a + x / 2
+        scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
+        yx, rmx = with_trial_holds(node.hold, preset) do
+            ym = _rest(run, scratch, node, child, history, y, a, mx)
+            ym, hm = _lead(run, scratch, node, child, ym, mx)
+            rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
+            _rest(run, scratch, node, child, hm, ym, mx, bx), rmx
+        end
+        yx, _ = _lead(run, scratch, node, child, yx, bx)
+        r = locate_eval(loc, yx, _params(run, ctx.mode), bx)
+        discard_trial!()
+        # D215: switched at its midpoint or its end.
+        switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
+        locator_update!(sl, x, switched, run_phi(mon, rmx, r))
+        switched && (rhi = r)
+    end
+    lo, hi = sl.lo[1], sl.hi[1]
+    hi - lo > tol && throw(
+        RunFailure(
+            "LocationFailure",
+            "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
+        )
+    )
+    return lo, hi, rhi
+end
+
+"""
+    SwitchLocator(h, tol, φa, φb, monitors)
+
+The bracket `(lo, hi]` of the location of a trial of size `h` that crossed
+(spec/methods.md §18.6, D214), with the location tolerance `tol` and `φ` at
+the trial's start and end, and the rule that picks its iterates:
+`locator_next` gives the next size to try, `locator_update!`
+takes its result. Each end and each tried size keeps its `φ` where usable:
+finite, nonzero and of its side's sign (positive where the regime has not
+switched, negative where it has).
+"""
+mutable struct SwitchLocator
+    tol::Float64
+    monitors::Bool
+    lo::Tuple{Float64, Union{Nothing, Float64}}
+    hi::Tuple{Float64, Union{Nothing, Float64}}
+    # On each side, unswitched and switched, the latest point with a usable
+    # φ before the bracket's end there.
+    before::Vector{Union{Nothing, Tuple{Float64, Union{Nothing, Float64}}}}
+    # The bracket's width before each iterate, and after the latest.
+    widths::Vector{Float64}
+    # A φ of the other side's sign was seen: the monitors do not predict
+    # this switch, and the rest of the iterates are splits.
+    misled::Bool
+end
+
+# A size's φ where usable (`nothing` where not), and whether it has the
+# other side's sign.
+function _locator_usable(f, switched)
+    (!isfinite(f) || f == 0) && return nothing, false
+    (f < 0) == switched && return Float64(f), false
+    return nothing, true
+end
+
+function SwitchLocator(h, tol, φa, φb, monitors::Bool)
+    lo = (0.0, monitors ? first(_locator_usable(φa, false)) : nothing)
+    hi = (Float64(h), monitors ? first(_locator_usable(φb, true)) : nothing)
+    return SwitchLocator(Float64(tol), monitors, lo, hi, Any[nothing, nothing], [Float64(h)], false)
+end
+
+"""The iterates a `SwitchLocator` has taken."""
+locator_iterates(l::SwitchLocator) = length(l.widths) - 1
+
+"""
+The next size a `SwitchLocator` tries, `nothing` once the bracket is
+at most `tol` wide or after 200 iterates (spec/methods.md §18.6).
+"""
+function locator_next(l::SwitchLocator)
+    lo, hi, tol = l.lo[1], l.hi[1], l.tol
+    n = locator_iterates(l)
+    (hi - lo <= tol || n >= 200) && return nothing
+    x = if !l.monitors && n == 0
+        tol  # a switch at the trial's start
+    elseif !l.monitors && n == 1 && lo > 0
+        hi - tol  # a switch at the trial's end
+    else
+        stalled = n >= 2 && l.widths[n + 1] > 0.5 * l.widths[n - 1]
+        s = l.monitors && !l.misled && !stalled ? _locator_secant(l) : nothing
+        if s !== nothing
+            s
+        elseif lo > 0 && hi > 4 * lo
+            sqrt(lo * hi)
+        else
+            0.5 * (lo + hi)
+        end
+    end
+    return min(max(x, lo + 0.25 * tol), hi - 0.25 * tol)
+end
+
+# The secant estimate: through the bracket's end b with the smaller |φ| and
+# the latest point before it on its side with a usable φ, or the other end c
+# without one, when it lies from b toward the
+# other end c (c itself included), at least tol/2 from each end.
+function _locator_secant(l::SwitchLocator)
+    fl, fh = l.lo[2], l.hi[2]
+    b, c = if fl !== nothing && fh !== nothing
+        abs(fh) < abs(fl) ? (l.hi, l.lo) : (l.lo, l.hi)
+    elseif fl !== nothing
+        (l.lo, l.hi)
+    elseif fh !== nothing
+        (l.hi, l.lo)
+    else
+        return nothing
+    end
+    a = something(l.before[b[1] == l.hi[1] ? 2 : 1], c)
+    (a[2] === nothing || b[2] === nothing) && return nothing
+    (xa, fa), (xb, fb) = a, b
+    (xa == xb || fa == fb) && return nothing
+    s = xb - fb * (xb - xa) / (fb - fa)
+    # Toward c, as far as c itself (a switch at c).
+    dir = c[1] > xb ? 1.0 : -1.0
+    (dir * (s - xb) > 0 && dir * (c[1] - s) >= 0) || return nothing
+    t1 = 0.5 * l.tol
+    dir * (s - xb) < t1 && (s = xb + dir * t1)
+    dir * (c[1] - s) < t1 && (s = c[1] - dir * t1)
+    return s
+end
+
+"""Takes a `SwitchLocator`'s iterate at `x`: whether it has switched, and its `φ`."""
+function locator_update!(l::SwitchLocator, x, switched::Bool, φ)
+    f = nothing
+    if l.monitors
+        f, wrong = _locator_usable(φ, switched)
+        wrong && (l.misled = true)
+    end
+    p = (Float64(x), f)
+    side = switched ? 2 : 1
+    stale = switched ? l.hi : l.lo
+    stale[2] === nothing || (l.before[side] = stale)
+    switched ? (l.hi = p) : (l.lo = p)
+    push!(l.widths, l.hi[1] - l.lo[1])
+    return l
+end
+
+"""
+A grouped subcycle's located regimes (spec/methods.md §18.6, D212): its
+switching document (spec/plan.md §6.10), whose first entries are the located
+observeds and the rest their switching functions; `of` the located
+observed's position of each switching function.
+"""
+struct GroupLocate
+    doc::Any
+    located::Vector{String}
+    of::Vector{Int}
+end
+
+"""The switching document's values at the model state `u`: one vector per entry."""
+function locate_eval(l::GroupLocate, u, p, t)
+    v = frozen_values(l.doc, u, p, t)
+    length(v) == length(l.located) + length(l.of) || error(
+        "switching document: $(length(v)) entries for $(length(l.located)) regimes and $(length(l.of)) switching functions"
+    )
+    return v
+end
+
+"""Each entry's elements at the running group's cells (spec/methods.md §18.5): `nothing` for all of them."""
+function locate_masks(l::GroupLocate)
+    F = l.doc isa PlannedLimit ? l.doc.values : l.doc
+    return Any[group_convergence_elements(F, k) for k in 1:(length(l.located) + length(l.of))]
+end
+
+"""The located observeds whose values differ between `a` and `b` at the group's elements, bit for bit."""
+locate_changed(l::GroupLocate, masks, a, b) = Bool[
+    any(e -> (masks[k] === nothing || masks[k][e]) && reinterpret(UInt64, a[k][e]) != reinterpret(UInt64, b[k][e]), eachindex(a[k]))
+        for k in eachindex(l.located)
+]
+
+"""
+The masks with the elements the event `(pre, post)` switched that change
+again between `a` and `b` taken out, and with them the same elements of
+their switching functions of the same length (spec/methods.md §18.6).
+"""
+function locate_without_repeats(l::GroupLocate, masks, (pre, post), a, b)
+    nl = length(l.located)
+    out = Any[m === nothing ? nothing : copy(m) for m in masks]
+    function drop!(m, e, len)
+        out[m] === nothing && (out[m] = fill(true, len))
+        out[m][e] = false
+        return nothing
+    end
+    bits(r, k, e) = reinterpret(UInt64, r[k][e])
+    for k in 1:nl
+        len = length(a[k])
+        for e in 1:len
+            (masks[k] !== nothing && !masks[k][e]) && continue
+            bits(a, k, e) == bits(b, k, e) && continue
+            bits(pre, k, e) == bits(post, k, e) && continue
+            drop!(k, e, len)
+            for (j, o) in enumerate(l.of)
+                o == k && length(a[nl + j]) == len && drop!(nl + j, e, len)
+            end
+        end
+    end
+    return out
+end
+
+"""
+The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
+`(entry, element, sign)` of each switching function element of a changed
+regime at the group with `g_a ≠ 0` and `σ g_b < 0`.
+"""
+function locate_monitors(l::GroupLocate, masks, changed, a, b)
+    nl = length(l.located)
+    out = Tuple{Int, Int, Float64}[]
+    for (j, k) in enumerate(l.of)
+        changed[k] || continue
+        m = nl + j
+        for e in eachindex(a[m])
+            masks[m] === nothing || masks[m][e] || continue
+            ga, gb = a[m][e], b[m][e]
+            if ga != 0.0 && !isnan(ga)
+                s = sign(ga)
+                s * gb < 0.0 && push!(out, (m, e, s))
+            end
+        end
+    end
+    return out
+end
+
+"""`φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞` without monitors, NaN where one is NaN."""
+function located_phi(mon, r)
+    out = Inf
+    for (m, e, s) in mon
+        v = s * r[m][e]
+        isnan(v) && return NaN
+        out = min(out, v)
+    end
+    return out
+end
+
+"""`φ` of a run of two halves (spec/methods.md §18.6, D215): the smaller of `φ` at its midpoint `rm` and at its end `r`, NaN where either is."""
+function run_phi(mon, rm, r)
+    pm, pe = located_phi(mon, rm), located_phi(mon, r)
+    return isnan(pm) || isnan(pe) ? NaN : min(pm, pe)
+end

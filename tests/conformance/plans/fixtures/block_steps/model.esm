@@ -1,0 +1,155 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "block_steps",
+    "description": "Two independent cells solved by one solve node (D172): cell 1 atan(z) = 0 from z = 3, where full Newton steps overshoot and the line search halves them, and cell 2 exp(z) = 100 from z = 0, which takes full steps. With one step length for both, cell 1's halving slows cell 2 (11 Newton iterations); with one per block (step_scope block) 6. The roots are z = (0, ln 100)."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Pair": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "the root in each cell (algebraic unknown), started from its guess z0"
+        },
+        "a": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            1.0,
+            0.0
+          ],
+          "description": "1 for the arctangent cell, 0 for the exponential one"
+        },
+        "c": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            100.0
+          ]
+        },
+        "z0": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            3.0,
+            0.0
+          ],
+          "description": "the starting point of the solve"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "a",
+                        "i"
+                      ]
+                    },
+                    {
+                      "op": "atan",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "z",
+                            "i"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "-",
+                      "args": [
+                        1.0,
+                        {
+                          "op": "index",
+                          "args": [
+                            "a",
+                            "i"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "-",
+                      "args": [
+                        {
+                          "op": "exp",
+                          "args": [
+                            {
+                              "op": "index",
+                              "args": [
+                                "z",
+                                "i"
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "c",
+                            "i"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        }
+      ],
+      "guesses": {
+        "z": "z0"
+      }
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "regime_event_error",
+    "description": "The held regime switches at x = 200.5. Forward Euler's whole and two-half trials over [0, 1] agree by cancellation, but the two halves over [0, 0.5] require error control."
+  },
+  "solver": {"time_span": {"start": 0, "end": 1}},
+  "models": {
+    "Box": {
+      "variables": {
+        "x": {"type": "unknown", "default": 200},
+        "z": {"type": "unknown", "default": 0},
+        "before": {"type": "unknown"}
+      },
+      "equations": [
+        {"lhs": "before", "rhs": {"op": "ifelse", "args": [{"op": "<", "args": ["x", 200.5]}, 1, 0]}},
+        {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": 1},
+        {
+          "lhs": {"op": "D", "args": ["z"], "wrt": "t"},
+          "rhs": {"op": "*", "args": ["before", "t", {"op": "-", "args": ["t", 0.5]}, {"op": "-", "args": ["t", 1]}]}
+        }
+      ]
+    }
+  }
+}

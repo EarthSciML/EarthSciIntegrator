@@ -40,6 +40,12 @@ pub enum StiffnessSource {
     ReactionSystems,
     SolverHint,
     Gershgorin,
+    /// An operator the schedule runs only frozen (D151): no Jacobian, so no
+    /// Gershgorin bound.
+    Frozen,
+    /// An operator a `split_explicit` node advances (D175): the node's
+    /// method is fixed, so nothing reads its stiffness.
+    SplitExplicit,
 }
 
 impl StiffnessSource {
@@ -49,6 +55,8 @@ impl StiffnessSource {
             StiffnessSource::ReactionSystems => "reaction_systems",
             StiffnessSource::SolverHint => "solver_hint",
             StiffnessSource::Gershgorin => "gershgorin",
+            StiffnessSource::Frozen => "frozen",
+            StiffnessSource::SplitExplicit => "split_explicit",
         }
     }
 }
@@ -122,10 +130,19 @@ pub struct LeafFacts {
     /// Whether the leaf's state variables are all arrays of one shape or all
     /// scalars (spec/operator-interface.md §8.3).
     pub uniform_shapes: bool,
-    /// The size of the union of its operators' `structure.block` variables
+    /// Whether no operator's `structure.block` names cell axes (all are of
+    /// class `block_diagonal`), as `block_diagonal` storage needs (D179).
+    pub blocks_diagonal: bool,
+    /// Whether the operators' `cell_block` blocks name one set of cell
+    /// axes and every state of the leaf holds each of them at one
+    /// dimension with the same extents, as `cell_block` storage needs
+    /// (spec/operator-interface.md §8.3, D179); false while the structure
+    /// is not known.
+    pub cell_block_shapes: bool,
+    /// The number of scalar unknowns per block
     /// when every operator has `structure.block`, `Some(None)` when one has
     /// none; `None` when structure is not known.
-    pub block_vars: Option<Option<usize>>,
+    pub block_size: Option<Option<usize>>,
     /// A `coupled` node rather than a `leaf`: never sharded, so its
     /// `dt_scope` is `global` (spec/partitioning.md §2.1).
     pub coupled: bool,
@@ -135,6 +152,20 @@ pub struct LeafFacts {
     /// operator's: one scalar cannot hold several cells' step sizes, so its
     /// default `dt_scope` is `global` (spec/partitioning.md §2.1, D97).
     pub binds_leaf_dt: bool,
+    /// Whether every model state's index sets are among the leaf's states'
+    /// (D135): the leaf's cell lanes span every state its derived documents
+    /// write.
+    pub lanes_cover: bool,
+    /// Whether the leaf's state variables have index sets, so that it has
+    /// cells to step alone (D147); a leaf of scalars has none.
+    pub has_cells: bool,
+    /// Whether it is inside a subcycle with `group` or `tolerance` (D196):
+    /// the subcycle's groups, not the leaf's cells, step alone, so its
+    /// default `dt_scope` is `global`.
+    pub in_grouped_subcycle: bool,
+    /// For a leaf written `IMEXEuler` with `imex`: whether its implicit
+    /// part is column operators, with any pointwise ones (D143).
+    pub imex_implicit_columns: bool,
 }
 
 /// The resolved method of a leaf (§5.5.3).
@@ -188,27 +219,26 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
     let unavailable = |m: &str| refuse(codes::AUTO_STRATEGY_UNAVAILABLE, pointer, m.to_string());
     match facts.class {
         Class::Pointwise => {
-            // Storage is block_diagonal only when the leaf's states are all
-            // arrays of one shape or all scalars and every operator has
-            // `structure.block`; the first condition needs no structure.
-            let not_block = || {
-                unavailable(
-                    "the leaf's Jacobian storage is not block_diagonal, which block_lu and sparse_block_lu need",
-                )
-            };
-            if !facts.uniform_shapes {
-                return Err(not_block());
-            }
+            // Storage is block_diagonal when the leaf's states are all
+            // arrays of one shape or all scalars and every operator has a
+            // block_diagonal `structure.block`, and cell_block (D179) when
+            // every operator has `structure.block` and every state holds the
+            // cell axes its cell blocks name. Both need the structure, so a
+            // leaf whose structure is not known yet is not refused here.
             let block = facts
-                .block_vars
+                .block_size
                 .ok_or_else(|| not_known("the block size of a pointwise leaf"))?;
+            let storage =
+                (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
             match block {
-                Some(n) => Ok(if n <= 16 {
+                Some(n) if storage => Ok(if n <= 16 {
                     json!({"block_lu": {"pivot": true, "refine": 0}})
                 } else {
                     json!({"sparse_block_lu": {"refine": 0}})
                 }),
-                None => Err(not_block()),
+                _ => Err(unavailable(
+                    "the leaf's Jacobian storage is neither block_diagonal nor cell_block, which block_lu and sparse_block_lu need",
+                )),
             }
         }
         Class::Column => Ok(json!({"banded": {}})),
@@ -225,8 +255,8 @@ pub fn block_storage(facts: &LeafFacts) -> bool {
     !facts.coupled
         && block_diagonal_storage(
             facts.class,
-            facts.uniform_shapes,
-            matches!(facts.block_vars, Some(Some(_))),
+            facts.uniform_shapes && facts.blocks_diagonal,
+            matches!(facts.block_size, Some(Some(_))),
         )
 }
 
@@ -239,10 +269,17 @@ pub fn block_diagonal_storage(class: Class, uniform_shapes: bool, every_op_block
 }
 
 /// The `dt_scope` an omitted or `"auto"` one resolves to (§5.5.3, D97):
-/// `cell` for a leaf with `block_diagonal` storage and no `bind_dt: "leaf"`
-/// parameter, `global` otherwise.
+/// `cell` for a leaf with `block_diagonal` storage, no `bind_dt: "leaf"`
+/// parameter, lanes that cover the model's states (D135) and cells at all
+/// (D147), outside a subcycle with `group` or `tolerance` (D196), `global`
+/// otherwise.
 pub fn default_dt_scope(facts: &LeafFacts) -> &'static str {
-    if block_storage(facts) && !facts.binds_leaf_dt {
+    if block_storage(facts)
+        && !facts.binds_leaf_dt
+        && facts.lanes_cover
+        && facts.has_cells
+        && !facts.in_grouped_subcycle
+    {
         "cell"
     } else {
         "global"
@@ -324,6 +361,10 @@ pub fn resolve_leaf(given: &Value, facts: &LeafFacts, pointer: &str) -> Result<L
         let linsolve = match (given_linsolve, row_linsolve) {
             (Some(l), _) | (None, Some(l)) => l,
             (None, None) if imex_implicit.is_some() => json!({"banded": {}}),
+            // D143: a written IMEXEuler leaf with a column implicit part.
+            (None, None) if alg == "IMEXEuler" && facts.imex_implicit_columns => {
+                json!({"banded": {}})
+            }
             (None, None) => table_linsolve(facts, pointer)?,
         };
         (Some(jacobian), Some(linsolve))
@@ -355,10 +396,16 @@ mod tests {
             reltol: 1e-3,
             dt_given: false,
             uniform_shapes: true,
-            block_vars: Some(Some(3)),
+            blocks_diagonal: true,
+            cell_block_shapes: false,
+            block_size: Some(Some(3)),
             depends_on_t: false,
             coupled: false,
             binds_leaf_dt: false,
+            lanes_cover: true,
+            has_cells: true,
+            imex_implicit_columns: false,
+            in_grouped_subcycle: false,
         }
     }
 
@@ -367,6 +414,18 @@ mod tests {
             Err(PlanError::Refused(r)) => r.code,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn imex_with_column_implicit_part_defaults_to_banded() {
+        // D143: a written IMEXEuler leaf, linsolve omitted.
+        let f = LeafFacts {
+            imex_implicit_columns: true,
+            dt_given: true,
+            ..facts(Class::Stencil, true)
+        };
+        let s = resolve_leaf(&json!({"alg": "IMEXEuler", "dt": 1}), &f, "/schedule").unwrap();
+        assert_eq!(s.linsolve, Some(json!({"banded": {}})));
     }
 
     #[test]
@@ -462,7 +521,7 @@ mod tests {
         assert_eq!(r.dt_scope, "cell");
         let mut f = facts(Class::Pointwise, true);
         f.reltol = 1e-6;
-        f.block_vars = Some(Some(17));
+        f.block_size = Some(Some(17));
         let r = resolve_leaf(&auto, &f, "/schedule").unwrap();
         assert_eq!(r.alg, "Rodas4");
         assert_eq!(r.linsolve, Some(json!({"sparse_block_lu": {"refine": 0}})));
@@ -475,17 +534,40 @@ mod tests {
             };
             assert_eq!(resolve_leaf(&auto, &g, "/schedule").unwrap().alg, alg);
         }
-        f.block_vars = Some(None);
+        f.block_size = Some(None);
         assert_eq!(
             code(resolve_leaf(&auto, &f, "/schedule")),
             codes::AUTO_STRATEGY_UNAVAILABLE
         );
-        f.block_vars = Some(Some(2));
+        f.block_size = Some(Some(2));
         f.uniform_shapes = false;
         assert_eq!(
             code(resolve_leaf(&auto, &f, "/schedule")),
             codes::AUTO_STRATEGY_UNAVAILABLE
         );
+        // A cell block with more than 16 scalar unknowns takes sparse_block_lu
+        // and retains global dt_scope.
+        let cell = LeafFacts {
+            uniform_shapes: false,
+            blocks_diagonal: false,
+            cell_block_shapes: true,
+            block_size: Some(Some(20)),
+            ..facts(Class::Pointwise, true)
+        };
+        let r = resolve_leaf(&auto, &cell, "/schedule").unwrap();
+        assert_eq!(r.linsolve, Some(json!({"sparse_block_lu": {"refine": 0}})));
+        assert_eq!(r.dt_scope, "global");
+        // A leaf of mixed shapes whose structure is not known yet is not
+        // refused: its storage may be cell_block.
+        let unknown = LeafFacts {
+            cell_block_shapes: false,
+            block_size: None,
+            ..cell
+        };
+        assert!(matches!(
+            resolve_leaf(&auto, &unknown, "/s"),
+            Err(PlanError::NotYetImplemented(_))
+        ));
         let r = resolve_leaf(&auto, &facts(Class::Pointwise, false), "/s").unwrap();
         assert_eq!(
             (r.alg.as_str(), r.dt_scope.as_str(), r.linsolve),

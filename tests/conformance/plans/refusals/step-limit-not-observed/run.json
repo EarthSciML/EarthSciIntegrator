@@ -1,0 +1,39 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/source_decay_map.esm",
+  "operators": {
+    "source": {
+      "select": {
+        "components": "Box"
+      }
+    },
+    "decay": {
+      "map": {
+        "Box.u": "Box.u_decayed"
+      },
+      "bind_dt": {
+        "Box.dt": "node"
+      }
+    }
+  },
+  "step": {
+    "limits": [
+      "Box.r",
+      {
+        "max": 0.3
+      }
+    ]
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "source",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      },
+      {
+        "map": "decay"
+      }
+    ]
+  }
+}

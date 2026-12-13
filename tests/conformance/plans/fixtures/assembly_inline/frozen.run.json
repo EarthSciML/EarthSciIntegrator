@@ -1,0 +1,46 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D144 with D145: the boundary layer frozen into the radiation leaf (WRF's rk_addtend_dry); ForwardEuler, so the frozen step equals advancing both in one leaf.",
+  "model": "model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "radiation",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "frozen": [
+          "pbl"
+        ]
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

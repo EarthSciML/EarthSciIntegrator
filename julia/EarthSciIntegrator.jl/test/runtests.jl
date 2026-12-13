@@ -5,7 +5,7 @@
 
 using EarthSciIntegrator
 using EarthSciIntegrator: TABLEAUS, ControllerState, Tolerances, error_norm, controller_factor!, controller_accept!,
-    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, stop_rule, macro_bounds,
+    controller_reject, accepts, propose, PI_CONTROLLER, I_CONTROLLER, PID_CONTROLLER, KPP_CONTROLLER, stop_rule, macro_bounds,
     UnsupportedError, ConfigError, LeafRecord, read_tape, tape_string
 using ForwardDiff
 using JSON
@@ -15,7 +15,7 @@ using Test
 
 const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "run-configs", "valid")
 
-@testset "EarthSciIntegrator" begin
+@testset verbose = true "EarthSciIntegrator" begin
     @testset "run-config fixtures target this spec version" begin
         files = filter(endswith(".json"), readdir(FIXTURES; join = true))
         @test !isempty(files)
@@ -87,12 +87,30 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         cs.accepted_any = true
         q = controller_factor!(cs, PI_CONTROLLER, cc, 4.0, tab)
         @test !accepts(PI_CONTROLLER, cc, 4.0, q)
-        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
+        @test controller_reject(cs, PI_CONTROLLER, cc, 0.1, tab) == 0.1 / min(5.0, 4.0^0.14 / 0.9)
         @test controller_factor!(cs, PI_CONTROLLER, cc, 0.0, tab) == 1 / 10
         qi = controller_factor!(cs, I_CONTROLLER, cc, 2.0, tab)
         @test qi == max(1 / 10, min(5.0, 2.0^(1 / 5) / 0.9))
         φ = controller_factor!(cs, PID_CONTROLLER, cc, 0.5, tab)
         @test φ ≈ 1 + atan(2.0^(0.14 / 5) - 1)
+        # KPP's rule (spec/methods.md §8.7) on KPP_Rodas3 (ros_ELO = 3).
+        kt = TABLEAUS["KPP_Rodas3"]
+        kc = kt.controller
+        ks = ControllerState(kc)
+        fac(E) = min(6.0, max(0.2, 0.9 / E^(1 / 3)))
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.5, kt)
+        @test F == fac(0.5) && accepts(KPP_CONTROLLER, kc, 0.5, F)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.5, F, 0.6) == 0.6 * fac(0.5)
+        @test controller_factor!(ks, KPP_CONTROLLER, kc, 0.0, kt) == 6.0
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 8.0, kt)
+        @test !accepts(KPP_CONTROLLER, kc, 8.0, F)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == fac(8.0)
+        @test controller_reject(ks, KPP_CONTROLLER, kc, 1.0, kt) == 0.1
+        F = controller_factor!(ks, KPP_CONTROLLER, kc, 0.01, kt)
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0   # no growth after a rejection
+        @test !ks.reject_last && !ks.reject_more
+        @test controller_accept!(ks, KPP_CONTROLLER, kc, 0.01, F, 2.0) == 2.0 * fac(0.01)
         @test propose(0.3, 1.0, 0.0, 10.0) == (1.0 + 0.3) - 1.0
         @test propose(0.3, 1.0, 0.0, 0.2) == 0.2
         # Landing on stops (spec/methods.md §10).
@@ -115,6 +133,27 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test 1.0e-6 < h < 1.0e-1
     end
 
+    @testset "KPP minimum step and singular retry" begin
+        control = Dict{String, Any}("controller" => "KPP", "dtmin" => 0.001)
+        cfg = Dict(
+            "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+            "schedule" => Dict("leaf" => "decay", "alg" => "KPP_Rodas3", "control" => control),
+            "step" => Dict("dt" => 1.0)
+        )
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [0.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test [first(r.steps) for r in run.tape.records if r isa LeafRecord] == [(0.0, 0.001), (1.0, 0.001)]
+
+        # With h = 1 and gamma = 1/2, the first iteration matrix is zero.
+        # At shorter steps the equilibrium u = 0 has zero estimated error.
+        delete!(control, "dtmin")
+        control["dt0"] = 1.0
+        cfg["step"]["dt"] = 2.0
+        run = forward!(build_run(cfg; tspan = (0, 2), u0 = [0.0], p = [-2.0, 0.0]); history = true)
+        @test run.retcode == "Success"
+        @test (run.accepted, run.rejected) == (2, 1)
+    end
+
     @testset "run configs refused with clear errors" begin
         base = Dict(
             "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
@@ -134,8 +173,9 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws ConfigError build_run(bad; tspan = (0, 2))      # no error estimate: dt required (D52)
         bad = deepcopy(base); bad["schedule"]["leaf"] = "nonexistent"
         @test_throws ConfigError build_run(bad; tspan = (0, 2))
-        bad = deepcopy(base); bad["schedule"] = Dict("every" => base["schedule"], "period" => 1)
-        @test_throws UnsupportedError build_run(bad; tspan = (0, 2))
+        # An every node builds (spec/run-config.md §4.9; map_limit_runtime.jl runs one).
+        ok = deepcopy(base); ok["schedule"] = Dict("every" => base["schedule"], "period" => 1)
+        @test build_run(ok; tspan = (0, 2)) isa EarthSciIntegrator.Run
         # Durations are positive and finite (spec/run-config.md §2.2): step.dt,
         # a leaf's dt, and control.dt0, dtmin, dtmax.
         refused(cfg; kw...) = try
@@ -214,7 +254,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 ]
             ), "step" => Dict("dt" => 0.5)
         )
-        run = forward!(build_run(cfg; tspan = (0, 4)))
+        run = forward!(build_run(cfg; tspan = (0, 4)); history = true)
         lines = split(strip(EarthSciIntegrator.tape_string(run.tape)), '\n')
         @test length(lines) == 3 * 8
         @test JSON.parse(lines[1])["path"] == "0/root.0"
@@ -231,7 +271,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 ]
             ), "step" => Dict("dt" => 0.05)
         )
-        run = forward!(build_run(cfg; tspan = (0, 0.1)))
+        run = forward!(build_run(cfg; tspan = (0, 0.1)); history = true)
         paths = [r.path for r in run.tape.records]
         @test paths[1:9] == [
             "0/root.0.subcycle", "0/root.0.subcycle#1", "0/root.0", "0/root.1",
@@ -257,7 +297,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         )
         # A non-leaf root with an output at 0.3: accepted, the state reported at 0.3
         # exactly, and t_f not added to the list.
-        run = forward!(build_run(smap; tspan = (0, 1), saveat = [0.3]))
+        run = forward!(build_run(smap; tspan = (0, 1), saveat = [0.3]); history = true)
         @test run.retcode == "Success"
         @test run.output_times == [0.3]
         @test first.(run.outputs) == [0.0, 0.3]
@@ -310,7 +350,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "schedule" => Dict("sequence" => [Dict("leaf" => "source", "alg" => "RK4", "dt" => "step"), Dict("map" => "decay")]),
             "step" => Dict("dt" => 0.5)
         )
-        run = forward!(build_run(cfg; tspan = (0, 2), prob))
+        run = forward!(build_run(cfg; tspan = (0, 2), prob); history = true)
         @test run.retcode == "Success"
         @test run.u[2] === 7.0 && all(o -> o[2][2] === 7.0, run.outputs)
         @test replay(run)[1] == run.u
@@ -341,6 +381,51 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             ["root", "transport", "root.0.0", "root.0.0.subcycle", "root.0.1", "chem"]
     end
 
+    @testset "replay of history-free runs" begin
+        @testset "failed limited run" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:forced_decay",
+                "schedule" => Dict(
+                    "leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step",
+                    "domain" => Dict("nonnegative" => "all", "on_violation" => "reject")
+                ),
+                "step" => Dict("limits" => [Dict("max" => 0.25)])
+            )
+            run = forward!(build_run(cfg; tspan = (0, 1), p = [1.0, -1.0], u0 = [0.02]))
+            @test run.retcode == "DomainViolation"
+            @test run.accepted == 1
+            @test_throws ReplayMismatchError replay(run)
+
+            zero_span = forward!(build_run(cfg; tspan = (0, 0)))
+            @test zero_span.retcode == "Success"
+            @test replay(zero_span) == (zero_span.u0, zero_span.outputs[2:end], nothing)
+        end
+        @testset "external tape with an every node" begin
+            cfg = Dict(
+                "esm_integrator" => "0.1.0", "model" => "toy:source_decay_map",
+                "schedule" => Dict(
+                    "sequence" => [
+                        Dict("leaf" => "source", "alg" => "ForwardEuler", "dt" => "step"),
+                        Dict("every" => Dict("map" => "decay"), "period" => 1),
+                    ]
+                ),
+                "step" => Dict("dt" => 0.5)
+            )
+            recorded = forward!(build_run(cfg; tspan = (0, 2)); history = true)
+            run = forward!(build_run(cfg; tspan = (0, 2)))
+            @test isempty(run.every_at) && !isempty(run.every_last)
+            every_last = run.every_last
+            expected = (run.u, run.outputs[2:end], nothing)
+            @test replay(run; tape = recorded.tape) == expected
+            @test run.every_last === every_last
+
+            incomplete = deepcopy(recorded.tape)
+            delete!(incomplete.index, "macro:1")
+            @test_throws ReplayMismatchError replay(run; tape = incomplete)
+            @test run.every_last === every_last
+        end
+    end
+
     @testset "replay refuses a tape that does not fit the run" begin
         Mismatch = EarthSciIntegrator.ReplayMismatchError
         MacroRecord = EarthSciIntegrator.MacroRecord
@@ -351,7 +436,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
                 "domain" => Dict("nonnegative" => ["A"], "on_violation" => "clip")
             ), "step" => Dict("dt" => 0.05)
         )
-        run = forward!(build_run(clipcfg; tspan = (0, 0.1)))
+        run = forward!(build_run(clipcfg; tspan = (0, 0.1)); history = true)
         @test run.retcode == "Success"
         @test replay(run)[1] == run.u
         fresh() = read_tape(tape_string(run.tape))
@@ -370,7 +455,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = t)
         # Clips on a leaf that does not clip.
         noclip = deepcopy(clipcfg); delete!(noclip["schedule"], "domain")
-        r2 = forward!(build_run(noclip; tspan = (0, 0.1)))
+        r2 = forward!(build_run(noclip; tspan = (0, 0.1)); history = true)
         t = read_tape(tape_string(r2.tape)); push!(rec1(t).clips, 2 => [0])
         @test_throws Mismatch replay(r2; tape = t)
         # Macro steps: t and dt must be the run's boundaries, bitwise; the record must
@@ -394,23 +479,49 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = t)
         # A tape from a run with another step.dt.
         other = deepcopy(clipcfg); other["step"]["dt"] = 0.1
-        r3 = forward!(build_run(other; tspan = (0, 0.1)))
+        r3 = forward!(build_run(other; tspan = (0, 0.1)); history = true)
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
-    include("test_operators.jl")
-    include("oracle.jl")
-    include("conformance.jl")
-    include("rosenbrock.jl")
-    include("extra.jl")
-    include("leaf_state.jl")
-    include("implicit.jl")
-    include("planner_pure.jl")
-    include("planner.jl")
-    include("planner_fixtures.jl")
-    include("algebraic_runtime.jl")
-    include("m2.jl")
-    include("m2_data.jl")
-    include("m3.jl")
-    include("m4.jl")
+    for file in (
+            "test_operators.jl",
+            "oracle.jl",
+            "conformance.jl",
+            "rosenbrock.jl",
+            "forward_workspaces.jl",
+            "extra.jl",
+            "leaf_state.jl",
+            "frozen_runtime.jl",
+            "held_runtime.jl",
+            "split_explicit.jl",
+            "map_parameter_runtime.jl",
+            "mapped_unknown_runtime.jl",
+            "seeded_unknown_runtime.jl",
+            "step_increment_runtime.jl",
+            "operator_bind_dt_runtime.jl",
+            "implicit.jl",
+            "planner_pure.jl",
+            "planner.jl",
+            "planner_fixtures.jl",
+            "plan_cache.jl",
+            "zarr_output.jl",
+            "observed.jl",
+            "algebraic_runtime.jl",
+            "column_runtime.jl",
+            "cell_block_runtime.jl",
+            "map_limit_runtime.jl",
+            "subcycle_groups_runtime.jl",
+            "tolerance_trials_runtime.jl",
+            "pure_outputs_runtime.jl",
+            "m2.jl",
+            "m2_data.jl",
+            "m3.jl",
+            "m4.jl",
+            "switching.jl",
+            "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
+        )
+        @testset "$file" begin
+            include(file)
+        end
+    end
 end

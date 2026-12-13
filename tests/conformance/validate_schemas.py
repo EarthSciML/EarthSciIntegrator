@@ -55,12 +55,14 @@ DOCUMENTS = [
     ("spec/planner-errors.json", "planner-errors.schema.json", True),
     ("tests/conformance/plans/fixtures/*/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/refusals/*/run.json", "run-config.schema.json", True),
+    ("tests/conformance/switching/*.run.json", "run-config.schema.json", True),
+    ("tests/conformance/output/*.run.json", "run-config.schema.json", True),
     ("tests/conformance/plans/fixtures/*/*.expected-plan.json", "plan.schema.json", False),
     ("tests/conformance/plans/fixtures/*/*.golden/plan.json", "plan.schema.json", False),
 ]
 PLAN_FIXTURES = FIXTURES / "plans" / "fixtures"
 REFUSALS = FIXTURES / "plans" / "refusals"
-ESM_VERSION = "0.17.0"  # EarthSciAST (spec/plan.md §0.2)
+ESM_VERSION = "0.20.1"  # EarthSciAST (spec/plan.md §0.2)
 
 
 def load(path):
@@ -199,6 +201,18 @@ def check_planner_fixtures(failures):
                 failures.append(
                     f"{warnings.relative_to(ROOT)}: not a list of warnings with a 'code'"
                 )
+        for runtime in sorted(folder.glob("*.runtime.json")):
+            checked += 1
+            name = runtime.name[: -len(".runtime.json")]
+            if not (folder / f"{name}.run.json").is_file():
+                failures.append(f"{runtime.relative_to(ROOT)}: no {name}.run.json")
+            got = load(runtime)
+            if not isinstance(got, dict) or not all(
+                isinstance(got.get(k), list) for k in ("outputs", "subcycles", "leaves")
+            ):
+                failures.append(
+                    f"{runtime.relative_to(ROOT)}: not an object with 'outputs', 'subcycles' and 'leaves' lists"
+                )
         for plan in sorted(folder.glob("*.expected-plan.json")):
             checked += 1
             raw = plan.read_text(encoding="utf-8")
@@ -216,6 +230,10 @@ def check_planner_fixtures(failures):
                 f"tests/conformance/plans/refusals/expected-codes.json: '{name}' has no run.json"
             )
             continue
+        if entry.get("validate", "full") != "full":
+            failures.append(
+                f"tests/conformance/plans/refusals/expected-codes.json: '{name}' has a 'validate' other than 'full'"
+            )
         if entry["code"] not in codes:
             failures.append(
                 f"{run.relative_to(ROOT)}: code '{entry['code']}' is not in spec/planner-errors.json"

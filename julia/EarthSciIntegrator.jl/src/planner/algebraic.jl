@@ -284,21 +284,151 @@ end
 §5.9.3: refuse `solve_structurally_singular` when the element counts differ
 or the block network carries less than every unknown element.
 """
-function check_singular(m::PlanModel, sn::SolvingNode, at)
-    rcap = Int[prod(r.extents; init = 1) for r in sn.residuals]
-    zcap = Int[prod(var_extents(m, z); init = 1) for z in sn.unknowns]
+check_singular(m::PlanModel, sn::SolvingNode, at) = structural_test(m, sn.residuals, sn.unknowns, "node $(sn.node.id)", at)
+
+"""
+    structural_test(m, residuals, unknowns, what, at)
+
+§5.9.3's test of residual blocks against unknown blocks, for a solving node
+or a mapped operator (§5.9.8, D200), refused at `at`.
+"""
+function structural_test(m::PlanModel, residuals, unknowns, what, at)
+    rcap = Int[prod(r.extents; init = 1) for r in residuals]
+    zcap = Int[prod(var_extents(m, z); init = 1) for z in unknowns]
     NE, NZ = sum(rcap; init = 0), sum(zcap; init = 0)
     NE == NZ || refuse(
         "solve_structurally_singular", at,
-        "node $(sn.node.id) has $NE residual elements and $NZ unknown elements (spec/plan.md §5.9.3)"
+        "$what has $NE residual elements and $NZ unknown elements (spec/plan.md §5.9.3)"
     )
-    edges = [Int[j for (j, z) in enumerate(sn.unknowns) if z in r.reads] for r in sn.residuals]
+    edges = [Int[j for (j, z) in enumerate(unknowns) if z in r.reads] for r in residuals]
     f = block_flow(rcap, zcap, edges)
     f < NZ && refuse(
         "solve_structurally_singular", at,
-        "node $(sn.node.id): no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of $f of $NZ, spec/plan.md §5.9.3)"
+        "$what: no matching of its residuals with its unknowns can cover every unknown element (a maximum flow of $f of $NZ, spec/plan.md §5.9.3)"
     )
     return
+end
+
+"""The run config's operators with `mapped` (§5.9.8, D200), with their lists as written, in code-point order."""
+mapped_operators(config) = [
+    String(o) => String[String(z) for z in d["mapped"]]
+        for (o, d) in sort!(collect(get(config, "operators", Dict{String, Any}())); by = first) if haskey(d, "mapped")
+]
+
+"""The run config's operators with `seeded` (§5.9.9, D207), with their lists as written, in code-point order."""
+seeded_operators(config) = [
+    String(o) => String[String(z) for z in d["seeded"]]
+        for (o, d) in sort!(collect(get(config, "operators", Dict{String, Any}())); by = first) if haskey(d, "seeded")
+]
+
+"""
+    check_seeded(ctx, nodes, first_solve)
+
+§5.9.9's checks (D207), operators in code-point order: a seeded operator is
+solved by `solve` nodes, not all of them with `warm_start: initial`, and
+each entry is one of their unknowns, listed once, that some map node
+writes. Then the map nodes in tree order: a solve node of each operator
+whose seeded unknowns a map node writes runs after every run of it in the
+same invocation (`seed_followed`).
+"""
+function check_seeded(ctx, nodes, first_solve)
+    m = ctx.model
+    written = Set{String}(
+        String(t) for n in nodes if n.kind == "map" for t in get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+    )
+    seen = Dict{String, String}()
+    for (o, list) in seeded_operators(ctx.config)
+        at = jptr("/operators", o, "seeded")
+        haskey(first_solve, o) || refuse(
+            "seeded_unknown_invalid", at,
+            "no solve node names operator $o; only the unknowns of an operator solve nodes solve can be seeded (D207)"
+        )
+        all(n -> n.kind != "solve" || String(n.spec["solve"]) != o || get(n.spec, "warm_start", "previous") == "initial", nodes) && refuse(
+            "seeded_unknown_invalid", at,
+            "every solve node of operator $o has warm_start initial, so none would start from a map's seed (D207)"
+        )
+        unknowns = node_unknowns(ctx, first_solve[o])
+        for (i, z) in enumerate(list)
+            zat = jptr(at, i - 1)
+            name_kind(m, z) === nothing && refuse("name_unresolved", zat, "seeded unknown $z is not a name of the flattened model")
+            is_solved(m, z) || refuse("name_wrong_kind", zat, "seeded unknown $z is not an algebraic unknown an algebraic equation reads")
+            z in unknowns || refuse("seeded_unknown_invalid", zat, "$z is not an unknown of operator $o's solve nodes")
+            haskey(seen, z) && refuse("seeded_unknown_invalid", zat, "$z is already seeded by operator $(seen[z])")
+            z in written || refuse("seeded_unknown_invalid", zat, "no map node of the schedule writes $z")
+            seen[z] = o
+        end
+    end
+    for (i, n) in enumerate(nodes)
+        n.kind == "map" || continue
+        writes = get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+        for o in sort!(unique!(String[seen[String(t)] for t in writes if haskey(seen, String(t))]))
+            seed_followed(nodes, i, o) || refuse(
+                "seeded_unknown_invalid", nptr(n, "map"),
+                "map node $(n.id) writes seeded unknowns of operator $o, and no solve node of $o runs after every run of it in the same invocation (D207)"
+            )
+        end
+    end
+    return
+end
+
+"""
+    seed_followed(nodes, i, o) -> Bool
+
+Whether a `solve` node of operator `o` runs after every run of the map node
+`nodes[i]` in the same invocation (§5.9.9, D207): one after it in tree order
+(`nodes` is in tree order), not inside an `every` node that does not hold the
+map node (it may not fire), and whose nearest common ancestor with the map
+node is not a `strang` node (the map's child of the strang runs again after
+the solve's).
+"""
+function seed_followed(nodes, i, o)
+    m = nodes[i]
+    inside(a, n) = startswith(n.path, a.path * ".")
+    for s in nodes[(i + 1):end]
+        (s.kind == "solve" && String(s.spec["solve"]) == o) || continue
+        any(a -> a.kind == "every" && inside(a, s) && !inside(a, m), nodes) && continue
+        common = filter(a -> inside(a, s) && inside(a, m), nodes)
+        argmax(a -> length(a.path), common).kind == "strang" || return true
+    end
+    return false
+end
+
+"""
+    check_mapped(ctx, nodes) -> Dict{String, String}
+
+§5.9.8's checks (D200), operators in code-point order; each mapped unknown
+with its operator.
+"""
+function check_mapped(ctx, nodes)
+    m, ops = ctx.model, ctx.ops
+    written = Set{String}(
+        String(t) for n in nodes if n.kind == "map" for t in get(get(ctx.maps, String(n.spec["map"]), Dict{String, Any}()), "writes", Any[])
+    )
+    out = Dict{String, String}()
+    for (o, list) in mapped_operators(ctx.config)
+        at = jptr("/operators", o, "mapped")
+        haskey(ops, o) && is_algebraic(ops[o]) || refuse(
+            "mapped_unknown_invalid", at, "operator $o holds no algebraic equations; only an algebraic operator's unknowns can be mapped"
+        )
+        for n in nodes
+            (n.kind == "solve" || n.kind == "coupled") || continue
+            for (x, p) in operator_refs(n)
+                x == o && refuse("mapped_unknown_invalid", p, "node $(n.id) solves operator $o, whose unknowns the run config maps (D200)")
+            end
+        end
+        reads = Set{String}(z for r in ops[o].residuals for z in r.reads)
+        for (i, z) in enumerate(list)
+            zat = jptr(at, i - 1)
+            name_kind(m, z) === nothing && refuse("name_unresolved", zat, "mapped unknown $z is not a name of the flattened model")
+            is_solved(m, z) || refuse("name_wrong_kind", zat, "mapped unknown $z is not an algebraic unknown an algebraic equation reads")
+            z in reads || refuse("mapped_unknown_invalid", zat, "the residuals of operator $o do not read $z")
+            haskey(out, z) && refuse("mapped_unknown_invalid", zat, "$z is already mapped by operator $(out[z])")
+            z in written || refuse("mapped_unknown_invalid", zat, "no map node of the schedule writes $z")
+            out[z] = o
+        end
+        structural_test(m, ops[o].residuals, sort(list), "mapped operator $o", at)
+    end
+    return out
 end
 
 """
@@ -375,6 +505,14 @@ end
 
 """The probe's state for residual block `k` (§5.9.4)."""
 residual_probe_state(k::Integer) = "$PROBE_COMPONENT.res_$k"
+
+"""A `solve` node's `picard.freeze` observeds, in written order; empty for any other node."""
+function picard_freeze(n)
+    n.kind == "solve" || return String[]
+    meth = n.spec["method"]
+    haskey(meth, "picard") || return String[]
+    return String[String(o) for o in meth["picard"]["freeze"]]
+end
 
 """
     diagonal_pairs(b, ctx, sn) -> Vector{Vector{Int}}
@@ -604,15 +742,17 @@ function check_algebraic_schedule(ctx, nodes)
                 "operator_kind_mismatch", nptr(n, "solve"),
                 "solve node $(n.id) names operator $o, which holds right-hand-side terms, not algebraic equations"
             )
-        elseif n.kind == "leaf"
-            for (o, p) in operator_refs(n)
+        elseif n.kind == "leaf" || is_split(n)
+            refs = is_split(n) ? vcat(operator_refs(n), frozen_refs(n)) : operator_refs(n)
+            for (o, p) in refs
                 is_algebraic(ops[o]) && refuse(
                     "operator_kind_mismatch", p,
-                    "leaf $(n.id) names algebraic operator $o; a solve node or a coupled node advances it"
+                    "$(n.kind) $(n.id) names algebraic operator $o; a solve node or a coupled node advances it"
                 )
             end
         end
     end
+    mapped = check_mapped(ctx, nodes)                   # §5.9.8 (D200)
     for n in nodes
         n.kind == "solve" || continue
         for (i, z) in enumerate(n.spec["unknowns"])
@@ -622,15 +762,31 @@ function check_algebraic_schedule(ctx, nodes)
             is_solved(m, String(z)) || refuse("name_wrong_kind", at, "solve unknown $z is a $k, not an algebraic unknown an algebraic equation reads")
         end
     end
-    solver = Dict{String, String}()
+    # An unknown a `mapped` lists is provided by maps (D200).
+    solver = Dict{String, String}(z => "the mapped list of operator $o" for (z, o) in mapped)
+    # D201: the first solve node of each operator; a later one re-solves the
+    # same unknowns.
+    first_solve = Dict{String, Any}()
     for n in nodes
         is_solving(ctx, n) || continue
+        if n.kind == "solve"
+            o = String(n.spec["solve"])
+            if haskey(first_solve, o)
+                f = first_solve[o]
+                node_unknowns(ctx, f) == node_unknowns(ctx, n) || refuse(
+                    "solve_nodes_inconsistent", nptr(n, "unknowns"),
+                    "solve node $(n.id) lists other unknowns of operator $o than solve node $(f.id) does; every solve node of an operator solves the same unknowns (D201)"
+                )
+                continue
+            end
+            first_solve[o] = n
+        end
         for z in node_unknowns(ctx, n)
             haskey(solver, z) && refuse(
                 "algebraic_unknown_solved_twice", nptr(n),
-                "algebraic unknown $z is solved by node $(solver[z]) and by node $(n.id)"
+                "algebraic unknown $z is solved by $(solver[z]) and by node $(n.id)"
             )
-            solver[z] = n.id
+            solver[z] = "node $(n.id)"
         end
     end
     for z in m.solved
@@ -639,6 +795,7 @@ function check_algebraic_schedule(ctx, nodes)
             "algebraic unknown $z is read by an algebraic equation, and no solve or coupled node solves it"
         )
     end
+    check_seeded(ctx, nodes, first_solve)               # §5.9.9 (D207)
     for n in nodes
         (n.kind == "coupled" && is_solving(ctx, n)) || continue
         alg = get(n.spec, "alg", "auto")
@@ -674,6 +831,21 @@ function check_algebraic_schedule(ctx, nodes)
                 frozen_name(o, nptr(n, key, "picard", "freeze", i - 1), "frozen observed")
             end
         end
+        # underrelax_frozen names picard.freeze observeds of a picard node (D139).
+        for (i, a) in enumerate(get(meth, "recover", Any[]))
+            (a isa AbstractDict && haskey(a, "underrelax_frozen")) || continue
+            haskey(meth, "picard") || refuse(
+                "unsupported_solve_option", nptr(n, key, "recover", i - 1, "underrelax_frozen"),
+                "underrelax_frozen under-relaxes picard's frozen observeds; node $(n.id) has no picard method (D139)"
+            )
+            fr = String.(meth["picard"]["freeze"])
+            for o in sort!(String.(collect(keys(a["underrelax_frozen"]))))
+                o in fr || refuse(
+                    "name_wrong_kind", nptr(n, key, "recover", i - 1, "underrelax_frozen", o),
+                    "underrelax_frozen $o is not one of picard.freeze of node $(n.id) (D139)"
+                )
+            end
+        end
         # Scale keys are unknowns of the node; values parameters or observeds (D125).
         zs = Set(node_unknowns(ctx, n))
         sc = get(meth, "scale", Dict{String, Any}())
@@ -690,6 +862,18 @@ function check_algebraic_schedule(ctx, nodes)
         conv = get(meth, "converged", Dict{String, Any}())
         # A rel_change observed need only be an observed (§6.5).
         haskey(conv, "rel_change") && need_kind(m, conv["rel_change"], :observed, nptr(n, key, "converged", "rel_change"), "rel_change observed")
+        # An l1_by norm names an index set of the rel_change observed (D137).
+        nm = get(conv, "norm", "l2")
+        if nm isa AbstractDict
+            at = nptr(n, key, "converged", "norm", "l1_by")
+            X = String(nm["l1_by"])
+            haskey(m.sizes, X) || refuse("name_unresolved", at, "l1_by $X is not an index set of the flattened model")
+            o = String(conv["rel_change"])
+            sh = observed_shape(m, o)
+            X in sh || refuse(
+                "name_wrong_kind", at, "l1_by $X is not an index set of the rel_change observed $o, of shape $sh"
+            )
+        end
     end
     for n in nodes
         n.kind == "solve" || continue
@@ -712,36 +896,170 @@ function check_algebraic_schedule(ctx, nodes)
             end
         end
     end
-    # §5.9.7: a bound is a number, a parameter or a state-free observed (D125).
+    # §5.9.7 (D125, D171): a bound is a number, a parameter or an observed;
+    # an observed that reads states (none of the node's unknowns, rule 18
+    # above) is evaluated at the frozen state, and refused under `adjoint`,
+    # whose reverse pass sends a bound's cotangent to the parameters only.
     for n in nodes
         n.kind == "solve" || continue
         for (i, z) in enumerate(n.spec["unknowns"])
             v = m.flat.state_variables[String(z)]
             for bnd in (v.lb, v.ub)
                 bnd isa AbstractString || continue
-                state_free(m, String(bnd)) || refuse(
+                state_free(m, String(bnd)) && continue
+                name_kind(m, String(bnd)) === :observed || refuse(
                     "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
-                    "the bound $bnd of $z is a $(something(name_kind(m, String(bnd)), "name")) that depends on a state; a bound that moves with the state is a later addition (spec/plan.md §5.9.7)"
+                    "the bound $bnd of $z is a state; a bound names a number, a parameter or an observed (spec/plan.md §5.9.7)"
+                )
+                haskey(ctx.config, "adjoint") && refuse(
+                    "unsupported_bound_reference", nptr(n, "unknowns", i - 1),
+                    "the bound $bnd of $z depends on a state, and the run has an adjoint; the derivative of a bound with respect to the state is a later addition (spec/plan.md §5.9.7, D171)"
                 )
             end
         end
     end
-    # Rule 18 (D125): a scale names a state-free observed or a parameter,
-    # scalar or of the unknown's shape.
+    # Rule 18 (D125, D169): a scale names a parameter or an observed that
+    # depends on no unknown of its solve node (a `solve` node's scale may
+    # read the frozen states), scalar or of the unknown's shape.
     for n in nodes, (meth, key) in node_methods(n)
         sc = get(meth, "scale", Dict{String, Any}())
         for z in sort!(String.(collect(keys(sc))))
             v = sc[z]
             v isa AbstractString || continue
             at = nptr(n, key, "scale", z)
-            name_kind(m, String(v)) === :observed && !state_free(m, String(v)) && refuse(
-                "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on a state; a scale is evaluated once per invocation (spec/run-config.md §4.10)"
-            )
-            sh = get(m.shapes, String(v), String[])
+            if name_kind(m, String(v)) === :observed
+                reads = observed_closure(m, [String(v)])
+                moving = n.kind == "solve" ? any(y -> y in String.(n.spec["unknowns"]), reads) :
+                    any(y -> is_state(m, y), reads)
+                moving && refuse(
+                    "solve_scale_invalid", at, "the scale $v of $z is an observed that depends on an unknown of node $(n.id); a scale is evaluated once per invocation, from the frozen state (spec/run-config.md §4.10)"
+                )
+            end
+            sh = _name_shape(m, String(v))
             isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
                 "solve_scale_invalid", at, "the scale $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
             )
         end
+    end
+    check_relax(ctx, nodes)
+    # The solve nodes of one operator share their frozen observeds (D201),
+    # apart from each node's last_pass observeds (D221, §6.5).
+    first = Dict{String, Any}()
+    for n in nodes
+        n.kind == "solve" || continue
+        o = String(n.spec["solve"])
+        frozen = node_frozen(ctx, n; include_last_pass = false)
+        if haskey(first, o)
+            f, ff = first[o]
+            ff == frozen || refuse(
+                "solve_nodes_inconsistent", nptr(n, "method"),
+                "solve node $(n.id)'s method names the frozen observeds $(frozen[1]) of operator $o, and solve node $(f.id)'s names $(ff[1]); every solve node of an operator names the same ones (picard freeze, rel_change, scale, bounds, relax), since its frozen documents serve them all (D201)"
+            )
+        else
+            first[o] = (n, frozen)
+        end
+    end
+    return nothing
+end
+
+"""The parts of a `relax` method that name observeds (spec/methods.md §15.9, D173), in the frozen documents' order."""
+const RELAX_PARTS = ("capacity", "measure", "snap", "stop")
+
+"""
+    check_relax(ctx, nodes)
+
+Rules 2, 16 and 18 on `relax` (D173): its maps take unknowns of its solve
+node to observeds, scalar or of the unknown's shape, and `capacity` names
+every unknown; `relax` is a solve node's method, takes no `scale`,
+`step_scope` or `converged.rel_change`, and no `adjoint`; `on_maxiter`
+`accept` is relax's alone.
+"""
+function check_relax(ctx, nodes)
+    m = ctx.model
+    for n in nodes, (meth, key) in node_methods(n)
+        get(meth, "on_maxiter", "fail") == "accept" && !haskey(meth, "relax") && refuse(
+            "solve_relax_invalid", nptr(n, key, "on_maxiter"),
+            "on_maxiter accept keeps an unconverged iterate, which only a relax method allows; node $(n.id) (spec/methods.md §15.9, D173)"
+        )
+        haskey(meth, "relax") || continue
+        rx = meth["relax"]
+        n.kind == "solve" || refuse(
+            "solve_relax_invalid", nptr(n, key, "relax"),
+            "relax is a solve node's method; node $(n.id) is a coupled node's initialize (spec/methods.md §15.9, D173)"
+        )
+        for k in ("scale", "step_scope")
+            haskey(meth, k) && refuse(
+                "solve_relax_invalid", nptr(n, key, k),
+                "relax takes no $k; its steps are fractions of its capacity (spec/methods.md §15.9, D173)"
+            )
+        end
+        haskey(get(meth, "converged", Dict{String, Any}()), "rel_change") && refuse(
+            "solve_relax_invalid", nptr(n, key, "converged", "rel_change"),
+            "relax converges on its measure, converged.residual (spec/methods.md §15.9, D173)"
+        )
+        zs = node_unknowns(ctx, n)
+        for part in RELAX_PARTS
+            mp = get(rx, part, nothing)
+            mp isa AbstractDict || continue
+            for z in sort!(String.(collect(keys(mp))))
+                at = nptr(n, key, "relax", part, z)
+                name_kind(m, z) === nothing && refuse("name_unresolved", at, "relax $part key $z is not a name of the flattened model")
+                z in zs || refuse("name_wrong_kind", at, "relax $part key $z is not an unknown of node $(n.id)")
+                v = String(mp[z])
+                need_kind(m, v, :observed, at, "the relax $part of $z")
+                sh = observed_shape(m, v)
+                isempty(sh) || sh == get(m.shapes, z, String[]) || refuse(
+                    "solve_relax_invalid", at, "the relax $part $v of $z has the shape $(sh), neither scalar nor $z's $(get(m.shapes, z, String[]))"
+                )
+            end
+        end
+        # D221: last_pass takes states that are no algebraic unknown to
+        # observeds of the same shape.
+        lp = get(rx, "last_pass", nothing)
+        if lp isa AbstractDict
+            for y in sort!(String.(collect(keys(lp))))
+                at = nptr(n, key, "relax", "last_pass", y)
+                name_kind(m, y) === nothing && refuse("name_unresolved", at, "relax last_pass key $y is not a name of the flattened model")
+                (is_state(m, y) && !is_solved(m, y)) || refuse(
+                    "name_wrong_kind", at,
+                    "relax last_pass key $y of node $(n.id) is not a state that no solve has as an unknown (spec/methods.md §15.9, D221)"
+                )
+                v = String(lp[y])
+                need_kind(m, v, :observed, at, "the relax last_pass of $y")
+                sh = observed_shape(m, v)
+                want = get(m.shapes, y, String[])
+                sh == want || refuse(
+                    "solve_relax_invalid", at,
+                    "the relax last_pass $v of $y has the shape $(sh), not $y's $(want) (spec/methods.md §15.9, D221)"
+                )
+            end
+        end
+        # D174: the groups' index sets, each in every unknown's shape.
+        seen = Set{String}()
+        for (i, x) in enumerate(get(rx, "group", Any[]))
+            at = nptr(n, key, "relax", "group", string(i - 1))
+            x = String(x)
+            haskey(m.sizes, x) || refuse("name_unresolved", at, "relax group $x is not an index set of the model")
+            x in seen && refuse("solve_relax_invalid", at, "relax group names the index set $x twice (spec/methods.md §15.9, D174)")
+            push!(seen, x)
+            for z in sort(zs)
+                x in get(m.shapes, z, String[]) || refuse(
+                    "solve_relax_invalid", at,
+                    "relax group $x is not in the shape of the unknown $z of node $(n.id) (spec/methods.md §15.9, D174)"
+                )
+            end
+        end
+        cap = get(rx, "capacity", Dict{String, Any}())
+        for z in sort(zs)
+            haskey(cap, z) || refuse(
+                "solve_relax_invalid", nptr(n, key, "relax", "capacity"),
+                "relax capacity names no observed for the unknown $z of node $(n.id) (spec/methods.md §15.9, D173)"
+            )
+        end
+        haskey(ctx.config, "adjoint") && refuse(
+            "unsupported_relax_adjoint", nptr(n, key, "relax"),
+            "solve node $(n.id) relaxes, and the run has an adjoint; a relax iterate need not solve the residual, so the implicit-function adjoint does not apply (spec/methods.md §15.9, D173)"
+        )
     end
     return nothing
 end
@@ -787,7 +1105,10 @@ function algebraic_structure!(ctx, root)
             op = ctx.ops[o]
             op.pairing = sn.pairing[(i + 1):(i + length(op.residuals))]
             i += length(op.residuals)
-            op.frozen, op.nfreeze = frozen, nfreeze
+            # The first node supplies the shared observeds, followed by
+            # last_pass observeds in schedule order (D221).
+            union!(op.frozen, frozen)
+            op.nfreeze = nfreeze
         end
         push!(nodes, sn)
     end
@@ -799,8 +1120,14 @@ function algebraic_structure!(ctx, root)
         op.reads = observed_closure(m, reduce(vcat, (r.refs for r in op.residuals); init = String[]))
         op.structure = operator_structure(b, ctx, op)
     end
+    # D201: an operator's solve nodes share its pairing, so it is checked at
+    # the first.
+    checked = Set{String}()
     for sn in nodes
         sn.node.kind == "solve" || continue
+        o = String(sn.node.spec["solve"])
+        o in checked && continue
+        push!(checked, o)
         check_bounds_sign(b, ctx, sn)
     end
     return nodes
@@ -840,12 +1167,30 @@ function check_bounds_sign(b, ctx, sn::SolvingNode)
     return
 end
 
-"""The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without `coef`."""
+"""
+The probe bands of §5.9.4 for the residual blocks `probe` (`(k, shape-giving
+unknown)` pairs) of node `sn`, as `serialize_band` dictionaries without
+`coef`. For a `picard` node the probe holds its `freeze` observeds, as its
+frozen Jacobian document does (§6.5): the structure the iteration solves
+(D134).
+"""
 function residual_probe_bands(b, ctx, sn::SolvingNode, probe, at)
     m = ctx.model
     res = [(k, sn.residuals[k]) for (k, _) in probe]
     shapes = [get(m.shapes, z, String[]) for (_, z) in probe]
-    d = DerivedDocument(residual_probe_document(m, res, shapes, at))
+    doc = residual_probe_document(m, res, shapes, at)
+    freeze = picard_freeze(sn.node)
+    if !isempty(freeze)
+        ren = Dict{String, String}(String(o) => frozen_state(k) for (k, o) in enumerate(freeze))
+        _rename_refs!(doc["models"], ren)
+        v = component_model!(doc["models"], FROZEN_COMPONENT)
+        for (k, o) in enumerate(freeze)
+            x = frozen_state(k)
+            v["variables"][last_segment(x)] = frozen_declaration(m, String(o))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => frozen_zero(m, String(o))))
+        end
+    end
+    d = DerivedDocument(doc)
     return Dict{String, Any}[band_json(en) for en in document_bands(d.flat, "the residuals of node $(sn.node.id)"; coefficients = false)]
 end
 
@@ -859,6 +1204,11 @@ function resolve_method(ctx, meth::AbstractDict, op)
         p = meth["ptc"]
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
+    elseif haskey(meth, "relax")
+        out["relax"] = Dict{String, Any}(
+            String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"] if k != "group"
+        )
+        haskey(meth["relax"], "group") && (out["relax"]["group"] = Any[String(x) for x in meth["relax"]["group"]])
     elseif haskey(meth, "picard")
         out["picard"] = Dict{String, Any}("freeze" => Any[meth["picard"]["freeze"]...])
     else
@@ -866,13 +1216,30 @@ function resolve_method(ctx, meth::AbstractDict, op)
         out["newton"] = Dict{String, Any}(k => v for (k, v) in nw)
     end
     out["linsolve"] = solve_linsolve(ctx, meth, op)
-    haskey(meth, "ptc") || (out["linesearch"] = get(meth, "linesearch", "none"))
+    haskey(meth, "ptc") || haskey(meth, "relax") || (out["linesearch"] = get(meth, "linesearch", "none"))
     c = get(meth, "converged", Dict{String, Any}("residual" => 1.0e-10))
     out["converged"] = Dict{String, Any}(k => v for (k, v) in c)
+    nm = get(c, "norm", "l2")
+    nm isa AbstractDict && (out["converged"]["norm"] = l1_by_norm(ctx.model, String(c["rel_change"]), String(nm["l1_by"])))
     out["maxiter"] = get(meth, "maxiter", 100)
     haskey(meth, "scale") && (out["scale"] = Dict{String, Any}(String(k) => v for (k, v) in meth["scale"]))
+    haskey(meth, "step_scope") && (out["step_scope"] = String(meth["step_scope"]))
+    haskey(meth, "on_maxiter") && (out["on_maxiter"] = String(meth["on_maxiter"]))
     haskey(meth, "recover") && (out["recover"] = Any[resolve_recover(a) for a in meth["recover"]])
     return out
+end
+
+"""
+An `l1_by` norm resolved (§7.1, D137): with `stride` the product of the
+extents of the observed's index sets before `X` and `count` the extent of
+`X`, element `i` (0-based, column-major) of the observed lies in slice
+`(i ÷ stride) mod count`.
+"""
+function l1_by_norm(m::PlanModel, o, X)
+    sh = observed_shape(m, o)
+    j = findfirst(==(X), sh)
+    stride = prod(Int[m.sizes[Y] for Y in sh[1:(j - 1)]]; init = 1)
+    return Dict{String, Any}("l1_by" => X, "stride" => stride, "count" => m.sizes[X])
 end
 
 """A `recover` action as written, but a `{"method": M}` step with `M`'s method key, `linesearch` and `maxiter` defaulted (§7.1, D125)."""
@@ -907,12 +1274,25 @@ end
 """The resolved `solve` node (§7.1)."""
 function resolve_solve(ctx, n)
     op = ctx.ops[String(n.spec["solve"])]
+    zs = sort!(String.(collect(n.spec["unknowns"])))
+    meth = resolve_method(ctx, n.spec["method"], op)
+    resolve_relax_group!(ctx.model, zs, meth)
     return Dict{String, Any}(
         "id" => n.id, "solve" => String(n.spec["solve"]),
-        "unknowns" => Any[sort!(String.(collect(n.spec["unknowns"])))...],
+        "unknowns" => Any[zs...],
         "warm_start" => get(n.spec, "warm_start", "previous"),
-        "method" => resolve_method(ctx, n.spec["method"], op)
+        "method" => meth
     )
+end
+
+"""A `relax` method's `group_dims` (§7.1, D174): each unknown's 1-based positions in its shape of the `group` index sets, in `group`'s order."""
+function resolve_relax_group!(m::PlanModel, zs, meth)
+    rx = get(meth, "relax", nothing)
+    rx isa AbstractDict && haskey(rx, "group") || return meth
+    rx["group_dims"] = Dict{String, Any}(
+        z => Any[findfirst(==(x), m.shapes[z]) for x in rx["group"]] for z in zs
+    )
+    return meth
 end
 
 """The default consistent initialization of a DAE (spec/run-config.md §4.3)."""
@@ -927,11 +1307,14 @@ const DEFAULT_INITIALIZE = Dict{String, Any}(
 """
 A solving node's frozen observeds (§6.5, D124, D125), each once at its first
 occurrence: picard's freeze (in written order), the rel_change observed, the
-observeds its method's scale names (keys in code-point order), and the
+observeds its method's scale names (keys in code-point order), the
 observeds its unknowns' bounds name (unknowns in code-point order, lb before
-ub); and how many of the first are picard's freeze.
+ub), then a relax method's observeds (capacity, measure, snap, stop, keys in
+code-point order; D173) and, by default, its last_pass observeds (targets in
+code-point order; D221). The second return value counts picard's freeze
+observeds at the front of the list.
 """
-function node_frozen(ctx, n)
+function node_frozen(ctx, n; include_last_pass = true)
     meth = n.kind == "solve" ? n.spec["method"] : get(n.spec, "initialize", nothing)
     meth === nothing && return String[], 0
     m = ctx.model
@@ -955,28 +1338,75 @@ function node_frozen(ctx, n)
             end
         end
     end
+    rx = get(meth, "relax", nothing)
+    if rx isa AbstractDict
+        for part in RELAX_PARTS
+            mp = get(rx, part, nothing)
+            mp isa AbstractDict || continue
+            foreach(z -> add(mp[z]), sort!(String.(collect(keys(mp)))))
+        end
+        # D221: then its last_pass observeds, targets in code-point order.
+        lp = include_last_pass ? get(rx, "last_pass", nothing) : nothing
+        lp isa AbstractDict && foreach(y -> add(lp[y]), sort!(String.(collect(keys(lp)))))
+    end
     return out, nfreeze
 end
 
 frozen_state(k::Integer) = "$FROZEN_COMPONENT.frozen_$k"
 
+"""
+    observed_shape(m, o) -> Vector{String}
+
+The shape of observed `o`: its declared shape, or for an observed declared
+without one the index sets its definition spans (`undeclared_axes`: a 0-D
+component's coefficient lifted over a column by its couplings); empty for a
+scalar. A held or frozen observed's state is declared with it (§5.4.1, §6.5),
+so an undeclared array observed is held cell by cell, not as one scalar.
+"""
+observed_shape(m::PlanModel, o) = get(m.shapes, o, get(m.undeclared_axes, o, String[]))
+
 """The declaration of a frozen state for observed `o` (§6.5): its shape, `default` 0.0."""
 function frozen_declaration(m::PlanModel, o)
     d = Dict{String, Any}("type" => "unknown", "default" => 0.0)
-    haskey(m.shapes, o) && (d["shape"] = Any[m.shapes[o]...])
+    shape = observed_shape(m, o)
+    isempty(shape) || (d["shape"] = Any[shape...])
     return d
+end
+
+"""The zero right-hand side over observed `o`'s shape ([`observed_shape`](@ref))."""
+function frozen_zero(m::PlanModel, o)
+    shape = observed_shape(m, o)
+    isempty(shape) && return 0.0
+    return Dict{String, Any}(
+        "op" => "makearray", "args" => Any[],
+        "regions" => Any[Any[Any[1, m.sizes[X]] for X in shape]], "values" => Any[0.0]
+    )
 end
 
 """`D(frozen_k) = O_k`, an array observed read cell by cell (§6.5)."""
 function frozen_rhs(m::PlanModel, o)
-    haskey(m.shapes, o) || return o
-    shape = m.shapes[o]
+    shape = observed_shape(m, o)
+    isempty(shape) && return o
     names = cell_names(length(shape))
     return Dict{String, Any}(
         "op" => "faq", "args" => Any[], "output_idx" => Any[names...],
         "ranges" => Dict{String, Any}(names[d] => Dict{String, Any}("from" => shape[d]) for d in eachindex(names)),
         "expr" => Dict{String, Any}("op" => "index", "args" => Any[o, names...])
     )
+end
+
+"""
+    observed_document(m, name, observeds) -> DerivedDocument
+
+§6.8 (D132): the document that evaluates `observeds`, built as §6.5's frozen
+residual document: no terms, every state the zero right-hand side, and
+`FrozenEval.frozen_m` holding the `m`-th observed. A map document (`name` the
+map operator, `observeds` its sources in target order) or a limit document
+(`name` the limit's observed, which is the one observed).
+"""
+function observed_document(m::PlanModel, name::AbstractString, observeds::Vector{String})
+    extra = Any[(frozen_state(k), frozen_declaration(m, o), frozen_rhs(m, o)) for (k, o) in enumerate(observeds)]
+    return DerivedDocument(_rhs_document(m, name, Term[], false; extra, extra_refs = observeds))
 end
 
 """Rename every reference to the names of `ren` in the right-hand sides and operator bindings of a document's equations."""
@@ -1016,7 +1446,7 @@ function frozen_documents!(b, ctx, op)
         for (k, o) in enumerate(op.frozen)
             x = frozen_state(k)
             v["variables"][last_segment(x)] = frozen_declaration(m, o)
-            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => zero_rhs(m, o)))
+            push!(v["equations"], Dict{String, Any}("lhs" => Dict{String, Any}("op" => "D", "args" => Any[x], "wrt" => "t"), "rhs" => frozen_zero(m, o)))
         end
         src = DerivedDocument(doc)
         entries = document_bands(src.flat, "the frozen Jacobian of operator $(op.name)")
@@ -1077,7 +1507,7 @@ equations, every state a `default`), and its io for the plan entry. With
 operator's: the parameters `adjoint.wrt` names, M4).
 """
 function parameter_product(src; parameters = nothing)
-    doc, io = EarthSciASTDiff.vjp_document(src.flat; wrt = :parameters, data_sources = src.file.data_sources, parameters)
+    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :parameters, data_sources = src.file.data_sources, parameters)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
     js = Dict{String, Any}(

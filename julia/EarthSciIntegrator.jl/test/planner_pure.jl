@@ -148,6 +148,14 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
         @test raw_offsets(typemin(Int), 1, 1, 1) === nothing                # k − ρ overflows: anything else
         @test raw_offsets(typemax(Int), "i", -2, 4) === nothing             # k − lo overflows
         @test raw_offsets(nop("-", "i", typemin(Int)), "i", 1, 8) === nothing
+        # Nested offsets fold (D133): an offset of r plus or minus an integer constant.
+        @test raw_offsets(nop("+", nop("+", "j", 1), 1), "j", 1, 8) == [2]
+        @test raw_offsets(nop("-", nop("+", nop("-", "j", 1), 1), 1), "j", 1, 8) == [-1]
+        @test raw_offsets(nop("+", 2, nop("-", "j", 3)), "j", 1, 8) == [-1]
+        @test raw_offsets(nop("+", "j", nop("*", 2, 3)), "j", 1, 8) == [6]
+        @test raw_offsets(nop("+", nop("+", "j", 1), 1.0), "j", 1, 8) === nothing
+        @test raw_offsets(nop("-", 3, "j"), "j", 1, 8) === nothing
+        @test raw_offsets(nop("+", nop("+", "j", typemax(Int)), 1), "j", 1, 8) === nothing
         @test raw_offsets(nop("+", nop("*", 2^31, 2^31), nop("-", 2^62)), 1, 1, 1) == [-1]
         # An integer constant against a name over [lo, hi]: {k − hi, …, k − lo}.
         @test raw_offsets(3, "i", 2, 4) == [-1, 0, 1]

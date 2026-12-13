@@ -1,0 +1,46 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../fixtures/mapped_unknown/model.esm",
+  "operators": {
+    "alg_z": {
+      "select": {
+        "terms": [
+          "Box.residual[1]",
+          "Box.residual[2]"
+        ]
+      },
+      "mapped": [
+        "Box.z"
+      ]
+    },
+    "decay": {
+      "select": {
+        "locality": "pointwise"
+      }
+    },
+    "z_pass": {
+      "map": {
+        "Box.z": "Box.z_map"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "z_map",
+        "map": "z_pass"
+      },
+      {
+        "leaf": "decay",
+        "alg": "ForwardEuler",
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      }
+    ]
+  }
+}

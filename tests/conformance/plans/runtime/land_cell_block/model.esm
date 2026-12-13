@@ -1,0 +1,49 @@
+{
+  "esm": "2.4.0",
+  "metadata": {
+    "name": "land_cell_block",
+    "description": "Two coupled soil layers in each horizontal cell, alongside an atmospheric state on a separate vertical axis."
+  },
+  "index_sets": {
+    "x": {"kind": "interval", "size": 3},
+    "y": {"kind": "interval", "size": 2},
+    "soil": {"kind": "interval", "size": 2},
+    "lev": {"kind": "interval", "size": 2}
+  },
+  "models": {
+    "M": {
+      "variables": {
+        "s": {"type": "unknown", "shape": ["x", "y", "soil"], "default": 1.0},
+        "w": {"type": "unknown", "shape": ["x", "y", "lev"], "default": 1.0}
+      },
+      "equations": [
+        {
+          "lhs": {"op": "D", "args": ["s"], "wrt": "t"},
+          "rhs": {
+            "op": "faq",
+            "output_idx": ["i", "j", "k"],
+            "args": ["s"],
+            "ranges": {"i": {"from": "x"}, "j": {"from": "y"}, "k": {"from": "soil"}},
+            "expr": {
+              "op": "-",
+              "args": [
+                {"op": "index", "args": ["s", "i", "j", 1]},
+                {"op": "*", "args": [2, {"op": "index", "args": ["s", "i", "j", "k"]}]}
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {"op": "D", "args": ["w"], "wrt": "t"},
+          "rhs": {
+            "op": "faq",
+            "output_idx": ["i", "j", "l"],
+            "args": [],
+            "ranges": {"i": {"from": "x"}, "j": {"from": "y"}, "l": {"from": "lev"}},
+            "expr": 0.0
+          }
+        }
+      ]
+    }
+  }
+}

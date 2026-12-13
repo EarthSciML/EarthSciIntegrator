@@ -63,6 +63,16 @@ function mark_used_forcing!(m::PlanModel, terms)
     return m
 end
 
+"""Data-fed parameters read by map sources, directly or through observeds (D193)."""
+function map_forcing(m::PlanModel, config)
+    isempty(m.forcing) && return String[]
+    sources = Set{String}()
+    for op in values(get(config, "operators", Dict{String, Any}()))
+        haskey(op, "map") && union!(sources, values(op["map"]))
+    end
+    return forcing_among(m, observed_closure(m, sources))
+end
+
 """The used data-fed parameters (§4.1), in code-point order: the plan's `forcing` (§3) and the canonical forcing order's names (§5.5.1)."""
 used_forcing(m::PlanModel) = sort!(collect(m.used_forcing))
 
@@ -84,6 +94,26 @@ function check_forcing_scale(m::PlanModel)
             "forcing_without_scale", "/model",
             "data-fed parameter $n $why, so the planner's checks have no scale to sample it around (spec/plan.md §4.1)"
         )
+    end
+    return nothing
+end
+
+"""
+    check_sampling_scale(m, config)
+
+§5.5.1 (D152): each key of the run config's `sampling_scale` must be a state
+of the flattened model, keys in code-point order (`name_unresolved`,
+`name_wrong_kind` at `/sampling_scale/<key>`). The schema makes each value a
+positive number.
+"""
+function check_sampling_scale(m::PlanModel, config)
+    sc = get(config, "sampling_scale", nothing)
+    sc === nothing && return nothing
+    for k in sort!(String.(collect(keys(sc))))
+        at = jptr("/sampling_scale", k)
+        kind = name_kind(m, k)
+        kind === nothing && refuse("name_unresolved", at, "sampling_scale key $k is not a name of the flattened model")
+        kind === :state || refuse("name_wrong_kind", at, "sampling_scale key $k is a $kind, not a state of the flattened model")
     end
     return nothing
 end

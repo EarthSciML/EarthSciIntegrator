@@ -1,0 +1,206 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "picard_pairing",
+  "description": "D134: two unknowns per cell, x and y, coupled only through the observed nu = 1 + x^2 + y^2. The first equation, 0 = c - nu x, is x's; the second, 0 = d - nu y, is y's. Read through nu, each reads both unknowns on the diagonal, so Kuhn's augmenting paths over the full structure pair the first equation with x, then the second takes x and pushes the first to y. With nu frozen, as Picard holds it, each reads only its own unknown and the pairing is the intended one."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "models": {
+  "P": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0
+    },
+    "y": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0
+    },
+    "nu": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ]
+    },
+    "c": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.5,
+      0.25
+     ]
+    },
+    "d": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.3,
+      0.2
+     ]
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "*",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "nu",
+            "i"
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          }
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "c",
+          "i"
+         ]
+        }
+       ]
+      }
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "*",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "nu",
+            "i"
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "y",
+            "i"
+           ]
+          }
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "d",
+          "i"
+         ]
+        }
+       ]
+      }
+     },
+     "rhs": 0.0
+    },
+    {
+     "lhs": "nu",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "+",
+       "args": [
+        1.0,
+        {
+         "op": "^",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          },
+          2
+         ]
+        },
+        {
+         "op": "^",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "y",
+            "i"
+           ]
+          },
+          2
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 1
+  }
+ }
+}

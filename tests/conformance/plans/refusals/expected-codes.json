@@ -59,6 +59,10 @@
     "code": "band_model_failed",
     "at": "/model"
   },
+  "bind-dt-conflict": {
+    "code": "bind_dt_conflict",
+    "at": "/operators/relax/bind_dt/Relax.dt"
+  },
   "bind-dt-without-dt0": {
     "code": "bind_dt_leaf_without_dt0",
     "at": "/schedule/bind_dt"
@@ -107,17 +111,69 @@
     "code": "forcing_without_scale",
     "at": "/model"
   },
-  "map-operator": {
-    "code": "unsupported_map_operator",
-    "at": "/operators/decay"
+  "freeze-not-observed": {
+    "code": "freeze_invalid",
+    "at": "/schedule/freeze/0"
+  },
+  "limit-expr-array-faq": {
+    "code": "limit_expr_invalid",
+    "at": "/schedule/limits/0/expr"
+  },
+  "map-adjoint": {
+    "code": "unsupported_map_adjoint",
+    "at": "/schedule/sequence/1"
+  },
+  "map-node-term-operator": {
+    "code": "operator_kind_mismatch",
+    "at": "/schedule/sequence/1/map"
+  },
+  "map-parameter-target": {
+    "code": "map_parameter_target_invalid",
+    "at": "/operators/decay/map/Box.dt"
+  },
+  "map-source-not-observed": {
+    "code": "name_wrong_kind",
+    "at": "/operators/decay/map/Box.u"
+  },
+  "map-target-solved-unknown": {
+    "code": "name_wrong_kind",
+    "at": "/operators/z_pass/map/Box.z"
+  },
+  "mapped-operator-solved": {
+    "code": "mapped_unknown_invalid",
+    "at": "/schedule/sequence/1/solve"
+  },
+  "mapped-structurally-singular": {
+    "code": "solve_structurally_singular",
+    "at": "/operators/alg_z/mapped"
+  },
+  "mapped-term-operator": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/decay/mapped"
+  },
+  "mapped-unknown-not-read": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/alg_z/mapped/0"
+  },
+  "mapped-unknown-solved-twice": {
+    "code": "algebraic_unknown_solved_twice",
+    "at": "/schedule/sequence/1"
+  },
+  "mapped-unknown-unwritten": {
+    "code": "mapped_unknown_invalid",
+    "at": "/operators/alg_z/mapped/0"
   },
   "node-id-reserved": {
     "code": "node_id_reserved",
     "at": "/schedule/sequence/0/id"
   },
-  "observed-step-limit": {
-    "code": "unsupported_step_limit",
-    "at": "/step/limits/0"
+  "operator-bind-dt-solve": {
+    "code": "unsupported_operator_bind_dt",
+    "at": "/operators/alg/bind_dt"
+  },
+  "operator-coupled-and-solved": {
+    "code": "operator_advanced_twice",
+    "at": "/schedule/sequence/1/solve"
   },
   "operator-kind-mismatch": {
     "code": "operator_kind_mismatch",
@@ -147,6 +203,10 @@
     "code": "precision_rhs_below_state",
     "at": "/precision/default"
   },
+  "rel-change-l1-by-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/method/converged/norm/l1_by"
+  },
   "reserved-component-name": {
     "code": "reserved_component_name",
     "at": "/model"
@@ -155,9 +215,49 @@
     "code": "reshard_without_shard_scope",
     "at": "/schedule/partition/reshard"
   },
+  "sampling-scale-not-state": {
+    "code": "name_wrong_kind",
+    "at": "/sampling_scale/Rad.k"
+  },
+  "sampling-scale-unresolved": {
+    "code": "name_unresolved",
+    "at": "/sampling_scale/Asm.nope"
+  },
   "schedule-update": {
     "code": "unsupported_parameter_update",
     "at": "/model"
+  },
+  "seeded-map-after-solve": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/sequence/3/map"
+  },
+  "seeded-map-every-solve": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/sequence/0/map"
+  },
+  "seeded-map-strang": {
+    "code": "seeded_unknown_invalid",
+    "at": "/schedule/strang/0/sequence/0/map"
+  },
+  "seeded-operator-unsolved": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/decay/seeded"
+  },
+  "seeded-unknown-other-operator": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_w/seeded/0"
+  },
+  "seeded-unknown-twice": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded/1"
+  },
+  "seeded-unknown-unwritten": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded/0"
+  },
+  "seeded-warm-start-initial": {
+    "code": "seeded_unknown_invalid",
+    "at": "/operators/alg_z/seeded"
   },
   "selector-matches-nothing": {
     "code": "selector_matches_nothing",
@@ -179,6 +279,14 @@
     "code": "operator_kind_mismatch",
     "at": "/schedule/solve"
   },
+  "solve-nodes-frozen-differ": {
+    "code": "solve_nodes_inconsistent",
+    "at": "/schedule/sequence/1/method"
+  },
+  "solve-nodes-unknowns-differ": {
+    "code": "solve_nodes_inconsistent",
+    "at": "/schedule/sequence/1/unknowns"
+  },
   "solve-pairing-ambiguous": {
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
@@ -186,6 +294,14 @@
   "solve-pairing-ambiguous-second-cycle": {
     "code": "solve_pairing_ambiguous",
     "at": "/schedule"
+  },
+  "solve-relax-group": {
+    "code": "solve_relax_invalid",
+    "at": "/schedule/method/relax/group/0"
+  },
+  "solve-relax-invalid": {
+    "code": "solve_relax_invalid",
+    "at": "/schedule/method/step_scope"
   },
   "solve-scale-invalid": {
     "code": "solve_scale_invalid",
@@ -203,9 +319,73 @@
     "code": "unsupported_split_explicit",
     "at": "/schedule/sequence/0"
   },
+  "step-after-not-solve": {
+    "code": "step_after_invalid",
+    "at": "/step/after"
+  },
   "step-control-missing": {
     "code": "step_control_missing",
     "at": "/step"
+  },
+  "step-limit-not-observed": {
+    "code": "name_wrong_kind",
+    "at": "/step/limits/0"
+  },
+  "subcycle-after-map-bind-dt": {
+    "code": "step_after_invalid",
+    "at": "/schedule/after"
+  },
+  "subcycle-after-not-solve": {
+    "code": "step_after_invalid",
+    "at": "/schedule/after"
+  },
+  "subcycle-group-coupled": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/subcycle/sequence/2"
+  },
+  "subcycle-group-coupled-freeze": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/subcycle/sequence/2"
+  },
+  "subcycle-group-coupled-limit": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/0/limits/0"
+  },
+  "subcycle-group-node": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/subcycle/sequence/1"
+  },
+  "subcycle-group-twice": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/group/1"
+  },
+  "subcycle-group-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/sequence/0/group/0"
+  },
+  "subcycle-hold-not-observed": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/1"
+  },
+  "subcycle-hold-read-elsewhere": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/0"
+  },
+  "subcycle-hold-unread": {
+    "code": "subcycle_hold_invalid",
+    "at": "/schedule/sequence/0/tolerance/hold/1"
+  },
+  "subcycle-locate-not-held": {
+    "code": "subcycle_locate_invalid",
+    "at": "/schedule/sequence/0/tolerance/locate/1"
+  },
+  "subcycle-locate-not-regime": {
+    "code": "subcycle_locate_invalid",
+    "at": "/schedule/sequence/0/tolerance/locate/1"
+  },
+  "subcycle-tolerance-no-leaf": {
+    "code": "subcycle_group_invalid",
+    "at": "/schedule/sequence/0/tolerance"
   },
   "term-selected-twice": {
     "code": "term_selected_twice",
@@ -231,13 +411,25 @@
     "code": "tstop_off_fixed_step",
     "at": "/step/hit_multiples"
   },
+  "underrelax-frozen-not-frozen": {
+    "code": "name_wrong_kind",
+    "at": "/schedule/method/recover/0/underrelax_frozen/Picard.c"
+  },
   "unsupported-bound-reference": {
+    "code": "unsupported_bound_reference",
+    "at": "/schedule/sequence/0/unknowns/0"
+  },
+  "unsupported-bound-state": {
     "code": "unsupported_bound_reference",
     "at": "/schedule/sequence/0/unknowns/0"
   },
   "unsupported-dae-bounds": {
     "code": "unsupported_dae_bounds",
     "at": "/schedule"
+  },
+  "unsupported-relax-adjoint": {
+    "code": "unsupported_relax_adjoint",
+    "at": "/schedule/method/relax"
   },
   "unsupported-solve-option": {
     "code": "unsupported_solve_option",
@@ -247,9 +439,14 @@
     "code": "unsupported_solve_pairing",
     "at": "/schedule"
   },
+  "unsupported-subcycle-adjoint": {
+    "code": "unsupported_subcycle_adjoint",
+    "at": "/schedule/sequence/0/group"
+  },
   "validation-band-nonfinite": {
     "code": "validation_band_model_failed",
-    "at": "/model"
+    "at": "/model",
+    "validate": "full"
   },
   "wrt-matches-nothing": {
     "code": "wrt_matches_nothing",

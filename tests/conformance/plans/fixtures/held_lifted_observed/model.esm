@@ -1,0 +1,342 @@
+{
+ "esm": "2.1.0",
+ "metadata": {
+  "name": "held_lifted_observed",
+  "description": "Held inputs (D165) of an observed declared without a shape: Mtc, a 0-D component, computes the mass-transfer coefficient kg = c0 (1 + a), which its couplings lift over x by y; Rates, another 0-D component, forms the condensation rate gas kg and the evaporation kg a, read by Host's particles a[x, y] and gas g[x]. A leaf that advances Host and Rates but not Mtc holds kg, an array over x by y although it declares no shape."
+ },
+ "index_sets": {
+  "x": {
+   "kind": "interval",
+   "size": 3
+  },
+  "y": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "models": {
+  "Host": {
+   "variables": {
+    "a": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "y"
+     ],
+     "default": [
+      [
+       1.0,
+       0.5
+      ],
+      [
+       2.0,
+       1.5
+      ],
+      [
+       0.25,
+       3.0
+      ]
+     ],
+     "description": "the particles' amount in section y of cell x"
+    },
+    "g": {
+     "type": "unknown",
+     "shape": [
+      "x"
+     ],
+     "default": [
+      3.0,
+      1.0,
+      2.0
+     ],
+     "description": "the gas in cell x"
+    },
+    "gb": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "y"
+     ],
+     "description": "the gas each section of cell x sees"
+    },
+    "rate": {
+     "type": "parameter",
+     "shape": [
+      "x",
+      "y"
+     ],
+     "default": 0.0,
+     "description": "the condensation rate onto each section, Rates.rate"
+    },
+    "loss": {
+     "type": "parameter",
+     "shape": [
+      "x",
+      "y"
+     ],
+     "default": 0.0,
+     "description": "each section's evaporation, Rates.loss"
+    }
+   },
+   "equations": [
+    {
+     "lhs": "gb",
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "j"
+      ],
+      "ranges": {
+       "i": {
+        "from": "x"
+       },
+       "j": {
+        "from": "y"
+       }
+      },
+      "expr": {
+       "op": "index",
+       "args": [
+        "g",
+        "i"
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "a"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "-",
+      "args": [
+       "rate",
+       "loss"
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "g"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i"
+      ],
+      "ranges": {
+       "i": {
+        "from": "x"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        {
+         "op": "faq",
+         "args": [],
+         "output_idx": [],
+         "ranges": {
+          "j": {
+           "from": "y"
+          }
+         },
+         "expr": {
+          "op": "-",
+          "args": [
+           {
+            "op": "index",
+            "args": [
+             "rate",
+             "i",
+             "j"
+            ]
+           },
+           {
+            "op": "index",
+            "args": [
+             "loss",
+             "i",
+             "j"
+            ]
+           }
+          ]
+         },
+         "reduce": "+"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "Mtc": {
+   "variables": {
+    "a": {
+     "type": "parameter",
+     "default": 0.0,
+     "description": "the section's particle amount, Host.a"
+    },
+    "c0": {
+     "type": "parameter",
+     "default": 0.5,
+     "description": "the mass-transfer coefficient of a bare section"
+    },
+    "kg": {
+     "type": "unknown",
+     "description": "the mass-transfer coefficient c0 (1 + a), declared without a shape: its couplings lift it over x by y"
+    },
+    "age": {
+     "type": "unknown",
+     "default": 1.0,
+     "description": "a quantity of Mtc's own, so that Mtc has terms and an operator owns kg"
+    }
+   },
+   "equations": [
+    {
+     "lhs": "kg",
+     "rhs": {
+      "op": "*",
+      "args": [
+       "c0",
+       {
+        "op": "+",
+        "args": [
+         1.0,
+         "a"
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "age"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "*",
+      "args": [
+       -1.0,
+       "c0",
+       "age"
+      ]
+     }
+    }
+   ]
+  },
+  "Rates": {
+   "variables": {
+    "gas": {
+     "type": "parameter",
+     "default": 0.0,
+     "description": "the gas the section sees, Host.gb"
+    },
+    "a": {
+     "type": "parameter",
+     "default": 0.0,
+     "description": "the section's particle amount, Host.a"
+    },
+    "kg": {
+     "type": "parameter",
+     "default": 0.0,
+     "description": "the mass-transfer coefficient, Mtc.kg"
+    },
+    "rate": {
+     "type": "unknown",
+     "description": "the condensation rate gas kg"
+    },
+    "loss": {
+     "type": "unknown",
+     "description": "the evaporation kg a"
+    }
+   },
+   "equations": [
+    {
+     "lhs": "rate",
+     "rhs": {
+      "op": "*",
+      "args": [
+       "gas",
+       "kg"
+      ]
+     }
+    },
+    {
+     "lhs": "loss",
+     "rhs": {
+      "op": "*",
+      "args": [
+       "kg",
+       "a"
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "coupling": [
+  {
+   "type": "variable_map",
+   "from": "Host.a",
+   "to": "Mtc.a",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  },
+  {
+   "type": "variable_map",
+   "from": "Host.a",
+   "to": "Rates.a",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  },
+  {
+   "type": "variable_map",
+   "from": "Host.gb",
+   "to": "Rates.gas",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  },
+  {
+   "type": "variable_map",
+   "from": "Mtc.kg",
+   "to": "Rates.kg",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  },
+  {
+   "type": "variable_map",
+   "from": "Rates.rate",
+   "to": "Host.rate",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  },
+  {
+   "type": "variable_map",
+   "from": "Rates.loss",
+   "to": "Host.loss",
+   "transform": "param_to_var",
+   "lifting": "pointwise"
+  }
+ ],
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ }
+}

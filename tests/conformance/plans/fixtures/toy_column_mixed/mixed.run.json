@@ -1,0 +1,59 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "The column leaf (mix) with land and phys frozen into it, TRBDF2 at the macro step, banded: other axes inside each level and a face set, the frozen-only states decoupled.",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "mix": {
+      "select": {
+        "variables": [
+          "Col.n",
+          "Col.r",
+          "Col.w"
+        ]
+      }
+    },
+    "land": {
+      "select": {
+        "variables": [
+          "Col.Ts",
+          "Col.Tsk"
+        ]
+      }
+    },
+    "phys": {
+      "select": {
+        "variables": [
+          "Col.q"
+        ]
+      }
+    }
+  },
+  "schedule": {
+    "leaf": "mix",
+    "frozen": [
+      "land",
+      "phys"
+    ],
+    "alg": "TRBDF2",
+    "dt": "step",
+    "linsolve": {
+      "banded": {}
+    },
+    "control": {
+      "reltol": 1e-10,
+      "abstol": 1e-12
+    }
+  },
+  "step": {
+    "dt": 0.25
+  }
+}

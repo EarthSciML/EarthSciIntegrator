@@ -73,6 +73,12 @@ fn validator() -> &'static jsonschema::Validator {
 pub fn read(path: &Path) -> Result<RunConfig> {
     let bytes = std::fs::read(path)
         .map_err(|e| PlanError::Io(format!("cannot read {}: {e}", path.display())))?;
+    from_bytes(path, bytes)
+}
+
+/// [`read`] of a run config's `bytes` already in hand, as if read from
+/// `path` (which places its `model` and names it in the plan's `inputs`).
+pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<RunConfig> {
     let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
         refuse(
             codes::RUN_CONFIG_INVALID,

@@ -15,7 +15,7 @@ function _run_case(fixture, case)
     out = mktempdir()
     AR.write_plan(AR.plan(joinpath(PFIX, fixture, "$case.run.json")), out)
     run, pp = AR.build_plan_run(out)
-    AR.forward!(run)
+    AR.forward!(run; history = true)
     return run, pp
 end
 
@@ -120,6 +120,36 @@ end
         it = _solve_record(run).iterations
         @test case == "newton_rel_change" ? it <= 8 : 30 <= it <= 100
     end
+    @testset "picard_faces l1_by (D137)" begin
+        run, pp = _run_case("toy_picard_roots", "l1_by_face")
+        # §1.11 over cell × face, column-major, c = ((0.25, 0.5), (0.75, 1.0)).
+        @test _end(run, pp, "Picard.z") ≈ [0.2367329038645632, 0.5673642266809228, 0.4238537990697833, 0.6823278038280195] atol = 1.0e-11
+        @test 30 <= _solve_record(run).iterations <= 100
+        # The norm itself: slices of stride 2 have change 1-norms (7, 0) and
+        # value 1-norms (3, 7); stride 1, count 2 slices (1, 3 | 2, 4).
+        o, prev = [1.0, 2.0, 3.0, 4.0], [-2.0, -2.0, 3.0, 4.0]
+        r = 7 / sqrt(58)
+        @test AR._rel_met(o, prev, r * 1.000001, (2, 2)) && !AR._rel_met(o, prev, r * 0.999999, (2, 2))
+        r = 5 / sqrt(52)
+        @test AR._rel_met(o, prev, r * 1.000001, (1, 2)) && !AR._rel_met(o, prev, r * 0.999999, (1, 2))
+        r = 5 / sqrt(30)
+        @test AR._rel_met(o, prev, r * 1.000001, nothing) && !AR._rel_met(o, prev, r * 0.999999, nothing)
+    end
+    @testset "picard underrelax_frozen (D139)" begin
+        # §1.11 with c = 2.5 i: plain Picard diverges; ν under-relaxed by 0.5 converges.
+        run, pp = _run_case("toy_picard_roots", "underrelax_frozen")
+        @test _end(run, pp, "Picard.z") ≈ [1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2.0] atol = 1.0e-11
+        rec = _solve_record(run)
+        @test rec.recover == ["underrelax_frozen"]
+        @test rec.iterations <= 60
+        e = try
+            AR.plan(joinpath(CONF, "plans", "refusals", "underrelax-frozen-not-frozen", "run.json"))
+            nothing
+        catch x
+            x
+        end
+        @test e isa AR.PlannerRefusal && (e.code, e.at) == ("name_wrong_kind", "/schedule/method/recover/0/underrelax_frozen/Picard.c")
+    end
     @testset "box_scaled $case" for case in ("scaled_ptc", "recover_method")
         run, pp = _run_case("box_scaled", case)
         # z[1] at the state-free observed upper bound 1.5 zmax[1] = 0.375,
@@ -141,6 +171,125 @@ end
         AR.forward!(run)
         @test run.retcode == "SolveFailure"
         @test occursin("not positive", run.failure)
+    end
+    @testset "guess_start observed: a guess the residual does not read (D170)" begin
+        run, pp = _run_case("guess_start", "observed")
+        z = _end(run, pp, "Cubic.z")
+        @test all(abs.(z .+ z .^ 3 .- [1.0, 2.0, 3.0, 4.0]) .<= 1.0e-12)
+    end
+    @testset "box_state_scale: a scale that reads a state (D169)" begin
+        # The forward-Euler leaf moves x from 1 to 0; 0.5 + x scales the
+        # residual by 0.5 at the state the solve sees and the box converges.
+        run, pp = _run_case("box_state_scale", "state_scale")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.5, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        # x - 0.5 is 0.5 at the start and -0.5 at the solve's state: the
+        # invocation fails.
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(PFIX, "box_state_scale", "late_scale.run.json")), out)
+        run2, _ = AR.build_plan_run(out)
+        AR.forward!(run2)
+        @test run2.retcode == "SolveFailure"
+        @test occursin("not positive", run2.failure)
+    end
+    @testset "box_state_bound: an upper bound that reads a state (D171)" begin
+        # The forward-Euler leaf moves x from 1 to 0; zmax (1 + x) caps z at
+        # (0.25, 10) at the state the solve sees, so z[1] ends at its upper
+        # bound (at the run's start the cap would be 0.5).
+        run, pp = _run_case("box_state_bound", "state_bound")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test isapprox(_end(run, pp, "Box.z"), [0.25, 0.0]; atol = 1.0e-12)
+        @test _solve_record(run).active["Box.z"][1] == [1]
+        @test _solve_record(run).active["Box.z"][2] == [0]
+    end
+    @testset "block_steps: step control per block (D172)" begin
+        # The arctangent cell's backtracking does not shorten the exponential
+        # cell's Newton steps under step_scope block; same roots.
+        iters = Dict{String, Int}()
+        for case in ("newton_global", "newton_block", "ptc_block")
+            run, pp = _run_case("block_steps", case)
+            @test isapprox(_end(run, pp, "Pair.z"), [0.0, log(100.0)]; atol = 1.0e-11)
+            iters[case] = _solve_record(run).iterations
+        end
+        @test iters["newton_global"] == 11
+        @test iters["newton_block"] == 6
+        @test iters["ptc_block"] == 70
+    end
+    @testset "box_relax: MOSAIC's relaxation (D173)" begin
+        # Cell 2 snaps to 0 on the first pass, cell 3 stops when its solid
+        # passes 98% of its total (pass 4), cell 1 when its measure is within
+        # 0.01 (pass 9). With 3 passes and on_maxiter accept the solve keeps
+        # the third pass's iterate.
+        run, pp = _run_case("box_relax", "relax")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.active["Salt.E"][1] == [1]
+        @test isempty(rec.active["Salt.E"][3])
+        run, pp = _run_case("box_relax", "relax_accept")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
+        @test _solve_record(run).iterations == 3
+    end
+    @testset "box_relax_last: last_pass (D221)" begin
+        # Salt.W is the liquid L = T - E at the iterate each cell's last pass
+        # started from: cell 2 snaps on its first pass, so its liquid is the
+        # one before the snap; with 3 passes cells 1 and 3 report the liquid
+        # after two passes, one step behind the solids kept.
+        run, pp = _run_case("box_relax_last", "last")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933]; atol = 1.0e-12)
+        w = _end(run, pp, "Salt.W")
+        @test isapprox(w, [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.last_pass == w
+        run, pp = _run_case("box_relax_last", "last_accept")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
+        @test isapprox(_end(run, pp, "Salt.W"), [0.8, 0.995, 0.67]; atol = 1.0e-12)
+    end
+    @testset "box_relax_group: relax grouped by index sets (D174)" begin
+        # E[cell, salt], column-major. Grouped by cell, salt 2 of cell 1
+        # reaching 98% solid (pass 4) stops salt 1 of cell 1 too; cell 2
+        # stops at pass 9. Ungrouped, the plan's blocks are one per element.
+        run, pp = _run_case("box_relax_group", "grouped")
+        @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
+        rec = _solve_record(run)
+        @test rec.iterations == 9
+        @test rec.active["Salt.E"][1] == [1]
+        run, pp = _run_case("box_relax_group", "ungrouped")
+        @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
+        @test _solve_record(run).iterations == 9
+    end
+    @testset "box_relax_group: relax evaluates only the groups still iterating (D190)" begin
+        # Grouped by cell, cell 1 stops at pass 4 and cell 2 at pass 9; from
+        # pass 5 the node evaluates cell 2's documents alone, to the iterate
+        # evaluating every cell gives, bit for bit. With six passes and
+        # on_maxiter accept, cell 2 is still iterating at the cap.
+        for (maxiter, want, iters) in (
+                (80, [8.986666666666666, 0.0, 9.933, 3.0116110092900468], 9),
+                (6, [8.986666666666666, 0.0, 9.933, 2.881127485005571], 6),
+            )
+            dir = mktempdir()
+            cp(joinpath(PFIX, "box_relax_group", "model.esm"), joinpath(dir, "model.esm"))
+            rc = JSON.parsefile(joinpath(PFIX, "box_relax_group", "grouped.run.json"))
+            rc["schedule"]["method"]["maxiter"] = maxiter
+            maxiter == 80 || (rc["schedule"]["method"]["on_maxiter"] = "accept")
+            path = joinpath(dir, "grouped.run.json")
+            write(path, JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            node = run.root
+            @test node isa AR.SolveNode
+            @test (node.cells !== nothing) == isdefined(AR.EarthSciAST, :cell_program)
+            u = Float64.(run.u0)
+            init = u[node.info.dofs]
+            o = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells = node.cells)
+            w = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames)
+            @test reinterpret(UInt64, o.z) == reinterpret(UInt64, w.z)
+            @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
+            @test isapprox(o.z, want; atol = 1.0e-12)
+        end
     end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
@@ -240,5 +389,30 @@ end
         @test mis <= 1.0e-12
         ur, _, _ = AR.replay(run)
         @test ur == run.u
+    end
+    # D136: a solve node's gmres linsolve with ILU(0), or no preconditioner
+    # and a short restart, against the direct solve of the same run config.
+    @testset "gmres $fixture/$case" for (fixture, case) in (
+            ("toy_cubic_roots", "newton"), ("toy_cubic_roots", "ptc"), ("toy_box_lcp", "newton"),
+            ("toy_box_lcp", "newton_inexact"), ("toy_phase_joint", "ptc"), ("toy_picard_roots", "picard"),
+            ("picard_pairing", "picard"),
+        )
+        function go(ls)
+            rc = JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json"))
+            rc["model"] = joinpath(PFIX, fixture, rc["model"])
+            ls === nothing || (rc["schedule"]["method"]["linsolve"] = ls)
+            f = joinpath(mktempdir(), "rc.json")
+            write(f, JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(f), out)
+            run, _ = AR.build_plan_run(out)
+            AR.forward!(run)
+            @test run.retcode == "Success"
+            return run.outputs[end][2]
+        end
+        direct = go(nothing)
+        for ls in (Dict("gmres" => Dict()), Dict("gmres" => Dict("precond" => "none", "restart" => 2)))
+            @test isapprox(go(ls), direct; rtol = 1.0e-10, atol = 1.0e-10)
+        end
     end
 end

@@ -1,0 +1,283 @@
+{
+ "esm": "2.4.0",
+ "metadata": {
+  "name": "regime_locate",
+  "description": "spec/toy-problems.md \u00a71.18 (D212): two cells; state x, x(0) = (0, 0.5), x' = s + r on, the regime on = above(x, xc) per cell through the operator definition above(v, c) = ifelse(v > c, 1, 0) (s = 1, r = 3, xc = 1): x rises at 1 until it crosses xc (at t = 1 and t = 0.5), then at 4, so x(2) = (5, 7); state y, y(0) = 1, y' = -decay (1 + fast), decay = k y per cell (k = (2, 50)), and the regime fast = ifelse(y < yc, 1, 0) written elementwise (yc = 0.5): y = exp(-k t) until it crosses yc at t = ln 2 / k, then decays at 2k."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ },
+ "models": {
+  "Box": {
+   "operators": {
+    "above": {
+     "params": [
+      "v",
+      "c"
+     ],
+     "body": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": ">",
+        "args": [
+         "v",
+         "c"
+        ]
+       },
+       1,
+       0
+      ]
+     }
+    }
+   },
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      0.0,
+      0.5
+     ]
+    },
+    "y": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 1.0
+    },
+    "on": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "the regime of x: 1 where x > xc, else 0, through the operator definition above"
+    },
+    "fast": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "the regime of y: 1 where y < yc, else 0, elementwise"
+    },
+    "decay": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "description": "k y, continuous in the state"
+    },
+    "s": {
+     "type": "parameter",
+     "default": 1.0
+    },
+    "r": {
+     "type": "parameter",
+     "default": 3.0
+    },
+    "xc": {
+     "type": "parameter",
+     "default": 1.0
+    },
+    "yc": {
+     "type": "parameter",
+     "default": 0.5
+    },
+    "k": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      2.0,
+      50.0
+     ]
+    }
+   },
+   "equations": [
+    {
+     "lhs": "on",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "apply_operator",
+       "args": [],
+       "name": "above",
+       "bindings": {
+        "v": {
+         "op": "index",
+         "args": [
+          "x",
+          "i"
+         ]
+        },
+        "c": "xc"
+       }
+      }
+     }
+    },
+    {
+     "lhs": "fast",
+     "rhs": {
+      "op": "ifelse",
+      "args": [
+       {
+        "op": "<",
+        "args": [
+         "y",
+         "yc"
+        ]
+       },
+       1,
+       0
+      ]
+     }
+    },
+    {
+     "lhs": "decay",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        {
+         "op": "index",
+         "args": [
+          "k",
+          "i"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "y",
+          "i"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "+",
+       "args": [
+        "s",
+        {
+         "op": "*",
+         "args": [
+          "r",
+          {
+           "op": "index",
+           "args": [
+            "on",
+            "i"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "y"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "decay",
+          "i"
+         ]
+        },
+        {
+         "op": "+",
+         "args": [
+          1,
+          {
+           "op": "index",
+           "args": [
+            "fast",
+            "i"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

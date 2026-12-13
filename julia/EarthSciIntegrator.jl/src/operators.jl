@@ -47,10 +47,264 @@ end
 
 Base.:(==)(a::BlockDiagonalStructure, b::BlockDiagonalStructure) = a.ncells == b.ncells && a.n == b.n
 
+"""
+    CellBlockStructure
+
+The `cell_block` storage of a leaf (operator-interface.md §4, D179): the
+leaf's DOFs partitioned into independent blocks, one per cell of its
+operators' cell axes, each block's DOFs in ascending leaf order. `blocks[k]`
+holds block `k`'s 1-based leaf DOFs; `of[d]` is `(k, i)`, the block and the
+1-based place in it of leaf DOF `d`. The blocks' matrices lie one after
+another in one vector, each column-major: entry `(i, j)` of block `k` is at
+`offset[k] + (j - 1) * length(blocks[k]) + i`; `start[k] + i` is the place of
+block `k`'s row `i` among all the blocks' rows.
+"""
+struct CellBlockStructure <: Structure
+    blocks::Vector{Vector{Int}}
+    of::Vector{Tuple{Int, Int}}
+    offset::Vector{Int}
+    start::Vector{Int}
+end
+
+Base.:(==)(a::CellBlockStructure, b::CellBlockStructure) = a.blocks == b.blocks
+
+"""
+    cell_block_layout(n, blocks) -> CellBlockStructure or String
+
+The `cell_block` storage of a leaf of `n` DOFs with `blocks` (1-based leaf
+DOFs, each ascending), or why it has none: a DOF in two blocks, in none, or
+outside the leaf.
+"""
+function cell_block_layout(n, blocks)
+    of = fill((0, 0), n)
+    for (k, b) in enumerate(blocks), (i, d) in enumerate(b)
+        (1 <= d <= n && of[d] == (0, 0)) || return "leaf DOF $d is in two cell blocks or outside the leaf"
+        issorted(b) || return "cell block $k is not in ascending order"
+        of[d] = (k, i)
+    end
+    d = findfirst(==((0, 0)), of)
+    d === nothing || return "leaf DOF $d is in no cell block"
+    offset = cumsum([0; [length(b)^2 for b in blocks]])
+    start = cumsum([0; [length(b) for b in blocks]])
+    return CellBlockStructure(blocks, of, offset[1:(end - 1)], start[1:(end - 1)])
+end
+
+"""The length of the vector that holds every block's matrix ([`CellBlockStructure`](@ref))."""
+storage_length(s::CellBlockStructure) = isempty(s.blocks) ? 0 : s.offset[end] + length(s.blocks[end])^2
+
+"""
+    ColumnVar(start, dims)
+    ColumnVar(start, nv, stride, ncols)
+
+One state variable of a [`ColumnStructure`](@ref) (D153, D191): its DOFs
+are contiguous in the leaf's state from the 0-based index `start`,
+column-major over its shape, whose dimensions have the extents and roles
+`dims`, each `(extent, role)` with `role` `:horizontal`, `:vertical` (the
+column axis or a face set of it) or `:other` (an other axis, spec/plan.md
+§5.2.1). A variable with a vertical dimension (at most one) is a column
+variable, one without a border variable. The horizontal dimensions, in
+order, give the column, the same for every variable of a structure.
+
+The four-argument form is a column variable without other axes: its
+vertical dimension has extent `nv` and is preceded by horizontal dimensions
+whose extents multiply to `stride`, `ncols` horizontal positions in all.
+"""
+struct ColumnVar
+    start::Int
+    dims::Vector{Tuple{Int, Symbol}}
+end
+ColumnVar(start::Integer, nv::Integer, stride::Integer, ncols::Integer) =
+    ColumnVar(start, [(Int(stride), :horizontal), (Int(nv), :vertical), (div(ncols, max(stride, 1)), :horizontal)])
+
+"""The extent of `v`'s vertical dimension, `nothing` for a border variable."""
+function column_nv(v::ColumnVar)
+    i = findfirst(d -> d[2] === :vertical, v.dims)
+    return i === nothing ? nothing : v.dims[i][1]
+end
+_column_product(v::ColumnVar, role) = prod((d[1] for d in v.dims if d[2] === role); init = 1)
+"""`v`'s elements in a level of a column, or in a column's border: the product of its other axes' extents."""
+column_width(v::ColumnVar) = _column_product(v, :other)
+
+"""The 0-based DOF of `v` at column `col`, level `k` (ignored for a border variable) and element `e` (column-major over its other axes)."""
+function column_var_dof(v::ColumnVar, col, k, e)
+    d, stride = v.start, 1
+    for (n, role) in v.dims
+        if role === :horizontal
+            col, i = divrem(col, n)
+        elseif role === :vertical
+            i = k
+        else
+            e, i = divrem(e, n)
+        end
+        d += i * stride
+        stride *= n
+    end
+    return d
+end
+
+"""
+    ColumnStructure
+
+The `column` storage of a leaf (operator-interface.md §4, D131, D153, D191):
+`ncols` columns, each of `m` banded DOFs and `nbd` border DOFs, and some
+decoupled DOFs.
+
+- Columns. Each column [`ColumnVar`](@ref) has `nv_i` levels in every column
+  and `w_i` elements in each (its other axes), `m = Σ nv_i w_i`. Inside a
+  column the DOFs are level-major: level `k` holds, in the variables' order,
+  every variable with more than `k` levels, each its `w_i` elements in turn,
+  so a variable on a face set adds its elements at the top. `kl` and `ku`
+  are the half-bandwidths of each column's band in local indices.
+- Border: the border variables' elements at the column's horizontal
+  position, `nbd = Σ w_i` in the variables' order. The column's matrix is
+  `[[A, B], [C, D]]`, `B`, `C` and `D` dense.
+- Decoupled DOFs: every leaf DOF no variable holds, the states only frozen
+  operators write (D145), whose rows of `J` are zero and of `W` diagonal.
+  Only their diagonal and the couplings, the entries `(row, col)` from a
+  column's DOF into a decoupled one, are stored, so `W` is solved block
+  triangularly.
+
+`dof[col*m + l + 1]` is the 0-based leaf DOF of local index `l` of column
+`col`, `dof[ncols*m + col*nbd + j + 1]` that of border entry `j`; `slot[d +
+1]` is the 0-based index into `dof` of DOF `d`, or `ncols*(m + nbd) + k` for
+the `k`-th (0-based) decoupled DOF; `decoupled` (0-based, ascending) and
+`couplings` (0-based `(row, col)`, ascending).
+"""
+struct ColumnStructure <: Structure
+    ncols::Int
+    m::Int
+    nbd::Int
+    kl::Int
+    ku::Int
+    dof::Vector{Int}
+    slot::Vector{Int}
+    decoupled::Vector{Int}
+    couplings::Vector{Tuple{Int, Int}}
+end
+
+Base.:(==)(a::ColumnStructure, b::ColumnStructure) =
+    (a.ncols, a.m, a.nbd, a.kl, a.ku) == (b.ncols, b.m, b.nbd, b.kl, b.ku) && a.dof == b.dof && a.slot == b.slot &&
+    a.decoupled == b.decoupled && a.couplings == b.couplings
+
+"""
+Where the 0-based leaf DOF `d` is in `s`: `(:band, col, l)`, `(:border, col,
+j)` or `(:decoupled, k, 0)`, all 0-based.
+"""
+@inline function column_place(s::ColumnStructure, d::Integer)
+    x = s.slot[d + 1]
+    nb = s.ncols * s.m
+    x < nb && return (:band, divrem(x, s.m)...)
+    x < nb + s.ncols * s.nbd && return (:border, divrem(x - nb, s.nbd)...)
+    return (:decoupled, x - nb - s.ncols * s.nbd, 0)
+end
+
+"""
+    column_layout(n, ncols, vars, entries) -> ColumnStructure or String
+
+The column storage of a leaf of `n` DOFs whose columns hold `vars` (in the
+leaf's order: column and border variables), `ncols` columns each; every
+other DOF is decoupled. `entries` are the 0-based `(row, col)` leaf indices
+the leaf's Jacobian may add: those inside the bands set `kl` and `ku`, those
+from a column's row into a decoupled DOF are the couplings. Why it has none,
+as a string, when an entry couples two columns or lies in a decoupled row
+off its diagonal.
+"""
+function column_layout(n, ncols, vars, entries)
+    vars = [v for v in vars if prod((d[1] for d in v.dims); init = 1) > 0]
+    for v in vars
+        h = _column_product(v, :horizontal)
+        h == ncols || return "the variable at DOF $(v.start) has $h horizontal positions, not the columns' $ncols"
+    end
+    column = [(v, column_nv(v)) for v in vars if column_nv(v) !== nothing]
+    border = [v for v in vars if column_nv(v) === nothing]
+    m = sum((nv * column_width(v) for (v, nv) in column); init = 0)
+    nbd = sum((column_width(v) for v in border); init = 0)
+    nmax = maximum((nv for (_, nv) in column); init = 0)
+    nb = ncols * m
+    ncol = ncols * (m + nbd)
+    dof = zeros(Int, ncol)
+    slot = fill(-1, n)
+    for col in 0:(ncols - 1)
+        l = 0
+        for k in 0:(nmax - 1), (v, nv) in column
+            k < nv || continue
+            for e in 0:(column_width(v) - 1)
+                d = column_var_dof(v, col, k, e)
+                (d < n && slot[d + 1] < 0) || return "the column variables overlap or leave the leaf's state at DOF $d"
+                dof[col * m + l + 1] = d
+                slot[d + 1] = col * m + l
+                l += 1
+            end
+        end
+        j = 0
+        for v in border, e in 0:(column_width(v) - 1)
+            d = column_var_dof(v, col, 0, e)
+            (d < n && slot[d + 1] < 0) || return "the column variables overlap or leave the leaf's state at DOF $d"
+            dof[nb + col * nbd + j + 1] = d
+            slot[d + 1] = nb + col * nbd + j
+            j += 1
+        end
+    end
+    decoupled = Int[]
+    for d in 0:(n - 1)
+        if slot[d + 1] < 0
+            slot[d + 1] = ncol + length(decoupled)
+            push!(decoupled, d)
+        end
+    end
+    s = ColumnStructure(ncols, m, nbd, 0, 0, dof, slot, decoupled, Tuple{Int, Int}[])
+    kl = ku = 0
+    couplings = Tuple{Int, Int}[]
+    for (r, c) in entries
+        (pr, ci, a), (pc, cj, b) = column_place(s, r), column_place(s, c)
+        if pr === :decoupled
+            r == c || return "entry ($r, $c) is in the row of a DOF only frozen operators write"
+        elseif pc === :decoupled
+            push!(couplings, (r, c))
+        else
+            ci == cj || return "entry ($r, $c) couples columns $ci and $cj"
+            if pr === :band && pc === :band
+                kl, ku = max(kl, a - b), max(ku, b - a)
+            end
+        end
+    end
+    return ColumnStructure(ncols, m, nbd, kl, ku, dof, slot, decoupled, unique!(sort!(couplings)))
+end
+
+"""
+    ColumnStructure(ncols, n, nv, stride, kl, ku)
+
+`n` variables of one shape (vertical extent `nv`, `stride` before it), `ncols`
+columns, no decoupled DOFs: DOF `i*ncols*nv + c` is variable `i` at cell `c`,
+local index `level*n + i` (D131).
+"""
+function ColumnStructure(ncols::Integer, n::Integer, nv::Integer, stride::Integer, kl::Integer, ku::Integer)
+    s = column_layout(ncols * n * nv, ncols, [ColumnVar(i * ncols * nv, nv, stride, ncols) for i in 0:(n - 1)], ())
+    return ColumnStructure(s.ncols, s.m, s.nbd, kl, ku, s.dof, s.slot, s.decoupled, s.couplings)
+end
+
+"""`(column, local)` (both 0-based) of the 0-based leaf DOF `d` in its column's band, `nothing` when it is in a border or decoupled."""
+@inline function column_local(s::ColumnStructure, d::Integer)
+    x = s.slot[d + 1]
+    return x < s.ncols * s.m ? divrem(x, s.m) : nothing
+end
+
+"""`(column, border entry)` (both 0-based) of the 0-based leaf DOF `d`, `nothing` when it is not in a border."""
+@inline function column_border_local(s::ColumnStructure, d::Integer)
+    p, c, j = column_place(s, d)
+    return p === :border ? (c, j) : nothing
+end
+
+"""The 0-based leaf DOF of local index `l` of column `col` (both 0-based)."""
+@inline column_dof(s::ColumnStructure, col::Integer, l::Integer) = s.dof[col * s.m + l + 1]
+
+"""The 0-based leaf DOF of border entry `j` of column `col` (both 0-based)."""
+@inline column_border_dof(s::ColumnStructure, col::Integer, j::Integer) = s.dof[s.ncols * s.m + col * s.nbd + j + 1]
+
 """The coarsest structure every structure in `ss` shares (operator-interface.md §2)."""
 function leaf_structure(ss)
     s1 = first(ss)
-    s1 isa BlockDiagonalStructure && all(s -> s == s1, ss) && return s1
+    s1 isa Union{BlockDiagonalStructure, ColumnStructure, CellBlockStructure} && all(s -> s == s1, ss) && return s1
     return DenseStructure()
 end
 
@@ -138,6 +392,11 @@ function ft_vjp_p! end
 Apply the map operator: `out = M(u, p, t, Δ)`, recording in `mask` (one byte per decision) the discrete decisions taken; the adjoint holds them fixed (operator-interface.md §7).
 """
 function apply! end
+"""`param_writes(op)`: the scalar parameter indices a map operator writes (D146); none by default."""
+param_writes(::AbstractMapOperator) = Int[]
+"""`apply_params!(op, pout, u, p, t, Δ)`: the new values of `param_writes(op)` into `pout`, evaluated at the pre-map state (D146)."""
+apply_params!(::AbstractMapOperator, pout, u, p, t, Δ) = pout
+
 """
     map_vjp!(op, out_u, out_p, u, p, t, Δ, mask, w)
 
@@ -150,6 +409,26 @@ function map_vjp! end
 The Jacobian-vector product `(∂M/∂u) v_u + (∂M/∂p) v_p` of a map operator, with the decisions in `mask` held fixed, written to `out`, for tangent checks (operator-interface.md §7).
 """
 function map_jvp! end
+
+"""
+    holds(op) -> Bool
+
+Whether `op` has held inputs (spec/plan.md §5.4.1, D165): observeds held at
+the start of each step of the node that advances it ([`hold!`](@ref)).
+"""
+holds(::AbstractOperator) = false
+
+"""
+    hold!(op, u, p, t)
+
+Evaluate `op`'s held inputs at the state `u` and hold them for the calls that
+follow; a no-op without held inputs. A leaf calls it at the start of each of
+its steps, before its frozen operators.
+"""
+hold!(::AbstractOperator, u, p, t) = nothing
+
+"""Whether `op`'s right-hand side has switching surfaces that are not located (an operator with held inputs, spec/plan.md §5.4.1): an adaptive leaf that advances it is refused."""
+unlocated_switching(::AbstractOperator) = false
 
 """
     provides(op, call::Symbol) -> Bool
@@ -283,6 +562,90 @@ same cell.
     return S
 end
 
+"""
+    BandedJacobian(s::ColumnStructure)
+
+`column` storage (operator-interface.md §4, D131, D153, D191): per column of
+`s`, LAPACK band storage of its `m × m` matrix with room for pivoting's fill,
+`ld = 2kl + ku + 1` rows by `m` columns, column-major, local entry `(r, c)`
+(0-based) of column `col` at 0-based offset `col*ld*m + c*ld + kl + ku + r -
+c`; then the diagonal of the decoupled DOFs, in their order; then the
+couplings, in theirs; then each column's border blocks `B` (`m × nbd`), `C`
+(`nbd × m`) and `D` (`nbd × nbd`), each dense and column-major.
+"""
+struct BandedJacobian{T} <: JacobianStorage
+    s::ColumnStructure
+    m::Int
+    ld::Int
+    data::Vector{T}
+end
+_nband(s::ColumnStructure) = s.ncols * s.m * (2 * s.kl + s.ku + 1)
+_border_base(s::ColumnStructure) = _nband(s) + length(s.decoupled) + length(s.couplings)
+_border_block(s::ColumnStructure) = s.nbd * (2 * s.m + s.nbd)
+_column_storage_length(s::ColumnStructure) = _border_base(s) + s.ncols * _border_block(s)
+function BandedJacobian{T}(s::ColumnStructure) where {T}
+    ld = 2 * s.kl + s.ku + 1
+    return BandedJacobian{T}(s, s.m, ld, zeros(T, _column_storage_length(s)))
+end
+
+"""0-based offset of local entry `(r, c)` of column `col` in [`BandedJacobian`](@ref) storage."""
+@inline _band_at(S::BandedJacobian, col, r, c) = col * S.ld * S.m + c * S.ld + S.s.kl + S.s.ku + r - c
+"""0-based offsets of `B[r, j]`, `C[i, c]` and `D[i, j]` of column `col` (all 0-based)."""
+@inline _b_at(s::ColumnStructure, col, r, j) = _border_base(s) + col * _border_block(s) + j * s.m + r
+@inline _c_at(s::ColumnStructure, col, i, c) = _border_base(s) + col * _border_block(s) + s.m * s.nbd + c * s.nbd + i
+@inline _d_at(s::ColumnStructure, col, i, j) = _border_base(s) + col * _border_block(s) + 2 * s.m * s.nbd + j * s.nbd + i
+
+"""The 1-based storage index of the entry at 1-based leaf indices `(i, j)`; throws an `ArgumentError` when it has none."""
+@inline function _offset(S::BandedJacobian, i::Integer, j::Integer)
+    s = S.s
+    (pr, ci, r), (pc, cj, c) = column_place(s, i - 1), column_place(s, j - 1)
+    if pr === :decoupled
+        i == j || throw(ArgumentError("entry ($i, $j) is in the row of a DOF only frozen operators write"))
+        return _nband(s) + ci + 1
+    end
+    if pc === :decoupled
+        k = searchsortedfirst(s.couplings, (i - 1, j - 1))
+        (k <= length(s.couplings) && s.couplings[k] == (i - 1, j - 1)) ||
+            throw(ArgumentError("entry ($i, $j) is not a coupling the leaf's operators declared"))
+        return _nband(s) + length(s.decoupled) + k
+    end
+    ci == cj || throw(ArgumentError("entry ($i, $j) couples columns $ci and $cj of a column Jacobian"))
+    if pr === :band && pc === :band
+        -s.ku <= r - c <= s.kl ||
+            throw(ArgumentError("entry ($i, $j) lies outside its column's band (kl = $(s.kl), ku = $(s.ku))"))
+        return _band_at(S, ci, r, c) + 1
+    end
+    pr === :band && return _b_at(s, ci, r, c) + 1
+    pc === :band && return _c_at(s, ci, r, c) + 1
+    return _d_at(s, ci, r, c) + 1
+end
+
+@inline function addentry!(S::BandedJacobian, i::Integer, j::Integer, v)
+    S.data[_offset(S, i, j)] += v
+    return S
+end
+
+"""
+    CellBlockJacobian(s::CellBlockStructure)
+
+`cell_block` storage (operator-interface.md §4, D179): one dense matrix per
+cell block of `s`, its rows and columns the block's DOFs in order, laid out
+in `data` as [`CellBlockStructure`](@ref) says.
+"""
+struct CellBlockJacobian{T} <: JacobianStorage
+    s::CellBlockStructure
+    data::Vector{T}
+end
+CellBlockJacobian{T}(s::CellBlockStructure) where {T} = CellBlockJacobian{T}(s, zeros(T, storage_length(s)))
+
+@inline function addentry!(S::CellBlockJacobian, i::Integer, j::Integer, v)
+    (ki, a), (kj, b) = S.s.of[i], S.s.of[j]
+    ki == kj || throw(ArgumentError("entry ($i, $j) couples cell blocks $ki and $kj of a cell block Jacobian"))
+    k = S.s.offset[ki] + (b - 1) * length(S.s.blocks[ki]) + a
+    S.data[k] += v
+    return S
+end
+
 """Dense `N × N` copy of a Jacobian storage, for tests."""
 todense(S::DenseJacobian) = copy(S.A)
 function todense(S::BlockJacobian{T}) where {T}
@@ -293,9 +656,50 @@ function todense(S::BlockJacobian{T}) where {T}
     end
     return A
 end
+function todense(S::CellBlockJacobian{T}) where {T}
+    N = length(S.s.of)
+    A = zeros(T, N, N)
+    for (k, b) in enumerate(S.s.blocks)
+        n = length(b)
+        A[b, b] .= reshape(view(S.data, S.s.offset[k] .+ (1:(n * n))), n, n)
+    end
+    return A
+end
+function todense(S::BandedJacobian{T}) where {T}
+    s = S.s
+    N = length(s.slot)
+    A = zeros(T, N, N)
+    for col in 0:(s.ncols - 1), c in 0:(S.m - 1), r in max(0, c - s.ku):min(S.m - 1, c + s.kl)
+        A[column_dof(s, col, r) + 1, column_dof(s, col, c) + 1] = S.data[_band_at(S, col, r, c) + 1]
+    end
+    nb = _nband(s)
+    for (k, d) in enumerate(s.decoupled)
+        A[d + 1, d + 1] = S.data[nb + k]
+    end
+    for (k, (r, c)) in enumerate(s.couplings)
+        A[r + 1, c + 1] = S.data[nb + length(s.decoupled) + k]
+    end
+    for col in 0:(s.ncols - 1), i in 0:(s.nbd - 1)
+        bi = column_border_dof(s, col, i) + 1
+        for l in 0:(s.m - 1)
+            dl = column_dof(s, col, l) + 1
+            A[dl, bi] = S.data[_b_at(s, col, l, i) + 1]
+            A[bi, dl] = S.data[_c_at(s, col, i, l) + 1]
+        end
+        for j in 0:(s.nbd - 1)
+            A[bi, column_border_dof(s, col, j) + 1] = S.data[_d_at(s, col, i, j) + 1]
+        end
+    end
+    return A
+end
 
 """The matrix storage a leaf of this structure owns (operator-interface.md §4)."""
 jacobian_storage(::DenseStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
+# A column leaf's storage is `column` only under `banded` (linsolve.jl); for
+# any other caller it is dense.
+jacobian_storage(::ColumnStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
+# Likewise a cell block leaf's storage is `cell_block` only under `block_lu`.
+jacobian_storage(::CellBlockStructure, ::Type{T}, N) where {T} = DenseJacobian{T}(N)
 jacobian_storage(s::BlockDiagonalStructure, ::Type{T}, N) where {T} = BlockJacobian{T}(s.ncells, s.n)
 
 # ---------------------------------------------------------------------------

@@ -87,6 +87,27 @@ end
         @test_throws PlannerStageError EarthSciIntegrator.need_locality(o4)
     end
 
+    @testset "component selectors follow retained inline observeds" begin
+        fixture = joinpath(CONF, "plans", "fixtures", "cross_component_term")
+        run = JSON.parsefile(joinpath(fixture, "by-readers.run.json"))
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        # The denominator is retained as an observed, so Met is an indirect reader.
+        run["inline"] = ["Join"]
+        model["models"]["Join"] = Dict(
+            "variables" => Dict("hcopy" => Dict("type" => "unknown")),
+            "equations" => [Dict("lhs" => "hcopy", "rhs" => "Met.h")]
+        )
+        model["coupling"][1]["connector"]["equations"][1]["expression"]["args"][2] = "Join.hcopy"
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            run_path = joinpath(dir, "by-readers.run.json")
+            write(run_path, JSON.json(run))
+            draft = EarthSciIntegrator.plan(run_path)
+            @test draft.ctx.ops["deposition"].writes == ["Chem.NO"]
+            @test draft.ctx.ops["scavenging"].writes == ["Chem.O3"]
+        end
+    end
+
     @testset "refusal fixtures" begin
         dir = joinpath(CONF, "plans", "refusals")
         expected = JSON.parsefile(joinpath(dir, "expected-codes.json"))
@@ -100,7 +121,14 @@ end
             want = expected[name]
             @test want["code"] in codes
             # With EarthSciASTDiff (the default backend): every refusal is decided.
-            got = refusal(() -> EarthSciIntegrator.plan(joinpath(dir, name, "run.json")))
+            # `validate` (D188): a refusal of a check that runs only with
+            # `validate = "full"` is planned without it.
+            run = joinpath(dir, name, "run.json")
+            validate = get(want, "validate", "structural")
+            got = refusal(() -> EarthSciIntegrator.plan(run; validate))
+            if validate != "structural"
+                @test refusal(() -> EarthSciIntegrator.plan(run)) === nothing
+            end
             if want["code"] in julias
                 @test got == (want["code"], want["at"])
                 got == (want["code"], want["at"]) || @info "refusal fixture $name" got want
@@ -113,6 +141,18 @@ end
         src = join((read(joinpath(srcdir, f), String) for f in readdir(srcdir)), "\n")
         raised = Set(m.captures[1] for m in eachmatch(r"refuse\(\s*\"([a-z_]+)\"", src))
         @test !isempty(raised) && issubset(raised, codes)
+    end
+
+    @testset "validation override lasts one planning call" begin
+        run = joinpath(CONF, "plans", "refusals", "validation-band-nonfinite", "run.json")
+        failure = ("validation_band_model_failed", "/model")
+        backend = EarthSciIntegrator.DiffBackend()
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "full")) == failure
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) === nothing
+
+        backend = EarthSciIntegrator.DiffBackend(; validate = "full")
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend, validate = "structural")) === nothing
+        @test refusal(() -> EarthSciIntegrator.plan(run; backend)) == failure
     end
 
     @testset "cross_component_term by-label: the whole plan" begin
@@ -152,10 +192,26 @@ end
         @test ops["chemistry"].reads == ["Chem.NO", "Chem.O3", "Chem.k", "Chem.ratio"]
         @test all(==((:stiff, "run_config")), values(d.stiffness))
         # The run config writes a one-child sequence, which §7.1 keeps (expected.md).
-        @test jcs(d.schedule) == jcs(JSON.parse("""{"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}"""))
+        @test jcs(d.schedule) == jcs(JSON.parse("""{"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}"""))
         @test d.partition == Dict("ranks" => [1, 1], "tiles" => [1, 1], "shards" => Dict("root.0" => 1))
         @test d.step == Dict("dt" => 60.0, "hit" => String[])
         @test d.ctx.time == (0.0, 600.0)
+    end
+
+    @testset "cross_component_term by-readers (D162)" begin
+        dir = joinpath(PFIX, "cross_component_term")
+        blk(vars) = Dict{String, Any}("class" => "block_diagonal", "block" => Dict{String, Any}("vars" => vars))
+        backend = HandBackend(
+            structures = Dict{String, Any}(
+                "chemistry" => blk(["Chem.NO", "Chem.O3"]),
+                "deposition" => blk(["Chem.NO"]), "scavenging" => blk(["Chem.O3"])
+            )
+        )
+        d = EarthSciIntegrator.plan(joinpath(dir, "by-readers.run.json"); backend)
+        ops = d.ctx.ops
+        @test [t.owner for t in d.ctx.terms] == ["Chem", nothing, "Chem", "Chem", "Dep"]
+        @test ops["deposition"].writes == ["Chem.NO"]
+        @test ops["scavenging"].writes == ["Chem.O3"] && ops["scavenging"].reads == ["Chem.O3", "Dep.vd", "Met.h"]
     end
 
     @testset "toy_robertson rodas4" begin
@@ -445,7 +501,7 @@ end
                     ]
                 ), "step" => Dict("dt" => 60)
             )
-        ) == ("unsupported_map_operator", "/schedule/sequence/1")
+        ) == ("operator_undefined", "/schedule/sequence/1/map")
 
         # Rule 5 (D84): a frozen entry advances its operator, but does not count toward "twice".
         two = Dict("a" => Dict("select" => Dict("variables" => "Kinetics.y1")), "b" => Dict("select" => Dict("variables" => ["Kinetics.y2", "Kinetics.y3"])))
@@ -603,7 +659,8 @@ end
                 )
             )
         ) === nothing
-        # Observed step.limits come after the schedule's unsupported constructs.
+        # Observed step.limits are resolved after the schedule's unsupported
+        # constructs and before the operator rules (D132).
         @test try_plan(
             Dict(
                 "model" => cross, "schedule" => Dict(
@@ -613,7 +670,7 @@ end
                 ), "step" => Dict("limits" => ["Chem.ratio"])
             )
         ) ==
-            ("unsupported_map_operator", "/schedule/sequence/0")
+            ("operator_kind_mismatch", "/schedule/sequence/0/map")
         @test try_plan(Dict("model" => cross, "schedule" => leaf("default_pointwise"), "step" => Dict("limits" => [Dict("max" => 60), "Chem.k"]))) ==
             ("name_wrong_kind", "/step/limits/1")
         # Rule 9 for the adjoint's observation times (D83): output.saveat multiples from time zero.
@@ -706,7 +763,7 @@ end
         end
         cellseq = Dict("sequence" => Any[leaf("kinetics"; control = Dict("dt_scope" => "cell"))])
         pushfirst!(cellseq["sequence"], Dict("map" => "m"))
-        @test try_plan(Dict("operators" => kin, "schedule" => cellseq))[1] == "unsupported_map_operator"
+        @test try_plan(Dict("operators" => kin, "schedule" => cellseq))[1] == "operator_undefined"
         # A reshard other than "none" needs dt_scope shard (rule 19).
         @test try_plan(Dict("operators" => kin, "schedule" => leaf("kinetics"; partition = Dict("reshard" => Dict("every" => 2))))) ==
             ("reshard_without_shard_scope", "/schedule/partition/reshard")
@@ -832,7 +889,9 @@ end
             )
         )
         @test d.stiffness["default_pointwise"] == (:stiff, "solver_hint")
-        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "cell"
+        # D147: Robertson's states are scalars, so the leaf has no cells and
+        # its omitted dt_scope resolves to global.
+        @test d.schedule["alg"] == "Rosenbrock23" && d.schedule["id"] == "root" && d.schedule["control"]["dt_scope"] == "global"
         @test d.step == Dict("hit" => String[])
         @test EarthSciIntegrator.reference_steps(d.ctx, EarthSciIntegrator.build_snode(Dict("leaf" => "default_pointwise"), "root", "/schedule", false)) ==
             Dict("root" => 40.0)
@@ -902,6 +961,46 @@ end
         @test [x["variable"] for x in w] == ["M.g", "M.g2"]
         @test w[1]["code"] == "unshaped_argument"
         @test w[1]["message"] == "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
+    end
+
+    @testset "an inlined term of an array state, cell by cell (D144)" begin
+        # Inlining Col expands D(T) = dT into its summands; `k * T` reads the
+        # array T elementwise, so its term is a `faq` over `_r1` ranging over
+        # T's index set, written `{"from": "lev"}`, and its term document
+        # loads. Rust's cell_form writes the same range.
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "main"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict(
+                        "T" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 290.0),
+                        "src" => Dict("type" => "parameter", "shape" => ["lev"], "default" => 0.1),
+                        "k" => Dict("type" => "parameter", "default" => -1.0e-3),
+                        "dT" => Dict("type" => "unknown", "shape" => ["lev"]),
+                    ),
+                    "equations" => [
+                        Dict("lhs" => Dict("op" => "D", "args" => ["T"], "wrt" => "t"), "rhs" => "dT"),
+                        Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => ["src", Dict("op" => "*", "args" => ["k", "T"])])),
+                    ],
+                )
+            ),
+        )
+        tmp = mktempdir()
+        write(joinpath(tmp, "main.esm"), JSON.json(model))
+        write(
+            joinpath(tmp, "run.json"), JSON.json(
+                Dict("esm_integrator" => "0.1.0", "model" => "main.esm", "time" => Dict("start" => 0, "duration" => 1), "schedule" => "auto")
+            )
+        )
+        ctx = EarthSciIntegrator.plan_context(EarthSciIntegrator.read_inputs(joinpath(tmp, "run.json")), EarthSciIntegrator.DiffBackend())
+        terms = EarthSciIntegrator.build_terms(ctx.model; inline = ["Col"])
+        S(e) = EarthSciAST.serialize_expression(e)
+        cell = only(filter(t -> t.expr isa EarthSciAST.OpExpr && t.expr.op == "faq", terms))
+        @test S(cell.expr)["ranges"] == Dict("_r1" => Dict("from" => "lev"))
+        for t in terms
+            @test EarthSciIntegrator.load_wire(EarthSciIntegrator.rhs_document(ctx.model, "term", [t])) isa EarthSciAST.EsmFile
+        end
     end
 
     @testset "time (§7.2, D74)" begin
@@ -1050,4 +1149,49 @@ end
             ("root.1.every", "root.1.every", "/schedule/sequence/1/every"),
         ]
     end
+end
+
+# D144, §5.1.2 rule 2: an inline observed that a term keeps as a reference (one
+# summand, inside a product) counts as the names its definition reads, so
+# `Asm.rho · Asm.th_phys` with `Asm.th_phys = Rad.heat` is owned by `Rad`, not
+# by the inline assembly. The Rust counterpart is
+# rules.rs inline_reference_owned_through_its_definition.
+@testset "inline reference owned through its definition (D144)" begin
+    par(d) = Dict("type" => "parameter", "default" => d)
+    unk = Dict("type" => "unknown")
+    heat(c) = Dict(
+        "variables" => Dict("k" => par(1.0e-4), "T_in" => par(290.0), "heat" => unk),
+        "equations" => [Dict("lhs" => "heat", "rhs" => Dict("op" => "*", "args" => [-1, "k", Dict("op" => "-", "args" => ["T_in", c])]))]
+    )
+    vm(a, b) = Dict("type" => "variable_map", "from" => a, "to" => b, "transform" => "param_to_var")
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "inline_ref"),
+        "models" => Dict(
+            "Asm" => Dict(
+                "variables" => Dict(
+                    "T" => Dict("type" => "unknown", "default" => 290.0), "rho" => par(1.2),
+                    "rad_heat" => par(0.0), "pbl_heat" => par(0.0), "dT" => unk, "th_phys" => unk
+                ),
+                "equations" => [
+                    Dict("lhs" => Dict("op" => "D", "args" => ["T"], "wrt" => "t"), "rhs" => "dT"),
+                    Dict("lhs" => "th_phys", "rhs" => "rad_heat"),
+                    Dict("lhs" => "dT", "rhs" => Dict("op" => "+", "args" => [Dict("op" => "*", "args" => ["rho", "th_phys"]), "pbl_heat"])),
+                ]
+            ),
+            "Rad" => heat(250), "Pbl" => heat(280)
+        ),
+        "coupling" => [vm("Asm.T", "Rad.T_in"), vm("Asm.T", "Pbl.T_in"), vm("Rad.heat", "Asm.rad_heat"), vm("Pbl.heat", "Asm.pbl_heat")],
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+    )
+    rc = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "inline" => ["Asm"],
+        "operators" => Dict("radiation" => Dict("select" => Dict("components" => "Rad")), "pbl" => Dict("select" => Dict("components" => "Pbl"))),
+        "step" => Dict("dt" => 60),
+        "schedule" => Dict("leaf" => ["radiation", "pbl"], "alg" => "ForwardEuler", "dt" => "step")
+    )
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    write(joinpath(dir, "run.json"), JSON.json(rc))
+    d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
+    @test [t.owner for t in d.ctx.terms] == ["Rad", "Pbl"]
 end

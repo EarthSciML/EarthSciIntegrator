@@ -1,0 +1,611 @@
+{
+ "esm": "1.3.0",
+ "metadata": {
+  "name": "toy_column_staggered",
+  "description": "A banded column leaf whose states are not one shape (D153): th on x \u00d7 lev, w on x \u00d7 lev_nodes (the faces of lev), coupled at neighbouring levels and faces (column); q (x \u00d7 lev), Ts (x \u00d7 soil) and the scalar Tsk written only by a frozen operator, q read by the column operator."
+ },
+ "index_sets": {
+  "x": {
+   "kind": "interval",
+   "size": 3
+  },
+  "lev": {
+   "kind": "interval",
+   "size": 4
+  },
+  "lev_nodes": {
+   "kind": "interval",
+   "size": 5
+  },
+  "soil": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "models": {
+  "Col": {
+   "variables": {
+    "th": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "lev"
+     ],
+     "default": 1.0
+    },
+    "w": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "lev_nodes"
+     ],
+     "default": 0.0
+    },
+    "q": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "lev"
+     ],
+     "default": 0.02
+    },
+    "Ts": {
+     "type": "unknown",
+     "shape": [
+      "x",
+      "soil"
+     ],
+     "default": 1.0
+    },
+    "Tsk": {
+     "type": "unknown",
+     "default": 1.5
+    },
+    "a": {
+     "type": "parameter",
+     "default": 2.0
+    },
+    "b": {
+     "type": "parameter",
+     "default": 50.0
+    },
+    "c": {
+     "type": "parameter",
+     "default": 0.5
+    },
+    "e": {
+     "type": "parameter",
+     "default": 1.0
+    },
+    "r": {
+     "type": "parameter",
+     "default": 3.0
+    },
+    "s": {
+     "type": "parameter",
+     "default": 1.0
+    }
+   },
+   "equations": [
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "th"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "+",
+      "args": [
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i",
+         "k"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          3
+         ],
+         "k": [
+          1,
+          4
+         ]
+        },
+        "expr": {
+         "op": "*",
+         "args": [
+          -1,
+          "Col.a",
+          {
+           "op": "-",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "Col.w",
+              "i",
+              {
+               "op": "+",
+               "args": [
+                "k",
+                1
+               ]
+              }
+             ]
+            },
+            {
+             "op": "index",
+             "args": [
+              "Col.w",
+              "i",
+              "k"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i",
+         "k"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          3
+         ],
+         "k": [
+          1,
+          4
+         ]
+        },
+        "expr": {
+         "op": "*",
+         "args": [
+          "Col.e",
+          {
+           "op": "index",
+           "args": [
+            "Col.q",
+            "i",
+            "k"
+           ]
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "w"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "makearray",
+      "args": [],
+      "regions": [
+       [
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         4
+        ]
+       ],
+       [
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         1
+        ]
+       ],
+       [
+        [
+         1,
+         3
+        ],
+        [
+         5,
+         5
+        ]
+       ]
+      ],
+      "values": [
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i",
+         "k"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          3
+         ],
+         "k": [
+          2,
+          4
+         ]
+        },
+        "expr": {
+         "op": "-",
+         "args": [
+          {
+           "op": "*",
+           "args": [
+            -1,
+            "Col.b",
+            {
+             "op": "-",
+             "args": [
+              {
+               "op": "index",
+               "args": [
+                "Col.th",
+                "i",
+                "k"
+               ]
+              },
+              {
+               "op": "index",
+               "args": [
+                "Col.th",
+                "i",
+                {
+                 "op": "-",
+                 "args": [
+                  "k",
+                  1
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "op": "*",
+           "args": [
+            "Col.c",
+            {
+             "op": "index",
+             "args": [
+              "Col.w",
+              "i",
+              "k"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i",
+         "k"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          3
+         ],
+         "k": [
+          1,
+          1
+         ]
+        },
+        "expr": {
+         "op": "*",
+         "args": [
+          -1,
+          "Col.c",
+          {
+           "op": "index",
+           "args": [
+            "Col.w",
+            "i",
+            "k"
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "op": "faq",
+        "args": [],
+        "output_idx": [
+         "i",
+         "k"
+        ],
+        "ranges": {
+         "i": [
+          1,
+          3
+         ],
+         "k": [
+          5,
+          5
+         ]
+        },
+        "expr": {
+         "op": "*",
+         "args": [
+          -1,
+          "Col.c",
+          {
+           "op": "index",
+           "args": [
+            "Col.w",
+            "i",
+            "k"
+           ]
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "q"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        "Col.r",
+        {
+         "op": "-",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "Col.q",
+            "i",
+            "k"
+           ]
+          },
+          {
+           "op": "*",
+           "args": [
+            0.01,
+            {
+             "op": "index",
+             "args": [
+              "Col.th",
+              "i",
+              "k"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "Ts"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "j"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "j": [
+        1,
+        2
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        "Col.r",
+        {
+         "op": "-",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "Col.Ts",
+            "i",
+            "j"
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "Col.th",
+            "i",
+            1
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "Tsk"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "*",
+      "args": [
+       -1,
+       "Col.s",
+       {
+        "op": "-",
+        "args": [
+         "Col.Tsk",
+         2.0
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "lhs": {
+      "op": "ic",
+      "args": [
+       "th"
+      ]
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "+",
+       "args": [
+        1.0,
+        {
+         "op": "*",
+         "args": [
+          0.1,
+          "i"
+         ]
+        },
+        {
+         "op": "*",
+         "args": [
+          0.05,
+          {
+           "op": "*",
+           "args": [
+            "k",
+            "k"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "ic",
+      "args": [
+       "w"
+      ]
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        5
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        0.01,
+        {
+         "op": "+",
+         "args": [
+          "i",
+          "k"
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 1
+  }
+ }
+}

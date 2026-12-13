@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D151: the boundary layer frozen into an \"auto\" radiation leaf; pbl, run only frozen, has no Jacobian document, no band_model check and no band values, and its stiffness, which rule 4 would classify, is nonstiff from source frozen.",
+  "model": "model.esm",
+  "inline": [
+    "Asm",
+    "Conv"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    },
+    "microphysics": {
+      "select": {
+        "components": "Mp"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "radiation",
+        "alg": "auto",
+        "frozen": [
+          "pbl"
+        ]
+      },
+      {
+        "leaf": "microphysics",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

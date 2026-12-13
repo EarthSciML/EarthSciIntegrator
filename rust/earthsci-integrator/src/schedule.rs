@@ -1,28 +1,32 @@
 //! The schedule interpreter (spec/run-config.md §4–§5, spec/tape.md).
 //!
 //! Builds a schedule from a run config against a toy problem, then runs it
-//! macro step by macro step, recording the tape and a checkpoint at every
-//! macro-step boundary. The same interpreter replays a run from its tape
-//! (controller off), which the adjoint and the frozen-tape finite
-//! differences use.
+//! macro step by macro step, optionally recording the tape and checkpoints.
+//! The same interpreter replays a run from its tape (controller off) for
+//! the adjoint and the frozen-tape finite differences.
 
-use crate::algebraic::{run_solve, DaeSpec, Residual, SolveMethod, SolveSpec};
-use crate::config::{parse_duration, Control, LeafNode, Node, RunConfig};
+use crate::algebraic::{run_solve, DaeSpec, Recover, Residual, SolveMethod, SolveSpec};
+use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
+use crate::forcing::TrialHoldScope;
 use crate::leaf::{
     landing_tol, stop_rule, BindKind, DomainSpec, DtMode, LeafCall, LeafMethod, LeafSpec, StepData,
 };
-use crate::operator::{MapOperator, Structure};
-use crate::tape::{Checkpoint, LeafPersist, Retcode, Tape, TapeRecord};
+use crate::operator::{ColumnVariables, MapOperator, Operator, Structure};
+use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
+use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
 use earthsci_integrator_solvers::erk::ExplicitRk;
 use earthsci_integrator_solvers::implicit::Implicit;
-use earthsci_integrator_solvers::linalg::LinsolveKind;
+use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
+use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A node of the built schedule.
@@ -39,6 +43,7 @@ pub enum SNode {
     Sequence {
         id: String,
         children: Vec<SNode>,
+        increments: Option<SequenceIncrements>,
     },
     Strang {
         id: String,
@@ -49,11 +54,467 @@ pub enum SNode {
         child: Box<SNode>,
         n: usize,
     },
+    /// A `subcycle` under `limits` (spec/run-config.md §4.8, D132): the
+    /// limits are `Schedule::limits[limits]`.
+    AdaptiveSubcycle {
+        id: String,
+        child: Box<SNode>,
+        limits: usize,
+        /// The number of leading children of its sequence run at each
+        /// substep's start before the limits are evaluated (D182); 0 for
+        /// none.
+        after: usize,
+    },
+    /// A `subcycle` with `group` or `tolerance` (spec/run-config.md §4.8,
+    /// spec/methods.md §18, D196): each group runs its own substeps with
+    /// its own copy of the child, restricted to it, under the limits
+    /// `Schedule::limits[limits]` taken at the group, or by step doubling
+    /// against `tolerance`. Without `group` there is one group, the whole
+    /// model state, and `sets` is empty.
+    GroupedSubcycle {
+        id: String,
+        sets: Arc<[String]>,
+        groups: Vec<GroupRun>,
+        limits: Option<usize>,
+        /// As [`SNode::AdaptiveSubcycle`]'s.
+        after: usize,
+        /// Its `tolerance`, when it has one.
+        tolerance: Option<GroupTolerance>,
+    },
+    /// `every` (spec/run-config.md §4.9): the child fires on the
+    /// invocation that contains some `phase + k·period`, over the time since
+    /// the end of its previous firing.
+    Every {
+        id: String,
+        child: Box<SNode>,
+        period: f64,
+        phase: f64,
+    },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
         id: String,
         idx: usize,
     },
+    /// A `split_explicit` node (spec/run-config.md §4.11, D175): the spec
+    /// is `Schedule::splits[idx]`.
+    SplitExplicit {
+        id: String,
+        idx: usize,
+    },
+}
+
+/// One group of a [`SNode::GroupedSubcycle`] (spec/methods.md §18.1).
+#[derive(Debug, Clone)]
+pub struct GroupRun {
+    /// The child at the group: every leaf, solve and map restricted to the
+    /// group's elements.
+    pub child: SNode,
+    /// The group's 1-based indices on the group sets.
+    pub cells: Arc<[i32]>,
+    /// The error elements (spec/methods.md §18.3): the group's DOFs of the
+    /// states the child's leaves write, ascending, but those of the run's
+    /// pure outputs the plan names (D213), with their `abstol`.
+    pub err: Vec<usize>,
+    pub abstol: Vec<f64>,
+    /// The group's DOFs of the pure outputs left out of `err` (D213): not
+    /// in the norm, but a non-finite value there rejects the trial.
+    pub skipped: Vec<usize>,
+    /// The leaves of `child`, whose persistent state a discarded substep
+    /// restores.
+    pub leaves: Vec<usize>,
+    /// The DOFs the child at the group writes, ascending: its leaves',
+    /// solves' and maps' (D208). `None` when the child may write elsewhere
+    /// or touch anything but the state, its leaves' persistent state and
+    /// the tape (a map with parameter targets or without a group
+    /// restriction, an `every`, a `split_explicit`, a scoped leaf, a leaf
+    /// with an integrand): such a subcycle's groups run one after another.
+    pub writes: Option<Vec<usize>>,
+    /// The wall time of the group's last invocation on threads, in
+    /// nanoseconds (0 before the first): the threads take the costliest
+    /// groups first (D216). A schedule's run time only, never a result.
+    pub cost: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A grouped subcycle's `tolerance` (spec/methods.md §18.3, D196).
+#[derive(Debug, Clone)]
+pub struct GroupTolerance {
+    pub reltol: f64,
+    /// The observeds `tolerance.hold` names, which every trial holds at
+    /// their first values in it (D209).
+    pub hold: Arc<[String]>,
+    /// The order `k` of the step-doubling controller (D210), as
+    /// `Schedule::child_order` gives it.
+    pub order: u32,
+    /// Its located regimes (`tolerance.locate`, D212), when it has some.
+    pub locate: Option<GroupLocate>,
+    /// Which held inputs of each held operator `hold` names and which
+    /// located regime each is, found once for all its trials.
+    pub(crate) masks: Arc<crate::forcing::HoldMasks>,
+    /// `tolerance.reuse_jacobian` (D219): the child's Rosenbrock leaves
+    /// form their Jacobian once per start point of the trials.
+    pub reuse_jacobian: bool,
+}
+
+/// The Rosenbrock methods whose order holds with any Jacobian
+/// approximation (W-methods), which `tolerance.reuse_jacobian` allows
+/// (D219, spec/methods.md §18.3).
+const W_METHODS: [&str; 1] = ["ROS2"];
+
+/// The process's counts of located switches (spec/methods.md §18.6,
+/// D212): trials that crossed and were located, those of them at a
+/// sliding surface (taken held), and location iterates.
+static LOCATE_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// [`LOCATE_STATS`]: (located trials, sliding ones, location iterates).
+pub fn locate_stats() -> (u64, u64, u64) {
+    let l = |k: usize| LOCATE_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
+}
+
+/// A grouped subcycle's located regimes (spec/methods.md §18.6, D212): its
+/// switching document (spec/plan.md §6.10), whose first entries are the
+/// located observeds and the rest their switching functions.
+#[derive(Clone)]
+pub struct GroupLocate {
+    pub doc: Arc<dyn crate::algebraic::FrozenEval>,
+    /// The located observeds, in `tolerance.locate` order.
+    pub located: Arc<[String]>,
+    /// Per switching function, its located observed's position.
+    pub of: Vec<usize>,
+}
+
+impl std::fmt::Debug for GroupLocate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupLocate")
+            .field("located", &self.located)
+            .field("of", &self.of)
+            .finish()
+    }
+}
+
+/// The values of a switching document at one state (spec/methods.md
+/// §18.6), with the elements of each entry that belong to the running
+/// group.
+#[derive(Clone)]
+struct Regime {
+    values: Vec<Vec<f64>>,
+}
+
+impl GroupLocate {
+    /// The document at the model state `u`.
+    fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let values = self
+            .doc
+            .values(&uf, p, t)
+            .map_err(|m| Error::Run(format!("switching document: {m}")))?;
+        if values.len() != self.located.len() + self.of.len() {
+            return Err(Error::Run(format!(
+                "switching document: {} entries for {} regimes and {} switching functions",
+                values.len(),
+                self.located.len(),
+                self.of.len()
+            )));
+        }
+        Ok(Regime { values })
+    }
+
+    /// Each entry's elements at the running group's cells (spec/methods.md
+    /// §18.5): `None` for all of them.
+    fn masks(&self) -> Vec<Option<Vec<bool>>> {
+        (0..self.located.len() + self.of.len())
+            .map(|m| self.doc.convergence_elements(m))
+            .collect()
+    }
+
+    /// The located observeds whose values differ between `a` and `b` at the
+    /// group's elements, bit for bit.
+    fn changed(&self, masks: &[Option<Vec<bool>>], a: &Regime, b: &Regime) -> Vec<bool> {
+        (0..self.located.len())
+            .map(|k| {
+                a.values[k]
+                    .iter()
+                    .zip(&b.values[k])
+                    .enumerate()
+                    .any(|(e, (x, y))| {
+                        masks[k].as_ref().is_none_or(|m| m[e]) && x.to_bits() != y.to_bits()
+                    })
+            })
+            .collect()
+    }
+
+    /// `masks` without the group elements of the located observeds that
+    /// differ between `a` and `b` and that the event before changed, from
+    /// `pre` to `post` (spec/methods.md §18.6, repeated switches): the
+    /// trial right after an event crosses those again, back or once more,
+    /// and they are taken held. A switching function's elements go with
+    /// its observed's when they have its length.
+    fn without_repeats(
+        &self,
+        masks: &[Option<Vec<bool>>],
+        (pre, post): (&Regime, &Regime),
+        a: &Regime,
+        b: &Regime,
+    ) -> Vec<Option<Vec<bool>>> {
+        let l = self.located.len();
+        let mut out = masks.to_vec();
+        let mut drop = |m: usize, e: usize, len: usize| {
+            out[m].get_or_insert_with(|| vec![true; len])[e] = false;
+        };
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..l {
+            let len = a.values[k].len();
+            for e in 0..len {
+                let bits = |r: &Regime| r.values[k][e].to_bits();
+                if masks[k].as_ref().is_some_and(|m| !m[e])
+                    || bits(a) == bits(b)
+                    || bits(pre) == bits(post)
+                {
+                    continue;
+                }
+                drop(k, e, len);
+                for (j, &o) in self.of.iter().enumerate() {
+                    if o == k && a.values[l + j].len() == len {
+                        drop(l + j, e, len);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
+    /// `(entry, element, sign)` of each switching function element of a
+    /// changed regime at the group with `g_a ≠ 0` and `σ g_b < 0`.
+    fn monitors(
+        &self,
+        masks: &[Option<Vec<bool>>],
+        changed: &[bool],
+        a: &Regime,
+        b: &Regime,
+    ) -> Vec<(usize, usize, f64)> {
+        let l = self.located.len();
+        let mut out = Vec::new();
+        for (j, &k) in self.of.iter().enumerate() {
+            if !changed[k] {
+                continue;
+            }
+            let m = l + j;
+            for (e, (&ga, &gb)) in a.values[m].iter().zip(&b.values[m]).enumerate() {
+                if masks[m].as_ref().is_some_and(|mk| !mk[e]) {
+                    continue;
+                }
+                if ga != 0.0 && !ga.is_nan() {
+                    let s = ga.signum();
+                    if s * gb < 0.0 {
+                        out.push((m, e, s));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The location tolerance of a trial from `a` to `b` (spec/methods.md
+/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
+/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
+/// but no finer than `4 eps(T)`, the resolution of the times there. A
+/// trial short next to its time is so located to a fraction of itself, not
+/// to a fixed multiple of the time's resolution.
+pub fn location_tol(a: f64, b: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (100.0 * e).min(1e-8 * (b - a)).max(4.0 * e)
+}
+
+/// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
+/// without monitors, NaN where one is NaN.
+fn located_phi(mon: &[(usize, usize, f64)], r: &Regime) -> f64 {
+    let mut out = f64::INFINITY;
+    for &(m, e, s) in mon {
+        let v = s * r.values[m][e];
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        out = out.min(v);
+    }
+    out
+}
+
+/// `φ` of a run of two halves (spec/methods.md §18.6, D215): the smaller
+/// of `φ` at its midpoint `rm` and at its end `r`, NaN where either is.
+fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
+    let (pm, pe) = (located_phi(mon, rm), located_phi(mon, r));
+    if pm.is_nan() || pe.is_nan() {
+        f64::NAN
+    } else {
+        pm.min(pe)
+    }
+}
+
+/// Elementwise `a || b`.
+fn either(mut a: Vec<bool>, b: &[bool]) -> Vec<bool> {
+    for (x, &y) in a.iter_mut().zip(b) {
+        *x |= y;
+    }
+    a
+}
+
+/// The state elements a sequence snapshots and the parameter slots that read them.
+#[derive(Debug, Clone)]
+pub struct SequenceIncrements {
+    capture: Vec<Vec<usize>>,
+    read: Vec<Vec<(usize, usize, usize)>>,
+}
+
+impl SequenceIncrements {
+    fn build<T: Scalar>(
+        nodes: &[Node],
+        children: &[SNode],
+        schedule: &Schedule<T>,
+        problem: &ToyProblem<T>,
+    ) -> Result<Option<Self>, Error> {
+        if nodes.iter().all(|n| n.uses_increment().is_none()) {
+            return Ok(None);
+        }
+        let mut capture = vec![Vec::new(); children.len()];
+        let mut capture_index = vec![HashMap::new(); children.len()];
+        let pindex: HashMap<_, _> = problem
+            .param_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut read = vec![Vec::new(); children.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(bindings) = node.uses_increment() else {
+                continue;
+            };
+            let invalid = |detail: String| {
+                Error::Config(format!(
+                    "node {}: uses_increment {detail}",
+                    children[i].id()
+                ))
+            };
+            if bindings.is_empty() {
+                return Err(invalid("needs at least one binding".into()));
+            }
+            let bound = match &children[i] {
+                SNode::Leaf { idx, .. } => &schedule.leaves[*idx].binds[..],
+                SNode::Map { idx, .. } => &schedule.maps[*idx].binds[..],
+                _ => &[],
+            };
+            let recover: &[Recover] = match &children[i] {
+                SNode::Solve { idx, .. } => &schedule.solves[*idx].method.recover,
+                SNode::Leaf { idx, .. } => schedule.leaves[*idx]
+                    .dae
+                    .as_ref()
+                    .map_or(&[], |d| d.init.recover.as_slice()),
+                _ => &[],
+            };
+            let mut used = BTreeSet::new();
+            for binding in bindings {
+                let source = children[..i]
+                    .iter()
+                    .position(|c| c.id() == binding.from)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "source {} must be an earlier child of the sequence",
+                            binding.from
+                        ))
+                    })?;
+                if binding.states.is_empty() {
+                    return Err(invalid("needs at least one state".into()));
+                }
+                for (parameter, state) in &binding.states {
+                    if recover.iter().any(|action| {
+                        matches!(action, Recover::ScaleParam { param, .. } if param == parameter)
+                    }) {
+                        return Err(invalid(format!(
+                            "cannot bind {parameter}, which recover scales"
+                        )));
+                    }
+                    let dofs: Vec<_> = problem
+                        .variables
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, name)| (name == state).then_some(j))
+                        .collect();
+                    let slot = |name: &str| pindex.get(name).copied();
+                    let mut params = slot(parameter).into_iter().collect::<Vec<_>>();
+                    if params.is_empty() {
+                        params = (0..dofs.len())
+                            .map(|j| slot(&increment_element(parameter, j)))
+                            .collect::<Option<_>>()
+                            .unwrap_or_default();
+                        if slot(&increment_element(parameter, dofs.len())).is_some() {
+                            params.clear();
+                        }
+                    }
+                    if dofs.is_empty()
+                        || params.len() != dofs.len()
+                        || !used.insert(parameter)
+                        || params.iter().any(|j| bound.iter().any(|(k, _)| j == k))
+                    {
+                        return Err(invalid(format!(
+                            "{parameter} must be an unbound parameter with the shape of {state}"
+                        )));
+                    }
+                    for (dof, param) in dofs.into_iter().zip(params) {
+                        let slots = &mut capture[source];
+                        let slot = *capture_index[source].entry(dof).or_insert_with(|| {
+                            slots.push(dof);
+                            slots.len() - 1
+                        });
+                        read[i].push((param, source, slot));
+                    }
+                }
+            }
+        }
+        Ok(Some(Self { capture, read }))
+    }
+}
+
+/// Every `every` node's `(period, phase)`, in tree order.
+fn every_nodes(n: &SNode) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    match n {
+        SNode::Every {
+            child,
+            period,
+            phase,
+            ..
+        } => {
+            out.push((*period, *phase));
+            out.extend(every_nodes(child));
+        }
+        SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+            for c in children {
+                out.extend(every_nodes(c));
+            }
+        }
+        SNode::Subcycle { child, .. } | SNode::AdaptiveSubcycle { child, .. } => {
+            out.extend(every_nodes(child))
+        }
+        // A grouped subcycle's child holds no `every` (rule 23).
+        SNode::GroupedSubcycle { .. } => {}
+        _ => {}
+    }
+    out
+}
+
+/// The first firing time `phase + k·period` (`k ≥ 0`, each the binary64
+/// product then sum) at or after `t`.
+pub fn next_firing(period: f64, phase: f64, t: f64) -> f64 {
+    let mut k = (((t - phase) / period).floor() as i64 - 1).max(0);
+    while phase + k as f64 * period < t {
+        k += 1;
+    }
+    phase + k as f64 * period
 }
 
 /// A built map node. Toy map operators take their `Δ` from the node's
@@ -62,6 +523,295 @@ pub struct MapSpec<T: Scalar> {
     pub id: String,
     pub op: Arc<dyn MapOperator<T>>,
     pub bind: BindKind,
+    /// The node's `bind_dt` (a plan's map, D132): parameter index and kind,
+    /// set in the parameters the map reads.
+    pub binds: Vec<(usize, BindKind)>,
+    /// At a subcycle's group (D196): the group's DOFs, the only ones the
+    /// map assigns; `None` assigns every target.
+    pub only: Option<Vec<usize>>,
+    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
+    /// application changes.
+    pub writes: Vec<usize>,
+    /// The map's output buffer, kept across applications.
+    pub out: std::sync::Mutex<Vec<T>>,
+}
+
+/// One entry of a `limits` list (spec/run-config.md §5, D132): an observed's
+/// limit document, or a fixed maximum in seconds.
+#[derive(Clone)]
+pub enum LimitEntry {
+    Observed(String, Arc<dyn crate::algebraic::FrozenEval>),
+    Max(f64),
+}
+
+/// A `limits` list and `step.resolution`.
+#[derive(Clone)]
+pub struct LimitSpec {
+    pub entries: Vec<LimitEntry>,
+    pub resolution: Option<f64>,
+    /// For `step.limits`, the number of leading children of the root
+    /// sequence run before the limits are evaluated (`step.after`, D138);
+    /// 0 for none.
+    pub after: usize,
+    /// A subcycle's own `resolution` (D142): set when it gives one, so
+    /// `step.resolution` does not replace it.
+    pub own_resolution: bool,
+}
+
+impl LimitSpec {
+    /// The limits of a resolved `limits` list, the observed ones from the
+    /// problem's limit documents.
+    pub fn parse<T: Scalar>(
+        v: &serde_json::Value,
+        pb: &ToyProblem<T>,
+        what: &str,
+    ) -> Result<Self, Error> {
+        let mut entries = Vec::new();
+        for l in v.as_array().into_iter().flatten() {
+            // An expression limit (D182) has the limit document of its name.
+            let named = l
+                .as_str()
+                .or_else(|| l.get("name").and_then(|n| n.as_str()));
+            match (named, l.get("max")) {
+                (Some(name), _) => {
+                    let f = pb.limits.get(name).ok_or_else(|| {
+                        Error::Config(format!(
+                            "{what}: step limit {name} has no limit document; observed limits come from a plan (spec/plan.md §6.8)"
+                        ))
+                    })?;
+                    entries.push(LimitEntry::Observed(name.to_string(), f.clone()));
+                }
+                (None, Some(m)) => entries.push(LimitEntry::Max(parse_duration(m)?)),
+                _ => return Err(Error::Config(format!("{what}: limits entry {l}"))),
+            }
+        }
+        if entries.is_empty() {
+            return Err(Error::Config(format!("{what}: an empty limits list")));
+        }
+        Ok(LimitSpec {
+            entries,
+            resolution: None,
+            after: 0,
+            own_resolution: false,
+        })
+    }
+
+    /// The smallest limit at `(u, p, t)` for group `g` (entries in written
+    /// order, `<`), floored at the resolution, and its reason (the
+    /// observed's name, or `max`). A NaN limit is `DtNaN`, a non-positive
+    /// one `DtLessThanMin`.
+    pub fn limit_at<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(f64, String), Error> {
+        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let (mut best, mut src) = (f64::INFINITY, String::new());
+        for e in &self.entries {
+            let (v, s) = match e {
+                LimitEntry::Observed(name, f) => {
+                    let v = f
+                        .values(&uf, p, t)
+                        .map_err(|m| Error::Run(format!("step limit {name}: {m}")))?;
+                    let vals = v.first().map(Vec::as_slice).unwrap_or_default();
+                    let v = match vals {
+                        [one] => Some(*one),
+                        _ => vals.get(g).copied(),
+                    }
+                    .ok_or_else(|| {
+                        Error::Run(format!(
+                            "step limit {name}: its document gives {} values, none for group {}",
+                            vals.len(),
+                            g + 1
+                        ))
+                    })?;
+                    (v, name.clone())
+                }
+                LimitEntry::Max(d) => (*d, "max".to_string()),
+            };
+            if v.is_nan() {
+                return Err(Error::Run(format!(
+                    "DtNaN: step limit {s} is NaN at t = {t}"
+                )));
+            }
+            if v <= 0.0 {
+                return Err(Error::Run(format!(
+                    "DtLessThanMin: step limit {s} is {v} at t = {t}"
+                )));
+            }
+            if v < best {
+                best = v;
+                src = s;
+            }
+        }
+        if let Some(r) = self.resolution {
+            best = r.max(r * (best / r).floor());
+        }
+        Ok((best, src))
+    }
+
+    /// spec/run-config.md §5, "The step under limits, exactly": the
+    /// smallest limit at `(u, p, t)` (entries in written order, `<`),
+    /// floored at the resolution, against `tau − t`; its reason (the
+    /// observed's name, or `max`), or `tail` when `tau` is closer; then the
+    /// stop rule of spec/methods.md §10. Returns `(h, reason, isstop)`. A
+    /// NaN limit is `DtNaN`; a non-positive one, or a step that is not a
+    /// stop and does not advance `t` (`t + h == t`), is `DtLessThanMin`.
+    pub fn step<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+    ) -> Result<(f64, String, bool), Error> {
+        self.step_at(u, p, t, tau, tail, 0)
+    }
+
+    /// [`LimitSpec::step`] with each limit's value at group `g` of a
+    /// subcycle with `group` (spec/run-config.md §3.4, D196): a limit
+    /// document with one value has it at every group, one with a value per
+    /// group its `g`-th.
+    pub fn step_at<T: Scalar>(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        tau: f64,
+        tail: &str,
+        g: usize,
+    ) -> Result<(f64, String, bool), Error> {
+        let (best, src) = self.limit_at(u, p, t, g)?;
+        let (h, reason) = if best <= tau - t {
+            (best, src)
+        } else {
+            (tau - t, tail.to_string())
+        };
+        let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
+        // A step too small to move the clock at `t` would never advance it.
+        if !isstop && t + h == t {
+            return Err(Error::Run(format!(
+                "DtLessThanMin: step limit {reason} gives h = {h}, which does not advance t = {t}"
+            )));
+        }
+        Ok((h, reason, isstop))
+    }
+}
+
+/// The groups of the sets `sets` (spec/methods.md §18.1, D196), in
+/// column-major order of the sets (the first fastest): each group's
+/// 1-based indices on the sets, and its DOFs, the elements of the
+/// variables `dims` names whose indices at `dims`' positions are the
+/// group's.
+#[allow(clippy::type_complexity)]
+fn group_members<T: Scalar>(
+    pb: &ToyProblem<T>,
+    sets: &[String],
+    dims: &BTreeMap<String, Vec<usize>>,
+) -> Result<(Vec<Vec<i32>>, Vec<BTreeSet<usize>>), String> {
+    let mut sizes: Option<Vec<usize>> = None;
+    let mut vars = Vec::new();
+    for (v, pos) in dims {
+        let (start, ext) = pb
+            .extents
+            .get(v)
+            .ok_or_else(|| format!("{v} is not a state of the plan's layout"))?;
+        if pos.len() != sets.len() || pos.iter().any(|&q| q == 0 || q > ext.len()) {
+            return Err(format!("group_dims of {v} {pos:?} do not fit its shape"));
+        }
+        let s: Vec<usize> = pos.iter().map(|&q| ext[q - 1]).collect();
+        match &sizes {
+            None => sizes = Some(s),
+            Some(z) if *z == s => {}
+            Some(z) => {
+                return Err(format!(
+                    "{v} has the extents {s:?} along the group sets, another variable {z:?}"
+                ))
+            }
+        }
+        vars.push((*start, ext.clone(), pos.clone()));
+    }
+    let sizes = sizes.ok_or("its child writes no variable")?;
+    let ngroups: usize = sizes.iter().product();
+    let mut cells = Vec::with_capacity(ngroups);
+    let mut members = vec![BTreeSet::new(); ngroups];
+    for g in 0..ngroups {
+        let mut rem = g;
+        cells.push(
+            sizes
+                .iter()
+                .map(|&n| {
+                    let i = rem % n;
+                    rem /= n;
+                    (i + 1) as i32
+                })
+                .collect(),
+        );
+    }
+    for (start, ext, pos) in &vars {
+        let len: usize = ext.iter().product();
+        for f in 0..len {
+            let (mut rem, mut idx) = (f, vec![0; ext.len()]);
+            for (d, &n) in ext.iter().enumerate() {
+                idx[d] = rem % n;
+                rem /= n;
+            }
+            let (mut g, mut stride) = (0, 1);
+            for (&q, &n) in pos.iter().zip(&sizes) {
+                g += idx[q - 1] * stride;
+                stride *= n;
+            }
+            members[g].insert(start + f);
+        }
+    }
+    Ok((cells, members))
+}
+
+/// `step.after` (spec/run-config.md §5, D138) and a subcycle's `after`
+/// (§4.8, D182): the position (1-based) of child `id` of `seq`, the root or
+/// the subcycle's child, which must be a `sequence`, every child up to it a
+/// `solve` node or a `map` node that binds no step size (D196: a state edit
+/// at the step's start, which reads no Δ, as the step is not yet known).
+/// `what` names the key in messages.
+fn after_count<T: Scalar>(
+    seq: &SNode,
+    id: &str,
+    what: &str,
+    maps: &[MapSpec<T>],
+) -> Result<usize, Error> {
+    let SNode::Sequence { children, .. } = seq else {
+        return Err(Error::Config(format!("{what}: {id} needs a sequence")));
+    };
+    let j = children
+        .iter()
+        .position(|c| c.id() == id)
+        .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
+    for c in &children[..=j] {
+        let leading = match c {
+            SNode::Solve { .. } => true,
+            SNode::Map { idx, .. } => maps[*idx].binds.is_empty(),
+            _ => false,
+        };
+        if !leading {
+            return Err(Error::Config(format!(
+                "{what}: child {} of the sequence, at or before {id}, is not a solve node or a map node without bind_dt",
+                c.id()
+            )));
+        }
+    }
+    Ok(j + 1)
+}
+
+/// The leading nodes' records (`after`, D138, D182, D196), solves' and
+/// maps', get the length of the step they belong to, once it is known.
+fn stamp_lead(records: &mut [TapeRecord], dt: f64) {
+    for r in records {
+        if let TapeRecord::Solve { dt: d, .. } | TapeRecord::Map { dt: d, .. } = r {
+            *d = dt;
+        }
+    }
 }
 
 /// A built schedule: the node tree plus its leaves and maps.
@@ -70,6 +820,18 @@ pub struct Schedule<T: Scalar> {
     pub leaves: Vec<LeafSpec<T>>,
     pub maps: Vec<MapSpec<T>>,
     pub solves: Vec<SolveSpec<T>>,
+    /// The adaptive subcycles' limits (D132).
+    pub limits: Vec<LimitSpec>,
+    /// The `split_explicit` nodes (D175).
+    pub splits: Vec<crate::split::SplitSpec<T>>,
+    /// First-stage-only held inputs in `splits` order (D197).
+    split_hold_first: Vec<Vec<String>>,
+    /// The threads a grouped subcycle's groups run on (D208): a run-time
+    /// option, which changes no result. Default 1.
+    group_threads: std::sync::atomic::AtomicUsize,
+    /// While building a grouped subcycle's child at a group (D196): the
+    /// group's DOFs, to which its leaves, solves and maps are restricted.
+    restrict: Option<Arc<BTreeSet<usize>>>,
 }
 
 /// What the adjoint will need, so the build can refuse missing calls.
@@ -80,8 +842,39 @@ pub struct Needs {
 }
 
 impl<T: Scalar> Schedule<T> {
+    /// The `hold_first` entries of split node `idx` (D197).
+    pub fn split_hold_first(&self, idx: usize) -> &[String] {
+        self.split_hold_first
+            .get(idx)
+            .map_or(&[][..], Vec::as_slice)
+    }
+
     /// Builds the schedule of `node` against problem `pb`.
     pub fn build(node: &Node, pb: &ToyProblem<T>, needs: Needs) -> Result<Self, Error> {
+        Self::build_with_hold_first(node, pb, needs, BTreeMap::new())
+    }
+
+    /// Parses and builds a JSON schedule against `pb`, including `hold_first`.
+    pub fn from_value(
+        value: &serde_json::Value,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+    ) -> Result<Self, Error> {
+        if value.as_str() == Some("auto") {
+            return Err(Error::Unimplemented(
+                "schedule \"auto\" needs the planner (M2)".into(),
+            ));
+        }
+        let parsed = Node::parse_schedule(value)?;
+        Self::build_with_hold_first(&parsed.root, pb, needs, parsed.hold_first)
+    }
+
+    fn build_with_hold_first(
+        node: &Node,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+        hold_first: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, Error> {
         let mut s = Schedule {
             root: SNode::Map {
                 id: String::new(),
@@ -90,8 +883,22 @@ impl<T: Scalar> Schedule<T> {
             leaves: Vec::new(),
             maps: Vec::new(),
             solves: Vec::new(),
+            limits: Vec::new(),
+            splits: Vec::new(),
+            split_hold_first: Vec::new(),
+            group_threads: std::sync::atomic::AtomicUsize::new(1),
+            restrict: None,
         };
-        let root = s.build_node(node, "root", pb, needs)?;
+        if needs.adjoint {
+            let mut inputs = BTreeSet::new();
+            node.increment_parameters(&mut inputs);
+            if !inputs.is_empty() {
+                return Err(Error::Unimplemented(
+                    "the adjoint through uses_increment is not implemented".into(),
+                ));
+            }
+        }
+        let root = s.build_node(node, "root", pb, needs, false, &hold_first)?;
         s.root = root;
         let mut ids = std::collections::HashSet::new();
         check_ids(&s.root, &mut ids)?;
@@ -104,19 +911,44 @@ impl<T: Scalar> Schedule<T> {
         path: &str,
         pb: &ToyProblem<T>,
         needs: Needs,
+        in_sequence: bool,
+        hold_first: &BTreeMap<String, Vec<String>>,
     ) -> Result<SNode, Error> {
+        if node.uses_increment().is_some() {
+            if self.restrict.is_some() {
+                return Err(Error::Config(format!(
+                    "{path}: uses_increment inside a grouped subcycle (subcycle_group_invalid)"
+                )));
+            }
+            if !in_sequence {
+                return Err(Error::Config(format!(
+                    "{path}: uses_increment needs an earlier sibling in a sequence"
+                )));
+            }
+        }
         let id_or = |id: &Option<String>| id.clone().unwrap_or_else(|| path.to_string());
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
-                let spec = build_leaf(l, &id, pb, needs)?;
+                let spec = build_leaf_at(l, &id, pb, needs, self.restrict.as_deref())?;
                 self.leaves.push(spec);
                 SNode::Leaf {
                     id,
                     idx: self.leaves.len() - 1,
                 }
             }
-            Node::Solve { id, spec } => {
+            Node::SplitExplicit(se) => {
+                let id = id_or(&se.id);
+                let names = hold_first.get(path).cloned().unwrap_or_default();
+                let spec = build_split(se, &id, pb, needs, &names)?;
+                self.splits.push(spec);
+                self.split_hold_first.push(names);
+                SNode::SplitExplicit {
+                    id,
+                    idx: self.splits.len() - 1,
+                }
+            }
+            Node::Solve { id, spec, .. } => {
                 let id = id_or(id);
                 let name = spec["solve"].as_str().unwrap_or_default();
                 let op = pb.operator(name).ok_or_else(|| {
@@ -136,30 +968,116 @@ impl<T: Scalar> Schedule<T> {
                         "solve node {id}: warm_start {warm:?}"
                     )));
                 }
+                // At a group (D196): the group's elements of its unknowns.
+                let info = match &self.restrict {
+                    Some(r) => crate::algebraic::restrict_info(&info, r)
+                        .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?,
+                    None => info,
+                };
                 let initial = info.dofs.iter().map(|&d| pb.u0[d]).collect();
+                let method = SolveMethod::from_json(&spec["method"], &id)?;
+                let mut info = info;
+                // A relax node evaluates its documents at the cells of the
+                // blocks still taking passes (spec/methods.md §15.9, D190):
+                // the cells of its `group` sets, else of its operator's
+                // block structure.
+                if let (Some(r), Some(crate::algebraic::Frozen(f))) =
+                    (method.relax.as_ref(), info.frozen.as_ref())
+                {
+                    let sets = if r.group.is_empty() {
+                        match op.cell_axes() {
+                            Some(Some(axes)) => axes,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        r.group.clone()
+                    };
+                    if !sets.is_empty() {
+                        info.relax_cells = f
+                            .relax_cells(op.as_any(), &info.dofs, &info.names, &info.elems(), &sets)
+                            .map_err(|e| Error::Config(format!("solve node {id}: {e}")))?
+                            .map(crate::algebraic::RelaxCellsRef);
+                    }
+                }
+                // D221: the DOFs of each `last_pass` target, at a group only
+                // the group's.
+                let mut last_pass = Vec::new();
+                for t in method.relax.iter().flat_map(|r| r.last_pass.keys()) {
+                    let (first, ext) = pb.extents.get(t).ok_or_else(|| {
+                        Error::Config(format!(
+                            "solve node {id}: the relax last_pass target {t} is not a state of the problem"
+                        ))
+                    })?;
+                    let n: usize = ext.iter().product();
+                    last_pass.push((
+                        n,
+                        (0..n)
+                            .map(|e| (e, first + e))
+                            .filter(|(_, j)| self.restrict.as_ref().is_none_or(|r| r.contains(j)))
+                            .collect(),
+                    ));
+                }
+                let ops = vec![op];
+                // D217: a pointwise solve outside a subcycle's group may be
+                // evaluated on threads, a part of its cells each.
+                let team = self
+                    .restrict
+                    .is_none()
+                    .then(|| crate::algebraic::SolveTeam::of(&ops, &info.dofs))
+                    .flatten();
                 self.solves.push(SolveSpec {
                     id: id.clone(),
-                    ops: vec![op],
+                    ops,
                     initial,
                     pnames: pb.param_names.clone(),
                     info,
-                    method: SolveMethod::from_json(&spec["method"], &id)?,
+                    method,
                     warm_initial: warm == "initial",
+                    last_pass,
+                    team,
                 });
                 SNode::Solve {
                     id,
                     idx: self.solves.len() - 1,
                 }
             }
-            Node::Map { id, op } => {
+            Node::Map {
+                id, op, bind_dt, ..
+            } => {
                 let id = id_or(id);
                 let m = pb.map(op).ok_or_else(|| {
                     Error::Config(format!("map node {id}: no map operator named {op:?}"))
                 })?;
+                let mut binds = Vec::new();
+                for (name, kind) in bind_dt.iter().flatten() {
+                    let i = pb
+                        .param_names
+                        .iter()
+                        .position(|p| p == name)
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "map node {id}: bind_dt names unknown parameter {name:?}"
+                            ))
+                        })?;
+                    let k = match kind.as_str() {
+                        "leaf" | "node" => BindKind::Node,
+                        "macro" => BindKind::Macro,
+                        o => {
+                            return Err(Error::Config(format!(
+                                "map node {id}: bind_dt value {o:?}"
+                            )))
+                        }
+                    };
+                    binds.push((i, k));
+                }
                 self.maps.push(MapSpec {
                     id: id.clone(),
+                    writes: m.writes(),
                     op: m,
                     bind: BindKind::Node,
+                    binds,
+                    only: self.restrict.as_ref().map(|r| r.iter().copied().collect()),
+                    out: Default::default(),
                 });
                 SNode::Map {
                     id,
@@ -171,15 +1089,51 @@ impl<T: Scalar> Schedule<T> {
                 // root, `<path>.0`, `<path>.1`, …, whatever ids their
                 // ancestors have (spec/plan.md §3).
                 let id = id_or(id);
+                let sequence = matches!(node, Node::Sequence { .. });
                 let kids = children
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| self.build_node(c, &format!("{path}.{i}"), pb, needs))
+                    .map(|(i, c)| {
+                        self.build_node(c, &format!("{path}.{i}"), pb, needs, sequence, hold_first)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
-                if matches!(node, Node::Sequence { .. }) {
-                    SNode::Sequence { id, children: kids }
+                if sequence {
+                    let increments = SequenceIncrements::build(children, &kids, self, pb)?;
+                    SNode::Sequence {
+                        id,
+                        children: kids,
+                        increments,
+                    }
                 } else {
                     SNode::Strang { id, children: kids }
+                }
+            }
+            Node::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                let id = id_or(id);
+                let period = parse_duration(period)?;
+                let phase = match phase {
+                    None => 0.0,
+                    Some(v) if v.as_f64() == Some(0.0) => 0.0,
+                    Some(v) => parse_duration(v)?,
+                };
+                let child = Box::new(self.build_node(
+                    child,
+                    &format!("{path}.every"),
+                    pb,
+                    needs,
+                    false,
+                    hold_first,
+                )?);
+                SNode::Every {
+                    id,
+                    child,
+                    period,
+                    phase,
                 }
             }
             Node::Subcycle {
@@ -187,11 +1141,63 @@ impl<T: Scalar> Schedule<T> {
                 child,
                 n,
                 limits,
+                resolution,
+                after,
+                group,
+                tolerance,
             } => {
-                if limits.is_some() {
-                    return Err(Error::Unimplemented(
-                        "subcycle with limits needs limit operators (M2); use n".into(),
-                    ));
+                if group.is_some() || tolerance.is_some() {
+                    let id = id_or(id);
+                    return self.build_grouped(
+                        &id,
+                        child,
+                        path,
+                        limits.as_ref(),
+                        resolution.as_ref(),
+                        after.as_deref(),
+                        group.as_ref(),
+                        tolerance.as_ref(),
+                        pb,
+                        needs,
+                        hold_first,
+                    );
+                }
+                if let Some(l) = limits {
+                    // spec/run-config.md §4.8 (D132): adaptive substeps.
+                    let id = id_or(id);
+                    let mut spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                    // Its own resolution, or none (D142).
+                    if let Some(r) = resolution {
+                        spec.own_resolution = true;
+                        spec.resolution = if r.as_str() == Some("none") {
+                            None
+                        } else {
+                            Some(parse_duration(r)?)
+                        };
+                    }
+                    let limits = self.limits.len();
+                    self.limits.push(spec);
+                    let child = Box::new(self.build_node(
+                        child,
+                        &format!("{path}.subcycle"),
+                        pb,
+                        needs,
+                        false,
+                        hold_first,
+                    )?);
+                    // D182: its leading solves, as step.after's (D138).
+                    let after = match after {
+                        Some(a) => {
+                            after_count(&child, a, &format!("subcycle {id}: after"), &self.maps)?
+                        }
+                        None => 0,
+                    };
+                    return Ok(SNode::AdaptiveSubcycle {
+                        id,
+                        child,
+                        limits,
+                        after,
+                    });
                 }
                 let n = n.ok_or_else(|| Error::Config("subcycle needs n".into()))?;
                 if n < 1 {
@@ -202,11 +1208,345 @@ impl<T: Scalar> Schedule<T> {
                 }
                 // The child's path is `<path>.subcycle` (spec/plan.md §3).
                 let id = id_or(id);
-                let child =
-                    Box::new(self.build_node(child, &format!("{path}.subcycle"), pb, needs)?);
+                let child = Box::new(self.build_node(
+                    child,
+                    &format!("{path}.subcycle"),
+                    pb,
+                    needs,
+                    false,
+                    hold_first,
+                )?);
                 SNode::Subcycle { id, child, n }
             }
         })
+    }
+
+    /// A subcycle with `group` or `tolerance` (D196): its limits, then its
+    /// child built once per group with the leaves, solves and maps
+    /// restricted to the group (spec/methods.md §18.1), and each group's
+    /// error elements.
+    #[allow(clippy::too_many_arguments)]
+    fn build_grouped(
+        &mut self,
+        id: &str,
+        child: &Node,
+        path: &str,
+        limits: Option<&serde_json::Value>,
+        resolution: Option<&serde_json::Value>,
+        after: Option<&str>,
+        group: Option<&crate::config::SubcycleGroup>,
+        tolerance: Option<&serde_json::Value>,
+        pb: &ToyProblem<T>,
+        needs: Needs,
+        hold_first: &BTreeMap<String, Vec<String>>,
+    ) -> Result<SNode, Error> {
+        if needs.adjoint {
+            return Err(Error::Unimplemented(format!(
+                "subcycle {id}: the adjoint through a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint)"
+            )));
+        }
+        let limits = match limits {
+            Some(l) => {
+                let mut spec = LimitSpec::parse(l, pb, &format!("subcycle {id}"))?;
+                if let Some(r) = resolution {
+                    spec.own_resolution = true;
+                    spec.resolution = if r.as_str() == Some("none") {
+                        None
+                    } else {
+                        Some(parse_duration(r)?)
+                    };
+                }
+                self.limits.push(spec);
+                Some(self.limits.len() - 1)
+            }
+            None => None,
+        };
+        let (sets, cells, members) = match group {
+            Some((sets, dims)) => {
+                let (cells, members) = group_members(pb, sets, dims)
+                    .map_err(|e| Error::Config(format!("subcycle {id}: {e}")))?;
+                (sets.clone(), cells, members.into_iter().map(Some).collect())
+            }
+            None => (Vec::new(), vec![Vec::new()], vec![None]),
+        };
+        let (reltol, abstol, uncontrolled) = match tolerance {
+            Some(tol) => {
+                let num = |k: &str, d: f64| -> Result<f64, Error> {
+                    match tol.get(k) {
+                        None => Ok(d),
+                        Some(v) => v.as_f64().ok_or_else(|| {
+                            Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))
+                        }),
+                    }
+                };
+                let reltol = num("reltol", 1e-3)?;
+                let hold: Vec<String> = match tol.get("hold") {
+                    None => Vec::new(),
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(String::from).ok_or_else(|| {
+                                Error::Config(format!("subcycle {id}: tolerance.hold entry {v}"))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(v) => {
+                        return Err(Error::Config(format!("subcycle {id}: tolerance.hold {v}")))
+                    }
+                };
+                let abstol: Vec<f64> = match tol.get("abstol") {
+                    Some(serde_json::Value::Object(m)) => pb
+                        .variables
+                        .iter()
+                        .map(|v| m.get(v).and_then(|x| x.as_f64()).unwrap_or(1e-6))
+                        .collect(),
+                    _ => vec![num("abstol", 1e-6)?; pb.n],
+                };
+                // D212: the located regimes, their switching document and
+                // the regime of each switching function.
+                let names = |k: &str| -> Result<Vec<String>, Error> {
+                    match tol.get(k) {
+                        None => Ok(Vec::new()),
+                        Some(serde_json::Value::Array(a)) => a
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(String::from).ok_or_else(|| {
+                                    Error::Config(format!("subcycle {id}: tolerance.{k} entry {v}"))
+                                })
+                            })
+                            .collect(),
+                        Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
+                    }
+                };
+                let reuse_jacobian = match tol.get("reuse_jacobian") {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(v) => {
+                        return Err(Error::Config(format!(
+                            "subcycle {id}: tolerance.reuse_jacobian {v}"
+                        )))
+                    }
+                };
+                let located = names("locate")?;
+                let locate = if located.is_empty() {
+                    None
+                } else {
+                    let doc = pb.switching.get(id).cloned().ok_or_else(|| {
+                        Error::Config(format!(
+                            "subcycle {id}: tolerance.locate without a switching document; located regimes come from a plan (spec/plan.md §6.10)"
+                        ))
+                    })?;
+                    let of = names("switching")?
+                        .iter()
+                        .map(|o| {
+                            located.iter().position(|x| x == o).ok_or_else(|| {
+                                Error::Config(format!(
+                                    "subcycle {id}: tolerance.switching names {o}, which tolerance.locate does not"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(GroupLocate {
+                        doc,
+                        located: Arc::from(located),
+                        of,
+                    })
+                };
+                // D213: the states the plan leaves out of the error
+                // elements, the run's pure outputs.
+                let uncontrolled = names("uncontrolled")?;
+                for n in &uncontrolled {
+                    variable_dofs(pb, n)?;
+                }
+                (
+                    Some((reltol, hold, locate, reuse_jacobian)),
+                    abstol,
+                    uncontrolled,
+                )
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+        let mut groups = Vec::with_capacity(members.len());
+        for (g, member) in members.into_iter().enumerate() {
+            let first_leaf = self.leaves.len();
+            self.restrict = member.map(Arc::new);
+            let built = self.build_node(
+                child,
+                &format!("{path}.subcycle"),
+                pb,
+                needs,
+                false,
+                hold_first,
+            );
+            self.restrict = None;
+            let child = built?;
+            let leaves: Vec<usize> = (first_leaf..self.leaves.len()).collect();
+            let mut err: Vec<usize> = leaves
+                .iter()
+                .flat_map(|&k| self.leaves[k].dofs.iter().copied())
+                .collect();
+            err.sort_unstable();
+            err.dedup();
+            // D213: without the pure outputs, unless they are all of them.
+            let mut skipped = Vec::new();
+            if !uncontrolled.is_empty()
+                && err
+                    .iter()
+                    .any(|&j| !uncontrolled.contains(&pb.variables[j]))
+            {
+                (skipped, err) = err
+                    .into_iter()
+                    .partition(|&j| uncontrolled.contains(&pb.variables[j]));
+            }
+            let abstol = if abstol.is_empty() {
+                Vec::new()
+            } else {
+                err.iter().map(|&j| abstol[j]).collect()
+            };
+            let writes = self.group_writes(&child);
+            groups.push(GroupRun {
+                child,
+                cells: Arc::from(cells[g].clone()),
+                err,
+                abstol,
+                skipped,
+                leaves,
+                writes,
+                cost: Arc::default(),
+            });
+        }
+        // D182: its leading solves, as step.after's (D138).
+        let after = match after {
+            Some(a) => after_count(
+                &groups[0].child,
+                a,
+                &format!("subcycle {id}: after"),
+                &self.maps,
+            )?,
+            None => 0,
+        };
+        // D219: a Jacobian reused over a trial's start point keeps the
+        // order of a W-method only.
+        if let Some((.., true)) = &reltol {
+            for &k in &groups[0].leaves {
+                if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
+                    if !W_METHODS.contains(&m.name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "subcycle {id}: tolerance.reuse_jacobian needs W-method Rosenbrock leaves ({}); leaf {} uses {}",
+                            W_METHODS.join(", "),
+                            self.leaves[k].id,
+                            m.name
+                        )));
+                    }
+                }
+            }
+        }
+        let tolerance = reltol.map(
+            |(reltol, hold, locate, reuse_jacobian): (
+                _,
+                Vec<String>,
+                Option<GroupLocate>,
+                bool,
+            )| {
+                let order = self.child_order(child, &groups[0].child, after, &hold);
+                let hold: Arc<[String]> = Arc::from(hold);
+                let located = locate.as_ref().map(|l| l.located.clone());
+                GroupTolerance {
+                    reltol,
+                    masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
+                    hold,
+                    locate,
+                    reuse_jacobian,
+                    order,
+                }
+            },
+        );
+        Ok(SNode::GroupedSubcycle {
+            id: id.to_string(),
+            sets: Arc::from(sets),
+            groups,
+            limits,
+            after,
+            tolerance,
+        })
+    }
+
+    /// The order of a grouped subcycle's child for its step-doubling
+    /// controller (spec/methods.md §18.3, D210): its leaf's method's order
+    /// when, after its `after` leading nodes, the child is one leaf that
+    /// freezes no operator (`frozen`, D151) and no observed (`freeze`, D189)
+    /// but the trial-held ones (`hold`); otherwise 1, since a substep split
+    /// among several nodes, or lagging its leaf's own coefficients, is first
+    /// order whatever the leaf's method is. `cfg` is the child as the plan
+    /// writes it, `child` as built.
+    fn child_order(&self, cfg: &Node, child: &SNode, after: usize, hold: &[String]) -> u32 {
+        let rest: &[SNode] = match child {
+            SNode::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let cfg_rest: &[Node] = match cfg {
+            Node::Sequence { children, .. } => &children[after.min(children.len())..],
+            other => std::slice::from_ref(other),
+        };
+        let ([SNode::Leaf { idx, .. }], [Node::Leaf(ln)]) = (rest, cfg_rest) else {
+            return 1;
+        };
+        let l = &self.leaves[*idx];
+        let freezes = ln.freeze.iter().flatten().any(|o| !hold.contains(o));
+        if freezes || !l.frozen.is_empty() {
+            return 1;
+        }
+        l.method.order().max(1)
+    }
+
+    /// The DOFs a grouped subcycle's child at a group writes (D208), or
+    /// `None` when its groups must run one after another: see
+    /// [`GroupRun::writes`].
+    fn group_writes(&self, child: &SNode) -> Option<Vec<usize>> {
+        fn walk<T: Scalar>(s: &Schedule<T>, n: &SNode, out: &mut Vec<usize>) -> Option<()> {
+            match n {
+                SNode::Leaf { idx, .. } => {
+                    let l = &s.leaves[*idx];
+                    if l.scope.is_some() || l.integrand.is_some() {
+                        return None;
+                    }
+                    out.extend_from_slice(&l.dofs);
+                    if let Some(d) = &l.dae {
+                        out.extend_from_slice(&d.info.dofs);
+                    }
+                }
+                SNode::Map { idx, .. } => {
+                    let m = &s.maps[*idx];
+                    if !m.op.param_writes().is_empty() {
+                        return None;
+                    }
+                    out.extend_from_slice(m.only.as_ref()?);
+                }
+                SNode::Solve { idx, .. } => {
+                    let solve = &s.solves[*idx];
+                    out.extend_from_slice(&solve.info.dofs);
+                    for (_, pairs) in &solve.last_pass {
+                        out.extend(pairs.iter().map(|&(_, dof)| dof));
+                    }
+                }
+                SNode::Sequence { children, .. } | SNode::Strang { children, .. } => {
+                    for c in children {
+                        walk(s, c, out)?;
+                    }
+                }
+                SNode::Subcycle { child, .. } => walk(s, child, out)?,
+                SNode::AdaptiveSubcycle { .. }
+                | SNode::GroupedSubcycle { .. }
+                | SNode::Every { .. }
+                | SNode::SplitExplicit { .. } => return None,
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        walk(self, child, &mut out)?;
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
     }
 
     /// The leaf indices in the order the schedule lists them.
@@ -214,9 +1554,14 @@ impl<T: Scalar> Schedule<T> {
         self.leaves.len()
     }
 
-    /// Fresh persistent leaf states.
+    /// Fresh persistent state for the ordinary leaves, followed by the slow
+    /// leaf of each split-explicit node.
     pub fn initial_persist(&self) -> Vec<LeafPersist> {
-        self.leaves.iter().map(|l| l.initial_persist()).collect()
+        self.leaves
+            .iter()
+            .chain(self.splits.iter().map(|split| &split.slow))
+            .map(LeafSpec::initial_persist)
+            .collect()
     }
 
     /// Methods of every leaf, `(id, alg)`.
@@ -228,13 +1573,40 @@ impl<T: Scalar> Schedule<T> {
     }
 }
 
+impl SNode {
+    /// The node's id.
+    pub fn id(&self) -> &str {
+        match self {
+            SNode::Leaf { id, .. }
+            | SNode::Map { id, .. }
+            | SNode::Solve { id, .. }
+            | SNode::SplitExplicit { id, .. }
+            | SNode::Sequence { id, .. }
+            | SNode::Strang { id, .. }
+            | SNode::Subcycle { id, .. }
+            | SNode::AdaptiveSubcycle { id, .. }
+            | SNode::GroupedSubcycle { id, .. }
+            | SNode::Every { id, .. } => id,
+        }
+    }
+}
+
 fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
     let (id, kids): (&String, Vec<&SNode>) = match n {
-        SNode::Leaf { id, .. } | SNode::Map { id, .. } | SNode::Solve { id, .. } => (id, vec![]),
-        SNode::Sequence { id, children } | SNode::Strang { id, children } => {
+        SNode::Leaf { id, .. }
+        | SNode::Map { id, .. }
+        | SNode::Solve { id, .. }
+        | SNode::SplitExplicit { id, .. } => (id, vec![]),
+        SNode::Sequence { id, children, .. } | SNode::Strang { id, children } => {
             (id, children.iter().collect())
         }
-        SNode::Subcycle { id, child, .. } => (id, vec![child.as_ref()]),
+        SNode::Subcycle { id, child, .. }
+        | SNode::AdaptiveSubcycle { id, child, .. }
+        | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
+        // The groups' children are copies of one child, with its ids.
+        SNode::GroupedSubcycle { id, groups, .. } => {
+            (id, groups.iter().take(1).map(|g| &g.child).collect())
+        }
     };
     if !seen.insert(id.clone()) {
         return Err(Error::Config(format!("duplicate node id {id:?}")));
@@ -264,6 +1636,18 @@ fn build_leaf<T: Scalar>(
     pb: &ToyProblem<T>,
     needs: Needs,
 ) -> Result<LeafSpec<T>, Error> {
+    build_leaf_at(l, id, pb, needs, None)
+}
+
+/// [`build_leaf`] restricted, at a subcycle's group (D196), to the DOFs
+/// `restrict`.
+fn build_leaf_at<T: Scalar>(
+    l: &LeafNode,
+    id: &str,
+    pb: &ToyProblem<T>,
+    needs: Needs,
+    restrict: Option<&BTreeSet<usize>>,
+) -> Result<LeafSpec<T>, Error> {
     let names = l
         .leaf
         .as_ref()
@@ -290,9 +1674,82 @@ fn build_leaf<T: Scalar>(
     // The leaf's state vector: the union of its operators' writes, ascending
     // (operator-interface.md §1, §8.2). Every other state is a constant of
     // the leaf over its interval.
-    let mut dofs: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    // `frozen` (spec/run-config.md §4.6, D145): operators evaluated once
+    // per step at its start state, their sum added to every stage. The
+    // `every` entries are re-evaluated only on steps that contain a firing.
+    use serde_json::Value;
+    let mut frozen = Vec::new();
+    let mut frozen_every = Vec::new();
+    if let Some(fz) = &l.frozen {
+        let entries = fz.as_array().ok_or_else(|| {
+            Error::Config(format!("leaf {id}: frozen is a list of operator names"))
+        })?;
+        for e in entries {
+            // A name, or {"every": op, "period": P, "phase": φ, "hold": "tendency"}.
+            let (nm, every) = match e {
+                Value::String(nm) => (nm.as_str(), None),
+                Value::Object(m) => {
+                    for k in m.keys() {
+                        if !matches!(k.as_str(), "every" | "period" | "phase" | "hold") {
+                            return Err(Error::Config(format!(
+                                "leaf {id}: unknown key {k:?} on a frozen entry"
+                            )));
+                        }
+                    }
+                    if m.get("hold").and_then(Value::as_str) != Some("tendency") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: a frozen entry with every holds its tendency (hold \"tendency\")"
+                        )));
+                    }
+                    let nm = m.get("every").and_then(Value::as_str).ok_or_else(|| {
+                        Error::Config(format!(
+                            "leaf {id}: a frozen entry's every names an operator"
+                        ))
+                    })?;
+                    let period =
+                        crate::config::parse_duration(m.get("period").ok_or_else(|| {
+                            Error::Config(format!("leaf {id}: a frozen every entry needs a period"))
+                        })?)?;
+                    let phase = match m.get("phase") {
+                        Some(v) => crate::config::parse_duration(v)?,
+                        None => 0.0,
+                    };
+                    (nm, Some((period, phase)))
+                }
+                _ => {
+                    return Err(Error::Config(format!(
+                        "leaf {id}: a frozen entry is an operator name or an every object"
+                    )))
+                }
+            };
+            frozen_every.push(every);
+            frozen.push(pb.operator(nm).ok_or_else(|| {
+                Error::Config(format!(
+                    "leaf {id}: no frozen operator named {nm:?} in {}",
+                    pb.name
+                ))
+            })?);
+        }
+        if l.coupled.is_some() {
+            return Err(Error::Unimplemented(format!(
+                "leaf {id}: frozen on a coupled node is not implemented"
+            )));
+        }
+    }
+    // A frozen operator's writes are the leaf's too: a state only it
+    // writes takes the frozen sum as a constant tendency (D145).
+    let mut dofs: Vec<usize> = ops
+        .iter()
+        .chain(frozen.iter())
+        .flat_map(|o| o.writes())
+        .collect();
     dofs.sort_unstable();
     dofs.dedup();
+    // A leaf in a grouped subcycle's child at a group advances the group's
+    // elements of its states (spec/methods.md §18.1, D196).
+    if let Some(r) = restrict {
+        dofs.retain(|j| r.contains(j));
+    }
     if dofs.is_empty() {
         return Err(Error::Config(format!(
             "leaf {id}: its operators write nothing"
@@ -315,6 +1772,9 @@ fn build_leaf<T: Scalar>(
         }
     }
     let mut structure = Structure::common(over);
+    let mut column_layout = None;
+    let mut cell_layout: Option<Arc<CellBlockLayout>> = None;
+    let mut block_reduction = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -333,15 +1793,40 @@ fn build_leaf<T: Scalar>(
             "leaf {id}: theta applies to Theta only"
         )));
     }
-    if (l.imex.is_some() || l.implicit_solve.is_some()) && tab.family != Family::Imex {
+    if l.imex.is_some() && tab.family != Family::Imex {
         return Err(Error::Config(format!(
-            "leaf {id}: imex and implicit_solve apply to IMEXEuler only"
+            "leaf {id}: imex applies to IMEXEuler only"
+        )));
+    }
+    // implicit_solve: IMEXEuler's (D43), BackwardEuler's (D166) and
+    // Theta's (D199).
+    if l.implicit_solve.is_some()
+        && tab.family != Family::Imex
+        && tab.family != Family::Theta
+        && tab.name != "BackwardEuler"
+    {
+        return Err(Error::Config(format!(
+            "leaf {id}: implicit_solve applies to IMEXEuler, BackwardEuler and Theta only"
+        )));
+    }
+    // D199: the linearized θ-step has no adjoint yet, so a plan needing
+    // one is refused.
+    if tab.family == Family::Theta
+        && l.implicit_solve.as_deref() == Some("linearized")
+        && needs.adjoint
+    {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: the adjoint of a linearized Theta step (D199)"
         )));
     }
     let imex_implicit = if tab.family == Family::Imex {
         imex_partition(l.imex.as_ref(), &names, id)?
     } else {
         Vec::new()
+    };
+    let in_w = |k: usize| {
+        imex_implicit.get(k).copied().unwrap_or(true)
+            && !(tab.family == Family::Theta && l.theta == Some(0.0))
     };
     let method = match tab.family {
         Family::ExplicitRk => {
@@ -381,21 +1866,82 @@ fn build_leaf<T: Scalar>(
                     }
                 }
             }
-            let ls = linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
-                // block_lu asked of a leaf an operator kept dense: say why.
-                let asks_block = matches!(
+            // A Theta leaf can read a neighbouring column through a state that
+            // is fixed during the solve. Only edges between unknowns enter W.
+            let auto_solver = l.linsolve.as_ref().is_none_or(|v| v == "auto");
+            if tab.family == Family::Theta && in_w(0) && auto_solver && l.coupled.is_none() {
+                if let (Structure::Dense, [op]) = (structure, ops.as_slice()) {
+                    if let Some(planned) = op
+                        .as_any()
+                        .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                    {
+                        structure = interleaved_blocks(&dofs, &planned.points).unwrap_or(structure);
+                        if let Structure::BlockDiagonal { ncells, n } = structure {
+                            let edges = planned.points.iter().filter_map(|&(_, row, col)| {
+                                Some((
+                                    dofs.binary_search(&row).ok()? / ncells,
+                                    dofs.binary_search(&col).ok()? / ncells,
+                                ))
+                            });
+                            block_reduction = earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(n, edges).map(Arc::new);
+                        }
+                    }
+                }
+            }
+            // A block solver can also factor mixed-shape cell blocks (D179).
+            let asks_block = l.linsolve.as_ref().is_some_and(|v| v != "auto")
+                && matches!(
                     linsolve(
                         l.linsolve.as_ref(),
                         Structure::BlockDiagonal { ncells: 1, n: 1 },
                         id
                     ),
-                    Ok(LinsolveKind::BlockLu { .. })
+                    Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
                 );
-                match &block_err {
-                    Some(b) if asks_block => Error::Config(b.clone()),
-                    _ => e,
+            let mut cell_err = None;
+            if asks_block && !matches!(structure, Structure::BlockDiagonal { .. }) {
+                match cell_block_structure(&ops, &dofs, in_w) {
+                    Ok(layout) => cell_layout = Some(layout),
+                    Err(e) => cell_err = Some(e),
                 }
-            })?;
+            }
+            let ls = if cell_layout.is_some() {
+                linsolve(
+                    l.linsolve.as_ref(),
+                    Structure::BlockDiagonal { ncells: 1, n: 1 },
+                    id,
+                )?
+            } else {
+                linsolve(l.linsolve.as_ref(), structure, id).map_err(|e| {
+                    // A block solver was requested for a dense leaf.
+                    match (&block_err, &cell_err) {
+                        (Some(b), _) if asks_block => Error::Config(b.clone()),
+                        (None, Some(c)) if asks_block => Error::Config(format!(
+                            "leaf {id}: the requested block solver needs block_diagonal or cell_block storage \
+                             (operator-interface.md §8.3): {c}"
+                        )),
+                        _ => e,
+                    }
+                })?
+            };
+            // D131: a banded W holds the couplings inside each column only,
+            // so every operator it differentiates is pointwise or column.
+            if matches!(ls, LinsolveKind::Banded) {
+                for (k, op) in ops.iter().enumerate() {
+                    let class = op.locality_class().unwrap_or("unknown");
+                    if in_w(k) && !matches!(class, "pointwise" | "column") {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: linsolve banded factors columns, and operator {} \
+                             (locality {class}) is differentiated by {alg} \
+                             (operator-interface.md §8.3)",
+                            op.name()
+                        )));
+                    }
+                }
+                let (legacy, layout) = column_structure(&ops, &dofs, in_w, id)?;
+                structure = legacy;
+                column_layout = Some(layout);
+            }
             // dense_lu factors the same entries whatever the structure, so
             // the leaf stores them dense (operator-interface.md §8.3).
             if matches!(ls, LinsolveKind::DenseLu) {
@@ -415,7 +1961,14 @@ fn build_leaf<T: Scalar>(
                     }
                 };
                 let has_explicit = imex_implicit.iter().any(|&i| !i);
-                let m = Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                // D166: BackwardEuler as one linearly implicit step.
+                // D199: Theta takes its own linearized form.
+                let m =
+                    if linearized && tab.family != Family::Imex && tab.family != Family::Theta {
+                        Implicit::linearized_backward_euler(tab)
+                    } else {
+                        Implicit::from_tableau(tab, l.theta, linearized, has_explicit)
+                    }
                     .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?;
                 LeafMethod::Imp(m, ls)
             }
@@ -435,7 +1988,12 @@ fn build_leaf<T: Scalar>(
             ));
         }
         for c in &calls {
-            if !op.provides(*c) {
+            let provided = if *c == crate::operator::Call::Jac && dofs.len() < pb.n {
+                op.provides_jac_over(&dofs)
+            } else {
+                op.provides(*c)
+            };
+            if !provided {
                 return Err(Error::Config(format!(
                     "leaf {id}: operator {} does not provide {}",
                     op.name(),
@@ -445,11 +2003,6 @@ fn build_leaf<T: Scalar>(
         }
     }
 
-    if l.frozen.is_some() {
-        return Err(Error::Unimplemented(format!(
-            "leaf {id}: frozen tendencies are not implemented at M1"
-        )));
-    }
     // The structure before dense_lu stores it dense: a scoped leaf's cells.
     let cells_structure = Structure::common(
         ops.iter()
@@ -495,8 +2048,28 @@ fn build_leaf<T: Scalar>(
     let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb)?;
     // Tolerances over the leaf's state vector.
     tol.abstol = dofs.iter().map(|&j| tol.abstol[j]).collect();
+    // D213: the states the plan leaves out of the leaf's error norm, its
+    // pure outputs; none when that would leave none in it.
+    if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
+        for n in names {
+            variable_dofs(pb, n)?;
+        }
+        let skip: Vec<bool> = dofs
+            .iter()
+            .map(|&j| names.iter().any(|n| *n == pb.variables[j]))
+            .collect();
+        if skip.iter().any(|&b| !b) {
+            tol.skip = skip;
+        }
+    }
     // Model DOFs as indices into the leaf's state vector.
     let loc = |j: usize| dofs.binary_search(&j).ok();
+    if kind == ControllerKind::KPP && tab.kpp.is_none() {
+        return Err(Error::Config(format!(
+            "leaf {id}: controller \"KPP\" is KPP's own step-size rule, for KPP's Rosenbrock \
+             methods only (spec/methods.md §8.7); {alg} is not one"
+        )));
+    }
     let controller = if method.adaptive() {
         Controller::new(kind, tab)
     } else {
@@ -541,25 +2114,7 @@ fn build_leaf<T: Scalar>(
         }
     };
 
-    let mut binds = Vec::new();
-    for (name, kind) in l.bind_dt.iter().flatten() {
-        let i = pb
-            .param_names
-            .iter()
-            .position(|p| p == name)
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "leaf {id}: bind_dt names unknown parameter {name:?}"
-                ))
-            })?;
-        let k = match kind.as_str() {
-            "leaf" => BindKind::Leaf,
-            "node" => BindKind::Node,
-            "macro" => BindKind::Macro,
-            o => return Err(Error::Config(format!("leaf {id}: bind_dt value {o:?}"))),
-        };
-        binds.push((i, k));
-    }
+    let binds = resolve_bind_dt(&pb.param_names, l.bind_dt.as_ref(), &format!("leaf {id}"))?;
     // spec/methods.md §9: the first step evaluates f before there is a step
     // whose size a "leaf" binding could give.
     if dt_mode == DtMode::Adaptive && dt0.is_none() && binds.iter().any(|b| b.1 == BindKind::Leaf) {
@@ -609,7 +2164,9 @@ fn build_leaf<T: Scalar>(
             ops: &ops,
             dofs: &dofs,
             cells: cells_structure,
-            dense: structure == Structure::Dense,
+            dense: structure == Structure::Dense
+                && column_layout.is_none()
+                && cell_layout.is_none(),
             alg: &alg,
             method: &method,
             dt_mode,
@@ -625,12 +2182,30 @@ fn build_leaf<T: Scalar>(
             needs,
         },
     )?;
+    if scope.is_some() && ops.iter().chain(frozen.iter()).any(|o| o.holds()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: operators with held inputs on a cell or shard scoped leaf are not implemented (spec/plan.md §5.4.1)"
+        )));
+    }
+    if dt_mode == DtMode::Adaptive && ops.iter().any(|o| o.unlocated_switching()) {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: an adaptive leaf of an operator with held inputs and switching surfaces is not implemented (spec/plan.md §5.4.1, spec/methods.md §16)"
+        )));
+    }
+    if scope.is_some() && !frozen.is_empty() {
+        return Err(Error::Unimplemented(format!(
+            "leaf {id}: frozen operators on a cell or shard scoped leaf are not implemented (D145)"
+        )));
+    }
     Ok(LeafSpec {
         id: id.to_string(),
         ops,
-        dofs,
+        dofs: dofs.into(),
         n_model: pb.n,
         structure,
+        column_layout,
+        cell_layout,
+        block_reduction,
         alg,
         method,
         dt_mode,
@@ -650,6 +2225,493 @@ fn build_leaf<T: Scalar>(
         scope,
         unit: None,
         dae,
+        frozen,
+        frozen_every,
+        dof_names: Arc::new(crate::leaf::DofNames::new(&pb.extents, &pb.variables)),
+    })
+}
+
+fn resolve_bind_dt(
+    param_names: &[String],
+    values: Option<&BTreeMap<String, String>>,
+    context: &str,
+) -> Result<Vec<(usize, BindKind)>, Error> {
+    let mut binds = Vec::new();
+    for (name, kind) in values.into_iter().flatten() {
+        let i = param_names.iter().position(|p| p == name).ok_or_else(|| {
+            Error::Config(format!(
+                "{context}: bind_dt names unknown parameter {name:?}"
+            ))
+        })?;
+        let k = match kind.as_str() {
+            "leaf" => BindKind::Leaf,
+            "node" => BindKind::Node,
+            "macro" => BindKind::Macro,
+            o => return Err(Error::Config(format!("{context}: bind_dt value {o:?}"))),
+        };
+        binds.push((i, k));
+    }
+    Ok(binds)
+}
+
+/// Builds a `split_explicit` node (spec/run-config.md §4.11, D175): a
+/// leaf over the slow and frozen operators, for their right-hand side and
+/// frozen sum, and one fixed-step leaf per fast operator.
+fn build_split<T: Scalar>(
+    se: &crate::config::SplitExplicitNode,
+    id: &str,
+    pb: &ToyProblem<T>,
+    needs: Needs,
+    hold_first: &[String],
+) -> Result<crate::split::SplitSpec<T>, Error> {
+    use serde_json::json;
+    if needs.adjoint {
+        return Err(Error::Unimplemented(format!(
+            "split_explicit {id}: its adjoint is not implemented (spec/adjoint.md §5.9)"
+        )));
+    }
+    if se.substeps < 2 || !se.substeps.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: substeps = {}; it must be even, so that the second stage's ns/2 substeps span Δ/2 (spec/run-config.md §4.11)",
+            se.substeps
+        )));
+    }
+    if se.slow.is_empty() || se.fast.is_empty() {
+        return Err(Error::Config(format!(
+            "split_explicit {id}: slow and fast each name at least one operator"
+        )));
+    }
+    let leaf_node = |v: serde_json::Value| -> Result<LeafNode, Error> {
+        serde_json::from_value(v).map_err(|e| Error::Config(format!("split_explicit {id}: {e}")))
+    };
+    let mut slow_v = json!({"leaf": se.slow, "alg": "ForwardEuler", "dt": "step"});
+    if let Some(f) = &se.frozen {
+        slow_v["frozen"] = f.clone();
+    }
+    let slow = build_leaf(&leaf_node(slow_v)?, &format!("{id}.slow"), pb, needs)?;
+    let theta = 0.5 * (1.0 + se.epssm);
+    let mut fast = Vec::new();
+    // The θ of each fast operator's step: 0 for a forward step (D185 reads
+    // it to re-form states after an implicit_after operator).
+    let mut fast_theta = Vec::new();
+    let mut fast_dofs = std::collections::BTreeSet::new();
+    for name in &se.fast {
+        let op = pb.operator(name).ok_or_else(|| {
+            Error::Config(format!(
+                "split_explicit {id}: no operator named {name:?} in {}",
+                pb.name
+            ))
+        })?;
+        let writes = op.writes();
+        if let Some(j) = writes.iter().find(|j| fast_dofs.contains(*j)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: fast operator {name:?} writes DOF {j}, which an earlier fast operator writes; each substep advances every fast state once"
+            )));
+        }
+        // Coupled to its own states: unknown reads count as coupled.
+        let self_coupled = match op.reads() {
+            Some(r) => r.iter().any(|j| writes.binary_search(j).is_ok()),
+            None => true,
+        };
+        if se.slow.contains(name) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both slow and fast"
+            )));
+        }
+        let v = if se.vertical_implicit && self_coupled {
+            fast_theta.push(theta);
+            let mut v = json!({"leaf": name, "alg": "Theta", "theta": theta, "dt": "step"});
+            // D199: one linearly implicit θ-step per substep.
+            if se.linearized {
+                v["implicit_solve"] = json!("linearized");
+            }
+            v
+        } else {
+            fast_theta.push(0.0);
+            json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"})
+        };
+        let mut leaf = build_leaf(&leaf_node(v)?, &format!("{id}.fast.{name}"), pb, needs)?;
+        // D199: a forward substep makes one right-hand-side call. Every
+        // substep carries the stage's slow tendency, so no later step could
+        // reuse ForwardEuler's first-same-as-last value f(u_{n+1}).
+        if let crate::leaf::LeafMethod::Erk(m) = &mut leaf.method {
+            m.end_eval = false;
+        }
+        fast.push(leaf);
+        fast_dofs.extend(writes);
+    }
+    // D178: the scalar operators, one leaf evaluated after each stage's
+    // substeps at the stage's predictor; they write no fast state.
+    // D181: and the last stage's, which replace them on the step's last
+    // stage and write the same states.
+    let build_scalar = |names: &Vec<String>, part: &str| -> Result<Option<LeafSpec<T>>, Error> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        for name in names {
+            if se.slow.contains(name) || se.fast.contains(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: operator {name:?} is both {part} and {}",
+                    if se.slow.contains(name) {
+                        "slow"
+                    } else {
+                        "fast"
+                    }
+                )));
+            }
+            let op = pb.operator(name).ok_or_else(|| {
+                Error::Config(format!(
+                    "split_explicit {id}: no operator named {name:?} in {}",
+                    pb.name
+                ))
+            })?;
+            if let Some(j) = op.writes().iter().find(|j| fast_dofs.contains(*j)) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: {part} operator {name:?} writes DOF {j}, which a fast operator writes; a scalar operator's states are updated once per stage, after the substeps"
+                )));
+            }
+        }
+        let v = json!({"leaf": names, "alg": "ForwardEuler", "dt": "step"});
+        Ok(Some(build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.{part}"),
+            pb,
+            needs,
+        )?))
+    };
+    let scalar = build_scalar(&se.scalar, "scalar")?;
+    let scalar_last = build_scalar(&se.scalar_last, "scalar_last")?;
+    if let Some(last) = &scalar_last {
+        let sc_dofs = scalar.as_ref().map(|l| l.dofs.to_vec()).unwrap_or_default();
+        if last.dofs != sc_dofs {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: the scalar_last operators write other states than the scalar ones; they replace them on the step's last stage"
+            )));
+        }
+    }
+    // D183: the last stage's finishing operators, which may write fast
+    // states: their increment is added once, after the substeps.
+    let finish_last = if se.finish_last.is_empty() {
+        None
+    } else {
+        for name in &se.finish_last {
+            if pb.algebraic.contains_key(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: finish_last operator {name:?} is algebraic"
+                )));
+            }
+            let part = if se.slow.contains(name) {
+                "slow"
+            } else if se.fast.contains(name) {
+                "fast"
+            } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+                "scalar"
+            } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+                "frozen"
+            } else {
+                continue;
+            };
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both finish_last and {part}"
+            )));
+        }
+        let v = json!({"leaf": se.finish_last, "alg": "ForwardEuler", "dt": "step"});
+        Some(build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.finish_last"),
+            pb,
+            needs,
+        )?)
+    };
+    if let Some(fl) = &finish_last {
+        if let Some(op) = fl
+            .ops
+            .iter()
+            .find(|op| !op.averaged().is_empty() || !op.started().is_empty() || op.holds())
+        {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: finish_last operator {:?} has held inputs; it is evaluated at the last stage's predictor and holds nothing",
+                op.name()
+            )));
+        }
+    }
+    // D186: the first stage's frozen operators, evaluated once at y^n and
+    // added to the first stage's slow tendency only (WRF's relax_bdy_dry
+    // on mu_tend, called on rk_step == 1); they may write fast states.
+    let frozen_first = if se.frozen_first.is_empty() {
+        None
+    } else {
+        let mut seen = BTreeSet::new();
+        for name in &se.frozen_first {
+            if pb.algebraic.contains_key(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first operator {name:?} is algebraic"
+                )));
+            }
+            let part = if se.slow.contains(name) {
+                "slow"
+            } else if se.fast.contains(name) {
+                "fast"
+            } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+                "scalar"
+            } else if se.finish_last.contains(name) {
+                "finish_last"
+            } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+                "frozen"
+            } else if se.implicit_after.iter().any(|entry| &entry.op == name) {
+                "implicit_after"
+            } else if !seen.insert(name) {
+                return Err(Error::Config(format!(
+                    "split_explicit {id}: frozen_first names {name:?} twice"
+                )));
+            } else {
+                continue;
+            };
+            return Err(Error::Config(format!(
+                "split_explicit {id}: operator {name:?} is both frozen_first and {part}"
+            )));
+        }
+        let v = json!({"leaf": se.frozen_first, "alg": "ForwardEuler", "dt": "step"});
+        let leaf = build_leaf(&leaf_node(v)?, &format!("{id}.frozen_first"), pb, needs)?;
+        if let Some(op) = leaf
+            .ops
+            .iter()
+            .find(|op| !op.averaged().is_empty() || !op.started().is_empty() || op.holds())
+        {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: frozen_first operator {:?} has held inputs; it is evaluated at the step's start state and holds nothing",
+                op.name()
+            )));
+        }
+        Some(leaf)
+    };
+    let scalar_ops = scalar.iter().chain(&scalar_last).flat_map(|l| &l.ops);
+    for (key, verb, when, expected, actual) in [
+        (
+            "average",
+            "averages",
+            "",
+            &se.average,
+            scalar_ops
+                .clone()
+                .flat_map(|op| op.averaged())
+                .collect::<BTreeSet<_>>(),
+        ),
+        (
+            "step_start",
+            "samples",
+            " at the step's start",
+            &se.step_start,
+            scalar_ops.clone().flat_map(|op| op.started()).collect(),
+        ),
+    ] {
+        if let Some(o) = expected.iter().find(|o| !actual.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: {key} names {o:?}, which no scalar operator of the node {verb}{when} (spec/run-config.md §4.11)"
+            )));
+        }
+        if let Some(o) = actual.iter().find(|o| !expected.contains(*o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: a scalar operator {verb} {o:?}{when}, which the node's {key} does not name (spec/run-config.md §4.11)"
+            )));
+        }
+    }
+    let context = format!("split_explicit {id}");
+    let defaults = resolve_bind_dt(&pb.param_names, se.bind_dt.as_ref(), &context)?;
+    for name in se.scalar_bind_dt.keys() {
+        if !se.scalar.contains(name) && !se.scalar_last.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: scalar_bind_dt names {name:?}, which is not a scalar operator"
+            )));
+        }
+    }
+    let mut scalar_binds = BTreeMap::new();
+    for name in se.scalar.iter().chain(&se.scalar_last) {
+        let own = resolve_bind_dt(&pb.param_names, se.scalar_bind_dt.get(name), &context)?;
+        let binds: BTreeMap<_, _> = defaults.iter().copied().chain(own).collect();
+        if !binds.is_empty() {
+            scalar_binds.insert(name.clone(), binds.into_iter().collect());
+        }
+    }
+    let mut finish_binds = BTreeMap::new();
+    for (name, bindings) in &se.finish_bind_dt {
+        if !se.finish_last.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: finish_bind_dt names {name:?}, which is not a finish_last operator"
+            )));
+        }
+        let binds = resolve_bind_dt(&pb.param_names, Some(bindings), &context)?;
+        if !binds.is_empty() {
+            finish_binds.insert(name.clone(), binds);
+        }
+    }
+    // D184: the maps applied to each stage's result, after its scalar
+    // update and finishing operators (WRF's bound_tke after every
+    // rk_update_scalar of the TKE).
+    let mut stage_maps = Vec::new();
+    for name in &se.stage_map {
+        let m = pb.map(name).ok_or_else(|| {
+            Error::Config(format!(
+                "split_explicit {id}: stage_map names {name:?}, which is not a map operator of {}",
+                pb.name
+            ))
+        })?;
+        if !m.param_writes().is_empty() {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: stage_map operator {name:?} writes parameters; a stage map writes states only"
+            )));
+        }
+        let binds = resolve_bind_dt(&pb.param_names, se.stage_map_bind_dt.get(name), &context)?;
+        stage_maps.push(crate::split::StageMap { op: m, binds });
+    }
+    for name in se.stage_map_bind_dt.keys() {
+        if !se.stage_map.contains(name) {
+            return Err(Error::Config(format!(
+                "{context}: stage_map_bind_dt names {name:?}, which is not a stage_map operator"
+            )));
+        }
+    }
+    // D185: the operators applied by backward Euler inside a fast
+    // operator's substep, right after its step, and the states of that
+    // operator formed again from its step at the state they leave.
+    for name in se.implicit_after_bind_dt.keys() {
+        if !se.implicit_after.iter().any(|e| &e.op == name) {
+            return Err(Error::Config(format!(
+                "{context}: implicit_after_bind_dt names {name:?}, which is not an implicit_after operator"
+            )));
+        }
+    }
+    let mut implicit_after = Vec::new();
+    for (k, e) in se.implicit_after.iter().enumerate() {
+        let name = &e.op;
+        let what = format!("split_explicit {id}: implicit_after entry {k} ({name:?})");
+        let Some(fi) = se.fast.iter().position(|f| f == &e.after) else {
+            return Err(Error::Config(format!(
+                "{what}: after names {:?}, which is not a fast operator of the node",
+                e.after
+            )));
+        };
+        if pb.algebraic.contains_key(name) {
+            return Err(Error::Config(format!("{what}: the operator is algebraic")));
+        }
+        let part = if se.slow.contains(name) {
+            Some("slow")
+        } else if se.fast.contains(name) {
+            Some("fast")
+        } else if se.scalar.contains(name) || se.scalar_last.contains(name) {
+            Some("scalar")
+        } else if se.finish_last.contains(name) {
+            Some("finish_last")
+        } else if slow.frozen.iter().any(|op| op.name() == name.as_str()) {
+            Some("frozen")
+        } else if se.implicit_after[..k].iter().any(|x| &x.op == name) {
+            Some("an earlier implicit_after entry")
+        } else {
+            None
+        };
+        if let Some(part) = part {
+            return Err(Error::Config(format!(
+                "{what}: the operator is also {part}"
+            )));
+        }
+        let op = pb.operator(name).ok_or_else(|| {
+            Error::Config(format!("{what}: no operator named {name:?} in {}", pb.name))
+        })?;
+        let after_dofs = &fast[fi].dofs;
+        let writes = op.writes();
+        if let Some(j) = writes.iter().find(|j| after_dofs.binary_search(j).is_err()) {
+            return Err(Error::Config(format!(
+                "{what}: the operator writes DOF {j} ({:?}), which {:?} does not write; it may write only states of the fast operator it follows",
+                pb.variables[*j], e.after
+            )));
+        }
+        let mut reform = Vec::new();
+        for v in &e.reform {
+            for j in variable_dofs(pb, v)? {
+                if after_dofs.binary_search(&j).is_err() {
+                    return Err(Error::Config(format!(
+                        "{what}: reform names {v:?}, which {:?} does not write",
+                        e.after
+                    )));
+                }
+                if writes.binary_search(&j).is_ok() {
+                    return Err(Error::Config(format!(
+                        "{what}: reform names {v:?}, which the operator itself writes"
+                    )));
+                }
+                reform.push(j);
+            }
+        }
+        reform.sort_unstable();
+        reform.dedup();
+        let mut v = json!({"leaf": name, "alg": "BackwardEuler", "dt": "step"});
+        if let Some(bindings) = se.implicit_after_bind_dt.get(name) {
+            v["bind_dt"] = json!(bindings);
+        }
+        let leaf = build_leaf(
+            &leaf_node(v)?,
+            &format!("{id}.implicit_after.{name}"),
+            pb,
+            needs,
+        )?;
+        implicit_after.push(crate::split::ImplicitAfterSpec {
+            after: fi,
+            leaf,
+            reform,
+            theta: fast_theta[fi],
+        });
+    }
+    let mut slow_only: Vec<usize> = slow
+        .dofs
+        .iter()
+        .chain(scalar.iter().flat_map(|l| l.dofs.iter()))
+        .chain(frozen_first.iter().flat_map(|l| l.dofs.iter()))
+        .copied()
+        .filter(|j| !fast_dofs.contains(j))
+        .collect();
+    slow_only.sort_unstable();
+    slow_only.dedup();
+    let fast_ops = fast
+        .iter()
+        .chain(implicit_after.iter().map(|e| &e.leaf))
+        .flat_map(|f| &f.ops);
+    let holders = fast_ops.filter(|op| op.holds());
+    let holds_any = holders.clone().next().is_some();
+    if !hold_first.is_empty() {
+        let mut inputs = BTreeSet::new();
+        for op in holders {
+            let names = op.hold_first_inputs().ok_or_else(|| {
+                Error::Config(format!(
+                    "split_explicit {id}: operator {} has held inputs but does not support hold_first",
+                    op.name()
+                ))
+            })?;
+            inputs.extend(names.iter());
+        }
+        if let Some(o) = hold_first.iter().find(|o| !inputs.contains(o)) {
+            return Err(Error::Config(format!(
+                "split_explicit {id}: hold_first names {o:?}, which no fast operator holds"
+            )));
+        }
+    }
+    Ok(crate::split::SplitSpec {
+        id: id.to_string(),
+        slow,
+        fast,
+        scalar,
+        scalar_last,
+        finish_last,
+        frozen_first,
+        implicit_after,
+        scalar_binds,
+        finish_binds,
+        stage_maps,
+        slow_only,
+        substeps: se.substeps,
+        stage_jacobian: se.stage_jacobian,
+        next_group: std::sync::atomic::AtomicU64::new(1),
+        holds_any,
+        work: Default::default(),
     })
 }
 
@@ -793,6 +2855,12 @@ fn scope_plan<T: Scalar>(
         method: x.method.clone(),
         dt_mode: x.dt_mode,
         abstol,
+        // D213: a species is a state, so its cells are all left out or none.
+        skip: if x.tol.skip.is_empty() {
+            Vec::new()
+        } else {
+            (0..n).map(|i| x.tol.skip[i * ncells]).collect()
+        },
         reltol: x.tol.reltol,
         controller: x.controller.clone(),
         dt0: x.dt0,
@@ -913,11 +2981,196 @@ fn imex_partition(
     Ok(parts)
 }
 
+/// The `column` storage of a banded leaf (spec/operator-interface.md §4,
+/// §8.3, D131, D153, D191) over its state vector `dofs`. Its columns hold
+/// the states the leaf's own operators `ops` write: some operator is a
+/// column operator over those (`column_variables`), and all of those agree.
+/// A state with levels is in the columns' bands, its other axes inside each
+/// level; one without is in the columns' borders. The other DOFs of the
+/// leaf, which only its frozen operators write (D145), are decoupled. The
+/// half-bandwidths are the largest distances below and above the diagonal,
+/// in level-major local indices, of the band entries of the operators the
+/// method differentiates inside the bands; their entries from a column row
+/// into a decoupled DOF are the couplings.
+fn column_structure<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    dofs: &[usize],
+    in_w: impl Fn(usize) -> bool,
+    id: &str,
+) -> Result<(Structure, Arc<ColumnLayout>), Error> {
+    let refuse = |why: &str| {
+        Error::Config(format!(
+            "leaf {id}: linsolve banded needs column storage (operator-interface.md §4, §8.3): {why}"
+        ))
+    };
+    let mut own: Vec<usize> = ops.iter().flat_map(|o| o.writes()).collect();
+    own.sort_unstable();
+    own.dedup();
+    let mut col: Option<ColumnVariables> = None;
+    for o in ops {
+        if let Some(c) = o.column_variables(&own) {
+            match &col {
+                None => col = Some(c),
+                Some(c0) if *c0 == c => {}
+                Some(_) => return Err(refuse("its column operators disagree on the columns")),
+            }
+        }
+    }
+    let Some(c) = col else {
+        return Err(refuse(
+            "no column operator over the states the leaf's own operators write: each must be \
+             whole, hold its axis (or a face set of it) at one dimension at most, and have the \
+             same horizontal index sets of the same extents, and one must hold the axis",
+        ));
+    };
+    let leaf = |j: usize| dofs.binary_search(&j).ok();
+    let vars: Vec<ColumnVar> = c
+        .vars
+        .iter()
+        .map(|var| ColumnVar {
+            start: leaf(var.start).expect("a column variable of the leaf"),
+            dims: var.dims.clone(),
+        })
+        .collect();
+    let mut entries = Vec::new();
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
+            continue;
+        }
+        for (r, cc) in o.band_entries() {
+            if let (Some(lr), Some(lc)) = (leaf(r), leaf(cc)) {
+                entries.push((lr, lc));
+            }
+        }
+    }
+    let layout = ColumnLayout::new(dofs.len(), c.ncols, &vars, entries).map_err(|e| refuse(&e))?;
+    // D131's uniform structure, when the layout is one: no decoupled DOFs
+    // and every variable of one shape without other axes.
+    let uniform = ops
+        .iter()
+        .find_map(|o| o.column_over(&own))
+        .filter(|u| layout.decoupled().is_empty() && u.n == vars.len());
+    let legacy = match uniform {
+        Some(u) => Structure::Column {
+            ncols: u.ncols,
+            n: u.n,
+            nv: u.nv,
+            stride: u.stride,
+            kl: layout.kl(),
+            ku: layout.ku(),
+        },
+        None => Structure::Dense,
+    };
+    Ok((legacy, Arc::new(layout)))
+}
+
+/// A leaf's `cell_block` storage (spec/operator-interface.md §4, §8.3,
+/// D179): every operator whose Jacobian the method forms (`in_w`) is
+/// pointwise with a `structure.block`, those of `cell_block` class name the
+/// same cell axes (and there is at least one), and every state variable of
+/// the leaf is whole and holds each cell axis at one dimension, with the
+/// same extents. One block per cell (column-major over the cell axes), each
+/// holding the leaf's DOFs in that cell in leaf order. Why it has none,
+/// otherwise; a band point of those operators that joins two cells is an
+/// error of the implementation.
+fn cell_block_structure<T: Scalar>(
+    ops: &[Arc<dyn Operator<T>>],
+    dofs: &[usize],
+    in_w: impl Fn(usize) -> bool,
+) -> Result<Arc<CellBlockLayout>, String> {
+    let mut axes: Option<Vec<String>> = None;
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
+            continue;
+        }
+        match o.cell_axes() {
+            None => {
+                return Err(format!(
+                    "operator {} is not pointwise with a structure.block",
+                    o.name()
+                ))
+            }
+            Some(None) => {}
+            Some(Some(a)) => match &axes {
+                None => axes = Some(a),
+                Some(b) if *b == a => {}
+                Some(b) => {
+                    return Err(format!(
+                        "operator {}'s cell axes {a:?} are not {b:?}",
+                        o.name()
+                    ))
+                }
+            },
+        }
+    }
+    let axes = axes.ok_or("no operator has a cell_block structure")?;
+    let cells = ops
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| in_w(k))
+        .find_map(|(_, o)| o.cells_over(dofs, &axes))
+        .ok_or_else(|| {
+            format!(
+                "a state variable of the leaf is not whole or does not hold each cell axis \
+                 {axes:?} at one dimension with the same extents"
+            )
+        })?;
+    let ncells = cells.iter().max().map_or(0, |&c| c + 1);
+    let mut blocks = vec![Vec::new(); ncells];
+    for (i, &c) in cells.iter().enumerate() {
+        blocks[c].push(i);
+    }
+    blocks.retain(|b| !b.is_empty());
+    let layout = CellBlockLayout::new(dofs.len(), blocks)?;
+    // Each DOF's place in the leaf, by a table: at a subcycle's group the
+    // band points are the whole operator's and most lie outside the leaf.
+    let mut place = vec![usize::MAX; dofs.last().map_or(0, |&j| j + 1)];
+    for (i, &j) in dofs.iter().enumerate() {
+        place[j] = i;
+    }
+    let leaf = |j: usize| place.get(j).copied().filter(|&i| i != usize::MAX);
+    for (k, o) in ops.iter().enumerate() {
+        if !in_w(k) {
+            continue;
+        }
+        for (r, c) in o.band_entries() {
+            if let (Some(lr), Some(lc)) = (leaf(r), leaf(c)) {
+                layout
+                    .offset(lr, lc)
+                    .map_err(|e| format!("operator {}: {e}", o.name()))?;
+            }
+        }
+    }
+    Ok(Arc::new(layout))
+}
+
+/// Uniform independent blocks of the Jacobian restricted to this leaf's DOFs.
+fn interleaved_blocks(dofs: &[usize], points: &[(usize, usize, usize)]) -> Option<Structure> {
+    // With species-major block storage, local DOF i belongs to block i % nblocks.
+    // Each row-column difference must be divisible by nblocks, as must the
+    // leaf length. Their GCD gives the largest such uniform decomposition.
+    let mut nblocks = dofs.len();
+    for &(_, row, col) in points {
+        if let (Ok(r), Ok(c)) = (dofs.binary_search(&row), dofs.binary_search(&col)) {
+            let mut offset = r.abs_diff(c);
+            while offset != 0 {
+                (nblocks, offset) = (offset, nblocks % offset);
+            }
+            if nblocks == 1 {
+                return None;
+            }
+        }
+    }
+    (nblocks > 1).then(|| Structure::BlockDiagonal {
+        ncells: nblocks,
+        n: dofs.len() / nblocks,
+    })
+}
+
 /// The leaf's `linsolve` (spec/run-config.md §4.2). Omitted or `"auto"`, it
 /// is `block_lu` with pivoting for a `block_diagonal` leaf and `dense_lu`
 /// otherwise; `block_lu` pivots unless `pivot` is false. `dense_lu` is
-/// accepted on either structure (the leaf then stores its Jacobian dense). Without a planner
-/// (M2) the Rust implementation offers only these two direct solvers.
+/// accepted on either structure (the leaf then stores its Jacobian dense).
 fn linsolve(
     v: Option<&serde_json::Value>,
     structure: Structure,
@@ -931,9 +3184,11 @@ fn linsolve(
             "auto" => None,
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
+            "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
+            "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                 )))
             }
         },
@@ -973,9 +3228,38 @@ fn linsolve(
                         pivot: opts.get("pivot").and_then(Value::as_bool).unwrap_or(true),
                     })
                 }
+                "sparse_block_lu" => {
+                    let Value::Object(opts) = opts else {
+                        return Err(Error::Config(format!("leaf {id}: sparse_block_lu options {opts}")));
+                    };
+                    for (key, val) in opts {
+                        match (key.as_str(), val.as_u64()) {
+                            ("refine", Some(0)) => {}
+                            ("refine", Some(_)) => {
+                                return Err(Error::Unimplemented(format!(
+                                    "leaf {id}: sparse_block_lu.refine needs low-precision factors (M5)"
+                                )))
+                            }
+                            _ => {
+                                return Err(Error::Config(format!(
+                                    "leaf {id}: sparse_block_lu.{key} = {val} (refine takes a non-negative integer)"
+                                )))
+                            }
+                        }
+                    }
+                    Some(LinsolveKind::SparseBlockLu)
+                }
+                "banded" => match opts {
+                    Value::Object(o) if o.is_empty() => Some(LinsolveKind::Banded),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: banded takes no options, not {opts}"
+                        )))
+                    }
+                },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented at M1 (dense_lu, block_lu)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
                     )))
                 }
             }
@@ -990,6 +3274,9 @@ fn linsolve(
     match (kind, block) {
         (LinsolveKind::BlockLu { .. }, false) => Err(Error::Config(format!(
             "leaf {id}: block_lu needs a block_diagonal leaf (operator-interface.md §2)"
+        ))),
+        (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
+            "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         _ => Ok(kind),
     }
@@ -1021,6 +3308,7 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
         None | Some("auto") | Some("PI") => ControllerKind::PI,
         Some("I") => ControllerKind::I,
         Some("PID") => ControllerKind::PID,
+        Some("KPP") => ControllerKind::KPP,
         Some(o) => return Err(Error::Config(format!("leaf {id}: controller {o:?}"))),
     };
     match c.dt_scope.as_deref() {
@@ -1029,7 +3317,7 @@ fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<Contr
     }
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
-        Tolerances { abstol, reltol },
+        Tolerances::new(abstol, reltol),
         kind,
         dur(&c.dt0)?,
         dur(&c.dtmin)?.unwrap_or(0.0),
@@ -1077,9 +3365,14 @@ pub enum AdjRecord<T> {
 }
 
 /// Executes the schedule over one macro step.
-struct Exec<'a, T: Scalar> {
+struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
-    p: &'a [f64],
+    /// The revised initial state used as the default for algebraic solves
+    /// in a resident run.
+    initial_defaults: Option<&'a [T]>,
+    /// The parameters, owned once a map with parameter targets has run in
+    /// this macro step (D146).
+    p: std::borrow::Cow<'a, [f64]>,
     macro_index: usize,
     macro_dt: f64,
     persist: &'a mut [LeafPersist],
@@ -1093,12 +3386,23 @@ struct Exec<'a, T: Scalar> {
     /// §8.4.1).
     no_reuse: Vec<f64>,
     stop_states: Vec<(f64, Vec<T>)>,
+    sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
     rhs_calls: u64,
     /// The integral term's increment over this macro step (D26).
     integral: f64,
     occ: HashMap<String, usize>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
+    /// The end of each `every` node's last firing, by id (§4.9), and the
+    /// run's start, the end of none.
+    every_last: HashMap<String, f64>,
+    t_start: f64,
+    /// Maps in an `every` child see the state at the current firing.
+    min_map_time: f64,
+    /// A group run on a thread (D208): the lowest index of a group that
+    /// failed, shared by the threads, and this group's index. A group after
+    /// a failed one stops at its next substep: its result is never merged.
+    stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
 }
 
 /// What one macro step produced.
@@ -1111,18 +3415,76 @@ pub struct MacroOut<T> {
     pub rhs_calls: u64,
     /// The increment of the integrated auxiliary state `q` (spec/adjoint.md §2.1).
     pub integral: f64,
+    /// Under `step.after` (D138), the macro step's end and its reason.
+    pub lead_step: Option<(f64, String)>,
+    /// The parameters at its end, when a map with parameter targets changed
+    /// them (D146).
+    pub p: Option<Vec<f64>>,
 }
 
-impl<'a, T: Scalar> Exec<'a, T> {
+/// The first pair's size from its estimate `h` (spec/methods.md §18.3,
+/// D211): `h`, or `hmax` when `[a, a + h]` has no representable midpoint
+/// strictly inside it (a NaN or infinite `h`, or one of about one machine
+/// epsilon of `a`, which a NaN in the estimate's first evaluation gives).
+pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
+    let b = a + h;
+    let mid = a + (b - a) / 2.0;
+    if a < mid && mid < b {
+        h
+    } else {
+        hmax
+    }
+}
+
+/// A record a group made with occurrence numbers from 0 (`local`, its
+/// counts) gets the occurrence it has when the groups run one after
+/// another: the count `base` the groups before it reached, plus its own.
+fn renumber_path(
+    r: &mut TapeRecord,
+    macro_index: usize,
+    local: &HashMap<String, usize>,
+    base: &HashMap<String, usize>,
+) {
+    let path = match r {
+        TapeRecord::Leaf { path, .. }
+        | TapeRecord::Subcycle { path, .. }
+        | TapeRecord::Map { path, .. }
+        | TapeRecord::Macro { path, .. }
+        | TapeRecord::Solve { path, .. } => path,
+    };
+    let prefix = format!("{macro_index}/");
+    let Some(rest) = path.strip_prefix(&prefix) else {
+        return;
+    };
+    let (id, k) = if local.contains_key(rest) {
+        (rest.to_string(), 0)
+    } else {
+        match rest.rsplit_once('#') {
+            Some((id, k)) if local.contains_key(id) => match k.parse::<usize>() {
+                Ok(k) => (id.to_string(), k),
+                Err(_) => return,
+            },
+            _ => return,
+        }
+    };
+    let b = base.get(&id).copied().unwrap_or(0);
+    *path = invocation_path(macro_index, &id, b + k);
+}
+
+fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("{macro_index}/{id}")
+    } else {
+        format!("{macro_index}/{id}#{occurrence}")
+    }
+}
+
+impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn path(&mut self, id: &str) -> String {
-        let o = self.occ.entry(id.to_string()).or_insert(0);
-        let p = if *o == 0 {
-            format!("{}/{}", self.macro_index, id)
-        } else {
-            format!("{}/{}#{}", self.macro_index, id, o)
-        };
-        *o += 1;
-        p
+        let occurrence = self.occ.entry(id.to_string()).or_insert(0);
+        let path = invocation_path(self.macro_index, id, *occurrence);
+        *occurrence += 1;
+        path
     }
 
     fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
@@ -1137,6 +3499,823 @@ impl<'a, T: Scalar> Exec<'a, T> {
         }
     }
 
+    /// Under replay, the subcycle record at `path` must be this
+    /// invocation's, with the same number of substeps `n` (spec/tape.md §3).
+    fn check_subcycle(
+        &self,
+        path: &str,
+        t0: f64,
+        delta: f64,
+        n: usize,
+        whose: &str,
+    ) -> Result<(), Error> {
+        match self.recorded(path)? {
+            None => Ok(()),
+            Some(TapeRecord::Subcycle { t, dt, n: nrec, .. }) => {
+                if t.to_bits() != t0.to_bits() || dt.to_bits() != delta.to_bits() {
+                    return Err(Error::Run(format!(
+                        "replay: {path} was recorded at t = {t:?}, dt = {dt:?}, invoked at t = {t0:?}, dt = {delta:?}"
+                    )));
+                }
+                if *nrec != n {
+                    return Err(Error::Run(format!(
+                        "replay: subcycle {path}: tape has {nrec} substeps, {whose} {n}"
+                    )));
+                }
+                Ok(())
+            }
+            Some(_) => Err(Error::Run(format!(
+                "replay: {path} is not a subcycle record"
+            ))),
+        }
+    }
+
+    /// Advance a range of children, retaining only the requested increments.
+    /// The root's step.after prefix and suffix share the same history.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_sequence(
+        &mut self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        range: std::ops::Range<usize>,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
+        for i in range {
+            let Some(inc) = increments else {
+                self.exec(&children[i], u, t0, t1, false)?;
+                continue;
+            };
+            let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
+            let params = (!inc.read[i].is_empty()).then(|| {
+                let mut p = self.p.to_vec();
+                for &(param, source, slot) in &inc.read[i] {
+                    p[param] = history[source][slot];
+                }
+                p
+            });
+            self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
+            for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
+                *value = u[j].to_f64() - *value;
+            }
+            history.push(before);
+        }
+        Ok(())
+    }
+
+    /// A grouped subcycle's leading solves (`after`, D182) at `a`: the
+    /// first `after` children of its sequence over `[a, a]`. Returns the
+    /// sequence's increment history.
+    fn lead(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        u: &mut [T],
+        a: f64,
+    ) -> Result<Vec<Vec<f64>>, Error> {
+        let mut history = Vec::new();
+        if after > 0 {
+            let SNode::Sequence {
+                children,
+                increments,
+                ..
+            } = child
+            else {
+                unreachable!("a subcycle's after needs a sequence child");
+            };
+            self.exec_sequence(
+                children,
+                increments.as_ref(),
+                0..after,
+                &mut history,
+                u,
+                a,
+                a,
+            )?;
+        }
+        Ok(history)
+    }
+
+    /// The rest of a substep over `[a, b]`: the children after the leading
+    /// solves, or the whole child without `after`.
+    #[allow(clippy::too_many_arguments)]
+    fn rest(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &mut [T],
+        a: f64,
+        b: f64,
+    ) -> Result<(), Error> {
+        if after == 0 {
+            return self.exec(child, u, a, b, false);
+        }
+        let SNode::Sequence {
+            children,
+            increments,
+            ..
+        } = child
+        else {
+            unreachable!("a subcycle's after needs a sequence child");
+        };
+        self.exec_sequence(
+            children,
+            increments.as_ref(),
+            after..children.len(),
+            history,
+            u,
+            a,
+            b,
+        )
+    }
+
+    /// The leading nodes' records `tape_out[r]`, solves' and maps', get
+    /// the substep's length (D182, D196).
+    fn stamp_solves(&mut self, r: std::ops::Range<usize>, dt: f64) {
+        stamp_lead(&mut self.tape_out[r], dt);
+    }
+
+    /// Group `g`'s substeps under limits (spec/methods.md §18.2): each runs
+    /// the group's leading solves, takes its size from the limits at the
+    /// group, and runs the rest of the child at the group. Returns the
+    /// number of substeps.
+    #[allow(clippy::too_many_arguments)]
+    fn group_limited(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        spec: &LimitSpec,
+        g: usize,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        let (mut a, mut n) = (t0, 0usize);
+        while a != t1 {
+            self.check_stop()?;
+            let r0 = self.tape_out.len();
+            let mut history = self.lead(&gr.child, after, u, a)?;
+            let r1 = self.tape_out.len();
+            let (h, _, isstop) = spec.step_at(u, &self.p, a, t1, "remaining", g)?;
+            let b = if isstop { t1 } else { a + h };
+            self.stamp_solves(r0..r1, b - a);
+            self.rest(&gr.child, after, &mut history, u, a, b)?;
+            a = b;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
+    /// doubling, each pair of half substeps compared with one whole one on
+    /// the group's error elements, sized by an I controller of the child's
+    /// order (D210; γ 0.9, qmin 0.2, qmax 10) from a first pair estimated
+    /// from the child's leaves (D211), and capped by the limits at the
+    /// group. Each trial holds the observeds `tolerance.hold` names at
+    /// their first values in it (D209). A discarded run leaves no record on
+    /// the tape and the persistent state of the group's leaves as it found
+    /// it. Returns the number of substeps, two per accepted pair.
+    #[allow(clippy::too_many_arguments)]
+    fn group_doubling(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        spec: Option<&LimitSpec>,
+        g: usize,
+        tol: &GroupTolerance,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        const GAMMA: f64 = 0.9;
+        const QMIN: f64 = 0.2;
+        const QMAX: f64 = 10.0;
+        #[derive(Clone, Copy)]
+        struct LocatedEvent {
+            end: f64,
+            crossed_size: f64,
+            probe_end: Option<f64>,
+        }
+        let reltol = tol.reltol;
+        let expo = 1.0 / (f64::from(tol.order) + 1.0);
+        let loc = tol.locate.as_ref();
+        // D212: the group's elements of the switching document's entries.
+        // Elements found repeating a switch (a sliding surface) leave them
+        // for the rest of the invocation.
+        let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
+        let (mut a, mut n) = (t0, 0usize);
+        let mut proposal = f64::NAN;
+        // D212: the leading nodes' run at the end of an accepted trial that
+        // was tested for crossing, which the next trial starts from: their
+        // history, their records' range and the regime they leave.
+        let mut carried: Option<(Vec<Vec<f64>>, usize, usize, Regime)> = None;
+        // D212: after an accepted event trial, the regimes at the start and
+        // the end of the trial that crossed.
+        let mut pre_event: Option<(Regime, Regime)> = None;
+        while a != t1 {
+            self.check_stop()?;
+            // Keep this start's Jacobians through retries and the locator,
+            // then discard them when an accepted pair moves the start.
+            let _reuse = tol
+                .reuse_jacobian
+                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+            let (history, r0, r1, regime) = match carried.take() {
+                Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
+                None => {
+                    let r0 = self.tape_out.len();
+                    let history = self.lead(&gr.child, after, u, a)?;
+                    let r1 = self.tape_out.len();
+                    // After an event, the regime of the switched
+                    // iterate the event trial repeats: its end is in it by
+                    // construction, which a fresh evaluation need not
+                    // confirm where the regime comes of a solve converged
+                    // only to its tolerance.
+                    let regime = match (loc, &pre_event) {
+                        (Some(_), Some((_, post))) => Some(post.clone()),
+                        (Some(l), None) => Some(l.eval(u, &self.p, a)?),
+                        (None, _) => None,
+                    };
+                    (history, r0, r1, regime)
+                }
+            };
+            let lim = match spec {
+                Some(s) => s.limit_at(u, &self.p, a, g)?.0,
+                None => f64::INFINITY,
+            };
+            let y: Vec<T> = u.to_vec();
+            let persist: Vec<LeafPersist> =
+                gr.leaves.iter().map(|&k| self.persist[k].clone()).collect();
+            let occ = self.occ.clone();
+            // The parameters too: a map with parameter targets (D146) in
+            // the child changes them.
+            let params = self.p.clone();
+            let restore = |this: &mut Self, mark: usize| {
+                this.tape_out.truncate(mark);
+                for (&k, p) in gr.leaves.iter().zip(&persist) {
+                    this.persist[k] = p.clone();
+                }
+                this.occ = occ.clone();
+                this.p = params.clone();
+            };
+            // D212: every leaf holds the located regimes at their values
+            // at the trial's start.
+            let preset: Arc<[Vec<f64>]> = match (loc, &regime) {
+                (Some(l), Some(r)) => r.values[..l.located.len()].iter().cloned().collect(),
+                _ => Arc::from([]),
+            };
+            let hold_scope = || {
+                (!tol.hold.is_empty())
+                    .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
+            };
+            // D211: the first pair's size is estimated from the child's
+            // leaves at the state the leading nodes leave.
+            if proposal.is_nan() {
+                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
+            }
+            let mut h = proposal.min(lim).min(t1 - a);
+            let mut rejected_end = None;
+            // Verify the error just before the switch before taking the
+            // event pair across it.
+            let mut event: Option<LocatedEvent> = None;
+            // D212: the regimes at the start and the end of the trial that
+            // crossed.
+            let mut event_from: Option<(Regime, Regime)> = None;
+            loop {
+                self.check_stop()?;
+                // Once a trial is rejected, the landing tolerance must not
+                // snap its shorter retry back to the same endpoint; an event
+                // trial ends where the location put it.
+                let probe = event.and_then(|e| e.probe_end).is_some();
+                let b = match event {
+                    Some(e) => e.probe_end.unwrap_or(e.end),
+                    None if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 => t1,
+                    None => a + h,
+                };
+                let m = a + (b - a) / 2.0;
+                if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
+                    return Err(Error::Run(format!(
+                        "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
+                    )));
+                }
+                let mark = self.tape_out.len();
+                // D209: the trial's held observeds, from its first step on.
+                let trial = hold_scope();
+                // One substep over [a, b], compared with and then
+                // discarded. For events, compare on the pre-switch side,
+                // then take only the two halves over the event interval.
+                let y1 = if event.is_none() || probe {
+                    let mut y1 = y.clone();
+                    self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    restore(self, mark);
+                    Some(y1)
+                } else {
+                    None
+                };
+                // Two over [a, m] and [m, b].
+                let mut y2 = y.clone();
+                self.rest(&gr.child, after, &mut history.clone(), &mut y2, a, m)?;
+                let rm = self.tape_out.len();
+                let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
+                // D215: a trial tested for crossing is tested at its
+                // midpoint too, after the leading nodes there.
+                let rmid = match (loc, &regime, event) {
+                    (Some(l), Some(_), None) => Some(l.eval(&y2, &self.p, m)?),
+                    _ => None,
+                };
+                // The midpoint's leading records belong to the second half.
+                let rm1 = self.tape_out.len();
+                self.stamp_solves(rm..rm1, b - m);
+                self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
+                drop(trial);
+                // Near a switch at the trial's start, the regime labels
+                // can differ even when the states agree to tolerance.
+                let e = match &y1 {
+                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
+                    None => f64::NAN,
+                    Some(y1) if !gr.err.is_empty() => {
+                        let mut sum = 0.0;
+                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                            let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
+                            let sc = at + reltol * u0.abs().max(v2.abs());
+                            let r = (v2 - v1) / sc;
+                            sum += r * r;
+                        }
+                        (sum / gr.err.len() as f64).sqrt()
+                    }
+                    Some(_) => 0.0,
+                };
+                // D213: a pure output is not in the norm, but a non-finite
+                // value of it rejects the trial as a non-finite E does.
+                let e = if gr.skipped.iter().all(|&j| {
+                    y1.as_ref().is_none_or(|v| v[j].to_f64().is_finite())
+                        && y2[j].to_f64().is_finite()
+                }) {
+                    e
+                } else {
+                    f64::NAN
+                };
+                let q = if e == 0.0 {
+                    1.0 / QMAX
+                } else {
+                    (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
+                };
+                if e <= 1.0 {
+                    if let Some(e) = &mut event {
+                        if e.probe_end.take().is_some() {
+                            restore(self, mark);
+                            continue;
+                        }
+                    }
+                    // D212: a trial not located is tested for crossing at
+                    // its end, after the leading nodes the next trial
+                    // starts from, and (D215) at its midpoint: a trial
+                    // whose midpoint is past a switch can end in the
+                    // regime it started in, its maps and solves having
+                    // taken the new one at the midpoint and its leaves
+                    // the held one after it.
+                    if let (Some(l), Some(ra), None, Some(rmid)) = (loc, &regime, event, &rmid) {
+                        // What the leading nodes at b change besides the
+                        // state, to drop their run when no trial follows.
+                        let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
+                        let rb0 = self.tape_out.len();
+                        let mut yb = y2.clone();
+                        let hb = self.lead(&gr.child, after, &mut yb, b)?;
+                        let rb1 = self.tape_out.len();
+                        let rb = l.eval(&yb, &self.p, b)?;
+                        // Right after an event, the elements it changed
+                        // that change again are taken held, for the rest
+                        // of the invocation.
+                        let all = either(l.changed(&masks, ra, &rb), &l.changed(&masks, ra, rmid));
+                        if let Some((pre, post)) = &pre_event {
+                            masks = l.without_repeats(&masks, (pre, post), ra, &rb);
+                            masks = l.without_repeats(&masks, (pre, post), ra, rmid);
+                        }
+                        let live = masks.clone();
+                        let changed =
+                            either(l.changed(&live, ra, &rb), &l.changed(&live, ra, rmid));
+                        let slides = !changed.iter().any(|&c| c) && all.iter().any(|&c| c);
+                        if changed.iter().any(|&c| c) {
+                            // It crossed: located, neither accepted nor
+                            // rejected.
+                            restore(self, mark);
+                            let mut mon = l.monitors(&live, &changed, ra, &rb);
+                            for x in l.monitors(&live, &changed, ra, rmid) {
+                                if !mon.iter().any(|y| (y.0, y.1) == (x.0, x.1)) {
+                                    mon.push(x);
+                                }
+                            }
+                            let (lo, hi, rhi) = self.locate_regime(
+                                gr,
+                                after,
+                                l,
+                                &live,
+                                &mon,
+                                ra,
+                                rmid,
+                                rb,
+                                &y,
+                                &history,
+                                a,
+                                b,
+                                &|| hold_scope(),
+                                &restore,
+                                mark,
+                            )?;
+                            let end = if hi == b - a { b } else { a + hi };
+                            let left = a + lo;
+                            let mid = a + (left - a) / 2.0;
+                            LOCATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            event = Some(LocatedEvent {
+                                end,
+                                crossed_size: b - a,
+                                probe_end: (a < mid && mid < left).then_some(left),
+                            });
+                            event_from = Some((ra.clone(), rhi));
+                            h = end - a;
+                            continue;
+                        }
+                        // Not crossed, or, right after an event, crossed
+                        // only the switches it took again: back (a sliding
+                        // surface, where both regimes drive the state to
+                        // the switch) or once more (a switch the event did
+                        // not take, as where the regime comes of a solve
+                        // converged only to its tolerance). That trial is
+                        // taken held, as without `locate` (D209).
+                        if slides {
+                            LOCATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.stamp_solves(r0..r1, b - a);
+                        proposal = (b - a) / q;
+                        if b == t1 {
+                            // No trial follows in this invocation: the state
+                            // at t1 is y2, as without `locate`, and the run
+                            // of the leading nodes at t1 is dropped (the next
+                            // invocation runs them at its own start).
+                            self.tape_out.truncate(rb0);
+                            self.occ = occ_b;
+                            self.p = p_b;
+                            u.copy_from_slice(&y2);
+                        } else {
+                            u.copy_from_slice(&yb);
+                            carried = Some((hb, rb0, rb1, rb));
+                        }
+                        a = b;
+                        n += 2;
+                        pre_event = None;
+                        break;
+                    }
+                    u.copy_from_slice(&y2);
+                    self.stamp_solves(r0..r1, b - a);
+                    proposal = match event {
+                        Some(e) => e.crossed_size,
+                        None => (b - a) / q,
+                    };
+                    pre_event = event_from.take();
+                    a = b;
+                    n += 2;
+                    break;
+                }
+                restore(self, mark);
+                rejected_end = Some(b);
+                event = None;
+                event_from = None;
+                h = if e.is_finite() {
+                    (b - a) / q
+                } else {
+                    (b - a) * QMIN
+                };
+                h = h.min(lim).min(t1 - a);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Locates the switch of a trial from `a` to `b` that crossed
+    /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
+    /// trial sizes, at most [`location_tol`] wide, such that the
+    /// second run of a trial of size `lo` is in the regime `ra` of its
+    /// start at its midpoint and its end and that of size `hi` is not. Each
+    /// iterate runs the two halves from the state `y` the leading nodes
+    /// left at `a` (their `history`) under the trial holds `scope` gives,
+    /// evaluates the switching document after the leading nodes at its
+    /// midpoint and at its end, and is discarded (`restore` to `mark`).
+    /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
+    /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
+    /// and end `rb`). Returns the bracket and the regime at the end of the
+    /// `hi` iterate (`rb` when no iterate switched).
+    /// A bracket still wider
+    /// than the tolerance after 200 iterates ends the run with
+    /// `LocationFailure` (spec/methods.md §12).
+    #[allow(clippy::too_many_arguments)]
+    fn locate_regime(
+        &mut self,
+        gr: &GroupRun,
+        after: usize,
+        l: &GroupLocate,
+        masks: &[Option<Vec<bool>>],
+        mon: &[(usize, usize, f64)],
+        ra: &Regime,
+        rm: &Regime,
+        rb: Regime,
+        y: &[T],
+        history: &[Vec<f64>],
+        a: f64,
+        b: f64,
+        scope: &dyn Fn() -> Option<TrialHoldScope>,
+        restore: &dyn Fn(&mut Self, usize),
+        mark: usize,
+    ) -> Result<(f64, f64, Regime), Error> {
+        let tol = location_tol(a, b);
+        let mut loc = crate::locate::SwitchLocator::new(
+            b - a,
+            tol,
+            located_phi(mon, ra),
+            run_phi(mon, rm, &rb),
+            !mon.is_empty(),
+        );
+        let mut rhi = rb;
+        while let Some(x) = loc.next() {
+            LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (bx, mx) = (a + x, a + x / 2.0);
+            let trial = scope();
+            let mut yx = y.to_vec();
+            self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
+            let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
+            let rmx = l.eval(&yx, &self.p, mx)?;
+            self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
+            drop(trial);
+            self.lead(&gr.child, after, &mut yx, bx)?;
+            let r = l.eval(&yx, &self.p, bx)?;
+            restore(self, mark);
+            // D215: switched at its midpoint or its end.
+            let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
+                || l.changed(masks, ra, &r).iter().any(|&c| c);
+            loc.update(x, switched, run_phi(mon, &rmx, &r));
+            if switched {
+                rhi = r;
+            }
+        }
+        if loc.hi() - loc.lo() > tol {
+            return Err(Error::Run(format!(
+                "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
+                a + loc.lo(),
+                a + loc.hi(),
+                loc.iterates()
+            )));
+        }
+        Ok((loc.lo(), loc.hi(), rhi))
+    }
+
+    /// The size of a group's first step-doubling pair (spec/methods.md
+    /// §18.3, D211): the first step of spec/methods.md §9 over the group's
+    /// error elements, with the subcycle's tolerances and the child's
+    /// order, its right-hand side the sum of the child's leaves' at the
+    /// model state `u` with only the error elements changed, each leaf's
+    /// held inputs and frozen operators taken at `u` and its bound
+    /// parameters for a node of Δ `hmax`, the first pair's largest size.
+    /// §9's `1e-6` floor is `1e-6 hmax` here, relative to the interval. An
+    /// estimate that is not finite, or too small to halve (a NaN in the
+    /// first evaluation gives about one machine epsilon of `a`), gives
+    /// `hmax`: the pair is tried at the limit and shrunk as a rejection is.
+    fn first_pair(
+        &mut self,
+        gr: &GroupRun,
+        u: &[T],
+        a: f64,
+        hmax: f64,
+        reltol: f64,
+        order: u32,
+    ) -> f64 {
+        let sched = self.sched;
+        let p = self.p.clone();
+        let evals: Vec<_> = gr
+            .leaves
+            .iter()
+            .map(|&k| sched.leaves[k].estimate_rhs(u, &p, a, hmax, self.macro_dt))
+            .collect();
+        let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
+        let tol = Tolerances::new(gr.abstol.clone(), reltol);
+        let inp = InitDtInput {
+            u0: &u0,
+            t0: a,
+            dtmin: 0.0,
+            dtmax: hmax,
+            tol: &tol,
+            order,
+            small: 1e-6 * hmax,
+        };
+        let mut um = u.to_vec();
+        let mut fm = vec![T::zero(); u.len()];
+        let (h, nf) = initial_dt(&inp, &mut |out: &mut [T], x: &[T], t: f64| {
+            for (&j, &v) in gr.err.iter().zip(x) {
+                um[j] = v;
+            }
+            fm.fill(T::zero());
+            for e in &evals {
+                e.add_rhs(&mut fm, &um, t);
+            }
+            for (o, &j) in out.iter_mut().zip(&gr.err) {
+                *o = fm[j];
+            }
+        });
+        self.rhs_calls += (nf * evals.len()) as u64;
+        first_pair_size(a, h, hmax)
+    }
+
+    /// A safe point of a group run on a thread (D208): an error once a group
+    /// before this one has failed. Nothing uses a stopped group's result,
+    /// since the merge returns the earlier group's error first.
+    fn check_stop(&self) -> Result<(), Error> {
+        match self.stop {
+            Some((first_failed, g))
+                if first_failed.load(std::sync::atomic::Ordering::Relaxed) < g =>
+            {
+                Err(Error::Run(format!(
+                    "group {g} stopped: an earlier group failed"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Group `g` of a grouped subcycle from `t0` to `t1`, at the group's
+    /// cells (spec/methods.md §18.5). Returns its number of substeps.
+    #[allow(clippy::too_many_arguments)]
+    fn run_group(
+        &mut self,
+        gr: &GroupRun,
+        g: usize,
+        sets: &Arc<[String]>,
+        after: usize,
+        limits: &Option<usize>,
+        tolerance: Option<&GroupTolerance>,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<usize, Error> {
+        let sched = self.sched;
+        let spec = limits.map(|k| &sched.limits[k]);
+        let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+        match (tolerance, spec) {
+            (Some(tol), _) => self.group_doubling(gr, after, spec, g, tol, u, t0, t1),
+            (None, Some(spec)) => self.group_limited(gr, after, spec, g, u, t0, t1),
+            (None, None) => unreachable!("checked by the caller"),
+        }
+    }
+
+    /// A grouped subcycle's groups on `threads` threads (D208). Each group
+    /// runs on its own copy of the state, the parameters, the persistent
+    /// state and an empty tape; the groups are independent (rule 23, and
+    /// [`GroupRun::writes`] holds), so each computes what it computes when
+    /// the groups run one after another. The results are merged in group
+    /// order: the group's written DOFs, its leaves' persistent state, its
+    /// tape records with their occurrence numbers continued from the
+    /// groups before it, and its counts. The first error in group order is
+    /// returned after the groups before it are merged, as a run one after
+    /// another leaves them; the groups after a failed one stop at their
+    /// next substep (or are never started), since nothing merges them.
+    #[allow(clippy::too_many_arguments)]
+    fn groups_parallel(
+        &mut self,
+        groups: &[GroupRun],
+        sets: &Arc<[String]>,
+        after: usize,
+        limits: &Option<usize>,
+        tolerance: Option<&GroupTolerance>,
+        threads: usize,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+    ) -> Result<Vec<usize>, Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        struct Done<T> {
+            n: Result<usize, Error>,
+            u: Vec<T>,
+            persist: Vec<LeafPersist>,
+            tape: Vec<TapeRecord>,
+            occ: HashMap<String, usize>,
+            rhs_calls: u64,
+            integral: f64,
+        }
+        // The groups are handed out costliest first by their last
+        // invocation's wall time (D216), in group order before the first and
+        // among equal costs; the merge below is in group order whatever
+        // order they ran in.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(groups[g].cost.load(Ordering::Relaxed)));
+        let next = AtomicUsize::new(0);
+        // The lowest index of a group that failed, or `usize::MAX`.
+        let first_failed = AtomicUsize::new(usize::MAX);
+        let slots: Vec<Mutex<Option<Done<T>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
+        let (sched, p, persist) = (self.sched, &self.p, &*self.persist);
+        let (macro_index, macro_dt) = (self.macro_index, self.macro_dt);
+        let (tight_newton, t_start, min_map_time) =
+            (self.tight_newton, self.t_start, self.min_map_time);
+        let every_last = &self.every_last;
+        let initial_defaults = self.initial_defaults;
+        let u0: &[T] = u;
+        let work = || {
+            while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Work is ordered by cost, so a later slot can still name an
+                // earlier group. Skip only the groups after the first failure.
+                if first_failed.load(Ordering::Relaxed) < g {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let mut uu = u0.to_vec();
+                let mut pp = persist.to_vec();
+                let mut ex = Exec {
+                    sched,
+                    initial_defaults,
+                    p: p.clone(),
+                    macro_index,
+                    macro_dt,
+                    persist: &mut pp,
+                    replay: None,
+                    tape_out: Vec::new(),
+                    adj: None,
+                    stops: Vec::new(),
+                    no_reuse: Vec::new(),
+                    stop_states: Vec::new(),
+                    sample: None,
+                    rhs_calls: 0,
+                    integral: 0.0,
+                    occ: HashMap::new(),
+                    tight_newton,
+                    every_last: every_last.clone(),
+                    t_start,
+                    min_map_time,
+                    stop: Some((&first_failed, g)),
+                };
+                let n = ex.run_group(
+                    &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
+                );
+                if n.is_err() {
+                    first_failed.fetch_min(g, Ordering::Relaxed);
+                }
+                let (tape, occ, rhs_calls, integral) =
+                    (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
+                *slots[g].lock().expect("group slot") = Some(Done {
+                    n,
+                    u: uu,
+                    persist: pp,
+                    tape,
+                    occ,
+                    rhs_calls,
+                    integral,
+                });
+            }
+        };
+        // A panic in any group is re-raised here, after every thread ends.
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(work);
+            }
+        });
+        let mut counts = Vec::with_capacity(groups.len());
+        for (gr, slot) in groups.iter().zip(slots) {
+            // Every group up to the first failed one ran to its end: the
+            // merge returns at that one, before any stopped or skipped group.
+            let d = slot
+                .into_inner()
+                .expect("group slot")
+                .expect("every group before a failed one ran");
+            let writes = gr.writes.as_ref().expect("checked by the caller");
+            for &j in writes {
+                u[j] = d.u[j];
+            }
+            for &k in &gr.leaves {
+                self.persist[k] = d.persist[k].clone();
+            }
+            // The group's invocation paths continue each id's occurrences
+            // from the groups before it (spec/tape.md §1).
+            for mut r in d.tape {
+                renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
+                self.tape_out.push(r);
+            }
+            for (id, k) in d.occ {
+                *self.occ.entry(id).or_insert(0) += k;
+            }
+            self.rhs_calls += d.rhs_calls;
+            debug_assert!(d.integral == 0.0, "no group has an integrand");
+            counts.push(d.n?);
+        }
+        Ok(counts)
+    }
+
+    fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
+        match self.initial_defaults {
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            None => Cow::Borrowed(plan),
+        }
+    }
+
     fn exec(
         &mut self,
         node: &SNode,
@@ -1145,11 +4324,24 @@ impl<'a, T: Scalar> Exec<'a, T> {
         t1: f64,
         is_root: bool,
     ) -> Result<(), Error> {
+        self.exec_node(node, u, t0, t1, is_root, None)
+    }
+
+    fn exec_node(
+        &mut self,
+        node: &SNode,
+        u: &mut [T],
+        t0: f64,
+        t1: f64,
+        is_root: bool,
+        increment_params: Option<&[f64]>,
+    ) -> Result<(), Error> {
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
             SNode::Leaf { id, idx } => {
                 let path = self.path(id);
+                let params = increment_params.unwrap_or(&self.p);
                 let leaf = &self.sched.leaves[*idx];
                 // An index-1 DAE starts every invocation from a consistent z
                 // (spec/methods.md §14.4).
@@ -1161,9 +4353,11 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         dofs: &d.info.dofs,
                         u: &uf,
                         t: t0,
+                        team: None,
                     };
+                    let initial = self.solve_initial(&d.info.dofs, &d.initial);
                     let o = run_solve(
-                        &r, &d.info, self.p, &d.pnames, &d.init, &warm, &d.initial, &leaf.id,
+                        &r, &d.info, params, &d.pnames, &d.init, &warm, &initial, &leaf.id,
                     )?;
                     if !o.ok {
                         return Err(Error::Run(format!(
@@ -1189,7 +4383,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                                 &r,
                                 &d.info,
                                 &z,
-                                self.p,
+                                params,
                                 &vec![false; nz],
                                 &vec![false; nz],
                             )?;
@@ -1235,7 +4429,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     vec![]
                 };
                 let call = LeafCall {
-                    p: self.p,
+                    p: params,
                     t0,
                     t1,
                     delta,
@@ -1246,8 +4440,14 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     record_stages: self.adj.is_some(),
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
+                    reuse_factor: None,
                 };
-                let out = leaf.invoke(u, &mut self.persist[*idx], &call)?;
+                let sample = if is_root {
+                    self.sample.as_deref_mut()
+                } else {
+                    None
+                };
+                let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
                 self.rhs_calls += out.rhs_calls;
                 self.integral += out.integral;
                 self.stop_states.extend(out.stop_states.iter().cloned());
@@ -1297,60 +4497,143 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     });
                 }
             }
+            SNode::SplitExplicit { id, idx } => {
+                // No tape record of its own: the node's steps are fixed and
+                // it has no adjoint yet (spec/adjoint.md §5.9), so a replay
+                // recomputes it.
+                let _ = self.path(id);
+                let sp = &self.sched.splits[*idx];
+                let cx = crate::split::StepCtx {
+                    p: &self.p,
+                    macro_dt: self.macro_dt,
+                    macro_step: self.macro_index,
+                    tight_newton: self.tight_newton,
+                };
+                let persist = &mut self.persist[self.sched.leaves.len() + idx];
+                let hold_first = self
+                    .sched
+                    .split_hold_first
+                    .get(*idx)
+                    .map_or(&[][..], Vec::as_slice);
+                self.rhs_calls += sp.step_with_hold_first(u, t0, t1, &cx, persist, hold_first)?;
+            }
             SNode::Map { id, idx } => {
                 let path = self.path(id);
+                let params = increment_params.unwrap_or(&self.p);
                 let m = &self.sched.maps[*idx];
                 let dt = match m.bind {
                     BindKind::Leaf | BindKind::Node => delta,
                     BindKind::Macro => self.macro_dt,
                 };
-                let mut out = u.to_vec();
-                let mut mask = Vec::new();
-                match self.recorded(&path)? {
-                    Some(TapeRecord::Map { mask: mk, .. }) => {
-                        m.op.apply_frozen(&mut out, u, self.p, t0, dt, mk);
-                        mask = mk.clone();
+                // Taken from the map's buffer and given back below; a map
+                // applied recursively (it is not) would find it empty.
+                let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
+                out.clear();
+                out.extend_from_slice(u);
+                // The node's bind_dt (D132).
+                let pb: Vec<f64>;
+                let p: &[f64] = if m.binds.is_empty() {
+                    params
+                } else {
+                    let mut q = params.to_vec();
+                    for &(i, k) in &m.binds {
+                        q[i] = match k {
+                            BindKind::Macro => self.macro_dt,
+                            _ => delta,
+                        };
+                    }
+                    pb = q;
+                    &pb
+                };
+                let (eval_time, mask) = match self.recorded(&path)? {
+                    Some(TapeRecord::Map {
+                        eval_time, mask, ..
+                    }) => {
+                        m.op.apply_frozen(&mut out, u, p, eval_time.unwrap_or(t0), dt, mask);
+                        (*eval_time, mask.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
-                    None => m.op.apply(&mut out, u, self.p, t0, dt, &mut mask),
+                    None => {
+                        let t = t0.max(self.min_map_time);
+                        let mut mask = Vec::new();
+                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
+                        ((t.to_bits() != t0.to_bits()).then_some(t), mask)
+                    }
+                };
+                let t = eval_time.unwrap_or(t0);
+                // D146: parameter targets, from the same pre-map state.
+                if !m.op.param_writes().is_empty() {
+                    let mut pn = self.p.to_vec();
+                    m.op.apply_params(&mut pn, u, p, t, dt);
+                    self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Map {
                         map: *idx,
                         u_before: u.to_vec(),
-                        t: t0,
+                        t,
                         dt,
                         mask: mask.clone(),
                     });
                 }
-                u.copy_from_slice(&out);
+                match &m.only {
+                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
+                    None => {
+                        for &j in &m.writes {
+                            u[j] = out[j];
+                        }
+                    }
+                    Some(only) => {
+                        for &j in only {
+                            u[j] = out[j];
+                        }
+                    }
+                }
+                *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
                 self.tape_out.push(TapeRecord::Map {
                     path,
+                    // The interval boundary serves subcycle replay.
                     t: t0,
                     dt,
                     mask,
+                    eval_time,
                 });
             }
-            SNode::Sequence { children, .. } => {
-                for c in children {
-                    self.exec(c, u, t0, t1, false)?;
-                }
+            SNode::Sequence {
+                children,
+                increments,
+                ..
+            } => {
+                self.exec_sequence(
+                    children,
+                    increments.as_ref(),
+                    0..children.len(),
+                    &mut Vec::new(),
+                    u,
+                    t0,
+                    t1,
+                )?;
             }
             SNode::Solve { id, idx } => {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
-                let z = match self.recorded(&path)? {
+                let params = increment_params.unwrap_or(&self.p);
+                let (z, last_pass) = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
                     // recorded active set held and the free rows converged
                     // to roundoff (spec/adjoint.md §4.6, §7.2; D127).
                     Some(TapeRecord::Solve {
-                        z, active, recover, ..
+                        z,
+                        active,
+                        recover,
+                        last_pass,
+                        ..
                     }) => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-                        if let Some(adj) = &mut self.adj {
+                        let z = if let Some(adj) = &mut self.adj {
                             adj.push(AdjRecord::Solve {
                                 solve: *idx,
                                 u_before: uf,
@@ -1363,37 +4646,52 @@ impl<'a, T: Scalar> Exec<'a, T> {
                         } else if self.tight_newton {
                             let (held, up) = crate::algebraic::held_set(&s.info, active);
                             let (pp, _) = crate::algebraic::recorded_scaling(
-                                &s.method, recover, &s.pnames, self.p,
+                                &s.method, recover, &s.pnames, params,
                             );
                             let r = Residual {
                                 ops: &s.ops,
                                 dofs: &s.info.dofs,
                                 u: &uf,
                                 t: t0,
+                                team: None,
                             };
                             crate::algebraic::replay_held(&r, &s.info, z, &pp, &held, &up)?
                         } else {
                             z.clone()
-                        }
+                        };
+                        (z, last_pass.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
                         let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-                        let warm: Vec<f64> = if s.warm_initial {
-                            s.initial.clone()
+                        let initial = self.solve_initial(&s.info.dofs, &s.initial);
+                        let warm = if s.warm_initial {
+                            Cow::Borrowed(initial.as_ref())
                         } else {
-                            s.info.dofs.iter().map(|&j| uf[j]).collect()
+                            Cow::Owned(s.info.dofs.iter().map(|&j| uf[j]).collect::<Vec<_>>())
                         };
+                        // D217: on the run's threads, outside any cell
+                        // scope of a subcycle's group.
+                        let threads = self
+                            .sched
+                            .group_threads
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let team = s
+                            .team
+                            .as_ref()
+                            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
+                            .map(|team| crate::algebraic::Team { team, threads });
                         let r = Residual {
                             ops: &s.ops,
                             dofs: &s.info.dofs,
                             u: &uf,
                             t: t0,
+                            team,
                         };
                         let o = run_solve(
-                            &r, &s.info, self.p, &s.pnames, &s.method, &warm, &s.initial, id,
+                            &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
                         )?;
                         if !o.ok {
                             return Err(Error::Run(format!(
@@ -1401,6 +4699,7 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             )));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
+                        let last_pass: Vec<f64> = o.last_pass.concat();
                         self.tape_out.push(TapeRecord::Solve {
                             path: path.clone(),
                             t: t0,
@@ -1409,8 +4708,9 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             iterations: o.iterations,
                             recover: o.recover.clone(),
                             active,
+                            last_pass: last_pass.clone(),
                         });
-                        o.z
+                        (o.z, last_pass)
                     }
                 };
                 if self.replay.is_some() {
@@ -1429,11 +4729,27 @@ impl<'a, T: Scalar> Exec<'a, T> {
                             iterations: *iterations,
                             recover: recover.clone(),
                             active: active.clone(),
+                            last_pass: last_pass.clone(),
                         });
                     }
                 }
                 for (&j, &v) in s.info.dofs.iter().zip(&z) {
                     u[j] = T::from_f64(v);
+                }
+                // D221: each `last_pass` target from its observed at the
+                // iterate each block's last pass started from.
+                let mut off = 0;
+                for (n, pairs) in &s.last_pass {
+                    let n = *n;
+                    if off + n > last_pass.len() {
+                        return Err(Error::Run(format!(
+                            "solve node {id} ({path}): the relax last_pass values are shorter than its targets"
+                        )));
+                    }
+                    for &(e, j) in pairs {
+                        u[j] = T::from_f64(last_pass[off + e]);
+                    }
+                    off += n;
                 }
             }
             SNode::Strang { children, .. } => {
@@ -1450,6 +4766,196 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     self.exec(c, u, tm, t1, false)?;
                 }
             }
+            SNode::Every {
+                id,
+                child,
+                period,
+                phase,
+            } => {
+                if next_firing(*period, *phase, t0) < t1 {
+                    let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
+                    let min_map_time = self.min_map_time;
+                    self.min_map_time = min_map_time.max(t0);
+                    let result = self.exec(child, u, a, t1, false);
+                    self.min_map_time = min_map_time;
+                    result?;
+                    self.every_last.insert(id.clone(), t1);
+                }
+            }
+            SNode::AdaptiveSubcycle {
+                id,
+                child,
+                limits,
+                after,
+            } => {
+                let path = self.path(id);
+                let spec = &self.sched.limits[*limits];
+                let (mut a, mut n) = (t0, 0usize);
+                let replay_count = if *after > 0 {
+                    match self.recorded(&path)? {
+                        Some(TapeRecord::Subcycle { n, .. }) => Some(*n),
+                        None => None,
+                        Some(_) => {
+                            return Err(Error::Run(format!(
+                                "replay: {path} is not a subcycle record"
+                            )))
+                        }
+                    }
+                } else {
+                    None
+                };
+                while a != t1 {
+                    if *after > 0 {
+                        let SNode::Sequence {
+                            children,
+                            increments,
+                            ..
+                        } = child.as_ref()
+                        else {
+                            unreachable!("a subcycle's after needs a sequence child");
+                        };
+                        let mut history = Vec::new();
+                        let r0 = self.tape_out.len();
+                        let recorded_end = match replay_count {
+                            Some(count) if n >= count => {
+                                return Err(Error::Run(format!(
+                                    "replay: subcycle {path} ended early"
+                                )));
+                            }
+                            Some(count) if n + 1 == count => Some(t1),
+                            Some(_) => {
+                                // The next leading node, a solve or a map,
+                                // carries the exact boundary, including when
+                                // t + dt would round to another value.
+                                let id = children[0].id();
+                                let next = invocation_path(
+                                    self.macro_index,
+                                    id,
+                                    self.occ.get(id).copied().unwrap_or(0) + 1,
+                                );
+                                match self.recorded(&next)? {
+                                    Some(TapeRecord::Solve { t, .. } | TapeRecord::Map { t, .. })
+                                        if a < *t && *t < t1 =>
+                                    {
+                                        Some(*t)
+                                    }
+                                    _ => return Err(Error::Run(format!("replay: {next} is not a leading node's record at the next substep boundary"))),
+                                }
+                            }
+                            None => None,
+                        };
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            0..*after,
+                            &mut history,
+                            u,
+                            a,
+                            recorded_end.unwrap_or(a),
+                        )?;
+                        let b = if let Some(b) = recorded_end {
+                            b
+                        } else {
+                            // Run the leading nodes before the limits and stamp
+                            // their elapsed time once the substep is known.
+                            let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
+                            let b = if isstop { t1 } else { a + h };
+                            stamp_lead(&mut self.tape_out[r0..], b - a);
+                            b
+                        };
+                        self.exec_sequence(
+                            children,
+                            increments.as_ref(),
+                            *after..children.len(),
+                            &mut history,
+                            u,
+                            a,
+                            b,
+                        )?;
+                        a = b;
+                        n += 1;
+                        continue;
+                    }
+                    let (h, _, isstop) = spec.step(u, &self.p, a, t1, "remaining")?;
+                    let b = if isstop { t1 } else { a + h };
+                    self.exec(child, u, a, b, false)?;
+                    a = b;
+                    n += 1;
+                }
+                self.check_subcycle(&path, t0, delta, n, "the replay")?;
+                self.tape_out.push(TapeRecord::Subcycle {
+                    path,
+                    t: t0,
+                    dt: delta,
+                    n,
+                    groups: None,
+                });
+            }
+            SNode::GroupedSubcycle {
+                id,
+                sets,
+                groups,
+                limits,
+                after,
+                tolerance,
+            } => {
+                let path = self.path(id);
+                if self.replay.is_some() {
+                    return Err(Error::Unimplemented(format!(
+                        "replay: subcycle {path} has group or tolerance, whose replay is not implemented (unsupported_subcycle_adjoint)"
+                    )));
+                }
+                if tolerance.is_none() && limits.is_none() {
+                    return Err(Error::Config(format!(
+                        "subcycle {id}: neither limits nor tolerance"
+                    )));
+                }
+                let threads = self
+                    .sched
+                    .group_threads
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(groups.len());
+                let counts = if threads > 1
+                    && self.adj.is_none()
+                    && self.sample.is_none()
+                    && groups.iter().all(|gr| gr.writes.is_some())
+                {
+                    self.groups_parallel(
+                        groups,
+                        sets,
+                        *after,
+                        limits,
+                        tolerance.as_ref(),
+                        threads,
+                        u,
+                        t0,
+                        t1,
+                    )?
+                } else {
+                    let mut counts = Vec::with_capacity(groups.len());
+                    for (g, gr) in groups.iter().enumerate() {
+                        counts.push(self.run_group(
+                            gr,
+                            g,
+                            sets,
+                            *after,
+                            limits,
+                            tolerance.as_ref(),
+                            u,
+                            t0,
+                            t1,
+                        )?);
+                    }
+                    counts
+                };
+                self.tape_out.push(TapeRecord::Subcycle {
+                    path,
+                    t: t0,
+                    dt: delta,
+                    n: counts.iter().sum(),
+                    groups: Some(counts),
+                });
+            }
             SNode::Subcycle { id, child, n } => {
                 let path = self.path(id);
                 // Substep i covers [t0 + i·δ, t0 + (i+1)·δ], the last ending at t1.
@@ -1463,11 +4969,13 @@ impl<'a, T: Scalar> Exec<'a, T> {
                     };
                     self.exec(child, u, a, b, false)?;
                 }
+                self.check_subcycle(&path, t0, delta, *n, "the schedule")?;
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
                     dt: delta,
                     n: *n,
+                    groups: None,
                 });
             }
         }
@@ -1510,6 +5018,7 @@ pub struct RunSpec<T: Scalar> {
     pub macro_dt: f64,
     /// Output times, ascending.
     pub output_times: Vec<f64>,
+    pub(crate) planned_output: Option<earthsci_integrator_planner::output::Output>,
     /// The times a root leaf that substeps stops at, ascending: the output
     /// times and the other tstops (the plan's forcing epochs,
     /// spec/operator-interface.md §8.4.3).
@@ -1522,10 +5031,42 @@ pub struct RunSpec<T: Scalar> {
     pub bounds: Vec<f64>,
     /// The reason for each macro step's size.
     pub reasons: Vec<&'static str>,
+    /// `step.limits` (spec/run-config.md §5, D132): the macro steps are
+    /// then found from the state as the run goes (`bounds` is `[t0]`), and
+    /// land on every one of `limit_stops` (the tstops, `t_f` last).
+    pub limits: Option<LimitSpec>,
+    pub limit_stops: Vec<f64>,
     pub functional: Option<FunctionalSpec>,
     pub wrt_u0: bool,
     /// Per parameter: whether its gradient is requested.
     pub wrt_p: Vec<bool>,
+    /// Whether a forward run keeps its history: a checkpoint at every
+    /// macro-step boundary and the whole tape (spec/tape.md §4), which a
+    /// replay or the adjoint needs. Default `false`. Adjoint runs and
+    /// replays keep history automatically. Set this to `true` to record
+    /// history for later replay or inspection.
+    pub history: bool,
+    /// Store history with checkpoints in a temporary file in this existing
+    /// directory. The file lives as long as any clone of the result. The
+    /// tape is still kept in memory.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// The stepper a forward run uses ([`crate::xla_step`]): the schedule
+    /// interpreter (the default) or the whole step lowered to XLA. Set from
+    /// the run config's `backend` (run-config §7.5, D202) when the spec is
+    /// built.
+    pub backend: crate::xla_step::StepBackend,
+    /// Restart files (spec/run-config.md §7.3, D198): where a forward run
+    /// writes them, at which macro-step boundaries, and the file it starts
+    /// from. Its times are tstops. A replay neither reads nor writes them.
+    pub restart: Option<RestartSpec>,
+}
+
+/// Where a forward run starts when it does not start at `t0`: a checkpoint
+/// and the step counts and stream positions before it (D198).
+struct Start<T> {
+    cp: Checkpoint<T>,
+    counts: [u64; 3],
+    sinks: Option<Vec<SinkPosition>>,
 }
 
 /// The result of a forward run or a replay.
@@ -1534,8 +5075,11 @@ pub struct ForwardRun<T> {
     /// `(t, u)` at each output time.
     pub outputs: Vec<(f64, Vec<T>)>,
     pub tape: Tape,
-    /// Checkpoints at every macro-step boundary, the end included.
+    /// In-memory checkpoints. For a run without history or with disk-backed
+    /// history, holds only the endpoints. Use [Self::checkpoint] for access
+    /// to all stored boundaries regardless of storage.
     pub checkpoints: Vec<Checkpoint<T>>,
+    disk_checkpoints: Option<FileCheckpoints>,
     pub accepted: u64,
     pub rejected: u64,
     pub rhs_calls: u64,
@@ -1544,10 +5088,113 @@ pub struct ForwardRun<T> {
     pub integral: f64,
 }
 
+impl<T> ForwardRun<T> {
+    /// Assemble a run from data already held in memory.
+    ///
+    /// Callers migrating from a `ForwardRun` struct literal can pass the same
+    /// fields here. Pass at least one checkpoint, with finite times in
+    /// nondecreasing order. The last checkpoint provides the final state.
+    ///
+    /// ```
+    /// use earthsci_integrator::schedule::ForwardRun;
+    /// use earthsci_integrator::tape::{Checkpoint, Tape};
+    /// use std::collections::HashMap;
+    ///
+    /// let initial = Checkpoint {
+    ///     macro_index: 0,
+    ///     t: 0.0,
+    ///     u: vec![1.0_f64],
+    ///     leaves: Vec::new(),
+    ///     p: Vec::new(),
+    ///     every: HashMap::new(),
+    /// };
+    /// let run = ForwardRun::from_memory(
+    ///     vec![(initial.t, initial.u.clone())],
+    ///     Tape::default(),
+    ///     vec![initial],
+    ///     0,
+    ///     0,
+    ///     0,
+    ///     0.0,
+    /// )?;
+    /// assert_eq!(run.final_state(), &[1.0]);
+    /// # Ok::<(), earthsci_integrator::Error>(())
+    /// ```
+    pub fn from_memory(
+        outputs: Vec<(f64, Vec<T>)>,
+        tape: Tape,
+        checkpoints: Vec<Checkpoint<T>>,
+        accepted: u64,
+        rejected: u64,
+        rhs_calls: u64,
+        integral: f64,
+    ) -> Result<Self, Error> {
+        if checkpoints.is_empty() {
+            return Err(Error::Run(
+                "a forward run needs at least one checkpoint".into(),
+            ));
+        }
+        if checkpoints.iter().any(|cp| !cp.t.is_finite())
+            || checkpoints.windows(2).any(|pair| pair[0].t > pair[1].t)
+        {
+            return Err(Error::Run(
+                "checkpoint times must be finite and nondecreasing".into(),
+            ));
+        }
+        Ok(Self {
+            outputs,
+            tape,
+            checkpoints,
+            disk_checkpoints: None,
+            accepted,
+            rejected,
+            rhs_calls,
+            integral,
+        })
+    }
+}
+
 impl<T: Scalar> ForwardRun<T> {
     /// The end state.
     pub fn final_state(&self) -> &[T] {
         &self.checkpoints.last().expect("a run has checkpoints").u
+    }
+
+    /// Number of stored checkpoints, including endpoints.
+    pub fn checkpoint_count(&self) -> usize {
+        self.disk_checkpoints
+            .as_ref()
+            .map_or(self.checkpoints.len(), |file| file.boundaries.len())
+    }
+
+    /// Read the checkpoint at the given zero-based position in storage.
+    pub fn checkpoint(&self, index: usize) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        if let Some(file) = &self.disk_checkpoints {
+            return file.read(index).map(Cow::Owned);
+        }
+        self.checkpoints
+            .get(index)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| Error::Run(format!("checkpoint {index} is out of bounds")))
+    }
+
+    pub(crate) fn checkpoint_at_time(&self, t: f64) -> Result<Cow<'_, Checkpoint<T>>, Error> {
+        let compare = |time: f64| time.partial_cmp(&t).unwrap_or_else(|| time.total_cmp(&t));
+        let index = match &self.disk_checkpoints {
+            Some(file) => file.boundaries.binary_search_by(|&(time, _)| compare(time)),
+            None => self.checkpoints.binary_search_by(|cp| compare(cp.t)),
+        };
+        self.checkpoint(index.map_err(|_| Error::Run(format!("no state at observation time {t}")))?)
+    }
+
+    fn save_checkpoint(&mut self, checkpoint: Checkpoint<T>, endpoint: bool) -> Result<(), Error> {
+        if let Some(file) = &mut self.disk_checkpoints {
+            file.push(&checkpoint)?;
+        }
+        if endpoint || self.disk_checkpoints.is_none() {
+            self.checkpoints.push(checkpoint);
+        }
+        Ok(())
     }
 }
 
@@ -1592,28 +5239,63 @@ impl<T: Scalar> RunSpec<T> {
         saveat: Option<&[f64]>,
         tstops: &[f64],
     ) -> Result<Self, Error> {
-        for (k, v) in [
-            ("partition", &rc.partition),
-            ("precision", &rc.precision),
-            ("output", &rc.output),
-            ("restart", &rc.restart),
-        ] {
+        for (k, v) in [("partition", &rc.partition), ("precision", &rc.precision)] {
             if v.is_some() {
                 return Err(Error::Unimplemented(format!("run config key {k:?} at M1")));
             }
         }
-        let step = rc.step.clone().unwrap_or_default();
-        if step.limits.is_some() || step.hit_multiples.is_some() || step.resolution.is_some() {
-            return Err(Error::Unimplemented(
-                "step.limits, hit_multiples and resolution need the planner's limit operators (M2)"
-                    .into(),
+        // The filesystem plan loader puts the resolved wire format in the
+        // existing output slot. Raw run-config sinks still need planning.
+        let mut planned_output: Option<earthsci_integrator_planner::output::Output> =
+            match &rc.output {
+                Some(o) if o.get("time_units").is_some() => Some(
+                    serde_json::from_value(o.clone())
+                        .map_err(|e| Error::Config(format!("plan output: {e}")))?,
+                ),
+                Some(_) => {
+                    return Err(Error::Unimplemented(
+                        "run config key \"output\" at M1".into(),
+                    ))
+                }
+                None => None,
+            };
+        // The plan's resolved restart (spec/plan.md §7.3, D198); a run
+        // config's own `restart` needs the planner to resolve it.
+        let restart = match &rc.restart {
+            Some(r) if r.get("times").is_some() => Some(RestartSpec::from_plan(r)?),
+            Some(_) => {
+                return Err(Error::Unimplemented(
+                    "run config key \"restart\" without a plan (the planner resolves it, spec/plan.md §7.3)".into(),
+                ))
+            }
+            None => None,
+        };
+        if restart.is_some() && rc.adjoint.is_some() {
+            return Err(Error::Config(
+                "restart resumes a forward run; an adjoint run keeps its own checkpoints".into(),
             ));
         }
-        let macro_dt = match &step.dt {
-            Some(v) => parse_duration(v)?,
-            None => {
+        let step = rc.step.clone().unwrap_or_default();
+        // spec/run-config.md §5 (D132): limits, the resolution (which also
+        // floors adaptive subcycles' substeps, §4.8), multiples as tstops.
+        let resolution = step.resolution.as_ref().map(parse_duration).transpose()?;
+        let mut limits = match &step.limits {
+            Some(l) => {
+                if step.dt.is_some() {
+                    return Err(Error::Config("step has both dt and limits".into()));
+                }
+                let mut s = LimitSpec::parse(l, &problem, "step")?;
+                s.resolution = resolution;
+                Some(s)
+            }
+            None => None,
+        };
+        let macro_dt = match (&step.dt, &limits) {
+            (Some(v), _) => parse_duration(v)?,
+            (None, Some(_)) => f64::NAN,
+            (None, None) => {
                 return Err(Error::Unimplemented(
-                    "a step without dt (the root leaf's steps as macro steps, D49) is not implemented at M1".into(),
+                    "a step without dt or limits (the root leaf's steps as macro steps, D49) is not implemented".into(),
                 ))
             }
         };
@@ -1627,8 +5309,36 @@ impl<T: Scalar> RunSpec<T> {
                 .as_ref()
                 .is_some_and(|a| a.wrt.iter().any(|w| w.starts_with("params:"))),
         };
-        let node = rc.schedule_node()?;
-        let mut schedule = Schedule::build(&node, &problem, needs)?;
+        let mut schedule = Schedule::from_value(&rc.schedule, &problem, needs)?;
+        if needs.adjoint && !every_nodes(&schedule.root).is_empty() {
+            return Err(Error::Unimplemented(
+                "the adjoint through an every node is not implemented in the Rust runtime".into(),
+            ));
+        }
+        if needs.adjoint
+            && schedule
+                .maps
+                .iter()
+                .any(|m| !m.op.param_writes().is_empty())
+        {
+            return Err(Error::Unimplemented(
+                "the adjoint through a map with parameter targets is not implemented (D146)".into(),
+            ));
+        }
+        for l in schedule.limits.iter_mut().filter(|l| !l.own_resolution) {
+            l.resolution = resolution;
+        }
+        match (&step.after, &mut limits) {
+            (Some(a), Some(l)) => {
+                l.after = after_count(&schedule.root, a, "step.after", &schedule.maps)?
+            }
+            (Some(_), None) => {
+                return Err(Error::Config(
+                    "step.after needs step.limits (spec/run-config.md §5)".into(),
+                ))
+            }
+            _ => {}
+        }
 
         // Adjoint settings.
         let mut wrt_u0 = false;
@@ -1640,7 +5350,9 @@ impl<T: Scalar> RunSpec<T> {
         // [t0, t_f] is refused (run-config §7.3).
         let mut out_times: Vec<f64> = match saveat {
             Some(s) => s.to_vec(),
-            None => vec![tspan.1],
+            None => planned_output
+                .as_ref()
+                .map_or_else(|| vec![tspan.1], |o| o.times.clone()),
         };
         if let Some(x) = out_times.iter().find(|x| !(tspan.0..=tspan.1).contains(*x)) {
             return Err(Error::Config(format!(
@@ -1739,7 +5451,9 @@ impl<T: Scalar> RunSpec<T> {
             let times = match f.over.as_str() {
                 "final" => vec![tspan.1],
                 // A point term at each output time after t0 (run-config §7.2).
-                "saveat" => out_times.clone(),
+                "saveat" => planned_output
+                    .as_ref()
+                    .map_or_else(|| out_times.clone(), |o| o.times.clone()),
                 // The integral term: an auxiliary state q' = ψ(u), q(t0) = 0,
                 // integrated by the last leaf of the macro-step schedule or
                 // by `integrate_in` (spec/adjoint.md §2.1, D26, D39). At M1
@@ -1753,11 +5467,9 @@ impl<T: Scalar> RunSpec<T> {
                                 .into(),
                         ));
                     };
-                    if matches!(&schedule.leaves[*idx].method, LeafMethod::Imp(m, _) if m.is_imex())
-                    {
-                        // spec/adjoint.md §2.1 gives the increment of q for the
-                        // explicit and Rosenbrock families only; for IMEX Euler
-                        // it would have to say which part ψ belongs to.
+                    if schedule.leaves[*idx].alg == "IMEXEuler" {
+                        // For IMEX Euler the spec would have to say which part
+                        // ψ belongs to. Linearized BackwardEuler is all implicit.
                         return Err(Error::Unimplemented(
                             "a functional over \"time\" on an IMEXEuler leaf: the spec does not \
                              say whether the integrand is treated explicitly or implicitly"
@@ -1817,6 +5529,26 @@ impl<T: Scalar> RunSpec<T> {
                     .iter()
                     .flat_map(|o| o.forcing_refresh_times()),
             )
+            .chain(
+                problem
+                    .limits
+                    .values()
+                    .flat_map(|l| l.forcing_refresh_times().iter().copied()),
+            )
+            .chain(
+                schedule
+                    .maps
+                    .iter()
+                    .map(|m| &m.op)
+                    .chain(
+                        schedule
+                            .splits
+                            .iter()
+                            .flat_map(|s| &s.stage_maps)
+                            .map(|m| &m.op),
+                    )
+                    .flat_map(|op| op.forcing_refresh_times().iter().copied()),
+            )
             .filter(|&x| x > tspan.0 && x <= tspan.1)
             .collect();
         extra.sort_by(f64::total_cmp);
@@ -1826,35 +5558,103 @@ impl<T: Scalar> RunSpec<T> {
         stop_times.sort_by(f64::total_cmp);
         stop_times.dedup();
         let mut tstops = stop_times.clone();
+        // Restart times are tstops (`hit: restart`, spec/run-config.md §5,
+        // D198): a restart is taken at a macro-step boundary.
+        if let Some(r) = &restart {
+            tstops.extend(
+                r.times
+                    .iter()
+                    .copied()
+                    .filter(|&x| x > tspan.0 && x <= tspan.1),
+            );
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+        }
         if let Some(f) = &functional {
             tstops.extend(&f.times);
             tstops.sort_by(f64::total_cmp);
             tstops.dedup();
         }
-        let (bounds, reasons) = macro_bounds(tspan.0, tspan.1, macro_dt, &tstops);
+        // `hit_multiples`: every multiple k·m from model time zero in
+        // (t0, t_f], each the binary64 product.
+        if let Some(m) = &step.hit_multiples {
+            let m = parse_duration(m)?;
+            let mut k = (tspan.0 / m).floor() as i64;
+            while k as f64 * m <= tspan.1 {
+                let x = k as f64 * m;
+                if x > tspan.0 {
+                    tstops.push(x);
+                }
+                k += 1;
+            }
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+        }
+        if limits.is_some() {
+            tstops.push(tspan.1);
+            // Under limits the firing times of `every` nodes are tstops
+            // (spec/run-config.md §4.9, §5).
+            for (period, phase) in every_nodes(&schedule.root) {
+                let mut tau = next_firing(period, phase, tspan.0);
+                while tau <= tspan.1 {
+                    if tau > tspan.0 {
+                        tstops.push(tau);
+                    }
+                    tau = next_firing(period, phase, f64::from_bits(tau.to_bits() + 1));
+                }
+            }
+        }
+        let root_substeps = match schedule.root {
+            SNode::Leaf { idx, .. } => matches!(
+                schedule.leaves[idx].dt_mode,
+                DtMode::Adaptive | DtMode::Fixed(_)
+            ),
+            _ => false,
+        };
+        let can_add_stops = limits.is_some() || root_substeps;
+        if let Some(output) = planned_output.as_mut().filter(|_| can_add_stops) {
+            tstops.push(tspan.1);
+            tstops.sort_by(f64::total_cmp);
+            tstops.dedup();
+            crate::output::merge_stops(&mut tstops, output, true)?;
+        }
+        let mut limit_stops = Vec::new();
+        let (bounds, reasons) = if limits.is_some() {
+            limit_stops = tstops;
+            limit_stops.sort_by(f64::total_cmp);
+            limit_stops.dedup();
+            (vec![tspan.0], vec![])
+        } else {
+            macro_bounds(tspan.0, tspan.1, macro_dt, &tstops)
+        };
+        if let Some(output) = &mut planned_output {
+            if !can_add_stops {
+                crate::output::merge_stops(&mut bounds[1..].to_vec(), output, false)?;
+            }
+            stop_times.extend(output.sinks.iter().flat_map(|s| s.times.iter().copied()));
+            stop_times.sort_by(f64::total_cmp);
+            stop_times.dedup();
+        }
         let is_bound = |x: f64| bounds.binary_search_by(|b| b.total_cmp(&x)).is_ok();
-        for &x in &stop_times {
-            // Output times are tstops: macro-step boundaries under a fixed
-            // step.dt (run-config §8 rule 9), or stops inside the interval of a
-            // root leaf that substeps (spec/methods.md §10). A "step" or
-            // "accumulated" leaf takes exactly one step of the node's Δ
-            // (run-config §4.2), so it cannot land on one.
-            if !is_bound(x) {
-                let substeps = match schedule.root {
-                    SNode::Leaf { idx, .. } => matches!(
-                        schedule.leaves[idx].dt_mode,
-                        DtMode::Adaptive | DtMode::Fixed(_)
-                    ),
-                    _ => false,
-                };
-                if !substeps {
+        if limits.is_none() && !root_substeps {
+            for &x in &stop_times {
+                if !is_bound(x) {
                     return Err(Error::Config(format!(
                         "tstop {x} is not a multiple of step.dt = {macro_dt}, and the schedule root is not a leaf that substeps to land on it (run-config §4.2, §8 rule 9)"
                     )));
                 }
             }
         }
-        if let Some(f) = &functional {
+        if let Some(r) = restart.as_ref().filter(|_| limits.is_none()) {
+            for &x in &r.times {
+                if !is_bound(x) {
+                    return Err(Error::Config(format!(
+                        "restart time {x} is not a macro-step boundary of step.dt = {macro_dt} (run-config §7.3, §8 rule 9)"
+                    )));
+                }
+            }
+        }
+        if let Some(f) = functional.as_ref().filter(|_| limits.is_none()) {
             for &x in &f.times {
                 if !is_bound(x) {
                     return Err(Error::Config(format!(
@@ -1869,13 +5669,20 @@ impl<T: Scalar> RunSpec<T> {
             tspan,
             macro_dt,
             output_times: out_times,
+            planned_output,
             stop_times,
             refresh_times: extra,
             bounds,
             reasons,
+            limits: limits.take(),
+            limit_stops,
             functional,
             wrt_u0,
             wrt_p,
+            history: false,
+            checkpoint_dir: None,
+            backend: rc.backend,
+            restart,
         })
     }
 
@@ -1883,6 +5690,10 @@ impl<T: Scalar> RunSpec<T> {
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
     /// option, which changes no result. Default 1.
     pub fn set_threads(&self, threads: usize) {
+        // D208: and the threads a grouped subcycle's groups run on.
+        self.schedule
+            .group_threads
+            .store(threads.max(1), std::sync::atomic::Ordering::Relaxed);
         for l in &self.schedule.leaves {
             if let Some(sc) = &l.scope {
                 sc.threads
@@ -1939,10 +5750,171 @@ impl<T: Scalar> RunSpec<T> {
         self.problem.u0.iter().map(|&x| T::from_f64(x)).collect()
     }
 
-    /// Runs forward from `u0` with parameters `p`, recording the tape and
-    /// a checkpoint at every macro-step boundary.
+    /// Runs forward from `u0` with parameters `p`. Records the full tape and
+    /// checkpoints for an adjoint run or when history is explicitly enabled.
     pub fn forward(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, None, false)
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+            None,
+            false,
+        )
+    }
+
+    /// Runs with revised model defaults, without rebuilding the schedule
+    /// (D218). The supplied initial state also supplies the initial
+    /// guesses for algebraic solves and for warm-start recovery.
+    pub fn forward_with_initial_defaults(
+        &self,
+        u0: &[T],
+        p: &[f64],
+    ) -> Result<ForwardRun<T>, Error> {
+        if u0.len() != self.problem.n {
+            return Err(Error::Config(
+                "initial state does not match the plan's state layout".into(),
+            ));
+        }
+        self.run(
+            u0,
+            p,
+            None,
+            false,
+            self.history || self.functional.is_some(),
+            None,
+            true,
+        )
+    }
+
+    /// Runs forward from `checkpoint`, a macro-step boundary of an earlier
+    /// run of this spec, to `t_f` (spec/tape.md §6, D198): bitwise the rest
+    /// of the uninterrupted run, its outputs, tape and checkpoints from
+    /// there on. Output streams are reopened at their records up to the
+    /// checkpoint's time. The step counts and the integral term start at
+    /// zero. History is kept as [`forward`](Self::forward) keeps it.
+    pub fn forward_from(&self, checkpoint: &Checkpoint<T>) -> Result<ForwardRun<T>, Error> {
+        self.resume(checkpoint, self.history || self.functional.is_some())
+    }
+
+    /// [`forward_from`](Self::forward_from), keeping the tape and a
+    /// checkpoint at every macro-step boundary from `checkpoint` on.
+    pub fn forward_from_with_history(
+        &self,
+        checkpoint: &Checkpoint<T>,
+    ) -> Result<ForwardRun<T>, Error> {
+        self.resume(checkpoint, true)
+    }
+
+    fn resume(&self, checkpoint: &Checkpoint<T>, history: bool) -> Result<ForwardRun<T>, Error> {
+        self.run(
+            &checkpoint.u,
+            &checkpoint.p,
+            None,
+            false,
+            history,
+            Some(Start {
+                cp: checkpoint.clone(),
+                counts: [0; 3],
+                sinks: None,
+            }),
+            false,
+        )
+    }
+
+    /// Reads the restart file `path` and checks that this run wrote it
+    /// (spec/tape.md §6): its interval, macro step, leaves and methods,
+    /// under `step.limits` the restart times up to it, which are tstops
+    /// and so shape the macro steps before it, its plan (`plan_sha256`) and
+    /// its initial state and parameters (`start`).
+    fn read_restart(&self, path: &std::path::Path, start: Option<&str>) -> Result<Start<T>, Error> {
+        let f: RestartFile<T> = crate::restart::read(path)?;
+        let bad = |m: String| Error::Config(format!("restart file {}: {m}", path.display()));
+        if f.tspan.0.to_bits() != self.tspan.0.to_bits()
+            || f.tspan.1.to_bits() != self.tspan.1.to_bits()
+        {
+            return Err(bad(format!(
+                "written for the interval {:?}, this run's is {:?}",
+                f.tspan, self.tspan
+            )));
+        }
+        if f.macro_dt.to_bits() != self.macro_dt.to_bits() {
+            return Err(bad(format!(
+                "written with macro step {}, this run's is {}",
+                f.macro_dt, self.macro_dt
+            )));
+        }
+        if f.algs != self.schedule.algs() {
+            return Err(bad("written by another schedule (leaves or methods)".into()));
+        }
+        if self.limits.is_some() {
+            let t = f.checkpoint.t;
+            let upto = |v: &[f64]| -> Vec<u64> {
+                v.iter().filter(|&&x| x <= t).map(|x| x.to_bits()).collect()
+            };
+            let ours = self.restart.as_ref().map_or(vec![], |r| upto(&r.times));
+            if upto(&f.times) != ours {
+                return Err(bad(
+                    "written with other restart times, which are tstops under step.limits".into(),
+                ));
+            }
+        }
+        let ours = self.restart.as_ref().and_then(|r| r.plan_sha256.as_deref());
+        if f.plan_sha256.as_deref() != ours {
+            return Err(bad(format!(
+                "restart_run_mismatch: written under another plan (plan_sha256 {}, this run's {}): another model, schedule, tolerance, step, output or restart setting",
+                f.plan_sha256.as_deref().unwrap_or("none"),
+                ours.unwrap_or("none")
+            )));
+        }
+        if start.is_some_and(|s| s != f.start_sha256) {
+            return Err(bad(
+                "restart_run_mismatch: written by a run with another initial state or parameters"
+                    .into(),
+            ));
+        }
+        Ok(Start {
+            cp: f.checkpoint,
+            counts: [f.accepted, f.rejected, f.rhs_calls],
+            sinks: Some(f.sinks),
+        })
+    }
+
+    /// A start checkpoint must be one of this run's macro-step boundaries.
+    fn check_start(&self, cp: &Checkpoint<T>) -> Result<(), Error> {
+        let bad = |m: String| Error::Config(format!("restart at t = {}: {m}", cp.t));
+        if cp.u.len() != self.problem.n
+            || cp.p.len() != self.problem.p.len()
+            || cp.leaves.len() != self.schedule.initial_persist().len()
+        {
+            return Err(bad(format!(
+                "{} states, {} parameters and {} leaves; this run has {}, {} and {}",
+                cp.u.len(),
+                cp.p.len(),
+                cp.leaves.len(),
+                self.problem.n,
+                self.problem.p.len(),
+                self.schedule.initial_persist().len()
+            )));
+        }
+        if !(cp.t >= self.tspan.0 && cp.t <= self.tspan.1) {
+            return Err(bad(format!("outside the run's interval {:?}", self.tspan)));
+        }
+        if self.limits.is_none()
+            && self.bounds.get(cp.macro_index).map(|b| b.to_bits()) != Some(cp.t.to_bits())
+        {
+            return Err(bad(format!(
+                "not the boundary of macro step {} of step.dt = {}",
+                cp.macro_index, self.macro_dt
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs forward and keeps the tape and checkpoints for later replay.
+    pub fn forward_with_history(&self, u0: &[T], p: &[f64]) -> Result<ForwardRun<T>, Error> {
+        self.run(u0, p, None, false, true, None, false)
     }
 
     /// Replays the run of `tape` from `u0` with parameters `p`: every
@@ -1950,7 +5922,7 @@ impl<T: Scalar> RunSpec<T> {
     /// With a perturbed `u0` or `p` this is the frozen-tape map of
     /// spec/adjoint.md §2.2.
     pub fn replay(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), false)
+        self.run(u0, p, Some(tape), false, true, None, false)
     }
 
     /// The frozen-tape map of spec/adjoint.md §7.2 for finite differences:
@@ -1959,36 +5931,206 @@ impl<T: Scalar> RunSpec<T> {
     /// map the adjoint differentiates. Without implicit leaves it is
     /// [`replay`](Self::replay).
     pub fn replay_frozen(&self, u0: &[T], p: &[f64], tape: &Tape) -> Result<ForwardRun<T>, Error> {
-        self.run(u0, p, Some(tape), true)
+        self.run(u0, p, Some(tape), true, true, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         u0: &[T],
         p: &[f64],
         tape: Option<&Tape>,
         tight_newton: bool,
+        history: bool,
+        start: Option<Start<T>>,
+        use_initial_defaults: bool,
     ) -> Result<ForwardRun<T>, Error> {
+        if self.backend == crate::xla_step::StepBackend::XlaStep {
+            if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend runs forward only: no replay, history or adjoint (whole-step XLA M1)".into(),
+                ));
+            }
+            // Its run neither writes nor reads restart files and starts only
+            // at t0 (D198 and D202): refused rather than run without them.
+            if self.restart.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend does not write or resume from restart files (run-config §7.3, D198; whole-step XLA M1)".into(),
+                ));
+            }
+            if start.is_some() {
+                return Err(Error::Unimplemented(
+                    "the xla_step backend starts only at t0: no forward run from a checkpoint (whole-step XLA M1)".into(),
+                ));
+            }
+            #[cfg(feature = "xla")]
+            return crate::xla_step::forward(self, u0, p);
+            #[cfg(not(feature = "xla"))]
+            return Err(Error::Config(
+                "backend \"xla_step\" needs earthsci-integrator built with the xla feature (run-config §7.5)"
+                    .into(),
+            ));
+        }
         let t0 = self.tspan.0;
-        let mut u = u0.to_vec();
-        let mut persist = self.schedule.initial_persist();
-        let mut out = ForwardRun {
-            outputs: vec![(t0, u.clone())],
-            tape: Tape::default(),
-            checkpoints: vec![Checkpoint {
+        let output = self.planned_output.as_ref();
+        let stream_only = output.is_some_and(|o| o.stream_only);
+        let disk_checkpoints = self
+            .checkpoint_dir
+            .as_deref()
+            .map(FileCheckpoints::open)
+            .transpose()?;
+        let history = history || disk_checkpoints.is_some();
+        if output.is_some() && u0.len() != self.problem.n {
+            return Err(Error::Config(
+                "initial state does not match the planned output layout".into(),
+            ));
+        }
+        // A forward run whose restart names a `from` starts from that
+        // restart file (D198); a replay never does.
+        let restart = self.restart.as_ref().filter(|_| tape.is_none());
+        if start.is_some() && restart.is_some() {
+            return Err(Error::Config(
+                "a run with restart files resumes from them, not from an in-memory checkpoint"
+                    .into(),
+            ));
+        }
+        // The identity of the run's start, which its restart files carry.
+        let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
+        let outputs = output.filter(|_| tape.is_none());
+        let names = &self.problem.variables;
+        let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
+            self.check_start(&s.cp)?;
+            let streams =
+                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+            Ok((s.cp, s.counts, streams))
+        };
+        let fresh = |overwrite: bool| -> Result<_, Error> {
+            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            streams.sample(t0, u0)?;
+            let cp = Checkpoint {
                 macro_index: 0,
                 t: t0,
-                u: u.clone(),
-                leaves: persist.clone(),
-            }],
-            accepted: 0,
-            rejected: 0,
-            rhs_calls: 0,
+                u: u0.to_vec(),
+                leaves: self.schedule.initial_persist(),
+                p: p.to_vec(),
+                every: HashMap::new(),
+            };
+            Ok((cp, [0; 3], streams))
+        };
+        let (initial, counts, mut streams) = match (start, restart) {
+            (Some(s), _) => resume(s)?,
+            (None, None) => fresh(false)?,
+            (None, Some(r)) => match &r.from {
+                None if !crate::restart::list(&r.path)?.is_empty() => {
+                    return Err(Error::Config(format!(
+                        "the restart directory {} already holds restart files; resume with restart.from or start in an empty directory",
+                        r.path.display()
+                    )))
+                }
+                None => fresh(false)?,
+                Some(RestartFrom::File(path)) => {
+                    resume(self.read_restart(path, start_sha256.as_deref())?)?
+                }
+                // From the newest restart file, or at t0, over the streams
+                // a job killed before its first restart left (D198).
+                Some(RestartFrom::Latest) => {
+                    let files = crate::restart::list(&r.path)?;
+                    if files.is_empty() {
+                        fresh(true)?
+                    } else {
+                        let mut found = None;
+                        for (i, (_, path)) in files.iter().enumerate().rev() {
+                            match resume(self.read_restart(path, start_sha256.as_deref())?) {
+                                Ok(x) => {
+                                    found = Some(x);
+                                    break;
+                                }
+                                // A store behind the restart file: its records were
+                                // lost with the machine. The next older file may do.
+                                Err(crate::output::ResumeError::Behind(e)) if i > 0 => {
+                                    eprintln!(
+                                        "warning: not resuming from restart file {}: {e}; trying {}",
+                                        path.display(),
+                                        files[i - 1].1.display()
+                                    );
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        found.expect("the loop returns or finds a restart")
+                    }
+                }
+            },
+        };
+        let t_start = initial.t;
+        let mut u = initial.u.clone();
+        let mut persist = initial.leaves.clone();
+        let mut every_last: HashMap<String, f64> = initial.every.clone();
+        // The parameters, as maps with parameter targets leave them (D146).
+        let mut pcur: Vec<f64> = initial.p.clone();
+        let mut k = initial.macro_index;
+        let mut out = ForwardRun {
+            outputs: vec![(t_start, u.clone())],
+            tape: Tape::default(),
+            checkpoints: Vec::new(),
+            disk_checkpoints,
+            accepted: counts[0],
+            rejected: counts[1],
+            rhs_calls: counts[2],
             integral: 0.0,
         };
+        out.save_checkpoint(initial, true)?;
         let index = tape.map(|tp| tp.index());
-        for k in 0..self.bounds.len() - 1 {
-            let (ta, tb) = (self.bounds[k], self.bounds[k + 1]);
+        // A replay with limits holds the macro steps recorded on the tape.
+        let replay_grid = tape.filter(|_| self.limits.is_some()).map(|tp| {
+            let mut bounds = vec![t0];
+            let mut reasons = Vec::new();
+            for r in &tp.records {
+                if let TapeRecord::Macro { t, reason, .. } = r {
+                    if *t != t0 {
+                        bounds.push(*t);
+                    }
+                    reasons.push(reason.as_str());
+                }
+            }
+            bounds.push(self.tspan.1);
+            (bounds, reasons)
+        });
+        let (bounds, reasons) = replay_grid.as_ref().map_or(
+            (self.bounds.as_slice(), self.reasons.as_slice()),
+            |(bounds, reasons)| (bounds.as_slice(), reasons.as_slice()),
+        );
+        let mut ta = if k == 0 {
+            bounds.first().copied().unwrap_or(t0)
+        } else {
+            t_start
+        };
+        loop {
+            let p: &[f64] = &pcur;
+            // step.after (D138): the leading solve nodes run inside the
+            // macro step, before the limits give its end.
+            let mut lead: Option<(usize, f64)> = None;
+            let (tb, reason) = if let (Some(lim), None) = (&self.limits, tape) {
+                if ta == self.tspan.1 {
+                    break;
+                }
+                let tau = self.limit_stops[self.limit_stops.partition_point(|&x| x <= ta)..]
+                    .first()
+                    .copied()
+                    .unwrap_or(self.tspan.1);
+                if lim.after > 0 {
+                    lead = Some((lim.after, tau));
+                    (f64::NAN, None)
+                } else {
+                    let (h, reason, isstop) = lim.step(&u, p, ta, tau, "tstop")?;
+                    (if isstop { tau } else { ta + h }, Some(Cow::Owned(reason)))
+                }
+            } else {
+                let Some(&tb) = bounds.get(k + 1) else {
+                    break;
+                };
+                (tb, reasons.get(k).copied().map(Cow::Borrowed))
+            };
             let delta = tb - ta;
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
@@ -2004,6 +6146,21 @@ impl<T: Scalar> RunSpec<T> {
                     _ => return Err(Error::Run(format!("replay: no macro record {k}"))),
                 }
             }
+            let mut sample = |t, state: &[T]| {
+                streams.sample(t, state)?;
+                if !stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&t))
+                        .is_ok()
+                {
+                    out.outputs.push((t, state.to_vec()));
+                }
+                Ok(())
+            };
+            let sample = output
+                .filter(|_| tape.is_none())
+                .map(|_| &mut sample as &mut crate::leaf::StopSample<'_, T>);
             let mo = self.macro_step_with(
                 k,
                 &mut u,
@@ -2013,47 +6170,128 @@ impl<T: Scalar> RunSpec<T> {
                 index.as_ref(),
                 None,
                 tight_newton,
+                Some(&mut every_last),
+                lead,
+                sample,
+                use_initial_defaults.then_some(u0),
             )?;
+            if let Some(pn) = &mo.p {
+                pcur = pn.clone();
+            }
+            let (tb, delta, reason) = match mo.lead_step {
+                Some((t1, reason)) => (t1, t1 - ta, Some(Cow::Owned(reason))),
+                None => (tb, delta, reason),
+            };
             out.rhs_calls += mo.rhs_calls;
             out.integral += mo.integral;
-            out.outputs.extend(mo.stop_states);
-            out.tape.records.extend(mo.records);
-            out.tape.records.push(TapeRecord::Macro {
-                path: k.to_string(),
-                t: ta,
-                dt: delta,
-                reason: self.reasons[k].to_string(),
-            });
-            out.checkpoints.push(Checkpoint {
-                macro_index: k + 1,
-                t: tb,
-                u: u.clone(),
-                leaves: persist.clone(),
-            });
-            if self
-                .output_times
-                .binary_search_by(|x| x.total_cmp(&tb))
-                .is_ok()
+            for (t, state) in mo.stop_states {
+                streams.sample(t, &state)?;
+                if !stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&t))
+                        .is_ok()
+                {
+                    out.outputs.push((t, state));
+                }
+            }
+            streams.sample(tb, &u)?;
+            if history {
+                out.tape.records.extend(mo.records);
+                out.tape.records.push(TapeRecord::Macro {
+                    path: k.to_string(),
+                    t: ta,
+                    dt: delta,
+                    reason: reason.expect("the macro step has a reason").into_owned(),
+                });
+            } else {
+                let (a, r) = Tape {
+                    records: mo.records,
+                }
+                .step_counts();
+                out.accepted += a;
+                out.rejected += r;
+            }
+            let endpoint = tb == self.tspan.1;
+            let restart_now = restart.filter(|r| r.is_restart_time(tb));
+            if history || endpoint || restart_now.is_some() {
+                let cp = Checkpoint {
+                    macro_index: k + 1,
+                    t: tb,
+                    u: u.clone(),
+                    leaves: persist.clone(),
+                    p: pcur.clone(),
+                    every: every_last.clone(),
+                };
+                if let Some(r) = restart_now {
+                    // The records the file counts reach the disk first.
+                    streams.sync()?;
+                    // The counts so far: under history they are the tape's.
+                    let (accepted, rejected) = if history {
+                        let (a, r) = out.tape.step_counts();
+                        (counts[0] + a, counts[1] + r)
+                    } else {
+                        (out.accepted, out.rejected)
+                    };
+                    crate::restart::write(
+                        &r.path,
+                        &RestartFile {
+                            format: crate::restart::FORMAT.into(),
+                            version: crate::restart::VERSION,
+                            esm_integrator: crate::SPEC_VERSION.into(),
+                            element_type: T::NAME.into(),
+                            tspan: self.tspan,
+                            macro_dt: self.macro_dt,
+                            algs: self.schedule.algs(),
+                            times: r.times.clone(),
+                            plan_sha256: r.plan_sha256.clone(),
+                            start_sha256: start_sha256.clone().unwrap_or_default(),
+                            checkpoint: cp.clone(),
+                            accepted,
+                            rejected,
+                            rhs_calls: out.rhs_calls,
+                            sinks: streams.positions(),
+                        },
+                    )?;
+                }
+                if history || endpoint {
+                    out.save_checkpoint(cp, endpoint)?;
+                }
+            }
+            if (stream_only && tb == self.tspan.1)
+                || (!stream_only
+                    && self
+                        .output_times
+                        .binary_search_by(|x| x.total_cmp(&tb))
+                        .is_ok())
             {
                 out.outputs.push((tb, u.clone()));
             }
+            ta = tb;
+            k += 1;
         }
-        let (a, r) = out.tape.step_counts();
-        out.accepted = a;
-        out.rejected = r;
+        if history {
+            let (a, r) = out.tape.step_counts();
+            out.accepted = counts[0] + a;
+            out.rejected = counts[1] + r;
+        }
         out.outputs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        if out.outputs.len() != self.output_times.len() + 1 {
+        let expected = self.output_times.iter().filter(|&&x| x > t_start).count();
+        if !stream_only && out.outputs.len() != expected + 1 {
             return Err(Error::Run(format!(
                 "outputs at {:?}, expected t0 and {:?}",
                 out.outputs.iter().map(|o| o.0).collect::<Vec<_>>(),
                 self.output_times
             )));
         }
+        streams.close(self.tspan.1)?;
         Ok(out)
     }
 
-    /// Runs macro step `k` over `[t0, t1]`, from `u` and `persist`.
-    /// Returns the tape records of its invocations, the states at interior
+    /// Runs macro step `k` over `[t0, t1]`, from `u`, `persist` and
+    /// `every` (the last firing of each `every` node, as in the checkpoint
+    /// that starts the macro step; updated to the next one's). Returns
+    /// the tape records of its invocations, the states at interior
     /// output times, the right-hand-side count and the integral term's
     /// increment; with `adj`, records what the reverse pass needs.
     #[allow(clippy::too_many_arguments)]
@@ -2068,12 +6306,26 @@ impl<T: Scalar> RunSpec<T> {
         delta: f64,
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
+        every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
-        self.macro_step_with(k, u, persist, p, (t0, t1, delta), replay, adj, false)
+        self.macro_step_with(
+            k,
+            u,
+            persist,
+            p,
+            (t0, t1, delta),
+            replay,
+            adj,
+            false,
+            Some(every),
+            None,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn macro_step_with(
+    fn macro_step_with<'s>(
         &self,
         k: usize,
         u: &mut [T],
@@ -2083,12 +6335,23 @@ impl<T: Scalar> RunSpec<T> {
         replay: Option<&HashMap<&str, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
         tight_newton: bool,
+        every: Option<&mut HashMap<String, f64>>,
+        lead: Option<(usize, f64)>,
+        sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
+        initial_defaults: Option<&[T]>,
     ) -> Result<MacroOut<T>, Error> {
         let ot = &self.stop_times;
-        let stops = ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec();
+        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
+            if t1.is_nan() {
+                return vec![];
+            }
+            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+        };
+        let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
-            p,
+            initial_defaults,
+            p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
             macro_dt: delta,
             persist,
@@ -2098,12 +6361,58 @@ impl<T: Scalar> RunSpec<T> {
             stops,
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
+            sample,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
             tight_newton,
+            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
+            t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
+            stop: None,
         };
-        ex.exec(&self.schedule.root, u, t0, t1, true)?;
+        let mut lead_step = None;
+        match (lead, &self.schedule.root, &self.limits) {
+            (
+                Some((j, tau)),
+                SNode::Sequence {
+                    children,
+                    increments,
+                    ..
+                },
+                Some(lim),
+            ) => {
+                // step.after (D138): the leading solve and map nodes at t0,
+                // then the limits on the state and parameters they leave
+                // give the macro step's end; their records carry its Δ.
+                let mut history = Vec::new();
+                ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
+                let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;
+                let t1 = if isstop { tau } else { t0 + h };
+                stamp_lead(&mut ex.tape_out, t1 - t0);
+                ex.macro_dt = t1 - t0;
+                ex.stops = stops_in(t0, t1);
+                ex.exec_sequence(
+                    children,
+                    increments.as_ref(),
+                    j..children.len(),
+                    &mut history,
+                    u,
+                    t0,
+                    t1,
+                )?;
+                lead_step = Some((t1, reason));
+            }
+            (Some(_), _, _) => {
+                return Err(Error::Config(
+                    "step.after: the schedule root is not a sequence".into(),
+                ))
+            }
+            _ => ex.exec(&self.schedule.root, u, t0, t1, true)?,
+        }
+        if let Some(m) = every {
+            *m = ex.every_last.clone();
+        }
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }
@@ -2117,10 +6426,20 @@ impl<T: Scalar> RunSpec<T> {
                     self.output_times
                         .binary_search_by(|x| x.total_cmp(t))
                         .is_ok()
+                        || self.planned_output.as_ref().is_some_and(|o| {
+                            o.sinks
+                                .iter()
+                                .any(|s| s.times.binary_search_by(|x| x.total_cmp(t)).is_ok())
+                        })
                 })
                 .collect(),
             rhs_calls: ex.rhs_calls,
             integral: ex.integral,
+            lead_step,
+            p: match ex.p {
+                std::borrow::Cow::Owned(v) => Some(v),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
         })
     }
 }
@@ -2179,6 +6498,26 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_blocks_depend_only_on_edges_between_implicit_unknowns() {
+        let dofs = [0, 1, 2, 7, 8, 9, 10, 11, 12];
+        // Leaf rows 3 and 6 both couple to row 0. Model DOF 4 is
+        // held during the solve even if another column reads it.
+        let mut points = vec![(0, 7, 0), (1, 0, 10), (2, 12, 4)];
+        assert_eq!(
+            interleaved_blocks(&dofs, &points),
+            Some(Structure::BlockDiagonal { ncells: 3, n: 3 })
+        );
+        // One off-block dependency prevents this factorization.
+        points.push((3, 7, 8));
+        assert_eq!(interleaved_blocks(&dofs, &points), None);
+        // A purely diagonal Jacobian has one scalar per block.
+        assert_eq!(
+            interleaved_blocks(&dofs, &[(0, 7, 7)]),
+            Some(Structure::BlockDiagonal { ncells: 9, n: 1 })
+        );
+    }
 
     #[test]
     fn leaf_structure_of_part_of_the_state() {

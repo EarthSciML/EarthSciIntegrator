@@ -38,10 +38,14 @@
 // Index loops mirror the elimination and stage formulas.
 #![allow(clippy::needless_range_loop)]
 
-use crate::linalg::{LinearSolver, LinsolveKind, MatrixStorage, Structure};
+use crate::linalg::{
+    BandedLu, CellBlockLayout, CellBlockLu, ColumnLayout, LinearSolver, LinsolveKind,
+    MatrixStorage, Structure,
+};
 use crate::scalar::Scalar;
 use crate::tableau::{DCoefficients, ErrorEstimate, Family, Form, Tableau};
 use crate::{NormFn, RhsFn};
+use std::sync::Arc;
 
 /// The step form and its coefficients.
 #[derive(Debug, Clone)]
@@ -205,8 +209,49 @@ impl Rosenbrock {
         structure: Structure,
         linsolve: LinsolveKind,
     ) -> Result<RosWork<T>, String> {
+        let lu = LinearSolver::new(linsolve, structure, n)?;
+        Ok(self.workspace_with_matrices(n, MatrixStorage::for_solver(structure, n, linsolve), lu))
+    }
+
+    /// A workspace for a banded solve with a possibly mixed column layout.
+    pub fn banded_workspace<T: Scalar>(&self, layout: Arc<ColumnLayout>) -> RosWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::banded(layout.clone()),
+            LinearSolver::Banded(BandedLu::with_layout(layout)),
+        )
+    }
+
+    /// A workspace for `block_lu` on `cell_block` storage (D179).
+    pub fn cell_block_workspace<T: Scalar>(
+        &self,
+        layout: Arc<CellBlockLayout>,
+        pivot: bool,
+    ) -> RosWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::cell_block(layout.clone()),
+            LinearSolver::CellBlock(CellBlockLu::new(layout, pivot)),
+        )
+    }
+
+    /// A workspace for `sparse_block_lu` on mixed-shape cell blocks.
+    pub fn sparse_block_workspace<T: Scalar>(&self, layout: Arc<CellBlockLayout>) -> RosWork<T> {
+        self.workspace_with_matrices(
+            layout.n(),
+            MatrixStorage::sparse_cell_block(layout),
+            LinearSolver::SparseBlock(crate::linalg::SparseBlockLu::new()),
+        )
+    }
+
+    fn workspace_with_matrices<T: Scalar>(
+        &self,
+        n: usize,
+        jac: MatrixStorage<T>,
+        lu: LinearSolver<T>,
+    ) -> RosWork<T> {
         let s = self.stages;
-        Ok(RosWork {
+        RosWork {
             y: vec![vec![T::zero(); n]; s],
             k: vec![vec![T::zero(); n]; s],
             fs: vec![T::zero(); n],
@@ -214,16 +259,16 @@ impl Rosenbrock {
             f1: vec![T::zero(); n],
             r: vec![T::zero(); n],
             ft: vec![T::zero(); n],
-            jac: MatrixStorage::zeros(structure, n),
-            w: MatrixStorage::zeros(structure, n),
-            lu: LinearSolver::new(linsolve, structure, n)?,
+            w: jac.clone(),
+            jac,
+            lu,
             unew: vec![T::zero(); n],
             fend: vec![T::zero(); n],
             has_fend: false,
             e: vec![0.0; n],
             nf: 0,
             mass: None,
-        })
+        }
     }
 
     /// Forms `J(u_n, t_n)` with `jac` and factors `σI − J` with

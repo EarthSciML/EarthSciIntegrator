@@ -34,6 +34,9 @@ CellRatios(m::Integer) = CellRatios(zeros(m), zeros(m), false)
 `reltol` is a scalar; `abstol` holds one absolute tolerance per entry of the
 state vector; `dofs` are the (1-based, ascending) DOFs the leaf's operators
 write, over which the error norm and the first step sum (spec/methods.md §7, §9).
+`skipped` are the DOFs the leaf writes that it leaves out of them, its pure
+outputs (D213): a non-finite error or new value there still makes the error
+norm NaN.
 """
 struct Tolerances
     reltol::Float64
@@ -41,7 +44,9 @@ struct Tolerances
     dofs::Vector{Int}
     # A `dt_scope: shard` unit's [`CellRatios`](@ref); `nothing` otherwise.
     cells::Union{Nothing, CellRatios}
+    skipped::Vector{Int}
 end
+Tolerances(reltol, abstol, dofs, cells) = Tolerances(reltol, abstol, dofs, cells, Int[])
 Tolerances(reltol, abstol, dofs) = Tolerances(reltol, abstol, dofs, nothing)
 Tolerances(reltol, abstol) = Tolerances(reltol, abstol, collect(eachindex(abstol)))
 
@@ -55,6 +60,7 @@ A norm that is not the step's error estimate (a Newton increment's, the
 first step's) is this one; the estimate is [`estimate_norm`](@ref).
 """
 function error_norm(e, un, un1, tol::Tolerances)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     @inbounds for j in tol.dofs
@@ -64,6 +70,9 @@ function error_norm(e, un, un1, tol::Tolerances)
     end
     return sqrt(s / N)
 end
+
+# D213: whether the error and the new value are finite at every left-out DOF.
+_skipped_finite(e, un1, tol::Tolerances) = all(j -> isfinite(_f64(e[j])) && isfinite(_f64(un1[j])), tol.skipped)
 
 """
     estimate_norm(e, un, un1, tol) -> Float64
@@ -77,6 +86,7 @@ having an estimate.
 function estimate_norm(e, un, un1, tol::Tolerances)
     cr = tol.cells
     cr === nothing && return error_norm(e, un, un1, tol)
+    _skipped_finite(e, un1, tol) || return NaN
     N = length(tol.dofs)
     s = 0.0
     cq = cr.sq
@@ -118,14 +128,15 @@ function add_cell_ratios!(tol::Union{Nothing, Tolerances}, E::Float64)
     return nothing
 end
 
-"""The controllers of spec/methods.md §8."""
-@enum ControllerKind PI_CONTROLLER I_CONTROLLER PID_CONTROLLER
+"""The controllers of spec/methods.md §8 (KPP's own rule: §8.7, D222)."""
+@enum ControllerKind PI_CONTROLLER I_CONTROLLER PID_CONTROLLER KPP_CONTROLLER
 
 function controller_kind(s::AbstractString)
     s == "PI" && return PI_CONTROLLER
     s == "I" && return I_CONTROLLER
     s == "PID" && return PID_CONTROLLER
-    throw(ConfigError("unknown controller '$s' (PI, I or PID)"))
+    s == "KPP" && return KPP_CONTROLLER
+    throw(ConfigError("unknown controller '$s' (PI, I, PID or KPP)"))
 end
 
 """
@@ -145,14 +156,18 @@ mutable struct ControllerState
     pid_eps::NTuple{3, Float64}
     dt_factor::Float64      # PID: the last attempt's factor
     accepted_any::Bool
+    reject_last::Bool       # KPP: the previous attempt was rejected (RejectLastH)
+    reject_more::Bool       # KPP: the two previous attempts were rejected (RejectMoreH)
 end
 
 function ControllerState(cc::Union{Nothing, ControllerConstants})
     qoldinit = cc === nothing ? 1.0e-4 : cc.qoldinit
-    return ControllerState(NaN, qoldinit, 1.0, 1.0, (1.0, 1.0, 1.0), 1.0, false)
+    return ControllerState(NaN, qoldinit, 1.0, 1.0, (1.0, 1.0, 1.0), 1.0, false, false, false)
 end
 
-Base.copy(s::ControllerState) = ControllerState(s.h, s.Eold, s.q11, s.q, s.pid_eps, s.dt_factor, s.accepted_any)
+Base.copy(s::ControllerState) = ControllerState(
+    s.h, s.Eold, s.q11, s.q, s.pid_eps, s.dt_factor, s.accepted_any, s.reject_last, s.reject_more
+)
 function Base.:(==)(a::ControllerState, b::ControllerState)
     return all(f -> isequal(getfield(a, f), getfield(b, f)), fieldnames(ControllerState))
 end
@@ -178,6 +193,13 @@ function controller_factor!(cs::ControllerState, kind::ControllerKind, cc::Contr
             q = clamp(q / cc.gamma, inv(qmax), inv(cc.qmin))
         end
         return q
+    elseif kind == KPP_CONTROLLER
+        # rosenbrock.f90:631-633: Fac = MIN(FacMax, MAX(FacMin, FacSafe/Err^(1/ros_ELO))),
+        # the factor that MULTIPLIES h; E = 0 gives FacMax.
+        facmin, facmax, _, facsafe, elo = tab.kpp
+        fac = min(facmax, max(facmin, facsafe / E^(1 / elo)))
+        cs.dt_factor = fac
+        return fac
     elseif kind == I_CONTROLLER
         qmax = _qmax(cs, cc)
         if iszero(E)
@@ -214,7 +236,14 @@ On acceptance: the dead band, the error history update, and the raw proposal
 unshortened one for a stop step (§8.6).
 """
 function controller_accept!(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, E, q, h)
-    if kind == PID_CONTROLLER
+    if kind == KPP_CONTROLLER
+        # rosenbrock.f90:640-648: H·Fac, no larger than H right after a rejection.
+        hn = h * q
+        cs.reject_last && (hn = min(hn, h))
+        cs.reject_last = false
+        cs.reject_more = false
+        return hn
+    elseif kind == PID_CONTROLLER
         φ = q
         if cc.qsteady_min <= inv(φ) <= cc.qsteady_max
             φ = one(φ)
@@ -233,15 +262,28 @@ function controller_accept!(cs::ControllerState, kind::ControllerKind, cc::Contr
     end
 end
 
-"""On an error-test rejection: the next attempt's size (§8.2–§8.4)."""
-function controller_reject(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h)
-    if kind == PI_CONTROLLER
+"""The next size after a rejection, without advancing the controller history (§8.5)."""
+function controller_rejection_size(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h, tab::Tableau)
+    if kind == KPP_CONTROLLER
+        # rosenbrock.f90:650-656: H·Fac, or H·FacRej from the third rejection in a row on.
+        return cs.reject_more ? h * tab.kpp[3] : h * cs.dt_factor
+    elseif kind == PI_CONTROLLER
         return h / min(inv(cc.qmin), cs.q11 / cc.gamma)
     elseif kind == I_CONTROLLER
         return h / cs.q
     else
         return h * cs.dt_factor
     end
+end
+
+"""On an error-test rejection: the next attempt's size (§8.2–§8.4, §8.7)."""
+function controller_reject(cs::ControllerState, kind::ControllerKind, cc::ControllerConstants, h, tab::Tableau)
+    hn = controller_rejection_size(cs, kind, cc, h, tab)
+    if kind == KPP_CONTROLLER
+        cs.reject_more = cs.reject_last
+        cs.reject_last = true
+    end
+    return hn
 end
 
 """
@@ -261,17 +303,21 @@ end
 fix_dt_at_bounds(h, t, dtmin, dtmax) = max(min(dtmax, h), max(eps(t), dtmin))
 
 """
-    initial_step(f!, u0, p, t0, order, tol, dtmin, dtmax) -> h
+    initial_step(f!, u0, t0, order, tol, dtmin, dtmax; small = 1.0e-6) -> (h, nf)
 
 spec/methods.md §9, OrdinaryDiffEqCore `_ode_initdt_oop` in f64. `f!(out, u, t)`
 overwrites `out` with the leaf's right-hand side. Returns `(h, nf)` with `nf`
-the number of right-hand-side evaluations made.
+the number of right-hand-side evaluations made. `small` is the size below
+which `d0/d1` is not trusted (steps 2 and 6): `1e-6`, a time, for a leaf, as
+in OrdinaryDiffEqCore; a grouped subcycle's first pair scales it by its
+interval (§18.3, D211). A NaN in the second evaluation makes `h` NaN, as
+OrdinaryDiffEqCore's `max` and `min` propagate it (step 6).
 """
-function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64)
+function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmin::Float64, dtmax::Float64; small::Float64 = 1.0e-6)
     N = length(u0)
     D = tol.dofs                 # the DOFs the leaf writes (spec/methods.md §9 with §7)
     dtmin_ = nextfloat(max(dtmin, eps(t0)))
-    smalldt = max(dtmin_, 1.0e-6)
+    smalldt = max(dtmin_, small)
     sk = zeros(N)
     for j in D
         sk[j] = tol.abstol[j] + abs(_f64(u0[j])) * tol.reltol
@@ -300,6 +346,9 @@ function initial_step(f!, u0, t0::Float64, order::Integer, tol::Tolerances, dtmi
     nf += 1
     f1[D] == f0[D] && return max(dtmin_, 100 * h0), nf
     d2 = rms([(_f64(f1[j]) - _f64(f0[j])) / sk[j] for j in D]) / h0
+    # max(d1, NaN) is NaN, and so is the step (the Rust runtime's f64::max
+    # would drop it, so it returns NaN here explicitly).
+    isnan(d2) && return NaN, nf
     m = max(d1, d2)
     if m <= 1.0e-15
         h1 = max(smalldt, h0 * 0.001)

@@ -1,0 +1,157 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "picard_faces",
+    "description": "spec/toy-problems.md \u00a71.11 over cell \u00d7 face (2 \u00d7 2): 0 = c - nu z with nu = 1 + z^2, c = [[0.25, 0.5], [0.75, 1.0]] (row = cell); the rel_change of nu under converged.norm l1_by face (D137)."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 2
+    },
+    "face": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Picard": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "face"
+          ],
+          "default": 0.0,
+          "description": "the root in each cell (algebraic unknown)"
+        },
+        "nu": {
+          "type": "unknown",
+          "shape": [
+            "cell",
+            "face"
+          ],
+          "description": "the observed coefficient 1 + z^2"
+        },
+        "c": {
+          "type": "parameter",
+          "shape": [
+            "cell",
+            "face"
+          ],
+          "default": [
+            [
+              0.25,
+              0.5
+            ],
+            [
+              0.75,
+              1.0
+            ]
+          ]
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "f"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "f": {
+                "from": "face"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "nu",
+                        "i",
+                        "f"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "z",
+                        "i",
+                        "f"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "c",
+                    "i",
+                    "f"
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "nu",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i",
+              "f"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              },
+              "f": {
+                "from": "face"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                1.0,
+                {
+                  "op": "^",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "z",
+                        "i",
+                        "f"
+                      ]
+                    },
+                    2
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}

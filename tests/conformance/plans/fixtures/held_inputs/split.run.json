@@ -1,0 +1,38 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "D165: the boundary layer advanced alone by BackwardEuler, then radiation by ForwardEuler; the boundary layer holds Rad.heat at its step's start.",
+  "model": "model.esm",
+  "inline": [
+    "Asm"
+  ],
+  "operators": {
+    "radiation": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "pbl": {
+      "select": {
+        "components": "Pbl"
+      }
+    }
+  },
+  "step": {
+    "dt": 60
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "pbl",
+        "alg": "BackwardEuler",
+        "dt": "step",
+        "linsolve": "dense_lu"
+      },
+      {
+        "leaf": "radiation",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}

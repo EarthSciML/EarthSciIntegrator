@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/freeze_relax.esm",
+  "description": "The same without freeze: the linearized step's Jacobian goes through heff.",
+  "operators": {
+    "relax": {
+      "select": {
+        "components": "Box"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "relax",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "jacobian": "symbolic",
+    "linsolve": "dense_lu",
+    "control": {
+      "dt_scope": "global"
+    }
+  }
+}

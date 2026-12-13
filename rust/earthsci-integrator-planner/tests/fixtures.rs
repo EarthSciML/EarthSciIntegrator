@@ -15,23 +15,16 @@ mod common;
 use common::{band_values_file, compare_band_values, conformance, HandBands};
 use earthsci_integrator_planner::astdiff::{AstDiffBands, FlatView};
 use earthsci_integrator_planner::numeric::{self, Dofs};
-use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned};
+use earthsci_integrator_planner::{jcs, plan, validation, Options, PlanError, Planned, Validate};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Cases whose plans need EarthSciASTDiff's Rust `jacobian_bands2_view`
-/// for their second-order products (spec/plan.md §6.6, D130), which 0.8.0
-/// lacks: the Rust planner refuses them (checked by `julia_only_cases`)
-/// and the goldens are Julia's; the Rust runtime loads those goldens.
-const JULIA_ONLY: &[(&str, &str)] = &[
-    ("reseact_mini", "adjoint_rosenbrock"),
-    ("toy_robertson", "adjoint_rodas4"),
-];
-
 const CASES: &[(&str, &str)] = &[
+    ("array_product", "named"),
     ("column_contraction", "auto"),
     ("cross_component_term", "by-label"),
     ("cross_component_term", "by-owner"),
+    ("cross_component_term", "by-readers"),
     ("emission_compose", "named"),
     ("forced_column", "named"),
     ("interp_slope", "named"),
@@ -46,9 +39,11 @@ const CASES: &[(&str, &str)] = &[
     ("unnamed_lift", "auto"),
     ("toy_photostationary_cells", "kvaerno4"),
     ("toy_robertson", "rodas4"),
+    ("toy_robertson", "adjoint_rodas4"),
     ("field_source", "auto"),
     ("reseact_mini", "adjoint_fields"),
     ("reseact_mini", "adjoint_params"),
+    ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
     ("reseact_mini", "shard"),
     ("reseact_mini", "coupled"),
@@ -67,10 +62,48 @@ const CASES: &[(&str, &str)] = &[
     ("toy_picard_roots", "picard"),
     ("toy_picard_roots", "rel_change"),
     ("toy_picard_roots", "newton_rel_change"),
+    ("toy_picard_roots", "l1_by_face"),
+    ("toy_picard_roots", "underrelax_frozen"),
+    ("toy_source_decay_map", "subcycle_own_resolution"),
+    ("toy_source_decay_map", "subcycle_no_resolution"),
+    ("toy_column_imex", "imex_default"),
+    ("toy_column_imex", "stored"),
+    ("toy_solve_limit", "after"),
+    ("toy_solve_limit", "before"),
+    ("toy_resolve_decay", "resolve"),
+    ("toy_resolve_decay", "subcycle"),
+    ("toy_subcycle_limit", "after"),
+    ("toy_subcycle_limit", "before"),
+    ("toy_subcycle_limit", "scalar"),
+    ("toy_subcycle_limit", "after_map"),
+    ("toy_subcycle_groups", "limits"),
+    ("toy_subcycle_groups", "faq"),
+    ("toy_subcycle_groups", "tolerance"),
+    ("toy_subcycle_groups", "tolerance_whole"),
+    ("toy_regime_switch", "hold"),
+    ("toy_regime_switch", "nohold"),
+    ("toy_regime_locate", "hold"),
+    ("toy_regime_locate", "locate"),
+    ("toy_freeze_relax", "frozen"),
+    ("toy_freeze_relax", "unfrozen"),
     ("box_scaled", "scaled_ptc"),
     ("box_scaled", "recover_method"),
+    ("box_state_scale", "state_scale"),
+    ("box_state_scale", "late_scale"),
+    ("box_state_bound", "state_bound"),
+    ("block_steps", "newton_global"),
+    ("block_steps", "newton_block"),
+    ("block_steps", "ptc_block"),
+    ("box_relax", "relax"),
+    ("box_relax", "relax_accept"),
+    ("box_relax_group", "grouped"),
+    ("box_relax_group", "ungrouped"),
+    ("box_relax_last", "last"),
+    ("box_relax_last", "last_accept"),
     ("adjoint_cubic", "newton"),
     ("adjoint_box", "newton"),
+    ("guess_start", "newton"),
+    ("guess_start", "observed"),
     ("argument_bands", "faces"),
     ("argument_bands", "nofaces"),
     ("toy_phase_joint", "adjoint"),
@@ -78,6 +111,52 @@ const CASES: &[(&str, &str)] = &[
     ("toy_robertson_dae", "trbdf2_adjoint"),
     ("toy_box_lcp", "newton_inexact"),
     ("toy_cubic_roots", "newton_inexact"),
+    ("toy_column_imex", "rodas4"),
+    ("toy_column_imex", "trbdf2"),
+    ("toy_column_imex", "imex"),
+    ("toy_source_decay_map", "map"),
+    ("assembly_inline", "by-process"),
+    ("assembly_inline", "frozen"),
+    ("assembly_inline", "frozen_auto"),
+    ("assembly_inline", "together_scaled"),
+    ("assembly_inline", "together"),
+    ("step_increment", "leaf"),
+    ("step_increment", "remap"),
+    ("operator_bind_dt", "leaf"),
+    ("operator_bind_dt", "frozen"),
+    ("operator_bind_dt", "subcycle"),
+    ("operator_bind_dt", "coupled"),
+    ("map_parameter", "lagged"),
+    ("mapped_unknown", "solved"),
+    ("mapped_unknown", "mapped"),
+    ("toy_source_decay_map", "limits"),
+    ("toy_source_decay_map", "subcycle"),
+    ("picard_pairing", "picard"),
+    ("picard_pairing", "newton"),
+    ("toy_column_staggered", "trbdf2"),
+    ("toy_column_staggered", "rodas4"),
+    ("held_inputs", "split"),
+    ("held_inputs", "frozen"),
+    ("held_inputs", "together"),
+    ("held_inputs", "split_linearized"),
+    ("held_inputs", "together_linearized"),
+    ("held_lifted_observed", "split"),
+    ("toy_column_staggered", "linearized"),
+    ("cell_block_leaf", "linearized"),
+    ("cell_block_leaf", "linearized_dense"),
+    ("cell_block_leaf", "rodas4"),
+    ("cell_block_leaf", "rodas4_dense"),
+    ("cell_block_leaf", "trbdf2_nopivot"),
+    ("cell_block_leaf", "trbdf2_dense"),
+    ("cell_block_wide", "rodas4"),
+    ("cell_block_wide", "rodas4_dense"),
+    ("toy_column_mixed", "mixed"),
+    ("toy_column_mixed", "linearized"),
+    ("toy_column_mixed", "bordered"),
+    ("toy_column_mixed", "auto"),
+    ("toy_column_mixed", "single"),
+    ("zero_side", "tsit5"),
+    ("zero_side", "forward_euler"),
 ];
 
 /// The left-hand-side `op` of every equation of a model and its subsystems.
@@ -156,12 +235,197 @@ fn initial_state(p: &Planned, dofs: &Dofs) -> Vec<f64> {
 }
 
 fn planned(fixture: &str, case: &str) -> Planned {
-    plan(
-        &run_config(fixture, case),
-        &Options::default(),
-        &AstDiffBands,
-    )
-    .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+    planned_with(fixture, case, Validate::Structural)
+}
+
+fn planned_with(fixture: &str, case: &str, validate: Validate) -> Planned {
+    let options = Options {
+        validate,
+        ..Options::default()
+    };
+    plan(&run_config(fixture, case), &options, &AstDiffBands)
+        .unwrap_or_else(|e| panic!("{fixture}/{case}: {e}"))
+}
+
+fn plan_observed_shape_variant(
+    fixture: &str,
+    case: &str,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> Result<Planned, PlanError> {
+    let config_path = run_config(fixture, case);
+    let read = |path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut config = read(config_path.clone());
+    let mut model = read(
+        config_path
+            .parent()
+            .unwrap()
+            .join(config["model"].as_str().unwrap()),
+    );
+    edit(&mut model, &mut config);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("observed_shape_variants")
+        .join(fixture);
+    std::fs::create_dir_all(&dir).unwrap();
+    config["model"] = json!("model.esm");
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let path = dir.join("run.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    plan(&path, &Options::default(), &AstDiffBands)
+}
+
+#[test]
+fn held_and_mapped_broadcast_observed_uses_named_axes() {
+    let p = plan_observed_shape_variant("held_lifted_observed", "split", |model, config| {
+        let eq = model["models"]["Mtc"]["equations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|eq| eq["lhs"] == "kg")
+            .unwrap();
+        eq["rhs"]["op"] = json!("broadcast");
+        eq["rhs"]["fn"] = json!("*");
+        config["operators"]["map_kg"] = json!({"map": {"Host.a": "Mtc.kg"}});
+        config["schedule"]["sequence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"map": "map_kg"}));
+    })
+    .unwrap();
+    let files = p.files().unwrap();
+    let read = |path| serde_json::from_slice::<Value>(&files[path]).unwrap();
+    let rhs = read("derived/transfer.rhs.esm");
+    let held = read("derived/transfer.held.esm");
+    let mapped = read("derived/map_kg.map.esm");
+    assert_eq!(
+        rhs["models"]["Mtc"]["variables"]["kg"]["shape"],
+        json!(["x", "y"])
+    );
+    for doc in [held, mapped] {
+        assert_eq!(
+            doc["models"]["FrozenEval"]["variables"]["frozen_1"]["shape"],
+            json!(["x", "y"])
+        );
+    }
+}
+
+#[test]
+fn l1_by_uses_inferred_axes_of_the_frozen_observed() {
+    let p = plan_observed_shape_variant("toy_picard_roots", "l1_by_face", |model, _| {
+        model["models"]["Picard"]["variables"]["nu"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shape");
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["schedule"]["method"]["converged"]["norm"],
+        json!({"l1_by": "face", "stride": 2, "count": 2})
+    );
+}
+
+#[test]
+fn relax_rejects_an_inferred_shape_that_differs_from_the_unknown() {
+    let result = plan_observed_shape_variant("box_relax_group", "grouped", |model, config| {
+        let salt = &mut model["models"]["Salt"];
+        salt["variables"]["cell_measure"] = json!({"type": "unknown"});
+        salt["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": "cell_measure",
+            "rhs": {
+                "op": "faq", "args": [], "output_idx": ["i"],
+                "ranges": {"i": {"from": "cell"}}, "expr": 1.0
+            }
+        }));
+        config["schedule"]["method"]["relax"]["measure"]["Salt.E"] = json!("Salt.cell_measure");
+    });
+    let Err(PlanError::Refused(refusal)) = result else {
+        panic!("expected a shape refusal");
+    };
+    assert_eq!(refusal.code, "solve_relax_invalid");
+    assert_eq!(refusal.pointer, "/schedule/method/relax/measure/Salt.E");
+}
+
+/// `last_pass` (D221): its observed joins the frozen observeds after the
+/// relax parts; a target that is not a state, one that is the node's
+/// unknown, and an observed of another shape are refused.
+#[test]
+fn relax_last_pass() {
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, _| {}).unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!(["Salt.L", "Salt.phi", "Salt.small", "Salt.full"])
+    );
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, config| {
+        config["schedule"]["method"]["relax"]["last_pass"] = json!({"Salt.W": "Salt.S"});
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!(["Salt.L", "Salt.phi", "Salt.small", "Salt.full", "Salt.S"])
+    );
+    let p = plan_observed_shape_variant("box_relax_last", "last", |_, config| {
+        let mut first = config["schedule"].clone();
+        first["method"]["relax"]["last_pass"]["Salt.W"] = json!("Salt.S");
+        let mut second = first.clone();
+        second["method"]["relax"]["last_pass"]["Salt.W"] = json!("Salt.g");
+        config["schedule"] = json!({"sequence": [first, second]});
+    })
+    .unwrap();
+    assert_eq!(
+        p.plan_json()["operators"]["salt"]["frozen"],
+        json!([
+            "Salt.L",
+            "Salt.phi",
+            "Salt.small",
+            "Salt.full",
+            "Salt.S",
+            "Salt.g"
+        ])
+    );
+    let refused = |key: &str, value: &str, model_change: bool| {
+        let result = plan_observed_shape_variant("box_relax_last", "last", |model, config| {
+            if model_change {
+                let salt = &mut model["models"]["Salt"];
+                salt["variables"]["one"] = json!({"type": "unknown"});
+                salt["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"lhs": "one", "rhs": 1.0}));
+            }
+            config["schedule"]["method"]["relax"]["last_pass"] = json!({key: value});
+        });
+        let Err(PlanError::Refused(refusal)) = result else {
+            panic!("expected a refusal for last_pass {key}: {value}");
+        };
+        (refusal.code, refusal.pointer)
+    };
+    assert_eq!(
+        refused("Salt.K", "Salt.L", false),
+        (
+            "name_wrong_kind",
+            "/schedule/method/relax/last_pass/Salt.K".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.E", "Salt.L", false),
+        (
+            "name_wrong_kind",
+            "/schedule/method/relax/last_pass/Salt.E".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.W", "Salt.T", false),
+        (
+            "name_wrong_kind",
+            "/schedule/method/relax/last_pass/Salt.W".into()
+        )
+    );
+    assert_eq!(
+        refused("Salt.W", "Salt.one", true),
+        (
+            "solve_relax_invalid",
+            "/schedule/method/relax/last_pass/Salt.W".into()
+        )
+    );
 }
 
 fn canon(v: &Value) -> String {
@@ -179,11 +443,11 @@ fn f64s() -> Value {
     serde_json::from_str(F64S).unwrap()
 }
 
-/// `validation` for operators `ops` (already in code-point order).
+/// `validation` for operators `ops` (already in code-point order): the
+/// structural checks only, whatever `validate` is (D188).
 fn validation(ops: &[&str]) -> Value {
     let mut v = vec![json!({"check": "rhs_sum", "passed": true})];
     for op in ops {
-        v.push(json!({"check": "band_model", "operator": op, "passed": true}));
         v.push(json!({"check": "non_empty", "operator": op, "passed": true}));
     }
     Value::Array(v)
@@ -264,39 +528,20 @@ fn every_case_is_listed() {
     found.sort();
     let mut listed: Vec<(String, String)> = CASES
         .iter()
-        .chain(JULIA_ONLY)
         .map(|(f, c)| (f.to_string(), c.to_string()))
         .collect();
     listed.sort();
     assert_eq!(found, listed, "CASES must list every fixture case");
 }
 
-/// The Rust planner refuses the second-order products until EarthSciASTDiff
-/// releases `jacobian_bands2_view` (D130), naming it.
-#[test]
-fn julia_only_cases() {
-    for (fixture, case) in JULIA_ONLY {
-        let e = plan(
-            &run_config(fixture, case),
-            &Options::default(),
-            &AstDiffBands,
-        )
-        .err()
-        .unwrap_or_else(|| panic!("{fixture}/{case}: planned; move it to CASES"));
-        assert!(
-            e.to_string().contains("jacobian_bands2_view"),
-            "{fixture}/{case}: {e}"
-        );
-    }
-}
-
-/// Every case plans; its plan validates; its derived documents load and
-/// flatten with EarthSciAST; and the plan equals its golden.
+/// Every case plans, passing the numerical check of its bands under
+/// `validate: "full"` (D188); its plan validates; its derived documents load
+/// and flatten with EarthSciAST; and the plan equals its golden.
 #[test]
 fn every_case() {
     let schema = plan_schema();
     for (fixture, case) in CASES {
-        let p = planned(fixture, case);
+        let p = planned_with(fixture, case, Validate::Full);
         let plan_json = p.plan_json();
         let errors: Vec<String> = schema
             .iter_errors(&plan_json)
@@ -309,10 +554,14 @@ fn every_case() {
         // Each derived document loads and flattens, and the Jacobian
         // document has one band field per band and no `ic` equation.
         for (op, d) in &p.documents {
-            let jac_json: Value = serde_json::from_slice(&d.jacobian).unwrap();
+            // An operator run only frozen has no Jacobian document (D151).
+            let Some(jacobian) = d.jacobian.as_ref() else {
+                continue;
+            };
+            let jac_json: Value = serde_json::from_slice(jacobian).unwrap();
             // §2.2: every `const` value of both documents in the canonical
             // number form.
-            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", &d.jacobian)] {
+            for (kind, bytes) in [("rhs", &d.rhs), ("jacobian", jacobian)] {
                 let mut bad = Vec::new();
                 integral_float_consts(&serde_json::from_slice(bytes).unwrap(), &mut bad);
                 assert!(
@@ -334,13 +583,13 @@ fn every_case() {
             );
             let rhs = FlatView::new(std::str::from_utf8(&d.rhs).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.rhs: {e}"));
-            let jac = FlatView::new(std::str::from_utf8(&d.jacobian).unwrap())
+            let jac = FlatView::new(std::str::from_utf8(jacobian).unwrap())
                 .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.jacobian: {e}"));
             // The planner loads a document from its wire form in memory, not
             // from its bytes (`FlatView::of_document`): the same document
             // with its keys in another order loads and flattens as the
             // bytes do.
-            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", &d.jacobian, &jac)] {
+            for (kind, bytes, text) in [("rhs", &d.rhs, &rhs), ("jacobian", jacobian, &jac)] {
                 let doc = reversed_keys(&serde_json::from_slice(bytes).unwrap());
                 let mem = FlatView::of_document(doc)
                     .unwrap_or_else(|e| panic!("{fixture}/{case} {op}.{kind}: {e}"));
@@ -446,13 +695,32 @@ fn check_golden(fixture: &str, case: &str, p: &Planned, plan_bytes: &[u8]) {
             ours.push(name);
         }
     }
+    // The map and limit documents (§6.8, D132).
+    for (path, _, _, bytes) in &p.observed_docs {
+        let name = path.trim_start_matches("derived/").to_string();
+        let want = std::fs::read(golden.join("derived").join(&name))
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: golden derived/{name}: {e}"));
+        assert!(
+            &want == bytes,
+            "{fixture}/{case}: derived/{name} differs from the golden"
+        );
+        ours.push(name);
+    }
     ours.sort();
     assert_eq!(files, ours, "{fixture}/{case}: derived documents");
-    // The band values: a missing file is a harness error (§8.2).
+    // The band values: a missing file is a harness error (§8.2). An
+    // operator run only frozen has no Jacobian, so no file (D151).
     for op in p.operators.keys() {
         let path = golden
             .join("validation")
             .join(format!("{op}.bandvalues.json"));
+        if p.documents.get(op).is_some_and(|d| d.jacobian.is_none()) {
+            assert!(
+                !path.exists(),
+                "{fixture}/{case}: {op} runs only frozen, and the golden has its band values"
+            );
+            continue;
+        }
         let text = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
                 "harness error: {fixture}/{case}: the golden has no {}: {e}",
@@ -530,7 +798,7 @@ fn band_model_catches_errors() {
         let (op, docs) = p.documents.iter().next().unwrap();
         let tspan = (p.interval.start, p.interval.end);
         let rhs: Value = serde_json::from_slice(&docs.rhs).unwrap();
-        let jac: Value = serde_json::from_slice(&docs.jacobian).unwrap();
+        let jac: Value = serde_json::from_slice(docs.jacobian.as_ref().unwrap()).unwrap();
         let dofs = Dofs::new(&p.model);
         let f = numeric::Program::new(&rhs, tspan, &dofs).unwrap();
         let jp = numeric::Program::new(&jac, tspan, &dofs).unwrap();
@@ -538,9 +806,10 @@ fn band_model_catches_errors() {
         let u0 = initial_state(&p, &dofs);
         let base = numeric::sampling_base(&u0);
         let s = &numeric::samples(&u0, tspan.0, tspan.1)[1];
-        let bands = &p.structures[op].bands;
-        let jb = numeric::band_jacobian(&jp, &dofs, bands, &s.u, s.t, &s.forcing).unwrap();
-        let pattern = numeric::pattern(&dofs, bands).unwrap();
+        let (bands, ops) = (&p.structures[op].bands, &p.structures[op].operators);
+        let jb =
+            numeric::band_jacobian(&jp, &dofs, bands, ops, &s.u, s.t, &s.forcing, &[]).unwrap();
+        let pattern = numeric::pattern(&dofs, bands, ops).unwrap();
         let rows = vec![true; dofs.n];
         let check = |jb: &numeric::Sparse, pattern: &numeric::Sparse| {
             let at = validation::At {
@@ -550,7 +819,7 @@ fn band_model_catches_errors() {
                 names: &names,
                 scale: None,
             };
-            validation::band_model(&f, &at, jb, pattern, &rows)
+            validation::band_model(&f, &at, jb, pattern, &rows, &[])
         };
         check(&jb, &pattern).unwrap();
         // A wrong value.
@@ -584,7 +853,8 @@ fn colourings_match_julia() {
     for (fixture, case, op, colours, sig) in want {
         let p = planned(fixture, case);
         let dofs = Dofs::new(&p.model);
-        let pattern = numeric::pattern(&dofs, &p.structures[*op].bands).unwrap();
+        let st = &p.structures[*op];
+        let pattern = numeric::pattern(&dofs, &st.bands, &st.operators).unwrap();
         let colour = validation::colour_columns(dofs.n, &pattern);
         assert_eq!(colour, validation::colour_columns(dofs.n, &pattern));
         let got = (
@@ -662,7 +932,7 @@ fn rhs_sum_catches_broken_splits() {
                 .zip(&views)
                 .map(|((o, _), v)| (o.as_str(), &v.flat))
                 .collect();
-            return Some(sumcheck::rhs_sum(&p.model, &refs));
+            return Some(sumcheck::rhs_sum(&p.model, &refs, &p.held));
         }
         None
     }
@@ -693,7 +963,7 @@ fn rhs_sum_catches_broken_splits() {
         let refs: Vec<(&str, &earthsci_ast::FlattenedSystem)> =
             views.iter().map(|(o, v)| (o.as_str(), &v.flat)).collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).unwrap() > 0,
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap() > 0,
             "{fixture}/{case}"
         );
         // A term dropped: a fold's last summand removed.
@@ -761,7 +1031,7 @@ fn rhs_sum_catches_broken_splits() {
             .map(|((o, _), v)| (o.as_str(), &v.flat))
             .collect();
         assert!(
-            sumcheck::rhs_sum(&p.model, &refs).is_err(),
+            sumcheck::rhs_sum(&p.model, &refs, &p.held).is_err(),
             "{fixture}/{case}: a default"
         );
     }
@@ -819,7 +1089,7 @@ fn rhs_sum_catches_broken_splits() {
         .zip(&views)
         .map(|((o, _), v)| (o.as_str(), &v.flat))
         .collect();
-    let e = sumcheck::rhs_sum(&p.model, &refs).unwrap_err();
+    let e = sumcheck::rhs_sum(&p.model, &refs, &p.held).unwrap_err();
     assert!(e.contains("without defining it"), "{e}");
 }
 
@@ -829,11 +1099,31 @@ fn rhs_sum_catches_broken_splits() {
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
-    // argument bands (D105), so `argument_bands` is too.
-    for (fixture, case) in CASES
-        .iter()
-        .filter(|(f, _)| !matches!(*f, "forced_column" | "reseact_mini" | "argument_bands"))
-    {
+    // argument bands (D105), so `argument_bands` is too, and none for
+    // `toy_column_imex`'s stencil seam (M4b, D131), and none for
+    // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
+    // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums
+    // over bins (D179), none for `held_lifted_observed`'s sum over
+    // sections (D187), none for `toy_subcycle_groups`'s exchange between
+    // cells (D196), and none for `toy_regime_switch` (D209) or
+    // `toy_regime_locate` (D212).
+    for (fixture, case) in CASES.iter().filter(|(f, _)| {
+        !matches!(
+            *f,
+            "forced_column"
+                | "reseact_mini"
+                | "argument_bands"
+                | "toy_column_imex"
+                | "toy_column_staggered"
+                | "toy_column_mixed"
+                | "cell_block_leaf"
+                | "cell_block_wide"
+                | "held_lifted_observed"
+                | "toy_subcycle_groups"
+                | "toy_regime_switch"
+                | "toy_regime_locate"
+        )
+    }) {
         let ours = planned(fixture, case);
         let hand = plan(&run_config(fixture, case), &Options::default(), &HandBands).unwrap();
         assert_eq!(
@@ -1049,6 +1339,44 @@ fn cross_component_term_by_label() {
 }
 
 #[test]
+fn cross_component_term_by_readers() {
+    // D162: the owner-less O3 sink reads Dep and Met, and `scavenging` lists both.
+    let p = planned("cross_component_term", "by-readers");
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+    assert_eq!(
+        p.operators["scavenging"].reads,
+        ["Chem.O3", "Dep.vd", "Met.h"]
+    );
+}
+
+#[test]
+fn cross_component_term_by_inline_readers() {
+    let path = run_config("cross_component_term", "by-readers");
+    let mut run: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    // The denominator is retained as an observed, so Met is an indirect reader.
+    run["inline"] = json!(["Join"]);
+    model["models"]["Join"] = json!({
+        "variables": {"hcopy": {"type": "unknown"}},
+        "equations": [{"lhs": "hcopy", "rhs": "Met.h"}]
+    });
+    model["coupling"][0]["connector"]["equations"][0]["expression"]["args"][1] =
+        json!("Join.hcopy");
+    let p = earthsci_integrator_planner::plan_in_memory(
+        "by-readers.run.json",
+        &serde_json::to_vec(&run).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(p.operators["deposition"].writes, ["Chem.NO"]);
+    assert_eq!(p.operators["scavenging"].writes, ["Chem.O3"]);
+}
+
+#[test]
 fn cross_component_term_by_owner() {
     let p = planned("cross_component_term", "by-owner");
     let w = |n: &str| p.operators[n].writes.clone();
@@ -1078,7 +1406,7 @@ fn cross_component_term_by_owner() {
     // leaf is `root.0` (expected.md).
     same(
         &p.resolved_schedule,
-        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "cell", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
+        &json!({"id": "root", "sequence": [{"alg": "Rodas4", "control": {"abstol": 0.000001, "controller": "PI", "dt_scope": "global", "maxiters": 1000000, "reltol": 0.001}, "domain": {"check_stages": false, "on_violation": "reject"}, "id": "root.0", "jacobian": "symbolic", "leaf": ["chemistry", "deposition", "scavenging"], "linsolve": {"block_lu": {"pivot": true, "refine": 0}}}]}),
         "schedule",
     );
     same(&p.partition["shards"], &json!({"root.0": 1}), "shards");
@@ -1133,7 +1461,7 @@ fn unnamed_lift() {
     let sets = json!({set: {"kind": "interval", "size": 4}});
     let d = &p.documents[op];
     let rhs: Value = serde_json::from_slice(&d.rhs).unwrap();
-    let jac: Value = serde_json::from_slice(&d.jacobian).unwrap();
+    let jac: Value = serde_json::from_slice(d.jacobian.as_ref().unwrap()).unwrap();
     for (name, doc) in [("rhs", &rhs), ("jacobian", &jac)] {
         assert_eq!(doc["index_sets"], sets, "{name} index_sets");
         assert!(doc.get("domain").is_none(), "{name} has a domain");
@@ -1262,7 +1590,8 @@ fn pointwise_chemistry() {
             );
             same(&eq["rhs"]["output_idx"], &json!(["i"]), "output_idx");
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         let fields = jac["models"]["JacobianEval"]["variables"]
             .as_object()
             .unwrap();
@@ -1366,7 +1695,8 @@ fn periodic_stencil() {
                 assert!((r.as_f64().unwrap() - 1.375).abs() < 1e-12);
             }
         }
-        let jac: Value = serde_json::from_slice(&p.documents[op].jacobian).unwrap();
+        let jac: Value =
+            serde_json::from_slice(p.documents[op].jacobian.as_ref().unwrap()).unwrap();
         assert_eq!(
             jac["models"]["JacobianEval"]["variables"]
                 .as_object()
@@ -1379,6 +1709,100 @@ fn periodic_stencil() {
         assert_eq!(eqs.len(), 2);
         assert_eq!(eqs[1]["lhs"], json!({"op": "ic", "args": ["Transport.q"]}));
     }
+}
+
+/// A column operator lists the vertical axis's face sets (D153), which a
+/// banded leaf's columns hold beside the axis; a frozen operator's
+/// structure is written as any other's.
+#[test]
+fn toy_column_staggered() {
+    for case in ["trbdf2", "rodas4"] {
+        let p = planned("toy_column_staggered", case);
+        let o = p.operator_json("dyn");
+        same(&o["locality"], &json!({"class": "column"}), "locality");
+        same(
+            &o["structure"]["column"],
+            &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": 1, "ku": 1, "other": ["soil"]}),
+            "column",
+        );
+        same(&o["writes"], &json!(["Col.th", "Col.w"]), "dyn writes");
+        same(
+            &p.operator_json("phys")["writes"],
+            &json!(["Col.Ts", "Col.Tsk", "Col.q"]),
+            "phys writes",
+        );
+    }
+}
+
+/// A column operator lists the model's other axes (D191), which a banded
+/// leaf's columns keep inside a level or in a border; with no horizontal
+/// axis, `x` is one. A stiff leaf of column operators resolves an omitted
+/// `linsolve` to `banded` whatever its states' shapes.
+#[test]
+fn toy_column_mixed() {
+    for (case, other) in [
+        ("mixed", json!(["bin", "comp", "soil"])),
+        ("bordered", json!(["bin", "comp", "soil"])),
+        ("single", json!(["bin", "comp", "soil", "x"])),
+    ] {
+        let p = planned("toy_column_mixed", case);
+        for (name, kl) in [("mix", 1), ("land", 0)] {
+            let o = p.operator_json(name);
+            same(&o["locality"], &json!({"class": "column"}), "locality");
+            same(
+                &o["structure"]["column"],
+                &json!({"axis": "lev", "faces": ["lev_nodes"], "kl": kl, "ku": kl, "other": other}),
+                "column",
+            );
+        }
+    }
+    let p = planned("toy_column_mixed", "auto");
+    same(
+        &p.resolved_schedule["linsolve"],
+        &json!({"banded": {}}),
+        "linsolve",
+    );
+}
+
+/// A pointwise leaf over states of mixed shapes whose operator has a
+/// `cell_block` structure has `cell_block` storage (D179): an omitted
+/// `linsolve` resolves to `block_lu` by the table's pointwise row, and its
+/// `dt_scope` stays `global`, since it has no lanes.
+#[test]
+fn cell_block_leaf() {
+    let p = planned("cell_block_leaf", "rodas4");
+    let o = p.operator_json("cond");
+    same(&o["locality"], &json!({"class": "pointwise"}), "locality");
+    assert_eq!(o["structure"]["class"], "cell_block");
+    same(
+        &o["structure"]["block"]["cell_axes"],
+        &json!(["lev"]),
+        "cell axes",
+    );
+    let leaf = &p.resolved_schedule;
+    same(
+        &leaf["linsolve"],
+        &json!({"block_lu": {"pivot": true, "refine": 0}}),
+        "linsolve",
+    );
+    same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");
+}
+
+/// The 18 scalar unknowns per cell block exceed the automatic threshold,
+/// so this leaf takes `sparse_block_lu` and keeps a global step size.
+#[test]
+fn cell_block_wide() {
+    let p = planned("cell_block_wide", "rodas4");
+    let block = &p.operator_json("cond")["structure"]["block"];
+    assert_eq!(block["vars"].as_array().unwrap().len(), 17);
+    assert_eq!(block["elements"].as_array().unwrap().len(), 18);
+    let leaf = &p.resolved_schedule;
+    same(
+        &leaf["linsolve"],
+        &json!({"sparse_block_lu": {"refine": 0}}),
+        "linsolve",
+    );
+    same(&leaf["control"]["dt_scope"], &json!("global"), "dt_scope");
 }
 
 #[test]
@@ -1427,7 +1851,8 @@ fn column_contraction() {
     let rho = &p.report["validation"]["gershgorin"]["default_column"]["rho"];
     assert!((rho[0].as_f64().unwrap() - 0.32).abs() < 1e-12);
     // The contracted band field has the row's index sets and one of extent 5.
-    let jac: Value = serde_json::from_slice(&p.documents["default_column"].jacobian).unwrap();
+    let jac: Value =
+        serde_json::from_slice(p.documents["default_column"].jacobian.as_ref().unwrap()).unwrap();
     let shape = jac["models"]["JacobianEval"]["variables"]["J_2"]["shape"].clone();
     assert_eq!(
         &shape.as_array().unwrap()[..3],
@@ -1757,4 +2182,113 @@ fn toy_photostationary_cells() {
         &json!({"halo": {"cell": 0}, "ranks": [1, 1], "shards": {"root": 1}, "tiles": [1, 1]}),
         "partition",
     );
+}
+
+/// D188: production planning makes the structural checks only. Under
+/// `validate: "full"` the numerical check of the bands runs too; its
+/// outcome goes to the report and the plan is the same.
+#[test]
+fn validate_full_adds_the_band_check_to_the_report_only() {
+    let path = run_config("assembly_inline", "frozen");
+    let structural = plan(&path, &Options::default(), &AstDiffBands).unwrap();
+    let full = plan(
+        &path,
+        &Options {
+            validate: Validate::Full,
+            ..Options::default()
+        },
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(canon(&structural.plan_json()), canon(&full.plan_json()));
+    let operators = |p: &Planned| p.report["validation"]["operators"].clone();
+    assert_eq!(operators(&structural), json!({}));
+    let checked = operators(&full);
+    // pbl runs only frozen (D151) and has no Jacobian to check.
+    assert!(checked["pbl"].is_null(), "{checked}");
+    for op in ["radiation", "microphysics"] {
+        assert_eq!(
+            checked[op]["band_model"].as_array().unwrap().len(),
+            3,
+            "{op}"
+        );
+    }
+    assert_eq!(Validate::parse("full"), Some(Validate::Full));
+    assert_eq!(Validate::parse("structural"), Some(Validate::Structural));
+    assert_eq!(Validate::parse("partial"), None);
+}
+
+/// D151: an operator the schedule runs only frozen gets no Jacobian
+/// document, no `band_model` check and no band values; its stiffness, where
+/// rules 1–3 do not classify it, is `nonstiff` from source `frozen`. The
+/// operators the schedule advances keep theirs.
+#[test]
+fn frozen_only_operator_has_no_jacobian() {
+    for case in ["frozen", "frozen_auto"] {
+        let p = planned("assembly_inline", case);
+        assert!(
+            p.documents["pbl"].jacobian.is_none(),
+            "{case}: pbl's Jacobian document"
+        );
+        for op in ["radiation", "microphysics"] {
+            assert!(
+                p.documents[op].jacobian.is_some(),
+                "{case}: {op}'s Jacobian document"
+            );
+        }
+        let checks: Vec<(String, String)> = p
+            .validation
+            .iter()
+            .filter(|v| v["operator"] == "pbl")
+            .map(|v| {
+                (
+                    v["check"].as_str().unwrap().to_string(),
+                    v["operator"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [("non_empty".to_string(), "\"pbl\"".to_string())],
+            "{case}"
+        );
+        assert!(!p.validation.iter().any(|v| v["check"] == "band_model"));
+        let u0 = vec![1.0; p.dofs().n];
+        assert!(p
+            .band_jacobian_at("pbl", &u0, 0.0, &numeric::Forcing::empty())
+            .is_err());
+        let stiffness = &p.operator_json("pbl")["stiffness"];
+        let want = if case == "frozen" {
+            json!({"class": "nonstiff", "source": "run_config"})
+        } else {
+            json!({"class": "nonstiff", "source": "frozen"})
+        };
+        assert_eq!(stiffness, &want, "{case}: pbl's stiffness");
+    }
+}
+
+/// D152: a state the run config's `sampling_scale` names is sampled around
+/// its scale; the plan is otherwise the one without the key.
+#[test]
+fn sampling_scale_moves_only_the_samples() {
+    let a = planned("assembly_inline", "together");
+    let b = planned("assembly_inline", "together_scaled");
+    let strip = |p: &Planned| {
+        let mut v: Value = serde_json::from_slice(&p.plan_bytes().unwrap()).unwrap();
+        v["inputs"]["run_config"] = Value::Null;
+        v
+    };
+    assert_eq!(strip(&a), strip(&b));
+    let dofs = Dofs::new(&b.model);
+    let u0 = initial_state(&b, &dofs);
+    let scales: std::collections::BTreeMap<String, f64> =
+        [("Asm.T".to_string(), 300.0), ("Asm.q".to_string(), 0.002)].into();
+    let base = numeric::scaled_sampling_base(&u0, &dofs, &scales);
+    let (qs, _) = &dofs.states["Asm.q"];
+    let (ts, _) = &dofs.states["Asm.T"];
+    assert_eq!((base[*qs], base[*ts]), (0.002, 300.0));
+    for s in numeric::samples_around(&base, 0.0, 600.0) {
+        assert!((0.001..0.003).contains(&s.u[*qs]), "{}", s.u[*qs]);
+        assert!((150.0..450.0).contains(&s.u[*ts]), "{}", s.u[*ts]);
+    }
 }

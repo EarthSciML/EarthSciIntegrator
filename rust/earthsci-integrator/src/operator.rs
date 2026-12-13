@@ -17,11 +17,12 @@
 //! architecture §3.2 pass 3): the leaf advances only those DOFs, and every
 //! other state is a constant of the leaf ([`crate::leaf::Bound`]).
 
-use crate::Scalar;
+use crate::{Error, Scalar};
 
 /// The layout and Jacobian structure (§2) and the matrix storage `jac`
 /// accumulates into (§4) live in the solvers crate, beside the linear
 /// solvers that read them.
+use earthsci_integrator_solvers::linalg::ColumnVar;
 pub use earthsci_integrator_solvers::linalg::{MatrixStorage, Structure};
 
 /// What an operator's [`jac_over`](Operator::jac_over) keeps between calls
@@ -50,6 +51,7 @@ pub fn add_restricted<T: crate::Scalar>(
     d: &[usize],
 ) {
     match out {
+        MatrixStorage::SparseBlock(a) => a.add_block_entries(|r, c| m.get(d[r], d[c])),
         MatrixStorage::Dense { n, .. } => {
             let n = *n;
             for b in 0..n {
@@ -57,6 +59,60 @@ pub fn add_restricted<T: crate::Scalar>(
                     let v = m.get(d[a], d[b]);
                     if v != T::zero() {
                         out.add(a, b, v);
+                    }
+                }
+            }
+        }
+        MatrixStorage::Banded { layout, .. } => {
+            // Only each column's band and border blocks, the couplings and
+            // the decoupled diagonal: O(N·(kl + ku + 1 + b)) reads, not N².
+            let layout = layout.clone();
+            let (mloc, kl, ku) = (layout.m(), layout.kl(), layout.ku());
+            let mut put = |a: usize, b: usize| {
+                let v = m.get(d[a], d[b]);
+                if v != T::zero() {
+                    out.add(a, b, v);
+                }
+            };
+            for col in 0..layout.ncols() {
+                for c in 0..mloc {
+                    let b = layout.dof(col, c);
+                    for r in c.saturating_sub(ku)..(c + kl + 1).min(mloc) {
+                        put(layout.dof(col, r), b);
+                    }
+                }
+            }
+            // Each column's border blocks (D191), dense.
+            for col in 0..layout.ncols() {
+                for i in 0..layout.border() {
+                    let a = layout.border_dof(col, i);
+                    for l in 0..mloc {
+                        let b = layout.dof(col, l);
+                        put(b, a);
+                        put(a, b);
+                    }
+                    for j in 0..layout.border() {
+                        put(a, layout.border_dof(col, j));
+                    }
+                }
+            }
+            for &(a, b) in layout.couplings() {
+                put(a, b);
+            }
+            for &a in layout.decoupled() {
+                put(a, a);
+            }
+        }
+        MatrixStorage::CellBlock { layout, .. } => {
+            // Only the cell blocks' entries (D179).
+            let layout = layout.clone();
+            for blk in layout.blocks() {
+                for &b in blk {
+                    for &a in blk {
+                        let v = m.get(d[a], d[b]);
+                        if v != T::zero() {
+                            out.add(a, b, v);
+                        }
                     }
                 }
             }
@@ -75,6 +131,26 @@ pub fn add_restricted<T: crate::Scalar>(
             }
         }
     }
+}
+
+/// A column operator's uniform columns over a leaf's state vector (D131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnOver {
+    pub axis: String,
+    pub ncols: usize,
+    pub n: usize,
+    pub nv: usize,
+    pub stride: usize,
+}
+
+/// A column operator's variables over a leaf's state (D153, D191): each
+/// starts at a model DOF and spans every column; a column variable has
+/// levels, a border variable none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnVariables {
+    pub axis: String,
+    pub ncols: usize,
+    pub vars: Vec<ColumnVar>,
 }
 
 /// A call of §3, for refusals that name the missing call.
@@ -140,6 +216,56 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn reads(&self) -> Option<Vec<usize>> {
         None
     }
+    /// The operator's locality class (spec/plan.md §5.2), when a plan gives it.
+    fn locality_class(&self) -> Option<&str> {
+        None
+    }
+    /// A column operator's uniform columns over ascending model DOFs (D131).
+    fn column_over(&self, dofs: &[usize]) -> Option<ColumnOver> {
+        None
+    }
+    /// A column operator's variable layout over ascending model DOFs (D153).
+    /// The default adapts operators that declare a uniform layout with `column_over`.
+    fn column_variables(&self, dofs: &[usize]) -> Option<ColumnVariables> {
+        let ColumnOver {
+            axis,
+            ncols,
+            n,
+            nv,
+            stride,
+        } = self.column_over(dofs)?;
+        let len = ncols.checked_mul(nv)?;
+        if len == 0 || len.checked_mul(n)? != dofs.len() {
+            return None;
+        }
+        let vars = dofs
+            .chunks_exact(len)
+            .map(|d| ColumnVar::levels(d[0], nv, stride, ncols))
+            .collect();
+        Some(ColumnVariables { axis, ncols, vars })
+    }
+    /// Whether the operator is pointwise with a `structure.block` (§8.3,
+    /// D179): `None` when it is not, `Some(None)` for a `block_diagonal`
+    /// block, `Some(Some(axes))` for a `cell_block` block over the cell
+    /// axes `axes`.
+    fn cell_axes(&self) -> Option<Option<Vec<String>>> {
+        None
+    }
+    /// The cell of each index of a leaf's state vector, the model state at
+    /// `dofs` (ascending), over the cell axes `axes` (§8.3, D179): its
+    /// position in column-major order of the axes' extents. `None` when a
+    /// state variable of the leaf does not hold each axis at
+    /// exactly one dimension, or holds them with other extents than the
+    /// others, or when the operator cannot tell.
+    fn cells_over(&self, dofs: &[usize], axes: &[String]) -> Option<Vec<usize>> {
+        let _ = (dofs, axes);
+        None
+    }
+    /// The `(row, column)` model DOFs of the entries `jac` may add, when the
+    /// operator knows them (a plan's band points, §8.3).
+    fn band_entries(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
     /// The operator's structure over a leaf's state vector, the model state
     /// at `dofs` (ascending) of the `n_model` DOFs (§2, §8.3); the leaf's
     /// structure is the coarsest its operators share. The default restricts
@@ -165,6 +291,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn forcing_refresh_times(&self) -> Vec<f64> {
         Vec::new()
     }
+    /// Whether this operator can assemble the Jacobian restricted to these
+    /// rows and columns. A split plan may compile just this submatrix.
+    fn provides_jac_over(&self, _dofs: &[usize]) -> bool {
+        self.provides(Call::Jac)
+    }
+
     /// Whether the operator implements `call`.
     fn provides(&self, call: Call) -> bool {
         matches!(call, Call::Rhs | Call::JvpU | Call::VjpU)
@@ -182,7 +314,99 @@ pub trait Operator<T: Scalar>: Send + Sync {
         None
     }
 
+    /// The switching surfaces of `f_k` (spec/methods.md §16): the
+    /// plan-wide index `K` of each, ascending. Their shifts are read from
+    /// `p[n + K]`, `n` the plan's number of parameters, and are 0 when `p`
+    /// is shorter. Empty for an operator without any.
+    fn switches(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Per switching surface of [`switches`](Self::switches), `(K, side)`:
+    /// the side, −1 or +1, its site's first comparison takes where its
+    /// switching function is 0, as written (spec/methods.md §16.3, D180).
+    /// A surface not listed starts there on +1.
+    fn switch_zero_sides(&self) -> Vec<(usize, i8)> {
+        Vec::new()
+    }
+    /// `out[K] = g_K(u, p, t)` for each of its switching surfaces `K`
+    /// (spec/methods.md §16.2); `out` is long enough for every one.
+    fn switching(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64) {}
+
     /// `out += f_k(u, p, t)`.
+    /// Whether it has held inputs (spec/plan.md §5.4.1, D165): observeds
+    /// held at the start of each step of the node that advances it.
+    fn holds(&self) -> bool {
+        false
+    }
+    /// Evaluates its held inputs at the model state `u` and holds them for
+    /// the calls that follow; a no-op without held inputs. A leaf calls it
+    /// at the start of each of its steps, before its frozen operators.
+    fn hold(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// The held input names, when the operator supports `hold_first` (D197).
+    /// Return all held input names and implement [`Self::zero_held`] to opt
+    /// into this policy. Operators that do not hold inputs need neither hook.
+    fn hold_first_inputs(&self) -> Option<&[String]> {
+        None
+    }
+    /// Sets the operator's held inputs named in `names` to zero for the
+    /// calls that follow, after `hold` in each split stage after the first.
+    /// The list may also include inputs held by other operators.
+    fn zero_held(&self, _names: &[String]) -> Result<(), Error> {
+        Err(Error::Config(format!(
+            "operator {} does not implement hold_first",
+            self.name()
+        )))
+    }
+    /// Whether any held input is lagged or carried into a substep (D177).
+    fn lags(&self) -> bool {
+        false
+    }
+    /// Whether any held input needs sampling at the end of a substep (D177).
+    fn carries(&self) -> bool {
+        false
+    }
+    /// Evaluates its lagged inputs at the model state `u`, the start of a
+    /// `split_explicit` substep, with its other held inputs at their held
+    /// values; sets each lagged input, for the substep's calls, to its
+    /// value at the start of the previous substep of the stage, or, when
+    /// `first`, at `u` (spec/methods.md §17, D177). A no-op without lagged
+    /// inputs. Call it after [`hold`](Operator::hold) has held the stage's.
+    ///
+    /// Its carried inputs (D177) it sets, for the substep's calls, to the
+    /// values [`carry`](Operator::carry) kept at the end of the step's
+    /// previous substep, or to 0 at the step's first substep.
+    fn lag(&self, _u: &[T], _p: &[f64], _t: f64, _first: bool) {}
+    /// Evaluates its carried inputs (D177) at the model state `u`, the end
+    /// of a `split_explicit` substep, with its other held inputs at their
+    /// held values, and keeps them for the step's next substep. A no-op
+    /// without carried inputs.
+    fn carry(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Its averaged inputs (D178), by qualified observed name, if it is a
+    /// `split_explicit` scalar operator that averages some; empty otherwise.
+    fn averaged(&self) -> &[String] {
+        &[]
+    }
+    /// Evaluates its averaged inputs (D178) at the model state `u`, the end
+    /// of a `split_explicit` substep, and adds them to the stage's sums. A
+    /// no-op without averaged inputs.
+    fn accumulate(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Sets the held inputs for the scalar tendency: the stage's averages
+    /// over its `m` substeps (D178) and the step-start values (D181).
+    fn average(&self, _m: usize) {}
+    /// Inputs taken at the split step's start, by qualified observed name.
+    fn started(&self) -> &[String] {
+        &[]
+    }
+    /// Evaluates its step-start inputs (D181) at the model state `u`, the
+    /// state the step starts from, and keeps them for the step's stages. A
+    /// no-op without step-start inputs.
+    fn start_step(&self, _u: &[T], _p: &[f64], _t: f64) {}
+    /// Whether its right-hand side has switching surfaces that are not
+    /// located (an operator with held inputs, spec/plan.md §5.4.1): an
+    /// adaptive leaf that advances it is refused.
+    fn unlocated_switching(&self) -> bool {
+        false
+    }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64);
     /// `out += J_k(u) v`.
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]);
@@ -284,12 +508,30 @@ pub trait Operator<T: Scalar>: Send + Sync {
 pub trait MapOperator<T: Scalar>: Send + Sync {
     /// The operator's name in the schedule.
     fn name(&self) -> &str;
+    /// The operator as `Any`, for a backend that lowers the maps it knows
+    /// (the whole-step XLA backend, [`crate::xla_step`]); `None` by default.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    /// Discrete forcing refresh times, empty for a map without data.
+    fn forcing_refresh_times(&self) -> &[f64] {
+        &[]
+    }
     /// The DOFs (full-state indices, ascending) the map writes. The caller
     /// fills `out` with `u` before `apply`, so every other DOF passes
     /// through unchanged, and `map_vjp` covers only the written rows.
     fn writes(&self) -> Vec<usize>;
     /// Writes `M(u, p, t, Δ)` into `out` (overwrites) and the decisions into `mask`.
     fn apply(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, dt: f64, mask: &mut Vec<u8>);
+    /// The scalar parameters (indices into `p`) the map writes (D146); none
+    /// by default.
+    fn param_writes(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Writes the new values of [`param_writes`](MapOperator::param_writes)
+    /// into `p_out` (a copy of the parameters), evaluated at the pre-map
+    /// state `u` and parameters `p` (D146).
+    fn apply_params(&self, _p_out: &mut [f64], _u: &[T], _p: &[f64], _t: f64, _dt: f64) {}
     /// Like `apply`, with the decisions held at `mask` (the frozen-tape map).
     fn apply_frozen(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, dt: f64, mask: &[u8]);
     /// `out_u += (∂M/∂u)ᵀ w`, `out_p += (∂M/∂p)ᵀ w` at the pre-map state `u`.

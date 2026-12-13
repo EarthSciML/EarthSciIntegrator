@@ -74,6 +74,7 @@ The run config's `adjoint.functional` (architecture §4.2, §10) defines
   - Rosenbrock23, likewise: $k_{q,1} = \psi(u_n) + h d\,\psi(k_1)$, $k_{q,2} = \big((\psi(U_2) - k_{q,1}) + h d\,(\psi(k_2) - \psi(k_1))\big) + k_{q,1}$, $\Delta q = h\, k_{q,2}$;
   - SDIRK and ESDIRK: $\Delta q = \sum_i b_i\,\big(h\,\psi(Z_i)\big)$ at the stage states $Z_i$ ($Z_1 = u_n$ for an explicit first stage), summed over ascending $i$ skipping zero $b_i$. Since $\psi$ does not read $q$, the $q$ component of stage $i$ is exactly $z_{q,i} = h\,\psi(Z_i)$, with no Newton iteration;
   - θ-method: $\Delta q = (h(1-\theta))\,\psi(u_n) + \theta\,\big(h\,\psi(u_{n+1})\big)$, the first term absent at θ = 1 and the second at θ = 0, as the state's $\tau$ and $\theta z$ (spec/methods.md §6);
+  - linearized BackwardEuler (D166): the one-stage transformed Rosenbrock formula with $U_1 = u_n$, $k_1 = \Delta$, $b_1 = 1$ and $\sigma = 1/h$ gives $\Delta q = (\psi(u_n) + \psi(\Delta))/\sigma$;
   - IMEX Euler: refused at M1. Which part, $f_E$ or $f_I$, integrates $q$ is not specified (§8).
   
   A general $\psi$ under Rosenbrock methods follows later. At M1 a functional with an integral term is accepted only for a schedule that is a single leaf, and refused otherwise.
@@ -410,7 +411,7 @@ and $\bar b_A$ goes to $\bar u$ and $\bar p$ through the VJP of a referenced bou
 - One transposed solve gives $\mu_I$ and $\bar b_A$ together: with $K$ the matrix $g_z$ whose rows in $A$ are replaced by the identity's, $K^\top \nu = \bar z$ gives $\nu_I = \mu_I$ (solving $g_{I,z_I}^\top \mu_I = \bar z_I$) and $\nu_A = \bar z_A - g_{I,z_A}^\top \mu_I = \bar b_A$. It is factored one block per cell where the plan gives the operator's structure a `block` (spec/plan.md §5.4), else as one block.
 - $g_u^\top \mu$ is the residual's Jacobian document applied transposed, with $\mu$ zero on the rows in $A$, read on the model state outside the unknowns.
 - $g_p^\top \mu$ is the operator's `vjp` document (spec/plan.md §6.6): EarthSciASTDiff's product on the parameters axis of the residual document, evaluated with its cotangent inputs set to $\mu$ on the unknowns' rows.
-- $\bar b_A$ goes to $\bar p$ by the bound's source. A bound was evaluated at the recorded scaled parameters $s\cdot p$ (spec/methods.md §15.7), so its contribution to $\bar p_k$ is multiplied by $s_k$, as the residual's is. A parameter bound adds $\bar b_{A,i}$ to that parameter's cotangent, element by element. A number, or an array parameter read only through its `default`, adds nothing. A state-free observed bound (D125) goes through the operator's `frozen_vjp` document (spec/plan.md §6.6), the parameter product of its frozen residual document, evaluated with the cotangent input of that observed's frozen state set to $\bar b_A$ at the elements in $A$ and zero elsewhere.
+- $\bar b_A$ goes to $\bar p$ by the bound's source. A bound was evaluated at the recorded scaled parameters $s\cdot p$ (spec/methods.md §15.7), so its contribution to $\bar p_k$ is multiplied by $s_k$, as the residual's is. A parameter bound adds $\bar b_{A,i}$ to that parameter's cotangent, element by element. A number, or an array parameter read only through its `default`, adds nothing. An observed bound (D125; with `adjoint` the planner admits only a state-free one, so the bound sends nothing to $\bar u$, D171) goes through the operator's `frozen_vjp` document (spec/plan.md §6.6), the parameter product of its frozen residual document, evaluated with the cotangent input of that observed's frozen state set to $\bar b_A$ at the elements in $A$ and zero elsewhere.
 - $\bar F$ (data-fed parameters) would need the forcing axis's product, which no plan emits yet.
 
 **A scale gets no cotangent** (D125, D127). The converged $z$ does not depend on the method's `scale`, so a parameter or observed that a scale references gets nothing from the node. Only bounds carry a derivative.
@@ -504,7 +505,7 @@ The forward is Wicker–Skamarock RK3 on the slow operators, with forward–back
 - the per-substep adjoints of the forward–backward scheme, whose vertically implicit part with `epssm` off-centring is a θ-type step (§4.5);
 - the `frozen` tendencies (§5.6).
 
-The exact forward arithmetic, and hence its adjoint, is specified with the M7 method chapter.
+The exact forward arithmetic is spec/methods.md §17 (D175). Its adjoint is not implemented: a run config with `adjoint` and a `split_explicit` node is refused (`unsupported_split_explicit`).
 
 ### 5.10 `coupled`
 

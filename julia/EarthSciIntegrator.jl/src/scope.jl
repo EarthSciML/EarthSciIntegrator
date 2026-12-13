@@ -51,7 +51,7 @@ function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
 end
 
 """A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""
-struct LaneWork{W}
+mutable struct LaneWork{W}
     ws::W
     u::Vector{Float64}
     aux::Vector{Float64}
@@ -59,12 +59,16 @@ struct LaneWork{W}
     P::Vector{Float64}
     cells::Matrix{Int32}
     ts::Vector{Float64}
+    # The last single-time batch evaluated by this workspace (§7).
+    inputs::Union{Nothing, EarthSciAST.LaneInputs}
+    input_epoch::Union{Nothing, UInt64}
+    input_cells::Vector{Int}
 end
 
 function LaneWork(lp, nu::Int, na::Int, np::Int, L::Int)
     return LaneWork(
         EarthSciAST.rhs_workspace(lp), zeros(nu * L), zeros(na * L), zeros(nu * L), zeros(np),
-        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L)
+        ones(Int32, length(EarthSciAST.lane_layout(lp).sets), L), zeros(L), nothing, nothing, Int[]
     )
 end
 
@@ -89,6 +93,7 @@ struct LaneDoc{P, W}
     lp::P
     L::Int
     pidx::Vector{Int}
+    array_inputs::ArrayInputs
     fill::Vector{NTuple{3, Int}}
     nu::Int
     na::Int
@@ -127,11 +132,11 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
             push!(fill, (b.offset, 0, layout.offset[b.name] + 1))
         end
     end
-    empty = isempty(EarthSciAST.forcing_slots(lp)) ? EarthSciAST.forcing_set(lp, Any[]) : nothing
+    empty = all(s -> s.kind === :array_parameter, EarthSciAST.forcing_slots(lp)) ? EarthSciAST.default_forcing_set(lp) : nothing
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -173,10 +178,7 @@ function lane_forcing(d::LaneDoc, F::Union{Nothing, ForcingRuntime}, t)::EarthSc
     return lock(d.lock) do
         fs = get(d.sets, key, nothing)
         fs === nothing || return fs
-        ks, kt = key
-        bt = epoch_buffers(F, kt)
-        bs = ks == kt ? bt : epoch_buffers(F, ks)
-        fs = EarthSciAST.forcing_set(d.lp, [F.records[s.name] == 2 ? bt[s.name] : bs[s.name] for s in EarthSciAST.forcing_slots(d.lp)])
+        fs = epoch_forcing_set(F, d.lp, key)
         d.sets[key] = fs
         # Drop the sets of epochs the runtime no longer keeps (§7): a call
         # that needs one again rebuilds it from the epoch's new buffers.
@@ -213,10 +215,28 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
         @inbounds for j in eachindex(d.pidx)
             w.P[j] = p[d.pidx[j]]
         end
-        fs = lane_forcing(d, F, t)
-        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), fs, w.cells, nb)
+        fs = with_array_inputs(d.array_inputs, lane_forcing(d, F, t), p)
+        epoch = EarthSciAST.forcing_epoch(fs)
+        inputs = w.inputs
+        if isnothing(inputs)
+            inputs = w.inputs = EarthSciAST.lane_inputs(d.lp, L)
+        end
+        batch = @view cells[(at + 1):(at + nb)]
+        if w.input_epoch != epoch || w.input_cells != batch
+            w.input_epoch = nothing
+            EarthSciAST.gather_lane_inputs!(inputs, d.lp, w.P, Float64(t), fs, w.cells, nb)
+            copyto!(resize!(w.input_cells, nb), batch)
+            w.input_epoch = epoch
+        else
+            # LaneInputs uses this set to prime any reads outside its slices.
+            inputs.fs[] = fs
+        end
+        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
         return g(w.du, L)
     finally
+        # Reuse the slices without keeping full forcing buffers alive in the pool.
+        inputs = w.inputs
+        inputs === nothing || (inputs.fs[] = nothing)
         _release(d, w)
     end
 end
@@ -601,7 +621,7 @@ function lane_submit!(lo::LaneOps, d::LaneDoc, b::Batcher, lane::Int, cell, x, b
     b.coords[lane] = lo.coords
     b.cell[lane] = cell
     b.t[lane] = Float64(t)
-    b.fs[lane] = lane_forcing(d, lo.forcing, t)
+    b.fs[lane] = with_array_inputs(d.array_inputs, lane_forcing(d, lo.forcing, t), p)
     return submit!(b, lane)
 end
 
@@ -884,7 +904,13 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
         # Every unit DOF (i, k) takes the leaf's abstol at species i; a
         # leaf's tolerance per variable is equal over its cells.
         abstol = Float64[leaf.tol.abstol[(i - 1) * nc + 1] for i in 1:n for _ in 1:m]
-        tol = Tolerances(leaf.tol.reltol, abstol, collect(1:(n * m)), s.kind === :shard ? CellRatios(m) : nothing)
+        # D213: a species the leaf leaves out of its error norm (a pure
+        # output) is left out at every cell of the unit.
+        ctl = Set(leaf.tol.dofs)
+        udofs = Int[(i - 1) * m + k for i in 1:n if ((i - 1) * nc + 1) in ctl for k in 1:m]
+        skp = Set(leaf.tol.skipped)
+        uskip = Int[(i - 1) * m + k for i in 1:n if ((i - 1) * nc + 1) in skp for k in 1:m]
+        tol = Tolerances(leaf.tol.reltol, abstol, udofs, s.kind === :shard ? CellRatios(m) : nothing, uskip)
     end
     # The unit's nonnegative DOFs depend on its cells: [`unit_nonnegative!`](@ref)
     # sets them per unit.
@@ -915,7 +941,7 @@ function unit_clone(ul::LeafNode)
     imex = ul.imex === nothing ? nothing : (resum(ul.imex[1]), resum(ul.imex[2]))
     tol = ul.tol
     if tol !== nothing && tol.cells !== nothing
-        tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)))
+        tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)), tol.skipped)
     end
     c = LeafNode(
         ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,
@@ -1014,9 +1040,58 @@ records, in unit order), and the invocation's code is the first non-success
 in unit order. A unit whose integration throws contributes nothing to the
 merge; after the merge, the first such exception in unit order is rethrown.
 """
-function scoped_forward(
+function scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan; sample = nothing)
+    if sample === nothing || length(stops) <= 1
+        return _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, nothing)
+    end
+    return mktemp() do _, io
+        _scoped_forward(leaf, s, x, bg, p, ta, tb, path, Δmacro, stops, k, pnames, tspan, (io, sample))
+    end
+end
+
+# Independent units can be several stops apart. Save their slices on disk
+# until the last unit reaches each stop, then assemble and emit one state.
+function scoped_sampler(io, sample, units, stops, x, n, nc)
+    offsets = [0; cumsum([sizeof(Float64) * n * length(cells) for cells in units])]
+    stride = last(offsets)
+    counts = zeros(Int, length(stops) - 1)
+    state = copy(x)
+    buffer = Float64[]
+    guard = ReentrantLock()
+    failed = Ref(false)
+    return function (i, t, values)
+        return lock(guard) do
+            failed[] && return nothing
+            try
+                j = searchsortedfirst(stops, t)
+                j < length(stops) && stops[j] == t || error("unexpected scoped output stop at t=$t")
+                base = Base.checked_mul(stride, j - 1)
+                seek(io, Base.checked_add(base, offsets[i]))
+                write(io, values)
+                counts[j] += 1
+                if counts[j] == length(units)
+                    seek(io, base)
+                    for cells in units
+                        m = length(cells)
+                        read!(io, resize!(buffer, n * m))
+                        for sp in 1:n, (k, c) in enumerate(cells)
+                            state[(sp - 1) * nc + c] = buffer[(sp - 1) * m + k]
+                        end
+                    end
+                    sample(t, state)
+                end
+            catch
+                failed[] = true
+                rethrow()
+            end
+            return nothing
+        end
+    end
+end
+
+function _scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
-        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan
+        path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool
     )
     n, nc = s.n, s.ncells
     length(s.signal) == nc || (s.signal = zeros(nc); s.previous = zeros(nc))
@@ -1037,6 +1112,7 @@ function scoped_forward(
         end
     end
     units = s.kind === :cell ? [[c] for c in 1:nc] : s.shards
+    samples = spool === nothing ? nothing : scoped_sampler(spool..., units, stops, x, n, nc)
     if length(s.units) != length(units)
         s.units = [ControllerState(leaf.tab.controller) for _ in units]
     end
@@ -1046,7 +1122,8 @@ function scoped_forward(
     # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
     nnmask = falses(n * nc)
     nnmask[leaf.nonnegative] .= true
-    results = Any[nothing for _ in units]
+    # Each executor writes its own slot. The merge runs after every executor joins.
+    results = Vector{Union{UnitFailure, Tuple{LeafOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
     # Under `cell` with lane programs, each executor runs a lane pool of
@@ -1060,12 +1137,15 @@ function scoped_forward(
     templates = Dict{Int, Any}()
     tlock = ReentrantLock()
     template(m) = lock(() -> get!(() -> first(unit_leaf(leaf, s, m, lanes)), templates, m), tlock)
+    array_inputs = ScopedArrayInputs()
     function work(k)
         held = Dict{Int, Any}()
         b = batchers[div(k - 1, per) + 1]
         batch = b === nothing ? nothing : (b, (k - 1) % per + 1)
         try
-            _work(held, batch)
+            task_local_storage(:esi_scoped_array_inputs, array_inputs) do
+                _work(held, batch)
+            end
         finally
             b === nothing || leave!(b)
         end
@@ -1087,14 +1167,16 @@ function scoped_forward(
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
             # step attempt adds, in attempt order (§6.2).
-            cr = ul.tol === nothing ? nothing : ul.tol.cells
+            # Unit leaves have heterogeneous operator types, but a cell signal always has this layout.
+            cr = (ul.tol === nothing ? nothing : ul.tol.cells)::Union{Nothing, CellRatios}
             if cr !== nothing
                 for (kk, c) in enumerate(cells)
                     cr.acc[kk] = s.signal[c]
                 end
             end
             results[i] = try
-                out = leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops))
+                visit = samples === nothing ? nothing : (t, u) -> samples(i, t, u)
+                out = leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
                 e isa InterruptException && rethrow()

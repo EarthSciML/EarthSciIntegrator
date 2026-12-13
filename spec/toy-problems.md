@@ -103,6 +103,116 @@ A `picard` solve per cell, and `converged.rel_change`. It tests the frozen docum
 - Algebraic equation `0 ~ c - ν z`, written with its unknown on the left (`ν z - c ~ 0`), so $g = c - z - z^3$.
 - Picard freezes $\nu$: its Jacobian is $-\nu$, and the iteration is $z \leftarrow c/(1 + z^2)$, which contracts at rate $2c z/(1+z^2)^2$ at the root, 0.64 in the slowest cell.
 - Roots: $z = (0.2367329038645632,\ 0.4238537990697833,\ 0.5673642266809228,\ 0.6823278038280195)$.
+- Variant `picard_stiff.esm` (D139): $c_i = 2.5 i$, roots $(1.1147471097045167, 1.5159802276928207, 1.787609408374904, 2)$, where plain Picard diverges (its rate $2z^2/(1+z^2)$ exceeds 1 at every root); case `underrelax_frozen` recovers with $\nu$ under-relaxed by 0.5.
+- Variant `picard_faces.esm` (D137): the same over `cell` × `face` (2 × 2), $c = ((0.25, 0.5), (0.75, 1.0))$ (rows by cell), so the same four roots; case `l1_by_face` converges on the relative change of $\nu$ under `norm: {"l1_by": "face"}` (`stride` 2, `count` 2).
+
+### 1.15 `freeze_relax` (D189)
+
+A leaf's `freeze` (spec/run-config.md §4.2). Fixture `toy_freeze_relax`.
+
+- States $a$ (a particle's dissolved amount, $a(0) = 1$) and $g$ (the gas, $g(0) = 3$); $a' = k(g - h a)$, $g' = -a'$, with $k = 0.5$ and the observed effective Henry's constant $h = H_0(1 + c\,a)$, $H_0 = 2$, $c = 0.3$. One `BackwardEuler` leaf with `implicit_solve` `linearized`, `dt` `step`, `step.dt` 1 on $[0, 2]$.
+- Case `frozen` (`freeze: ["Box.heff"]`): each step is backward Euler of the linear relaxation with $h$ at the step's start, $x = 1 + k\,h(a_n)$, $g_{n+1} = (T - a_n/x)/(1 + k/x)$, $a_{n+1} = (a_n + k\,g_{n+1})/x$, $T = a_n + g_n$ (MOSAIC's `ASTEM_semi_volatiles` with one section); case `unfrozen`: the linearized step with the full Jacobian, which differs.
+
+### 1.13 `solve_limit` (M4b)
+
+Step limits evaluated after a solve node (`step.after`, D138). Fixture `toy_solve_limit`.
+
+- Scalar algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = 1$, so $z = 0.6823278038280195$; state $x$, $x(0) = 1$, $x' = -z x$; the observed step limit $\mathrm{lim} = 0.1/(z + 0.01)$; `step.limits` `["Box.lim", {"max": 1}]`, `resolution` 0.01, on $[0, 1]$.
+- Schedule `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`.
+- Case `after` (`step.after: "z_solve"`): every macro step sees the solved $z$, $\mathrm{lim} = 0.14444$, floored to 0.14: seven steps of 0.14 (reason `Box.lim`), then 0.02 (`tstop`); $x(1) = (1 - 0.14 z)^7 (1 - 0.02 z)$. Case `before` (the default): the first step sees the warm start $z = 0$, $\mathrm{lim} = 10$, so one step of 1 (`max`); $x(1) = 1 - z$.
+
+### 1.14 `subcycle_limit` (D182)
+
+An adaptive `subcycle` sized by an expression limit after its leading solve (spec/run-config.md §3.4, §4.8). Fixture `toy_subcycle_limit`.
+
+- Index set `cell` (3). Algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = (0.25, 1, 2)$, so $z = (0.2367329038645632, 0.6823278038280195, 1)$; state $x$, $x(0) = 1$, $x' = -z x$; observed $k = z + 0.01$. On $[0, 1]$ with `step.dt` 1.
+- Schedule: `subcycle` over `sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step]`, `limits` `[{"name": "zlim", "expr": 0.1/Box.k}, {"max": 1}]`, `resolution` 0.01.
+- Case `after` (`after: "z_solve"`): every substep sees the solved $z$; `zlim` is the minimum over the cells, $0.1/1.01 = 0.0990$, floored to 0.09: eleven substeps of 0.09, then 0.01 (`remaining`); $x_i(1) = (1 - 0.09 z_i)^{11} (1 - 0.01 z_i)$, and each solve record carries its substep's 0.09 or 0.01. Case `before` (no `after`): the first substep sees the warm start $z = 0$, so $k = 0.01$, `zlim` 10, and one substep of 1 (`max`); $x_i(1) = 1 - z_i$. Case `scalar`: as `after` with the limit written as `0.1` over the `faq` maximum of $k$, a scalar expression. Case `after_map` (D196): as `after` with the map node `seed` ($x \leftarrow k$, no `bind_dt`) between the solve and the leaf, `after: "seed"`, the limit `xlim` $= 0.1/x$ (its minimum over the cells), `resolution` `"none"`: each substep's limit is formed on the state the map leaves, $x = z + 0.01$, so every substep but the last is $0.1/1.01$, the last the remainder $h_\text{last}$, and $x_i(1) = (z_i + 0.01)(1 - h_\text{last} z_i)$; the map's tape records carry their substep's length.
+
+### 1.16 `subcycle_groups` (D196)
+
+An adaptive `subcycle` with `group` and `tolerance` (spec/run-config.md §4.8, spec/methods.md §18). Fixture `toy_subcycle_groups`.
+
+- Index set `cell` (2). Algebraic unknown $z$ (`default` 0) with `z + z^3 ~ c`, $c = (0.25, 2)$, so $z = (0.2367329038645632, 1)$; state $x$, $x(0) = 1$, $x' = -k x$ with the observed $k = s z$, $s = (1, 40)$; states $w$ and $v$, $w(0) = 0$, $v(0) = 1$, $w' = m(x_1 - w)$, $m = 0.5$, and $v' = -0.1\, x_1 v$ with the observed $x_1$, the first cell's $x$ at every cell. On $[0, 1]$ with `step.dt` 1.
+- Schedule: `sequence[subcycle (id groups) over sequence[solve z (id z_solve, newton), leaf x ForwardEuler dt step], leaf [w, v] ForwardEuler dt step]`; the leaf over $w$ and $v$ reads the first cell's $x$, so it runs after the subcycle.
+- Case `limits` (`group: ["cell"]`, `limits` `[{"name": "xlim", "expr": 0.1/Box.k}]`, `after: "z_solve"`, `resolution` `"none"`): each cell's substeps are $0.1/k_i$, $0.4224$ s at the first cell and $0.0025$ s at the second, the last ending at 1 by §10's stop rule; each cell's $x$, $z$ and substep count are those of a model of that cell alone under the same run config. Case `faq`: the same, the limit written as a `faq` over the cells with the output index $i$ (`reduce` `min`). Case `tolerance`: as `limits` with `tolerance` `{"reltol": 1e-3, "abstol": 1e-9}`, the limit capping each substep pair, again each cell as it is alone. Case `tolerance_whole`: no `group` and no `limits`, `tolerance` `{"reltol": 1e-4}`: one sequence of substep pairs for both cells.
+- Refusals (spec/plan.md §7.1, rule 23): the leaf over $w$ inside the subcycle (`subcycle-group-coupled`), the leaf over $v$ with `freeze: ["Box.x1"]` inside it (`subcycle-group-coupled-freeze`: the frozen observed's definition reads the first cell), and a limit over the `faq` maximum of $k$ over the cells (`subcycle-group-coupled-limit`) are `subcycle_group_coupled`.
+
+### 1.17 `resolve_decay` (D201)
+
+An algebraic operator solved at several `solve` nodes (spec/run-config.md §4.10). Fixture `toy_resolve_decay`.
+
+- Scalar algebraic unknown $z$ (`default` 0) with `2 z ~ x`; state $x$, $x(0) = 1$, $x' = -z$. On $[0, 1]$ with `step.dt` 0.5; every leaf is ForwardEuler with `dt` `step`.
+- Case `resolve`: `sequence[solve z (id z_before), leaf x, solve z (id z_after)]`. Each macro step sets $z = x/2$, takes $x \leftarrow x - Δ z = 0.75 x$, and solves again from the $x$ the leaf left, so $x(1) = 0.75^2 = 0.5625$ and $z(1) = 0.28125$; without `z_after`, $z(1)$ would be the step's starting $0.375$.
+- Case `subcycle`: `sequence[solve z (id z_start), subcycle n 2 (id substeps) over sequence[solve z (id z_sub), leaf x], solve z (id z_end)]`. Each substep of $h = 0.25$ solves $z = x/2$ and takes $x \leftarrow 0.875 x$, so $x(1) = 0.875^4 = 0.586181640625$ and $z(1) = 0.2930908203125$. The tape holds four solve records per macro step, one per node invocation, in schedule order.
+- Refusals (rule 20, D201): a re-solve of `phase_joint`'s operator that lists other unknowns (`solve-nodes-unknowns-differ`) and a re-solve of `picard_roots`'s operator by `newton` after a `picard` solve that freezes `Picard.nu` (`solve-nodes-frozen-differ`) are `solve_nodes_inconsistent`; `robertson_dae`'s conservation operator in a `coupled` node and then a `solve` node (`operator-coupled-and-solved`) is `operator_advanced_twice` (rule 5).
+
+### 1.18 `regime_switch` (D209–D211)
+
+A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held over each step-doubling trial (spec/run-config.md §4.8, spec/methods.md §18.3). Fixture `toy_regime_switch`.
+
+- Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$ with the observed regime $\mathrm{on} = 1$ where $x > x_c$, else 0 ($s = 1$, $r = 3$, $x_c = 1$), so $x$ rises at 1 until it crosses $x_c$ (at $t = 1$ and $t = 0.5$), then at 4, and $x(2) = (5, 7)$; $y$, $y(0) = 1$, $y' = -k y$, $k = (2, 50)$. The observed $x_r = x / x_c$ is read by no operator. On $[0, 2]$ with `step.dt` 1.
+- Schedule: `subcycle` (id `trials`) over the ROS2 leaf over $x$ and $y$ (`dt` `step`), `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"`, `tolerance` `{"reltol": 1e-4, "abstol": 1e-8}`.
+- Case `hold`: `tolerance.hold` `["Box.on"]`. Each trial holds the regime at its first sample, so the substep and both halves of a trial that crosses $x_c$ use one regime: a trial is not rejected for the jump between the regimes, and the cell takes fewer substeps than case `nohold`, $x(2)$ within one substep's change of slope ($0.5 \times 3$) of the exact value; $y$ is the same as without the hold. With BackwardEuler for ROS2 at reltol $10^{-6}$, the order-1 child takes over four times the substeps (D210). With `limits` `[{"max": 1}]`, the first pair of the stiff cell is estimated from $f$ (D211).
+- Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
+- Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`), or `Box.on` in a subcycle over a leaf of `Box.y` alone when only another subcycle's leaf reads it (`subcycle-hold-read-elsewhere`), is `subcycle_hold_invalid` at the entry.
+
+### 1.19 `regime_locate` (D212)
+
+A subcycle with `group` and `tolerance` whose leaf reads two regime flags, located (spec/run-config.md §4.8, spec/methods.md §18.6, spec/plan.md §6.10). Fixture `toy_regime_locate`.
+
+- Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$, the regime $\mathrm{on}$ written per cell as the operator reference `above(x[i], xc)`, whose definition `above(v, c)` is `ifelse(v > c, 1, 0)` ($s = 1$, $r = 3$, $x_c = 1$), so $x(2) = (5, 7)$ as in §1.18; $y$, $y(0) = 1$, $y' = -\mathrm{decay}\,(1 + \mathrm{fast})$, $\mathrm{decay} = k y$ per cell ($k = (2, 50)$), the regime $\mathrm{fast} = $ `ifelse(y < yc, 1, 0)` written elementwise ($y_c = 1/2$): $y = e^{-kt}$ until $t^* = \ln 2 / k$, then $y = \tfrac12 e^{-2k(t - t^*)}$. On $[0, 2]$ with `step.dt` 1.
+- Schedule: as §1.18's, `tolerance.hold` `["Box.fast", "Box.on"]`.
+- Case `locate`: `tolerance.locate` `["Box.on", "Box.fast"]`. The switching document reaches `on`'s comparison through the derived definition `above__switching_1(v, c) = v - c`, applied with the reference's bindings, and `fast`'s as $y_i - y_c$; nothing is expanded. $x(2)$ is within $10^{-9}$ of $(5, 7)$; $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, and its error falls as reltol goes $10^{-3}, 10^{-4}, 10^{-5}$. On two threads the run is the one-thread run, bit for bit.
+- Case `hold`: no `locate`; $x(2)$ is off by up to a substep's change of slope, over $10^3$ times case `locate`'s error.
+- Location variants (D214), each with $x(2)$ within $10^{-9}$ of $(5, 7)$ and $y(2)$ within $10^{-2}$ relative (plus $10^{-7}$) of the exact value, four located switches, and the location iterates counted: case `locate` at most 20; $y(0) = y_c$, where `fast`'s switching function is zero at the start, so `fast` has no monitor and switches within a few hundred location tolerances of the first trial's start ($y = \tfrac12 e^{-2kt}$), at most 32; and a third regime $\mathrm{slow} = $ `ifelse(y + d fast < ys, 1, 0)` ($d = -\tfrac12$, $y_s = \tfrac14$) in `hold` and `locate`, with $y' = -\mathrm{decay}\,(1 + \mathrm{fast} + \mathrm{slow})$: `slow` switches with `fast`, its switching function jumping from $\tfrac14$ to $-\tfrac14$ there, and $y = \tfrac12 e^{-3k(t - t^*)}$ after $t^*$; at most 24.
+- Refusals (rule 23): `tolerance.locate` naming `Box.fast` with `hold` `["Box.on"]` (`subcycle-locate-not-held`), or the continuous `Box.decay` (`subcycle-locate-not-regime`), is `subcycle_locate_invalid` at the entry.
+
+### 1.20 `regime_jump` (D215)
+
+A located regime whose switch makes a map jump the state, and whose held regime carries the state back across the switch after the jump (spec/methods.md §18.6). The toy `tests/conformance/toys/regime_jump.esm`; the run config is written by the tests (`rust/earthsci-integrator/tests/regime_jump.rs`, `julia/EarthSciIntegrator.jl/test/tolerance_trials_runtime.jl`).
+
+- Index set `cell` (2). States $x$, $x(0) = 1$, and $z$, $z(0) = 1$, $z' = 0$; the regime $\mathrm{poor} = $ `ifelse(x < xc, 1, 0)` written elementwise ($x_c = 0.99$); $x' = -k x\,\big((2z - 1)(1 - \mathrm{poor}) + \mathrm{poor}/2\big)$ per cell, $k = (10^{-3}, 1.3 \times 10^{-3})$; the observed $z_\text{kept} = z\,(1 - \mathrm{poor})$. Exactly: $x = e^{-kt}$ and $z = 1$ until $t^* = \ln(1/x_c)/k$ (10.05 and 7.73), then $x = x_c e^{-k(t - t^*)/2}$ and $z = 0$. On $[0, 20]$ with `step.dt` 4.
+- Schedule: a subcycle with `group` `["cell"]`, `limits` `[{"max": M}]`, `resolution` `"none"` and `tolerance` `{"reltol": r, "abstol": 1e-8, "hold": ["Box.poor"], "locate": ["Box.poor"]}`, whose child is the ROS2 leaf over `Box.x` and `Box.z` (`dt` `step`, `dense_lu`, `dt_scope` `global`) and then the map `z ← z_kept`, which sets $z$ to 0 where `poor` is 1 (maps are not held).
+- In the regime `poor` = 0 with $z = 0$, $x' = kx$: a run whose midpoint is past the switch, its map having set $z$ to 0 there, ends above $x_c$ in its held regime, and a run so accepted grows $x$ from then on. At the switched end of the bracket, $y_1$ and $y_2$ fall on either side of the switch (ROS2's single substep lags its two halves), giving an apparent error $E \approx 1/r$ from the jump of $z$. The runtime checks the error on the unswitched side before advancing across the bracket.
+- Checks, for $M \in \{0.5, 0.45, 0.37, 0.3, 0.23, 0.17\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(20)$ within $10^{-9}$ of the exact value, and of the first case's, $z(20) = 0$, and two located switches, one per cell. Tested at the end alone, every case ends with $x$ growing (above 0.9998 and 1.0056); an error test across the jump instead located 25 to 45 switches.
+- The accompanying regression fixture `regime_event_error.esm` has $x(0)=200$, $x' = 1$, and $z' = t(t-1/2)(t-1)$ before the switch at $x=200.5$, zero after. The test sets `tolerance.error_outputs: true` so the error norm includes $z$. Forward Euler's whole and two-half estimates coincide on $[0,1]$. At $t=1/2$ an unchecked event pair would give $z=3/256$ instead of the exact $1/64$.
+
+### 1.12 `column_imex` (M4b)
+
+Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.
+
+- Index sets `x` (4, horizontal) and `lev` (6, vertical). States $A$ and $B$ over `x` × `lev`; $A$ starts at $1 + i/4 + k^2/8$ (an `ic`), $B$ at 0.25. Parameters $k_z = 40$, $v = 0.5$, $k_f = 3$, $k_b = 1.5$. Interval $[0, 1]$, macro step 0.25.
+- Three operators, by locality: `vertical` (column), $A_k' \mathrel{+}= k_z (A_{k+1} - 2A_k + A_{k-1})$ with zero flux at both ends; `horizontal` (stencil), periodic upwind advection of $A$ along `x` at speed $v$; `chemistry` (pointwise), $r = k_f A - k_b B$, $A' \mathrel{-}= r$, $B' \mathrel{+}= r$.
+- Invariant: $\sum (A + B)$ over every cell.
+- The column leaf over `vertical` and `chemistry` has two variables, so its level-major column (operator-interface.md §4) couples $A$ and $B$ at one level beside the diagonal: $k_l = k_u = 2$.
+- Cases: `rodas4` and `trbdf2` (a stencil leaf, SSPRK33, then the column leaf with `banded`), `imex` (one IMEX Euler leaf, `horizontal` explicit, the others implicit, `banded`). Checks: each case agrees with the same case run with `dense_lu` over the whole leaf to $10^{-12}$ relative (the two factor different matrices: the whole leaf in species-major order against each column in level-major order, so they agree to roundoff, not bitwise), takes the same steps, and conserves the invariant to roundoff.
+
+### 1.12 `switch_slide`, `switch_cross`, `switch_leave` (issue #81)
+
+Switching surfaces of `ifelse` predicates (spec/methods.md §16), on one scalar state $x$, $x(0) = 0$, over $[0, 200]$, with $a = b = 0.01$ and $x_c = 1$. Each is `.esm` only (`../tests/conformance/toys/switch_*.esm`), run by the run configs in `../tests/conformance/switching/` (TRBDF2, `reltol` 1e-8, `abstol` 1e-10, `step.dt` 50) and by the same configs with another method; both test suites check them (`julia/EarthSciIntegrator.jl/test/switching.jl`, `rust/earthsci-integrator/tests/switching.rs`).
+
+- `switch_slide`, issue #81's reproduction: $x' = a$ where $x < x_c$, $-b$ elsewhere. Both sides point into $x = x_c$, which $x$ reaches at $t = 100$ and slides on: $x = at$ up to $t = 100$, then $x_c$. Issue #81's checks are $x(50) = 0.5$ to `rel` 1e-6 and $x(200) = 1$ to `abs` 1e-3; the suites also check $x = 1$ at $t = 100, 150, 200$ to 1e-8. A Rosenbrock leaf refuses the sliding mode (§16.5).
+- `switch_cross`, the issue's control: $x' = a$ where $x < x_c$, $10a$ elsewhere; $x$ crosses once at $t = 100$: $x = x_c + 10a(t - 100)$ after it.
+- `switch_leave`: $x' = a$ where $x < x_c$, $ct - b$ elsewhere, with $b = 0.015$ and $c = 10^{-4}$. $x$ reaches $x_c$ at $t = 100$, slides while the upper side's field $ct - b$ points into the surface, and leaves it upward at $t = b/c = 150$: $x = x_c + c(t - 150)^2/2$ after it, 1.125 at $t = 200$.
+
+The cases with a sliding mode and with a crossing check every output at multiples of 5 against these exact solutions to `rel` 1e-7 (TRBDF2, Kvaerno4, Tsit5; BackwardEuler on `switch_slide` with the issue's checks only, since it accepts the first step of every invocation untested, §5.5), and the replay of each run (spec/tape.md §3) bitwise.
+
+### 1.13 `switch_cells`, `switch_cells_elementwise`, `switch_coupled` (issue #81)
+
+One switching surface per cell of an array (spec/methods.md §16.1), and the refusal of coupled sliding modes (§16.5). Each is `.esm` only (`../tests/conformance/toys/`), run by `../tests/conformance/switching/{cells,cells_elementwise,coupled}.TRBDF2.run.json` (as §1.12's) and by the same configs with another method, in both test suites.
+
+- `switch_cells`: a state $x$ over index set `cell` of size 4, $x(0) = 0$, with per-cell parameters, $x_i' = a_i$ where $x_i < x_{c,i}$ and $c_i t - b_i$ elsewhere, written per cell in a `faq` (a `faq` site, four surfaces). With $a = (0.01, 0.008, 0.0125, 0.02)$, $b = (0.01, -0.1, 0.015, 0.01)$, $c = (0, 0, 10^{-4}, 0)$ and $x_c = (1, 1, 1, 3.5)$, the cells reach their surfaces at different times:
+  - cell 1 slides on $x = 1$ from $t = 100$;
+  - cell 2 crosses at $t = 125$: $x = 1 + 0.1(t - 125)$ after it;
+  - cell 3 slides from $t = 80$ and leaves upward at $t = 150$: $x = 1 + 5 \times 10^{-5}(t - 150)^2$ after it;
+  - cell 4 slides on $x = 3.5$ from $t = 175$.
+
+  So cells 1 and 3 slide at once over $[100, 150]$, cell 2 crosses while they slide, and cell 3 leaves while cell 1 slides.
+- `switch_cells_elementwise`: the same, with the switch written elementwise in an observed rate $r$ of shape `[cell]`, `r = ifelse(x < x_c, a, c t - b)`, and $x_i' = r_i$ (an elementwise site).
+- `switch_coupled`: $x' = a$ where $x < 1$, $-a$ elsewhere; $y' = 2a$ where $y < x$, $-2a$ elsewhere; $a = 0.01$, $x(0) = 0.6$, $y(0) = 0$. $x$ slides on $x = 1$ from $t = 40$; at $t = 50$, $y$ reaches $x$, where both sides point into $y = x$ too, but $x$'s switch moves $y - x$: the run ends with the refusal of §16.5.
+
+The suites check every output at multiples of 5 of every cell against these exact solutions to `rel` 1e-7 (TRBDF2, Kvaerno4, Tsit5), the replay of each run bitwise, and `switch_coupled`'s refusal.
 
 ## 2. Cases
 
@@ -169,7 +279,7 @@ The documents are in [`../tests/conformance/toys/`](../tests/conformance/toys/),
 | `advection_reaction` | `advection_reaction.esm` | model `Reaction` owns $A$ and $B$ and the exchange; model `Transport` authors `D(Reaction.A)` (periodic upwind, the seam cell reading cell 64), joined by `operator_compose`; `transport` = `{"components": "Transport"}`, `reaction` = `{"components": "Reaction"}` | `Reaction.A`, `Reaction.B`, species-major |
 | `source_decay_map` | `source_decay_map.esm` | model `Box`; the map is the observed `Box.u_decayed` reading `Box.dt` (eqice's form) | `Box.u` |
 
-`source_decay_map` is planned only from M4b, when `map` operators arrive (U6); at M2 its document is validated and its planning is a refusal fixture (`unsupported_map_operator`).
+`source_decay_map` is planned from M4b, when `map` operators arrive (D132; fixture `toy_source_decay_map`); at M2 its document was validated and its planning was a refusal fixture (`unsupported_map_operator`).
 
 ### 4.2 Cases
 

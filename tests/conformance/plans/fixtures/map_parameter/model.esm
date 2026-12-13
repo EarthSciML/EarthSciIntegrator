@@ -1,0 +1,72 @@
+{
+  "esm": "1.3.0",
+  "metadata": {
+    "name": "map_parameter",
+    "description": "M7 planner fixture (D146): a map whose target is a scalar parameter. Box.k_prev is the rate the decay reads, held over each macro step and set at its end from the observed k_now = c u (sfclayrev's lagged u* in EqWeFiC, updated once per WRF step)."
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "u": {
+          "type": "unknown",
+          "default": 1.0
+        },
+        "a": {
+          "type": "parameter",
+          "default": 0.5
+        },
+        "c": {
+          "type": "parameter",
+          "default": 2.0
+        },
+        "k_prev": {
+          "type": "parameter",
+          "default": 1.0
+        },
+        "k_now": {
+          "type": "unknown"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "u"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              "a",
+              {
+                "op": "*",
+                "args": [
+                  "k_prev",
+                  "u"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_now",
+          "rhs": {
+            "op": "*",
+            "args": [
+              "c",
+              "u"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 2
+    }
+  }
+}

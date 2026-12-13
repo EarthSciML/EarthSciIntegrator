@@ -9,6 +9,7 @@ use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
 use earthsci_integrator::operator::{Call, MatrixStorage, Operator, Structure};
 use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator::toy::ToyProblem;
 use earthsci_integrator::Error;
 use serde_json::{json, Value};
@@ -26,6 +27,51 @@ fn rc_model(model: &str, schedule: Value, dt: f64, adjoint: Option<Value>) -> Ru
         v["adjoint"] = a;
     }
     RunConfig::from_value(&v).unwrap()
+}
+
+#[test]
+fn kpp_starts_each_invocation_at_dtmin() {
+    let rc = rc_model(
+        "toy:forced_decay",
+        json!({"leaf": "decay", "alg": "KPP_Rodas3",
+               "control": {"controller": "KPP", "dtmin": 0.001}}),
+        1.0,
+        None,
+    );
+    let s = RunSpec::<f64>::new(&rc, (0.0, 2.0), None).unwrap();
+    let run = s.forward_with_history(&[0.0], &[0.0, 0.0]).unwrap();
+    let starts: Vec<_> = run
+        .tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Leaf { steps, .. } => Some(steps[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, vec![[0.0, 0.001], [1.0, 0.001]]);
+}
+
+#[test]
+fn kpp_can_grow_after_a_singular_attempt() {
+    let rc = rc_model(
+        "toy:forced_decay",
+        json!({"leaf": "decay", "alg": "KPP_Rodas3",
+               "control": {"controller": "KPP", "dt0": 1.0}}),
+        2.0,
+        None,
+    );
+    let s = RunSpec::<f64>::new(&rc, (0.0, 2.0), None).unwrap();
+    // With h = 1 and gamma = 1/2, the first iteration matrix is zero.
+    // At shorter steps the equilibrium u = 0 has zero estimated error.
+    let run = s.forward_with_history(&[0.0], &[-2.0, 0.0]).unwrap();
+    let Some(TapeRecord::Leaf {
+        accepted, rejected, ..
+    }) = run.tape.records.first()
+    else {
+        panic!("expected a leaf record");
+    };
+    assert_eq!((*accepted, *rejected), (2, 1));
 }
 
 /// The initial state with `B` nonzero: positive, negative and signed zeros.
@@ -324,7 +370,10 @@ fn push_relax() -> ToyProblem<f64> {
         operators: vec![Arc::new(Push), Arc::new(Relax)],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
     }
 }
 
@@ -435,7 +484,10 @@ fn a_block_structure_short_of_the_model_state_is_refused() {
         operators: vec![Arc::new(Short) as Arc<dyn Operator<f64>>],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
     };
     let rc = |leaf: Value| rc_model("short", leaf, 0.25, None);
     match RunSpec::with_problem(
@@ -588,7 +640,10 @@ fn a_short_block_structure_runs_in_a_leaf_that_writes_every_dof() {
         ],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
     };
     let r = rc_model(
         "short",
@@ -671,7 +726,10 @@ fn a_block_leaf_structure_short_of_the_leaf_state_is_refused() {
         operators: vec![Arc::new(OverShort) as Arc<dyn Operator<f64>>],
         maps: vec![],
         invariants: vec![],
+        extents: Default::default(),
         algebraic: Default::default(),
+        limits: Default::default(),
+        switching: Default::default(),
     };
     let r = rc_model(
         "overshort",

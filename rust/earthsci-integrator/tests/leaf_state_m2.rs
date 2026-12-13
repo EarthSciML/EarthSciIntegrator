@@ -44,6 +44,7 @@ fn planned(dir: &Path, name: &str, schedule: Value) -> (RunSpec<f64>, Value, Toy
     let _ = std::fs::remove_dir_all(&plan_dir);
     let options = Options {
         time: Some(json!({"start": 0, "end": 1})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
@@ -188,6 +189,7 @@ fn mixed_shapes_plan(name: &str) -> (std::path::PathBuf, Vec<Value>, Value) {
     let _ = std::fs::remove_dir_all(&plan_dir);
     let options = Options {
         time: Some(json!({"start": 0, "end": 1})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))
@@ -435,6 +437,7 @@ fn a_band_that_joins_two_cells_keeps_the_leaf_dense() {
     let _ = std::fs::remove_dir_all(&plan_dir);
     let options = Options {
         time: Some(json!({"start": 0, "end": 1})),
+        ..Options::default()
     };
     plan(&rc_path, &options, &AstDiffBands)
         .and_then(|p| p.write(&plan_dir))

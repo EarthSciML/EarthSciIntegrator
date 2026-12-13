@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "As linearized, with dense_lu over the whole leaf: the oracle the block solve matches to roundoff.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [],
+    "vertical": "lev"
+  },
+  "operators": {
+    "cond": {
+      "select": {
+        "components": "Cond"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "leaf": "cond",
+    "alg": "BackwardEuler",
+    "dt": "step",
+    "implicit_solve": "linearized",
+    "linsolve": "dense_lu"
+  }
+}

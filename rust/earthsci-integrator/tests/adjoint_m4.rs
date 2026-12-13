@@ -71,6 +71,7 @@ fn planned_gradient(id: &str, rtol: f64) {
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         time: Some(serde_json::json!({"start": c2["tspan"][0], "end": c2["tspan"][1]})),
+        ..Options::default()
     };
     plan(&rcpath, &opts, &AstDiffBands)
         .and_then(|p| p.write(&dir))
@@ -179,6 +180,7 @@ fn reseact_mini_parameter_gradient() {
     let tspan = (79200.0, 84600.0);
     let opts = Options {
         time: Some(serde_json::json!({"start": tspan.0, "end": tspan.1})),
+        ..Options::default()
     };
     plan(&rcpath, &opts, &AstDiffBands)
         .and_then(|p| p.write(&dir))
@@ -266,9 +268,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// Rosenbrock adjoints through the second-order products (spec/plan.md
-/// §6.6, D130). The Rust planner refuses these plans until EarthSciASTDiff
-/// releases `jacobian_bands2_view`, so the runtime runs the Julia goldens of
-/// the planner fixtures `toy_robertson/adjoint_rodas4` (hess_u, hess_p)
+/// §6.6, D130), run on the goldens of the planner fixtures `toy_robertson/adjoint_rodas4` (hess_u, hess_p)
 /// and `reseact_mini/adjoint_rosenbrock` (also ft_vjp_u, ft_vjp_p, data):
 /// frozen-tape central differences and bitwise replay; robertson's gradient
 /// also against the hand-written M1 case's.

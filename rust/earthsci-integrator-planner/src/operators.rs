@@ -6,7 +6,7 @@ use crate::locality::{Class, Locality};
 use crate::model::ModelInfo;
 use crate::runconfig::RunConfig;
 use crate::terms::Term;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An operator: a set of terms in term order, with its `bind_dt`.
@@ -71,12 +71,16 @@ fn covers(c: &str, p: &str) -> bool {
 }
 
 impl Selector<'_> {
-    fn matches(&self, t: &Term, loc: Class) -> bool {
+    /// `reads` is §5.1.2 rule 2's set R of a term with no owner (empty for a
+    /// term with one): such a term matches `components` when every component
+    /// of R is covered by a listed one (D162).
+    fn matches(&self, t: &Term, loc: Class, reads: &BTreeSet<&str>) -> bool {
         if let Some(cs) = &self.components {
-            let Some(owner) = &t.owner else {
-                return false;
+            let covered = match &t.owner {
+                Some(owner) => cs.iter().any(|c| covers(c, owner)),
+                None => !reads.is_empty() && reads.iter().all(|r| cs.iter().any(|c| covers(c, r))),
             };
-            if !cs.iter().any(|c| covers(c, owner)) {
+            if !covered {
                 return false;
             }
         }
@@ -127,6 +131,166 @@ impl Selector<'_> {
     }
 }
 
+/// Whether some `bind_dt` of the run config (an operator's or a node's)
+/// binds the parameter `p`.
+fn bound_by_bind_dt(rc: &RunConfig, p: &str) -> bool {
+    fn walk(v: &Value, p: &str) -> bool {
+        match v {
+            Value::Object(m) => {
+                m.get("bind_dt")
+                    .and_then(Value::as_object)
+                    .is_some_and(|b| b.contains_key(p))
+                    || m.values().any(|x| walk(x, p))
+            }
+            Value::Array(a) => a.iter().any(|x| walk(x, p)),
+            _ => false,
+        }
+    }
+    rc.at("").is_some_and(|v| walk(v, p))
+}
+
+/// The solved unknowns the run config's operators list in `mapped` (D200),
+/// as written; spec/plan.md §5.9.8 checks the lists.
+pub fn mapped_names(rc: &RunConfig) -> BTreeSet<String> {
+    listed_names(rc, "mapped")
+}
+
+/// The solved unknowns the run config's operators list in `seeded` (D207),
+/// as written; spec/plan.md §5.9.9 checks the lists.
+pub fn seeded_names(rc: &RunConfig) -> BTreeSet<String> {
+    listed_names(rc, "seeded")
+}
+
+fn listed_names(rc: &RunConfig, key: &str) -> BTreeSet<String> {
+    rc.at("/operators")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|ops| ops.values())
+        .filter_map(|op| op.get(key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// §5.1.5 (D132): each map operator of the run config, operators and then
+/// targets in code-point order: the target a state that is not a solved
+/// unknown (unless an operator's `mapped` or `seeded` lists it, D200, D207), or a scalar parameter neither data-fed nor bound by a
+/// `bind_dt` (D146; `unsupported_map_parameter_target` for an array
+/// parameter, `map_parameter_target_invalid` for the others), the source an
+/// observed (`name_unresolved`, `name_wrong_kind`) of the target's shape
+/// (`map_shape_mismatch`), all at `/operators/<op>/map/<target>`. Each is
+/// its plan entry: `kind`, `map`, `writes` and `bind_dt` when given.
+pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    let Some(declared) = rc.at("/operators").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    let names: BTreeSet<&String> = declared.keys().collect();
+    let mut listed = mapped_names(rc);
+    listed.extend(seeded_names(rc));
+    for name in names {
+        let op = &declared[name.as_str()];
+        let Some(mp) = op.get("map").and_then(Value::as_object) else {
+            continue;
+        };
+        let targets: BTreeSet<&String> = mp.keys().collect();
+        for tg in &targets {
+            let at = ptr(&ptr(&ptr("/operators", name), "map"), tg);
+            let src = mp[tg.as_str()].as_str().unwrap_or_default();
+            if !info.is_name(tg) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("map target {tg} is not a name of the flattened model"),
+                ));
+            }
+            // D146: a scalar parameter, neither data-fed nor bound to a
+            // step size, may be a target; an array parameter is not yet.
+            let param = info.is_parameter(tg);
+            if param {
+                let shaped = info
+                    .flat
+                    .parameters
+                    .get(tg.as_str())
+                    .and_then(|v| v.shape.as_ref())
+                    .is_some_and(|s| !s.is_empty());
+                if shaped {
+                    return Err(refuse(
+                        codes::UNSUPPORTED_MAP_PARAMETER_TARGET,
+                        at,
+                        format!("map target {tg} is an array parameter; only a scalar parameter may be a map target (D146)"),
+                    ));
+                }
+                if info.data_fed.contains_key(tg.as_str()) || bound_by_bind_dt(rc, tg) {
+                    return Err(refuse(
+                        codes::MAP_PARAMETER_TARGET_INVALID,
+                        at,
+                        format!("map target {tg} is a data-fed parameter or one a bind_dt binds; its value comes from elsewhere (D146)"),
+                    ));
+                }
+            }
+            let solved = info.solved.contains(tg.as_str());
+            if !param && (!info.is_state(tg) || (solved && !listed.contains(tg.as_str()))) {
+                let what = if solved {
+                    "a solved algebraic unknown that no operator's mapped or seeded lists (D200, D207)"
+                } else {
+                    "not a state"
+                };
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("map target {tg} is {what}"),
+                ));
+            }
+            if !info.is_name(src) {
+                return Err(refuse(
+                    codes::NAME_UNRESOLVED,
+                    at,
+                    format!("map source {src} is not a name of the flattened model"),
+                ));
+            }
+            if !info.is_observed(src) {
+                return Err(refuse(
+                    codes::NAME_WRONG_KIND,
+                    at,
+                    format!("map source {src} is not an observed"),
+                ));
+            }
+            let ss = crate::algebraic::observed_shape(info, src);
+            let ts = if param {
+                Vec::new()
+            } else {
+                info.shapes.get(tg.as_str()).cloned().unwrap_or_default()
+            };
+            if ss != ts {
+                return Err(refuse(
+                    codes::MAP_SHAPE_MISMATCH,
+                    at,
+                    format!("map source {src} has the shape {ss:?}, its target {tg} {ts:?}"),
+                ));
+            }
+        }
+        let mut e = Map::new();
+        e.insert("kind".into(), json!("map"));
+        e.insert(
+            "map".into(),
+            Value::Object(
+                targets
+                    .iter()
+                    .map(|t| ((*t).clone(), mp[t.as_str()].clone()))
+                    .collect(),
+            ),
+        );
+        e.insert("writes".into(), json!(targets));
+        if let Some(b) = op.get("bind_dt") {
+            e.insert("bind_dt".into(), b.clone());
+        }
+        out.insert(name.clone(), Value::Object(e));
+    }
+    Ok(out)
+}
+
 /// Selection (§5.1.3): every term goes to the one term operator whose
 /// selector matches it, or to the default operator of its locality.
 /// `localities` are the terms' classes (pass 2), in term order.
@@ -142,15 +306,11 @@ pub fn select(
         .and_then(Value::as_object)
         .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
         .unwrap_or_default();
-    for (name, op) in &declared {
-        if op.get("map").is_some() {
-            return Err(refuse(
-                codes::UNSUPPORTED_MAP_OPERATOR,
-                ptr("/operators", name),
-                format!("{name} is a map operator; map operators need U6 (M4b)"),
-            ));
-        }
-    }
+    // Map operators take no terms (§5.1.5, D132).
+    let declared: BTreeMap<&str, &Value> = declared
+        .into_iter()
+        .filter(|(_, op)| op.get("map").is_none())
+        .collect();
     let mut selectors = Vec::new();
     for (name, op) in &declared {
         let sel = &op["select"];
@@ -194,9 +354,16 @@ pub fn select(
     let mut defaults = BTreeSet::new();
     for (i, t) in terms.iter().enumerate() {
         let loc = localities[i].class;
+        let owner_names;
+        let reads = if t.owner.is_none() {
+            owner_names = crate::terms::owner_names(info, &t.names);
+            crate::terms::read_components(&t.variable, &owner_names, &info.inline)
+        } else {
+            BTreeSet::new()
+        };
         let matched: Vec<&str> = selectors
             .iter()
-            .filter(|s| s.matches(t, loc))
+            .filter(|s| s.matches(t, loc, &reads))
             .map(|s| s.name)
             .collect();
         match matched.as_slice() {
@@ -212,16 +379,11 @@ pub fn select(
                 ))
             }
             [] if t.owner.is_none() && any_components => {
-                let reads: BTreeSet<&str> = t
-                    .names
-                    .iter()
-                    .map(|n| crate::terms::component_of(n))
-                    .collect();
                 return Err(refuse(
                     codes::AMBIGUOUS_TERM_OWNER,
                     "/operators",
                     format!(
-                        "term ({}, {}, {}) reads components {} and has no owner; no selector takes it while a selector uses components (select it by terms or variables)",
+                        "term ({}, {}, {}) reads components {} and has no owner; no selector takes it while a selector uses components (select it by terms or variables, or by components covering every one it reads, D162)",
                         t.variable,
                         t.contribution,
                         t.summand,
