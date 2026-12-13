@@ -56,5 +56,5 @@
       }
     ]
   },
-  "description": "The vert operator, -c * divz(Mz), is column by its argument band on Mz (read at the faces above and below each level) and pointwise by its state bands, so its coupling is pointwise and it has structure.block (spec/plan.md \u00a75.2.4, \u00a75.4, D223): block_lu factors it per cell."
+  "description": "The vert operator, -c * divz(Mz), is column by its argument band on Mz (read at the faces above and below each level) and pointwise by its state bands, so its coupling is pointwise and it has structure.block (spec/plan.md \u00a75.2.4, \u00a75.4, D224): block_lu factors it per cell."
 }

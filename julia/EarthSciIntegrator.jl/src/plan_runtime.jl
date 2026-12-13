@@ -949,7 +949,7 @@ union of their `writes` in canonical order (spec/operator-interface.md §8.2).
 The first `nown` are the leaf's own; the rest are its frozen operators
 (D145). `jac_indices` identifies the operators whose Jacobian the method
 forms. The leaf's storage is `block_diagonal` when every operator has a
-`structure.block` of class `block_diagonal` (D223), every operator is
+`structure.block` of class `block_diagonal` (D224), every operator is
 pointwise or `block_solver` names a block solver, and the leaf's state
 variables are all arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
@@ -967,7 +967,7 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     # A leaf restricted to a group of a subcycle (D196) holds some elements
     # of its variables: a variable is the leaf's when any of its DOFs is.
     vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, _var_dofs(L, x))]
-    # An operator with a block but a column or stencil locality (D223) keeps
+    # An operator with a block but a column or stencil locality (D224) keeps
     # its column storage unless a block solver asks for the blocks: a
     # `banded` leaf of such operators factors its columns as before.
     st = if all(o -> o.blockable, ops) && (block_solver !== nothing || all(o -> o.class == "pointwise", ops))
@@ -1942,7 +1942,7 @@ function planned_operator(
     end
     cellblock = nothing
     # The plan gives `structure.block` to an operator whose coupling is
-    # pointwise (spec/plan.md §5.4, D223), whatever its locality class.
+    # pointwise (spec/plan.md §5.4, D224), whatever its locality class.
     if haskey(st, "block") && shapes !== nothing
         cellblock = (collect(String, get(st["block"], "cell_axes", ())), shapes)
     end
@@ -2003,7 +2003,7 @@ end
 
 """
 Whether a planned operator's leaf storage can be block diagonal, one
-element per state per cell: a `block` (its coupling pointwise, D223) of class
+element per state per cell: a `block` (its coupling pointwise, D224) of class
 `block_diagonal`. A `cell_block` structure keeps elements along other axes
 inside a cell's block (D123); a solve takes its blocks from the plan
 instead ([`solve_blocks`](@ref)).

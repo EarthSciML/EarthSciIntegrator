@@ -4823,7 +4823,7 @@ fn build_operator(
     // block, which this storage (one element per state per cell) cannot
     // hold; a solve takes its blocks from the plan instead (solve_blocks).
     // The plan gives `structure.block` to an operator whose coupling is
-    // pointwise (spec/plan.md §5.4, D223), whatever its locality class: the
+    // pointwise (spec/plan.md §5.4, D224), whatever its locality class: the
     // block itself says the Jacobian keeps every coupling inside a cell.
     let blockable = st.get("block").is_some() && st["class"].as_str() == Some("block_diagonal");
     let structure = match ncells {

@@ -1008,7 +1008,7 @@ end
 """
     coupling(op, m, axes) -> Symbol
 
-The operator's **coupling** (§5.4, D223): the class §5.2.4 gives its terms'
+The operator's **coupling** (§5.4, D224): the class §5.2.4 gives its terms'
 structure-only band lists without their argument bands, so only the states
 its right-hand side reads, and at which cells, count. What an operator
 reference reads in a parameter or observed array, a stencil on values fixed
@@ -1030,7 +1030,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
     end
     loc = need_locality(op)
-    # The block reads the coupling, not the locality (§5.4, D223).
+    # The block reads the coupling, not the locality (§5.4, D224).
     cpl = is_algebraic(op) ? loc : coupling(op, m, axes)
     # The class and factorization use the same cell layout. An operator
     # run only frozen has no Jacobian to factor (D151, D195).
@@ -1061,7 +1061,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
         )
     end
-    # A column or stencil operator may have a block too (D223).
+    # A column or stencil operator may have a block too (D224).
     if loc === :column
         # Only bands into the operator's own states set the bandwidth: a
         # state it only reads is held during its step (D143).

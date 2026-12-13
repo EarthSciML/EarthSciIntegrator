@@ -983,7 +983,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
         st = structure(OperatorSum(ops))
         # Lanes evaluate cells apart, so every operator reads nothing at
         # another cell (pointwise locality), not only keeps its Jacobian
-        # inside a cell (its coupling, which the storage reads; D223).
+        # inside a cell (its coupling, which the storage reads; D224).
         pointwise = all(o -> _locality_class(o) in ("", "pointwise"), ops)
         st isa BlockDiagonalStructure && pointwise ||
             throw(ConfigError("leaf $id: dt_scope \"$scope\" needs block_diagonal storage, so that its cells can step alone (spec/partitioning.md §2.1)"))

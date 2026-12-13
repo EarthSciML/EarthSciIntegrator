@@ -2,7 +2,7 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "parameter_stencil_block",
-  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D223, an operator that is column by what an operator reference reads in a parameter and pointwise by its states."
+  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D224, an operator that is column by what an operator reference reads in a parameter and pointwise by its states."
  },
  "index_sets": {
   "lon": {

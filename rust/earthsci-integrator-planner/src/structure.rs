@@ -64,7 +64,7 @@ pub struct Structure {
     pub bands: Vec<JacEntry>,
     /// Executable subset for a split solve, in the full list's order.
     pub split_bands: Option<Vec<JacEntry>>,
-    /// Operators whose coupling is pointwise (D223) and whose class is
+    /// Operators whose coupling is pointwise (D224) and whose class is
     /// `block_diagonal` or `cell_block`.
     pub block: Option<Block>,
     /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
@@ -183,7 +183,7 @@ pub fn algebraic_structure(
     )
 }
 
-/// An operator's **coupling** (§5.4, D223): the class §5.2.4 gives its
+/// An operator's **coupling** (§5.4, D224): the class §5.2.4 gives its
 /// terms' structure-only band lists without their argument bands, so only
 /// the states its right-hand side reads, and at which cells, count. What
 /// an operator reference reads in a parameter or observed array, a stencil
@@ -518,7 +518,7 @@ fn structure_from(
         });
 
     // A block wherever the coupling is pointwise, whatever the locality: a
-    // parameter stencil leaves the Jacobian cell-diagonal (D223).
+    // parameter stencil leaves the Jacobian cell-diagonal (D224).
     let block = match (coupling, custom_blocks) {
         (Class::Pointwise, Some(blocks)) => Some(blocks.into_block()),
         (Class::Pointwise, None) if class == "block_diagonal" => {

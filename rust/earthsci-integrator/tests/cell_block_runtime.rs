@@ -255,7 +255,7 @@ fn sparse_leaf_with_cell_scoped_steps() {
     assert_close(&run, &reference);
 }
 
-/// D223: `vert`'s one term, `-c * divz(M = Mz)`, is column by its argument
+/// D224: `vert`'s one term, `-c * divz(M = Mz)`, is column by its argument
 /// band (the reference reads `Mz` at the faces above and below each level)
 /// and pointwise by its state bands. Its coupling is pointwise, so the plan
 /// gives it `structure.block` while its locality stays column, and
