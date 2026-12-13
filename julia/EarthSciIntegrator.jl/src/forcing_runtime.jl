@@ -148,10 +148,13 @@ function epoch_forcing_set(F, prog, key)
     ks, kt = key
     bt = epoch_buffers(F, kt)
     bs = ks == kt ? bt : epoch_buffers(F, ks)
+    # An array parameter's slot keeps its default here; a gridded field's slot
+    # (M4, not data-fed) is filled from the parameter vector at each call (`evaluate`).
     defaults = EarthSciAST.default_forcing_set(prog)
     return EarthSciAST.forcing_set(
         prog, [
-            s.kind === :array_parameter ? defaults.bufs[i] : F.records[s.name] == 2 ? bt[s.name] : bs[s.name]
+            s.kind === :array_parameter || !haskey(F.records, s.name) ? defaults.bufs[i] :
+                F.records[s.name] == 2 ? bt[s.name] : bs[s.name]
                 for (i, s) in enumerate(EarthSciAST.forcing_slots(prog))
         ]
     )

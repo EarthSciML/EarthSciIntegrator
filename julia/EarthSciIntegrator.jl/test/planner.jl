@@ -963,6 +963,24 @@ end
         @test w[1]["message"] == "observed M.g is passed to an operator reference but declares no shape: if it is an array, declare its shape, or its term's locality does not count what the reference reads in it; declare \"shape\": [] if it is a scalar"
     end
 
+    @testset "behind probes fall back to full reach (D227)" begin
+        fixture = joinpath(PFIX, "argument_behind_observed")
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        model["models"]["Col"]["equations"][1]["rhs"] = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i", "k"],
+            "ranges" => Dict("i" => [1, 3], "k" => [1, 4], "j" => [1, 3], "l" => [1, 5]),
+            "reduce" => "max", "expr" => Dict("op" => "index", "args" => ["P", "j", "l"])
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            run = joinpath(dir, "reach.run.json")
+            cp(joinpath(fixture, "reach.run.json"), run)
+            p = JSON.parse(EarthSciIntegrator.plan_json(EarthSciIntegrator.plan(run)))
+            @test p["operators"]["opc"]["locality"]["class"] == "global"
+            @test p["operators"]["opd"]["locality"]["class"] == "column"
+        end
+    end
+
     @testset "an inlined term of an array state, cell by cell (D144)" begin
         # Inlining Col expands D(T) = dT into its summands; `k * T` reads the
         # array T elementwise, so its term is a `faq` over `_r1` ranging over

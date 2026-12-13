@@ -45,3 +45,23 @@ As `coupled`, with `alg` `Rosenbrock23`.
 - **`dt_scope`**: `"global"`, as for `coupled`.
 - **Partition**: `shards` `{}`; no `lanes` and no `reshard` key.
 - **Derived documents** (§6.7, D102): besides the four `rhs` and `jacobian` documents, `derived/chemistry.time_derivative.esm`, the same document as in `cell`: §6.7 asks for one for every operator that depends on $t$ and that a `leaf` or `coupled` node advances with a Rosenbrock method. The chemistry's `structure` gains `time_bands`.
+
+## adjoint_params
+
+The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_scope` `"global"`; the run config has `adjoint` with functional the mean of `Mini.O3` at the final time and `wrt` `["u0", "params:*"]` (M4).
+
+- **Derived documents** (§6.6): besides the four `rhs` and `jacobian` documents, `derived/chemistry.vjp.esm` and `derived/transport.vjp.esm`, kind `vjp`: EarthSciASTDiff's `vjp` product on the parameters axis of each operator's right-hand-side document, restricted to the parameters `adjoint.wrt` names (every scalar parameter here), model `VjpEval`, one cotangent input per state (`_lam_Mini_NO`, `_lam_Mini_NO2`, `_lam_Mini_O3`) and one output per parameter, `_vjp_<name>` (a parameter the operator does not read has an output that is zero).
+- **Operators.** Each entry gains `vjp`: `lam` maps each state to its input, `vjp` each parameter to its output: `Mini.dtrec`, `Mini.dx`, `Mini.e0`, `Mini.j0`, `Mini.k0`, `Mini.kmix`, `Mini.omega`, `Mini.u`, `Mini.vd`. Neither the data-fed `Mini.TS` nor any array parameter is a column (`params:` matches scalars only).
+- **`checkpoint_schedule`** `{"kind": "all", "macro_steps": 0}` (§7.6).
+
+## adjoint_fields
+
+The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1 with the NO source scaled by the emission-scale field `Mini.escale[lon, lat]`, default 1); the schedule as `adjoint_params`, with `wrt` `["u0", "params:*", "fields:Mini.escale"]` (M4, gridded fields).
+
+- **Derived documents**: as `adjoint_params`. The chemistry's `vjp` product has an output `_vjp_Mini_escale` over `[lon, lat]`, the field's cotangent; a runtime built with the field as an input (Julia `plan_problem(...; fields = ["Mini.escale"])`) accumulates it per element. The plan itself does not say which array parameters are fields: `fields:` is matched against the model's array parameters (spec/plan.md §7.6).
+
+## adjoint_rosenbrock
+
+The `chem` leaf uses `Rosenbrock23` with global step control and symbolic Jacobians. The functional is the final mean of `Mini.O3`, differentiated with respect to `u0` and the scalar parameters as in `adjoint_params`.
+
+The chemistry operator adds `time_derivative`, `hess_u`, `hess_p`, `ft_vjp_u` and `ft_vjp_p` documents alongside its `vjp`. The transport operator still adds only `vjp` to its right-hand-side and Jacobian documents. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.

@@ -300,6 +300,7 @@ function esm_problem_unset_initial(input, tspan, fill::Real; u0 = nothing, kwarg
         end
         return prob
     end
+    return
 end
 
 """

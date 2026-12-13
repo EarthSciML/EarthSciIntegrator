@@ -23,7 +23,7 @@ use crate::forcing::{
     PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
 use crate::operator::{
-    Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, Operator, Structure,
+    Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
 };
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
@@ -1409,6 +1409,12 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
+    /// the plan gives one: `vjp_p` (§8.3).
+    vjp: Option<PlannedProduct>,
+    /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
+    /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
+    pub(crate) hvp: BTreeMap<String, PlannedHvp>,
     /// Canonical columns read, including bands without an executable field.
     reads: Vec<usize>,
     /// The derivative program only covers columns of the written variables.
@@ -1434,6 +1440,48 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    /// The first requested parameter that the compiled VJP omits, if any.
+    pub(crate) fn missing_parameter_column(&self, wrt: &[bool]) -> Option<usize> {
+        let vjp = self.vjp.as_ref()?;
+        let columns: BTreeSet<usize> = vjp.out.iter().map(|&(k, _)| k).collect();
+        wrt.iter()
+            .enumerate()
+            .find_map(|(k, &selected)| (selected && !columns.contains(&k)).then_some(k))
+    }
+
+    /// The stage pairs as f64 vectors.
+    fn pairs_f64<T: Scalar>(mu: &[MuPair<'_, T>]) -> Vec<(Vec<f64>, Vec<f64>)> {
+        mu.iter()
+            .map(|(m, w)| {
+                (
+                    m.iter().map(|v| v.to_f64()).collect(),
+                    w.iter().map(|v| v.to_f64()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
+    /// the model state `u` to `out`; a fault makes `out` NaN.
+    fn second_order<T: Scalar>(
+        &self,
+        kind: &str,
+        out: &mut [f64],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: Vec<(Vec<f64>, Vec<f64>)>,
+    ) {
+        let Some(h) = self.hvp.get(kind) else {
+            unimplemented!("{}: {kind} without its product document", self.name)
+        };
+        let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
+        if let Err(e) = h.add(out, &x, p, t, &pairs) {
+            self.record(kind, e);
+            out.iter_mut().for_each(|o| *o = f64::NAN);
+        }
+    }
+
     /// Its right-hand side as an emission fragment bound to the model
     /// state (slot 0) and its held values (slot 1, [`held_offsets`]), for
     /// the whole-step XLA backend ([`crate::xla_step`]); or why it cannot be.
@@ -1882,13 +1930,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator
-        // that does not depend on t, §8.3, D102); vjp_p and the
-        // second-order calls wait for U7 and U8.
+        // that does not depend on t, §8.3, D102); vjp_p from the parameter
+        // product, the second-order calls from the second-order products
+        // (§6.6, D130).
         match call {
             Call::Rhs => true,
             Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some() && !self.split_jacobian,
             Call::Ft => !self.depends_on_t || self.time.is_some(),
-            _ => false,
+            Call::VjpP => self.vjp.is_some(),
+            Call::HessU => self.hvp.contains_key("hess_u"),
+            Call::HessP => self.hvp.contains_key("hess_p"),
+            Call::FtVjpU => self.hvp.contains_key("ft_vjp_u"),
+            Call::FtVjpP => self.hvp.contains_key("ft_vjp_p"),
         }
     }
     fn fault(&self) -> Option<String> {
@@ -2169,6 +2222,44 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]) {
         self.jprod(out, u, p, t, v, false)
     }
+    fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        let mut o = vec![0.0; out.len()];
+        self.second_order("hess_u", &mut o, u, p, t, Self::pairs_f64(mu));
+        for (a, b) in out.iter_mut().zip(&o) {
+            if *b != 0.0 {
+                *a += T::from_f64(*b);
+            }
+        }
+    }
+    fn hess_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        self.second_order("hess_p", out, u, p, t, Self::pairs_f64(mu));
+    }
+    fn ft_vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        let mut o = vec![0.0; out.len()];
+        let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
+        self.second_order("ft_vjp_u", &mut o, u, p, t, pairs);
+        for (a, b) in out.iter_mut().zip(&o) {
+            if *b != 0.0 {
+                *a += T::from_f64(*b);
+            }
+        }
+    }
+    fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
+        self.second_order("ft_vjp_p", out, u, p, t, pairs);
+    }
+    fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        let Some(pr) = &self.vjp else {
+            unimplemented!("{}: vjp_p without a parameter product", self.name)
+        };
+        let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
+        let wf: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
+        if let Err(e) = crate::algebraic::ProductEval::add(pr, out, &x, p, t, &wf, &[]) {
+            // NaN in every parameter cotangent: never mistaken for a gradient.
+            self.record("parameter product", e);
+            out.iter_mut().for_each(|o| *o = f64::NAN);
+        }
+    }
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.jprod(out, u, p, t, w, true)
     }
@@ -2328,7 +2419,10 @@ impl InitialStates {
                 earthsci_integrator_planner::derived::declaration_mut(models, &parts)
             }) {
                 if var.get("default").is_some()
-                    || matches!(var["type"].as_str(), Some("unknown" | "state" | "parameter"))
+                    || matches!(
+                        var["type"].as_str(),
+                        Some("unknown" | "state" | "parameter")
+                    )
                 {
                     var["default"] = value.clone();
                 }
@@ -3460,6 +3554,22 @@ fn load_plan_from<T: Scalar>(
             }
             _ => None,
         };
+        // §6.6 (M4): a right-hand-side operator's parameter product.
+        let vjp = match docs.get(&(name.clone(), "vjp".to_string())) {
+            Some(path) => Some(PlannedProduct::load(
+                &files,
+                tspan,
+                name,
+                &entry["vjp"],
+                &m.dofs,
+                None,
+                &m.params,
+                &forcing,
+                &timeline,
+                path,
+            )?),
+            None => None,
+        };
         // An operator reference in a band's column index resolves against
         // the right-hand-side document's registry, the bands' source.
         let band_ops = if jacobian.is_some() {
@@ -3488,6 +3598,24 @@ fn load_plan_from<T: Scalar>(
             held,
             unlocated.contains(name),
         )?;
+        op.vjp = vjp;
+        // §6.6 (D130): the second-order products the plan gives.
+        for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+            if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
+                let h = PlannedHvp::load(
+                    &files,
+                    tspan,
+                    name,
+                    &entry[kind],
+                    &m.dofs,
+                    &m.params,
+                    &forcing,
+                    &timeline,
+                    path,
+                )?;
+                op.hvp.insert(kind.to_string(), h);
+            }
+        }
         op.fixed = b
             .baked
             .iter()
@@ -4528,6 +4656,173 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     }
 }
 
+/// A second-order product document (spec/plan.md §6.6, D130;
+/// esm-jacobian-spec §9.4) bound to its own canonical layout.
+pub(crate) struct PlannedHvp {
+    doc: Document,
+    n: usize,
+    /// Each model DOF's DOF in the product's layout.
+    src: Vec<usize>,
+    /// Per stage pair: each model DOF's `μ` input DOF, when it has one.
+    mu: Vec<Vec<Option<usize>>>,
+    /// Per stage pair: each model DOF's `w` input DOF; on a time pair the
+    /// one DOF of `t`'s weight.
+    w: Vec<Vec<Option<usize>>>,
+    time: bool,
+    /// Each output: (model DOF or parameter index, its slot).
+    out: Vec<(usize, usize)>,
+}
+
+impl PlannedHvp {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        files: &PlanDocs<'_>,
+        tspan: (f64, f64),
+        name: &str,
+        io: &Value,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+        path: &str,
+    ) -> Result<PlannedHvp, Error> {
+        let (_, prog) = files
+            .build_program(path, tspan)
+            .map_err(|e| refuse(name, path, e))?;
+        let lv = program_dofs(&prog, |_| false);
+        let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
+            .map_err(|e| refuse(name, path, e))?;
+        doc.label = format!("{name}/second-order");
+        let var = |v: &str| -> Result<String, Error> {
+            let xs: Vec<&String> = lv
+                .states
+                .keys()
+                .filter(|x| *x == v || x.ends_with(&format!(".{v}")))
+                .collect();
+            match xs.as_slice() {
+                [x] => Ok((*x).clone()),
+                _ => Err(refuse(
+                    name,
+                    path,
+                    format!("it declares {} variables named {v}", xs.len()),
+                )),
+            }
+        };
+        let mut src = vec![0usize; dofs.n];
+        for (st, (start, _)) in &dofs.states {
+            let r = lv
+                .dofs_of(st)
+                .ok_or_else(|| refuse(name, path, format!("it does not declare the state {st}")))?;
+            for (k, j) in r.enumerate() {
+                src[start + k] = j;
+            }
+        }
+        let mut time = false;
+        let mut inputs = |m: &Value| -> Result<Vec<Option<usize>>, Error> {
+            let mut idx = vec![None; dofs.n];
+            for (s, v) in m.as_object().into_iter().flatten() {
+                let x = var(v.as_str().unwrap_or_default())?;
+                let r = lv.dofs_of(&x).expect("a state of the layout");
+                if s == "t" {
+                    time = true;
+                    return Ok(r.map(Some).collect());
+                }
+                let Some(sr) = dofs.dofs_of(s) else {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("an input for {s}, which is not a state"),
+                    ));
+                };
+                for (a, b) in sr.zip(r) {
+                    idx[a] = Some(b);
+                }
+            }
+            Ok(idx)
+        };
+        let mut mu = Vec::new();
+        for m in io["mu"].as_array().into_iter().flatten() {
+            mu.push(inputs(m)?);
+        }
+        let mut w = Vec::new();
+        for m in io["w"].as_array().into_iter().flatten() {
+            w.push(inputs(m)?);
+        }
+        let mut out = vec![];
+        for (c, v) in io["hvp"].as_object().into_iter().flatten() {
+            let x = var(v.as_str().unwrap_or_default())?;
+            let (off, _) = doc
+                .prog
+                .block_range(&x)
+                .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
+            if let Some(r) = dofs.dofs_of(c) {
+                for (e, d) in r.enumerate() {
+                    out.push((d, off + e));
+                }
+            } else if let Some(k) = params.iter().position(|q| q == c) {
+                out.push((k, off));
+            }
+            // An array parameter is a constant of a planned run (M4).
+        }
+        Ok(PlannedHvp {
+            doc,
+            n: lv.n,
+            src,
+            mu,
+            w,
+            time,
+            out,
+        })
+    }
+
+    /// `out += ∇ Σᵢ μᵢᵀ J wᵢ` (on a time pair `∇ Σᵢ wᵢ μᵢᵀ f_t`, `wᵢ` the
+    /// first element of each `w`) at the model state `x`; stages beyond
+    /// `pairs` are zero.
+    fn add(
+        &self,
+        out: &mut [f64],
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        pairs: &[(Vec<f64>, Vec<f64>)],
+    ) -> Result<(), String> {
+        if pairs.len() > self.mu.len() {
+            return Err(format!(
+                "{} stage pairs for a product of {}",
+                pairs.len(),
+                self.mu.len()
+            ));
+        }
+        let mut u = vec![0.0; self.n];
+        for (i, &j) in self.src.iter().enumerate() {
+            u[j] = x[i];
+        }
+        for (i, (m, w)) in pairs.iter().enumerate() {
+            for (k, v) in m.iter().enumerate() {
+                if let Some(j) = self.mu[i][k] {
+                    u[j] = *v;
+                }
+            }
+            if self.time {
+                if let Some(Some(j)) = self.w[i].first() {
+                    u[*j] = w[0];
+                }
+            } else {
+                for (k, v) in w.iter().enumerate() {
+                    if let Some(j) = self.w[i][k] {
+                        u[j] = *v;
+                    }
+                }
+            }
+        }
+        self.doc.eval(&u, p, t, |du| {
+            for &(k, s) in &self.out {
+                out[k] += du[s];
+            }
+        })
+    }
+}
+
 /// A parameter product document (spec/plan.md §6.6, D127) bound to its own
 /// canonical layout: the source document's states, the cotangent inputs and
 /// the outputs.
@@ -5052,6 +5347,8 @@ fn build_operator(
         jacobian,
         points,
         time,
+        vjp: None,
+        hvp: BTreeMap::new(),
         switching,
         held,
         unlocated,

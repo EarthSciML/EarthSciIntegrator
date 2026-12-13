@@ -553,7 +553,8 @@ fn initial_slot_names(
                     load.base_path = path.parent().map(std::path::Path::to_path_buf);
                 }
                 let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                let json = earthsci_ast::document_json_text(&text, path).map_err(|e| e.to_string())?;
+                let json =
+                    earthsci_ast::document_json_text(&text, path).map_err(|e| e.to_string())?;
                 loaded = earthsci_ast::load_string_with_options(&json, &load)
                     .map_err(|e| e.to_string())?;
                 &loaded

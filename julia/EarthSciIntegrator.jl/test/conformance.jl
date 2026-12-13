@@ -160,7 +160,9 @@ function dot_mismatch(λ1, δu1, λn, δu, p̄, δp)
     return abs(lhs - rhs) / scale
 end
 
-function check_dot_product(case, run, chk, grad = gradient(run))
+# `pmask` zeroes the parameter directions it is false for: the tangent of a
+# planned problem's gridded field is not carried by its dual numbers (M4).
+function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
     id = case["id"]
     rng = Random.MersenneTwister(hash(id))
     worst_step, worst_macro, nsteps = 0.0, 0.0, 0
@@ -178,7 +180,7 @@ function check_dot_product(case, run, chk, grad = gradient(run))
                 for (u, t, h, pp, mask, tnew, tk1) in states
                     _, isstop = stop_rule(t, h, next_stop(stops, t))
                     skipped = isstop && h < eps(abs(t))
-                    δu, δp, λ = direction(rng, u), direction(rng, pp), randn(rng, length(u))
+                    δu, δp, λ = direction(rng, u), direction(rng, pp) .* pmask, randn(rng, length(u))
                     λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
                     if leaf.ψ === nothing
                         u1 = skipped ? dual(u, δu) : leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1)
@@ -198,7 +200,7 @@ function check_dot_product(case, run, chk, grad = gradient(run))
                 end
             else
                 _, node, rec, uin, pm, t = entry
-                δu, δp, λ = direction(rng, uin), direction(rng, pm), randn(rng, length(uin))
+                δu, δp, λ = direction(rng, uin), direction(rng, pm) .* pmask, randn(rng, length(uin))
                 jv = zeros(length(uin))
                 map_jvp!(node.op, jv, uin, pm, t, rec.dt, rec.mask, δu, δp)
                 λb, p̄ = zeros(length(uin)), zeros(P)
@@ -209,7 +211,7 @@ function check_dot_product(case, run, chk, grad = gradient(run))
         end
         # The whole macro step.
         u = run.checkpoints[k + 1].u
-        δu, δp, λ = direction(rng, u), direction(rng, run.p), randn(rng, length(u))
+        δu, δp, λ = direction(rng, u), direction(rng, run.p) .* pmask, randn(rng, length(u))
         timefun = run.functional.over === :time
         qacc = timefun ? Ref{Any}(0.0) : nothing
         u1 = replay_macro(run, k, dual(u, δu), dual(run.p, δp); qacc)
@@ -223,7 +225,7 @@ function check_dot_product(case, run, chk, grad = gradient(run))
         worst_macro = max(worst_macro, dot_mismatch(λ1, δu1, λn, δu, p̄, δp))
     end
     # The whole run: the frozen-tape tangent of J against the gradient.
-    δu, δp = direction(rng, run.u0), direction(rng, run.p)
+    δu, δp = direction(rng, run.u0), direction(rng, run.p) .* pmask
     δp[run.bound_params] .= 0
     _, outs, qd = replay(run, dual(run.u0, δu), dual(run.p, δp))
     _, ū0, p̄ = grad

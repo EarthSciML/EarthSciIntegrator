@@ -211,8 +211,9 @@ end
             jac!(ref, Jr2, u2[dofs], toy.p, t)
             @test isapprox(J2.A[dofs, dofs], Jr2.A; rtol = 1.0e-12, atol = 1.0e-12 * maximum(abs, Jr2.A))
             @test isapprox(vjp_u!(op, zeros(N), u, pp.prob.p, t, w), J.A' * w; rtol = 1.0e-12)
-            # §8.3: the calls planned operators do not provide at M2 or M3;
-            # ft (D102) only when the operator does not depend on t (zero) or
+            # §8.3: the calls planned operators do not provide (vjp_p only
+            # with the parameter product of a plan whose adjoint names a
+            # parameter, M4, which these plans have not); ft (D102) only when the operator does not depend on t (zero) or
             # its plan gives it a time-derivative document.
             for call in (:vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p)
                 @test !EarthSciIntegrator.provides(op, call)
@@ -293,7 +294,8 @@ EarthSciIntegrator.depends_on_t(::M2TimeDependentOp) = true
         @test err isa ConfigError && occursin("stale", err.msg)
         rm(stale; recursive = true)
         # An adjoint with respect to parameters needs vjp_p, which a planned
-        # operator does not provide at M2 (§8.3). With respect to u0 it is
+        # operator provides only with its parameter product (§8.3, M4), not
+        # in this plan, planned without an adjoint. With respect to u0 it is
         # accepted: the leaf writes every state.
         cfg = Dict{String, Any}(
             "esm_integrator" => "0.1.0", "step" => Dict("dt" => 2),
@@ -599,7 +601,8 @@ end
 # planned operators that read only the leaf's own states is accepted and agrees
 # with finite differences of the frozen tape; one through a leaf whose operator
 # reads a state the leaf does not advance is refused, and so is one with
-# respect to parameters (planned operators provide no vjp_p at M2).
+# respect to parameters (the plan, planned without an adjoint, gives no
+# parameter products, so its operators provide no vjp_p).
 @testset "the adjoint through a planned leaf" begin
     pp = mixed_shapes_problem()
     leaves = pp.plan["schedule"]["sequence"]
@@ -616,7 +619,7 @@ end
         @test all(==(0.0), ū0[1:4]) && ū0[13] == 0.0
         # dY(1)/dY₀ = e^{-1}.
         @test all(y -> isapprox(y, exp(-1); atol = 1.0e-6), ū0[9:12])
-        # Planned operators provide no vjp_p, so the parameter cotangent is
+        # These planned operators provide no vjp_p, so the parameter cotangent is
         # not formed: NaN, never a partial sum.
         @test all(isnan, p̄)
         case = Dict("id" => "m2.mixed_shapes.adjoint.$what")

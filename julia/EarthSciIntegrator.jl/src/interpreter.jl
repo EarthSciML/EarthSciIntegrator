@@ -454,8 +454,9 @@ function build_run(
                 wrt_u0 = true
             elseif startswith(w, "params:")
                 pat = w[8:end]
-                sel = pat == "numeric" ? collect(1:length(prob.pnames)) :
-                    findall(n -> occursin(_glob(pat), n), prob.pnames)
+                # A gridded field's elements (`f[k]`, column-major, M4) are `fields:`'s.
+                scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
+                sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
                 # A name refers to one parameter, refused when bound by bind_dt
                 # (run-config §8 rule 11); a pattern skips bound ones and is
                 # refused when it then matches nothing, as in the Rust implementation.
@@ -465,8 +466,16 @@ function build_run(
                 sel = setdiff(sel, bound)
                 isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
                 append!(wrt_p, sel)
+            elseif startswith(w, "fields:")
+                # A gridded field (M4): its elements, which a planned problem
+                # holds as parameters `f[i,j,…]` when it was built with the
+                # field (plan_problem's `fields`).
+                pat = _glob(w[8:end])
+                sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
+                isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
+                append!(wrt_p, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0 and params are implemented in this stage"))
+                throw(UnsupportedError("wrt '$w': only u0, params and fields are implemented in this stage"))
             end
         end
         sort!(unique!(wrt_p))
@@ -498,6 +507,12 @@ function build_run(
                 provides(op, call) ||
                     throw(ConfigError("operator '$(opname(op))' of leaf $(leaf.id) does not provide $call, which the adjoint needs"))
             end
+            if !isempty(wrt_p)
+                missing = missing_parameter_column(op, wrt_p)
+                missing === nothing || throw(ConfigError(
+                    "operator '$(opname(op))' of leaf $(leaf.id): parameter '$(prob.pnames[missing])' is outside the plan's adjoint parameter axis"
+                ))
+            end
         end
     end
     return Run(
@@ -516,6 +531,22 @@ function build_functional(f::AbstractDict, prob::ToyProblem)
     var = String(f[String(red)])
     over = Symbol(f["over"])
     dofs = copy(variable_dofs(prob, var))
+    if haskey(f, "where") && haskey(prob.dims, var)
+        # A planned array variable: its cells column-major over its index
+        # sets; `where` keeps the cells inside each named set's range.
+        sets = first.(prob.dims[var])
+        L = last.(prob.dims[var])
+        sel = Dict{Int, Tuple{Int, Int}}()
+        for (set, r) in f["where"]
+            d = findfirst(==(String(set)), sets)
+            d === nothing && throw(ConfigError("functional variable $var has no index set '$set' (its sets: $(join(sets, ", ")))"))
+            lo, hi = r isa Integer ? (r, r) : (r[1], r[2])
+            (1 <= lo <= hi <= L[d]) || throw(ConfigError("where $set = $r is out of range"))
+            sel[d] = (lo, hi)
+        end
+        keep = [all(d -> !haskey(sel, d) || sel[d][1] <= c[d] <= sel[d][2], eachindex(L)) for c in CartesianIndices(Tuple(L))]
+        return Functional(red, dofs[vec(keep)], over)
+    end
     if haskey(f, "where")
         for (set, sel) in f["where"]
             set == "cell" || throw(ConfigError("$(prob.name) has no index set '$set'"))

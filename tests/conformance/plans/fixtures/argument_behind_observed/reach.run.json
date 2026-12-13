@@ -1,0 +1,45 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Col.c's term passes the observed A to pick; Col.d's term reads B, defined as A is, directly. Both read P at the faces above and below each level, so both terms are column.",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "lon"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "opc": {
+      "select": {
+        "variables": [
+          "Col.c"
+        ]
+      }
+    },
+    "opd": {
+      "select": {
+        "variables": [
+          "Col.d"
+        ]
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "opc",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "opd",
+        "alg": "SSPRK43"
+      }
+    ]
+  },
+  "step": {
+    "dt": 300
+  }
+}

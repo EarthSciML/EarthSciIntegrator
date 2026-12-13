@@ -173,7 +173,8 @@ fn a_run_is_refused_another_value_of_a_baked_parameter() {
             .unwrap_or_else(|| panic!("{n} in {names:?}"))
     };
     let (offset, rate) = (at("M.offset"), at("M.rate"));
-    let mut spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let mut spec =
+        RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let u0 = spec.u0();
 
     let mut p = spec.problem.p.clone();
