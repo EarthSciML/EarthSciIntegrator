@@ -186,10 +186,13 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
         None => ("", n),
         Some(i) => (&n[..=i], &n[i + 1..]),
     };
-    if base.len() <= 4 || !matches!(&base[..4], "_du_" | "_dp_" | "_df_") {
+    let Some(rest) = ["_du_", "_dp_", "_df_"]
+        .iter()
+        .find_map(|p| base.strip_prefix(p))
+    else {
         return n.to_string();
-    }
-    let rest = base[4..].trim_end_matches('_');
+    };
+    let rest = rest.trim_end_matches('_');
     match rest.rsplit_once('_') {
         Some((mid, k))
             if !mid.is_empty() && !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) =>
@@ -201,11 +204,20 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
 }
 
 /// Whether an expression reads no state or state-dependent observed.
-/// A named intermediate counts as its observed.
-pub(crate) fn state_independent(expr: &Expr, state_dependent: &BTreeSet<String>) -> bool {
-    earthsci_ast::free_variables(expr)
-        .iter()
-        .all(|n| !state_dependent.contains(&intermediate_observed(n)))
+/// A named intermediate counts as its observed, but a variable declared in
+/// the differentiated system keeps its own name.
+pub(crate) fn state_independent(
+    expr: &Expr,
+    sv: &SysView,
+    state_dependent: &BTreeSet<String>,
+) -> bool {
+    earthsci_ast::free_variables(expr).iter().all(|n| {
+        if sv.variables.contains_key(n) {
+            !state_dependent.contains(n)
+        } else {
+            !state_dependent.contains(&intermediate_observed(n))
+        }
+    })
 }
 
 struct CellVariable {
@@ -483,7 +495,7 @@ fn structure_from(
     let class = class.to_string();
     let linear_in_u = bands
         .iter()
-        .all(|en| state_independent(&en.band.coef, state_dependent));
+        .all(|en| state_independent(&en.band.coef, sv, state_dependent));
 
     // depends_on_t: `t` in a state equation of the document (the operator's
     // terms) or in the definition of an observed it keeps.
@@ -642,6 +654,22 @@ impl Structure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermediate_observed_takes_non_ascii_names() {
+        for (name, observed) in [
+            ("M._du_flux_1", "M.flux"),
+            ("_dp_flux_12_", "flux"),
+            ("M._df_η_ω_3", "M.η_ω"),
+            ("M.η_ω", "M.η_ω"),
+            ("aηωx", "aηωx"),
+            ("M._du_η", "M._du_η"),
+            ("M._du_", "M._du_"),
+            ("M._du__1", "M._du__1"),
+        ] {
+            assert_eq!(intermediate_observed(name), observed, "{name}");
+        }
+    }
 
     #[test]
     fn block_from_serialize_plan() {
