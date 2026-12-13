@@ -1,0 +1,9 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "No operator: the auto schedule resolves to the empty sequence, and the state document carries the states, their initial values and the parameters.",
+  "model": "model.esm",
+  "schedule": "auto",
+  "step": {
+    "dt": 0.25
+  }
+}

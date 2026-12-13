@@ -97,7 +97,7 @@ $\Delta$ is the value `bind_dt` gives the map (spec/run-config.md §4.4).
 
 ## 8. Operators supplied by a plan (M2)
 
-A runtime that executes a plan (spec/plan.md) builds each operator the schedule names from the plan's entry `operators.<name>` and the operator's two derived documents. The result implements §1–§4 exactly as a hand-written operator does.
+A runtime that executes a plan (spec/plan.md) builds each operator the schedule names from the plan's entry `operators.<name>` and the operator's two derived documents. The result implements §1–§4 exactly as a hand-written operator does. A plan in which no operator has a right-hand-side or residual document (that of a model with no operator, spec/run-config.md §4.1, D226) has the state document (spec/plan.md §6.11) instead, built as a right-hand-side document is, which stands for the first operator's right-hand-side document wherever this section reads that (the canonical layout, the initial state, the parameters, §8.2, §8.4.5).
 
 ### 8.1 Building the kernels
 
