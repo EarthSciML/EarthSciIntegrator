@@ -71,7 +71,9 @@ fn bare_definitions(info: &ModelInfo, o: &str) -> Vec<Value> {
 
 /// The observeds the operators of the leaves under `child` read, directly
 /// or through observed definitions, not followed past an entry of `hold`
-/// (spec/plan.md §5.4.1's walk, the held entries its stops).
+/// for the primary operators (spec/plan.md §5.4.1's walk). A frozen
+/// operator samples its tendency at each step, so follow its definitions
+/// without the trial's held stops.
 fn leaf_reads(
     child: &Node,
     info: &ModelInfo,
@@ -80,29 +82,33 @@ fn leaf_reads(
     hold: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let defs = crate::held::definitions(info);
-    let mut seen = BTreeSet::new();
-    let mut todo: Vec<String> = Vec::new();
+    let append_refs = |todo: &mut Vec<String>, name: &str| {
+        if let Some(op) = ops.get(name).filter(|op| !op.is_algebraic()) {
+            todo.extend(op.terms.iter().flat_map(|&i| terms[i].names.iter().cloned()));
+        }
+    };
+    let mut primary = Vec::new();
+    let mut frozen = Vec::new();
     for d in child.preorder() {
         if let crate::schedule::Kind::Leaf { ops: names, .. } = &d.kind {
             for name in names {
-                let Some(op) = ops.get(name) else { continue };
-                if op.is_algebraic() {
-                    continue;
-                }
-                todo.extend(
-                    op.terms
-                        .iter()
-                        .flat_map(|&i| terms[i].names.iter().cloned()),
-                );
+                append_refs(&mut primary, name);
+            }
+            for (name, _) in crate::schedule::frozen_ops(d) {
+                append_refs(&mut frozen, &name);
             }
         }
     }
-    while let Some(n) = todo.pop() {
-        if !seen.insert(n.clone()) || hold.contains(&n) {
-            continue;
-        }
-        for d in defs.get(&n).into_iter().flatten() {
-            todo.extend(info.names_in(d));
+    let mut seen = BTreeSet::new();
+    // Visit the frozen operators first, following every observed they read.
+    for (mut todo, stops) in [(frozen, None), (primary, Some(hold))] {
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) || stops.is_some_and(|s| s.contains(&n)) {
+                continue;
+            }
+            for d in defs.get(&n).into_iter().flatten() {
+                todo.extend(info.names_in(d));
+            }
         }
     }
     seen

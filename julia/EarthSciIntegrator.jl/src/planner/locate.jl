@@ -63,32 +63,44 @@ end
 """
     _leaf_reads(ctx, n, hold) -> Set{String}
 
-The observeds the operators of the leaves of subcycle `n`'s child read,
-directly or through observed definitions, not followed past an entry of
-`hold` (spec/plan.md §5.4.1's walk, the held entries its stops).
+The observeds the operators of the leaves of subcycle `n`'s child read.
+Follow definitions up to an entry of `hold` for the primary operators
+(spec/plan.md §5.4.1). Follow every definition read by a frozen operator,
+whose tendency is sampled at each step.
 """
 function _leaf_reads(ctx, n::SNode, hold)
     m = ctx.model
-    seen = Set{String}()
-    stack = String[]
+    function append_refs!(stack, name)
+        op = get(ctx.ops, name, nothing)
+        (op === nothing || is_algebraic(op)) && return nothing
+        append!(stack, String[r for t in op.terms for r in t.refs])
+        return nothing
+    end
+    primary = String[]
+    frozen = String[]
     for d in allnodes(n)
         d === n && continue
         is_leaflike(d) || continue
         for name in leaf_ops(d)
-            op = get(ctx.ops, name, nothing)
-            (op === nothing || is_algebraic(op)) && continue
-            append!(stack, String[r for t in op.terms for r in t.refs])
+            append_refs!(primary, name)
+        end
+        for (name, _) in frozen_refs(d)
+            append_refs!(frozen, name)
         end
     end
-    while !isempty(stack)
-        x = pop!(stack)
-        x in seen && continue
-        push!(seen, x)
-        x in hold && continue
-        defs = get(m.observed_rhs, x, nothing)
-        defs === nothing && continue
-        for r in defs
-            append!(stack, referenced_names(m, r))
+    seen = Set{String}()
+    # Visit the frozen operators first, following every observed they read.
+    for (stack, stops) in ((frozen, ()), (primary, hold))
+        while !isempty(stack)
+            x = pop!(stack)
+            x in seen && continue
+            push!(seen, x)
+            x in stops && continue
+            defs = get(m.observed_rhs, x, nothing)
+            defs === nothing && continue
+            for r in defs
+                append!(stack, referenced_names(m, r))
+            end
         end
     end
     return seen

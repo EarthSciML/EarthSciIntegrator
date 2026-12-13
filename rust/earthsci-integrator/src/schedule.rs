@@ -4131,7 +4131,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
     /// and end `rb`). Returns the bracket and the regime at the end of the
     /// `hi` iterate (`rb` when no iterate switched), or, at a jump
-    /// ([`at_jump`], D228), the regime at the end of an iterate `w` past
+    /// ([`at_jump`], D228), the regime at the end of an iterate `tol` past
     /// `hi` when that has switched. A bracket still wider
     /// than the tolerance after 200 iterates ends the run with
     /// `LocationFailure` (spec/methods.md §12).
@@ -4197,10 +4197,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 loc.iterates()
             )));
         }
-        // D228: a switch at a jump of every monitor, where no switching
-        // function crosses zero in the bracket, takes the regime past the
-        // jump by `w = sqrt(tol h)`: there rounding no longer decides
-        // which of the switches at the jump an iterate sees.
+        // Resolve roundoff-scale differences at a jump. Keep the probe
+        // within a location tolerance of the switched endpoint so the next
+        // trial still locates later events on the new trajectory.
         let h = b - a;
         if at_jump(
             mon,
@@ -4210,8 +4209,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             &rhi,
             (tol / h).sqrt(),
         ) {
-            let w = (tol * h).sqrt();
-            let x = loc.hi() + w;
+            let x = loc.hi() + tol;
             let past = if x >= h {
                 rb_far
             } else {

@@ -860,8 +860,9 @@ iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
 and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
 regime at the end of the `hi` iterate (`rb` while none switched), or, at a
 jump ([`at_jump`](@ref), D228), the regime at the end of an iterate
-`w = sqrt(tol h)` past `hi` when that has switched. A bracket still wider than the tolerance after the locator's 200 iterates ends the
-run with `LocationFailure` (spec/methods.md §12).
+`tol` past `hi` when that has switched. A bracket still wider than the
+tolerance after the locator's 200 iterates ends the run with
+`LocationFailure` (spec/methods.md §12).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
     tol = location_tol(a, b)
@@ -905,13 +906,12 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
             "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
-    # D228: a switch at a jump of every monitor, where no switching function
-    # crosses zero in the bracket, takes the regime past the jump by
-    # `w = sqrt(tol h)`: there rounding no longer decides which of the
-    # switches at the jump an iterate sees.
+    # Resolve roundoff-scale differences at a jump. Keep the probe within
+    # a location tolerance of the switched endpoint so the next trial
+    # still locates later events on the new trajectory.
     h = b - a
     if at_jump(mon, ra, rb, rlo, rhi, sqrt(tol / h))
-        x = hi + sqrt(tol * h)
+        x = hi + tol
         past = x >= h ? rb : iterate(x)[2]
         Threads.atomic_add!(LOCATE_STATS[4], 1)
         # Past the jump in the start's regime: no switch beyond the band,

@@ -2,7 +2,7 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "regime_fold",
-  "description": "spec/toy-problems.md \u00a71.21 (D228): two cells; state x, x(0) = 0; the regime code = ifelse(x > xc, 1, 0) and the regime path = ifelse(code > 0.5, 1, 0), whose comparison reads code, so its switching function code - 1/2 jumps from -1/2 to 1/2 where x crosses xc; the regime late = ifelse(x > xc (1 + eps), 1, 0), eps = 1e-12, the same threshold written another way; x' = 1 - 2 path (1 - late) per cell (xc = (1, 1.5)). Taking path and late as one switch, x = t. In the band between the thresholds (path 1, late 0), x' = -1."
+  "description": "spec/toy-problems.md \u00a71.21 (D228): two cells; state x, x(0) = 0; the regime code = ifelse(x > xc, 1, 0) and the regime path = ifelse(code > 0.5, 1, 0), whose comparison reads code, so its switching function code - 1/2 jumps from -1/2 to 1/2 where x crosses xc; the regime late = ifelse(x > xc (1 + eps), 1, 0), eps = 4e-15, within one location tolerance of the first switch; x' = 1 - rate_drop path (1 - late) per cell (xc = (1, 1.5), rate_drop = 2). Taking path and late as one switch, x = t. In the band between the thresholds (path 1, late 0), x' = -1."
  },
  "index_sets": {
   "cell": {
@@ -48,7 +48,7 @@
       "cell"
      ],
      "units": "1",
-     "description": "1 where x > xc (1 + eps): xc's threshold written another way, eps past it"
+     "description": "1 where x > xc (1 + eps)"
     },
     "xc": {
      "type": "parameter",
@@ -62,7 +62,11 @@
     },
     "eps": {
      "type": "parameter",
-     "default": 1e-12
+     "default": 4e-15
+    },
+    "rate_drop": {
+     "type": "parameter",
+     "default": 2.0
     }
    },
    "equations": [
@@ -221,7 +225,7 @@
         {
          "op": "*",
          "args": [
-          2,
+          "rate_drop",
           {
            "op": "index",
            "args": [
