@@ -751,6 +751,9 @@ end
 commit_frozen!(s::OperatorSum) = (foreach(op -> op isa FrozenTendency && commit_frozen!(op), s.ops); nothing)
 has_frozen(s::OperatorSum) = any(op -> op isa FrozenTendency, s.ops)
 
+"""A planned operator's locality class (spec/plan.md §5.2), `""` for any other."""
+_locality_class(o) = o isa LeafOperator ? o.op.class : o isa PlannedOperator ? o.class : ""
+
 function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_pools = ForwardWorkspacePools(); split = false)
     for k in keys(spec)
         k in _LEAF_KEYS || throw(ConfigError("unknown key '$k' on leaf $id"))
@@ -978,7 +981,11 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     scopestate = nothing
     if scope in ("cell", "shard")
         st = structure(OperatorSum(ops))
-        st isa BlockDiagonalStructure ||
+        # Lanes evaluate cells apart, so every operator reads nothing at
+        # another cell (pointwise locality), not only keeps its Jacobian
+        # inside a cell (its coupling, which the storage reads; D224).
+        pointwise = all(o -> _locality_class(o) in ("", "pointwise"), ops)
+        st isa BlockDiagonalStructure && pointwise ||
             throw(ConfigError("leaf $id: dt_scope \"$scope\" needs block_diagonal storage, so that its cells can step alone (spec/partitioning.md §2.1)"))
         scopestate = ScopeState(Symbol(scope), st.ncells, st.n, 1, nothing, DEFAULT_LANES)
     end
