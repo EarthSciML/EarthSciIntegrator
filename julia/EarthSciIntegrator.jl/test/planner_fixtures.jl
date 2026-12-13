@@ -26,6 +26,42 @@ function with_observed_shape_variant(f, edit, fixture, case)
     end
 end
 
+@testset "Unicode band coefficient names preserve linearity" begin
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "end" => 1),
+        "operators" => Dict("runoff" => Dict("select" => Dict("components" => "Runoff"))),
+        "schedule" => Dict("leaf" => "runoff", "alg" => "auto"), "step" => Dict("dt" => 0.1),
+    )
+    # The first coefficient used to split a UTF-8 character. The last
+    # two use a declared variable whose name looks like an intermediate.
+    for (state, coefficient, linear) in (("h", "ηℓ_ω_s", true), ("_du_η_1", "_du_η_1", false), ("η", "_du_η_1", true))
+        variables = Dict(state => Dict("type" => "unknown", "default" => 1.0))
+        if state != coefficient
+            variables[coefficient] = Dict("type" => "parameter", "default" => 0.5)
+        end
+        model = Dict(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "non-ascii"),
+            "models" => Dict(
+                "Runoff" => Dict(
+                    "variables" => variables,
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => [state], "wrt" => "t"),
+                            "rhs" => Dict("op" => "*", "args" => [Dict("op" => "-", "args" => [coefficient]), state]),
+                        ),
+                    ],
+                ),
+            ),
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "runoff.run.json")
+            write(path, JSON.json(config))
+            @test EarthSciIntegrator.plan(path).ctx.ops["runoff"].structure["linear_in_u"] == linear
+        end
+    end
+end
+
 @testset "frozen-only bands retain nested contraction sites" begin
     # The table's bracket condition reads a[j], but its derivative is zero.
     # A frozen-only operator reports the structural site alongside the
@@ -1257,15 +1293,15 @@ const PLAN_FILES = String[]
         @test probe !== nothing
         # Band for band, in order, every field `serialize_band` writes (but
         # `coef`) equals each term's bands from its own document.
-        @test probe == [EarthSciIntegrator.term_band_dicts(b, ctx, t) for t in terms]
+        individual_dicts = [EarthSciIntegrator.term_band_dicts(b, ctx, t) for t in terms]
+        @test probe == individual_dicts
         # all_term_bands gives the same, every field of every BandEntry.
         fields(x) = ntuple(i -> getfield(x, i), fieldcount(typeof(x)))
-        @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms)] ==
-            [map(fields, EarthSciIntegrator.term_bands(b, ctx, t)) for t in terms]
+        individual_fields = [map(fields, EarthSciIntegrator.term_bands(b, ctx, t)) for t in terms]
+        @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms)] == individual_fields
         # A BandEntry read from EarthSciASTDiff's entry equals one read from
         # `serialize_band`'s dictionary.
-        @test [map(fields, EarthSciIntegrator.term_bands(b, ctx, t)) for t in terms] ==
-            [map(d -> fields(EarthSciIntegrator.BandEntry(d)), EarthSciIntegrator.term_band_dicts(b, ctx, t)) for t in terms]
+        @test individual_fields == [map(d -> fields(EarthSciIntegrator.BandEntry(d)), x) for x in individual_dicts]
         # So do smaller batches (§5.2.2): with a lower bound, each batch is a
         # consecutive run within the bound in all, or a single term, and it
         # ends only where the next term would take it over the bound.
@@ -1276,8 +1312,7 @@ const PLAN_FILES = String[]
             @test reduce(vcat, collect.(batches); init = Int[]) == collect(eachindex(terms))
             @test all(r -> length(r) == 1 || sum(sizes[r]) <= large, batches)
             @test all(i -> sum(sizes[batches[i]]) + sizes[first(batches[i + 1])] > large, 1:(length(batches) - 1))
-            @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms; large)] ==
-                [map(fields, EarthSciIntegrator.term_bands(b, ctx, t)) for t in terms]
+            @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms; large)] == individual_fields
         end
         # The probe states are declared with their equation state's index sets.
         doc = EarthSciIntegrator.probe_document(m, terms)

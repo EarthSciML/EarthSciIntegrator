@@ -38,7 +38,8 @@ fn main() {
         for (n, e) in &info.observed_defs {
             if n.starts_with(prefix) {
                 let s = e.to_string();
-                println!("{n} = {}", if s.len() > 400 { &s[..400] } else { &s });
+                let cut = s.char_indices().nth(400).map_or(s.len(), |(i, _)| i);
+                println!("{n} = {}", &s[..cut]);
             }
         }
         return;

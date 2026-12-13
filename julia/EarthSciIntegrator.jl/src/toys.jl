@@ -396,8 +396,7 @@ function ft_vjp_p!(op::Photochemistry, out, u, p, t, ν)
     return out
 end
 
-function photostationary_cells()
-    ncells = 16
+function photostationary_cells(ncells::Int = 16)
     op = Photochemistry(ncells)
     u0 = vcat(fill(10.0, ncells), fill(5.0, ncells), fill(40.0, ncells))
     inv = u -> vcat([u[c] + u[ncells + c] for c in 1:ncells], [u[c] + u[2ncells + c] for c in 1:ncells])

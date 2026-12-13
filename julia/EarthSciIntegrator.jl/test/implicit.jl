@@ -32,13 +32,13 @@ EarthSciIntegrator.vjp_p!(::NoJacDecay, out, u, p, t, w) = out
                     adjoint = xgrad("y", "saveat"), saveat = [1.0, 2.0], checks = XGRAD
                 )
             )
-            # Block-diagonal and time-dependent, batched block LU.
+            # Four phase-shifted blocks with batched block LU.
             run_xcase(
                 xcase(
                     "x.photostationary.$alg.fixed", "toy:photostationary_cells",
                     merge(Dict("leaf" => "photochemistry"), implicit(alg; dt = 20.0, linsolve = "block_lu")), Dict("dt" => 600),
                     [0, 1200.0]; adjoint = xgrad("O3", "final", "mean"), checks = XGRAD
-                )
+                ); prob = EarthSciIntegrator.photostationary_cells(4)
             )
             # Adaptive with interior stops; every adaptive method's estimate, including
             # BackwardEuler's divided difference. The adjoint differentiates the exact

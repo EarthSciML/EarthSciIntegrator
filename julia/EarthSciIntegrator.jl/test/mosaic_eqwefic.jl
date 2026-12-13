@@ -5,10 +5,10 @@
 # Kelvin.aw against ah2o_a); MESA, the converged_* tests of
 # mosaic_mesa_salt_rates.esm (Mesa.e_salt against elec_s[.., .., 1:15]).
 #
-# Kelvin is marked broken in Julia: EarthSciAST 0.17's Julia binding refuses
-# an elementwise observed in a field ic over size-1 index sets (written up in
-# the M4b notes, issue earthsci-ast-ic-elementwise-observed). The Rust test
-# runs all 17 cases.
+# Kelvin was marked broken in Julia while EarthSciAST 0.17's Julia binding
+# refused an elementwise observed in a field ic over size-1 index sets (the
+# M4b notes, issue earthsci-ast-ic-elementwise-observed). With EarthSciAST
+# 0.20 the Kelvin cases solve, so they are plain tests, as in Rust.
 
 using EarthSciIntegrator
 using Test
@@ -51,12 +51,10 @@ if haskey(ENV, "EQWEFIC_DIR")
                 k == "ah2o_a" || (doc["models"]["MosaicAerosolPhaseState"]["variables"][k]["default"] = v)
             end
             dir = mq_case("kelvin", t["id"], rel, doc)
-            z = try
-                mq_solve(joinpath(dir, "couplings", "mosaic_kelvin_equilibrium.run.json"), "Kelvin.aw")
-            catch
-                nothing
-            end
-            @test_broken z !== nothing && maximum(abs.(z .- flatnum(ov["ah2o_a"]))) <= 1.0e-10
+            z = mq_solve(joinpath(dir, "couplings", "mosaic_kelvin_equilibrium.run.json"), "Kelvin.aw")
+            want = flatnum(ov["ah2o_a"])
+            @test length(z) == length(want)
+            @test maximum(abs.(z .- want)) <= 1.0e-10
         end
         rates = JSON.parsefile(joinpath(MQ_SRC, "couplings", "mosaic_mesa_salt_rates.esm"))
         rel = "couplings/mosaic_mesa_equilibrium.esm"

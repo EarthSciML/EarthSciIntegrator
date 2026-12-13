@@ -34,9 +34,9 @@ end
 maxabs(x) = maximum(abs, x; init = 0.0)
 relerr(a, b) = maxabs(a .- b) / max(maxabs(b), floatmin())
 
-function build_case(case; modify = identity)
+function build_case(case; modify = identity, kwargs...)
     cfg = modify(deepcopy(case["run_config"]))
-    return build_run(cfg; tspan = case["tspan"], saveat = get(case, "saveat", nothing))
+    return build_run(cfg; tspan = case["tspan"], saveat = get(case, "saveat", nothing), kwargs...)
 end
 
 function load_reference(id)
@@ -162,7 +162,7 @@ end
 
 # `pmask` zeroes the parameter directions it is false for: the tangent of a
 # planned problem's gridded field is not carried by its dual numbers (M4).
-function check_dot_product(case, run, chk; pmask = trues(length(run.p)))
+function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(length(run.p)))
     id = case["id"]
     rng = Random.MersenneTwister(hash(id))
     worst_step, worst_macro, nsteps = 0.0, 0.0, 0
@@ -228,7 +228,7 @@ function check_dot_product(case, run, chk; pmask = trues(length(run.p)))
     δu, δp = direction(rng, run.u0), direction(rng, run.p) .* pmask
     δp[run.bound_params] .= 0
     _, outs, qd = replay(run, dual(run.u0, δu), dual(run.p, δp))
-    _, ū0, p̄ = gradient(run)
+    _, ū0, p̄ = grad
     # The left side's terms: the tangent of each point term's DOFs times its weight.
     F = run.functional
     if F.over === :time
@@ -247,10 +247,10 @@ function check_dot_product(case, run, chk; pmask = trues(length(run.p)))
     )
 end
 
-function check_fd_gradient(case, run, chk)
+function check_fd_gradient(case, run, chk, grad = gradient(run))
     id = case["id"]
     rng = Random.MersenneTwister(hash(id) + 1)
-    _, ū0, p̄ = gradient(run)
+    _, ū0, p̄ = grad
     # A state component that starts at zero is perturbed on the scale of its
     # largest magnitude over the run's checkpoints and outputs, not 1 (as the
     # Rust harness does): robertson's y₂ peaks near 4e-5, and a unit
@@ -286,7 +286,7 @@ end
 
 const REVERSEDIFF_BROKEN = Set(["Kvaerno4"])
 
-function check_reverse_diff(case, run, chk)
+function check_reverse_diff(case, run, chk, grad = gradient(run))
     id = case["id"]
     alg = ode_alg(run.root.tab.name)
     F = run.functional
@@ -336,7 +336,7 @@ function check_reverse_diff(case, run, chk)
         gu, gp = Zygote.gradient(loss, copy(prob.u0), copy(run.p))
         gu = gu[1:N]
     end
-    _, ū0, p̄ = gradient(run)
+    _, ū0, p̄ = grad
     eu = run.wrt_u0 ? relerr(ū0, gu) : 0.0
     ep = isempty(run.wrt_p) ? 0.0 : relerr(p̄[run.wrt_p], gp[run.wrt_p])
     err = max(eu, ep)
@@ -438,7 +438,12 @@ function run_case(case)
             name = chk["check"]
             name == "cross_language" && continue  # compared in CI, see the header
             @testset "$name" begin
-                CHECKS[name](case, run, chk)
+                check = CHECKS[name]
+                if name in ("dot_product", "fd_gradient", "reverse_diff")
+                    check(case, run, chk, grad)
+                else
+                    check(case, run, chk)
+                end
             end
         end
     end

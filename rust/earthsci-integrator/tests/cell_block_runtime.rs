@@ -255,6 +255,73 @@ fn sparse_leaf_with_cell_scoped_steps() {
     assert_close(&run, &reference);
 }
 
+/// D224: `vert`'s one term, `-c * divz(M = Mz)`, is column by its argument
+/// band (the reference reads `Mz` at the faces above and below each level)
+/// and pointwise by its state bands. Its coupling is pointwise, so the plan
+/// gives it `structure.block` while its locality stays column, and
+/// `block_lu` factors it per cell, to roundoff of `dense_lu`.
+#[test]
+fn parameter_stencil_keeps_a_block() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/parameter_stencil_block");
+    let model = read_json(&fx.join("model.esm"));
+    let config = read_json(&fx.join("block.run.json"));
+    let input = write_inputs("parameter-stencil-plan", &model, &config);
+    let planned = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    let vert = &planned.structures["vert"];
+    assert_eq!(vert.class, "block_diagonal");
+    assert!(
+        vert.block.is_some(),
+        "a column operator with pointwise coupling has a block"
+    );
+    assert!(vert.column.is_some(), "its locality is still column");
+
+    let out = input.with_file_name("plan");
+    planned.write(&out).unwrap();
+    let lp = load_plan::<f64>(&out).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    assert!(matches!(
+        spec.schedule.leaves[0].structure,
+        earthsci_integrator::operator::Structure::BlockDiagonal { ncells: 60, n: 1 }
+    ));
+
+    let (run, _, chosen) = run_config("parameter-stencil-block", &model, &config);
+    assert!(
+        chosen == json!("block_lu") || chosen.get("block_lu").is_some(),
+        "{chosen}"
+    );
+    let dense = read_json(&fx.join("dense.run.json"));
+    let (reference, _, _) = run_config("parameter-stencil-dense", &model, &dense);
+    assert_close(&run, &reference);
+}
+
+#[test]
+fn grouped_parameter_stencil_keeps_a_block() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/runtime/parameter_stencil_block");
+    let model = read_json(&fx.join("model.esm"));
+    let mut config = read_json(&fx.join("block.run.json"));
+    config["time"]["end"] = json!(300);
+
+    // Each group's vert leaf holds one level, a proper subset of Col.c.
+    let mut leaf = config["schedule"]["sequence"][0].take();
+    leaf["dt"] = json!("step");
+    leaf["control"]["dt_scope"] = json!("global");
+    leaf["linsolve"] = json!("dense_lu");
+    config["schedule"]["sequence"][0] = json!({
+        "subcycle": leaf,
+        "group": ["lev"],
+        "tolerance": {"reltol": 1e-3}
+    });
+    let (reference, _, _) = run_config("parameter-stencil-grouped-dense", &model, &config);
+    for solver in ["block_lu", "sparse_block_lu"] {
+        config["schedule"]["sequence"][0]["subcycle"]["linsolve"] = json!(solver);
+        let (run, _, _) =
+            run_config(&format!("parameter-stencil-grouped-{solver}"), &model, &config);
+        assert_close(&run, &reference);
+    }
+}
+
 fn assert_close(run: &ForwardRun<f64>, reference: &ForwardRun<f64>) {
     let solution = run.final_state();
     assert_eq!(solution.len(), reference.final_state().len());
