@@ -86,6 +86,7 @@ const CASES: &[(&str, &str)] = &[
     ("box_state_scale", "state_scale"),
     ("box_state_scale", "late_scale"),
     ("box_state_bound", "state_bound"),
+    ("box_held_step", "held_step"),
     ("block_steps", "newton_global"),
     ("block_steps", "newton_block"),
     ("block_steps", "ptc_block"),

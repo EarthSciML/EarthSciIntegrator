@@ -560,16 +560,34 @@ end
 _norm2(v) = sqrt(sum(abs2, v))
 
 """
-    _krylov_step(A, held, b, B, m, η) -> s or nothing
+Substitute the exact held steps into the free rows before Krylov iteration.
+Keeping the identity rows while removing their columns from the free rows
+decouples the held components in both the system and its preconditioner.
+"""
+function _held_krylov_rhs!(A, held, b)
+    any(held) || return b
+    rhs = copy(b)
+    removed = [(r, c) for (r, c) in keys(A) if held[r] || held[c]]
+    for (r, c) in sort!(removed)
+        v = pop!(A, (r, c))
+        # D = -A on a free row, so b - D * s_held adds this entry.
+        held[r] || (rhs[r] += v * b[c])
+    end
+    rhs[held] .= 0.0
+    return rhs
+end
+
+"""
+    _krylov_step(A, held, b, B, m, tolerance) -> s or nothing
 
 The inexact Newton–Krylov step of spec/methods.md §15.3 (D126): GMRES on
 `D P⁻¹ y = b`, `s = P⁻¹ y`, with `D = −A` and the rows `held` the identity's;
 right-preconditioned, unrestarted, at most N iterations, zero initial guess,
-modified Gram–Schmidt with Givens rotations, stopping at `‖D s − b‖₂ ≤ η ‖b‖₂`.
+modified Gram–Schmidt with Givens rotations, stopping at `‖D s − b‖₂ ≤ tolerance`.
 `P` is the per-cell block LU with a block linsolve, else the diagonal of `D`.
 `nothing` when `P` is singular.
 """
-function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, η)
+function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, tolerance)
     n = length(b)
     Dv(v) = begin
         out = zeros(n)
@@ -603,7 +621,7 @@ function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, 
         v -> v ./ d
     end
     β = _norm2(b)
-    β == 0 && return zeros(n)
+    (β == 0 || β <= tolerance) && return zeros(n)
     V = Vector{Float64}[b ./ β]
     Z = Vector{Float64}[]
     H = zeros(n + 1, n)
@@ -633,7 +651,7 @@ function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, 
         g[j + 1] = -sn[j] * g[j]
         g[j] = cs[j] * g[j]
         k = j
-        (abs(g[j + 1]) <= η * β || hnext == 0) && break
+        (abs(g[j + 1]) <= tolerance || hnext == 0) && break
         push!(V, w ./ hnext)
     end
     y = zeros(k)
@@ -730,14 +748,14 @@ function _ilu0_solve(cols, vals, v)
 end
 
 """
-    _gmres(A, σ, held, b, o, η) -> s or nothing
+    _gmres(A, σ, held, b, o, η, original_rhs = b) -> s or nothing
 
 `M s = b`, `M = σI − A` with the rows `held` the identity's, by restarted
 right-preconditioned GMRES (spec/methods.md §15.3, D136): options `o`
-(precond, restart, maxiter), tolerance `η ‖b‖₂`. `nothing` when the ILU(0)
+(precond, restart, maxiter), tolerance `η ‖original_rhs‖₂`. `nothing` when the ILU(0)
 preconditioner meets a zero pivot.
 """
-function _gmres(A::AbstractDict, σ, held, b, o, η)
+function _gmres(A::AbstractDict, σ, held, b, o, η, original_rhs = b)
     n = length(b)
     cols, vals = _csr(A, σ, held, n)
     # Every sum left to right, in a fixed order (both runtimes alike).
@@ -769,14 +787,14 @@ function _gmres(A::AbstractDict, σ, held, b, o, η)
     end
     m = o.restart > 0 ? o.restart : n
     maxit = o.maxiter > 0 ? o.maxiter : n
-    nb = nrm(b)
+    tolerance = η * nrm(original_rhs)
     s = zeros(n)
-    nb == 0 && return s
+    all(iszero, b) && return s
     its = 0
     while its < maxit
         r = its == 0 ? copy(b) : b .- Mv(s)
         β = nrm(r)
-        β <= η * nb && break
+        β <= tolerance && break
         V = Vector{Float64}[r ./ β]
         Z = Vector{Float64}[]
         H = zeros(m + 1, m)
@@ -808,7 +826,7 @@ function _gmres(A::AbstractDict, σ, held, b, o, η)
             g[j] = cs[j] * g[j]
             k = j
             its += 1
-            if abs(g[j + 1]) <= η * nb || hnext == 0
+            if abs(g[j + 1]) <= tolerance || hnext == 0
                 done = true
                 break
             end
@@ -975,6 +993,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A step that is not finite (a NaN or infinite Jacobian entry)
             # fails the attempt (§15.7).
             all(isfinite, s) || return z, false, k
+            # A held component takes s_i = 0 exactly (D225): the pivoted,
+            # row-scaled LU leaves a roundoff step on its identity row.
+            s[held] .= 0.0
             znew = _proj(z .+ ω .* s, l, h)
             gnew = G(znew)
             rnew = _R(znew, gnew, l, h)
@@ -992,17 +1013,29 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # The generalized Jacobian of R (§15.3): an identity row where
             # `mid` takes a bound, else -G_z's row.
             held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
-            s = if m.inexact
+            b = -rk
+            η = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                 nr = _norm2(rk)
                 η = _forcing(nr, nr_prev, η_prev)
                 nr_prev, η_prev = nr, η
-                m.gmres === nothing ? _krylov_step(A, held, -rk, B, m, η) : _gmres(A, 0.0, held, -rk, m.gmres, η)
+                η
             else
-                m.gmres === nothing ? _linsolve(A, 0.0, held, -rk, B, m.pivot) : _gmres(A, 0.0, held, -rk, m.gmres, m.gmres.rtol)
+                m.gmres === nothing ? nothing : m.gmres.rtol
+            end
+            s = if η === nothing
+                _linsolve(A, 0.0, held, b, B, m.pivot)
+            else
+                rhs = _held_krylov_rhs!(A, held, b)
+                all(isfinite, rhs) || return z, false, k
+                m.gmres === nothing ?
+                    _krylov_step(A, held, rhs, B, m, η * _norm2(b)) :
+                    _gmres(A, 0.0, held, rhs, m.gmres, η, b)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
+            # A held row is the identity's: s_i = -R_i exactly (D225).
+            s[held] .= b[held]
             s .*= ω
             # Each group's step length (D172): the first of 1, 1/2, …, 2^-10
             # that decreases its own merit, else 2^-10.

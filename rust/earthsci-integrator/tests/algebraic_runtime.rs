@@ -289,6 +289,63 @@ fn box_state_bound() {
     assert_eq!(active["Box.z"].lower, vec![1]);
 }
 
+/// A component held at its bound by an outward rate takes a zero pseudo-time
+/// step exactly (D225), here beside an upper bound that reads a state (D171).
+/// z[1] is held at 0 at every step and the LU pivots on row 2; at the seventh
+/// step the solved s_1 is 4.6e-18. Kept, it moved z[1] off its bound and the
+/// next step, with z[1] free, threw the iterate to (10, 0), where the attempt
+/// stalled. With s_1 = 0, z[2] reaches its cap zmax[2] (1 + x) = 0.18 at step 8.
+#[test]
+fn box_held_step() {
+    let (run, lp) = run_case("box_held_step", "held_step");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert_eq!(at_end(&run, &lp, "Box.z"), vec![0.0, 0.18]);
+    let TapeRecord::Solve {
+        active, iterations, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 8);
+    assert_eq!(active["Box.z"].lower, vec![0]);
+    assert_eq!(active["Box.z"].upper, vec![1]);
+}
+
+/// A nonzero held step must enter the free right-hand side before GMRES.
+/// Otherwise replacing the approximate held step changes the free row's
+/// residual from below the tolerance to about 9e-5.
+#[test]
+fn held_step_newton_krylov() {
+    for (case, newton, linsolve) in [
+        (
+            "held_newton_inexact",
+            json!({"inexact": true}),
+            json!({"dense_lu": {}}),
+        ),
+        (
+            "held_newton_gmres",
+            json!({}),
+            json!({"gmres": {"precond": "none", "rtol": 0.1}}),
+        ),
+    ] {
+        let (run, lp) = run_variant("box_held_step", "held_step", case, |model, rc| {
+            let vars = &mut model["models"]["Box"]["variables"];
+            vars["z"]["lb"] = json!(-1.0);
+            vars["zmax"]["default"] = json!([1e-6, 1.0]);
+            vars["a"]["default"] = json!([[1.0, 0.0], [100.0, 1.0]]);
+            vars["b"]["default"] = json!([2e-6, 1e-5]);
+            rc["schedule"]["sequence"][1]["method"] = json!({
+                "newton": newton, "linsolve": linsolve, "linesearch": "none",
+                "converged": {"residual": 9.5e-7}, "maxiter": 1
+            });
+        })
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let z = at_end(&run, &lp, "Box.z");
+        assert_eq!(z[0], 1e-6, "{case}");
+        assert!((z[1] + 9e-5).abs() < 1e-16, "{case}: {z:?}");
+    }
+}
+
 /// Per-block step control (D172): the arctangent cell's backtracking does not
 /// shorten the exponential cell's Newton steps, so the solve takes fewer
 /// iterations; pseudo-time steps per block likewise. Same roots.
