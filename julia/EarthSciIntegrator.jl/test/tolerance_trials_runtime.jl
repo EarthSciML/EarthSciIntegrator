@@ -484,14 +484,35 @@ _tj_config(max, reltol) = Dict(
     end
 end
 
+# D223: with Forward Euler, which decays faster than the solution, the
+# single substep of the check before the switch reaches the switch ahead of
+# the two halves the location followed, and the map after the leaf takes the
+# new regime there: its difference from the halves is the jump of `z`, not
+# an error of the smooth piece. Each cell's switch is still located once.
+@testset "a check whose single substep passes the switch" begin
+    k, xc, T = [1.0e-3, 1.3e-3], 0.99, 20.0
+    ts = log(1 / xc) ./ k
+    exact = xc .* exp.(-k .* (T .- ts) ./ 2)
+    for max in (0.5, 0.37, 0.23)
+        rc = _tj_config(max, 1.0e-4)
+        rc["schedule"]["sequence"][1]["subcycle"]["sequence"][1] =
+            Dict("leaf" => "dyn", "alg" => "ForwardEuler", "dt" => "step")
+        l0 = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(rc, _tj_model())
+        @test TT.locate_stats()[1] - l0 == 2
+        @test _tt_values(run, pp, "Box.z") == [0.0, 0.0]
+        @test all(abs.(_tt_values(run, pp, "Box.x") .- exact) .<= 1.0e-5)
+    end
+end
+
 @testset "event error is controlled after a cancelling trial" begin
-    model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_event_error.esm"))
+    fixture(name) = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "$name.esm"))
     rc = Dict(
         "esm_integrator" => "0.1.0",
         "model" => "model.esm",
         "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.x", "Box.z"]))),
         "step" => Dict("dt" => 1),
-        "schedule" => Dict(
+        "schedule" => Dict{String, Any}(
             "subcycle" => Dict("leaf" => "dyn", "alg" => "ForwardEuler", "dt" => "step"),
             "tolerance" => Dict(
                 "reltol" => 1.0e-7, "abstol" => 1.0e-7, "error_outputs" => true,
@@ -499,8 +520,35 @@ end
             ),
         ),
     )
-    run, pp, _ = _tt_run(rc, model)
+    run, pp, _ = _tt_run(rc, fixture("regime_event_error"))
     # Both first-trial estimates are zero, and an unchecked event trial
     # would leave z at 3/256 instead of 1/64.
     @test abs(only(_tt_values(run, pp, "Box.z")) - 1 / 64) < 5.0e-4
+
+    # The coarse endpoint has crossed, but the error is smooth quadrature.
+    run, pp, _ = _tt_run(rc, fixture("regime_event_smooth_error"))
+    exact = 0.015594615780424856
+    @test abs(only(_tt_values(run, pp, "Box.z")) - exact) < 5.0e-4
+
+    # An insoluble leading solve on the coarse endpoint is harmless both
+    # when a probe passes and when it is rejected and retried.
+    rc["operators"]["dyn"] = Dict("select" => Dict("terms" => ["Box"]))
+    rc["operators"]["alg"] = Dict("select" => Dict("terms" => ["Box.residual[1]"]))
+    schedule = rc["schedule"]
+    schedule["subcycle"] = Dict(
+        "sequence" => [
+            Dict(
+                "id" => "q_solve", "solve" => "alg", "unknowns" => ["Box.q"],
+                "method" => Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 8)
+            ),
+            schedule["subcycle"],
+        ]
+    )
+    schedule["after"] = "q_solve"
+    schedule["limits"] = [Dict("max" => 1)]
+    run, pp, _ = _tt_run(rc, fixture("regime_event_probe_solve"))
+    @test abs(only(_tt_values(run, pp, "Box.z")) - exact) < 5.0e-4
+    schedule["tolerance"]["abstol"] = 0.1
+    run, pp, _ = _tt_run(rc, fixture("regime_event_probe_solve"))
+    @test abs(only(_tt_values(run, pp, "Box.z")) - 0.011895671726826151) < 1.0e-8
 end
