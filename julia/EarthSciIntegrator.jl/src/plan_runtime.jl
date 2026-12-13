@@ -116,11 +116,29 @@ struct PlanDocument{P, W}
     # observed, the slots of its state, and the held inputs whose values
     # [`evaluate`](@ref) writes there; `nothing` otherwise.
     held::Any
+    # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
+    # native compiled function, generic over the element type), its
+    # parameter names in its `p` order, and each one's index in the model's
+    # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
+    # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
+    # program does not take.
+    f!::Any
+    prob::Any
+    # Source of this build, retained for a dual evaluator with live buffers.
+    flat::EarthSciAST.FlattenedSystem
+    fpnames::Vector{Symbol}
+    fpidx::Vector{Int}
+    # For a document that reads data: its problem built again with a live
+    # buffer per forcing slot (`param_arrays`), on the first dual evaluation.
+    dataprob::Base.RefValue{Any}
 end
 
-"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx` `array_inputs` or `held`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held)
+"""`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm`, `pidx`, `array_inputs`, `held` or `fpidx`."""
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
+    PlanDocument(
+    String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
+    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob
+)
 
 struct SplitSamples
     lagged::Vector{Int}
@@ -254,8 +272,10 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     length(prob.var_map) == nslots ||
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)), threads)
+    fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, [w], ReentrantLock(), nothing
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, [w], ReentrantLock(), nothing,
+        prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing)
     )
 end
 
@@ -272,7 +292,12 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path)) has parameter $(s.name), which the model does not declare"))
             for s in EarthSciAST.parameters(d.prog)
     ]
-    return _with(d; perm, pidx, array_inputs = ArrayInputs(d.prog, pnames))
+    fpidx = Int[
+        haskey(pindex, String(s)) ? pindex[String(s)] :
+            throw(ConfigError("operator '$opname': $(basename(d.path))'s problem has parameter $s, which the model does not declare"))
+            for s in d.fpnames
+    ]
+    return _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames))
 end
 
 function _acquire(d::PlanDocument{P, W}) where {P, W}
@@ -304,6 +329,22 @@ call `f(du)` on the program's output in its own slot order and return what
 `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
+    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+        # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
+        (isempty(shifts) && d.held === nothing) || throw(
+            UnsupportedError("$(basename(d.path)): dual numbers through switching shifts or held inputs are not implemented")
+        )
+        if !isempty(d.array_inputs.slots)
+            for (_, r) in d.array_inputs.slots, k in r
+                pk = p[k]
+                if pk isa ForwardDiff.Dual && !all(iszero, ForwardDiff.partials(pk))
+                    throw(UnsupportedError("$(basename(d.path)): dual tangents in gridded fields are not implemented"))
+                end
+            end
+            fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
+        end
+        return evaluate_generic(f, d, u, p, t, fs)
+    end
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
     # cells (spec/methods.md §18.5), when the document has a cell program.
@@ -341,6 +382,126 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     finally
         _release(d, w)
     end
+end
+
+"""
+    ParamProduct
+
+A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
+`n` DOFs: `src[j]` is the DOF of source-layout DOF `j` (the model's layout
+for a residual document, the frozen layout for a frozen residual document),
+`lam[j]` the DOF of its cotangent input (0 for a state with none), and `out`
+the `(parameter index, output DOF)` of each scalar parameter of the run.
+"""
+struct ParamProduct
+    doc::Any
+    n::Int
+    src::Vector{Int}
+    lam::Vector{Int}
+    out::Vector{Tuple{Int, Int}}
+end
+
+"""
+    evaluate_generic(f, d, u, p, t, fs)
+
+[`evaluate`](@ref) with states or parameters of another element type (dual
+numbers, for forward sensitivities; spec/adjoint.md §2.3, D36), through the
+document's problem function, EarthSciAST's native `f!`, which is generic over
+the element type where the program is not. Every slot but the canonical
+states is zero, as in `evaluate`. For a document that reads data, the
+forcing set `fs` is written into the problem's live forcing buffers (which
+its `f!` reads) before the call, under the document's lock: the problem is
+shared, so these calls are serialized.
+"""
+function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
+    fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx)
+    return lock(d.lock) do
+        if d.dataprob[] === nothing
+            arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
+            # Initialization already ran when the plan was built. Replay supplies
+            # the state explicitly, including at a later forcing epoch.
+            flat, ic_u0 = without_ic(d.flat, d.prob)
+            prob = EarthSciAST.esm_problem(flat, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0)
+            Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
+                error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
+            at = Dict(n => i for (i, n) in enumerate(d.fpnames))
+            names = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
+            d.dataprob[] = (prob, names, Int[at[n] for n in names])
+        end
+        prob, names, indices = d.dataprob[]
+        bufs = prob.param_buffers
+        for (s, b) in zip(fs.slots, fs.bufs)
+            haskey(bufs, s.name) || throw(
+                UnsupportedError("$(basename(d.path)): its problem has no live forcing buffer $(s.name) for dual numbers")
+            )
+            copyto!(vec(bufs[s.name]), b)
+        end
+        EarthSciAST.notify_forcing_refresh!(prob)
+        prob.dm.materialize!()
+        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices))
+    end
+end
+
+function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
+    T = promote_type(eltype(u), eltype(p), Float64)
+    U = zeros(T, d.nslots)
+    @inbounds for i in eachindex(d.perm)
+        U[d.perm[i]] = u[i]
+    end
+    P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
+    du = zeros(T, d.nslots)
+    fun!(du, U, P, t)
+    return f(du)
+end
+
+"""
+    HvpProduct
+
+A second-order product document (spec/plan.md §6.6, M4; esm-jacobian-spec
+§9.4) bound to its own layout of `n` DOFs: `src[j]` is the slot DOF of model
+DOF `j`; `mu[i][j]` and `w[i][j]` the DOFs of stage pair `i`'s inputs for
+model DOF `j` (0 for none; on a time pair `w[i]` has the one DOF of `t`'s
+weight); `out` the `(index, output DOF)` of each output: a model DOF for a
+`["…", "states"]` pair, a parameter index for `["…", "parameters"]`.
+"""
+struct HvpProduct
+    doc::Any
+    n::Int
+    src::Vector{Int}
+    mu::Vector{Vector{Int}}
+    w::Vector{Vector{Int}}
+    out::Vector{Tuple{Int, Int}}
+    fs::EpochSetRef
+end
+
+"""
+Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
+model state `x`: `pairs` are `(μᵢ, wᵢ)`, model-sized (a time pair's `wᵢ` a
+number), at most the document's stage count; the remaining stages are zero.
+"""
+function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
+    length(pairs) <= length(H.mu) ||
+        throw(UnsupportedError("a second-order product of $(length(H.mu)) stages called with $(length(pairs)) pairs"))
+    U = zeros(H.n)
+    U[H.src] = x
+    for (i, (m, w)) in enumerate(pairs)
+        for j in eachindex(m)
+            H.mu[i][j] > 0 && (U[H.mu[i][j]] = m[j])
+        end
+        if w isa Number
+            U[only(H.w[i])] = w
+        else
+            for j in eachindex(w)
+                H.w[i][j] > 0 && (U[H.w[i][j]] = w[j])
+            end
+        end
+    end
+    evaluate(H.doc, U, p, t, fs) do du
+        for (k, o) in H.out
+            out[k] += du[H.doc.perm[o]]
+        end
+    end
+    return out
 end
 
 """
@@ -484,6 +645,13 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # a derived document only when a leaf needs `cell_block` storage; else
     # `nothing`.
     cellblock::Union{Nothing, Tuple{Vector{String}, StateShapes}}
+    # The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when the
+    # plan gives one, and its document's set of the epoch it last evaluated in.
+    vjp::Union{Nothing, ParamProduct}
+    vjp_fs::EpochSetRef
+    # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
+    # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
+    hvp::Dict{String, HvpProduct}
 end
 
 # Callers inspecting the public Jacobian document get the same PlanDocument
@@ -719,8 +887,19 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 # and by one the plan gives a time-derivative document.
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    call === :vjp_p ? op.vjp !== nothing :
+    call in (:hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? haskey(op.hvp, String(call)) :
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
     !has_jacobian(op) ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+
+function missing_parameter_column(op::PlannedOperator, wrt_p)
+    op.vjp === nothing && return nothing
+    columns = BitSet(k for (k, _) in op.vjp.out)
+    for i in wrt_p
+        i in columns || return i
+    end
+    return nothing
+end
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -732,6 +911,31 @@ function ft!(op::PlannedOperator, out, u, p, t)
         out
     end
 end
+
+"""
+`vjp_p` (spec/operator-interface.md §8.3, M4): the operator's parameter
+product `<op>.vjp.esm` (spec/plan.md §6.6) evaluated at the model state `u`
+with its cotangent inputs set to `w` (model-sized), its outputs added into
+`out` at the parameters' indices. Parameters the operator does not read add
+nothing.
+"""
+function vjp_p!(op::PlannedOperator, out, u, p, t, w)
+    P = op.vjp
+    P === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no parameter product (spec/plan.md §6.6)"))
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, op.vjp_fs)
+    return product!(P, out, u, p, t, w, fs)
+end
+
+function _hvp!(op::PlannedOperator, kind, out, u, p, t, pairs)
+    H = get(op.hvp, kind, nothing)
+    H === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no $kind product (spec/plan.md §6.6)"))
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, H.doc.prog, t, H.fs)
+    return hvp!(H, out, u, p, t, pairs, fs)
+end
+hess_u!(op::PlannedOperator, out, u, p, t, μ) = _hvp!(op, "hess_u", out, u, p, t, μ)
+hess_p!(op::PlannedOperator, out, u, p, t, μ) = _hvp!(op, "hess_p", out, u, p, t, μ)
+ft_vjp_u!(op::PlannedOperator, out, u, p, t, ν) = _hvp!(op, "ft_vjp_u", out, u, p, t, [(ν, 1.0)])
+ft_vjp_p!(op::PlannedOperator, out, u, p, t, ν) = _hvp!(op, "ft_vjp_p", out, u, p, t, [(ν, 1.0)])
 
 function rhs!(op::PlannedOperator, out, u, p, t)
     d = op.rhs
@@ -752,6 +956,13 @@ end
 the calls at the point it last saw reuse it.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t)
+    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+        # Dual numbers (forward sensitivities): not cached.
+        vals = evaluate(op.jac, u, p, t, op_forcing(op, t, true)) do du
+            [du[s] for (s, _, _) in op.points]
+        end
+        return f(vals)
+    end
     _check_f64(u, p)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
@@ -816,13 +1027,13 @@ the number of the leaf's state variables. `background` is the model state of
 the invocation it is bound to ([`with_background`](@ref)). `pool` holds the
 model-sized buffers of concurrent calls, shared by every invocation's binding.
 """
-struct LeafOperator{O <: PlannedOperator} <: AbstractOperator
+struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperator
     op::O
     leaf::LeafState
     writes::Vector{Int}
     points::Union{Vector{NTuple{3, Int}}, DeferredPoints{3}}
     structure::Structure
-    background::Vector{Float64}
+    background::B
     pool::Vector{Vector{Float64}}
     lock::ReentrantLock
 end
@@ -836,8 +1047,9 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : !has_jacobian(o.op) ? call === :rhs :
+    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? provides(o.op, call) : !has_jacobian(o.op) ? call === :rhs :
     invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op, wrt_p)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -846,14 +1058,20 @@ the leaf's `with_background` copies `u` once for all of its operators). The
 buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
-    eltype(u) === Float64 ||
-        throw(UnsupportedError("operator $(o.op.name): replaying a leaf of planned operators with dual numbers is not implemented"))
     return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
 end
 
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
 function with_full_state(f, o::LeafOperator, x)
-    _check_f64(x, o.background)
+    if !(eltype(x) <: Float64 && eltype(o.background) <: Float64)
+        # Dual numbers (forward sensitivities). A method that works on primal
+        # values (Newton, W) passes a primal `x` during a replay with dual
+        # numbers; the constants are then taken at their primal values too.
+        bg = eltype(o.background) <: ForwardDiff.Dual && !(eltype(x) <: ForwardDiff.Dual) ?
+            map(primal, o.background) : o.background
+        full = similar(bg, promote_type(eltype(bg), eltype(x)))
+        return f(place!(copyto!(full, bg), o.leaf.dofs, x))
+    end
     group = get(task_local_storage(), :esi_group_cells, nothing)
     pool, lk = group === nothing ? (o.pool, o.lock) : (group.programs.state_buffers, group.programs.lock)
     borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
@@ -932,6 +1150,47 @@ function vjp_u!(o::LeafOperator, out, x, p, t, w)
                 out[c] += vals[k] * w[r]
             end
             out
+        end
+    end
+end
+
+"""`vjp_p` of a leaf's operator: the leaf's cotangent `w` is spread to the model state, zero at the states the leaf does not advance."""
+function vjp_p!(o::LeafOperator, out, x, p, t, w)
+    return with_full_state(o, x) do u
+        wm = zeros(length(u))
+        place!(wm, o.leaf.dofs, w)
+        vjp_p!(o.op, out, u, p, t, wm)
+    end
+end
+
+"""A leaf-sized vector `v` spread to the model state, zero at the states the leaf does not advance."""
+function _spread_leaf(o::LeafOperator, v, N)
+    vm = zeros(N)
+    place!(vm, o.leaf.dofs, v)
+    return vm
+end
+_spread_pairs(o::LeafOperator, μ, N) = [(_spread_leaf(o, m, N), w isa Number ? w : _spread_leaf(o, w, N)) for (m, w) in μ]
+
+# The second-order calls of a leaf's operator: the leaf's vectors spread to
+# the model state; a u-shaped output is read at the leaf's DOFs.
+for (call, kind, ushaped, time) in (
+        (:hess_u!, "hess_u", true, false), (:hess_p!, "hess_p", false, false),
+        (:ft_vjp_u!, "ft_vjp_u", true, true), (:ft_vjp_p!, "ft_vjp_p", false, true),
+    )
+    @eval function $call(o::LeafOperator, out, x, p, t, μ)
+        return with_full_state(o, x) do u
+            N = length(u)
+            pairs = $time ? [(_spread_leaf(o, μ, N), 1.0)] : _spread_pairs(o, μ, N)
+            if $ushaped
+                om = zeros(N)
+                _hvp!(o.op, $kind, om, u, p, t, pairs)
+                @inbounds for (i, d) in enumerate(o.leaf.dofs)
+                    out[i] += om[d]
+                end
+                out
+            else
+                _hvp!(o.op, $kind, out, u, p, t, pairs)
+            end
         end
     end
 end
@@ -1189,7 +1448,7 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false) -> PlanProblem
+    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
@@ -1208,12 +1467,15 @@ A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 gives the providers, through EarthSciAST's `providers_from_document` with
 EarthSciIO's cache under `cache_root` (default `dir/data-cache`) and the
 source-name-to-URL-template map `url_overrides`. These three are run-time
-options, in neither the run config nor the plan.
+options, in neither the run config nor the plan. Array inputs are selected by
+`fields` and by the `fields:` patterns in `adjoint.wrt`, using the plan's
+`output.adjoint` when the caller supplies no adjoint.
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
-        threads::Integer = 1, eager_jacobians::Bool = false
+        threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
+        adjoint = nothing
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
@@ -1227,10 +1489,15 @@ function plan_problem(
         v == "f64" || throw(UnsupportedError("precision $role = $v on node $node: plans are executed in f64 only in this stage"))
     end
     schedule = plan["schedule"]
-    inputs = increment_parameters(schedule)
-    arrays = !isempty(inputs)
-    arrays && haskey(plan, "checkpoint_schedule") &&
+    increments = increment_parameters(schedule)
+    !isempty(increments) && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
+    adjoint = plan_adjoint(plan, adjoint)
+    wrt = adjoint === nothing ? String[] : adjoint["wrt"]
+    field_patterns = [_glob(w[8:end]) for w in wrt if startswith(w, "fields:")]
+    # Array parameters read from run-time slots (D218): the increments, and
+    # the gridded fields the run differentiates (M4).
+    arrays = !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
     # document instead (spec/plan.md §6.11, D226).
@@ -1365,11 +1632,28 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
-    array_defaults = EarthSciAST.default_forcing_set(first_rhs.prog)
-    for (i, slot) in enumerate(EarthSciAST.forcing_slots(first_rhs.prog))
-        slot.kind === :array_parameter && slot.name in inputs || continue
-        append!(pnames, (increment_element(slot.name, j) for j in eachindex(array_defaults.bufs[i])))
-        append!(p, array_defaults.bufs[i])
+    if arrays
+        fed = get(plan, "forcing", Dict())
+        for x in fields
+            haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
+        end
+        added = Set{String}()
+        docs_with_arrays = Iterators.flatten(((first_rhs,), (d for n in names for d in alldocs(n)), values(observed)))
+        for d in docs_with_arrays
+            dflt = EarthSciAST.default_forcing_set(d.prog)
+            for (i, slot) in enumerate(EarthSciAST.forcing_slots(d.prog))
+                x = slot.name
+                slot.kind === :array_parameter && !(x in added) || continue
+                is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
+                is_field || (d === first_rhs && x in increments) || continue
+                push!(added, x)
+                append!(pnames, (increment_element(x, j) for j in eachindex(dflt.bufs[i])))
+                append!(p, dflt.bufs[i])
+            end
+        end
+        for x in fields
+            x in added || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+        end
     end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
@@ -1527,8 +1811,16 @@ function plan_problem(
         # adaptive leaf that advances it is refused when it is built.
         unlocated = !isempty(found) && held !== nothing
         sw = isempty(found) || unlocated ? nothing : switching_docs(n, rhsjson, found, (r, j, tdoc))
+        # §6.6 (M4): a right-hand-side operator's parameter product, and its
+        # second-order products.
+        entry = plan["operators"][n]
+        vj = first_kind(n) == "rhs" && haskey(entry, "vjp") ? param_product(n, "vjp", entry, L, pnames, doc) : nothing
+        hv = Dict{String, HvpProduct}(
+            k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
+        )
         op = planned_operator(
-            n, plan["operators"][n], L, r, j, tdoc, sw; docjson = column ? rhsjson : nothing, held, unlocated, shapes
+            n, plan["operators"][n], L, r, j, tdoc, sw; docjson = column ? rhsjson : nothing, held, unlocated, shapes,
+            vjp = vj, hvp = hv
         )
         held === nothing || (held.initial = held_values(held, u0, p, tspan[1]))
         if haskey(plan["operators"][n], "forcing") || (held !== nothing && held.forcing !== nothing)
@@ -1621,9 +1913,18 @@ function plan_problem(
         x => collect((L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))) for x in sort!(collect(keys(L.offset)))
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
+    # The document that supplies the state layout also supplies its named
+    # index sets, including when the schedule has no operators.
+    dims = Dict{String, Vector{Pair{String, Int}}}()
+    for b in EarthSciAST.tile_layout(first_rhs.prog).u
+        isempty(b.sets) && continue
+        extents = get(L.extents, b.name, nothing)
+        extents === nothing && continue
+        length(b.sets) == length(extents) && (dims[b.name] = [s => e for (s, e) in zip(b.sets, extents)])
+    end
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
-        Function[], nothing, false, algebraic, limits, switching
+        Function[], nothing, false, algebraic, limits, switching, dims
     )
     return PlanProblem(prob, plan, L, F)
 end
@@ -1845,19 +2146,78 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
     end
     out = Tuple{Int, Int}[]
     for (pn, v) in io["vjp"]
-        k = findfirst(==(String(pn)), pnames)
-        # An array parameter is a constant of a planned run (M4).
-        k === nothing && continue
         x = var(String(v))
-        push!(out, (k, Lv.offset[x] + 1))
+        append!(out, parameter_outputs(String(pn), pnames, Lv, x))
     end
     return ParamProduct(d, length(Lv.names), src, lam, out)
+end
+
+"""
+The `(parameter index, output DOF)` pairs of parameter `pn`'s output
+variable `x` in a product's layout `Lv`: a scalar's one, and a gridded
+field's one per element (its parameters `pn[k]`, k the column-major element index, M4). An
+array parameter the run does not differentiate is a constant of the run and
+has none.
+"""
+function parameter_outputs(pn, pnames, Lv, x)
+    k = findfirst(==(pn), pnames)
+    k === nothing || return [(k, Lv.offset[x] + 1)]
+    k = findfirst(n -> startswith(n, pn * "["), pnames)
+    k === nothing && return Tuple{Int, Int}[]
+    n = prod(Lv.extents[x]; init = 1)
+    return [(k + e - 1, Lv.offset[x] + e) for e in 1:n]
+end
+
+"""
+The [`HvpProduct`](@ref) of operator `name`'s second-order product document
+`kind` (spec/plan.md §6.6, M4), by the plan entry's input and output names.
+"""
+function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
+    d = doc(name, kind)
+    Lv = canonical_layout(d)
+    d = bind_document(d, Lv, pnames, name)
+    bad(msg) = throw(ConfigError("operator '$name': derived/$name.$kind.esm $msg"))
+    function var(v)
+        xs = [x for x in keys(Lv.offset) if x == v || endswith(x, "." * v)]
+        length(xs) == 1 || bad("declares $(length(xs)) variables named $v")
+        return only(xs)
+    end
+    src = Int[get(() -> bad("does not declare state element $n"), Dict(n => i for (i, n) in enumerate(Lv.names)), n) for n in L.names]
+    function inputs(m)
+        idx = zeros(Int, length(L.names))
+        for (s, v) in m
+            x = var(String(v))
+            if s == "t"
+                return [Lv.offset[x] + 1]
+            end
+            haskey(L.offset, s) || bad("has an input for $s, which is not a state")
+            for e in 1:prod(L.extents[s]; init = 1)
+                idx[L.offset[s] + e] = Lv.offset[x] + e
+            end
+        end
+        return idx
+    end
+    io = entry[kind]
+    mu = [inputs(m) for m in io["mu"]]
+    w = [inputs(m) for m in io["w"]]
+    out = Tuple{Int, Int}[]
+    for (c, v) in io["hvp"]
+        x = var(String(v))
+        if haskey(L.offset, c)
+            for e in 1:prod(L.extents[c]; init = 1)
+                push!(out, (L.offset[c] + e, Lv.offset[x] + e))
+            end
+        else
+            append!(out, parameter_outputs(String(c), pnames, Lv, x))
+        end
+    end
+    return HvpProduct(d, length(Lv.names), src, mu, w, out, EpochSetRef())
 end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, getfield(op, :jac), op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.class, op.column, op.sw, op.held, op.unlocated, op.cellblock
+    op.class, op.column, op.sw, op.held, op.unlocated, op.cellblock, op.vjp, EpochSetRef(), op.hvp
 )
 
 """
@@ -1939,7 +2299,8 @@ end
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
 function planned_operator(
         name, entry, L::DofLayout, r::PlanDocument, j::Union{Nothing, PlanDocument, DeferredBuild{PlanDocument}}, time = nothing, sw = nothing;
-        docjson = nothing, held = nothing, unlocated = false, shapes = nothing
+        docjson = nothing, held = nothing, unlocated = false, shapes = nothing,
+        vjp = nothing, hvp = Dict{String, HvpProduct}()
     )
     st = entry["structure"]
     column = nothing
@@ -1999,7 +2360,7 @@ function planned_operator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
         bandpts, time, tpoints, trows, EpochSetRef(), String(get(entry["locality"], "class", "")), column, sw,
-        held, unlocated, cellblock
+        held, unlocated, cellblock, vjp, EpochSetRef(), hvp
     )
 end
 
@@ -2073,14 +2434,18 @@ function block_structure(L::DofLayout, vars, loc)
     return BlockDiagonalStructure(length(first(held)), length(vars))
 end
 
+plan_adjoint(plan, adjoint) = adjoint === nothing ? get(get(plan, "output", Dict()), "adjoint", nothing) : adjoint
+
 """
-    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false) -> (Run, PlanProblem)
+    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false, adjoint = nothing) -> (Run, PlanProblem)
 
 A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
 step, over the plan's `time`. A caller's `tspan` other than the plan's is
 refused (the plan is stale, spec/plan.md §3). Run it with [`forward!`](@ref).
 Set `eager_jacobians = true` to validate every native Jacobian build during setup.
+The plan's `output.adjoint` supplies the adjoint. For a plan without sinks,
+pass the run config's `adjoint` to run its adjoint.
 `threads` bounds parallelism within a full-domain RHS via [`plan_problem`](@ref)
 and across the units of a leaf with `dt_scope` `cell` or `shard`
 (spec/partitioning.md §4, D99). `whole_state` is for tests only: scoped leaves
@@ -2090,9 +2455,9 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false
+        eager_jacobians::Bool = false, adjoint = nothing
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint)
     prob, plan = pp.prob, pp.plan
     # Restart files (spec/run-config.md §7.3, D198) are written and read by
     # the Rust runtime only, so far.
@@ -2108,7 +2473,7 @@ function build_plan_run(
         "esm_integrator" => plan["esm_integrator"], "schedule" => plan["schedule"], "step" => plan["step"]
     )
     # build_run makes the forcing epochs' starts tstops (§8.4.3).
-    adjoint = get(get(plan, "output", Dict()), "adjoint", nothing)
+    adjoint = plan_adjoint(plan, adjoint)
     adjoint === nothing || (config["adjoint"] = adjoint)
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)

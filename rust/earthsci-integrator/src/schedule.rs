@@ -5505,6 +5505,22 @@ impl<T: Scalar> RunSpec<T> {
                     )));
                 }
             }
+            if wrt_p.iter().any(|&selected| selected) {
+                for leaf in &schedule.leaves {
+                    for op in &leaf.ops {
+                        let missing = op
+                            .as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                            .and_then(|op| op.missing_parameter_column(&wrt_p));
+                        if let Some(k) = missing {
+                            return Err(Error::Config(format!(
+                                "leaf {}: operator {}: parameter {:?} is outside the plan's adjoint parameter axis",
+                                leaf.id, op.name(), problem.param_names[k]
+                            )));
+                        }
+                    }
+                }
+            }
             let f = &adj.functional;
             let (name, mean) = match (&f.sum, &f.mean) {
                 (Some(s), None) => (s, false),

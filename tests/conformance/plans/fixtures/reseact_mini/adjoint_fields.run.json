@@ -1,0 +1,77 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "The emission-scale field (M4, gridded fields): reseact_mini with its NO source scaled by the array parameter Mini.escale[lon, lat]; an adjoint with respect to u0, every scalar parameter and that field (fields:), TRBDF2 chemistry at dt_scope global.",
+  "model": "../../../toys/reseact_mini_fields.esm",
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "transport": {
+      "select": {
+        "locality": [
+          "stencil",
+          "column"
+        ]
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "transport",
+        "alg": "SSPRK43",
+        "control": {
+          "reltol": 0.0001,
+          "abstol": 1e-06,
+          "dt0": 15
+        }
+      },
+      {
+        "id": "chem",
+        "leaf": "chemistry",
+        "alg": "TRBDF2",
+        "jacobian": "symbolic",
+        "control": {
+          "reltol": 0.0001,
+          "abstol": 1e-09,
+          "dt0": 0.5,
+          "dt_scope": "global"
+        },
+        "domain": {
+          "nonnegative": "all",
+          "on_violation": "reject"
+        }
+      }
+    ]
+  },
+  "step": {
+    "dt": 300,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "output": {
+    "saveat": 1800
+  },
+  "adjoint": {
+    "functional": {
+      "mean": "Mini.O3",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "params:*",
+      "fields:Mini.escale"
+    ]
+  }
+}

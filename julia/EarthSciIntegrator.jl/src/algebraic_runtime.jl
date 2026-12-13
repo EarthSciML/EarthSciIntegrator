@@ -1586,32 +1586,15 @@ end
 # ---------------------------------------------------------------------------
 # Adjoints (spec/adjoint.md §4.6, §5.10; D127)
 
-"""
-    ParamProduct
-
-A parameter product document (spec/plan.md §6.6) bound to its own layout of
-`n` DOFs: `src[j]` is the DOF of source-layout DOF `j` (the model's layout
-for a residual document, the frozen layout for a frozen residual document),
-`lam[j]` the DOF of its cotangent input (0 for a state with none), and `out`
-the `(parameter index, output DOF)` of each scalar parameter of the run.
-"""
-struct ParamProduct
-    doc::Any
-    n::Int
-    src::Vector{Int}
-    lam::Vector{Int}
-    out::Vector{Tuple{Int, Int}}
-end
-
-"""Adds `g_pᵀ w` (or the frozen residual's) to `p̄`: product `P` at the source state `x` with cotangent `w` per source DOF."""
-function product!(P::ParamProduct, p̄, x, p, t, w)
+"""Adds `g_pᵀ w` (or the frozen residual's, or a right-hand side's `f_pᵀ w`) to `p̄`: product `P` at the source state `x` with cotangent `w` per source DOF, with the forcing set `fs` for a document that reads data."""
+function product!(P::ParamProduct, p̄, x, p, t, w, fs = nothing)
     isempty(P.out) && return p̄
     U = zeros(P.n)
     U[P.src] = x
     for j in eachindex(w)
         (P.lam[j] > 0 && w[j] != 0) && (U[P.lam[j]] = w[j])
     end
-    evaluate(P.doc, U, p, t) do du
+    evaluate(P.doc, U, p, t, fs) do du
         for (k, o) in P.out
             p̄[k] += du[P.doc.perm[o]]
         end

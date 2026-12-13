@@ -444,6 +444,9 @@ function provides(op::AbstractOperator, call::Symbol)
     return hasmethod(f, Tuple{typeof(op), ntuple(_ -> Any, nargs)...})
 end
 
+"""The first requested parameter a compiled VJP omits, if any."""
+missing_parameter_column(::AbstractOperator, wrt_p) = nothing
+
 """
     rosenbrock_needs_ft(method, op) -> Bool
 

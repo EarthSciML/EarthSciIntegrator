@@ -1193,17 +1193,46 @@ function rosenbrock_time_operators(ctx, schedule)
     return out
 end
 
+"""
+The operators that a Rosenbrock leaf (or `coupled` node) of the resolved
+schedule advances, each with the largest stage count of those methods.
+"""
+function rosenbrock_stages(ctx, schedule)
+    out = Dict{String, Int}()
+    function walk(n)
+        for k in ("leaf", "coupled")
+            haskey(n, k) || continue
+            tab = TABLEAUS[n["alg"]]
+            tab.family === :rosenbrock || continue
+            for o in _as_list(n[k])
+                out[String(o)] = max(get(out, String(o), 0), tab.stages)
+            end
+        end
+        for k in ("sequence", "strang"), c in get(n, k, Any[])
+            walk(c)
+        end
+        for k in ("subcycle", "every")
+            haskey(n, k) && walk(n[k])
+        end
+        return
+    end
+    walk(schedule)
+    return out
+end
+
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
+    rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
-    if schedule !== nothing
-        root = build_snode(schedule, "root", "/schedule", false)
+    root = schedule === nothing ? nothing : build_snode(schedule, "root", "/schedule", false)
+    if root !== nothing
         split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
         union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
     end
+    wrt_params = wrt_parameter_list(ctx, root)
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
@@ -1227,7 +1256,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             push!(docs, ("lagged", d))
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
-        is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
+        product_documents!(b, ctx, op, wrt_params)
+        # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
+        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params)
+        haskey(b.products, o) && append!(docs, first(b.products[o]))
         for (kind, d) in docs
             # SHA's `sha256(::String)` re-hashes the whole string for every
             # block (its copy's alias check takes the string's `objectid`), so a

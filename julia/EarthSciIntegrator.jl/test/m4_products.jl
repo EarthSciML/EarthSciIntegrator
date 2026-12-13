@@ -1,0 +1,61 @@
+@testset "Rosenbrock products lower explicit broadcast" begin
+    fixture = joinpath(PFIX, "field_source")
+    model = JSON.parsefile(joinpath(fixture, "model.esm"))
+    box = model["models"]["Box"]
+    only(box["equations"])["rhs"] = Dict("op" => "broadcast", "fn" => "exp", "args" => ["u"])
+    rc = JSON.parsefile(joinpath(fixture, "auto.run.json"))
+    rc["schedule"]["alg"] = "Rodas4"
+    rc["adjoint"]["wrt"] = ["u0"]
+    mktempdir() do dir
+        model_file, run_file = joinpath.(dir, ("model.esm", "run.json"))
+        write(model_file, JSON.json(model))
+        write(run_file, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(run_file), pd)
+        @test isfile(joinpath(pd, "derived", "source.hess_u.esm"))
+        @test plan_problem(pd).prob.N == 4
+    end
+end
+
+@testset "Planned parameter products omit bind_dt and reject uncompiled columns" begin
+    fixture = joinpath(PFIX, "field_source")
+    model = JSON.parsefile(joinpath(fixture, "model.esm"))
+    model["esm"] = "2.6.0"
+    model["solver"]["time_span"]["end"] = 1
+    box = model["models"]["Box"]
+    delete!(box["variables"]["u"], "shape")
+    delete!(box["variables"], "s")
+    box["variables"]["h"] = Dict("type" => "parameter", "default" => 1.0)
+    only(box["equations"])["rhs"] = Dict(
+        "op" => "+", "args" => [Dict("op" => "*", "args" => ["k", "u"]), "e", Dict("op" => "loggamma", "args" => ["h"])],
+    )
+    rc = JSON.parsefile(joinpath(fixture, "auto.run.json"))
+    rc["step"]["dt"] = 1
+    rc["schedule"] = Dict("leaf" => "source", "alg" => "ForwardEuler", "dt" => "step", "bind_dt" => Dict("Box.h" => "macro"))
+    rc["adjoint"]["wrt"] = ["params:numeric"]
+    mktempdir() do dir
+        model_file, run_file = joinpath.(dir, ("model.esm", "run.json"))
+        write(model_file, JSON.json(model))
+        write(run_file, JSON.json(rc))
+        pd = joinpath(dir, "numeric")
+        write_plan(plan(run_file), pd)
+        pp = plan_problem(pd)
+        @test Set(keys(pp.plan["operators"]["source"]["vjp"]["vjp"])) == Set(["Box.e", "Box.k"])
+
+        rc["adjoint"]["wrt"] = ["params:Box.k"]
+        write(run_file, JSON.json(rc))
+        pd = joinpath(dir, "named")
+        write_plan(plan(run_file), pd)
+        pp = plan_problem(pd)
+        cfg = Dict{String, Any}(
+            "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
+            "step" => pp.plan["step"], "adjoint" => rc["adjoint"],
+        )
+        run = forward!(build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan))
+        _, _, pbar = gradient(run)
+        @test pbar[only(run.wrt_p)] == 1.0
+
+        cfg["adjoint"]["wrt"] = ["params:Box.e"]
+        @test_throws EarthSciIntegrator.ConfigError build_run(cfg; prob = pp.prob, tspan = pp.prob.tspan)
+    end
+end

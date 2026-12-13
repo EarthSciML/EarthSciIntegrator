@@ -244,6 +244,18 @@ end
 glob_match(pat::AbstractString, s::AbstractString) =
     occursin(Regex("^" * join(map(p -> replace(p, r"[\\^$.|?+()\[\]{}]" => s"\\\0"), split(pat, '*')), ".*") * "\\z"), s)
 
+"""The step-size parameters that the adjoint holds constant (§5.8)."""
+function adjoint_bound_parameters(ctx, root::SNode)
+    bound = Set{String}()
+    for n in allnodes(root)
+        is_leaflike(n) && haskey(n.spec, "bind_dt") && union!(bound, String.(keys(n.spec["bind_dt"])))
+    end
+    for (_, op) in ctx.ops
+        op.bind_dt === nothing || union!(bound, String.(keys(op.bind_dt)))
+    end
+    return bound
+end
+
 """
     check_adjoint(ctx, root)
 
@@ -259,13 +271,7 @@ parameters; `forcing:` nothing at M2, so a `forcing:` entry matches nothing.
 function check_adjoint(ctx, root::SNode)
     adj = ctx.config["adjoint"]
     m = ctx.model
-    bound = Set{String}()
-    for n in allnodes(root)
-        is_leaflike(n) && haskey(n.spec, "bind_dt") && union!(bound, String.(keys(n.spec["bind_dt"])))
-    end
-    for (_, op) in ctx.ops
-        op.bind_dt === nothing || union!(bound, String.(keys(op.bind_dt)))
-    end
+    bound = adjoint_bound_parameters(ctx, root)
     # §7.6: data-fed parameters match `forcing:` only, and only the used ones.
     scalars = [p for p in m.params if !haskey(m.shapes, p) && !is_forcing(m, p)]
     arrays = [p for p in m.params if haskey(m.shapes, p) && !is_forcing(m, p)]

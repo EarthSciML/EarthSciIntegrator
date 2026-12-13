@@ -727,6 +727,64 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
 }
 
+/// §6.6 (M4): EarthSciASTDiff's second-order product document (`hvp`,
+/// esm-jacobian-spec §9.4) of the right-hand-side document `doc` for the
+/// axis pair `wrt` with `stages` stage pairs, written as the Jacobian
+/// document is (no `ic` equations, every state a `default`), and its inputs
+/// and outputs for the plan entry (`mu`, `w`, `hvp`).
+pub fn hvp_product(
+    doc: &Value,
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+    parameters: Option<&[String]>,
+) -> std::result::Result<(Value, Value), String> {
+    let view = crate::astdiff::FlatView::of_document(doc.clone())?;
+    let sv = view.sysview().map_err(|e| e.0)?;
+    // The parameters axis is restricted to the parameters adjoint.wrt
+    // names, as Julia's `hvp_document(flat; parameters)` restricts it.
+    let sv = match parameters {
+        Some(ps) if wrt.1 == earthsci_astdiff::Wrt::Parameters => sv.with_parameters(Some(ps)),
+        _ => sv,
+    };
+    // The second-order bands name the flattened view's variables, as
+    // Julia's `hvp_document(flat)` does (EarthSciASTDiff#95).
+    let entries = earthsci_astdiff::jacobian_bands2_view(&sv, wrt, None).map_err(|e| e.0)?;
+    hvp_product_view(&sv, &entries, wrt, stages)
+}
+
+fn hvp_product_view(
+    sv: &earthsci_astdiff::SysView,
+    entries: &[earthsci_astdiff::JacEntry2],
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+) -> std::result::Result<(Value, Value), String> {
+    let (mut out, io) = earthsci_astdiff::hvp_document(
+        sv,
+        entries,
+        wrt,
+        stages,
+        earthsci_astdiff::HvpForm::Contract,
+        &earthsci_astdiff::ProductOptions::default(),
+    )
+    .map_err(|e| e.0)?;
+    let Some(Value::Object(models)) = out.get_mut("models") else {
+        return Err("hvp_document wrote no models".into());
+    };
+    models.values_mut().for_each(drop_ic);
+    default_states(models).map_err(|e| e.to_string())?;
+    let map = |m: &earthsci_astdiff::IoMap| -> Value {
+        Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+    };
+    Ok((
+        out,
+        json!({
+            "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
+            "w": io.w.iter().map(map).collect::<Vec<_>>(),
+            "hvp": map(&io.hvp),
+        }),
+    ))
+}
+
 /// Gives every state of `models` without a `default` the `default` `1.0`
 /// (§6.2 item 4). With its `ic` equations dropped, such a state (one only
 /// an `ic` equation or `field_ics` entry starts) has no starting value,

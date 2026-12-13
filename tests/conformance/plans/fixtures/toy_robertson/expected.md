@@ -28,3 +28,7 @@ The `.esm` version of spec/toy-problems.md §1.3 (`tests/conformance/toys/robert
 **Other keys.** `time` `{"start": 0, "end": 40}` from the document (the M2 case's harness passes the same interval as the caller's); `step` `{"dt": 40, "hit": []}`; `partition` `{"ranks": [1, 1], "shards": {"root": 1}, "tiles": [1, 1]}` (no index sets, no halo); `precision` `{"root": {…"f64"}}`; `derived` `kinetics.rhs.esm`, `kinetics.jacobian.esm`; `inputs.model.path` `"../../../toys/robertson.esm"`, as the run config writes it.
 
 **Runtime use (spec/operator-interface.md §8).** This plan's operator, built from its two documents, must reproduce the hand-written `kinetics` operator's `rhs` and `jac` to roundoff; the M2 case `robertson.Rodas4.adaptive` checks the whole run (spec/toy-problems.md §4.3).
+
+## adjoint_rodas4
+
+The `rodas4` case also differentiates the final sum of `Kinetics.y1` with respect to `u0` and the numeric scalar parameters. The `kinetics` operator adds `vjp`, `hess_u` and `hess_p` documents. Its right-hand side is autonomous, so it has no time-derivative products. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.

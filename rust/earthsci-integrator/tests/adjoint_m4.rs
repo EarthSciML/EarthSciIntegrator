@@ -1,0 +1,451 @@
+//! M4 stage A: gradients with respect to parameters through planned
+//! operators (spec/plan.md §6.6, spec/operator-interface.md §8.3). Each M2
+//! case below is planned with its M1 case's `adjoint` (the functional's
+//! variable qualified by the model), run, and checked: the gradient equals
+//! the hand-written M1 gradient, central differences of the frozen-tape map
+//! agree (spec/adjoint.md §7.2), and the tape replays bitwise (§7.4).
+
+use earthsci_integrator::config::RunConfig;
+use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
+use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn cases(path: &str) -> Vec<Value> {
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(repo().join(path)).unwrap()).unwrap();
+    v["cases"].as_array().unwrap().clone()
+}
+
+fn pass(o: Outcome, what: &str) {
+    match o {
+        Outcome::Pass(m) => println!("{what}: {m}"),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+fn close(a: f64, b: f64, rtol: f64) -> bool {
+    (a - b).abs() <= rtol * a.abs().max(b.abs()).max(f64::MIN_POSITIVE)
+}
+
+/// The M2 case `id` with its M1 case's adjoint: planned, loaded and run
+/// forward; then its gradient checks.
+fn planned_gradient(id: &str, rtol: f64) {
+    let m2 = cases("tests/conformance/m2/cases.json");
+    let m1 = cases("tests/conformance/m1/cases.json");
+    let c2 = m2.iter().find(|c| c["id"] == id).unwrap();
+    let c1 = m1.iter().find(|c| c["id"] == id[3..]).unwrap();
+    let model = c2["layout"][0].as_str().unwrap().split('.').next().unwrap();
+    let mut adj = c1["run_config"]["adjoint"].clone();
+    for k in ["sum", "mean"] {
+        if let Some(v) = adj["functional"].get(k).and_then(Value::as_str) {
+            adj["functional"][k] = Value::from(format!("{model}.{v}"));
+        }
+    }
+    let mut rc = c2["run_config"].clone();
+    rc["adjoint"] = adj.clone();
+    // The model path is relative to the cases file (spec/toy-problems.md §4.2).
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
+    let cfgdir = base.join("m2");
+    std::fs::create_dir_all(&cfgdir).unwrap();
+    let toys = base.join("toys");
+    if !toys.exists() {
+        std::fs::create_dir_all(&toys).unwrap();
+        for e in std::fs::read_dir(repo().join("tests/conformance/toys")).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), toys.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let rcpath = cfgdir.join(format!("{id}.json"));
+    std::fs::write(&rcpath, serde_json::to_string(&rc).unwrap()).unwrap();
+    let dir = base.join(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        time: Some(serde_json::json!({"start": c2["tspan"][0], "end": c2["tspan"][1]})),
+        ..Options::default()
+    };
+    plan(&rcpath, &opts, &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("{id}: plan: {e}"));
+    assert!(dir.join("derived").read_dir().unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".vjp.esm")));
+    let lp = load_plan::<f64>(&dir).unwrap_or_else(|e| panic!("{id}: load: {e}"));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{id}: run spec: {e}"));
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("{id}: forward: {e}"));
+    let g = spec.gradient(&run, &p).unwrap();
+    // The hand-written M1 case.
+    let rc1 = RunConfig::from_value(&c1["run_config"]).unwrap();
+    let t1 = c1["tspan"].as_array().unwrap();
+    let spec1 = RunSpec::<f64>::new(
+        &rc1,
+        (t1[0].as_f64().unwrap(), t1[1].as_f64().unwrap()),
+        None,
+    )
+    .unwrap();
+    let (u01, p1) = (spec1.u0(), spec1.problem.p.clone());
+    let run1 = spec1.forward(&u01, &p1).unwrap();
+    let g1 = spec1.gradient(&run1, &p1).unwrap();
+    for (k, n) in spec.problem.param_names.iter().enumerate() {
+        let short = n.split_once('.').map_or(n.as_str(), |x| x.1);
+        let k1 = spec1
+            .problem
+            .param_names
+            .iter()
+            .position(|x| x == short)
+            .unwrap_or_else(|| panic!("{id}: M1 has no parameter {short}"));
+        assert!(
+            close(g.p[k], g1.p[k1], rtol),
+            "{id}: dJ/d{n} = {} planned, {} hand-written",
+            g.p[k],
+            g1.p[k1]
+        );
+    }
+    for (a, b) in g.u0.iter().zip(&g1.u0) {
+        assert!(
+            close(*a, *b, rtol),
+            "{id}: u0 gradient {:?} vs {:?}",
+            g.u0,
+            g1.u0
+        );
+    }
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]),
+        &format!("{id} fd"),
+    );
+    pass(check_replay(&spec, &run, &u0, &p), &format!("{id} replay"));
+}
+
+#[test]
+fn planned_parameter_gradients() {
+    for (id, rtol) in [
+        ("m2.forced_decay.Tsit5.gradient", 1e-12),
+        ("m2.forced_decay.Kvaerno3.gradient", 1e-10),
+        ("m2.forced_decay.Theta.gradient", 1e-12),
+        ("m2.forced_decay.IMEXEuler.gradient", 1e-12),
+        ("m2.van_der_pol.stiff.TRBDF2.adaptive", 1e-6),
+        ("m2.van_der_pol.stiff.Kvaerno4.adaptive", 1e-6),
+    ] {
+        planned_gradient(id, rtol);
+    }
+}
+
+#[test]
+fn planned_parameter_axis_respects_bind_dt_and_refuses_widening() {
+    use serde_json::json;
+
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_parameter_axis");
+    std::fs::create_dir_all(&work).unwrap();
+    let model = json!({
+        "esm": "2.6.0",
+        "metadata": {"name": "adjoint_parameter_axis"},
+        "models": {"Box": {
+            "variables": {
+                "x": {"type": "unknown", "default": 1.0},
+                "k": {"type": "parameter", "default": 0.5},
+                "e": {"type": "parameter", "default": 0.2},
+                "h": {"type": "parameter", "default": 1.0}
+            },
+            "equations": [{
+                "lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                "rhs": {"op": "+", "args": [
+                    {"op": "*", "args": ["k", "x"]},
+                    "e",
+                    {"op": "loggamma", "args": ["h"]}
+                ]}
+            }]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    std::fs::write(work.join("model.esm"), model.to_string()).unwrap();
+    let mut rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "operators": {"source": {"select": {"components": "Box"}}},
+        "schedule": {
+            "leaf": "source", "alg": "ForwardEuler", "dt": "step",
+            "bind_dt": {"Box.h": "macro"}
+        },
+        "step": {"dt": 1},
+        "adjoint": {"functional": {"sum": "Box.x", "over": "final"}, "wrt": ["params:numeric"]}
+    });
+    let rc_path = work.join("run.json");
+    let write_plan = |rc: &Value, name: &str| {
+        std::fs::write(&rc_path, rc.to_string()).unwrap();
+        let dir = work.join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        plan(&rc_path, &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&dir))
+            .unwrap();
+        let pj: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+        (dir, pj)
+    };
+    let (_, pj) = write_plan(&rc, "numeric");
+    let axis = pj["operators"]["source"]["vjp"]["vjp"].as_object().unwrap();
+    assert_eq!(
+        axis.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["Box.e", "Box.k"]
+    );
+
+    rc["adjoint"]["wrt"] = json!(["params:Box.k"]);
+    let (dir, pj) = write_plan(&rc, "named");
+    let lp = load_plan::<f64>(&dir).unwrap();
+    rc["schedule"] = pj["schedule"].clone();
+    rc["step"] = pj["step"].clone();
+    let run_config = RunConfig::from_value(&rc).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &run_config, lp.tspan, None).unwrap();
+    let p = spec.problem.p.clone();
+    let run = spec.forward(&spec.u0(), &p).unwrap();
+    let gradient = spec.gradient(&run, &p).unwrap();
+    let k = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Box.k")
+        .unwrap();
+    assert_eq!(gradient.p[k], 1.0);
+
+    rc["adjoint"]["wrt"] = json!(["params:Box.e"]);
+    let widened = RunConfig::from_value(&rc).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let Err(e) = RunSpec::<f64>::with_problem(lp.problem, &widened, lp.tspan, None) else {
+        panic!("accepted a parameter omitted from the compiled axis");
+    };
+    assert!(e
+        .to_string()
+        .contains("parameter \"Box.e\" is outside the plan's adjoint parameter axis"));
+}
+
+/// reseact_mini (spec/toy-problems.md §5.1) with an adjoint with respect to
+/// the initial state and every scalar parameter: the planner fixture
+/// `reseact_mini/adjoint_params` over [79200, 84600] s (18 macro steps, one
+/// forcing epoch boundary), a data-fed chemistry leaf (TRBDF2) after an
+/// SSPRK43 transport leaf. Frozen-tape finite differences and bitwise replay;
+/// the gradient is written for the comparison with Julia.
+#[test]
+fn reseact_mini_parameter_gradient() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("adjoint_params.run.json")).unwrap())
+            .unwrap();
+    let model = fx
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
+    std::fs::create_dir_all(&work).unwrap();
+    let rcpath = work.join("reseact_mini.adjoint_params.run.json");
+    std::fs::write(&rcpath, rc.to_string()).unwrap();
+    let dir = work.join("reseact_mini.adjoint_params");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tspan = (79200.0, 84600.0);
+    let opts = Options {
+        time: Some(serde_json::json!({"start": tspan.0, "end": tspan.1})),
+        ..Options::default()
+    };
+    plan(&rcpath, &opts, &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let data = DataOptions {
+        model: Some(model.clone()),
+        cache_dir: Some(work.join("esio-cache")),
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    // The run is with respect to every scalar parameter but the record
+    // interval `Mini.dtrec`: it sets where the blend weight frac(t/dtrec)
+    // returns to 0, and moving that point off the fixed forcing epoch
+    // boundary puts a jump in the frozen-tape map, so its central
+    // differences do not converge (the adjoint gives the branch-wise
+    // derivative, spec/adjoint.md §2.4). Nor `Mini.omega`: the adjoint of
+    // an implicit step is exact only up to the forward Newton tolerance
+    // (§7.2), and the photolysis phase ωt (t ≈ 8e4 s) makes ω's gradient the
+    // most sensitive to it (Julia: central differences plateau at 5.1e-4 at
+    // the chemistry's reltol 1e-4, 4.9e-6 at 1e-8).
+    let mut adj = rc["adjoint"].clone();
+    adj["wrt"] = serde_json::json!([
+        "u0",
+        "params:Mini.dx",
+        "params:Mini.e0",
+        "params:Mini.j0",
+        "params:Mini.k0",
+        "params:Mini.kmix",
+        "params:Mini.u",
+        "params:Mini.vd"
+    ]);
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let spec = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        tspan,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .unwrap_or_else(|e| panic!("run spec: {e}"));
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("forward: {e}"));
+    let g = spec.gradient(&run, &p).unwrap();
+    println!("J = {:.17e}, accepted {}", g.functional, run.accepted);
+    let named: serde_json::Map<String, Value> = spec
+        .problem
+        .param_names
+        .iter()
+        .zip(&g.p)
+        .map(|(n, v)| (n.clone(), Value::from(*v)))
+        .collect();
+    println!("p̄ = {}", Value::Object(named.clone()));
+    std::fs::write(
+        work.join("reseact_mini.adjoint_params.gradient.json"),
+        serde_json::json!({"J": g.functional, "p": named, "u0": g.u0}).to_string(),
+    )
+    .unwrap();
+    assert!(g.p.iter().all(|x| x.is_finite()));
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+        "reseact_mini fd",
+    );
+    pass(check_replay(&spec, &run, &u0, &p), "reseact_mini replay");
+}
+
+/// Copies directory `from` into `to`, recursively.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Rosenbrock adjoints through the second-order products (spec/plan.md
+/// §6.6, D130), run on the goldens of the planner fixtures `toy_robertson/adjoint_rodas4` (hess_u, hess_p)
+/// and `reseact_mini/adjoint_rosenbrock` (also ft_vjp_u, ft_vjp_p, data):
+/// frozen-tape central differences and bitwise replay; robertson's gradient
+/// also against the hand-written M1 case's.
+#[test]
+fn rosenbrock_second_order_products() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_rosenbrock");
+    for (fixture, case, model, wrt, tspan) in [
+        (
+            "toy_robertson",
+            "adjoint_rodas4",
+            "../../../toys/robertson.esm",
+            serde_json::json!(["u0", "params:numeric"]),
+            None,
+        ),
+        (
+            "reseact_mini",
+            "adjoint_rosenbrock",
+            "../../../toys/reseact_mini.esm",
+            // Not Mini.dtrec: a kink of the frozen-tape map (see above).
+            serde_json::json!([
+                "u0",
+                "params:Mini.dx",
+                "params:Mini.e0",
+                "params:Mini.j0",
+                "params:Mini.k0",
+                "params:Mini.kmix",
+                "params:Mini.omega",
+                "params:Mini.u",
+                "params:Mini.vd"
+            ]),
+            Some((79200.0, 84600.0)),
+        ),
+    ] {
+        let fx = repo()
+            .join("tests/conformance/plans/fixtures")
+            .join(fixture);
+        let dir = work.join(format!("{fixture}.{case}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fx.join(format!("{case}.golden")), &dir);
+        let rc: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.join(format!("{case}.run.json"))).unwrap(),
+        )
+        .unwrap();
+        let data = DataOptions {
+            model: Some(fx.join(model).canonicalize().unwrap()),
+            cache_dir: Some(work.join("esio-cache")),
+            ..Default::default()
+        };
+        let lp = load_plan_with::<f64>(&dir, &data)
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: load: {e}"));
+        let pj: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+        let mut adj = rc["adjoint"].clone();
+        adj["wrt"] = wrt;
+        let rcrun = RunConfig::from_value(&serde_json::json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+        }))
+        .unwrap();
+        let spec = RunSpec::<f64>::with_problem_and_tstops(
+            lp.problem,
+            &rcrun,
+            tspan.unwrap_or(lp.tspan),
+            None,
+            lp.timeline.refresh_times(),
+        )
+        .unwrap_or_else(|e| panic!("{fixture}/{case}: run spec: {e}"));
+        let (u0, p) = (spec.u0(), spec.problem.p.clone());
+        let run = spec
+            .forward(&u0, &p)
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"));
+        let g = spec.gradient(&run, &p).unwrap();
+        println!(
+            "{fixture}/{case}: J = {:.17e}, p̄ = {:?}",
+            g.functional,
+            spec.problem
+                .param_names
+                .iter()
+                .zip(&g.p)
+                .collect::<Vec<_>>()
+        );
+        assert!(g.p.iter().all(|x| x.is_finite()));
+        pass(
+            check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+            &format!("{fixture}/{case} fd"),
+        );
+        pass(
+            check_replay(&spec, &run, &u0, &p),
+            &format!("{fixture}/{case} replay"),
+        );
+    }
+}

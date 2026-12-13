@@ -30,6 +30,18 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
+/// Whether the run config's `adjoint.wrt` names a parameter: an entry with
+/// the prefix `params:` or `fields:` (§6.6, M4).
+pub fn wrt_names_parameters(rc: &RunConfig) -> bool {
+    rc.at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .is_some_and(|ws| {
+            ws.iter()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("params:") || w.starts_with("fields:"))
+        })
+}
+
 /// What the caller may give besides the run config.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -1370,6 +1382,106 @@ fn plan_read(
     }
 
     // Pass 6: the derived documents.
+    // §6.6 (M4): a right-hand-side operator's parameter product, when the
+    // run config's `adjoint.wrt` names a parameter.
+    let wp = wrt_names_parameters(&planned.run_config);
+    let wrt_params = if wp {
+        settings::wrt_parameter_list(&planned.run_config, &planned.model, &planned.schedule)
+    } else {
+        Vec::new()
+    };
+    if wp {
+        for (name, doc) in &rhs_docs {
+            if planned.operators[name].is_algebraic() {
+                continue;
+            }
+            let view = astdiff::FlatView::of_document(doc.clone())
+                .map_err(|m| internal(format!("operator {name}: {m}")))?;
+            let sv = view.sysview().map_err(|e| {
+                internal(format!("operator {name}: {}", astdiff::astdiff_message(e)))
+            })?;
+            let sv = sv.with_parameters(Some(&wrt_params));
+            let (d, io) = derived::parameter_product(&sv)?;
+            frozen_docs
+                .entry(name.clone())
+                .or_default()
+                .push(("vjp", derived::to_bytes(&d)));
+            let mut ios = Map::new();
+            ios.insert("vjp".into(), io);
+            planned.products.insert(name.clone(), ios);
+        }
+    }
+    // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
+    // advances, when the run config has `adjoint`.
+    if planned.run_config.at("/adjoint").is_some() {
+        for (name, stages) in planned.rosenbrock_stages() {
+            let Some(doc) = rhs_docs.get(&name) else {
+                continue;
+            };
+            if planned.operators[&name].is_algebraic() {
+                continue;
+            }
+            let mut want: Vec<(
+                &'static str,
+                (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+                usize,
+            )> = Vec::new();
+            if !planned.structures[&name].linear_in_u {
+                want.push((
+                    "hess_u",
+                    (earthsci_astdiff::Wrt::States, earthsci_astdiff::Wrt::States),
+                    stages,
+                ));
+            }
+            if wp {
+                want.push((
+                    "hess_p",
+                    (
+                        earthsci_astdiff::Wrt::States,
+                        earthsci_astdiff::Wrt::Parameters,
+                    ),
+                    stages,
+                ));
+            }
+            if time_docs.contains_key(&name) {
+                want.push((
+                    "ft_vjp_u",
+                    (earthsci_astdiff::Wrt::Time, earthsci_astdiff::Wrt::States),
+                    1,
+                ));
+                if wp {
+                    want.push((
+                        "ft_vjp_p",
+                        (
+                            earthsci_astdiff::Wrt::Time,
+                            earthsci_astdiff::Wrt::Parameters,
+                        ),
+                        1,
+                    ));
+                }
+            }
+            for (kind, wrt, n) in want {
+                let failed = |m: String| {
+                    refuse(
+                        codes::BAND_MODEL_FAILED,
+                        "/model",
+                        format!("EarthSciASTDiff refused operator {name}'s {kind} product: {m}"),
+                    )
+                };
+                let (d, io) =
+                    derived::hvp_product(doc, wrt, n, Some(&wrt_params)).map_err(failed)?;
+                frozen_docs
+                    .entry(name.clone())
+                    .or_default()
+                    .push((kind, derived::to_bytes(&d)));
+                planned
+                    .products
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(kind.into(), io);
+            }
+        }
+    }
     for (name, doc) in &rhs_docs {
         planned.documents.insert(
             name.clone(),
@@ -2020,6 +2132,12 @@ impl Planned {
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
         out.insert("stiffness".into(), self.stiffness[name].to_json());
+        // §6.6 (M4): a right-hand-side operator's parameter product.
+        if let Some(ios) = self.products.get(name) {
+            for (k, io) in ios {
+                out.insert(k.clone(), io.clone());
+            }
+        }
         Value::Object(out)
     }
 
@@ -2287,6 +2405,50 @@ impl Planned {
     /// its `frozen` entries alone), in code-point order (D102). The walk is
     /// the schedule's: `sequence` and `strang` children, the `subcycle` and
     /// `every` child.
+    /// The operators a Rosenbrock leaf (or `coupled` node) advances, each
+    /// with the largest stage count of those methods (§6.6, M4).
+    pub fn rosenbrock_stages(&self) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        fn walk(n: &Value, out: &mut BTreeMap<String, usize>) {
+            for k in ["leaf", "coupled"] {
+                let Some(ops) = n.get(k) else { continue };
+                let Some(alg) = n.get("alg").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !matches!(strategy::family(alg), Some(Family::Rosenbrock)) {
+                    continue;
+                }
+                let Some(tab) = earthsci_integrator_solvers::tableau::tableau(alg) else {
+                    continue;
+                };
+                let names: Vec<String> = match ops {
+                    Value::String(s) => vec![s.clone()],
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                    _ => vec![],
+                };
+                for o in names {
+                    let e = out.entry(o).or_insert(0);
+                    *e = (*e).max(tab.stages);
+                }
+            }
+            for k in ["sequence", "strang"] {
+                for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    walk(c, out);
+                }
+            }
+            for k in ["subcycle", "every"] {
+                if let Some(c) = n.get(k) {
+                    walk(c, out);
+                }
+            }
+        }
+        walk(&self.resolved_schedule, &mut out);
+        out
+    }
+
     pub fn rosenbrock_time_operators(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
         fn walk(n: &Value, out: &mut Vec<(String, Vec<String>)>) {

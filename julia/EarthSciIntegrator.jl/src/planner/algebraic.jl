@@ -1474,12 +1474,44 @@ function bound_observeds(ctx, op)
 end
 
 """
+The parameters `adjoint.wrt` names (§6.6, M4), in code-point order: the
+scalar parameters other than data-fed ones that a `params:` entry matches
+(`params:numeric`: those with a numeric default) and the array parameters
+other than data-fed ones that a `fields:` entry matches, as §7.6 matches
+them. A right-hand-side operator's parameter products have their columns,
+except for parameters bound by `bind_dt`.
+"""
+function wrt_parameter_list(ctx, root)
+    wrt_names_parameters(ctx.config) || return String[]
+    root === nothing && (root = build_snode(ctx.config["schedule"], "root", "/schedule", false))
+    m = ctx.model
+    scalars = [p for p in m.params if !haskey(m.shapes, p) && !is_forcing(m, p)]
+    arrays = [p for p in m.params if haskey(m.shapes, p) && !is_forcing(m, p)]
+    out = Set{String}()
+    for w in ctx.config["adjoint"]["wrt"]
+        w == "u0" && continue
+        prefix, pat = split(String(w), ':'; limit = 2)
+        if prefix == "params" && pat == "numeric"
+            union!(out, [p for p in scalars if m.flat.parameters[p].default isa Real])
+        elseif prefix == "params"
+            union!(out, [p for p in scalars if glob_match(pat, p)])
+        elseif prefix == "fields"
+            union!(out, [p for p in arrays if glob_match(pat, p)])
+        end
+    end
+    setdiff!(out, adjoint_bound_parameters(ctx, root))
+    return sort!(collect(out))
+end
+
+"""
 §6.6: EarthSciASTDiff's `vjp` product on the parameters axis of the derived
 document `src`, written as §6.2 writes the Jacobian document (no `ic`
-equations, every state a `default`), and its io for the plan entry.
+equations, every state a `default`), and its io for the plan entry. With
+`parameters`, the axis has only those columns (a right-hand-side
+operator's: the parameters `adjoint.wrt` names, M4).
 """
-function parameter_product(src)
-    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :parameters, data_sources = src.file.data_sources)
+function parameter_product(src; parameters = nothing)
+    doc, io = EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :parameters, data_sources = src.file.data_sources, parameters)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
     js = Dict{String, Any}(
@@ -1490,22 +1522,81 @@ function parameter_product(src)
 end
 
 """
-    product_documents!(b, ctx, op) -> (Vector{(kind, DerivedDocument)}, io)
-
-An algebraic operator's parameter products when the run config has
-`adjoint` (§6.6): `vjp` of its residual document, and `frozen_vjp` of its
-frozen residual document when a bound of its unknowns references a
-state-free observed.
+Whether the run config's `adjoint.wrt` names a parameter: an entry with the
+prefix `params:` or `fields:` (§6.6, M4).
 """
-function product_documents!(b, ctx, op)
-    haskey(ctx.config, "adjoint") || return (Tuple{String, Any}[], Dict{String, Any}())
+wrt_names_parameters(config) = haskey(config, "adjoint") &&
+    any(w -> startswith(String(w), "params:") || startswith(String(w), "fields:"), config["adjoint"]["wrt"])
+
+"""
+    second_order_documents!(b, ctx, op, stages, timed, wrt_params)
+
+The second-order products of a right-hand-side operator that a Rosenbrock
+leaf advances, when the run config has `adjoint` (§6.6, M4; spec/adjoint.md
+§4.2): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
+its right-hand-side document, added to its parameter products:
+- `hess_u`, pair `["states", "states"]` with `stages` stage pairs, unless the
+  operator is linear in u (its `hess_u` is zero);
+- `hess_p`, pair `["states", "parameters"]`, when `adjoint.wrt` names a
+  parameter;
+- `ft_vjp_u` and (when `wrt` names a parameter) `ft_vjp_p`, pairs
+  `["time", "states"]` and `["time", "parameters"]` with one stage, when the
+  operator has a time-derivative document (`timed`).
+Each entry's io: `mu` and `w`, one object per stage pair (each state, or `t`,
+to its input), and `hvp`, each column of the second axis to its output.
+"""
+function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params)
+    haskey(ctx.config, "adjoint") || return nothing
+    docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
+    src = artifacts!(b, ctx, op).rhs
+    wp = wrt_names_parameters(ctx.config)
+    want = Tuple{String, Tuple{Symbol, Symbol}, Int}[]
+    op.structure["linear_in_u"] || push!(want, ("hess_u", (:states, :states), stages))
+    wp && push!(want, ("hess_p", (:states, :parameters), stages))
+    if timed
+        push!(want, ("ft_vjp_u", (:time, :states), 1))
+        wp && push!(want, ("ft_vjp_p", (:time, :parameters), 1))
+    end
+    sd(x) = Dict{String, Any}(String(k) => String(v) for (k, v) in x)
+    for (kind, wrt, n) in want
+        any(d -> first(d) == kind, docs) && continue
+        doc, io = try
+            EarthSciASTDiff.hvp_document(
+                diff_flat(src.flat); stages = n, wrt, data_sources = src.file.data_sources,
+                parameters = wrt[2] === :parameters ? wrt_params : nothing
+            )
+        catch e
+            e isa PlannerRefusal && rethrow()
+            refuse("band_model_failed", "/model", "EarthSciASTDiff refused operator $(op.name)'s $kind product: " * sprint(showerror, e))
+        end
+        drop_ic!(doc["models"])
+        default_states!(doc["models"])
+        push!(docs, (kind, DerivedDocument(doc)))
+        ios[kind] = Dict{String, Any}("mu" => Any[sd(m) for m in io.mu], "w" => Any[sd(w) for w in io.w], "hvp" => sd(io.hvp))
+    end
+    isempty(docs) || (b.products[op.name] = (docs, ios))
+    return nothing
+end
+
+"""
+    product_documents!(b, ctx, op, wrt_params) -> (Vector{(kind, DerivedDocument)}, io)
+
+An operator's parameter products (§6.6). An algebraic operator's, when the
+run config has `adjoint`: `vjp` of its residual document, and `frozen_vjp`
+of its frozen residual document when a bound of its unknowns references a
+state-free observed. A right-hand-side operator's, when the run config's
+`adjoint.wrt` names a parameter (M4): `vjp` of its right-hand-side document.
+"""
+function product_documents!(b, ctx, op, wrt_params)
+    (is_algebraic(op) ? haskey(ctx.config, "adjoint") : wrt_names_parameters(ctx.config)) ||
+        return (Tuple{String, Any}[], Dict{String, Any}())
     haskey(b.products, op.name) && return b.products[op.name]
     docs = Tuple{String, Any}[]
     ios = Dict{String, Any}()
-    d, io = parameter_product(artifacts!(b, ctx, op).rhs)
+    d, io = parameter_product(artifacts!(b, ctx, op).rhs; parameters = is_algebraic(op) ? nothing : wrt_params)
     push!(docs, ("vjp", d))
     ios["vjp"] = io
-    if !isempty(bound_observeds(ctx, op))
+    if is_algebraic(op) && !isempty(bound_observeds(ctx, op))
         fr = only(d for (k, d) in frozen_documents!(b, ctx, op) if k == "frozen_residual")
         d2, io2 = parameter_product(fr)
         push!(docs, ("frozen_vjp", d2))

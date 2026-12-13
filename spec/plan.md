@@ -36,7 +36,8 @@ Every choice in this chapter that can change a byte of the output is stated exac
 | A Rosenbrock leaf on an operator that depends on $t$: refused at M2 (D94); planned from M3, with the operator's time-derivative document (§6.7, D102) | planned | — |
 | Derived kinds `residual` (§6.4), `frozen_residual` and `frozen_jacobian` (§6.5), from M4b | emitted | — |
 | Derived kinds `vjp` and `frozen_vjp` of an algebraic operator (§6.6), when the run config has `adjoint` (D127) | emitted | — |
-| Derived kind `vjp` of a right-hand-side operator, and `second_order`, `param_jacobian`, `forcing_jacobian` (U7–U9, M4); `condition` (U6) | not emitted | — |
+| Derived kind `vjp` of a right-hand-side operator (§6.6), when the run config's `adjoint.wrt` names a parameter; kinds `hess_u`, `hess_p`, `ft_vjp_u`, `ft_vjp_p` of an operator a Rosenbrock leaf advances, when the run config has `adjoint` (M4, D130). | emitted | — |
+| Derived kinds `second_order`, `param_jacobian`, `forcing_jacobian` (U7–U9); `condition` (U6) | not emitted | — |
 | Derived kinds `map` and `limit` (§6.8, D132) | emitted | — |
 | Derived kind `switching` (§6.10, D212): a subcycle's located regimes and their switching functions, with `tolerance.locate` | emitted | `subcycle_locate_invalid` |
 | **From M7** (D196): a subcycle's `group` and `tolerance` (spec/run-config.md §4.8), with the refusals of spec/run-config.md §8 rule 23; in a run config with `adjoint`, refused | planned; with `adjoint`: refused | `subcycle_group_invalid`, `subcycle_group_coupled`, `subcycle_hold_invalid`, `unsupported_subcycle_adjoint` |
@@ -553,7 +554,7 @@ A solving node that names observeds gives its algebraic operator more documents 
 
 The frozen documents' states are the model's states and the `FrozenEval.frozen_m` states, in the canonical order of §4 over that larger set; a runtime maps the model's state into it by name. It evaluates the frozen residual document at the iterate, sets the frozen states of the frozen Jacobian document from it, and reads that document's bands (spec/methods.md §15.5). A frozen observed that the residual does not read is `name_wrong_kind` at its key (rule 2): freezing it would change nothing. A `rel_change` observed, and a `relax` observed (a `last_pass` one included), need only be an observed, whatever the residual reads.
 
-### 6.6 The parameter products `<operator>.vjp.esm` and `<operator>.frozen_vjp.esm` (D127)
+### 6.6 The parameter products `<operator>.vjp.esm` and `<operator>.frozen_vjp.esm` (D127, M4)
 
 When the run config has `adjoint`, every algebraic operator gets the products the adjoint of its solve needs (spec/adjoint.md §4.6, §5.10), as EarthSciASTDiff writes them (esm-jacobian-spec §9.3):
 
@@ -561,6 +562,15 @@ When the run config has `adjoint`, every algebraic operator gets the products th
 - **`<operator>.frozen_vjp.esm`**, when a bound of one of the operator's unknowns references an observed (D125; under `adjoint` a state-free one, D171), is the same product of the frozen residual document (§6.5). Its cotangent input for `FrozenEval.frozen_m` weights $O_m$, so its outputs hold $\sum_m (\partial O_m/\partial p)^\top \lambda_m$. A scale's observed needs no product: a scale gets no cotangent (spec/adjoint.md §4.6).
 
 The plan entry names each document's inputs and outputs, since EarthSciASTDiff makes the names fresh against the document: `vjp` (and `frozen_vjp`) is an object with `lam`, each state of the source document to its input variable, and `vjp`, each parameter to its output variable, as EarthSciASTDiff's `io` gives them. A runtime writes the inputs into the evaluator's state slots beside the source's states and reads the outputs from the derivative slots by name. Without `adjoint` neither document is emitted and the entry has neither key, so a plan for a forward run is unchanged.
+
+**Right-hand-side operators (M4, D130).** When the run config's `adjoint.wrt` has an entry with the prefix `params:` or `fields:`, every right-hand-side operator also gets **`<operator>.vjp.esm`**: EarthSciASTDiff's `vjp` product document on the `parameters` axis of its right-hand-side document (§6.1), the axis restricted to the parameters `adjoint.wrt` names (EarthSciASTDiff's `parameters`; the scalar parameters other than data-fed ones that a `params:` entry matches and the array parameters a `fields:` entry matches, as §7.6 matches them, in code-point order), written as above (no `ic` equations, every state a `default`; data-fed parameters declared as in §6.3, so they are not columns). Evaluated with the inputs set to $w$, its outputs hold $f_p^	op w$, the operator's `vjp_p` (spec/operator-interface.md §8.3). The plan entry gains `vjp` as above. A run config whose `adjoint.wrt` is `u0` alone gets no such document, so its plan is unchanged.
+
+**Second-order products (M4, D130).** When the run config has `adjoint`, every right-hand-side operator that a Rosenbrock leaf (or `coupled` node) advances gets EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4, form `contract`) of its right-hand-side document, written as above, for the calls of spec/adjoint.md §4.2: **`<operator>.hess_u.esm`**, pair `["states", "states"]`, unless the operator's `structure.linear_in_u` is true; **`<operator>.hess_p.esm`**, pair `["states", "parameters"]`, when `adjoint.wrt` names a parameter (its parameters axis restricted as `vjp`'s); and, when the operator has a time-derivative document (§6.7), **`<operator>.ft_vjp_u.esm`**, pair `["time", "states"]`, and (when `wrt` names a parameter) **`<operator>.ft_vjp_p.esm`**, pair `["time", "parameters"]`, restricted likewise. The `hess_*` documents have $s$ stage pairs, $s$ the largest `stages` of the tableaus of the Rosenbrock methods that advance the operator; the `ft_vjp_*` documents one. The plan entry gains each kind as an object: `mu` and `w`, one object per stage pair mapping each state (on a time pair, `w` maps `t`) to its input, and `hvp`, each column of the second axis to its output. A runtime sets stage $i$'s inputs to $(\mu_i, w_i)$, the remaining stages to zero (on a time pair, $\mu_1 = \nu$ and $w_1 = 1$), and reads the outputs.
+
+`bind_dt` parameters have no column in a right-hand-side parameter product,
+including when matched by `params:numeric` or a glob. When a caller reuses
+a plan, the requested parameter columns must be present in its parameter
+products. A run can request a subset of the compiled axis.
 
 ### 6.7 The time-derivative document `<operator>.time_derivative.esm` (M3; D102)
 

@@ -534,7 +534,7 @@ $\bar u_0 = \lambda(t_0)$ after the whole reverse pass, including the `solve`-no
 
 ### 6.3 Gridded fields and forcing
 
-- **Gridded fields** are array parameters. `vjp_p` writes into an array-shaped $\bar p$, one entry per cell. Until U7 lands, EarthSciASTDiff maps parameter columns only through scalar parameters, and array-parameter gradients are silently zero (architecture §10). The planner MUST refuse a `wrt` on array parameters until the array-parameter columns exist.
+- **Gridded fields** are array parameters (`fields:` in `wrt`; an emission-scale field on the model grid is reseact's, M4). `vjp_p` writes into an array-shaped $\bar p$, one entry per cell: the parameter products' output for an array parameter is array-shaped (U7, spec/plan.md §6.6). A runtime holds a field it differentiates as an input of the run, its elements beside the scalar parameters, rather than as a constant of the documents (spec/operator-interface.md §8.3). *Julia's forward-sensitivity tangent does not yet carry a field's direction* (the field enters the documents' native functions as a Float64 buffer), so the dot-product identity is checked with zero field directions, and the field's gradient by frozen-tape finite differences.
 - **Halo contributions.** A stencil leaf's reverse pass on a tile writes cotangents into halo cells that another tile or rank owns. These are summed into the owner by a reverse halo exchange, in a fixed order, before the owner's next adjoint stage.
 - **Forcing gradients accumulate per provider record** (D5), not per epoch:
   - Each buffer slot holds record $r(\text{slot}, \text{epoch})$, recorded on the tape.
