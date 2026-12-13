@@ -1872,9 +1872,8 @@ fn build_leaf_at<T: Scalar>(
             let auto_solver = l.linsolve.as_ref().is_none_or(|v| v == "auto");
             if tab.family == Family::Theta && in_w(0) && auto_solver && l.coupled.is_none() {
                 let planned = match ops.as_slice() {
-                    [op]
-                        if structure == Structure::Dense
-                            || op.locality_class() != Some("pointwise") =>
+                    [op] if structure == Structure::Dense
+                        || op.locality_class() != Some("pointwise") =>
                     {
                         op.as_any()
                             .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
@@ -3896,7 +3895,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 .reuse_jacobian
                                 .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
                             let quarters = self.probe_quarters(
-                                &gr.child, after, l, &masks, ra, &y, history.clone(), a, b,
+                                &gr.child,
+                                after,
+                                l,
+                                &masks,
+                                ra,
+                                &y,
+                                history.clone(),
+                                a,
+                                b,
                                 &hold_scope,
                             );
                             restore(self, mark);
