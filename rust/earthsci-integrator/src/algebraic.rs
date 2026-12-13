@@ -1791,13 +1791,20 @@ fn attempt<T: Scalar>(
                     Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol),
                     None => linsolve(&a, &sigma, &held, &b, bl)?,
                 };
-                let Some(s) = step else {
+                let Some(mut s) = step else {
                     return Ok((z, false, k));
                 };
                 // A step that is not finite (a NaN or infinite Jacobian entry)
                 // fails the attempt (§15.7).
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
+                }
+                // A held component takes s_i = 0 exactly (D223): the pivoted,
+                // row-scaled LU leaves a roundoff step on its identity row.
+                for (x, &hi) in s.iter_mut().zip(&held) {
+                    if hi {
+                        *x = 0.0;
+                    }
                 }
                 let zt: Vec<f64> = (0..nz).map(|i| z[i] + omega * s[i]).collect();
                 let znew = proj(&zt, l, h);
@@ -1847,6 +1854,12 @@ fn attempt<T: Scalar>(
                 };
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
+                }
+                // A held row is the identity's: s_i = -R_i exactly (D223).
+                for i in 0..nz {
+                    if held[i] {
+                        s[i] = b[i];
+                    }
                 }
                 s.iter_mut().for_each(|x| *x *= omega);
                 // Each group's step length (D172): the first of 1, 1/2, …,

@@ -203,6 +203,20 @@ end
         @test _solve_record(run).active["Box.z"][1] == [1]
         @test _solve_record(run).active["Box.z"][2] == [0]
     end
+    @testset "box_held_step: a held component's step is zero exactly (D223)" begin
+        # z[1] is held at 0 at every pseudo-time step and the LU pivots on
+        # row 2; at the seventh step the solved s_1 is 4.6e-18. Kept, it moved
+        # z[1] off its bound and the next step threw the iterate to (10, 0),
+        # where the attempt stalled. With s_1 = 0, z[2] reaches its cap
+        # zmax[2] (1 + x) = 0.18, read at the state the solve sees (D171).
+        run, pp = _run_case("box_held_step", "held_step")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test _end(run, pp, "Box.z") == [0.0, 0.18]
+        rec = _solve_record(run)
+        @test rec.iterations == 8
+        @test rec.active["Box.z"][1] == [0]
+        @test rec.active["Box.z"][2] == [1]
+    end
     @testset "block_steps: step control per block (D172)" begin
         # The arctangent cell's backtracking does not shorten the exponential
         # cell's Newton steps under step_scope block; same roots.

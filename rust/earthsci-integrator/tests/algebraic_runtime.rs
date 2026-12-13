@@ -289,6 +289,28 @@ fn box_state_bound() {
     assert_eq!(active["Box.z"].lower, vec![1]);
 }
 
+/// A component held at its bound by an outward rate takes a zero pseudo-time
+/// step exactly (D223), here beside an upper bound that reads a state (D171).
+/// z[1] is held at 0 at every step and the LU pivots on row 2; at the seventh
+/// step the solved s_1 is 4.6e-18. Kept, it moved z[1] off its bound and the
+/// next step, with z[1] free, threw the iterate to (10, 0), where the attempt
+/// stalled. With s_1 = 0, z[2] reaches its cap zmax[2] (1 + x) = 0.18 at step 8.
+#[test]
+fn box_held_step() {
+    let (run, lp) = run_case("box_held_step", "held_step");
+    assert_eq!(at_end(&run, &lp, "Box.x"), vec![0.0]);
+    assert_eq!(at_end(&run, &lp, "Box.z"), vec![0.0, 0.18]);
+    let TapeRecord::Solve {
+        active, iterations, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 8);
+    assert_eq!(active["Box.z"].lower, vec![0]);
+    assert_eq!(active["Box.z"].upper, vec![1]);
+}
+
 /// Per-block step control (D172): the arctangent cell's backtracking does not
 /// shorten the exponential cell's Newton steps, so the solve takes fewer
 /// iterations; pseudo-time steps per block likewise. Same roots.

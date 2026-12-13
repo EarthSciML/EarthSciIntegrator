@@ -1,0 +1,192 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "box_held_step",
+    "description": "A bounded box whose upper bound reads a state (D171), solved by uncapped pseudo-time from a start where z[1] is held at its lower bound (D223). 0 ~ b - A z, A = ((2, 1), (3, 1)), b = (-0.25, 0.24), 0 <= z <= zcap = zmax (1 + x), zmax = (10, 0.18), beside x' = -x, x(0) = 1. One forward-Euler step of size 1 moves x to 0, so at the state the solve sees zcap = (10, 0.18) and the solution is z = (0, 0.18), z[1] at its lower bound (g = -0.43) and z[2] at its upper one (g = 0.06); with the cap of the run's start, (20, 0.36), it would be (0, 0.24). z[1]'s row of each pseudo-time system is the identity's, and A's column 1 makes the row-scaled LU pivot on row 2, so the solved step leaves a roundoff value on z[1]; z[1] must take a zero step."
+  },
+  "index_sets": {
+    "k": {
+      "kind": "interval",
+      "size": 2
+    }
+  },
+  "models": {
+    "Box": {
+      "variables": {
+        "z": {
+          "type": "unknown",
+          "shape": [
+            "k"
+          ],
+          "default": 0.0,
+          "lb": 0,
+          "ub": "zcap"
+        },
+        "zmax": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            10.0,
+            0.18
+          ]
+        },
+        "b": {
+          "type": "parameter",
+          "shape": [
+            "k"
+          ],
+          "default": [
+            -0.25,
+            0.24
+          ]
+        },
+        "x": {
+          "type": "unknown",
+          "default": 1.0,
+          "description": "a state, x' = -x"
+        },
+        "zcap": {
+          "type": "unknown",
+          "shape": [
+            "k"
+          ],
+          "description": "an observed upper bound that reads the state x, zmax (1 + x)"
+        },
+        "a": {
+          "type": "parameter",
+          "shape": [
+            "k",
+            "k"
+          ],
+          "default": [
+            [
+              2.0,
+              1.0
+            ],
+            [
+              3.0,
+              1.0
+            ]
+          ],
+          "description": "the matrix A, row i column j"
+        }
+      },
+      "equations": [
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "k"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "faq",
+                  "output_idx": [],
+                  "args": [],
+                  "ranges": {
+                    "j": {
+                      "from": "k"
+                    }
+                  },
+                  "expr": {
+                    "op": "*",
+                    "args": [
+                      {
+                        "op": "index",
+                        "args": [
+                          "a",
+                          "i",
+                          "j"
+                        ]
+                      },
+                      {
+                        "op": "index",
+                        "args": [
+                          "z",
+                          "j"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "b",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "x"
+            ],
+            "wrt": "t"
+          },
+          "rhs": {
+            "op": "-",
+            "args": [
+              "x"
+            ]
+          }
+        },
+        {
+          "lhs": "zcap",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "k"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "zmax",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "+",
+                  "args": [
+                    1.0,
+                    "x"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}
