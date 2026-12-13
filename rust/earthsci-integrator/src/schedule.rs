@@ -1866,25 +1866,37 @@ fn build_leaf_at<T: Scalar>(
                     }
                 }
             }
-            // A Theta leaf can read a neighbouring column through a state that
-            // is fixed during the solve. Only edges between unknowns enter W.
+            // Only edges between unknowns enter a Theta leaf's W. Refine
+            // even the cell blocks of a nonpointwise operator: a parameter
+            // stencil can leave its unknowns independent within each cell.
             let auto_solver = l.linsolve.as_ref().is_none_or(|v| v == "auto");
             if tab.family == Family::Theta && in_w(0) && auto_solver && l.coupled.is_none() {
-                if let (Structure::Dense, [op]) = (structure, ops.as_slice()) {
-                    if let Some(planned) = op
-                        .as_any()
-                        .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                let planned = match ops.as_slice() {
+                    [op]
+                        if structure == Structure::Dense
+                            || op.locality_class() != Some("pointwise") =>
                     {
-                        structure = interleaved_blocks(&dofs, &planned.points).unwrap_or(structure);
-                        if let Structure::BlockDiagonal { ncells, n } = structure {
-                            let edges = planned.points.iter().filter_map(|&(_, row, col)| {
-                                Some((
-                                    dofs.binary_search(&row).ok()? / ncells,
-                                    dofs.binary_search(&col).ok()? / ncells,
-                                ))
-                            });
-                            block_reduction = earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(n, edges).map(Arc::new);
-                        }
+                        op.as_any()
+                            .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                    }
+                    _ => None,
+                };
+                if let Some(planned) = planned {
+                    if let Some(Structure::BlockDiagonal { ncells, n }) =
+                        interleaved_blocks(&dofs, &planned.points)
+                    {
+                        structure = Structure::BlockDiagonal { ncells, n };
+                        let edges = planned.points.iter().filter_map(|&(_, row, col)| {
+                            Some((
+                                dofs.binary_search(&row).ok()? / ncells,
+                                dofs.binary_search(&col).ok()? / ncells,
+                            ))
+                        });
+                        block_reduction =
+                            earthsci_integrator_solvers::reduction::BlockReduction::from_pattern(
+                                n, edges,
+                            )
+                            .map(Arc::new);
                     }
                 }
             }
@@ -2778,7 +2790,14 @@ fn scope_plan<T: Scalar>(
             "leaf {id}: partition.reshard needs dt_scope \"shard\" (spec/partitioning.md §6.2)"
         )));
     }
-    let Structure::BlockDiagonal { ncells, n } = x.cells else {
+    // Lanes evaluate cells apart, so every operator must read nothing at
+    // another cell (pointwise locality), not only keep its Jacobian inside
+    // a cell (its coupling, which block_diagonal storage reads; D224).
+    let pointwise = x
+        .ops
+        .iter()
+        .all(|o| o.locality_class().is_none_or(|c| c == "pointwise"));
+    let (Structure::BlockDiagonal { ncells, n }, true) = (x.cells, pointwise) else {
         return Err(Error::Config(format!(
             "leaf {id}: dt_scope {scope:?} needs a leaf of pointwise operators over cells \
              (block_diagonal storage; spec/partitioning.md §2.1)"
@@ -3065,8 +3084,8 @@ fn column_structure<T: Scalar>(
 }
 
 /// A leaf's `cell_block` storage (spec/operator-interface.md §4, §8.3,
-/// D179): every operator whose Jacobian the method forms (`in_w`) is
-/// pointwise with a `structure.block`, those of `cell_block` class name the
+/// D179): every operator whose Jacobian the method forms (`in_w`) has a
+/// `structure.block` (its coupling is pointwise, D224), those of `cell_block` class name the
 /// same cell axes (and there is at least one), and every state variable of
 /// the leaf is whole and holds each cell axis at one dimension, with the
 /// same extents. One block per cell (column-major over the cell axes), each
@@ -3086,7 +3105,7 @@ fn cell_block_structure<T: Scalar>(
         match o.cell_axes() {
             None => {
                 return Err(format!(
-                    "operator {} is not pointwise with a structure.block",
+                    "operator {} has no structure.block (its Jacobian couples cells, or the plan gives no block)",
                     o.name()
                 ))
             }
@@ -3770,6 +3789,31 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 (!tol.hold.is_empty())
                     .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
             };
+            let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
+                // D213: non-finite pure outputs reject the trial even
+                // though they do not contribute to the norm.
+                if gr.skipped.iter().any(|&j| {
+                    coarse.is_some_and(|v| !v[j].to_f64().is_finite())
+                        || !fine[j].to_f64().is_finite()
+                }) {
+                    return f64::NAN;
+                }
+                match coarse {
+                    None if gr.err.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
+                    None => f64::NAN,
+                    Some(v) if !gr.err.is_empty() => {
+                        let mut sum = 0.0;
+                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                            let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
+                            let sc = at + reltol * u0.abs().max(v2.abs());
+                            let r = (v2 - v1) / sc;
+                            sum += r * r;
+                        }
+                        (sum / gr.err.len() as f64).sqrt()
+                    }
+                    Some(_) => 0.0,
+                }
+            };
             // D211: the first pair's size is estimated from the child's
             // leaves at the state the leading nodes leave.
             if proposal.is_nan() {
@@ -3806,13 +3850,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
-                let y1 = if event.is_none() || probe {
+                let (y1, p1) = if event.is_none() || probe {
                     let mut y1 = y.clone();
                     self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
-                    Some(y1)
+                    (Some(y1), p1)
                 } else {
-                    None
+                    (None, None)
                 };
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
@@ -3830,33 +3875,40 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 drop(trial);
-                // Near a switch at the trial's start, the regime labels
-                // can differ even when the states agree to tolerance.
-                let e = match &y1 {
-                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
-                    None => f64::NAN,
-                    Some(y1) if !gr.err.is_empty() => {
-                        let mut sum = 0.0;
-                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
-                            let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
-                            let sc = at + reltol * u0.abs().max(v2.abs());
-                            let r = (v2 - v1) / sc;
-                            sum += r * r;
+                let mut e = trial_error(y1.as_deref(), &y2);
+                // D223: a failed comparison across regimes can include a
+                // jump. Estimate the error of the two halves against four
+                // quarters in the starting regime. Passing probes do not
+                // need the extra leading solve on the coarse endpoint.
+                if e.is_finite() && e > 1.0 {
+                    if let (Some(p1), Some(mut yb), Some(l), Some(ra)) = (p1, y1, loc, &regime) {
+                        restore(self, mark);
+                        self.p = p1;
+                        let coarse_regime = self
+                            .lead(&gr.child, after, &mut yb, b)
+                            .and_then(|_| l.eval(&yb, &self.p, b));
+                        restore(self, mark);
+                        if coarse_regime
+                            .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
+                        {
+                            let counts = (self.rhs_calls, self.integral, self.stop_states.len());
+                            let _reuse = tol
+                                .reuse_jacobian
+                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+                            let quarters = self.probe_quarters(
+                                &gr.child, after, l, &masks, ra, &y, history.clone(), a, b,
+                                &hold_scope,
+                            );
+                            restore(self, mark);
+                            self.rhs_calls = counts.0;
+                            self.integral = counts.1;
+                            self.stop_states.truncate(counts.2);
+                            if let Ok(Some(y4)) = quarters {
+                                e = 2.0 * trial_error(Some(&y4), &y2);
+                            }
                         }
-                        (sum / gr.err.len() as f64).sqrt()
                     }
-                    Some(_) => 0.0,
-                };
-                // D213: a pure output is not in the norm, but a non-finite
-                // value of it rejects the trial as a non-finite E does.
-                let e = if gr.skipped.iter().all(|&j| {
-                    y1.as_ref().is_none_or(|v| v[j].to_f64().is_finite())
-                        && y2[j].to_f64().is_finite()
-                }) {
-                    e
-                } else {
-                    f64::NAN
-                };
+                }
                 let q = if e == 0.0 {
                     1.0 / QMAX
                 } else {
@@ -3991,6 +4043,50 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         }
         Ok(n)
+    }
+
+    /// Four steps on the pre-switch interval, with the same starting
+    /// regime as the two halves. Only use the estimate when every boundary
+    /// remains in that regime on the live masks (D223).
+    #[allow(clippy::too_many_arguments)]
+    fn probe_quarters(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        locate: &GroupLocate,
+        masks: &[Option<Vec<bool>>],
+        regime: &Regime,
+        y: &[T],
+        mut history: Vec<Vec<f64>>,
+        a: f64,
+        b: f64,
+        scope: &impl Fn() -> Option<TrialHoldScope>,
+    ) -> Result<Option<Vec<T>>, Error> {
+        let m = a + (b - a) / 2.0;
+        let times = [a, a + (m - a) / 2.0, m, m + (b - m) / 2.0, b];
+        if times.windows(2).any(|t| t[0] >= t[1]) {
+            return Ok(None);
+        }
+        let crossed = |state: &[T], params: &[f64], t| {
+            locate
+                .eval(state, params, t)
+                .map(|r| locate.changed(masks, regime, &r).iter().any(|&c| c))
+        };
+        let trial = scope();
+        let mut y4 = y.to_vec();
+        for (i, t) in times.windows(2).enumerate() {
+            if i != 0 {
+                history = self.lead(child, after, &mut y4, t[0])?;
+                if crossed(&y4, &self.p, t[0])? {
+                    return Ok(None);
+                }
+            }
+            self.rest(child, after, &mut history, &mut y4, t[0], t[1])?;
+        }
+        drop(trial);
+        let mut yb = y4.clone();
+        self.lead(child, after, &mut yb, b)?;
+        Ok((!crossed(&yb, &self.p, b)?).then_some(y4))
     }
 
     /// Locates the switch of a trial from `a` to `b` that crossed

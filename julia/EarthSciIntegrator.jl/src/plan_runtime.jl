@@ -948,9 +948,10 @@ The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
 The first `nown` are the leaf's own; the rest are its frozen operators
 (D145). `jac_indices` identifies the operators whose Jacobian the method
-forms. The leaf's storage is `block_diagonal` when every operator is
-pointwise with `structure.block` and the leaf's state variables are all
-arrays of one shape or all scalars: `ncells` that shape's cells (1 for
+forms. The leaf's storage is `block_diagonal` when every operator has a
+`structure.block` of class `block_diagonal` (D224), every operator is
+pointwise or `block_solver` names a block solver, and the leaf's state
+variables are all arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3). When `block_solver` names `block_lu` or `sparse_block_lu`,
@@ -966,7 +967,10 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     # A leaf restricted to a group of a subcycle (D196) holds some elements
     # of its variables: a variable is the leaf's when any of its DOFs is.
     vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, _var_dofs(L, x))]
-    st = if all(o -> o.blockable, ops)
+    # An operator with a block but a column or stencil locality (D224) keeps
+    # its column storage unless a block solver asks for the blocks: a
+    # `banded` leaf of such operators factors its columns as before.
+    st = if all(o -> o.blockable, ops) && (block_solver !== nothing || all(o -> o.class == "pointwise", ops))
         block_structure(L, vars, loc)
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
@@ -1010,7 +1014,7 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
     isempty(jac_ops) && return "the method forms no operator's Jacobian"
     axes = nothing
     for o in jac_ops
-        (o isa PlannedOperator && o.cellblock !== nothing) || return "operator $(opname(o)) is not pointwise with a structure.block"
+        (o isa PlannedOperator && o.cellblock !== nothing) || return "operator $(opname(o)) has no structure.block (its Jacobian couples cells, or the plan gives no block)"
         a = first(o.cellblock)
         isempty(a) && continue
         axes === nothing && (axes = a)
@@ -1953,7 +1957,9 @@ function planned_operator(
         column = (axis, dims)
     end
     cellblock = nothing
-    if entry["locality"]["class"] == "pointwise" && haskey(st, "block") && shapes !== nothing
+    # The plan gives `structure.block` to an operator whose coupling is
+    # pointwise (spec/plan.md §5.4, D224), whatever its locality class.
+    if haskey(st, "block") && shapes !== nothing
         cellblock = (collect(String, get(st["block"], "cell_axes", ())), shapes)
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
@@ -2013,18 +2019,17 @@ end
 
 """
 Whether a planned operator's leaf storage can be block diagonal, one
-element per state per cell: pointwise, with a `block` of class
+element per state per cell: a `block` (its coupling pointwise, D224) of class
 `block_diagonal`. A `cell_block` structure keeps elements along other axes
 inside a cell's block (D123); a solve takes its blocks from the plan
 instead ([`solve_blocks`](@ref)).
 """
-_blockable(entry) = entry["locality"]["class"] == "pointwise" && haskey(entry["structure"], "block") &&
-    entry["structure"]["class"] == "block_diagonal"
+_blockable(entry) = haskey(entry["structure"], "block") && entry["structure"]["class"] == "block_diagonal"
 
 """
 The structure of a planned operator: the structure a leaf of this operator
 alone has (spec/operator-interface.md §8.3). It is `block_diagonal` when the
-operator is pointwise with `structure.block` and the state variables it
+operator has a `structure.block` of class `block_diagonal` and the state variables it
 writes are all arrays of one shape (`ncells` its cells) or all scalars
 (`ncells` = 1), with `n` the number of those variables; otherwise `dense`.
 The model's other states do not matter. A leaf of several planned operators

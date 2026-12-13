@@ -1615,41 +1615,51 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.writes.clone()
     }
     fn structure_over(&self, dofs: &[usize], _n_model: usize) -> Result<Structure, String> {
-        // §8.3: block_diagonal when every operator of the leaf is pointwise
-        // with structure.block and the leaf's own state variables (those
+        // §8.3: block_diagonal when every operator of the leaf has a
+        // structure.block of class block_diagonal and the leaf's own state variables (those
         // with a DOF in `dofs`) are all arrays of one shape (ncells its
         // cells) or all scalars (ncells = 1), n being their number. The
         // model's other states do not matter.
         if !self.blockable {
             return Ok(Structure::Dense);
         }
-        // The leaf's own states: those with a DOF in `dofs`. Each must be
-        // whole (every DOF of it in the leaf) and they must make up the
-        // leaf, so that, states being contiguous in canonical order, the
-        // leaf's state vector is species-major with ncells cells: leaf index
-        // k·ncells + c is cell c of the k-th own state.
-        let mut own: Vec<&Vec<usize>> = Vec::new();
-        let mut whole = 0;
+        // Each state must have the same shape and contribute the same cells.
+        // A grouped subcycle (D196) can contribute a subset of those cells.
+        // In canonical order the leaf is still species-major: leaf index
+        // k·ncells + c is cell c of the k-th state.
+        let mut layout: Option<(&[usize], usize, &[usize])> = None;
+        let mut covered = 0;
+        let mut n = 0;
         for (start, ext) in &self.states {
             let len: usize = ext.iter().product();
             let lo = dofs.partition_point(|&j| j < *start);
             let hi = dofs.partition_point(|&j| j < start + len);
-            if hi > lo {
-                if hi - lo != len {
-                    return Ok(Structure::Dense);
-                }
-                own.push(ext);
-                whole += len;
+            if lo == hi {
+                continue;
             }
+            let cells = &dofs[lo..hi];
+            let (shape, first_start, first_cells) = *layout.get_or_insert((ext, *start, cells));
+            if ext.as_slice() != shape
+                || cells.len() != first_cells.len()
+                || (cells.len() != len
+                    && !cells
+                        .iter()
+                        .map(|&j| j - *start)
+                        .eq(first_cells.iter().map(|&j| j - first_start)))
+            {
+                return Ok(Structure::Dense);
+            }
+            covered += cells.len();
+            n += 1;
         }
-        let Some(&shape) = own.first() else {
+        let Some((_, _, first_cells)) = layout else {
             return Ok(Structure::Dense);
         };
-        let ncells: usize = shape.iter().product();
-        if whole != dofs.len() || own.iter().any(|e| *e != shape) {
+        if covered != dofs.len() {
             return Ok(Structure::Dense);
         }
-        // A pointwise operator's entries in the leaf stay inside their cell.
+        let ncells = first_cells.len();
+        // The operator's Jacobian entries in the leaf stay inside their cell.
         let loc = |j: usize| dofs.binary_search(&j).ok();
         for &(_, r, c) in &self.points {
             if let (Some(lr), Some(lc)) = (loc(r), loc(c)) {
@@ -1661,10 +1671,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
                 }
             }
         }
-        Ok(Structure::BlockDiagonal {
-            ncells,
-            n: own.len(),
-        })
+        Ok(Structure::BlockDiagonal { ncells, n })
     }
     fn locality_class(&self) -> Option<&str> {
         Some(&self.class)
@@ -4898,9 +4905,10 @@ fn build_operator(
     // A cell_block structure keeps elements along other axes inside a cell's
     // block, which this storage (one element per state per cell) cannot
     // hold; a solve takes its blocks from the plan instead (solve_blocks).
-    let blockable = entry["locality"]["class"].as_str() == Some("pointwise")
-        && st.get("block").is_some()
-        && st["class"].as_str() == Some("block_diagonal");
+    // The plan gives `structure.block` to an operator whose coupling is
+    // pointwise (spec/plan.md §5.4, D224), whatever its locality class: the
+    // block itself says the Jacobian keeps every coupling inside a cell.
+    let blockable = st.get("block").is_some() && st["class"].as_str() == Some("block_diagonal");
     let structure = match ncells {
         Some(ncells) if blockable => {
             if let Some((_, r, c)) = points.iter().find(|(_, r, c)| r % ncells != c % ncells) {
@@ -4950,9 +4958,7 @@ fn build_operator(
             .keys()
             .map(|x| shapes.get(x).cloned().unwrap_or_default())
             .collect(),
-        cell_axes: (entry["locality"]["class"].as_str() == Some("pointwise")
-            && st.get("block").is_some())
-        .then(|| {
+        cell_axes: st.get("block").is_some().then(|| {
             st["block"]["cell_axes"].as_array().map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(str::to_string))
