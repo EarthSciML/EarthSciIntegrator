@@ -262,7 +262,7 @@ end
 
 `EarthSciAST.esm_problem(input, tspan; u0, kwargs...)`, every unknown nothing
 gives a starting value (no `default`, initial condition or `ic` equation:
-EarthSciAST's `E_TREEWALK_MISSING_INITIAL_VALUE`) starting from `fill` (D226).
+EarthSciAST's `E_TREEWALK_MISSING_INITIAL_VALUE`) starting from `fill` (D229).
 A model may leave such an unknown's value to each run, as an inline test's
 `initial_conditions` does (esm-spec §6.6.2); the planner builds its documents
 with `fill` 0, so they are sampled as an unknown that starts at zero is
@@ -341,7 +341,7 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[], probes
     # The problem whose program is kept is built as that program
     # (EarthSciAST's `program_build`), so `rhs_program` returns it rather than
     # lowering the document a second time.
-    # An unknown the document gives no starting value starts at zero (D226).
+    # An unknown the document gives no starting value starts at zero (D229).
     prob = if isempty(fed)
         esm_problem_unset_initial(flat, time, 0.0; compiler = :native, program_build = true)
     else

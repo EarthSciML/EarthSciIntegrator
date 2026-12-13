@@ -220,7 +220,7 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written. An
     # unknown the document gives no starting value starts from NaN: a run
-    # supplies it (D218, D226).
+    # supplies it (D218, D229).
     prob, prog, u0 = with_plan_document_error(path, opname) do
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = esm_problem_unset_initial(flat, tspan, NaN; compiler = :native)
@@ -950,9 +950,10 @@ The planned operators `ops` of leaf `id` bound to the leaf's state, the
 union of their `writes` in canonical order (spec/operator-interface.md §8.2).
 The first `nown` are the leaf's own; the rest are its frozen operators
 (D145). `jac_indices` identifies the operators whose Jacobian the method
-forms. The leaf's storage is `block_diagonal` when every operator is
-pointwise with `structure.block` and the leaf's state variables are all
-arrays of one shape or all scalars: `ncells` that shape's cells (1 for
+forms. The leaf's storage is `block_diagonal` when every operator has a
+`structure.block` of class `block_diagonal` (D224), every operator is
+pointwise or `block_solver` names a block solver, and the leaf's state
+variables are all arrays of one shape or all scalars: `ncells` that shape's cells (1 for
 scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3). When `block_solver` names `block_lu` or `sparse_block_lu`,
@@ -968,7 +969,10 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     # A leaf restricted to a group of a subcycle (D196) holds some elements
     # of its variables: a variable is the leaf's when any of its DOFs is.
     vars = [x for x in sort!(collect(keys(L.offset))) if any(d -> loc[d] > 0, _var_dofs(L, x))]
-    st = if all(o -> o.blockable, ops)
+    # An operator with a block but a column or stencil locality (D224) keeps
+    # its column storage unless a block solver asks for the blocks: a
+    # `banded` leaf of such operators factors its columns as before.
+    st = if all(o -> o.blockable, ops) && (block_solver !== nothing || all(o -> o.class == "pointwise", ops))
         block_structure(L, vars, loc)
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
@@ -1012,7 +1016,7 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, vars, n)
     isempty(jac_ops) && return "the method forms no operator's Jacobian"
     axes = nothing
     for o in jac_ops
-        (o isa PlannedOperator && o.cellblock !== nothing) || return "operator $(opname(o)) is not pointwise with a structure.block"
+        (o isa PlannedOperator && o.cellblock !== nothing) || return "operator $(opname(o)) has no structure.block (its Jacobian couples cells, or the plan gives no block)"
         a = first(o.cellblock)
         isempty(a) && continue
         axes === nothing && (axes = a)
@@ -1230,18 +1234,21 @@ function plan_problem(
     arrays && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
     names = schedule_operators(schedule)
-    isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
-    function checked_path(op, kind)
-        rel = "derived/$op.$kind.esm"
+    # A plan with no right-hand-side or residual document has the state
+    # document instead (spec/plan.md §6.11, D226).
+    isempty(names) && !haskey(plan["derived"], STATE_DOCUMENT) &&
+        throw(ConfigError("the plan's schedule advances no operator and the plan has no state document"))
+    function checked_rel(rel, what)
         entry = get(plan["derived"], rel, nothing)
-        entry === nothing && throw(ConfigError("operator '$op': the plan lists no derived document $rel"))
+        entry === nothing && throw(ConfigError("$what: the plan lists no derived document $rel"))
         path = joinpath(dir, rel)
-        isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
+        isfile(path) || throw(ConfigError("$what: $rel is missing from the plan directory"))
         bytes = read(path)
         h = bytes2hex(sha256(bytes))
-        h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
+        h == entry["sha256"] || throw(ConfigError("$what: $rel does not match the plan's hash (the plan is stale)"))
         return path, h, bytes
     end
+    checked_path(op, kind) = checked_rel("derived/$op.$kind.esm", "operator '$op'")
     # Each derived document is built once (§8.1), whichever reader asks first.
     function build_doc(op, kind)
         path, h, _ = checked_path(op, kind)
@@ -1321,15 +1328,20 @@ function plan_problem(
     timed = Dict{String, PlanDocument}(
         n => doc(n, "time_derivative") for n in names if haskey(plan["derived"], "derived/$n.time_derivative.esm")
     )
-    # The layout comes from the first operator's right-hand side; every other
+    # The layout comes from the first operator's right-hand side, or the
+    # state document of a plan with none (spec/plan.md §6.11); every other
     # document must declare the same states (§8.2). The parameters are the
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
-    first_rhs = built[first(names)][1]
+    state_doc = if isempty(names)
+        path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
+        build_plan_document(path, "state", tspan; arrays)
+    end
+    first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
     held_of(n) = String[String(x) for x in get(plan["operators"][n], "held", Any[])]
-    L = canonical_layout(first_rhs; skip = held_of(first(names)))
+    L = canonical_layout(first_rhs; skip = isempty(names) ? String[] : held_of(first(names)))
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
@@ -1339,7 +1351,10 @@ function plan_problem(
     end
     defaults = Dict{String, Float64}()
     alldocs(n) = filter(!isnothing, haskey(timed, n) ? [built[n]..., timed[n]] : [built[n]...])
-    for (n, d) in vcat([(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed]),
+    for (n, d) in vcat(
+                [(n, d) for n in names for d in alldocs(n)], [(k[1], d) for (k, d) in observed],
+                state_doc === nothing ? [] : [("state", state_doc)]
+            ),
             s in EarthSciAST.parameters(d.prog)
         s.default === nothing &&
             throw(ConfigError("operator '$n': parameter $(s.name) of $(basename(d.path)) has no default (spec/operator-interface.md §8.2)"))
@@ -1392,6 +1407,7 @@ function plan_problem(
         for ((n, _), d) in observed
             check_slots(n, d, true)
         end
+        state_doc === nothing || check_slots("state", state_doc, true)
         root = cache_root === nothing ? joinpath(dir, "data-cache") : String(cache_root)
         F = forcing_runtime(mfile, plan, tspan, sort!(collect(readers)); cache_root = root, url_overrides, flat = mflat)
     end
@@ -1521,6 +1537,10 @@ function plan_problem(
             op = _with_forcing(op, F)
         end
         push!(ops, n => op)
+    end
+    if state_doc !== nothing
+        r = bind_document(state_doc, L, pnames, "state")
+        u0 = r.u0[r.perm]
     end
     # §8.4.5: use the first operator's derived document to detect and
     # evaluate initial conditions that read data. It also holds the
@@ -1855,7 +1875,7 @@ data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan) =
 """The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5)."""
 function data_initial_state(file, F, tspan, L::DofLayout)
     prob = try
-        data_problem(file, F, tspan)
+        esm_problem_unset_initial(file, tspan, NaN; compiler = :native, providers = F.providers)
     catch e
         e isa InterruptException && rethrow()
         throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))
@@ -1939,7 +1959,9 @@ function planned_operator(
         column = (axis, dims)
     end
     cellblock = nothing
-    if entry["locality"]["class"] == "pointwise" && haskey(st, "block") && shapes !== nothing
+    # The plan gives `structure.block` to an operator whose coupling is
+    # pointwise (spec/plan.md §5.4, D224), whatever its locality class.
+    if haskey(st, "block") && shapes !== nothing
         cellblock = (collect(String, get(st["block"], "cell_axes", ())), shapes)
     end
     # An operator run only frozen has no Jacobian document (D151): it gives
@@ -1999,18 +2021,17 @@ end
 
 """
 Whether a planned operator's leaf storage can be block diagonal, one
-element per state per cell: pointwise, with a `block` of class
+element per state per cell: a `block` (its coupling pointwise, D224) of class
 `block_diagonal`. A `cell_block` structure keeps elements along other axes
 inside a cell's block (D123); a solve takes its blocks from the plan
 instead ([`solve_blocks`](@ref)).
 """
-_blockable(entry) = entry["locality"]["class"] == "pointwise" && haskey(entry["structure"], "block") &&
-    entry["structure"]["class"] == "block_diagonal"
+_blockable(entry) = haskey(entry["structure"], "block") && entry["structure"]["class"] == "block_diagonal"
 
 """
 The structure of a planned operator: the structure a leaf of this operator
 alone has (spec/operator-interface.md §8.3). It is `block_diagonal` when the
-operator is pointwise with `structure.block` and the state variables it
+operator has a `structure.block` of class `block_diagonal` and the state variables it
 writes are all arrays of one shape (`ncells` its cells) or all scalars
 (`ncells` = 1), with `n` the number of those variables; otherwise `dense`.
 The model's other states do not matter. A leaf of several planned operators

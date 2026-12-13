@@ -960,6 +960,7 @@ An error writing the file throws and marks the run unsuccessful.
 """
 function forward!(run::Run; history::Bool = false, checkpoint_dir::Union{Nothing, AbstractString} = nothing)
     return try
+        check_initial_state(run.prob, run.u0)
         checkpoint_dir === nothing && return _forward!(run, Checkpoint[], nothing, history || run.functional !== nothing)
         path, io = mktemp(abspath(checkpoint_dir))
         try
@@ -973,6 +974,18 @@ function forward!(run::Run; history::Bool = false, checkpoint_dir::Union{Nothing
         empty!(run.pending_outputs)
         rethrow()
     end
+end
+
+# Reject D229 placeholders unless a solve supplies the algebraic unknown.
+function check_initial_state(prob::ToyProblem, u)
+    for (name, dofs) in prob.variables
+        for i in dofs
+            if isnan(prob.u0[i]) && isnan(u[i]) && !any(info -> i in info.dofs, values(prob.algebraic))
+                throw(ConfigError("no starting value for $name (D229): supply it in the run's initial state"))
+            end
+        end
+    end
+    return nothing
 end
 
 function record_output!(run, streams, stream_only, t, u)
@@ -1231,6 +1244,7 @@ time, in order; `q` is the integrated functional of a functional over time
 (`nothing` otherwise).
 """
 function replay(run::Run, u0 = run.u0, p = run.p; tape::Tape = run.tape)
+    check_initial_state(run.prob, u0)
     K = length(run.bounds) - 1
     if isempty(tape.records) && (K > 0 || run.tspan[1] != run.tspan[2])
         throw(ReplayMismatchError("replay requires a recorded tape"))

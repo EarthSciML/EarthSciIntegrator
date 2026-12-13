@@ -177,7 +177,7 @@ _param(O, name) = findfirst(s -> s.name == name, EarthSciIntegrator.EarthSciAST.
 end
 
 # A document read from memory whose subsystem `ref` is relative to the file it
-# came from (D226): `base_path` resolves it, as loading the file would. The
+# came from (D229): `base_path` resolves it, as loading the file would. The
 # same document as rust/earthsci-integrator-planner/tests/observed.rs.
 @testset "a document with a file-relative subsystem ref" begin
     dir = mktempdir()

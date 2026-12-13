@@ -2,6 +2,9 @@
 # §5.2.2), operator structure (§5.4), the Gershgorin bound (§5.4, §5.5.2), the
 # derived documents (§6) and validation (§8).
 
+"""The path of the state document (spec/plan.md §6.11, D226) in a plan directory."""
+const STATE_DOCUMENT = "derived/state.esm"
+
 """
     DerivedDocument
 
@@ -720,11 +723,16 @@ The observed a named intermediate of EarthSciASTDiff stands for
 function intermediate_observed(n::AbstractString)
     i = findlast('.', n)
     scope, base = i === nothing ? ("", n) : (n[1:i], n[(i + 1):end])
-    (length(base) > 4 && base[1:4] in ("_du_", "_dp_", "_df_")) || return String(n)
-    rest = rstrip(base[5:end], '_')
+    pre = findfirst(p -> startswith(base, p), ("_du_", "_dp_", "_df_"))
+    pre === nothing && return String(n)
+    # Byte-index arithmetic stays on char boundaries (`prevind`/`nextind`)
+    # so non-ASCII names such as `η_ω` pass through.
+    rest = rstrip(SubString(base, 5), '_')
     j = findlast('_', rest)
-    (j === nothing || j == 1 || j == length(rest) || !all(isdigit, rest[(j + 1):end])) && return String(n)
-    return scope * rest[1:(j - 1)]
+    j === nothing && return String(n)
+    mid, k = SubString(rest, 1, prevind(rest, j)), SubString(rest, nextind(rest, j))
+    (isempty(mid) || isempty(k) || !all(isdigit, k)) && return String(n)
+    return scope * mid
 end
 
 """
@@ -732,14 +740,16 @@ end
 definition references a state, transitively (§5.4). A named intermediate
 counts as the observed it stands for.
 """
-function linear_in_u(m::PlanModel, entries)
-    names = Set{String}(intermediate_observed(n) for en in entries for n in EarthSciAST.free_variables(en.band.coef))
-    return state_independent(m, names)
+function linear_in_u(m::PlanModel, sv, entries)
+    names = (n for en in entries for n in EarthSciAST.free_variables(en.band.coef))
+    return state_independent(m, sv, names)
 end
 
-function state_independent(m::PlanModel, names)
-    any(n -> is_state(m, n), names) && return false
-    for o in live_observeds(m, names), r in get(m.observed_rhs, o, ASTExpr[])
+function state_independent(m::PlanModel, sv, names)
+    # ASTDiff avoids collisions with declarations in the differentiated system.
+    resolved = Set{String}(haskey(sv.variables, n) ? n : intermediate_observed(n) for n in names)
+    any(n -> is_state(m, n), resolved) && return false
+    for o in live_observeds(m, resolved), r in get(m.observed_rhs, o, ASTExpr[])
         any(n -> is_state(m, n), EarthSciAST.free_variables(r)) && return false
     end
     return true
@@ -750,7 +760,7 @@ Linearity from the local derivatives before recurrence composition (§5.4).
 A path through a recurrence is linear if its incoming bands and the lag
 bands along the path are state-independent.
 """
-function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
+function pattern_linearity(m::PlanModel, sv, ext::EarthSciASTDiff.ExtendedBands)
     recurrence_rows = Dict(r.name => EarthSciASTDiff.JacEntry[] for r in ext.recurrences)
     for en in ext.rec_rows
         push!(recurrence_rows[en.u], en)
@@ -790,7 +800,7 @@ function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
     for en in ext.rows
         reaches_state(en.v) && record_band!(en.band)
     end
-    return state_independent(m, Set{String}(intermediate_observed(n) for n in names))
+    return state_independent(m, sv, names)
 end
 
 function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
@@ -801,7 +811,7 @@ function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
         refuse_failing_term(b, ctx, op.terms)
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate operator $(op.name): " * sprint(showerror, e))
     end
-    return pattern_linearity(ctx.model, ext)
+    return pattern_linearity(ctx.model, sv, ext)
 end
 
 """`true` when the operator's right-hand-side document references `t` in a state equation or in the definition of an observed it keeps (§5.4)."""
@@ -1008,6 +1018,21 @@ function sparse_cell_block_plan(blocks)
     )
 end
 
+"""
+    coupling(op, m, axes) -> Symbol
+
+The operator's **coupling** (§5.4, D224): the class §5.2.4 gives its terms'
+structure-only band lists without their argument bands, so only the states
+its right-hand side reads, and at which cells, count. What an operator
+reference reads in a parameter or observed array, a stencil on values fixed
+during the solve, couples no two cells of the Jacobian: it widens the
+locality, not the coupling, which is never wider. `structure.block` reads it.
+"""
+function coupling(op::PlanOperator, m::PlanModel, axes::Axes)
+    states = BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[]) if !x.argument]
+    return first(classify_bands(states, m.shapes, axes, m.sizes))
+end
+
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
@@ -1018,18 +1043,20 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
     end
     loc = need_locality(op)
+    # The block reads the coupling, not the locality (§5.4, D224).
+    cpl = is_algebraic(op) ? loc : coupling(op, m, axes)
     # The class and factorization use the same cell layout. An operator
     # run only frozen has no Jacobian to factor (D151, D195).
     cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
     blocks = nothing
     if !frozen_only && !(cls in (:empty, :block_diagonal))
         cax = cell_axes(axes, a)
-        cax === nothing || (blocks = sparse_cell_blocks(a, cax, loc === :pointwise))
+        cax === nothing || (blocks = sparse_cell_blocks(a, cax, cpl === :pointwise))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),
-        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.entries)),
+        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.sv, a.entries)),
         "depends_on_t" => depends_on_t(m, op),
         "bands" => Any[a.band_dicts...]
     )
@@ -1037,16 +1064,18 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     # The footprint and the bandwidth read the pattern the locality and radius
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
-    if loc === :pointwise && cls === :cell_block
+    if cpl === :pointwise && cls === :cell_block
         s["block"] = sparse_cell_block_plan(blocks)
-    elseif loc === :pointwise && cls === :block_diagonal
+    elseif cpl === :pointwise && cls === :block_diagonal
         factorization = EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls)
         p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
             "vars" => Any[p["block_vars"]...], "ordering" => Any[p["ordering"]...],
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
         )
-    elseif loc === :column
+    end
+    # A column or stencil operator may have a block too (D224).
+    if loc === :column
         # Only bands into the operator's own states set the bandwidth: a
         # state it only reads is held during its step (D143).
         w = Set(op.writes)
@@ -1214,6 +1243,13 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             b.observed_docs[path] = d
             derived[path] = Dict{String, Any}("kind" => "switching", "operator" => n.id, "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
         end
+    end
+    # §6.11 (D226): with no right-hand-side or residual document, the state
+    # document, from which a runtime takes the layout, u0 and parameters.
+    if isempty(names)
+        d = DerivedDocument(rhs_document(m, "state", Term[]))
+        b.observed_docs[STATE_DOCUMENT] = d
+        derived[STATE_DOCUMENT] = Dict{String, Any}("kind" => "state", "sha256" => bytes2hex(sha256(Vector{UInt8}(d.bytes))))
     end
     # D196: the coupling test of each subcycle with group, after the map and
     # limit documents, before pass 8.

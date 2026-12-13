@@ -190,7 +190,7 @@ pub(crate) fn pattern_linearity(
         std::iter::once(&band.coef)
             .chain(&band.cidx)
             .chain(&band.guard)
-            .all(|expr| crate::structure::state_independent(expr, state_dependent))
+            .all(|expr| crate::structure::state_independent(expr, sv, state_dependent))
     };
     let mut memo = HashMap::new();
     Ok(ext.rows.iter().all(|en| {

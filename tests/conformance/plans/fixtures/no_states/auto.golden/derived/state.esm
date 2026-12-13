@@ -1,0 +1,1 @@
+{"esm":"2.6.0","index_sets":{},"metadata":{"name":"state"},"models":{"S":{"equations":[],"variables":{"a":{"default":2.0,"type":"parameter"}}}}}

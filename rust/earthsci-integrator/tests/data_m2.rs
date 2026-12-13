@@ -288,6 +288,11 @@ fn initial_state_reads_data_with_algebraic_equation() {
     let toys = repo().join("tests/conformance/toys");
     let mut doc: Value =
         serde_json::from_slice(&std::fs::read(toys.join("data_decay_ic.esm")).unwrap()).unwrap();
+    let decay = &mut doc["models"]["Decay"];
+    decay["variables"]["y"] = json!({"type": "unknown", "units": "1"});
+    decay["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": 0.0
+    }));
     for (_, src) in doc["data_sources"].as_object_mut().unwrap() {
         let t = src["source"]["url_template"].as_str().unwrap();
         src["source"]["url_template"] = json!(toys.join(t).to_string_lossy());
@@ -316,8 +321,9 @@ fn initial_state_reads_data_with_algebraic_equation() {
         eprintln!("the model itself does not build: {e}");
     }
     let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
-    // Decay.u (S_i = 1 + i/4) and Alg.z's default, in canonical order.
-    assert_eq!(lp.problem.u0, [0.0, 1.0, 1.25, 1.5]);
+    // Decay.u uses data, Alg.z keeps its default, and Decay.y is for the run.
+    assert_eq!(&lp.problem.u0[..4], [0.0, 1.0, 1.25, 1.5]);
+    assert!(lp.problem.u0[lp.state_dofs["Decay.y"][0]].is_nan());
 }
 
 /// A data-fed parameter read only by a map operator's source (spec/plan.md

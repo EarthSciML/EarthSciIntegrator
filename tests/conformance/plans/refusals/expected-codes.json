@@ -99,6 +99,10 @@
     "code": "duplicate_node_id",
     "at": "/schedule/sequence/1/id"
   },
+  "empty-sequence-with-operator": {
+    "code": "operator_not_advanced",
+    "at": "/schedule"
+  },
   "forcing-records-invalid": {
     "code": "forcing_records_invalid",
     "at": "/model"

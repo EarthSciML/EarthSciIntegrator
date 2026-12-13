@@ -710,7 +710,9 @@ impl<T: Scalar> MatrixStorage<T> {
 
     pub(crate) fn for_solver(structure: Structure, n: usize, kind: LinsolveKind) -> Self {
         match (structure, kind) {
-            (Structure::BlockDiagonal { ncells, n }, LinsolveKind::SparseBlockLu) => {
+            // The lanes partition all `n` DOFs of the state, not the
+            // structure's `n` DOFs per cell.
+            (Structure::BlockDiagonal { ncells, .. }, LinsolveKind::SparseBlockLu) => {
                 Self::SparseBlock(SparseBlockMatrix::uniform(ncells, n))
             }
             _ => Self::zeros(structure, n),
@@ -2833,6 +2835,13 @@ mod tests {
             .unwrap(),
             1,
             &one,
+        );
+        run(
+            "sparse_block_lu, two lanes",
+            MatrixStorage::for_solver(block, 12, LinsolveKind::SparseBlockLu),
+            LinearSolver::new(LinsolveKind::SparseBlockLu, block, 12).unwrap(),
+            2,
+            &|i, c| i * 2 + c,
         );
         let cells = Arc::new(CellBlockLayout::new(6, vec![(0..6).collect()]).unwrap());
         run(

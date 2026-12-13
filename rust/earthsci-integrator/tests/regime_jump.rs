@@ -146,10 +146,39 @@ fn a_map_that_jumps_at_the_switch() {
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
 
     event_error_is_controlled_after_a_cancelling_trial();
+    whole_substep_past_the_switch_at_the_pre_switch_check();
+}
+
+/// D223: with Forward Euler, which decays faster than the solution, the
+/// single substep of the check before the switch reaches the switch ahead
+/// of the two halves the location followed, and the map after the leaf
+/// takes the new regime there: its difference from the halves is the jump
+/// of `z`, not an error of the smooth piece. Each cell's switch is still
+/// located once, and the outcome is the solution to the tolerance.
+fn whole_substep_past_the_switch_at_the_pre_switch_check() {
+    for (i, &max) in [0.5, 0.37, 0.23].iter().enumerate() {
+        let mut rc = config(max, 1e-4);
+        rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0] =
+            json!({"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"});
+        let test = format!("forward_euler_{i}");
+        let (l0, _, _) = locate_stats();
+        let (out, spec) = run(&test, &rc, "regime_jump.esm");
+        let (l1, _, _) = locate_stats();
+        assert_eq!(l1 - l0, 2, "{test}: located switches for two cells");
+        assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0], "{test}");
+        for (c, (&xi, &k)) in last(&out, &spec, "Box.x").iter().zip(&K).enumerate() {
+            let ts = (1.0 / XC).ln() / k;
+            let exact = XC * (-k * (T - ts) / 2.0).exp();
+            assert!(
+                (xi - exact).abs() < 1e-5,
+                "{test}: cell {c}: x {xi} vs {exact}"
+            );
+        }
+    }
 }
 
 fn event_error_is_controlled_after_a_cancelling_trial() {
-    let rc = json!({
+    let mut rc = json!({
         "esm_integrator": "0.1.0",
         "model": "model.esm",
         "operators": {"dyn": {"select": {"variables": ["Box.x", "Box.z"]}}},
@@ -163,4 +192,32 @@ fn event_error_is_controlled_after_a_cancelling_trial() {
     // unchecked event trial would give z = 3/256 instead of 1/64.
     let z = last(&out, &spec, "Box.z")[0];
     assert!((z - 1.0 / 64.0).abs() < 5e-4, "z = {z}");
+
+    // With x' = 1 - g(t), the coarse probe crosses ahead of its halves.
+    // There is no map jump. The passing first trial still cancels the
+    // error of z, which is about 0.0037 on the unchecked event pair.
+    let (out, spec) = run("smooth_error", &rc, "regime_event_smooth_error.esm");
+    let exact = 0.015594615780424856;
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - exact).abs() < 5e-4, "z = {z}");
+
+    // The leading solve has no solution at the initial coarse probe's
+    // endpoint. Passing probes need no such solve, and a failed diagnostic
+    // on a rejected probe must leave the retry free to proceed.
+    rc["operators"]["dyn"] = json!({"select": {"terms": ["Box"]}});
+    rc["operators"]["alg"] = json!({"select": {"terms": ["Box.residual[1]"]}});
+    rc["schedule"]["subcycle"] = json!({"sequence": [
+        {"id": "q_solve", "solve": "alg", "unknowns": ["Box.q"],
+         "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 8}},
+        {"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"}
+    ]});
+    rc["schedule"]["after"] = json!("q_solve");
+    rc["schedule"]["limits"] = json!([{"max": 1}]);
+    let (out, spec) = run("tight_probe_solve", &rc, "regime_event_probe_solve.esm");
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - exact).abs() < 5e-4, "z = {z}");
+    rc["schedule"]["tolerance"]["abstol"] = json!(0.1);
+    let (out, spec) = run("loose_probe_solve", &rc, "regime_event_probe_solve.esm");
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - 0.011895671726826151).abs() < 1e-8, "z = {z}");
 }

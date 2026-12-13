@@ -1,0 +1,9 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "No state and no operator: the auto schedule resolves to the empty sequence over an empty state vector.",
+  "model": "model.esm",
+  "schedule": "auto",
+  "step": {
+    "dt": 0.5
+  }
+}

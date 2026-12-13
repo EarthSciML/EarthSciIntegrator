@@ -743,7 +743,7 @@ fn ilu0_solve(cols: &[Vec<usize>], vals: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
 
 /// `M s = b`, `M = σI − A` with the rows `held` the identity's, by
 /// restarted right-preconditioned GMRES (spec/methods.md §15.3, D136), to
-/// `eta ‖b‖₂`. `None` when the ILU(0) preconditioner meets a zero pivot.
+/// `eta ‖original_rhs‖₂`. `None` when the ILU(0) preconditioner meets a zero pivot.
 fn gmres(
     a: &Entries,
     sigma: &[f64],
@@ -751,6 +751,7 @@ fn gmres(
     b: &[f64],
     o: &GmresOpts,
     eta: f64,
+    original_rhs: &[f64],
 ) -> Option<Vec<f64>> {
     let n = b.len();
     let (cols, vals) = csr(a, sigma, held, n);
@@ -791,9 +792,9 @@ fn gmres(
     };
     let m = if o.restart > 0 { o.restart } else { n };
     let maxit = if o.maxiter > 0 { o.maxiter } else { n };
-    let nb = nrm(b);
+    let tolerance = eta * nrm(original_rhs);
     let mut s = vec![0.0; n];
-    if nb == 0.0 {
+    if b.iter().all(|&x| x == 0.0) {
         return Some(s);
     }
     let mut its = 0;
@@ -805,7 +806,7 @@ fn gmres(
             b.iter().zip(&ms).map(|(x, y)| x - y).collect()
         };
         let beta = nrm(&r);
-        if beta <= eta * nb {
+        if beta <= tolerance {
             break;
         }
         let mut vs: Vec<Vec<f64>> = vec![r.iter().map(|x| x / beta).collect()];
@@ -845,7 +846,7 @@ fn gmres(
             g[j] *= cs[j];
             k = j + 1;
             its += 1;
-            if g[j + 1].abs() <= eta * nb || hnext == 0.0 {
+            if g[j + 1].abs() <= tolerance || hnext == 0.0 {
                 done = true;
                 break;
             }
@@ -1427,11 +1428,39 @@ fn norm2(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
+/// For Krylov iteration, substitute the exact held steps into the free rows
+/// and solve for a correction that is zero on the held rows. Keeping the
+/// identity rows while removing their columns from the free rows also
+/// decouples the held components in the preconditioner.
+fn held_krylov_rhs(a: &mut Entries, held: &[bool], b: &[f64]) -> Option<Vec<f64>> {
+    if !held.iter().any(|&is_held| is_held) {
+        return None;
+    }
+    let mut rhs = b.to_vec();
+    a.retain(|&(r, c), v| {
+        if held[r] {
+            false
+        } else if held[c] {
+            // D = -A on a free row, so b - D * s_held adds this entry.
+            rhs[r] += *v * b[c];
+            false
+        } else {
+            true
+        }
+    });
+    for (x, &is_held) in rhs.iter_mut().zip(held) {
+        if is_held {
+            *x = 0.0;
+        }
+    }
+    Some(rhs)
+}
+
 /// The inexact Newton–Krylov step of spec/methods.md §15.3 (D126): GMRES on
 /// `D P⁻¹ y = b`, `s = P⁻¹ y`, with `D = −A` and the rows `held` the
 /// identity's; right-preconditioned, unrestarted, at most N iterations, zero
 /// initial guess, modified Gram–Schmidt with Givens rotations, stopping at
-/// `‖D s − b‖₂ ≤ η ‖b‖₂`. `P` is the per-cell block LU with a block
+/// `‖D s − b‖₂ ≤ tolerance`. `P` is the per-cell block LU with a block
 /// linsolve, else the diagonal of `D`. `None` when `P` is singular.
 fn krylov_step(
     a: &Entries,
@@ -1439,7 +1468,7 @@ fn krylov_step(
     b: &[f64],
     bl: &Blocks<'_>,
     m: &SolveMethod,
-    eta: f64,
+    tolerance: f64,
 ) -> Result<Option<Vec<f64>>, Error> {
     let n = b.len();
     let dv = |v: &[f64]| -> Vec<f64> {
@@ -1497,7 +1526,7 @@ fn krylov_step(
         }
     };
     let beta = norm2(b);
-    if beta == 0.0 {
+    if beta == 0.0 || beta <= tolerance {
         return Ok(Some(vec![0.0; n]));
     }
     let mut vs: Vec<Vec<f64>> = vec![b.iter().map(|x| x / beta).collect()];
@@ -1534,7 +1563,7 @@ fn krylov_step(
         g[j + 1] = -sn[j] * g[j];
         g[j] *= cs[j];
         k = j + 1;
-        if g[j + 1].abs() <= eta * beta || hnext == 0.0 {
+        if g[j + 1].abs() <= tolerance || hnext == 0.0 {
             break;
         }
         vs.push(w.iter().map(|x| x / hnext).collect());
@@ -1788,16 +1817,23 @@ fn attempt<T: Scalar>(
                     vec![1.0 / delta[0]]
                 };
                 let step = match &m.gmres {
-                    Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol),
+                    Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol, &b),
                     None => linsolve(&a, &sigma, &held, &b, bl)?,
                 };
-                let Some(s) = step else {
+                let Some(mut s) = step else {
                     return Ok((z, false, k));
                 };
                 // A step that is not finite (a NaN or infinite Jacobian entry)
                 // fails the attempt (§15.7).
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
+                }
+                // A held component takes s_i = 0 exactly (D225): the pivoted,
+                // row-scaled LU leaves a roundoff step on its identity row.
+                for (x, &hi) in s.iter_mut().zip(&held) {
+                    if hi {
+                        *x = 0.0;
+                    }
                 }
                 let zt: Vec<f64> = (0..nz).map(|i| z[i] + omega * s[i]).collect();
                 let znew = proj(&zt, l, h);
@@ -1827,26 +1863,39 @@ fn attempt<T: Scalar>(
                 // above.
                 let held: Vec<bool> = (0..nz).map(|i| at_bound(i, &z, &gk)).collect();
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
-                let step = if m.inexact {
+                let eta = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                     let nr = norm2(&rk);
                     let eta = forcing(nr, ew);
                     ew = Some((nr, eta));
+                    Some(eta)
+                } else {
+                    m.gmres.as_ref().map(|o| o.rtol)
+                };
+                let step = if let Some(eta) = eta {
+                    let shifted = held_krylov_rhs(&mut a, &held, &b);
+                    let rhs = shifted.as_deref().unwrap_or(&b);
+                    if !rhs.iter().all(|x| x.is_finite()) {
+                        return Ok((z, false, k));
+                    }
                     match &m.gmres {
-                        Some(o) => gmres(&a, &[0.0], &held, &b, o, eta),
-                        None => krylov_step(&a, &held, &b, bl, m, eta)?,
+                        Some(o) => gmres(&a, &[0.0], &held, rhs, o, eta, &b),
+                        None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    match &m.gmres {
-                        Some(o) => gmres(&a, &[0.0], &held, &b, o, o.rtol),
-                        None => linsolve(&a, &[0.0], &held, &b, bl)?,
-                    }
+                    linsolve(&a, &[0.0], &held, &b, bl)?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
                 };
                 if !s.iter().all(|x| x.is_finite()) {
                     return Ok((z, false, k));
+                }
+                // A held row is the identity's: s_i = -R_i exactly (D225).
+                for i in 0..nz {
+                    if held[i] {
+                        s[i] = b[i];
+                    }
                 }
                 s.iter_mut().for_each(|x| *x *= omega);
                 // Each group's step length (D172): the first of 1, 1/2, …,
