@@ -121,7 +121,7 @@ The schedule is a tree of nodes. Every node advances the model over an interval 
 
 ### 4.1 `"auto"`
 
-`"schedule": "auto"` asks for the default composition (D21): a `sequence` of one leaf per locality in the order stencil → column → pointwise, upgraded to `strang` when the model's `solver.splitting` hint asks for it. Each leaf's options are chosen by architecture §3.5.
+`"schedule": "auto"` asks for the default composition (D21): a `sequence` of one leaf per locality in the order stencil → column → pointwise, upgraded to `strang` when the model's `solver.splitting` hint asks for it. Each leaf's options are chosen by architecture §3.5. A model with **no operator** has nothing for a leaf to advance: no term and no algebraic equation, because every state equation's right-hand side is zero (`D(x) = 0`, a constant carried as a state) or because the model has no state at all (parameters and observeds only). Its `"auto"` is the empty `sequence` (§4.7, D226).
 
 ### 4.2 `leaf`
 
@@ -176,7 +176,7 @@ A bound parameter is a constant of the adjoint's frozen tape, so it cannot appea
 
 ### 4.7 `sequence` and `strang`
 
-- `sequence`: the children in order, each over the whole `[t, t+Δ]` (Lie–Trotter). With maps and solves among the children this is PISM's ordered step.
+- `sequence`: the children in order, each over the whole `[t, t+Δ]` (Lie–Trotter). With maps and solves among the children this is PISM's ordered step. A `sequence` with no children, `{"sequence": []}`, advances nothing: the state at $t+Δ$ is the state at $t$ (D226). As the whole schedule it is the schedule of a model with no operator, the one `"auto"` gives it (§4.1); written for a model that has an operator, rule 5 refuses the operator it never advances (`operator_not_advanced`). A run with no operator is otherwise an ordinary run: the empty sequence is not an adaptive leaf, so `step` needs `dt` or `limits` (rule 12); its macro steps record the outputs at their times (§7.3), each state keeps its initial value, a model with no state has the empty state vector, and an adjoint gives the gradient of the functional of that constant state.
 - `strang`: for children `a, b`: `a(Δ/2) b(Δ) a(Δ/2)`. For `n` children `c₁ … cₙ`: `c₁(Δ/2) … cₙ₋₁(Δ/2) cₙ(Δ) cₙ₋₁(Δ/2) … c₁(Δ/2)`. Each half is a separate invocation with its own step sequence.
 
 ### 4.8 `subcycle`
