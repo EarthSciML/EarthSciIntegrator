@@ -26,6 +26,38 @@ function with_observed_shape_variant(f, edit, fixture, case)
     end
 end
 
+@testset "a non-ASCII name in a band coefficient plans" begin
+    # A band coefficient reading `ηℓ_ω_s` once failed on a byte index inside `ℓ`.
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "non-ascii"),
+        "models" => Dict(
+            "Runoff" => Dict(
+                "variables" => Dict(
+                    "h" => Dict("type" => "unknown", "default" => 1.0),
+                    "ηℓ_ω_s" => Dict("type" => "parameter", "default" => 0.5),
+                ),
+                "equations" => [
+                    Dict(
+                        "lhs" => Dict("op" => "D", "args" => ["h"], "wrt" => "t"),
+                        "rhs" => Dict("op" => "*", "args" => [Dict("op" => "-", "args" => ["ηℓ_ω_s"]), "h"]),
+                    ),
+                ],
+            ),
+        ),
+    )
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "end" => 1),
+        "operators" => Dict("runoff" => Dict("select" => Dict("components" => "Runoff"))),
+        "schedule" => Dict("leaf" => "runoff", "alg" => "auto"), "step" => Dict("dt" => 0.1),
+    )
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "runoff.run.json")
+        write(path, JSON.json(config))
+        @test EarthSciIntegrator.plan(path).ctx.ops["runoff"].structure["linear_in_u"]
+    end
+end
+
 @testset "frozen-only bands retain nested contraction sites" begin
     # The table's bracket condition reads a[j], but its derivative is zero.
     # A frozen-only operator reports the structural site alongside the

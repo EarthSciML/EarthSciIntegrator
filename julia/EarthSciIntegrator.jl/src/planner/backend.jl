@@ -717,11 +717,16 @@ The observed a named intermediate of EarthSciASTDiff stands for
 function intermediate_observed(n::AbstractString)
     i = findlast('.', n)
     scope, base = i === nothing ? ("", n) : (n[1:i], n[(i + 1):end])
-    (length(base) > 4 && base[1:4] in ("_du_", "_dp_", "_df_")) || return String(n)
-    rest = rstrip(base[5:end], '_')
+    pre = findfirst(p -> startswith(base, p), ("_du_", "_dp_", "_df_"))
+    pre === nothing && return String(n)
+    # Byte-index arithmetic stays on char boundaries (`prevind`/`nextind`)
+    # so non-ASCII names such as `η_ω` pass through.
+    rest = rstrip(SubString(base, 5), '_')
     j = findlast('_', rest)
-    (j === nothing || j == 1 || j == length(rest) || !all(isdigit, rest[(j + 1):end])) && return String(n)
-    return scope * rest[1:(j - 1)]
+    j === nothing && return String(n)
+    mid, k = SubString(rest, 1, prevind(rest, j)), SubString(rest, nextind(rest, j))
+    (isempty(mid) || isempty(k) || !all(isdigit, k)) && return String(n)
+    return scope * mid
 end
 
 """

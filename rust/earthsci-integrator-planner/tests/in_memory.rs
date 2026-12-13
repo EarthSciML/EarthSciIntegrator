@@ -279,3 +279,36 @@ fn a_model_that_does_not_load_is_refused() {
     };
     assert!(err.to_string().contains("model_load_failed"), "{err}");
 }
+
+/// A non-ASCII variable name in a band coefficient plans (it once panicked
+/// on a byte slice that split `ℓ`).
+#[test]
+fn a_non_ascii_name_in_a_band_coefficient_plans() {
+    let model = json!({
+        "esm":"1.3.0","metadata":{"name":"non-ascii"},
+        "solver":{"time_span":{"start":0,"end":1}},
+        "models":{"Runoff":{
+            "variables":{
+                "h":{"type":"unknown","default":1.0},
+                "ηℓ_ω_s":{"type":"parameter","default":0.5}
+            },
+            "equations":[{"lhs":{"op":"D","args":["h"],"wrt":"t"},
+                          "rhs":{"op":"*","args":[{"op":"-","args":["ηℓ_ω_s"]},"h"]}}]
+        }}
+    });
+    let rc = json!({
+        "esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"runoff":{"select":{"components":"Runoff"}}},
+        "schedule":{"leaf":"runoff","alg":"auto"},
+        "step":{"dt":0.1}
+    });
+    let planned = plan_in_memory(
+        "runoff.run.json",
+        &serde_json::to_vec(&rc).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert!(planned.structures["runoff"].linear_in_u);
+}

@@ -186,10 +186,13 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
         None => ("", n),
         Some(i) => (&n[..=i], &n[i + 1..]),
     };
-    if base.len() <= 4 || !matches!(&base[..4], "_du_" | "_dp_" | "_df_") {
+    let Some(rest) = ["_du_", "_dp_", "_df_"]
+        .iter()
+        .find_map(|p| base.strip_prefix(p))
+    else {
         return n.to_string();
-    }
-    let rest = base[4..].trim_end_matches('_');
+    };
+    let rest = rest.trim_end_matches('_');
     match rest.rsplit_once('_') {
         Some((mid, k))
             if !mid.is_empty() && !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) =>
@@ -642,6 +645,22 @@ impl Structure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermediate_observed_takes_non_ascii_names() {
+        for (name, observed) in [
+            ("M._du_flux_1", "M.flux"),
+            ("_dp_flux_12_", "flux"),
+            ("M._df_η_ω_3", "M.η_ω"),
+            ("M.η_ω", "M.η_ω"),
+            ("aηωx", "aηωx"),
+            ("M._du_η", "M._du_η"),
+            ("M._du_", "M._du_"),
+            ("M._du__1", "M._du__1"),
+        ] {
+            assert_eq!(intermediate_observed(name), observed, "{name}");
+        }
+    }
 
     #[test]
     fn block_from_serialize_plan() {
