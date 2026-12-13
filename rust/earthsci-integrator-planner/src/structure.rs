@@ -64,7 +64,8 @@ pub struct Structure {
     pub bands: Vec<JacEntry>,
     /// Executable subset for a split solve, in the full list's order.
     pub split_bands: Option<Vec<JacEntry>>,
-    /// Pointwise operators whose class is `block_diagonal`.
+    /// Operators whose coupling is pointwise (D224) and whose class is
+    /// `block_diagonal` or `cell_block`.
     pub block: Option<Block>,
     /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
     /// of the vertical axis (`axes.faces`, in code-point order; D153).
@@ -126,6 +127,7 @@ pub fn structure(
         info,
         axes,
         op.locality.class,
+        coupling(&pattern, info, axes),
         &names,
         in_terms,
         &pattern,
@@ -162,9 +164,12 @@ pub fn algebraic_structure(
     }
     let pattern: Vec<BandEntry> = bands.iter().map(crate::astdiff::band_entry).collect();
     let pattern: Vec<&BandEntry> = pattern.iter().collect();
+    // A residual document has no argument bands: its coupling is its
+    // locality.
     structure_from(
         info,
         axes,
+        op.locality.class,
         op.locality.class,
         &names,
         reads,
@@ -178,6 +183,22 @@ pub fn algebraic_structure(
     )
 }
 
+/// An operator's **coupling** (§5.4, D224): the class §5.2.4 gives its
+/// terms' structure-only band lists without their argument bands, so only
+/// the states its right-hand side reads, and at which cells, count. What
+/// an operator reference reads in a parameter or observed array, a stencil
+/// on values that are fixed during the solve, couples no two cells of its
+/// Jacobian, so it widens the operator's locality but not its coupling,
+/// which is never wider. `structure.block` reads the coupling.
+pub fn coupling(pattern: &[&BandEntry], info: &ModelInfo, axes: &Axes) -> Class {
+    let states: Vec<BandEntry> = pattern
+        .iter()
+        .filter(|b| !b.argument)
+        .map(|b| (*b).clone())
+        .collect();
+    crate::locality::classify(&states, &info.array_shapes, &info.index_sets, axes).class
+}
+
 /// The observed a named intermediate of EarthSciASTDiff stands for
 /// (`<scope>._du_<observed>_<k>`, likewise `_dp_` and `_df_`;
 /// esm-jacobian-spec §4.6), else `n` itself.
@@ -186,10 +207,13 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
         None => ("", n),
         Some(i) => (&n[..=i], &n[i + 1..]),
     };
-    if base.len() <= 4 || !matches!(&base[..4], "_du_" | "_dp_" | "_df_") {
+    let Some(rest) = ["_du_", "_dp_", "_df_"]
+        .iter()
+        .find_map(|p| base.strip_prefix(p))
+    else {
         return n.to_string();
-    }
-    let rest = base[4..].trim_end_matches('_');
+    };
+    let rest = rest.trim_end_matches('_');
     match rest.rsplit_once('_') {
         Some((mid, k))
             if !mid.is_empty() && !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) =>
@@ -201,11 +225,20 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
 }
 
 /// Whether an expression reads no state or state-dependent observed.
-/// A named intermediate counts as its observed.
-pub(crate) fn state_independent(expr: &Expr, state_dependent: &BTreeSet<String>) -> bool {
-    earthsci_ast::free_variables(expr)
-        .iter()
-        .all(|n| !state_dependent.contains(&intermediate_observed(n)))
+/// A named intermediate counts as its observed, but a variable declared in
+/// the differentiated system keeps its own name.
+pub(crate) fn state_independent(
+    expr: &Expr,
+    sv: &SysView,
+    state_dependent: &BTreeSet<String>,
+) -> bool {
+    earthsci_ast::free_variables(expr).iter().all(|n| {
+        if sv.variables.contains_key(n) {
+            !state_dependent.contains(n)
+        } else {
+            !state_dependent.contains(&intermediate_observed(n))
+        }
+    })
 }
 
 struct CellVariable {
@@ -423,6 +456,7 @@ fn structure_from(
     info: &ModelInfo,
     axes: &Axes,
     locality: Class,
+    coupling: Class,
     names: &BTreeSet<String>,
     in_terms: bool,
     pattern: &[&BandEntry],
@@ -467,7 +501,7 @@ fn structure_from(
                 &ctx,
                 cell_axes,
                 &operators,
-                locality == Class::Pointwise,
+                coupling == Class::Pointwise,
             )?
         }
     } else {
@@ -483,7 +517,7 @@ fn structure_from(
     let class = class.to_string();
     let linear_in_u = bands
         .iter()
-        .all(|en| state_independent(&en.band.coef, state_dependent));
+        .all(|en| state_independent(&en.band.coef, sv, state_dependent));
 
     // depends_on_t: `t` in a state equation of the document (the operator's
     // terms) or in the definition of an observed it keeps.
@@ -495,7 +529,9 @@ fn structure_from(
                 .is_some_and(|d| reads_t(earthsci_ast::free_variables(d)))
         });
 
-    let block = match (locality, custom_blocks) {
+    // A block wherever the coupling is pointwise, whatever the locality: a
+    // parameter stencil leaves the Jacobian cell-diagonal (D224).
+    let block = match (coupling, custom_blocks) {
         (Class::Pointwise, Some(blocks)) => Some(blocks.into_block()),
         (Class::Pointwise, None) if class == "block_diagonal" => {
             let plan = earthsci_astdiff::plan_factorization(&bands, sv, &ctx, Some(&class))
@@ -642,6 +678,22 @@ impl Structure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermediate_observed_takes_non_ascii_names() {
+        for (name, observed) in [
+            ("M._du_flux_1", "M.flux"),
+            ("_dp_flux_12_", "flux"),
+            ("M._df_η_ω_3", "M.η_ω"),
+            ("M.η_ω", "M.η_ω"),
+            ("aηωx", "aηωx"),
+            ("M._du_η", "M._du_η"),
+            ("M._du_", "M._du_"),
+            ("M._du__1", "M._du__1"),
+        ] {
+            assert_eq!(intermediate_observed(name), observed, "{name}");
+        }
+    }
 
     #[test]
     fn block_from_serialize_plan() {

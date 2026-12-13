@@ -614,6 +614,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             resize!(run.pending_outputs, outputs)
             return nothing
         end
+        scratch_ctx() = ExecCtx(ctx.k, ctx.Δmacro, copy(occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
         # D212: every leaf holds the located regimes at their values at the
         # trial's start.
         preset = Dict{String, Vector{Float64}}()
@@ -642,11 +643,11 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             # y₁, one substep over [a, b], off the tape. At a switch it
             # is compared to y₂ on the pre-switch side of the bracket.
             # D209: the trial's held observeds, from its first step on.
-            y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
-                y1 = nothing
+            y1, p1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
+                y1, p1 = nothing, nothing
                 if event === nothing || probe
-                    scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-                    y1 = _rest(run, scratch, node, child, history, y, a, b)
+                    y1 = _rest(run, scratch_ctx(), node, child, history, y, a, b)
+                    probe && (p1 = _pcopy(run))
                     restore_trial!()
                 end
                 # y₂, two substeps over [a, m] and [m, b], on the tape.
@@ -656,12 +657,33 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 nlead2 = length(tape.records)
                 rmid = tested ? locate_eval(loc, ym, _params(run, ctx.mode), m) : nothing
                 y2 = _rest(run, ctx, node, child, hist2, ym, m, b)
-                y1, y2, nm, nlead2, rmid
+                y1, p1, y2, nm, nlead2, rmid
             end
             # Near a switch at the trial's start, the regime labels can
             # differ even when the states agree to tolerance.
             E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
                 all(j -> isfinite(y2[j]), tol.dofs) && all(j -> isfinite(y2[j]), tol.skipped) ? 0.0 : NaN
+            # D223: a failed comparison across regimes can include a
+            # jump. Estimate the error of the two halves against four
+            # quarters in the starting regime. Passing probes do not
+            # need the extra leading solve on the coarse endpoint.
+            if probe && isfinite(E) && E > 1
+                discard_trial!()
+                y4 = try
+                    run.pcur = p1
+                    yb1, _ = _lead(run, scratch_ctx(), node, child, y1, b)
+                    rb1 = locate_eval(loc, yb1, _params(run, ctx.mode), b)
+                    discard_trial!()
+                    any(locate_changed(loc, masks, regime, rb1)) ?
+                        _probe_quarters(run, scratch_ctx(), node, child, loc, masks, regime, y, history, a, b, preset) : nothing
+                catch err
+                    err isa Union{RunFailure, DomainError} || rethrow()
+                    nothing
+                finally
+                    discard_trial!()
+                end
+                y4 === nothing || (E = 2 * error_norm(y4 .- y2, y, y2, tol))
+            end
             if isfinite(E) && E <= 1
                 if probe
                     discard_trial!()
@@ -768,6 +790,33 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
         end
     end
     return u, n
+end
+
+"""
+Four steps on the pre-switch interval, with the same starting regime as the
+two halves. Only use the estimate when every boundary remains in that regime
+on the live masks (D223).
+"""
+function _probe_quarters(run, scratch, node, child, loc, masks, regime, y, history, a, b, preset)
+    m = a + (b - a) / 2
+    q1, q3 = a + (m - a) / 2, m + (b - m) / 2
+    a < q1 < m < q3 < b || return nothing
+    times = (a, q1, m, q3, b)
+    crossed(u, t) = any(locate_changed(loc, masks, regime, locate_eval(loc, u, _params(run, scratch.mode), t)))
+    y4 = with_trial_holds(node.hold, preset) do
+        u, hist = y, history
+        for i in 1:4
+            if i != 1
+                u, hist = _lead(run, scratch, node, child, u, times[i])
+                crossed(u, times[i]) && return nothing
+            end
+            u = _rest(run, scratch, node, child, hist, u, times[i], times[i + 1])
+        end
+        return u
+    end
+    y4 === nothing && return nothing
+    yb, _ = _lead(run, scratch, node, child, y4, b)
+    return crossed(yb, b) ? nothing : y4
 end
 
 """

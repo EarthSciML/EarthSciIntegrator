@@ -4,7 +4,7 @@
 # planner.jl.
 
 using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config_schema, classify_bands, reduce_offset,
-    raw_offsets, Axes, argument_band
+    raw_offsets, Axes, argument_band, intermediate_observed
 
 @isdefined(REPO) || include("paths.jl")
 
@@ -75,6 +75,16 @@ using EarthSciIntegrator: BandEntry, ecma_number, jcs, schema_errors, run_config
             endswith(f, ".expected-plan.json") || continue
             text = read(joinpath(root, f), String)
             @test jcs(JSON.parse(text)) == text
+        end
+    end
+
+    @testset "named intermediates, non-ASCII names included (esm-jacobian-spec §4.6)" begin
+        for (name, observed) in [
+                "M._du_flux_1" => "M.flux", "_dp_flux_12_" => "flux", "M._df_η_ω_3" => "M.η_ω",
+                "M.η_ω" => "M.η_ω", "aηωx" => "aηωx", "M._du_η" => "M._du_η", "M._du_" => "M._du_",
+                "M._du__1" => "M._du__1",
+            ]
+            @test intermediate_observed(name) == observed
         end
     end
 

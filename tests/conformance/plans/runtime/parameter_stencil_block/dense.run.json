@@ -1,0 +1,60 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "time": {
+    "start": 0,
+    "end": 3600
+  },
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev",
+    "faces": {
+      "lev_nodes": "lev"
+    }
+  },
+  "operators": {
+    "vert": {
+      "select": {
+        "locality": "column"
+      }
+    },
+    "horiz": {
+      "select": {
+        "locality": "stencil"
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "step": {
+    "dt": 300
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "vert",
+        "alg": "Rodas4",
+        "linsolve": "dense_lu",
+        "control": {
+          "reltol": 1e-08,
+          "abstol": 1e-10
+        }
+      },
+      {
+        "leaf": "horiz",
+        "alg": "SSPRK43"
+      },
+      {
+        "leaf": "chemistry",
+        "alg": "Tsit5"
+      }
+    ]
+  },
+  "description": "The reference for block.run.json: the same schedule with dense_lu."
+}
