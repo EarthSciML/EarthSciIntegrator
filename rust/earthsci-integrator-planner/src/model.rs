@@ -213,6 +213,15 @@ impl ModelInfo {
         self.flat.parameters.contains_key(name)
     }
 
+    /// Whether `name` is a data-fed parameter (§4.1). Only these, of the
+    /// parameters, are argument or behind variables (§5.2.2, D229): a
+    /// parameter that no data rule feeds is constant over the run and held
+    /// whole wherever it is read, so reading it at another cell reaches no
+    /// other cell's data.
+    pub fn is_data_fed_parameter(&self, name: &str) -> bool {
+        self.is_parameter(name) && self.data_fed.contains_key(name)
+    }
+
     /// Whether `name` is an observed of the flattened model.
     pub fn is_observed(&self, name: &str) -> bool {
         self.flat.observed_variables.contains_key(name)
