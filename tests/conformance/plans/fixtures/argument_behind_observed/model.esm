@@ -1,0 +1,298 @@
+{
+ "esm": "2.4.0",
+ "metadata": {
+  "name": "argument_behind_observed",
+  "description": "Planner fixture for the reach behind an argument observed: Col.A is passed to an operator reference and its own definition reads P at the faces above and below each level (through divz); Col.B has the same definition and is read directly. Both terms read P at two levels."
+ },
+ "index_sets": {
+  "lon": {
+   "kind": "interval",
+   "size": 3
+  },
+  "lev": {
+   "kind": "interval",
+   "size": 4
+  },
+  "lev_nodes": {
+   "kind": "interval",
+   "size": 5
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 3600
+  }
+ },
+ "models": {
+  "Col": {
+   "operators": {
+    "divz": {
+     "params": [
+      "M"
+     ],
+     "body": {
+      "op": "-",
+      "args": [
+       {
+        "op": "index",
+        "args": [
+         "M",
+         "i",
+         {
+          "op": "+",
+          "args": [
+           "k",
+           1
+          ]
+         }
+        ]
+       },
+       {
+        "op": "index",
+        "args": [
+         "M",
+         "i",
+         "k"
+        ]
+       }
+      ]
+     }
+    },
+    "pick": {
+     "params": [
+      "X"
+     ],
+     "body": {
+      "op": "index",
+      "args": [
+       "X",
+       "i",
+       "k"
+      ]
+     }
+    }
+   },
+   "variables": {
+    "c": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ],
+     "default": 1.0
+    },
+    "d": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ],
+     "default": 2.0
+    },
+    "P": {
+     "type": "parameter",
+     "shape": [
+      "lon",
+      "lev_nodes"
+     ],
+     "default": [
+      [
+       0.1,
+       0.4,
+       0.9,
+       1.6,
+       2.5
+      ],
+      [
+       0.12,
+       0.48,
+       1.08,
+       1.92,
+       3.0
+      ],
+      [
+       0.14,
+       0.56,
+       1.26,
+       2.24,
+       3.5
+      ]
+     ]
+    },
+    "A": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ]
+    },
+    "B": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lev"
+     ]
+    }
+   },
+   "equations": [
+    {
+     "lhs": "A",
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "apply_operator",
+       "args": [],
+       "name": "divz",
+       "bindings": {
+        "M": "P"
+       }
+      }
+     }
+    },
+    {
+     "lhs": "B",
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "apply_operator",
+       "args": [],
+       "name": "divz",
+       "bindings": {
+        "M": "P"
+       }
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "c"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "c",
+          "i",
+          "k"
+         ]
+        },
+        {
+         "op": "apply_operator",
+         "args": [],
+         "name": "pick",
+         "bindings": {
+          "X": "A"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "d"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        4
+       ]
+      },
+      "expr": {
+       "op": "*",
+       "args": [
+        -1,
+        {
+         "op": "index",
+         "args": [
+          "d",
+          "i",
+          "k"
+         ]
+        },
+        {
+         "op": "index",
+         "args": [
+          "B",
+          "i",
+          "k"
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

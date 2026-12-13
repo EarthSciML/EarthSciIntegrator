@@ -1157,6 +1157,18 @@ function leaf_block_size(ctx, n::SNode, at)
     return sum(x -> prod((ctx.model.sizes[a] for a in ctx.model.shapes[x] if !(a in axes)); init = 1), written)
 end
 
+"""
+A column leaf's `linsolve` by §5.5.3's table: the block row when every
+operator has `structure.block` (its Jacobian keeps every coupling inside a
+cell, D224: the leaf is column only by what it reads at other cells) and the
+leaf's states allow block storage (D227); otherwise `banded`.
+"""
+function _column_linsolve(ctx, n::SNode, at)
+    blocked = all(o -> ctx.ops[o].structure !== nothing && haskey(ctx.ops[o].structure, "block"), leaf_ops(n))
+    blocked && block_storage_kind(ctx, n) !== nothing && return _pointwise_linsolve(leaf_block_size(ctx, n, at))
+    return Dict{String, Any}("banded" => Dict{String, Any}())
+end
+
 _pointwise_linsolve(size::Int) = size <= 16 ? Dict{String, Any}("block_lu" => Dict{String, Any}("pivot" => true, "refine" => 0)) :
     Dict{String, Any}("sparse_block_lu" => Dict{String, Any}("refine" => 0))
 
@@ -1214,7 +1226,7 @@ function resolve_leaf(ctx, n::SNode, stiff)
             if isstiff
                 alg = "TRBDF2"
                 jac === nothing && (jac = "symbolic")
-                ls === nothing && (ls = Dict{String, Any}("banded" => Dict{String, Any}()))
+                ls === nothing && (ls = _column_linsolve(ctx, n, at))
             else
                 alg = "Tsit5"
             end
@@ -1252,7 +1264,7 @@ function resolve_leaf(ctx, n::SNode, stiff)
         jac === nothing && (jac = "symbolic")
         if ls === nothing
             ls = cls === :pointwise ? _pointwise_linsolve(leaf_block_size(ctx, n, at)) :
-                cls === :column ? Dict{String, Any}("banded" => Dict{String, Any}()) :
+                cls === :column ? _column_linsolve(ctx, n, at) :
                 refuse(
                     "auto_strategy_unavailable", at,
                     "an implicit method on a $cls leaf with linsolve omitted has no M2 linear solver (D71)"

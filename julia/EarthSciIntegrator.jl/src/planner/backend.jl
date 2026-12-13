@@ -418,7 +418,13 @@ operator-reference arguments ([`argument_variables`](@ref)), from argument
 probe documents ([`argument_probe_document`](@ref)) over the terms that have
 such variables, batched as the probes are ([`probe_batches`](@ref)). A
 batch whose argument probe fails is split in halves, down to single terms;
-a single term's that fails is `band_model_failed`, naming the term.
+a single term's that fails is `band_model_failed`, naming the term. Then
+the bands with respect to the parameters behind its observed arguments
+([`behind_variables`](@ref), D227), from behind probes: the same argument
+probe documents with those parameters as the states, so the observed
+arguments keep their definitions. Behind probes use the same batches and
+search, but when a single term's probe fails, each behind parameter is
+treated as read over its entire shape.
 """
 function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     bind!(b, ctx)
@@ -430,10 +436,18 @@ function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     for r in probe_batches(sub)
         _argument_bands!(out, b, ctx, terms, args, idx[r])
     end
+    # The behind probes (D227): the observed arguments keep their
+    # definitions, and the parameters behind them are states, so what those
+    # definitions read at other cells is counted.
+    behind = [behind_variables(m, ctx.axes, a) for a in args]
+    idx = [k for k in eachindex(terms) if !isempty(behind[k])]
+    for r in probe_batches(terms[idx])
+        _argument_bands!(out, b, ctx, terms, behind, idx[r]; behind_probe = true)
+    end
     return out
 end
 
-function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVector{Int})
+function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVector{Int}; behind_probe = false)
     isempty(ks) && return out
     allargs = sort!(unique!(reduce(vcat, (args[k] for k in ks))))
     doc = argument_probe_document(ctx.model, terms[ks], allargs)
@@ -443,14 +457,22 @@ function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVec
         document_bands(EarthSciAST.flatten(load_wire(doc)), what; coefficients = false)
     catch e
         e isa InterruptException && rethrow()
-        length(ks) == 1 && (e isa PlannerRefusal ? rethrow() : refuse("band_model_failed", "/model", "$what: " * sprint(showerror, e)))
         e isa PlannerRefusal && e.code != "band_model_failed" && rethrow()
+        if length(ks) == 1
+            if behind_probe
+                k = only(ks)
+                append!(out[k], (_full_argument_band(ctx.model, terms[k].variable, col) for col in args[k]))
+                return out
+            end
+            e isa PlannerRefusal && rethrow()
+            refuse("band_model_failed", "/model", "$what: " * sprint(showerror, e))
+        end
         nothing
     end
     if entries === nothing
         mid = length(ks) ÷ 2
-        _argument_bands!(out, b, ctx, terms, args, ks[1:mid])
-        _argument_bands!(out, b, ctx, terms, args, ks[(mid + 1):end])
+        _argument_bands!(out, b, ctx, terms, args, ks[1:mid]; behind_probe)
+        _argument_bands!(out, b, ctx, terms, args, ks[(mid + 1):end]; behind_probe)
         return out
     end
     index = Dict(probe_state(j) => k for (j, k) in enumerate(ks))
@@ -461,6 +483,17 @@ function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVec
         push!(out[k], argument_band(BandEntry(en, terms[k].variable), terms[k].variable))
     end
     return out
+end
+
+# Every row may read every element of a behind parameter when the probe
+# fails. Argument bands ignore other axes and do not enter the Jacobian.
+function _full_argument_band(m::PlanModel, row::String, col::String)
+    row_shape = m.shapes[row]
+    contracted = [("_c$d", 1, m.sizes[axis]) for (d, axis) in enumerate(m.shapes[col])]
+    rows = [(1, m.sizes[axis]) for axis in row_shape]
+    row_idx = Union{String, Int}["_r$d" for d in eachindex(row_shape)]
+    col_idx = Any[c[1] for c in contracted]
+    return BandEntry(row, col, rows, row_idx, col_idx, contracted, nothing, true)
 end
 
 """Argument bands need EarthSciASTDiff: none from another backend (§5.2.2)."""
