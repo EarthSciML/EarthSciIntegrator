@@ -1195,3 +1195,55 @@ end
     d = EarthSciIntegrator.plan(joinpath(dir, "run.json"))
     @test [t.owner for t in d.ctx.terms] == ["Rad", "Pbl"]
 end
+
+# An unknown nothing gives a starting value (no `default`, initial condition
+# or `ic` equation) is left to each run, as an inline test's
+# `initial_conditions` does (D226): the planner samples it as a state that
+# starts at zero, and the runtime starts it from NaN, which a run replaces.
+# The same model as the Rust planner's and runtime's tests.
+@testset "an unknown with no starting value (D226)" begin
+    D(x) = Dict("op" => "D", "args" => [x], "wrt" => "t")
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "unset_initial"),
+        "models" => Dict(
+            "M" => Dict(
+                "variables" => Dict(
+                    "x" => Dict("type" => "unknown", "default" => 2.0),
+                    "y" => Dict("type" => "unknown"),
+                    "k" => Dict("type" => "parameter", "default" => 0.5),
+                ),
+                "equations" => [
+                    Dict("lhs" => D("x"), "rhs" => Dict("op" => "*", "args" => [-1, "k", "x"])),
+                    Dict("lhs" => D("y"), "rhs" => Dict("op" => "-", "args" => ["x", "y"])),
+                ]
+            )
+        ),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+    )
+    # EarthSciAST itself refuses to build it.
+    @test_throws r"E_TREEWALK_MISSING_INITIAL_VALUE|no starting value" EarthSciAST.esm_problem(model, (0.0, 1.0))
+    L = EarthSciIntegrator.DofLayout(Dict("M.x" => 0, "M.y" => 1), Dict("M.x" => Int[], "M.y" => Int[]), ["M.x", "M.y"])
+    B = EarthSciIntegrator.build_document(EarthSciIntegrator.load_wire(model), L, (0.0, 1.0))
+    @test B.u0[B.perm] == [2.0, 0.0]
+    dir = mktempdir()
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    rc = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm",
+        "operators" => Dict("box" => Dict("select" => Dict("variables" => ["M.x", "M.y"]))),
+        "step" => Dict("dt" => 0.25),
+        "schedule" => Dict("leaf" => ["box"], "alg" => "ForwardEuler", "dt" => "step")
+    )
+    write(joinpath(dir, "run.json"), JSON.json(rc))
+    EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
+    run, pp = EarthSciIntegrator.build_plan_run(joinpath(dir, "plan"))
+    x, y = (EarthSciIntegrator.variable_dofs(pp.prob, v) for v in ("M.x", "M.y"))
+    @test pp.prob.u0[x] == [2.0]
+    @test all(isnan, pp.prob.u0[y])
+    # A run given a starting value for y advances from it.
+    u0 = copy(pp.prob.u0)
+    u0[y] .= 1.0
+    cfg = Dict{String, Any}("esm_integrator" => "0.1.0", "step" => pp.plan["step"], "schedule" => pp.plan["schedule"])
+    r = EarthSciIntegrator.forward!(EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob, u0))
+    @test r.retcode == "Success"
+    @test all(isfinite, r.u)
+end

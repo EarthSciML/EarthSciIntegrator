@@ -218,17 +218,19 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
-    # `ic` equations and the initial state from the document as written.
+    # `ic` equations and the initial state from the document as written. An
+    # unknown the document gives no starting value starts from NaN: a run
+    # supplies it (D218, D226).
     prob, prog, u0 = with_plan_document_error(path, opname) do
         if ic_reads(flat, Set(fed_parameters(flat)))
-            full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
+            full = esm_problem_unset_initial(flat, tspan, NaN; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
-            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true, runtime_array_parameters = arrays)
+            pp = esm_problem_unset_initial(src, tspan, NaN; compiler = :native, u0 = ic_u0, program_build = true, runtime_array_parameters = arrays)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             pp, EarthSciAST.rhs_program(pp), full.u0
         else
-            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, runtime_array_parameters = arrays)
+            prob = esm_problem_unset_initial(flat, tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = arrays)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
     end

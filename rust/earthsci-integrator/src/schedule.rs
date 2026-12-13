@@ -5934,6 +5934,28 @@ impl<T: Scalar> RunSpec<T> {
         self.run(u0, p, Some(tape), true, true, None, false)
     }
 
+    /// Refuses a parameter vector that differs from the problem's at a
+    /// parameter some operator's documents fixed when they were built
+    /// ([`Operator::fixed_parameters`], D226): the run would compute with
+    /// the built value and silently ignore the one given.
+    fn check_fixed_parameters(&self, p: &[f64]) -> Result<(), Error> {
+        for op in &self.problem.operators {
+            for (i, why) in op.fixed_parameters() {
+                let (Some(&given), Some(&built)) = (p.get(*i), self.problem.p.get(*i)) else {
+                    continue;
+                };
+                if given.to_bits() != built.to_bits() {
+                    return Err(Error::Config(format!(
+                        "the parameter {} is {given}, and operator {}'s documents were built with {built}: {why}; plan a model whose default is {given} instead (D226)",
+                        self.problem.param_names[*i],
+                        op.name()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -5945,6 +5967,7 @@ impl<T: Scalar> RunSpec<T> {
         start: Option<Start<T>>,
         use_initial_defaults: bool,
     ) -> Result<ForwardRun<T>, Error> {
+        self.check_fixed_parameters(p)?;
         if self.backend == crate::xla_step::StepBackend::XlaStep {
             if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
                 return Err(Error::Unimplemented(

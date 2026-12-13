@@ -29,11 +29,11 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    esm_problem, rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions,
-    RhsProgram, SlotKind,
+    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
+    band_field, band_operators, band_scatter, esm_problem_unset_initial, CellProgram, CellScratch,
+    Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
@@ -62,15 +62,18 @@ fn build_input(
     base_path: Option<std::path::PathBuf>,
     compiler: Compiler,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
-    let prob = esm_problem(
+    // An unknown the model gives no starting value starts from NaN: a run
+    // supplies it (D218, D226).
+    let (prob, _) = esm_problem_unset_initial(
         input,
         tspan,
-        ProblemOptions {
+        || ProblemOptions {
             compiler: Some(Compiler::Native),
             runtime_array_parameters,
-            base_path,
+            base_path: base_path.clone(),
             ..Default::default()
         },
+        f64::NAN,
     )
     .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
     let prog = rhs_program_compiled(&prob, compiler)
@@ -1399,6 +1402,8 @@ pub struct PlannedOperator {
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
     fault: Mutex<Option<String>>,
+    /// See [`Operator::fixed_parameters`].
+    fixed: Vec<(usize, String)>,
 }
 
 impl PlannedOperator {
@@ -1855,6 +1860,9 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn fault(&self) -> Option<String> {
         self.fault.lock().expect("fault").clone()
     }
+    fn fixed_parameters(&self) -> &[(usize, String)] {
+        &self.fixed
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -2255,7 +2263,9 @@ impl InitialStates {
     /// The initial state in canonical order with each variable `"M.x"` of
     /// `defaults` at the given `default` (a number, or nested arrays with
     /// the first index outermost, as a document writes it). A name the
-    /// document does not declare with a default is passed over.
+    /// document declares as no state or parameter, and with no default, is
+    /// passed over; a state or parameter with no default takes the one
+    /// given (D226).
     pub fn with_defaults(
         &self,
         defaults: &serde_json::Map<String, Value>,
@@ -2274,15 +2284,23 @@ impl InitialStates {
         };
         let mut doc = Arc::unwrap_or_clone(doc);
         for (name, value) in defaults {
-            let var = name.split_once('.').and_then(|(m, v)| {
+            // `M.x`, the component `M` and its variable `x`, which may hold
+            // dots itself (a subsystem's). A state or parameter the model
+            // gives no default takes this one (D226).
+            let var = name.match_indices('.').find_map(|(i, _)| {
+                let (m, v) = (&name[..i], &name[i + 1..]);
                 doc["models"][m]["variables"]
-                    .get_mut(v)
-                    .filter(|x| x.get("default").is_some())
+                    .get(v)
+                    .is_some_and(|x| {
+                        x.get("default").is_some()
+                            || matches!(x["type"].as_str(), Some("unknown" | "state" | "parameter"))
+                    })
+                    .then_some((m.to_string(), v.to_string()))
             });
             // A variable this document does not declare cannot reach its
             // initial state.
-            if let Some(var) = var {
-                var["default"] = value.clone();
+            if let Some((m, v)) = var {
+                doc["models"][&m]["variables"][&v]["default"] = value.clone();
             }
         }
         let base = self.path.parent().map(Path::to_path_buf);
@@ -2296,6 +2314,40 @@ impl InitialStates {
         .map_err(cfg)?;
         initial_state(&prob, &self.dofs).map_err(cfg)
     }
+}
+
+/// The parameters among `names` that EarthSciAST baked into `prob`'s build
+/// (a join's key column or overlap envelope reads them, say), each with
+/// EarthSciAST's reason: [`earthsci_ast::remake`] refuses to substitute
+/// them, since the compiled right-hand side holds their values (D226).
+fn baked_parameters<'a>(
+    prob: &earthsci_ast::EsmProblem,
+    names: impl Iterator<Item = &'a String>,
+) -> Vec<(String, String)> {
+    use earthsci_ast::{Remake, SimulateError};
+    let mut left: Vec<&String> = names.collect();
+    let mut baked = Vec::new();
+    while !left.is_empty() {
+        let changes = Remake {
+            p: left.iter().map(|n| ((*n).clone(), 0.0)).collect(),
+            ..Default::default()
+        };
+        match earthsci_ast::remake(prob, &changes) {
+            // One refusal at a time, the first name in order.
+            Err(SimulateError::UnsubstitutableBinding { name, class }) => {
+                let before = left.len();
+                left.retain(|n| **n != name);
+                if left.len() == before {
+                    break;
+                }
+                if class.starts_with("baked") {
+                    baked.push((name, class));
+                }
+            }
+            _ => break,
+        }
+    }
+    baked
 }
 
 fn refuse(op: &str, doc: &str, m: impl std::fmt::Display) -> Error {
@@ -2543,6 +2595,9 @@ fn load_plan_from<T: Scalar>(
         /// The switching surfaces of a term operator's right-hand-side
         /// document (spec/methods.md §16.1).
         sites: Vec<crate::switching::Site>,
+        /// The parameters its right-hand-side document's build baked in,
+        /// by name, with why (D226).
+        baked: Vec<(String, String)>,
     }
     let mut built = Vec::new();
     let mut slots: BTreeMap<String, earthsci_ast::ForcingSlot> = BTreeMap::new();
@@ -2752,7 +2807,9 @@ fn load_plan_from<T: Scalar>(
         if sites.is_empty() && first == "rhs" {
             files.forget(&rhs_path);
         }
+        let baked = baked_parameters(&rhs_prob, rhs_prog.parameters().iter().map(|s| &s.name));
         built.push(Built {
+            baked,
             name: name.clone(),
             rhs_path,
             jac_path,
@@ -3322,7 +3379,7 @@ fn load_plan_from<T: Scalar>(
         } else {
             OperatorRegistry::default()
         };
-        operators.push(Arc::new(build_operator(
+        let mut op = build_operator(
             name,
             entry,
             &m.dofs,
@@ -3336,7 +3393,16 @@ fn load_plan_from<T: Scalar>(
             docs.contains_key(&(name.clone(), "split_jacobian".to_string())),
             held,
             unlocated.contains(name),
-        )?));
+        )?;
+        op.fixed = b
+            .baked
+            .iter()
+            .filter_map(|(p, why)| {
+                let i = m.params.iter().position(|x| x == p)?;
+                Some((i, format!("{rhs_path}: {why}")))
+            })
+            .collect();
+        operators.push(Arc::new(op));
     }
 
     // The problem: names and layout for run configs' variable references.
@@ -4898,6 +4964,7 @@ fn build_operator(
         unlocated,
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
+        fixed: Vec::new(),
     })
 }
 

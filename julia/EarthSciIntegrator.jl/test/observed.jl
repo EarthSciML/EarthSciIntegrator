@@ -175,3 +175,37 @@ _param(O, name) = findfirst(s -> s.name == name, EarthSciIntegrator.EarthSciAST.
         @test observed_values(O, Float64[], p, 0.5) == Dict("S.y" => [-2.0], "S.z" => [-1.5])
     end
 end
+
+# A document read from memory whose subsystem `ref` is relative to the file it
+# came from (D226): `base_path` resolves it, as loading the file would. The
+# same document as rust/earthsci-integrator-planner/tests/observed.rs.
+@testset "a document with a file-relative subsystem ref" begin
+    dir = mktempdir()
+    write(
+        joinpath(dir, "sub.esm"), JSON.json(
+            Dict{String, Any}(
+                "esm" => "2.6.0", "metadata" => Dict{String, Any}("name" => "observed_sub"),
+                "models" => Dict{String, Any}(
+                    "Sub" => Dict{String, Any}(
+                        "variables" => Dict{String, Any}(
+                            "g" => Dict{String, Any}("type" => "parameter", "default" => 4.0),
+                            "z" => Dict{String, Any}("type" => "unknown"),
+                        ),
+                        "equations" => Any[Dict{String, Any}("lhs" => "z", "rhs" => _op("*", 2, "g"))],
+                    ),
+                ),
+            )
+        )
+    )
+    doc = observed_none()
+    doc["metadata"]["name"] = "observed_ref"
+    doc["models"]["M"]["subsystems"] = Dict{String, Any}("Sub" => Dict{String, Any}("ref" => "./sub.esm"))
+    L = DofLayout(Dict("M.x" => 0), Dict("M.x" => Int[]), ["M.x"])
+    O = ObservedDocument(doc, L, (0.0, 10.0); base_path = dir)
+    @test observed_names(O) == ["M.Sub.z"]
+    @test observed_values(O, [2.0], copy(O.built.pvec), 1.0) == Dict("M.Sub.z" => [8.0])
+    @test first(observed_document(doc; base_path = dir)[2]) == ("M.Sub.z" => observed_state(1))
+    # Without it the reference resolves against the working directory, which
+    # has no sub.esm.
+    @test_throws Exception cd(() -> ObservedDocument(doc, L, (0.0, 10.0)), mktempdir())
+end

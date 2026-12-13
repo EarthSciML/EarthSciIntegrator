@@ -258,6 +258,65 @@ function without_ic(flat::EarthSciAST.FlattenedSystem, full)
 end
 
 """
+    esm_problem_unset_initial(input, tspan, fill; u0 = nothing, kwargs...) -> EsmProblem
+
+`EarthSciAST.esm_problem(input, tspan; u0, kwargs...)`, every unknown nothing
+gives a starting value (no `default`, initial condition or `ic` equation:
+EarthSciAST's `E_TREEWALK_MISSING_INITIAL_VALUE`) starting from `fill` (D226).
+A model may leave such an unknown's value to each run, as an inline test's
+`initial_conditions` does (esm-spec §6.6.2); the planner builds its documents
+with `fill` 0, so they are sampled as an unknown that starts at zero is
+(§5.5.1), and a runtime with NaN, so a run that is given no value for one
+fails rather than starting from a made-up one. The caller's `u0` (a `Dict`
+by name, or `nothing`) is kept: a name it sets is never filled.
+
+EarthSciAST names up to five such unknowns in its refusal, so the build is
+retried with each named one set by its name (which sets every element of an
+array) until it succeeds. It counts a NaN starting value as none, so the
+retries set 0 and the filled unknowns' slots of the built problem's `u0` are
+then set to `fill`. The Rust planner's `numeric::esm_problem_unset_initial`.
+"""
+function esm_problem_unset_initial(input, tspan, fill::Real; u0 = nothing, kwargs...)
+    u0 isa AbstractVector && return EarthSciAST.esm_problem(input, tspan; u0, kwargs...)
+    filled = Set{String}()
+    while true
+        given = isempty(filled) ? u0 :
+            merge(Dict{String, Float64}(n => 0.0 for n in filled), something(u0, Dict{String, Float64}()))
+        prob = try
+            EarthSciAST.esm_problem(input, tspan; u0 = given, kwargs...)
+        catch e
+            new = setdiff(unset_initial_names(e), filled)
+            u0 === nothing || setdiff!(new, String.(keys(u0)))
+            # A starting value under the reported name did not reach the
+            # unknown: report EarthSciAST's refusal.
+            isempty(new) && rethrow()
+            union!(filled, new)
+            continue
+        end
+        if !iszero(fill)
+            for (k, s) in prob.var_map
+                first(split(String(k), '['; limit = 2)) in filled && (prob.u0[s] = fill)
+            end
+        end
+        return prob
+    end
+end
+
+"""
+The unknowns EarthSciAST's `E_TREEWALK_MISSING_INITIAL_VALUE` refusal `e`
+names (up to five, quoted in parentheses), as base names; empty for any
+other error.
+"""
+function unset_initial_names(e)
+    (e isa EarthSciAST.TreeWalkError && e.code == "E_TREEWALK_MISSING_INITIAL_VALUE") || return String[]
+    # The names' list is the first parenthesis that opens with a quote (the
+    # message's "unknown(s)" comes before it).
+    m = match(r"\(('[^)]*)\)", e.detail)
+    m === nothing && return String[]
+    return unique!(String[first(split(x.captures[1], '['; limit = 2)) for x in eachmatch(r"'([^']*)'", m.captures[1])])
+end
+
+"""
 Build `file` (a loaded EarthSciAST document or a flattened model) as
 [`BuiltDocument`](@ref) describes and map its state layout to canonical
 order; `fields` gives each band field's extents for a Jacobian document,
@@ -282,16 +341,17 @@ function build_document(file, L::DofLayout, time; fields = Vector{Int}[], probes
     # The problem whose program is kept is built as that program
     # (EarthSciAST's `program_build`), so `rhs_program` returns it rather than
     # lowering the document a second time.
+    # An unknown the document gives no starting value starts at zero (D226).
     prob = if isempty(fed)
-        EarthSciAST.esm_problem(flat, time; compiler = :native, program_build = true)
+        esm_problem_unset_initial(flat, time, 0.0; compiler = :native, program_build = true)
     else
         src = flat
         if ic_reads(flat, Set(fed))
-            u0prob = EarthSciAST.esm_problem(flat, time; compiler = :native)
+            u0prob = esm_problem_unset_initial(flat, time, 0.0; compiler = :native)
             src, ic_u0 = without_ic(flat, u0prob)
         end
-        EarthSciAST.esm_problem(
-            src, time; compiler = :native, u0 = ic_u0, param_arrays = Dict{String, Any}(arrays), program_build = true
+        esm_problem_unset_initial(
+            src, time, 0.0; compiler = :native, u0 = ic_u0, param_arrays = Dict{String, Any}(arrays), program_build = true
         )
     end
     prog = EarthSciAST.rhs_program(prob)
@@ -383,7 +443,7 @@ each binding takes the position in its own language's indexing, so Julia's
 observed_state(k::Integer) = string(OBSERVED_COMPONENT, ".o_", k)
 
 """
-    observed_document(doc) -> (doc′, pairs)
+    observed_document(doc; base_path = nothing) -> (doc′, pairs)
 
 The document `doc` (a JSON object) with one new state per observed of its
 flattened model, so that a program built from it reports the observeds'
@@ -396,14 +456,15 @@ observed keeps its definition, compiled as it is in `doc` (no definition is
 substituted or expanded), so an observed that reads another still reads that
 observed's value, and the document's own states keep their equations. Also
 returns `observed => probe state` for each, in that order. An observed
-declared with no `shape` is taken as a scalar. The same document as the Rust
-planner's `numeric::observed_document`.
+declared with no `shape` is taken as a scalar. `doc` is loaded with its
+relative references resolved against `base_path` ([`load_wire`](@ref)). The
+same document as the Rust planner's `numeric::observed_document`.
 """
-function observed_document(doc::AbstractDict)
+function observed_document(doc::AbstractDict; base_path = nothing)
     # The top level with String keys, whatever the caller's key type, so
     # the load and every read below see the document's own maps.
     out = Dict{String, Any}(String(k) => v for (k, v) in doc)
-    flat = EarthSciAST.flatten(load_wire(out))
+    flat = EarthSciAST.flatten(load_wire(out; base_path))
     # Every component kind (models, reaction systems, data sources, ...)
     # is a top-level map by name.
     for (key, m) in out
@@ -440,7 +501,7 @@ function observed_document(doc::AbstractDict)
 end
 
 """
-    ObservedDocument(doc, L, time)
+    ObservedDocument(doc, L, time; base_path = nothing)
 
 The document `doc` (a JSON object) built ([`build_document`](@ref)) from
 [`observed_document`](@ref)`(doc)` for the DOF layout `L`, so that
@@ -448,16 +509,20 @@ The document `doc` (a JSON object) built ([`build_document`](@ref)) from
 without making the observed a state; `L` is empty for a document with no
 states (an algebraic assembly). Its right-hand side over `L` is the
 document's own. `names[k]` is the `k`-th observed's flattened name, in
-code-point order. The Rust planner's `numeric::Program::with_observed`.
+code-point order. A document with file-relative references
+(`operator_imports`, subsystem `ref`s) read from memory resolves them
+against `base_path`, the directory of the file it was read from
+([`load_wire`](@ref)). The Rust planner's `numeric::Program::with_observed`
+(`with_observed_at` given a base path).
 """
 struct ObservedDocument
     built::BuiltDocument
     names::Vector{String}
 end
 
-function ObservedDocument(doc::AbstractDict, L::DofLayout, time)
-    probe, pairs = observed_document(doc)
-    flat = EarthSciAST.flatten(load_wire(probe))
+function ObservedDocument(doc::AbstractDict, L::DofLayout, time; base_path = nothing)
+    probe, pairs = observed_document(doc; base_path)
+    flat = EarthSciAST.flatten(load_wire(probe; base_path))
     ext(x) = Int[Int(flat.index_sets[X].size) for X in something(flat.state_variables[x].shape, String[])]
     B = build_document(flat, L, time; probes = Pair{String, Vector{Int}}[x => ext(x) for (_, x) in pairs])
     return ObservedDocument(B, first.(pairs))
