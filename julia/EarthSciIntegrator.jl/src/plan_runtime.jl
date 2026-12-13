@@ -2182,7 +2182,8 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
         length(xs) == 1 || bad("declares $(length(xs)) variables named $v")
         return only(xs)
     end
-    src = Int[get(() -> bad("does not declare state element $n"), Dict(n => i for (i, n) in enumerate(Lv.names)), n) for n in L.names]
+    at = Dict(n => i for (i, n) in enumerate(Lv.names))
+    src = Int[get(() -> bad("does not declare state element $n"), at, n) for n in L.names]
     function inputs(m)
         idx = zeros(Int, length(L.names))
         for (s, v) in m
