@@ -274,6 +274,20 @@ fn plan_observed_shape_variant(
 }
 
 #[test]
+fn behind_probe_falls_back_to_full_reach() {
+    let p = plan_observed_shape_variant("argument_behind_observed", "reach", |model, _| {
+        model["models"]["Col"]["equations"][0]["rhs"] = json!({
+            "op": "faq", "args": [], "output_idx": ["i", "k"],
+            "ranges": {"i": [1, 3], "k": [1, 4], "j": [1, 3], "l": [1, 5]},
+            "reduce": "max", "expr": {"op": "index", "args": ["P", "j", "l"]}
+        });
+    })
+    .unwrap();
+    assert_eq!(p.operator_json("opc")["locality"]["class"], "global");
+    assert_eq!(p.operator_json("opd")["locality"]["class"], "column");
+}
+
+#[test]
 fn held_and_mapped_broadcast_observed_uses_named_axes() {
     let p = plan_observed_shape_variant("held_lifted_observed", "split", |model, config| {
         let eq = model["models"]["Mtc"]["equations"]

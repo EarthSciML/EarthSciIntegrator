@@ -612,8 +612,10 @@ impl BandSource for AstDiffBands {
     /// the bands with respect to the parameters behind its observed
     /// arguments ([`derived::behind_variables`], D227), from behind probes:
     /// the same argument probe documents with those parameters as the
-    /// states, so the observed arguments keep their definitions; batched and
-    /// searched the same way.
+    /// states, so the observed arguments keep their definitions. Behind
+    /// probes use the same batches and search, but when a single term's
+    /// probe fails, each behind parameter is treated as read over its
+    /// entire shape.
     fn argument_bands(
         &self,
         info: &ModelInfo,
@@ -628,7 +630,7 @@ impl BandSource for AstDiffBands {
         let sub: Vec<Term> = idx.iter().map(|&k| terms[k].clone()).collect();
         let mut out = vec![Vec::new(); terms.len()];
         for r in probe_batches(&sub, LARGE_TERM_NODES) {
-            argument_search(info, terms, &args, &idx[r], &mut out)?;
+            argument_search(info, terms, &args, &idx[r], &mut out, false)?;
         }
         // The behind probes (D227): the observed arguments keep their
         // definitions, and the parameters behind them are states, so what
@@ -642,7 +644,7 @@ impl BandSource for AstDiffBands {
             .collect();
         let sub: Vec<Term> = idx.iter().map(|&k| terms[k].clone()).collect();
         for r in probe_batches(&sub, LARGE_TERM_NODES) {
-            argument_search(info, terms, &behind, &idx[r], &mut out)?;
+            argument_search(info, terms, &behind, &idx[r], &mut out, true)?;
         }
         Ok(out)
     }
@@ -650,13 +652,15 @@ impl BandSource for AstDiffBands {
 
 /// The argument bands of the terms at positions `ks` into `out`: one
 /// argument probe, or when it fails each half in turn, down to single
-/// terms, whose failure is `band_model_failed` for the term.
+/// terms. A failing single-term behind probe gets a conservative reach;
+/// a failing ordinary argument probe is `band_model_failed`.
 fn argument_search(
     info: &ModelInfo,
     terms: &[Term],
     args: &[BTreeSet<String>],
     ks: &[usize],
     out: &mut [Vec<BandEntry>],
+    behind_probe: bool,
 ) -> Result<(), BandSourceError> {
     if ks.is_empty() {
         return Ok(());
@@ -687,14 +691,49 @@ fn argument_search(
             }
             Ok(())
         }
+        Err(_) if ks.len() == 1 && behind_probe => {
+            let k = ks[0];
+            let row = &terms[k].variable;
+            out[k].extend(args[k].iter().map(|col| full_argument_band(info, row, col)));
+            Ok(())
+        }
         Err(message) if ks.len() == 1 => Err(BandSourceError::Failed(BandFailure {
             term: ks[0],
             message: format!("the argument bands: {message}"),
         })),
         Err(_) => {
             let (a, b) = ks.split_at(ks.len() / 2);
-            argument_search(info, terms, args, a, out)?;
-            argument_search(info, terms, args, b, out)
+            argument_search(info, terms, args, a, out, behind_probe)?;
+            argument_search(info, terms, args, b, out, behind_probe)
         }
+    }
+}
+
+/// The locality fallback for a read-only parameter whose behind probe
+/// failed: every row may read every element of the parameter. Argument
+/// bands ignore dimensions on other axes and do not enter the Jacobian.
+fn full_argument_band(info: &ModelInfo, row: &str, col: &str) -> BandEntry {
+    let row_shape = &info.shapes[row];
+    let contracted: Vec<_> = info.array_shapes[col]
+        .iter()
+        .enumerate()
+        .map(|(d, axis)| (format!("_c{}", d + 1), 1, info.index_sets[axis]))
+        .collect();
+    BandEntry {
+        row: row.into(),
+        col: col.into(),
+        rows: row_shape
+            .iter()
+            .map(|axis| (1, info.index_sets[axis]))
+            .collect(),
+        row_idx: (1..=row_shape.len())
+            .map(|d| RowIdx::Name(format!("_r{d}")))
+            .collect(),
+        col_idx: contracted
+            .iter()
+            .map(|(name, _, _)| Expr::Variable(name.clone()))
+            .collect(),
+        contracted,
+        argument: true,
     }
 }
