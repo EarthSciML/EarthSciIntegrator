@@ -64,7 +64,8 @@ pub struct Structure {
     pub bands: Vec<JacEntry>,
     /// Executable subset for a split solve, in the full list's order.
     pub split_bands: Option<Vec<JacEntry>>,
-    /// Pointwise operators whose class is `block_diagonal`.
+    /// Operators whose coupling is pointwise (D223) and whose class is
+    /// `block_diagonal` or `cell_block`.
     pub block: Option<Block>,
     /// Column operators: the vertical axis, `kl`, `ku`, and the face sets
     /// of the vertical axis (`axes.faces`, in code-point order; D153).
@@ -126,6 +127,7 @@ pub fn structure(
         info,
         axes,
         op.locality.class,
+        coupling(&pattern, info, axes),
         &names,
         in_terms,
         &pattern,
@@ -162,9 +164,12 @@ pub fn algebraic_structure(
     }
     let pattern: Vec<BandEntry> = bands.iter().map(crate::astdiff::band_entry).collect();
     let pattern: Vec<&BandEntry> = pattern.iter().collect();
+    // A residual document has no argument bands: its coupling is its
+    // locality.
     structure_from(
         info,
         axes,
+        op.locality.class,
         op.locality.class,
         &names,
         reads,
@@ -176,6 +181,22 @@ pub fn algebraic_structure(
         &op.writes,
         false,
     )
+}
+
+/// An operator's **coupling** (§5.4, D223): the class §5.2.4 gives its
+/// terms' structure-only band lists without their argument bands, so only
+/// the states its right-hand side reads, and at which cells, count. What
+/// an operator reference reads in a parameter or observed array, a stencil
+/// on values that are fixed during the solve, couples no two cells of its
+/// Jacobian, so it widens the operator's locality but not its coupling,
+/// which is never wider. `structure.block` reads the coupling.
+pub fn coupling(pattern: &[&BandEntry], info: &ModelInfo, axes: &Axes) -> Class {
+    let states: Vec<BandEntry> = pattern
+        .iter()
+        .filter(|b| !b.argument)
+        .map(|b| (*b).clone())
+        .collect();
+    crate::locality::classify(&states, &info.array_shapes, &info.index_sets, axes).class
 }
 
 /// The observed a named intermediate of EarthSciASTDiff stands for
@@ -423,6 +444,7 @@ fn structure_from(
     info: &ModelInfo,
     axes: &Axes,
     locality: Class,
+    coupling: Class,
     names: &BTreeSet<String>,
     in_terms: bool,
     pattern: &[&BandEntry],
@@ -467,7 +489,7 @@ fn structure_from(
                 &ctx,
                 cell_axes,
                 &operators,
-                locality == Class::Pointwise,
+                coupling == Class::Pointwise,
             )?
         }
     } else {
@@ -495,7 +517,9 @@ fn structure_from(
                 .is_some_and(|d| reads_t(earthsci_ast::free_variables(d)))
         });
 
-    let block = match (locality, custom_blocks) {
+    // A block wherever the coupling is pointwise, whatever the locality: a
+    // parameter stencil leaves the Jacobian cell-diagonal (D223).
+    let block = match (coupling, custom_blocks) {
         (Class::Pointwise, Some(blocks)) => Some(blocks.into_block()),
         (Class::Pointwise, None) if class == "block_diagonal" => {
             let plan = earthsci_astdiff::plan_factorization(&bands, sv, &ctx, Some(&class))

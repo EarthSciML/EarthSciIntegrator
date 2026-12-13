@@ -147,6 +147,34 @@ end
     end
 end
 
+# D223: `vert`'s one term, -c * divz(M = Mz), is column by its argument band
+# (the reference reads Mz at the faces above and below each level) and
+# pointwise by its state bands. Its coupling is pointwise, so the plan gives
+# it structure.block while its locality stays column, and block_lu factors it
+# per cell, to roundoff of dense_lu.
+@testset "parameter stencil keeps a block" begin
+    fx = joinpath(CONF, "plans", "runtime", "parameter_stencil_block")
+    finals = Dict{String, Vector{Float64}}()
+    for case in ("block", "dense")
+        mktempdir() do out
+            CB.write_plan(CB.plan(joinpath(fx, "$case.run.json")), out)
+            vert = JSON.parsefile(joinpath(out, "plan.json"))["operators"]["vert"]
+            @test vert["locality"]["class"] == "column"
+            @test vert["structure"]["class"] == "block_diagonal"
+            @test vert["structure"]["block"]["vars"] == ["Col.c"]
+            run, _ = CB.build_plan_run(out)
+            leaf = only(l for l in _cb_leaves(run.root) if l.id == "root.0")
+            @test leaf.linsolve.kind === (case == "block" ? :block_lu : :dense_lu)
+            case == "block" && @test CB.structure(leaf.ops) isa CB.BlockDiagonalStructure
+            CB.forward!(run; history = true)
+            @test run.retcode == "Success"
+            @test run.outputs[end][2] != run.outputs[1][2]
+            finals[case] = run.outputs[end][2]
+        end
+    end
+    @test isapprox(finals["block"], finals["dense"]; rtol = 1.0e-12)
+end
+
 @testset "wide explicit land operator and horizontal coupling" begin
     fx = joinpath(CONF, "plans", "runtime", "land_cell_block")
     model = JSON.parsefile(joinpath(fx, "model.esm"))

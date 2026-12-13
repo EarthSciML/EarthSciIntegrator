@@ -415,10 +415,6 @@
           "if": {"properties": {"locality": {"properties": {"class": {"const": "column"}}}}},
           "then": {"properties": {"structure": {"required": ["column"]}}},
           "else": {"properties": {"structure": {"not": {"required": ["column"]}}}}
-        },
-        {
-          "if": {"not": {"properties": {"locality": {"properties": {"class": {"const": "pointwise"}}}}}},
-          "then": {"properties": {"structure": {"not": {"required": ["block"]}}}}
         }
       ]
     },
@@ -464,7 +460,7 @@
           }
         },
         "block": {
-          "description": "EarthSciASTDiff's block-diagonal factorization plan, 1-based (esm-jacobian-spec §6, without its type tag).",
+          "description": "EarthSciASTDiff's block-diagonal factorization plan, 1-based (esm-jacobian-spec §6, without its type tag). Present when the operator's coupling is pointwise, whatever its locality class (spec/plan.md §5.2.4, §5.4, D223).",
           "type": "object",
           "required": ["vars", "ordering", "pattern", "lu_pattern"],
           "additionalProperties": false,

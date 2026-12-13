@@ -2778,7 +2778,14 @@ fn scope_plan<T: Scalar>(
             "leaf {id}: partition.reshard needs dt_scope \"shard\" (spec/partitioning.md §6.2)"
         )));
     }
-    let Structure::BlockDiagonal { ncells, n } = x.cells else {
+    // Lanes evaluate cells apart, so every operator must read nothing at
+    // another cell (pointwise locality), not only keep its Jacobian inside
+    // a cell (its coupling, which block_diagonal storage reads; D223).
+    let pointwise = x
+        .ops
+        .iter()
+        .all(|o| o.locality_class().is_none_or(|c| c == "pointwise"));
+    let (Structure::BlockDiagonal { ncells, n }, true) = (x.cells, pointwise) else {
         return Err(Error::Config(format!(
             "leaf {id}: dt_scope {scope:?} needs a leaf of pointwise operators over cells \
              (block_diagonal storage; spec/partitioning.md §2.1)"
@@ -3065,8 +3072,8 @@ fn column_structure<T: Scalar>(
 }
 
 /// A leaf's `cell_block` storage (spec/operator-interface.md §4, §8.3,
-/// D179): every operator whose Jacobian the method forms (`in_w`) is
-/// pointwise with a `structure.block`, those of `cell_block` class name the
+/// D179): every operator whose Jacobian the method forms (`in_w`) has a
+/// `structure.block` (its coupling is pointwise, D223), those of `cell_block` class name the
 /// same cell axes (and there is at least one), and every state variable of
 /// the leaf is whole and holds each cell axis at one dimension, with the
 /// same extents. One block per cell (column-major over the cell axes), each
@@ -3086,7 +3093,7 @@ fn cell_block_structure<T: Scalar>(
         match o.cell_axes() {
             None => {
                 return Err(format!(
-                    "operator {} is not pointwise with a structure.block",
+                    "operator {} has no structure.block (its Jacobian couples cells, or the plan gives no block)",
                     o.name()
                 ))
             }

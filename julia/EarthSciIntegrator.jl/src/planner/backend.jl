@@ -1005,6 +1005,21 @@ function sparse_cell_block_plan(blocks)
     )
 end
 
+"""
+    coupling(op, m, axes) -> Symbol
+
+The operator's **coupling** (§5.4, D223): the class §5.2.4 gives its terms'
+structure-only band lists without their argument bands, so only the states
+its right-hand side reads, and at which cells, count. What an operator
+reference reads in a parameter or observed array, a stencil on values fixed
+during the solve, couples no two cells of the Jacobian: it widens the
+locality, not the coupling, which is never wider. `structure.block` reads it.
+"""
+function coupling(op::PlanOperator, m::PlanModel, axes::Axes)
+    states = BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[]) if !x.argument]
+    return first(classify_bands(states, m.shapes, axes, m.sizes))
+end
+
 function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::Bool = false)
     a = artifacts!(b, ctx, op; coefficients = !frozen_only)
     m, axes = ctx.model, ctx.axes
@@ -1015,13 +1030,15 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
         op.locality === :stencil && (op.radius = Dict{String, Tuple{Int, Int}}(X => get(op.radius, X, (0, 0)) for X in axes.horizontal))
     end
     loc = need_locality(op)
+    # The block reads the coupling, not the locality (§5.4, D223).
+    cpl = is_algebraic(op) ? loc : coupling(op, m, axes)
     # The class and factorization use the same cell layout. An operator
     # run only frozen has no Jacobian to factor (D151, D195).
     cls = EarthSciASTDiff.detect_structure(a.entries, a.sv)
     blocks = nothing
     if !frozen_only && !(cls in (:empty, :block_diagonal))
         cax = cell_axes(axes, a)
-        cax === nothing || (blocks = sparse_cell_blocks(a, cax, loc === :pointwise))
+        cax === nothing || (blocks = sparse_cell_blocks(a, cax, cpl === :pointwise))
     end
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
@@ -1034,16 +1051,18 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     # The footprint and the bandwidth read the pattern the locality and radius
     # were read from: the operator's terms' band lists (§5.2.2, §5.4).
     pattern() = is_algebraic(op) ? a.bands : BandEntry[x for t in op.terms for x in something(t.bands, BandEntry[])]
-    if loc === :pointwise && cls === :cell_block
+    if cpl === :pointwise && cls === :cell_block
         s["block"] = sparse_cell_block_plan(blocks)
-    elseif loc === :pointwise && cls === :block_diagonal
+    elseif cpl === :pointwise && cls === :block_diagonal
         factorization = EarthSciASTDiff.plan_factorization(a.entries, a.sv; structure = cls)
         p = EarthSciASTDiff.serialize_plan(factorization)
         s["block"] = Dict{String, Any}(
             "vars" => Any[p["block_vars"]...], "ordering" => Any[p["ordering"]...],
             "pattern" => p["pattern"], "lu_pattern" => p["lu_pattern"]
         )
-    elseif loc === :column
+    end
+    # A column or stencil operator may have a block too (D223).
+    if loc === :column
         # Only bands into the operator's own states set the bandwidth: a
         # state it only reads is held during its step (D143).
         w = Set(op.writes)

@@ -1590,8 +1590,8 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.writes.clone()
     }
     fn structure_over(&self, dofs: &[usize], _n_model: usize) -> Result<Structure, String> {
-        // §8.3: block_diagonal when every operator of the leaf is pointwise
-        // with structure.block and the leaf's own state variables (those
+        // §8.3: block_diagonal when every operator of the leaf has a
+        // structure.block of class block_diagonal and the leaf's own state variables (those
         // with a DOF in `dofs`) are all arrays of one shape (ncells its
         // cells) or all scalars (ncells = 1), n being their number. The
         // model's other states do not matter.
@@ -4822,9 +4822,10 @@ fn build_operator(
     // A cell_block structure keeps elements along other axes inside a cell's
     // block, which this storage (one element per state per cell) cannot
     // hold; a solve takes its blocks from the plan instead (solve_blocks).
-    let blockable = entry["locality"]["class"].as_str() == Some("pointwise")
-        && st.get("block").is_some()
-        && st["class"].as_str() == Some("block_diagonal");
+    // The plan gives `structure.block` to an operator whose coupling is
+    // pointwise (spec/plan.md §5.4, D223), whatever its locality class: the
+    // block itself says the Jacobian keeps every coupling inside a cell.
+    let blockable = st.get("block").is_some() && st["class"].as_str() == Some("block_diagonal");
     let structure = match ncells {
         Some(ncells) if blockable => {
             if let Some((_, r, c)) = points.iter().find(|(_, r, c)| r % ncells != c % ncells) {
@@ -4874,9 +4875,7 @@ fn build_operator(
             .keys()
             .map(|x| shapes.get(x).cloned().unwrap_or_default())
             .collect(),
-        cell_axes: (entry["locality"]["class"].as_str() == Some("pointwise")
-            && st.get("block").is_some())
-        .then(|| {
+        cell_axes: st.get("block").is_some().then(|| {
             st["block"]["cell_axes"].as_array().map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(str::to_string))
