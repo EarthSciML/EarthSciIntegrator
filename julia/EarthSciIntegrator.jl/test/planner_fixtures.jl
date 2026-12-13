@@ -26,35 +26,39 @@ function with_observed_shape_variant(f, edit, fixture, case)
     end
 end
 
-@testset "a non-ASCII name in a band coefficient plans" begin
-    # A band coefficient reading `ηℓ_ω_s` once failed on a byte index inside `ℓ`.
-    model = Dict(
-        "esm" => "1.3.0", "metadata" => Dict("name" => "non-ascii"),
-        "models" => Dict(
-            "Runoff" => Dict(
-                "variables" => Dict(
-                    "h" => Dict("type" => "unknown", "default" => 1.0),
-                    "ηℓ_ω_s" => Dict("type" => "parameter", "default" => 0.5),
-                ),
-                "equations" => [
-                    Dict(
-                        "lhs" => Dict("op" => "D", "args" => ["h"], "wrt" => "t"),
-                        "rhs" => Dict("op" => "*", "args" => [Dict("op" => "-", "args" => ["ηℓ_ω_s"]), "h"]),
-                    ),
-                ],
-            ),
-        ),
-    )
+@testset "Unicode band coefficient names preserve linearity" begin
     config = Dict(
         "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "end" => 1),
         "operators" => Dict("runoff" => Dict("select" => Dict("components" => "Runoff"))),
         "schedule" => Dict("leaf" => "runoff", "alg" => "auto"), "step" => Dict("dt" => 0.1),
     )
-    mktempdir() do dir
-        write(joinpath(dir, "model.esm"), JSON.json(model))
-        path = joinpath(dir, "runoff.run.json")
-        write(path, JSON.json(config))
-        @test EarthSciIntegrator.plan(path).ctx.ops["runoff"].structure["linear_in_u"]
+    # The first coefficient used to split a UTF-8 character. The last
+    # two use a declared variable whose name looks like an intermediate.
+    for (state, coefficient, linear) in (("h", "ηℓ_ω_s", true), ("_du_η_1", "_du_η_1", false), ("η", "_du_η_1", true))
+        variables = Dict(state => Dict("type" => "unknown", "default" => 1.0))
+        if state != coefficient
+            variables[coefficient] = Dict("type" => "parameter", "default" => 0.5)
+        end
+        model = Dict(
+            "esm" => "1.3.0", "metadata" => Dict("name" => "non-ascii"),
+            "models" => Dict(
+                "Runoff" => Dict(
+                    "variables" => variables,
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => [state], "wrt" => "t"),
+                            "rhs" => Dict("op" => "*", "args" => [Dict("op" => "-", "args" => [coefficient]), state]),
+                        ),
+                    ],
+                ),
+            ),
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "runoff.run.json")
+            write(path, JSON.json(config))
+            @test EarthSciIntegrator.plan(path).ctx.ops["runoff"].structure["linear_in_u"] == linear
+        end
     end
 end
 

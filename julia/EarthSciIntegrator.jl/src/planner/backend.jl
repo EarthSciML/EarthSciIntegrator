@@ -734,14 +734,16 @@ end
 definition references a state, transitively (§5.4). A named intermediate
 counts as the observed it stands for.
 """
-function linear_in_u(m::PlanModel, entries)
-    names = Set{String}(intermediate_observed(n) for en in entries for n in EarthSciAST.free_variables(en.band.coef))
-    return state_independent(m, names)
+function linear_in_u(m::PlanModel, sv, entries)
+    names = (n for en in entries for n in EarthSciAST.free_variables(en.band.coef))
+    return state_independent(m, sv, names)
 end
 
-function state_independent(m::PlanModel, names)
-    any(n -> is_state(m, n), names) && return false
-    for o in live_observeds(m, names), r in get(m.observed_rhs, o, ASTExpr[])
+function state_independent(m::PlanModel, sv, names)
+    # ASTDiff avoids collisions with declarations in the differentiated system.
+    resolved = Set{String}(haskey(sv.variables, n) ? n : intermediate_observed(n) for n in names)
+    any(n -> is_state(m, n), resolved) && return false
+    for o in live_observeds(m, resolved), r in get(m.observed_rhs, o, ASTExpr[])
         any(n -> is_state(m, n), EarthSciAST.free_variables(r)) && return false
     end
     return true
@@ -752,7 +754,7 @@ Linearity from the local derivatives before recurrence composition (§5.4).
 A path through a recurrence is linear if its incoming bands and the lag
 bands along the path are state-independent.
 """
-function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
+function pattern_linearity(m::PlanModel, sv, ext::EarthSciASTDiff.ExtendedBands)
     recurrence_rows = Dict(r.name => EarthSciASTDiff.JacEntry[] for r in ext.recurrences)
     for en in ext.rec_rows
         push!(recurrence_rows[en.u], en)
@@ -792,7 +794,7 @@ function pattern_linearity(m::PlanModel, ext::EarthSciASTDiff.ExtendedBands)
     for en in ext.rows
         reaches_state(en.v) && record_band!(en.band)
     end
-    return state_independent(m, Set{String}(intermediate_observed(n) for n in names))
+    return state_independent(m, sv, names)
 end
 
 function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
@@ -803,7 +805,7 @@ function frozen_linearity(b::DiffBackend, ctx, op::PlanOperator, sv)
         refuse_failing_term(b, ctx, op.terms)
         refuse("band_model_failed", "/model", "EarthSciASTDiff refused to differentiate operator $(op.name): " * sprint(showerror, e))
     end
-    return pattern_linearity(ctx.model, ext)
+    return pattern_linearity(ctx.model, sv, ext)
 end
 
 """`true` when the operator's right-hand-side document references `t` in a state equation or in the definition of an observed it keeps (§5.4)."""
@@ -1031,7 +1033,7 @@ function operator_structure(b::DiffBackend, ctx, op::PlanOperator, frozen_only::
     blocks === nothing || (cls = :cell_block)
     s = Dict{String, Any}(
         "class" => String(cls),
-        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.entries)),
+        "linear_in_u" => (frozen_only ? frozen_linearity(b, ctx, op, a.sv) : linear_in_u(m, a.sv, a.entries)),
         "depends_on_t" => depends_on_t(m, op),
         "bands" => Any[a.band_dicts...]
     )

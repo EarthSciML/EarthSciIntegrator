@@ -280,35 +280,42 @@ fn a_model_that_does_not_load_is_refused() {
     assert!(err.to_string().contains("model_load_failed"), "{err}");
 }
 
-/// A non-ASCII variable name in a band coefficient plans (it once panicked
-/// on a byte slice that split `ℓ`).
 #[test]
-fn a_non_ascii_name_in_a_band_coefficient_plans() {
-    let model = json!({
-        "esm":"1.3.0","metadata":{"name":"non-ascii"},
-        "solver":{"time_span":{"start":0,"end":1}},
-        "models":{"Runoff":{
-            "variables":{
-                "h":{"type":"unknown","default":1.0},
-                "ηℓ_ω_s":{"type":"parameter","default":0.5}
-            },
-            "equations":[{"lhs":{"op":"D","args":["h"],"wrt":"t"},
-                          "rhs":{"op":"*","args":[{"op":"-","args":["ηℓ_ω_s"]},"h"]}}]
-        }}
-    });
+fn unicode_band_coefficient_names_preserve_linearity() {
     let rc = json!({
         "esm_integrator":"0.1.0","model":"model.esm",
         "operators":{"runoff":{"select":{"components":"Runoff"}}},
         "schedule":{"leaf":"runoff","alg":"auto"},
         "step":{"dt":0.1}
     });
-    let planned = plan_in_memory(
-        "runoff.run.json",
-        &serde_json::to_vec(&rc).unwrap(),
-        &serde_json::to_vec(&model).unwrap(),
-        &Options::default(),
-        &AstDiffBands,
-    )
-    .unwrap();
-    assert!(planned.structures["runoff"].linear_in_u);
+    // The first coefficient used to split a UTF-8 character. The last
+    // two use a declared variable whose name looks like an intermediate.
+    for (state, coefficient, linear) in [
+        ("h", "ηℓ_ω_s", true),
+        ("_du_η_1", "_du_η_1", false),
+        ("η", "_du_η_1", true),
+    ] {
+        let mut variables = json!({(state): {"type":"unknown","default":1.0}});
+        if state != coefficient {
+            variables[coefficient] = json!({"type":"parameter","default":0.5});
+        }
+        let model = json!({
+            "esm":"1.3.0","metadata":{"name":"non-ascii"},
+            "solver":{"time_span":{"start":0,"end":1}},
+            "models":{"Runoff":{
+                "variables":variables,
+                "equations":[{"lhs":{"op":"D","args":[state],"wrt":"t"},
+                              "rhs":{"op":"*","args":[{"op":"-","args":[coefficient]},state]}}]
+            }}
+        });
+        let planned = plan_in_memory(
+            "runoff.run.json",
+            &serde_json::to_vec(&rc).unwrap(),
+            &serde_json::to_vec(&model).unwrap(),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        assert_eq!(planned.structures["runoff"].linear_in_u, linear, "{state}");
+    }
 }

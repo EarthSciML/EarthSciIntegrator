@@ -204,11 +204,20 @@ pub(crate) fn intermediate_observed(n: &str) -> String {
 }
 
 /// Whether an expression reads no state or state-dependent observed.
-/// A named intermediate counts as its observed.
-pub(crate) fn state_independent(expr: &Expr, state_dependent: &BTreeSet<String>) -> bool {
-    earthsci_ast::free_variables(expr)
-        .iter()
-        .all(|n| !state_dependent.contains(&intermediate_observed(n)))
+/// A named intermediate counts as its observed, but a variable declared in
+/// the differentiated system keeps its own name.
+pub(crate) fn state_independent(
+    expr: &Expr,
+    sv: &SysView,
+    state_dependent: &BTreeSet<String>,
+) -> bool {
+    earthsci_ast::free_variables(expr).iter().all(|n| {
+        if sv.variables.contains_key(n) {
+            !state_dependent.contains(n)
+        } else {
+            !state_dependent.contains(&intermediate_observed(n))
+        }
+    })
 }
 
 struct CellVariable {
@@ -486,7 +495,7 @@ fn structure_from(
     let class = class.to_string();
     let linear_in_u = bands
         .iter()
-        .all(|en| state_independent(&en.band.coef, state_dependent));
+        .all(|en| state_independent(&en.band.coef, sv, state_dependent));
 
     // depends_on_t: `t` in a state equation of the document (the operator's
     // terms) or in the definition of an observed it keeps.
