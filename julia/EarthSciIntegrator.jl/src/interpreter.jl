@@ -509,9 +509,11 @@ function build_run(
             end
             if !isempty(wrt_p)
                 missing = missing_parameter_column(op, wrt_p)
-                missing === nothing || throw(ConfigError(
-                    "operator '$(opname(op))' of leaf $(leaf.id): parameter '$(prob.pnames[missing])' is outside the plan's adjoint parameter axis"
-                ))
+                missing === nothing || throw(
+                    ConfigError(
+                        "operator '$(opname(op))' of leaf $(leaf.id): parameter '$(prob.pnames[missing])' is outside the plan's adjoint parameter axis"
+                    )
+                )
             end
         end
     end
