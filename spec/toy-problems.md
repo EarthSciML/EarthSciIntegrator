@@ -181,6 +181,16 @@ A located regime whose switch makes a map jump the state, and whose held regime 
 - In `regime_event_smooth_error.esm`, $x' = 1 - g(t)$ with $g(t) = t(t-1/2)(t-1)$, so the coarse endpoint crosses first. There are no live maps or solves and the large pre-switch error is smooth. The four-quarter check must reject the first prefix and bring the final $z$ within $5 \times 10^{-4}$ of its exact value $0.0155946$, instead of accepting the unchecked $0.0118957$.
 - In `regime_event_probe_solve.esm`, a leading solve has no solution only in the small region $0.510 < t < 0.513$ and $x > 200.51$. The first coarse probe's endpoint reaches that region, and the located trajectory does not. With loose tolerances the check passes without a coarse diagnostic solve. With tight tolerances failure of the diagnostic leaves the original rejection and retry.
 
+### 1.21 `regime_fold` (D228)
+
+A located switch at a jump: the switching function of a held regime reads another regime and jumps, and a second regime switches within one location tolerance of it (spec/methods.md §18.6). The toy `tests/conformance/toys/regime_fold.esm`; the run config is written by the tests (`rust/earthsci-integrator/tests/regime_fold.rs`, `julia/EarthSciIntegrator.jl/test/tolerance_trials_runtime.jl`).
+
+- Index set `cell` (2). State $x$, $x(0) = 0$; the regimes $\mathrm{code} = $ `ifelse(x > xc, 1, 0)`, $\mathrm{path} = $ `ifelse(code > 0.5, 1, 0)` and $\mathrm{late} = $ `ifelse(x > xc (1 + eps), 1, 0)`, each written elementwise ($x_c = (1, 1.5)$, $\epsilon = 4 \times 10^{-15}$). The rate is $x' = 1 - c\,\mathrm{path}\,(1 - \mathrm{late})$ with $c=2$. `path`'s switching function is $\mathrm{code} - 1/2$, which jumps from $-1/2$ to $1/2$ where $x$ crosses $x_c$. Taking `path` and `late` as one switch, $x = t$; in the band between them, $\epsilon x_c$ wide, $x' = -1$. On $[0, 2]$ with `step.dt` 1.
+- Schedule: a subcycle with `group` `["cell"]`, `limits` `[{"max": M}]`, `resolution` `"none"` and `tolerance` `{"reltol": r, "abstol": 1e-8, "hold": ["Box.path", "Box.late"], "locate": ["Box.path", "Box.late"]}` over the ROS2 leaf over `Box.x` (`dt` `step`, `dense_lu`, `dt_scope` `global`).
+- The location brackets the jump of `path` to the location tolerance (about $2 \times 10^{-14}$). The probe one location tolerance past the bracket sees both switches, and the next trial starts in that regime.
+- Checks, for $M \in \{0.5, 0.37, 0.23\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(2)$ within $10^{-9}$ of 2, two located switches and two at a jump (one per cell). With $\epsilon=10^{-8}$, $c=1$ and $x_c=(0.7, 1.4)$, the first switch stalls $x$ at $x_c$ and the later threshold stays inactive.
+- Located without being held: `locate` `["Box.path", "Box.late", "Box.code"]` with `hold` `["Box.path", "Box.late"]` plans, `code` (read by `path`'s definition alone) having the switching function $x - x_c$; `locate` `["Box.path", "Box.late"]` with `hold` `["Box.path"]` is `subcycle_locate_invalid` at the second entry, `late` being read by the leaf. The planner also refuses unheld `code` when a frozen tendency of the leaf reads it.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

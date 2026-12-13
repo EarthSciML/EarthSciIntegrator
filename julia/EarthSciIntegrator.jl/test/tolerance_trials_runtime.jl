@@ -505,6 +505,99 @@ end
     end
 end
 
+# toy_regime_fold (spec/toy-problems.md §1.21, D228), as
+# rust/earthsci-integrator/tests/regime_fold.rs tests it: `path`'s comparison
+# reads the regime `code`, so its switching function jumps where `x` crosses
+# `xc`, and `late` switches within a location tolerance of it. The probe
+# past the jump can see both switches, giving `x = t` across trial sizes.
+_tf_model() = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_fold.esm"))
+_tf_config(max, reltol, hold, locate) = Dict(
+    "esm_integrator" => "0.1.0",
+    "model" => "model.esm",
+    "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.x"]))),
+    "step" => Dict("dt" => 1),
+    "schedule" => Dict(
+        "sequence" => Any[
+            Dict(
+                "id" => "trials",
+                "subcycle" => Dict(
+                    "leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu",
+                    "control" => Dict("dt_scope" => "global")
+                ),
+                "group" => ["cell"],
+                "limits" => Any[Dict("max" => max)],
+                "resolution" => "none",
+                "tolerance" => Dict("reltol" => reltol, "abstol" => 1.0e-8, "hold" => hold, "locate" => locate),
+            ),
+        ]
+    ),
+)
+
+@testset "a switch at a jump takes the regime past it" begin
+    for max in (0.5, 0.37, 0.23), reltol in (1.0e-3, 1.0e-4)
+        l0, j0 = TT.locate_stats()[1], TT.located_jumps()
+        run, pp, _ = _tt_run(_tf_config(max, reltol, ["Box.path", "Box.late"], ["Box.path", "Box.late"]), _tf_model())
+        @test TT.locate_stats()[1] - l0 == 2
+        @test TT.located_jumps() - j0 == 2
+        @test all(abs.(_tt_values(run, pp, "Box.x") .- 2.0) .<= 1.0e-9)
+    end
+end
+
+@testset "a jump leaves a separate later threshold inactive" begin
+    model = _tf_model()
+    vars = model["models"]["Box"]["variables"]
+    vars["eps"]["default"] = 1.0e-8
+    vars["rate_drop"]["default"] = 1.0
+    vars["xc"]["default"] = [0.7, 1.4]
+    rc = _tf_config(0.37, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late"])
+    run, pp, _ = _tt_run(rc, model)
+    @test _tt_values(run, pp, "Box.x") ≈ [0.7, 1.4] atol = 1.0e-9 rtol = 0
+end
+
+@testset "a located regime that only held ones read need not be held" begin
+    # `code` is read by `path`'s definition alone, which is held.
+    c = _tf_config(0.5, 1.0e-4, ["Box.path", "Box.late"], ["Box.path", "Box.late", "Box.code"])
+    @test TT.plan(_tt_inputs(c, _tf_model())) !== nothing
+    # The frozen RHS reads code directly, even though the primary leaf
+    # reaches it only through held path.
+    model = _tf_model()
+    box_model = model["models"]["Box"]
+    box_model["variables"]["y"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    push!(
+        box_model["equations"], Dict(
+            "lhs" => Dict("op" => "D", "args" => ["y"], "wrt" => "t"),
+            "rhs" => Dict(
+                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                "ranges" => Dict("i" => Dict("from" => "cell")),
+                "expr" => Dict("op" => "index", "args" => ["code", "i"]),
+            ),
+        ),
+    )
+    c["operators"]["frozen_dyn"] = Dict("select" => Dict("variables" => ["Box.y"]))
+    c["schedule"]["sequence"][1]["subcycle"]["frozen"] = ["frozen_dyn"]
+    err = try
+        TT.plan(_tt_inputs(c, model))
+        nothing
+    catch e
+        e
+    end
+    @test err isa TT.PlannerRefusal
+    @test err.code == "subcycle_locate_invalid"
+    @test err.at == "/schedule/sequence/0/tolerance/locate/2"
+
+    # `late` is read by the leaf: located, it must be held.
+    c = _tf_config(0.5, 1.0e-4, ["Box.path"], ["Box.path", "Box.late"])
+    err = try
+        TT.plan(_tt_inputs(c, _tf_model()))
+        nothing
+    catch e
+        e
+    end
+    @test err isa TT.PlannerRefusal
+    @test err.code == "subcycle_locate_invalid"
+    @test err.at == "/schedule/sequence/0/tolerance/locate/1"
+end
+
 @testset "event error is controlled after a cancelling trial" begin
     fixture(name) = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "$name.esm"))
     rc = Dict(

@@ -162,12 +162,19 @@ const W_METHODS: [&str; 1] = ["ROS2"];
 
 /// The process's counts of located switches (spec/methods.md §18.6,
 /// D212): trials that crossed and were located, those of them at a
-/// sliding surface (taken held), and location iterates.
-static LOCATE_STATS: [std::sync::atomic::AtomicU64; 3] = [
+/// sliding surface (taken held), location iterates, and locations at a
+/// jump (D228).
+static LOCATE_STATS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// [`LOCATE_STATS`]: the locations at a jump (D228).
+pub fn located_jumps() -> u64 {
+    LOCATE_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// [`LOCATE_STATS`]: (located trials, sliding ones, location iterates).
 pub fn locate_stats() -> (u64, u64, u64) {
@@ -354,6 +361,28 @@ fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
     } else {
         pm.min(pe)
     }
+}
+
+/// Whether a location's bracket is at a jump (spec/methods.md §18.6,
+/// D228): it has monitors, and none crosses zero continuously in it, from
+/// `σ g > 0` at the end of the bracket's unswitched iterate (`rlo`) to
+/// `σ g ≤ 0` at the end of its switched one (`rhi`) with
+/// `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`, `ρ = sqrt(tol / h)`.
+fn at_jump(
+    mon: &[(usize, usize, f64)],
+    ra: &Regime,
+    rb: &Regime,
+    rlo: &Regime,
+    rhi: &Regime,
+    rho: f64,
+) -> bool {
+    !mon.is_empty()
+        && !mon.iter().any(|&(m, e, s)| {
+            let (gl, gh) = (rlo.values[m][e], rhi.values[m][e]);
+            s * gl > 0.0
+                && s * gh <= 0.0
+                && gl.abs() + gh.abs() <= rho * (ra.values[m][e].abs() + rb.values[m][e].abs())
+        })
 }
 
 /// Elementwise `a || b`.
@@ -4108,8 +4137,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
     /// and end `rb`). Returns the bracket and the regime at the end of the
-    /// `hi` iterate (`rb` when no iterate switched).
-    /// A bracket still wider
+    /// `hi` iterate (`rb` when no iterate switched), or, at a jump
+    /// ([`at_jump`], D228), the regime at the end of an iterate `tol` past
+    /// `hi` when that has switched. A bracket still wider
     /// than the tolerance after 200 iterates ends the run with
     /// `LocationFailure` (spec/methods.md §12).
     #[allow(clippy::too_many_arguments)]
@@ -4139,7 +4169,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             run_phi(mon, rm, &rb),
             !mon.is_empty(),
         );
+        let rb_far = rb.clone();
         let mut rhi = rb;
+        // The end regime of the latest unswitched iterate (`ra` at size 0).
+        let mut rlo: Option<Regime> = None;
         while let Some(x) = loc.next() {
             LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (bx, mx) = (a + x, a + x / 2.0);
@@ -4159,6 +4192,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             loc.update(x, switched, run_phi(mon, &rmx, &r));
             if switched {
                 rhi = r;
+            } else {
+                rlo = Some(r);
             }
         }
         if loc.hi() - loc.lo() > tol {
@@ -4168,6 +4203,41 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 a + loc.hi(),
                 loc.iterates()
             )));
+        }
+        // Resolve roundoff-scale differences at a jump. Keep the probe
+        // within a location tolerance of the switched endpoint so the next
+        // trial still locates later events on the new trajectory.
+        let h = b - a;
+        if at_jump(
+            mon,
+            ra,
+            &rb_far,
+            rlo.as_ref().unwrap_or(ra),
+            &rhi,
+            (tol / h).sqrt(),
+        ) {
+            let x = loc.hi() + tol;
+            let past = if x >= h {
+                rb_far
+            } else {
+                let (bx, mx) = (a + x, a + x / 2.0);
+                let trial = scope();
+                let mut yx = y.to_vec();
+                self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
+                let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
+                self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
+                drop(trial);
+                self.lead(&gr.child, after, &mut yx, bx)?;
+                let r = l.eval(&yx, &self.p, bx)?;
+                restore(self, mark);
+                r
+            };
+            LOCATE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Past the jump in the start's regime: no switch beyond the
+            // band, and the switched iterate's regime stands.
+            if l.changed(masks, ra, &past).iter().any(|&c| c) {
+                rhi = past;
+            }
         }
         Ok((loc.lo(), loc.hi(), rhi))
     }
