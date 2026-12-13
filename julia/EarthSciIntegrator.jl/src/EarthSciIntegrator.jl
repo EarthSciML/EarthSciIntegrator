@@ -44,7 +44,7 @@ import ForwardDiff
 import Blosc
 import EarthSciIO
 # DiffEqCallbacks and SciMLBase are loaded so that EarthSciAST's data-refresh
-# extension (EarthSciASTDataRefreshExt) is active in every session: building a
+# extension (EarthSciASTCallbacksExt) is active in every session: building a
 # model with its data providers, as the runtime does for an initial state that
 # reads data (spec/operator-interface.md §8.4.5), needs it. SciMLBase also gives
 # `odefunction` its method (src/odefunction.jl).

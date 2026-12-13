@@ -43,12 +43,6 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
-@testset "tolerance.hold is planned as a held input" begin
-    _, _, p = _tt_run(_tt_config("hold"))
-    @test p["schedule"]["sequence"][1]["tolerance"]["hold"] == ["Box.on"]
-    @test p["operators"]["dyn"]["held"] == ["Box.on"]
-end
-
 @testset "tolerance.reuse_jacobian is refused by the Julia runtime" begin
     c = _tt_config("hold")
     c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
@@ -84,17 +78,6 @@ end
     end
 end
 
-@testset "a held regime steps across the switch" begin
-    held, pp, _ = _tt_run(_tt_config("hold"))
-    free, fpp, _ = _tt_run(_tt_config("nohold"))
-    @test _tt_substeps(held) < _tt_substeps(free)
-    @test all(abs.(_tt_values(held, pp, "Box.x") .- [5.0, 7.0]) .<= 1.5)
-    @test all(abs.(_tt_values(free, fpp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-2)
-    y = _tt_values(held, pp, "Box.y")
-    ex = exp.(-2 .* [2.0, 50.0])
-    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
-end
-
 @testset "an order-two child takes fewer substeps" begin
     n, e = Int[], Float64[]
     for alg in ("ROS2", "BackwardEuler")
@@ -126,15 +109,6 @@ const TL_FIX = joinpath(PFIX, "toy_regime_locate")
 _tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
 _tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
 
-@testset "tolerance.locate plans a switching document" begin
-    _, _, p = _tt_run(_tl_config("locate"), _tl_model())
-    t = p["schedule"]["sequence"][1]["tolerance"]
-    @test t["locate"] == ["Box.on", "Box.fast"]
-    @test t["switching"] == ["Box.on", "Box.fast"]
-    @test p["derived"]["derived/trials.switching.esm"]["kind"] == "switching"
-    @test p["derived"]["derived/trials.switching.esm"]["operator"] == "trials"
-end
-
 @testset "tolerance.locate entries are checked" begin
     for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
         c = _tl_config("locate")
@@ -153,7 +127,14 @@ end
 end
 
 @testset "a located regime switches where it crosses" begin
-    loc, pp, _ = _tt_run(_tl_config("locate"), _tl_model())
+    loc, pp, p = _tt_run(_tl_config("locate"), _tl_model())
+    @testset "tolerance.locate plans a switching document" begin
+        t = p["schedule"]["sequence"][1]["tolerance"]
+        @test t["locate"] == ["Box.on", "Box.fast"]
+        @test t["switching"] == ["Box.on", "Box.fast"]
+        @test p["derived"]["derived/trials.switching.esm"]["kind"] == "switching"
+        @test p["derived"]["derived/trials.switching.esm"]["operator"] == "trials"
+    end
     held, hpp, _ = _tt_run(_tl_config("hold"), _tl_model())
     x, xh = _tt_values(loc, pp, "Box.x"), _tt_values(held, hpp, "Box.x")
     @test all(abs.(x .- [5.0, 7.0]) .<= 1.0e-8)
@@ -323,8 +304,7 @@ end
 # group and the leaf records' steps, which pin the first pair (D211), the
 # controller (D210) and the held regime (D209). Julia writes it with
 # ESI_WRITE_RUNTIME_GOLDENS=1; the Rust suite compares its run with it.
-function _tt_runtime(case)
-    run, pp, _ = _tt_run(_tt_config(case))
+function _tt_runtime(run, pp)
     vars = ["Box.x", "Box.y"]
     outputs = [
         Dict("t" => t, "u" => Dict(v => u[(pp.layout.offset[v] + 1):(pp.layout.offset[v] + prod(pp.layout.extents[v]))] for v in vars))
@@ -338,8 +318,8 @@ function _tt_runtime(case)
     return Dict("outputs" => outputs, "subcycles" => subcycles, "leaves" => leaves)
 end
 
-@testset "runtime golden $case" for case in ("hold", "nohold")
-    got = _tt_runtime(case)
+function _tt_check_golden(case, run, pp)
+    got = _tt_runtime(run, pp)
     path = joinpath(TT_FIX, "$case.runtime.json")
     if get(ENV, "ESI_WRITE_RUNTIME_GOLDENS", "") == "1"
         open(io -> JSON.print(io, got, 1), path, "w")
@@ -361,6 +341,28 @@ end
         @test near(g["t"], w["t"]) && near(g["dt"], w["dt"])
         @test length(g["steps"]) == length(w["steps"])
         @test all(all(near.(a, Float64.(b))) for (a, b) in zip(g["steps"], w["steps"]))
+    end
+    return
+end
+
+@testset "a held regime steps across the switch" begin
+    held, pp, p = _tt_run(_tt_config("hold"))
+    free, fpp, _ = _tt_run(_tt_config("nohold"))
+    @testset "tolerance.hold is planned as a held input" begin
+        @test p["schedule"]["sequence"][1]["tolerance"]["hold"] == ["Box.on"]
+        @test p["operators"]["dyn"]["held"] == ["Box.on"]
+    end
+    @test _tt_substeps(held) < _tt_substeps(free)
+    @test all(abs.(_tt_values(held, pp, "Box.x") .- [5.0, 7.0]) .<= 1.5)
+    @test all(abs.(_tt_values(free, fpp, "Box.x") .- [5.0, 7.0]) .<= 1.0e-2)
+    y = _tt_values(held, pp, "Box.y")
+    ex = exp.(-2 .* [2.0, 50.0])
+    @test all(abs.(y .- ex) .<= 1.0e-2 .* ex .+ 1.0e-7)
+    @testset "runtime golden hold" begin
+        _tt_check_golden("hold", held, pp)
+    end
+    @testset "runtime golden nohold" begin
+        _tt_check_golden("nohold", free, fpp)
     end
 end
 

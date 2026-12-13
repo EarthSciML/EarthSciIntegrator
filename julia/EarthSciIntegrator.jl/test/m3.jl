@@ -12,7 +12,7 @@
 # Julia's own thread count (`julia -t 4`); with fewer, the executor tasks
 # interleave, which must not change a value either.
 
-using EarthSciIntegrator: build_plan_run, layout_dofs, result_json, write_tape, LeafRecord, plan_problem, LeafOperator,
+using EarthSciIntegrator: build_plan_run, layout_dofs, result_json, write_tape, LeafRecord, LeafOperator,
     PlannedOperator, BlockJacobian, lane_ops, lane_rhs!, lane_jac!, lane_ft!, rhs!, jac!, ft!, CellRatios, estimate_norm,
     begin_attempt!, add_cell_ratios!
 const sha256 = EarthSciIntegrator.sha256
@@ -21,6 +21,7 @@ const sha256 = EarthSciIntegrator.sha256
 const M3_CASES_FILE = joinpath(REPO, "tests", "conformance", "m3", "cases.json")
 const M3_PLANS = joinpath(RESULTS_DIR, "m3-plans")
 const M3_CACHE = Dict{Any, Any}()
+const M3_BASES = Dict{String, Tuple{EarthSciIntegrator.Run, EarthSciIntegrator.PlanProblem}}()
 
 """The case's run config with every leaf that has a `partition` given the variant's `shards` and `lanes`, and its model as an absolute path."""
 function m3_run_config(case, variant)
@@ -43,8 +44,8 @@ function m3_run_config(case, variant)
     return rc
 end
 
-"""Plan the case's run config for `variant` and build it on the variant's threads."""
-function m3_build(case, variant; whole_state = false)
+"""Write the case's plan for `variant` and return the plan directory and model path."""
+function m3_plan(case, variant)
     id = case["id"]
     rc = m3_run_config(case, variant)
     text = JSON.json(rc)
@@ -54,8 +55,14 @@ function m3_build(case, variant; whole_state = false)
     write(cfg, text)
     plandir = joinpath(M3_PLANS, "$id.$tag")
     isfile(joinpath(plandir, "plan.json")) || write_plan(plan(cfg; tspan = case["tspan"]), plandir)
+    return plandir, rc["model"]
+end
+
+"""Plan the case's run config for `variant` and build it on the variant's threads."""
+function m3_build(case, variant; whole_state = false)
+    plandir, model = m3_plan(case, variant)
     run, pp = build_plan_run(
-        plandir; saveat = case["saveat"], tspan = case["tspan"], model = rc["model"], cache = M3_CACHE,
+        plandir; saveat = case["saveat"], tspan = case["tspan"], model, cache = M3_CACHE,
         cache_root = joinpath(M3_PLANS, "data-cache"), threads = get(variant, "threads", 1), whole_state
     )
     return run, pp
@@ -67,6 +74,9 @@ function m3_run(case, variant; whole_state = false)
     forward!(run; history = true)
     return run, pp
 end
+
+"""The default forward run used by the conformance, tape, and checkpoint checks."""
+m3_base(case) = get!(() -> m3_run(case, Dict{String, Any}()), M3_BASES, case["id"])
 
 """Every leaf record of the run's tape, as what the invariance check compares: steps, counts, per-cell counts, per-shard records, return code."""
 unit_records(run) = [unit_record(r) for r in run.tape.records if r isa LeafRecord]
@@ -111,13 +121,11 @@ end
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     only_case(cs, id) = cs[findfirst(c -> c["id"] == id, cs)]
     mkpath(RESULTS_DIR)
-    bases = Dict{String, Any}()
-    base_of(c) = get!(() -> m3_run(c, Dict{String, Any}()), bases, c["id"])
     for case in cases
         id = case["id"]
         isempty(pat) || occursin(Regex(pat), id) || continue
         @testset "$id" begin
-            run, pp = base_of(case)
+            run, pp = m3_base(case)
             @test run.retcode == "Success"
             dofs = layout_dofs(pp, case["layout"])
             write(joinpath(RESULTS_DIR, "$id.json"), result_json(id, run; dofs))
@@ -127,7 +135,15 @@ end
                 if name == "invariance"
                     @testset "invariance" begin
                         EarthSciIntegrator.EXECUTOR_THREADS[] = 0
+                        EarthSciIntegrator.MIXED_TIME_LANES[] = 0
                         runs = [m3_run(case, v)[1] for v in chk["variants"]]
+                        # §3.2, U19: the cell variants exercise mixed-time batches.
+                        if id == "m3.reseact_mini.cell"
+                            @testset "a lane pool serves cells at different times in one call" begin
+                                @test all(r -> r.retcode == "Success", runs)
+                                @test EarthSciIntegrator.MIXED_TIME_LANES[] > 1
+                            end
+                        end
                         # With several Julia threads, the variants with
                         # several executor threads run on several (CI runs
                         # the tests on four).
@@ -147,7 +163,7 @@ end
                 elseif name == "scope_agreement"
                     @testset "scope_agreement" begin
                         other = only_case(cases, chk["against"])
-                        orun, opp = base_of(other)
+                        orun, opp = m3_base(other)
                         ok, detail = scope_agreement(run, orun, dofs, chk["rtol"])
                         @test ok
                         record!(id, "scope_agreement", ok, "with $(chk["against"]): $detail")
@@ -163,29 +179,27 @@ end
     # spec/partitioning.md §3.1 rule 4, §9.3: a cell run through the lane
     # programs equals the same run evaluating every operator over the whole
     # leaf state; the Rosenbrock case calls rhs, jac and ft, the shard case
-    # runs several cells per lane call.
+    # runs several cells per lane call. Three macro steps around midnight
+    # cross a forcing-file boundary and reach the first re-shard.
     @testset "lane programs equal the whole-domain program in a run" begin
         for (id, v) in (("m3.reseact_mini.cell", Dict{String, Any}()), ("m3.reseact_mini.shard", Dict{String, Any}("lanes" => 3)))
             isempty(pat) || occursin(Regex(pat), id) || continue
-            case = only_case(cases, id)
-            lanes, _ = isempty(v) ? base_of(case) : m3_run(case, v)
+            case = deepcopy(only_case(cases, id))
+            case["id"] *= ".midnight"
+            case["tspan"] = [86100.0, 87000.0]
+            case["saveat"] = [86400.0, 86700.0, 87000.0]
+            case["run_config"]["output"]["saveat"] = 300
+            lanes, pp = m3_run(case, v)
             whole, _ = m3_run(case, v; whole_state = true)
+            @test lanes.retcode == "Success"
+            @test 86400.0 in pp.forcing.epochs
+            if id == "m3.reseact_mini.shard"
+                scope = lanes.leaves["chem"].scope
+                @test scope.reshard_every !== nothing && scope.macro_step >= scope.reshard_every
+            end
             why = bitwise_diff(lanes, whole)
             @test why === nothing
             why === nothing || @info "$id: lanes against the whole state: $why"
-        end
-    end
-
-    # §3.2, U19: under `cell` a lane pool serves cells at different times in
-    # one lane-program call (the run's values are the invariance checks').
-    @testset "a lane pool serves cells at different times in one call" begin
-        id = "m3.reseact_mini.cell"
-        if isempty(pat) || occursin(Regex(pat), id)
-            EarthSciIntegrator.MIXED_TIME_LANES[] = 0
-            run, _ = m3_run(only_case(cases, id), Dict{String, Any}("lanes" => 8, "threads" => 2))
-            @test run.retcode == "Success"
-            @test EarthSciIntegrator.MIXED_TIME_LANES[] > 1
-            @info "$id: at most $(EarthSciIntegrator.MIXED_TIME_LANES[]) distinct times in one lane-program call"
         end
     end
 
@@ -195,13 +209,7 @@ end
     @testset "lane programs are lane-exact" begin
         case = only_case(cases, "m3.reseact_mini.cell")
         if isempty(pat) || occursin(Regex(pat), case["id"])
-            base_of(case)   # ensures the default plan exists
-            rc = m3_run_config(case, Dict{String, Any}())
-            tag = bytes2hex(sha256(JSON.json(rc)))[1:12]
-            pp = plan_problem(
-                joinpath(M3_PLANS, "$(case["id"]).$tag"); cache = M3_CACHE, model = rc["model"],
-                cache_root = joinpath(M3_PLANS, "data-cache")
-            )
+            _, pp = m3_base(case)
             op = pp.prob.operators["chemistry"]
             L = pp.layout
             species = ["Mini.NO", "Mini.NO2", "Mini.O3"]
@@ -259,6 +267,11 @@ end
 @testset "M3: IMEX Euler leaves per cell and per shard" begin
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     if isempty(pat) || occursin(Regex(pat), "m3.imex")
+        model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "photostationary_cells.esm"))
+        model["index_sets"]["cell"]["size"] = 8  # At least one multi-cell shard with seven shards.
+        mkpath(M3_PLANS)
+        model_path = joinpath(M3_PLANS, "photostationary-eight.esm")
+        write(model_path, JSON.json(model))
         function imex_case(scope)
             control = Dict{String, Any}("reltol" => 1.0e-8, "abstol" => 1.0e-12)
             scope === nothing || (control["dt_scope"] = scope)
@@ -268,7 +281,7 @@ end
                 "control" => control, "partition" => Dict{String, Any}("shards" => 3),
             )
             rc = Dict{String, Any}(
-                "esm_integrator" => "0.1.0", "model" => "../toys/photostationary_cells.esm",
+                "esm_integrator" => "0.1.0", "model" => model_path,
                 "operators" => Dict(
                     "photo_no2" => Dict("select" => Dict("variables" => ["Photo.NO2"])),
                     "photo_rest" => Dict("select" => Dict("variables" => ["Photo.NO", "Photo.O3"])),
@@ -280,13 +293,27 @@ end
                 "saveat" => [600.0 * k for k in 1:6],
             )
         end
+        # The omitted scope has the same resolved plan as an explicit cell
+        # scope. The input run-config path and hash describe different files.
+        function check_imex_default_scope(case, variant, explicit_plan)
+            auto_dir, _ = m3_plan(case, variant)
+            auto_plan = JSON.parsefile(joinpath(auto_dir, "plan.json"))
+            cell_plan = copy(explicit_plan)
+            cell_plan["inputs"] = copy(cell_plan["inputs"])
+            delete!(cell_plan["inputs"], "run_config")
+            delete!(auto_plan["inputs"], "run_config")
+            @test auto_plan == cell_plan
+            return
+        end
         layout = ["Photo.NO2", "Photo.NO", "Photo.O3"]
         global_run, gpp = m3_run(imex_case("global"), Dict{String, Any}())
         @test global_run.retcode == "Success"
         dofs = layout_dofs(gpp, layout)
-        for scope in ("cell", "shard", nothing)
+        auto = imex_case(nothing)
+        for scope in ("cell", "shard")
             case = imex_case(scope)
             base, pp = m3_run(case, Dict{String, Any}())
+            scope == "cell" && check_imex_default_scope(auto, Dict{String, Any}(), pp.plan)
             @test base.retcode == "Success"
             recs = [r for r in base.tape.records if r isa LeafRecord]
             @test !isempty(recs)
@@ -300,7 +327,9 @@ end
             variants = scope == "shard" ? (Dict("lanes" => 4, "threads" => 2), Dict("lanes" => 5, "threads" => 4)) :
                 (Dict("lanes" => 4, "threads" => 2), Dict("shards" => 7, "lanes" => 5, "threads" => 4))
             for v in variants
-                why = bitwise_diff(base, m3_run(case, Dict{String, Any}(v))[1])
+                variant_run, variant_pp = m3_run(case, v)
+                scope == "cell" && check_imex_default_scope(auto, v, variant_pp.plan)
+                why = bitwise_diff(base, variant_run)
                 @test why === nothing
                 why === nothing || @info "$(case["id"]) $v: $why"
             end
@@ -331,7 +360,9 @@ end
         st(d) = Dict("type" => "unknown", "shape" => ["x", "y"], "default" => d)
         model = Dict(
             "esm" => "1.3.0", "metadata" => Dict("name" => "second_set"),
-            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 4)),
+            # Five cells per row make an eight-lane pack cross rows. Ten
+            # cells also leave a partial pack at lane widths three and eight.
+            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 5), "y" => Dict("kind" => "interval", "size" => 2)),
             "models" => Dict(
                 "Photo" => Dict(
                     "variables" => Dict(
@@ -414,7 +445,7 @@ end
     case = cases[findfirst(c -> c["id"] == "m3.reseact_mini.shard", cases)]
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     if isempty(pat) || occursin(Regex(pat), case["id"])
-        run, _ = m3_run(case, Dict{String, Any}())
+        run, _ = m3_base(case)
         recs = [r for r in run.tape.records if r isa LeafRecord && r.shards !== nothing]
         @test !isempty(recs)
         @test all(sh -> sh.cells !== nothing, recs[1].shards)
@@ -586,7 +617,7 @@ end
     case = cases[findfirst(c -> c["id"] == "m3.reseact_mini.shard", cases)]
     pat = get(ENV, "EARTHSCIINTEGRATOR_CASES", "")
     if isempty(pat) || occursin(Regex(pat), case["id"])
-        run, _ = m3_run(case, Dict{String, Any}())
+        run, _ = m3_base(case)
         @test run.retcode == "Success"
         fresh, _ = m3_build(case, Dict{String, Any}("lanes" => 3, "threads" => 2))
         append!(fresh.checkpoints, run.checkpoints)
@@ -615,6 +646,8 @@ end
         @test reinterpret(UInt64, u) != reinterpret(UInt64, run.checkpoints[k + 2].u)
     end
 end
+
+empty!(M3_BASES)
 
 # A unit's nonnegative DOFs are those of its own cells, element by element.
 @testset "M3: a unit's nonnegative DOFs" begin

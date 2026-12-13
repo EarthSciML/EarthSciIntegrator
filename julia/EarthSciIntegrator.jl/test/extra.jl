@@ -21,9 +21,9 @@ xgrad(q, over = "final", how = "sum") = Dict{String, Any}(
     "wrt" => ["u0", "params:numeric"]
 )
 
-function run_xcase(c)
+function run_xcase(c; kwargs...)
     return @testset "$(c["id"])" begin
-        run = forward!(build_case(c); history = true)
+        run = forward!(build_case(c; kwargs...); history = true)
         @test run.retcode == "Success"
         for chk in c["checks"]
             CHECKS[chk["check"]](c, run, chk)
@@ -45,13 +45,13 @@ const ADAPTIVE_EXPLICIT = ["Heun", "RK4", "BS3", "Tsit5", "SSPRK43"]
                 adjoint = xgrad("y", "saveat"), saveat = [1.0, 2.0], checks = XGRAD
             )
         )
-        # Block-diagonal, time-dependent; gradient of the mean O3.
+        # Four phase-shifted blocks for the time-dependent mean O3 gradient.
         run_xcase(
             xcase(
                 "x.photostationary.$alg.fixed", "toy:photostationary_cells",
                 Dict("leaf" => "photochemistry", "alg" => alg, "dt" => 10.0), Dict("dt" => 600), [0, 1200.0];
                 adjoint = xgrad("O3", "final", "mean"), checks = XGRAD
-            )
+            ); prob = EarthSciIntegrator.photostationary_cells(4)
         )
     end
     for alg in ADAPTIVE_EXPLICIT

@@ -252,20 +252,17 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         @test plan_problem(dir).prob.u0 == [1.0, 1.25, 1.5]
     end
 
-    # The same initial state in a fresh session that loads EarthSciIntegrator
-    # alone, not the test environment's solver packages: building the model
-    # with its providers needs EarthSciAST's data-refresh extension
-    # (DiffEqCallbacks + SciMLBase), which EarthSciIntegrator itself must load.
-    @testset "an initial condition that reads data, in a session with EarthSciIntegrator alone" begin
-        dir = joinpath(M2_PLANS, "data.decay_ic")
+    # The initial-condition checks above use both EarthSciAST extensions.
+    # Verify they load in a fresh session that imports EarthSciIntegrator alone.
+    @testset "data extensions load with EarthSciIntegrator alone" begin
         code = """
         using EarthSciIntegrator
-        run, _ = EarthSciIntegrator.build_plan_run($(repr(dir)); tspan = $(repr(tspan)))
-        print(join(run.u0, ","))
+        ast = EarthSciIntegrator.EarthSciAST
+        @assert Base.get_extension(ast, :EarthSciASTCallbacksExt) !== nothing
+        @assert Base.get_extension(ast, :EarthSciASTEarthSciIOExt) !== nothing
         """
         cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`
-        out = read(pipeline(cmd; stderr), String)
-        @test parse.(Float64, split(out, ",")) == [1.0, 1.25, 1.5]
+        @test success(pipeline(cmd; stderr))
     end
 
     # spec/plan.md §6.2 item 4: the Jacobian document of an operator that
