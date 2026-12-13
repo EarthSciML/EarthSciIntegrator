@@ -40,7 +40,7 @@
         q = (q + dt * c * 0.015) / (1.0 + dt * c)
     end
     @test close(u, [T, q])
-    p, _, _ = final("together")
+    p = EarthSciIntegrator.plan_dict(EarthSciIntegrator.plan(joinpath(PFIX, "held_inputs", "together.run.json")))
     @test !haskey(p["operators"]["pbl"], "held")
     # D166 with D165: the boundary layer's step as one linearly implicit
     # step, Rad.heat held; linear in T given the held value.
