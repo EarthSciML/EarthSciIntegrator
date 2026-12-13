@@ -311,6 +311,41 @@ fn box_held_step() {
     assert_eq!(active["Box.z"].upper, vec![1]);
 }
 
+/// A nonzero held step must enter the free right-hand side before GMRES.
+/// Otherwise replacing the approximate held step changes the free row's
+/// residual from below the tolerance to about 9e-5.
+#[test]
+fn held_step_newton_krylov() {
+    for (case, newton, linsolve) in [
+        (
+            "held_newton_inexact",
+            json!({"inexact": true}),
+            json!({"dense_lu": {}}),
+        ),
+        (
+            "held_newton_gmres",
+            json!({}),
+            json!({"gmres": {"precond": "none", "rtol": 0.1}}),
+        ),
+    ] {
+        let (run, lp) = run_variant("box_held_step", "held_step", case, |model, rc| {
+            let vars = &mut model["models"]["Box"]["variables"];
+            vars["z"]["lb"] = json!(-1.0);
+            vars["zmax"]["default"] = json!([1e-6, 1.0]);
+            vars["a"]["default"] = json!([[1.0, 0.0], [100.0, 1.0]]);
+            vars["b"]["default"] = json!([2e-6, 1e-5]);
+            rc["schedule"]["sequence"][1]["method"] = json!({
+                "newton": newton, "linsolve": linsolve, "linesearch": "none",
+                "converged": {"residual": 9.5e-7}, "maxiter": 1
+            });
+        })
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let z = at_end(&run, &lp, "Box.z");
+        assert_eq!(z[0], 1e-6, "{case}");
+        assert!((z[1] + 9e-5).abs() < 1e-16, "{case}: {z:?}");
+    }
+}
+
 /// Per-block step control (D172): the arctangent cell's backtracking does not
 /// shorten the exponential cell's Newton steps, so the solve takes fewer
 /// iterations; pseudo-time steps per block likewise. Same roots.
