@@ -608,7 +608,12 @@ impl BandSource for AstDiffBands {
     /// from argument probe documents ([`derived::argument_probe_document`])
     /// over the terms that have such variables, batched as the probes are.
     /// A batch whose argument probe fails is split in halves, down to single
-    /// terms; a single term's that fails is `band_model_failed` for it.
+    /// terms; a single term's that fails is `band_model_failed` for it. Then
+    /// the bands with respect to the parameters behind its observed
+    /// arguments ([`derived::behind_variables`], D226), from behind probes:
+    /// the same argument probe documents with those parameters as the
+    /// states, so the observed arguments keep their definitions; batched and
+    /// searched the same way.
     fn argument_bands(
         &self,
         info: &ModelInfo,
@@ -624,6 +629,20 @@ impl BandSource for AstDiffBands {
         let mut out = vec![Vec::new(); terms.len()];
         for r in probe_batches(&sub, LARGE_TERM_NODES) {
             argument_search(info, terms, &args, &idx[r], &mut out)?;
+        }
+        // The behind probes (D226): the observed arguments keep their
+        // definitions, and the parameters behind them are states, so what
+        // those definitions read at other cells is counted.
+        let behind: Vec<BTreeSet<String>> = args
+            .iter()
+            .map(|a| derived::behind_variables(info, axes, a))
+            .collect();
+        let idx: Vec<usize> = (0..terms.len())
+            .filter(|&k| !behind[k].is_empty())
+            .collect();
+        let sub: Vec<Term> = idx.iter().map(|&k| terms[k].clone()).collect();
+        for r in probe_batches(&sub, LARGE_TERM_NODES) {
+            argument_search(info, terms, &behind, &idx[r], &mut out)?;
         }
         Ok(out)
     }

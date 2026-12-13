@@ -499,6 +499,46 @@ pub fn argument_variables(
         .collect()
 }
 
+/// The parameters behind term `t`'s observed argument variables (§5.2.2,
+/// D226): every parameter with a declared shape that has a dimension on a
+/// horizontal or the vertical axis or on a declared face set, that the
+/// definition of an observed of `args` (the term's
+/// [`argument_variables`]) reads, directly or through other observeds'
+/// definitions (a held observed's is not followed). The argument probe
+/// makes an observed argument a state and drops its definition, so what
+/// that definition reads at other cells (a layer thickness formed from the
+/// faces around a level) would go unseen; the behind probe keeps the
+/// definitions and makes these parameters states instead.
+pub fn behind_variables(
+    info: &ModelInfo,
+    axes: &crate::axes::Axes,
+    args: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let observed: BTreeSet<String> = args
+        .iter()
+        .filter(|v| info.is_observed(v))
+        .cloned()
+        .collect();
+    let mut out = BTreeSet::new();
+    for o in live_observeds(info, &observed) {
+        let Some(def) = info.observed_defs.get(&o) else {
+            continue;
+        };
+        for n in info.names_in(def) {
+            if info.is_parameter(&n)
+                && !info.held.contains(&n)
+                && info.array_shapes.get(&n).is_some_and(|sh| {
+                    sh.iter()
+                        .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)
+                })
+            {
+                out.insert(n);
+            }
+        }
+    }
+    out
+}
+
 /// The plan report's `unshaped_argument` warnings (§5.2.2): one per
 /// observed, in code-point order, that some term passes to an operator
 /// reference ([`reference_arguments`]) and that is declared with no `shape`

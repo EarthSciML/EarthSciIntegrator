@@ -464,6 +464,30 @@ function argument_variables(m::PlanModel, axes::Axes, t::Term)
 end
 
 """
+    behind_variables(m, axes, args) -> Vector{String}
+
+The parameters behind a term's observed argument variables `args` (§5.2.2,
+D226): every parameter with a declared shape that has a dimension on a
+horizontal or the vertical axis or on a declared face set, that the
+definition of an observed of `args` reads, directly or through other
+observeds' definitions (a held observed's is not followed). The argument
+probe makes an observed argument a state and drops its definition, so what
+that definition reads at other cells would go unseen; the behind probe keeps
+the definitions and makes these parameters states instead. Sorted by code
+point.
+"""
+function behind_variables(m::PlanModel, axes::Axes, args)
+    out = Set{String}()
+    for o in live_observeds(m, [v for v in args if is_observed(m, v)]), r in get(m.observed_rhs, o, ASTExpr[])
+        for n in EarthSciAST.free_variables(r)
+            is_param(m, n) && !(n in m.held) && haskey(m.shapes, n) &&
+                any(X -> axis_role(axes, cell_axis(axes, X)) !== :other, m.shapes[n]) && push!(out, n)
+        end
+    end
+    return sort!(collect(out))
+end
+
+"""
     unshaped_argument_warnings(m, terms) -> Vector{Dict{String, Any}}
 
 The plan report's `unshaped_argument` warnings (§5.2.2): one per observed,

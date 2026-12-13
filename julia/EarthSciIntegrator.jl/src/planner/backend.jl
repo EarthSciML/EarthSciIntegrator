@@ -415,7 +415,11 @@ operator-reference arguments ([`argument_variables`](@ref)), from argument
 probe documents ([`argument_probe_document`](@ref)) over the terms that have
 such variables, batched as the probes are ([`probe_batches`](@ref)). A
 batch whose argument probe fails is split in halves, down to single terms;
-a single term's that fails is `band_model_failed`, naming the term.
+a single term's that fails is `band_model_failed`, naming the term. Then
+the bands with respect to the parameters behind its observed arguments
+([`behind_variables`](@ref), D226), from behind probes: the same argument
+probe documents with those parameters as the states, so the observed
+arguments keep their definitions; batched and searched the same way.
 """
 function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     bind!(b, ctx)
@@ -426,6 +430,14 @@ function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     sub = terms[idx]
     for r in probe_batches(sub)
         _argument_bands!(out, b, ctx, terms, args, idx[r])
+    end
+    # The behind probes (D226): the observed arguments keep their
+    # definitions, and the parameters behind them are states, so what those
+    # definitions read at other cells is counted.
+    behind = [behind_variables(m, ctx.axes, a) for a in args]
+    idx = [k for k in eachindex(terms) if !isempty(behind[k])]
+    for r in probe_batches(terms[idx])
+        _argument_bands!(out, b, ctx, terms, behind, idx[r])
     end
     return out
 end
