@@ -203,6 +203,52 @@ end
         @test _solve_record(run).active["Box.z"][1] == [1]
         @test _solve_record(run).active["Box.z"][2] == [0]
     end
+    @testset "box_held_step: a held component's step is zero exactly (D225)" begin
+        # z[1] is held at 0 at every pseudo-time step and the LU pivots on
+        # row 2; at the seventh step the solved s_1 is 4.6e-18. Kept, it moved
+        # z[1] off its bound and the next step threw the iterate to (10, 0),
+        # where the attempt stalled. With s_1 = 0, z[2] reaches its cap
+        # zmax[2] (1 + x) = 0.18, read at the state the solve sees (D171).
+        run, pp = _run_case("box_held_step", "held_step")
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test _end(run, pp, "Box.z") == [0.0, 0.18]
+        rec = _solve_record(run)
+        @test rec.iterations == 8
+        @test rec.active["Box.z"][1] == [0]
+        @test rec.active["Box.z"][2] == [1]
+    end
+    @testset "held nonzero step in a Newton Krylov solve" begin
+        for (newton, linsolve) in (
+                (Dict("inexact" => true), Dict("dense_lu" => Dict())),
+                (Dict(), Dict("gmres" => Dict("precond" => "none", "rtol" => 0.1))),
+            )
+            mktempdir() do dir
+                fx = joinpath(PFIX, "box_held_step")
+                model = JSON.parsefile(joinpath(fx, "model.esm"))
+                vars = model["models"]["Box"]["variables"]
+                vars["z"]["lb"] = -1.0
+                vars["zmax"]["default"] = [1.0e-6, 1.0]
+                vars["a"]["default"] = [[1.0, 0.0], [100.0, 1.0]]
+                vars["b"]["default"] = [2.0e-6, 1.0e-5]
+                write(joinpath(dir, "model.esm"), JSON.json(model))
+                rc = JSON.parsefile(joinpath(fx, "held_step.run.json"))
+                rc["schedule"]["sequence"][2]["method"] = Dict(
+                    "newton" => newton, "linsolve" => linsolve, "linesearch" => "none",
+                    "converged" => Dict("residual" => 9.5e-7), "maxiter" => 1,
+                )
+                rcpath = joinpath(dir, "run.json")
+                write(rcpath, JSON.json(rc))
+                out = mkpath(joinpath(dir, "plan"))
+                AR.write_plan(AR.plan(rcpath), out)
+                run, pp = AR.build_plan_run(out)
+                AR.forward!(run)
+                @test run.retcode == "Success"
+                z = _end(run, pp, "Box.z")
+                @test z[1] == 1.0e-6
+                @test isapprox(z[2], -9.0e-5; atol = 1.0e-16, rtol = 0)
+            end
+        end
+    end
     @testset "block_steps: step control per block (D172)" begin
         # The arctangent cell's backtracking does not shorten the exponential
         # cell's Newton steps under step_scope block; same roots.

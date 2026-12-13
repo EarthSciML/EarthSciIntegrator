@@ -1,0 +1,21 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "The empty sequence written out, with an adjoint: legal because there is no operator to advance.",
+  "model": "model.esm",
+  "schedule": {
+    "sequence": []
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "M.x",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "params:numeric"
+    ]
+  }
+}

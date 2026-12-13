@@ -681,7 +681,10 @@ const PLAN_FILES = String[]
                 [
                     "derived/$(n.id).switching.esm" for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
                         if haskey(get(n.spec, "tolerance", Dict()), "locate")
-                ]
+                ],
+                # §6.11 (D226): with no right-hand-side or residual document,
+                # the state document.
+                isempty(ops) ? ["derived/state.esm"] : String[]
             )
         )
         # Products exist only with `adjoint`; a frozen residual's only for an
@@ -701,7 +704,10 @@ const PLAN_FILES = String[]
             @test EarthSciASTDiff.stable_json(doc) == String(bytes)
             # §2.2: no `const` value written as an integral float.
             @test isempty(integral_float_consts(doc))
-            if x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
+            if x["kind"] == "state"
+                @test !haskey(x, "operator")
+                @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => "state")
+            elseif x["kind"] in ("rhs", "residual", "frozen_residual", "map", "limit", "held", "switching")
                 @test doc["esm"] == "2.6.0" && doc["metadata"] == Dict("name" => x["operator"])
             elseif x["kind"] in ("vjp", "frozen_vjp")
                 # EarthSciASTDiff's product document (§6.6): its inputs and

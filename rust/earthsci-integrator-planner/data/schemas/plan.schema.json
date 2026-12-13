@@ -18,8 +18,8 @@
       }
     },
     "operators": {
+      "description": "Every operator, by name; empty for a model with no operator (spec/run-config.md §4.1, D226).",
       "type": "object",
-      "minProperties": 1,
       "propertyNames": {"$ref": "run-config.schema.json#/$defs/operatorName"},
       "additionalProperties": {
         "description": "A map operator (kind map), a mapped algebraic operator (kind mapped, D200) or any other; chosen by kind, so a defect is reported against its own kind's schema only.",
@@ -116,8 +116,12 @@
       "propertyNames": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
       "additionalProperties": {
         "type": "object",
-        "required": ["kind", "operator", "sha256"],
+        "required": ["kind", "sha256"],
         "additionalProperties": false,
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), which belongs to no operator, names its operator.",
+        "if": {"properties": {"kind": {"const": "state"}}},
+        "then": {"not": {"required": ["operator"]}},
+        "else": {"required": ["operator"]},
         "properties": {
           "kind": {"$ref": "#/$defs/derivedKind"},
           "operator": {"description": "The operator; for a limit document, the limit observed's qualified name (spec/plan.md §6.8).", "anyOf": [{"$ref": "run-config.schema.json#/$defs/operatorName"}, {"$ref": "run-config.schema.json#/$defs/qualifiedName"}]},
@@ -239,7 +243,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state"
       ]
     },
     "mapOperatorPlan": {
