@@ -27,10 +27,11 @@ end
 """
     check_locate(ctx, root)
 
-Rule 23's `tolerance.locate` checks (D212), for the subcycles in tree order,
-each list in written order: an entry `tolerance.hold` does not name, then
-one that is not a regime (§6.10), is `subcycle_locate_invalid` at
-`P/tolerance/locate/<i>`.
+Rule 23's `tolerance.locate` checks (D212, D227), for the subcycles in tree
+order, each list in written order: an entry `tolerance.hold` does not name
+that an operator of a leaf of the child reads other than through `hold`
+entries, then one that is not a regime (§6.10), is `subcycle_locate_invalid`
+at `P/tolerance/locate/<i>`.
 """
 function check_locate(ctx, root::SNode)
     m = ctx.model
@@ -41,10 +42,13 @@ function check_locate(ctx, root::SNode)
         # The states no node of the subcycle writes are constant over its trials.
         written = Set{String}(n.kind == "subcycle" ? subcycle_writes(ctx, n) : String[])
         memo = Dict{String, Union{Nothing, String}}()
+        # D227: a located regime no leaf reads but through held ones (a regime
+        # a held regime's definition reads) need not be held.
+        read = n.kind == "subcycle" ? _leaf_reads(ctx, n, hold) : Set{String}()
         for (o, at) in locate
-            o in hold || refuse(
+            (o in hold || !(o in read)) || refuse(
                 "subcycle_locate_invalid", at,
-                "tolerance.locate names $o, which tolerance.hold does not name; a located regime is held over each trial (spec/run-config.md §4.8, D212)"
+                "tolerance.locate names $o, which tolerance.hold does not name and a leaf of the subcycle reads; a located regime a leaf reads is held over each trial (spec/run-config.md §4.8, D212, D227)"
             )
             why = _regime_observed(m, memo, written, o)
             why === nothing || refuse(
@@ -54,6 +58,40 @@ function check_locate(ctx, root::SNode)
         end
     end
     return nothing
+end
+
+"""
+    _leaf_reads(ctx, n, hold) -> Set{String}
+
+The observeds the operators of the leaves of subcycle `n`'s child read,
+directly or through observed definitions, not followed past an entry of
+`hold` (spec/plan.md §5.4.1's walk, the held entries its stops).
+"""
+function _leaf_reads(ctx, n::SNode, hold)
+    m = ctx.model
+    seen = Set{String}()
+    stack = String[]
+    for d in allnodes(n)
+        d === n && continue
+        is_leaflike(d) || continue
+        for name in leaf_ops(d)
+            op = get(ctx.ops, name, nothing)
+            (op === nothing || is_algebraic(op)) && continue
+            append!(stack, String[r for t in op.terms for r in t.refs])
+        end
+    end
+    while !isempty(stack)
+        x = pop!(stack)
+        x in seen && continue
+        push!(seen, x)
+        x in hold && continue
+        defs = get(m.observed_rhs, x, nothing)
+        defs === nothing && continue
+        for r in defs
+            append!(stack, referenced_names(m, r))
+        end
+    end
+    return seen
 end
 
 """The JSON form of every definition of observed `o` (any left-hand side form), in equation order."""

@@ -1,0 +1,254 @@
+{
+ "esm": "2.4.0",
+ "metadata": {
+  "name": "regime_fold",
+  "description": "spec/toy-problems.md \u00a71.21 (D227): two cells; state x, x(0) = 0; the regime code = ifelse(x > xc, 1, 0) and the regime path = ifelse(code > 0.5, 1, 0), whose comparison reads code, so its switching function code - 1/2 jumps from -1/2 to 1/2 where x crosses xc; the regime late = ifelse(x > xc (1 + eps), 1, 0), eps = 1e-12, the same threshold written another way; x' = 1 - 2 path (1 - late) per cell (xc = (1, 1.5)). Taking path and late as one switch, x = t. In the band between the thresholds (path 1, late 0), x' = -1."
+ },
+ "index_sets": {
+  "cell": {
+   "kind": "interval",
+   "size": 2
+  }
+ },
+ "solver": {
+  "time_span": {
+   "start": 0,
+   "end": 2
+  }
+ },
+ "models": {
+  "Box": {
+   "variables": {
+    "x": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "default": 0.0
+    },
+    "code": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "1 where x > xc, else 0: read by path's definition alone"
+    },
+    "path": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "1 where code is 1: the leaf's regime, whose switching function code - 1/2 jumps"
+    },
+    "late": {
+     "type": "unknown",
+     "shape": [
+      "cell"
+     ],
+     "units": "1",
+     "description": "1 where x > xc (1 + eps): xc's threshold written another way, eps past it"
+    },
+    "xc": {
+     "type": "parameter",
+     "shape": [
+      "cell"
+     ],
+     "default": [
+      1.0,
+      1.5
+     ]
+    },
+    "eps": {
+     "type": "parameter",
+     "default": 1e-12
+    }
+   },
+   "equations": [
+    {
+     "lhs": "code",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "ifelse",
+       "args": [
+        {
+         "op": ">",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          },
+          {
+           "op": "index",
+           "args": [
+            "xc",
+            "i"
+           ]
+          }
+         ]
+        },
+        1,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "path",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "ifelse",
+       "args": [
+        {
+         "op": ">",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "code",
+            "i"
+           ]
+          },
+          0.5
+         ]
+        },
+        1,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "lhs": "late",
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "ifelse",
+       "args": [
+        {
+         "op": ">",
+         "args": [
+          {
+           "op": "index",
+           "args": [
+            "x",
+            "i"
+           ]
+          },
+          {
+           "op": "*",
+           "args": [
+            {
+             "op": "index",
+             "args": [
+              "xc",
+              "i"
+             ]
+            },
+            {
+             "op": "+",
+             "args": [
+              1,
+              "eps"
+             ]
+            }
+           ]
+          }
+         ]
+        },
+        1,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "lhs": {
+      "op": "D",
+      "args": [
+       "x"
+      ],
+      "wrt": "t"
+     },
+     "rhs": {
+      "op": "faq",
+      "output_idx": [
+       "i"
+      ],
+      "args": [],
+      "ranges": {
+       "i": {
+        "from": "cell"
+       }
+      },
+      "expr": {
+       "op": "-",
+       "args": [
+        1,
+        {
+         "op": "*",
+         "args": [
+          2,
+          {
+           "op": "index",
+           "args": [
+            "path",
+            "i"
+           ]
+          },
+          {
+           "op": "-",
+           "args": [
+            1,
+            {
+             "op": "index",
+             "args": [
+              "late",
+              "i"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

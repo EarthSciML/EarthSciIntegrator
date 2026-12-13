@@ -69,14 +69,55 @@ fn bare_definitions(info: &ModelInfo, o: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Rule 23's `tolerance.locate` checks (D212), for the subcycles in tree
-/// order, each list in written order: an entry `tolerance.hold` does not
-/// name, then one that is not a regime (§6.10), is `subcycle_locate_invalid`
-/// at `P/tolerance/locate/<i>`.
+/// The observeds the operators of the leaves under `child` read, directly
+/// or through observed definitions, not followed past an entry of `hold`
+/// (spec/plan.md §5.4.1's walk, the held entries its stops).
+fn leaf_reads(
+    child: &Node,
+    info: &ModelInfo,
+    ops: &BTreeMap<String, crate::operators::Operator>,
+    terms: &[crate::terms::Term],
+    hold: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let defs = crate::held::definitions(info);
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<String> = Vec::new();
+    for d in child.preorder() {
+        if let crate::schedule::Kind::Leaf { ops: names, .. } = &d.kind {
+            for name in names {
+                let Some(op) = ops.get(name) else { continue };
+                if op.is_algebraic() {
+                    continue;
+                }
+                todo.extend(
+                    op.terms
+                        .iter()
+                        .flat_map(|&i| terms[i].names.iter().cloned()),
+                );
+            }
+        }
+    }
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) || hold.contains(&n) {
+            continue;
+        }
+        for d in defs.get(&n).into_iter().flatten() {
+            todo.extend(info.names_in(d));
+        }
+    }
+    seen
+}
+
+/// Rule 23's `tolerance.locate` checks (D212, D227), for the subcycles in
+/// tree order, each list in written order: an entry `tolerance.hold` does
+/// not name that an operator of a leaf of the child reads other than
+/// through `hold` entries, then one that is not a regime (§6.10), is
+/// `subcycle_locate_invalid` at `P/tolerance/locate/<i>`.
 pub fn check(
     root: &Node,
     info: &ModelInfo,
     ops: &BTreeMap<String, crate::operators::Operator>,
+    terms: &[crate::terms::Term],
     maps: &BTreeMap<String, Value>,
 ) -> Result<()> {
     for n in root.preorder() {
@@ -91,13 +132,19 @@ pub fn check(
             crate::schedule::Kind::Subcycle(child) => crate::groups::child_writes(child, ops, maps),
             _ => BTreeSet::new(),
         };
+        // D227: a located regime no leaf reads but through held ones (a
+        // regime a held regime's definition reads) need not be held.
+        let read = match &n.kind {
+            crate::schedule::Kind::Subcycle(child) => leaf_reads(child, info, ops, terms, &hold),
+            _ => BTreeSet::new(),
+        };
         let mut regimes = Regimes::new(info, written);
         for (o, at) in locate {
-            if !hold.contains(&o) {
+            if !hold.contains(&o) && read.contains(&o) {
                 return Err(refuse(
                     codes::SUBCYCLE_LOCATE_INVALID,
                     at,
-                    format!("tolerance.locate names {o}, which tolerance.hold does not name; a located regime is held over each trial (spec/run-config.md §4.8, D212)"),
+                    format!("tolerance.locate names {o}, which tolerance.hold does not name and a leaf of the subcycle reads; a located regime a leaf reads is held over each trial (spec/run-config.md §4.8, D212, D227)"),
                 ));
             }
             if let Err(why) = regimes.observed(&o) {

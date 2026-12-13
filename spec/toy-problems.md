@@ -179,6 +179,16 @@ A located regime whose switch makes a map jump the state, and whose held regime 
 - With a Forward Euler leaf in place of ROS2 (`dt` `step`, no `linsolve`), $M \in \{0.5, 0.37, 0.23\}$ and $r = 10^{-4}$ (D223): Forward Euler's single substep decays faster than its two halves, so the check before the switch has $y_1$ past the switch and $E \approx 10^4$ from the jump of $z$. Checks: two located switches, $z(20) = 0$, $x(20)$ within $10^{-5}$ of the exact value (first order). Rejecting the inconclusive check instead located 91 switches for two cells.
 - The accompanying regression fixture `regime_event_error.esm` has $x(0)=200$, $x' = 1$, and $z' = t(t-1/2)(t-1)$ before the switch at $x=200.5$, zero after. The test sets `tolerance.error_outputs: true` so the error norm includes $z$. Forward Euler's whole and two-half estimates coincide on $[0,1]$. At $t=1/2$ an unchecked event pair would give $z=3/256$ instead of the exact $1/64$.
 
+### 1.21 `regime_fold` (D227)
+
+A located switch at a jump: the switching function of a held regime reads another regime and jumps, and a second regime switches just past it, the same threshold written another way (spec/methods.md §18.6). The toy `tests/conformance/toys/regime_fold.esm`; the run config is written by the tests (`rust/earthsci-integrator/tests/regime_fold.rs`, `julia/EarthSciIntegrator.jl/test/tolerance_trials_runtime.jl`).
+
+- Index set `cell` (2). State $x$, $x(0) = 0$; the regimes $\mathrm{code} = $ `ifelse(x > xc, 1, 0)`, $\mathrm{path} = $ `ifelse(code > 0.5, 1, 0)` and $\mathrm{late} = $ `ifelse(x > xc (1 + eps), 1, 0)`, each written elementwise ($x_c = (1, 1.5)$, $\epsilon = 10^{-12}$); $x' = 1 - 2\,\mathrm{path}\,(1 - \mathrm{late})$. `path`'s switching function is $\mathrm{code} - 1/2$, which jumps from $-1/2$ to $1/2$ where $x$ crosses $x_c$. Taking `path` and `late` as one switch, $x = t$; in the band between them, $\epsilon x_c$ wide, $x' = -1$. On $[0, 2]$ with `step.dt` 1.
+- Schedule: a subcycle with `group` `["cell"]`, `limits` `[{"max": M}]`, `resolution` `"none"` and `tolerance` `{"reltol": r, "abstol": 1e-8, "hold": ["Box.path", "Box.late"], "locate": ["Box.path", "Box.late"]}` over the ROS2 leaf over `Box.x` (`dt` `step`, `dense_lu`, `dt_scope` `global`).
+- The location brackets the jump of `path` to the location tolerance (about $2 \times 10^{-14}$), far inside the band, so the switched iterate has `path` switched and `late` not. At the jump the iterate $\sqrt{\mathrm{tol}\,h}$ (about $10^{-7}$) past the bracket has both switched, and the next trial starts in that regime.
+- Checks, for $M \in \{0.5, 0.37, 0.23\}$ and $r \in \{10^{-3}, 10^{-4}\}$: $x(2)$ within $10^{-9}$ of 2, two located switches and two at a jump (one per cell).
+- Located without being held: `locate` `["Box.path", "Box.late", "Box.code"]` with `hold` `["Box.path", "Box.late"]` plans, `code` (read by `path`'s definition alone) having the switching function $x - x_c$; `locate` `["Box.path", "Box.late"]` with `hold` `["Box.path"]` is `subcycle_locate_invalid` at the second entry, `late` being read by the leaf.
+
 ### 1.12 `column_imex` (M4b)
 
 Implicit columns and IMEX Euler with the per-column banded solve (D131). Fixture `toy_column_imex`.

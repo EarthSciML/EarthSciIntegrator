@@ -266,7 +266,7 @@ fn split_list(n: &Node, key: &str) -> Vec<(String, String)> {
 
 /// Every right-hand side defining each observed, in equation order (any
 /// left-hand side spelling: bare, indexed or in a `faq`).
-fn definitions(info: &ModelInfo) -> BTreeMap<String, Vec<&earthsci_ast::Expr>> {
+pub(crate) fn definitions(info: &ModelInfo) -> BTreeMap<String, Vec<&earthsci_ast::Expr>> {
     let mut out: BTreeMap<String, Vec<&earthsci_ast::Expr>> = BTreeMap::new();
     for eq in &info.flat.equations {
         if let Some(o) = crate::model::defined_observed(&eq.lhs) {

@@ -674,7 +674,7 @@ fn plan_read(
         step_start,
     } = crate::held::held_input_policies(&rc, &info, &ops, &terms, &root)?;
     // D212: each subcycle's located regimes, after its held ones.
-    crate::locate::check(&root, &info, &ops, &maps)?;
+    crate::locate::check(&root, &info, &ops, &terms, &maps)?;
     let mut held_infos: BTreeMap<String, ModelInfo> = BTreeMap::new();
     let mut held_term_bands: BTreeMap<String, Vec<Vec<BandEntry>>> = BTreeMap::new();
     for (name, h) in &held {

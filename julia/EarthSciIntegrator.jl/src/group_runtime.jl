@@ -808,10 +808,13 @@ The process's counts of located switches (spec/methods.md §18.6): trials
 that crossed and were located, those of them at a sliding surface (taken
 held), and location iterates.
 """
-const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
+const LOCATE_STATS = [Threads.Atomic{Int}(0) for _ in 1:4]
 
 """`(located, sliding, iterates)`: [`LOCATE_STATS`](@ref)'s counts."""
 locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
+
+"""The locations at a jump (D227): [`LOCATE_STATS`](@ref)'s fourth count."""
+located_jumps() = LOCATE_STATS[4][]
 
 """
     _locate_regime(...) -> (lo, hi, rhi)
@@ -826,18 +829,19 @@ holds, evaluates the switching document after the leading nodes at its
 midpoint and at its end, and is discarded. `SwitchLocator` picks the
 iterates from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
 and end `rb`), the bracket kept by whether the regime changed. `rhi` is the
-regime at the end of the `hi` iterate (`rb` while none switched). A bracket
-still wider than the tolerance after the locator's 200 iterates ends the
+regime at the end of the `hi` iterate (`rb` while none switched), or, at a
+jump ([`at_jump`](@ref), D227), the regime at the end of an iterate
+`w = sqrt(tol h)` past `hi` when that has switched. A bracket still wider than the tolerance after the locator's 200 iterates ends the
 run with `LocationFailure` (spec/methods.md §12).
 """
 function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
     tol = location_tol(a, b)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
-    while true
-        x = locator_next(sl)
-        x === nothing && break
-        Threads.atomic_add!(LOCATE_STATS[3], 1)
+    # The end regime of the latest unswitched iterate (`ra` at size 0).
+    rlo = ra
+    # The regimes at the midpoint and the end of the iterate of size x.
+    function iterate(x)
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
         yx, rmx = with_trial_holds(node.hold, preset) do
@@ -849,10 +853,21 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
         yx, _ = _lead(run, scratch, node, child, yx, bx)
         r = locate_eval(loc, yx, _params(run, ctx.mode), bx)
         discard_trial!()
+        return rmx, r
+    end
+    while true
+        x = locator_next(sl)
+        x === nothing && break
+        Threads.atomic_add!(LOCATE_STATS[3], 1)
+        rmx, r = iterate(x)
         # D215: switched at its midpoint or its end.
         switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
         locator_update!(sl, x, switched, run_phi(mon, rmx, r))
-        switched && (rhi = r)
+        if switched
+            rhi = r
+        else
+            rlo = r
+        end
     end
     lo, hi = sl.lo[1], sl.hi[1]
     hi - lo > tol && throw(
@@ -861,7 +876,36 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
             "subcycle $(node.id): the switch of a trial from t = $a to $b is bracketed in ($(a + lo), $(a + hi)] after $(locator_iterates(sl)) iterates, wider than $tol (spec/methods.md §18.6)"
         )
     )
+    # D227: a switch at a jump of every monitor, where no switching function
+    # crosses zero in the bracket, takes the regime past the jump by
+    # `w = sqrt(tol h)`: there rounding no longer decides which of the
+    # switches at the jump an iterate sees.
+    h = b - a
+    if at_jump(mon, ra, rb, rlo, rhi, sqrt(tol / h))
+        x = hi + sqrt(tol * h)
+        past = x >= h ? rb : iterate(x)[2]
+        Threads.atomic_add!(LOCATE_STATS[4], 1)
+        # Past the jump in the start's regime: no switch beyond the band,
+        # and the switched iterate's regime stands.
+        any(locate_changed(loc, masks, ra, past)) && (rhi = past)
+    end
     return lo, hi, rhi
+end
+
+"""
+    at_jump(mon, ra, rb, rlo, rhi, ρ) -> Bool
+
+Whether a location's bracket is at a jump (spec/methods.md §18.6, D227): it
+has monitors, and none crosses zero continuously in it, from `σ g > 0` at the
+end of the bracket's unswitched iterate (`rlo`) to `σ g ≤ 0` at the end of
+its switched one (`rhi`) with `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`.
+"""
+function at_jump(mon, ra, rb, rlo, rhi, ρ)
+    isempty(mon) && return false
+    return !any(mon) do (m, e, s)
+        gl, gh = rlo[m][e], rhi[m][e]
+        s * gl > 0.0 && s * gh <= 0.0 && abs(gl) + abs(gh) <= ρ * (abs(ra[m][e]) + abs(rb[m][e]))
+    end
 end
 
 """
