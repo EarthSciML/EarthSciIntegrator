@@ -152,6 +152,92 @@ fn planned_parameter_gradients() {
     }
 }
 
+#[test]
+fn planned_parameter_axis_respects_bind_dt_and_refuses_widening() {
+    use serde_json::json;
+
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_parameter_axis");
+    std::fs::create_dir_all(&work).unwrap();
+    let model = json!({
+        "esm": "2.6.0",
+        "metadata": {"name": "adjoint_parameter_axis"},
+        "models": {"Box": {
+            "variables": {
+                "x": {"type": "unknown", "default": 1.0},
+                "k": {"type": "parameter", "default": 0.5},
+                "e": {"type": "parameter", "default": 0.2},
+                "h": {"type": "parameter", "default": 1.0}
+            },
+            "equations": [{
+                "lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                "rhs": {"op": "+", "args": [
+                    {"op": "*", "args": ["k", "x"]},
+                    "e",
+                    {"op": "loggamma", "args": ["h"]}
+                ]}
+            }]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    std::fs::write(work.join("model.esm"), model.to_string()).unwrap();
+    let mut rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "operators": {"source": {"select": {"components": "Box"}}},
+        "schedule": {
+            "leaf": "source", "alg": "ForwardEuler", "dt": "step",
+            "bind_dt": {"Box.h": "macro"}
+        },
+        "step": {"dt": 1},
+        "adjoint": {"functional": {"sum": "Box.x", "over": "final"}, "wrt": ["params:numeric"]}
+    });
+    let rc_path = work.join("run.json");
+    let write_plan = |rc: &Value, name: &str| {
+        std::fs::write(&rc_path, rc.to_string()).unwrap();
+        let dir = work.join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        plan(&rc_path, &Options::default(), &AstDiffBands)
+            .and_then(|p| p.write(&dir))
+            .unwrap();
+        let pj: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+        (dir, pj)
+    };
+    let (_, pj) = write_plan(&rc, "numeric");
+    let axis = pj["operators"]["source"]["vjp"]["vjp"].as_object().unwrap();
+    assert_eq!(
+        axis.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["Box.e", "Box.k"]
+    );
+
+    rc["adjoint"]["wrt"] = json!(["params:Box.k"]);
+    let (dir, pj) = write_plan(&rc, "named");
+    let lp = load_plan::<f64>(&dir).unwrap();
+    rc["schedule"] = pj["schedule"].clone();
+    rc["step"] = pj["step"].clone();
+    let run_config = RunConfig::from_value(&rc).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &run_config, lp.tspan, None).unwrap();
+    let p = spec.problem.p.clone();
+    let run = spec.forward(&spec.u0(), &p).unwrap();
+    let gradient = spec.gradient(&run, &p).unwrap();
+    let k = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Box.k")
+        .unwrap();
+    assert_eq!(gradient.p[k], 1.0);
+
+    rc["adjoint"]["wrt"] = json!(["params:Box.e"]);
+    let widened = RunConfig::from_value(&rc).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let Err(e) = RunSpec::<f64>::with_problem(lp.problem, &widened, lp.tspan, None) else {
+        panic!("accepted a parameter omitted from the compiled axis");
+    };
+    assert!(e
+        .to_string()
+        .contains("parameter \"Box.e\" is outside the plan's adjoint parameter axis"));
+}
+
 /// reseact_mini (spec/toy-problems.md §5.1) with an adjoint with respect to
 /// the initial state and every scalar parameter: the planner fixture
 /// `reseact_mini/adjoint_params` over [79200, 84600] s (18 macro steps, one

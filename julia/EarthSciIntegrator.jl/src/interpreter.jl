@@ -507,6 +507,12 @@ function build_run(
                 provides(op, call) ||
                     throw(ConfigError("operator '$(opname(op))' of leaf $(leaf.id) does not provide $call, which the adjoint needs"))
             end
+            if !isempty(wrt_p)
+                missing = missing_parameter_column(op, wrt_p)
+                missing === nothing || throw(ConfigError(
+                    "operator '$(opname(op))' of leaf $(leaf.id): parameter '$(prob.pnames[missing])' is outside the plan's adjoint parameter axis"
+                ))
+            end
         end
     end
     return Run(

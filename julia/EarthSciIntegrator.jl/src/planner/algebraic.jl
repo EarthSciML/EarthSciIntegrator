@@ -1478,9 +1478,12 @@ The parameters `adjoint.wrt` names (§6.6, M4), in code-point order: the
 scalar parameters other than data-fed ones that a `params:` entry matches
 (`params:numeric`: those with a numeric default) and the array parameters
 other than data-fed ones that a `fields:` entry matches, as §7.6 matches
-them. A right-hand-side operator's parameter products have their columns.
+them. A right-hand-side operator's parameter products have their columns,
+except for parameters bound by `bind_dt`.
 """
-function wrt_parameter_list(ctx)
+function wrt_parameter_list(ctx, root)
+    wrt_names_parameters(ctx.config) || return String[]
+    root === nothing && (root = build_snode(ctx.config["schedule"], "root", "/schedule", false))
     m = ctx.model
     scalars = [p for p in m.params if !haskey(m.shapes, p) && !is_forcing(m, p)]
     arrays = [p for p in m.params if haskey(m.shapes, p) && !is_forcing(m, p)]
@@ -1496,6 +1499,7 @@ function wrt_parameter_list(ctx)
             union!(out, [p for p in arrays if glob_match(pat, p)])
         end
     end
+    setdiff!(out, adjoint_bound_parameters(ctx, root))
     return sort!(collect(out))
 end
 
@@ -1525,7 +1529,7 @@ wrt_names_parameters(config) = haskey(config, "adjoint") &&
     any(w -> startswith(String(w), "params:") || startswith(String(w), "fields:"), config["adjoint"]["wrt"])
 
 """
-    second_order_documents!(b, ctx, op, stages, timed)
+    second_order_documents!(b, ctx, op, stages, timed, wrt_params)
 
 The second-order products of a right-hand-side operator that a Rosenbrock
 leaf advances, when the run config has `adjoint` (§6.6, M4; spec/adjoint.md
@@ -1541,7 +1545,7 @@ its right-hand-side document, added to its parameter products:
 Each entry's io: `mu` and `w`, one object per stage pair (each state, or `t`,
 to its input), and `hvp`, each column of the second axis to its output.
 """
-function second_order_documents!(b, ctx, op, stages::Int, timed::Bool)
+function second_order_documents!(b, ctx, op, stages::Int, timed::Bool, wrt_params)
     haskey(ctx.config, "adjoint") || return nothing
     docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
     src = artifacts!(b, ctx, op).rhs
@@ -1558,8 +1562,8 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool)
         any(d -> first(d) == kind, docs) && continue
         doc, io = try
             EarthSciASTDiff.hvp_document(
-                src.flat; stages = n, wrt, data_sources = src.file.data_sources,
-                parameters = wrt[2] === :parameters ? wrt_parameter_list(ctx) : nothing
+                diff_flat(src.flat); stages = n, wrt, data_sources = src.file.data_sources,
+                parameters = wrt[2] === :parameters ? wrt_params : nothing
             )
         catch e
             e isa PlannerRefusal && rethrow()
@@ -1575,7 +1579,7 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool)
 end
 
 """
-    product_documents!(b, ctx, op) -> (Vector{(kind, DerivedDocument)}, io)
+    product_documents!(b, ctx, op, wrt_params) -> (Vector{(kind, DerivedDocument)}, io)
 
 An operator's parameter products (§6.6). An algebraic operator's, when the
 run config has `adjoint`: `vjp` of its residual document, and `frozen_vjp`
@@ -1583,13 +1587,13 @@ of its frozen residual document when a bound of its unknowns references a
 state-free observed. A right-hand-side operator's, when the run config's
 `adjoint.wrt` names a parameter (M4): `vjp` of its right-hand-side document.
 """
-function product_documents!(b, ctx, op)
+function product_documents!(b, ctx, op, wrt_params)
     (is_algebraic(op) ? haskey(ctx.config, "adjoint") : wrt_names_parameters(ctx.config)) ||
         return (Tuple{String, Any}[], Dict{String, Any}())
     haskey(b.products, op.name) && return b.products[op.name]
     docs = Tuple{String, Any}[]
     ios = Dict{String, Any}()
-    d, io = parameter_product(artifacts!(b, ctx, op).rhs; parameters = is_algebraic(op) ? nothing : wrt_parameter_list(ctx))
+    d, io = parameter_product(artifacts!(b, ctx, op).rhs; parameters = is_algebraic(op) ? nothing : wrt_params)
     push!(docs, ("vjp", d))
     ios["vjp"] = io
     if is_algebraic(op) && !isempty(bound_observeds(ctx, op))

@@ -1384,8 +1384,13 @@ fn plan_read(
     // Pass 6: the derived documents.
     // §6.6 (M4): a right-hand-side operator's parameter product, when the
     // run config's `adjoint.wrt` names a parameter.
-    if wrt_names_parameters(&planned.run_config) {
-        let wrt_params = settings::wrt_parameter_list(&planned.run_config, &planned.model);
+    let wp = wrt_names_parameters(&planned.run_config);
+    let wrt_params = if wp {
+        settings::wrt_parameter_list(&planned.run_config, &planned.model, &planned.schedule)
+    } else {
+        Vec::new()
+    };
+    if wp {
         for (name, doc) in &rhs_docs {
             if planned.operators[name].is_algebraic() {
                 continue;
@@ -1409,8 +1414,6 @@ fn plan_read(
     // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
     // advances, when the run config has `adjoint`.
     if planned.run_config.at("/adjoint").is_some() {
-        let wp = wrt_names_parameters(&planned.run_config);
-        let wrt_params = settings::wrt_parameter_list(&planned.run_config, &planned.model);
         for (name, stages) in planned.rosenbrock_stages() {
             let Some(doc) = rhs_docs.get(&name) else {
                 continue;

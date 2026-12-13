@@ -6,7 +6,7 @@
 # through the planned operators (spec/adjoint.md §2.3, §7.1); central
 # differences of the frozen-tape map (§7.2); and bitwise replay (§7.4).
 
-using EarthSciIntegrator: plan, write_plan, plan_problem, build_run, forward!, gradient
+using EarthSciIntegrator: plan, write_plan, plan_problem, build_plan_run, build_run, forward!, gradient
 
 @isdefined(RESULTS_DIR) || include("conformance.jl")
 @isdefined(M2_CASES_FILE) || (const M2_CASES_FILE = joinpath(REPO, "tests", "conformance", "m2", "cases.json"))
@@ -182,16 +182,9 @@ end
     dir = mktempdir()
     pd = joinpath(dir, "plan")
     write_plan(plan(joinpath(fx, "auto.run.json")), pd)
-    pp = plan_problem(pd; fields = ["Box.s"])
     rc = JSON.parsefile(joinpath(fx, "auto.run.json"))
-    run = forward!(
-        build_run(
-            Dict{String, Any}(
-                "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
-                "step" => pp.plan["step"], "adjoint" => rc["adjoint"]
-            ); tspan = pp.prob.tspan, prob = pp.prob
-        )
-    )
+    run, _ = build_plan_run(pd; adjoint = rc["adjoint"])
+    forward!(run)
     @test run.retcode == "Success"
     _, _, p̄ = gradient(run)
     at(n) = findfirst(==(n), run.prob.pnames)
@@ -207,5 +200,45 @@ end
     for chk in (Dict{String, Any}("check" => "replay"), Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]))
         CHECKS[chk["check"]](case, run, chk)
         @test last(OUTCOMES).passed
+    end
+end
+
+@testset "Field-only planned adjoint with a sink and Dual replay" begin
+    mktempdir() do dir
+        fx = joinpath(PFIX, "field_source")
+        model = JSON.parsefile(joinpath(fx, "model.esm"))
+        box = model["models"]["Box"]
+        vars = box["variables"]
+        delete!(vars, "k")
+        delete!(vars, "e")
+        vars["s"]["default"] = 3.0
+        s_at_i = Dict("op" => "index", "args" => ["s", "i"])
+        rhs = only(box["equations"])["rhs"]
+        rhs["expr"] = s_at_i
+        ic = deepcopy(rhs)
+        ic["expr"] = Dict("op" => "log", "args" => [Dict("op" => "-", "args" => [s_at_i, 1])])
+        push!(box["equations"], Dict("lhs" => Dict("op" => "ic", "args" => ["u"]), "rhs" => ic))
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+
+        rc = JSON.parsefile(joinpath(fx, "auto.run.json"))
+        rc["adjoint"]["wrt"] = ["u0", "fields:Box.*"]
+        rc["output"] = Dict("sinks" => [Dict("format" => "zarr", "path" => "results.zarr", "variables" => ["Box.u"])])
+        cfg = joinpath(dir, "fields.run.json")
+        write(cfg, JSON.json(rc))
+        pd = joinpath(dir, "plan")
+        write_plan(plan(cfg), pd)
+        run, pp = build_plan_run(pd)
+        @test pp.prob.pnames == ["Box.s[$i]" for i in 1:4]
+        @test run.u0 ≈ fill(log(2.0), 4)
+        forward!(run)
+        @test run.retcode == "Success"
+        @test last(gradient(run)) ≈ fill(2.0, 4)
+
+        # Prepared runs keep the checked source for the native Dual evaluator.
+        rm(pd; recursive = true)
+        du0 = [1.0, 0.0, 0.0, 0.0]
+        u, _, _ = replay(run, dual(run.u0, du0), run.p)
+        @test partials(u) ≈ du0
+        @test_throws EarthSciIntegrator.UnsupportedError replay(run, run.u0, dual(run.p, du0))
     end
 end

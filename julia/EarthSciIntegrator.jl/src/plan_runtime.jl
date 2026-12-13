@@ -124,6 +124,8 @@ struct PlanDocument{P, W}
     # program does not take.
     f!::Any
     prob::Any
+    # Source of this build, retained for a dual evaluator with live buffers.
+    flat::EarthSciAST.FlattenedSystem
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
     # For a document that reads data: its problem built again with a live
@@ -135,7 +137,7 @@ end
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, array_inputs = d.array_inputs, held = d.held, fpidx = d.fpidx) =
     PlanDocument(
     String(path), d.prog, d.nslots, perm, pidx, array_inputs, d.slots, d.u0, d.threads, d.pool, d.lock, held,
-    d.f!, d.prob, d.fpnames, fpidx, d.dataprob
+    d.f!, d.prob, d.flat, d.fpnames, fpidx, d.dataprob
 )
 
 struct SplitSamples
@@ -273,7 +275,7 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, [w], ReentrantLock(), nothing,
-        prob.f!, prob, fpnames, Int[], Ref{Any}(nothing)
+        prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing)
     )
 end
 
@@ -329,11 +331,16 @@ call `f(du)` on the program's output in its own slot order and return what
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
-        # Array inputs (gridded fields) take their primal values.
         (isempty(shifts) && d.held === nothing) || throw(
             UnsupportedError("$(basename(d.path)): dual numbers through switching shifts or held inputs are not implemented")
         )
         if !isempty(d.array_inputs.slots)
+            for (_, r) in d.array_inputs.slots, k in r
+                pk = p[k]
+                if pk isa ForwardDiff.Dual && !all(iszero, ForwardDiff.partials(pk))
+                    throw(UnsupportedError("$(basename(d.path)): dual tangents in gridded fields are not implemented"))
+                end
+            end
             fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
         end
         return evaluate_generic(f, d, u, p, t, fs)
@@ -410,16 +417,18 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
     fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx)
     return lock(d.lock) do
         if d.dataprob[] === nothing
-            flat = EarthSciAST.flatten(EarthSciAST.load_path(d.path))
-            arrays = Dict{String, Any}(s.name => zeros(Float64, Tuple(s.shape)) for s in EarthSciAST.forcing_slots(d.prog))
-            prob = EarthSciAST.esm_problem(flat, d.prob.tspan; compiler = :native, param_arrays = arrays)
+            arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
+            # Initialization already ran when the plan was built. Replay supplies
+            # the state explicitly, including at a later forcing epoch.
+            flat, ic_u0 = without_ic(d.flat, d.prob)
+            prob = EarthSciAST.esm_problem(flat, d.prob.tspan; compiler = :native, param_arrays = arrays, u0 = ic_u0)
             Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
                 error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
-            at = Dict(zip(d.fpnames, d.fpidx))
-            names = collect(Symbol, keys(prob.p))
+            at = Dict(n => i for (i, n) in enumerate(d.fpnames))
+            names = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
             d.dataprob[] = (prob, names, Int[at[n] for n in names])
         end
-        prob, names, idx = d.dataprob[]
+        prob, names, indices = d.dataprob[]
         bufs = prob.param_buffers
         for (s, b) in zip(fs.slots, fs.bufs)
             haskey(bufs, s.name) || throw(
@@ -429,7 +438,7 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
         end
         EarthSciAST.notify_forcing_refresh!(prob)
         prob.dm.materialize!()
-        _evaluate_generic(f, d, u, p, t, prob.f!, names, idx)
+        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices))
     end
 end
 
@@ -439,7 +448,7 @@ function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
     end
-    P = NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
+    P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, d.nslots)
     fun!(du, U, P, t)
     return f(du)
@@ -883,6 +892,15 @@ provides(op::PlannedOperator, call::Symbol) =
     # D151: without a Jacobian document (an operator run only frozen) only `rhs`.
     !has_jacobian(op) ? call === :rhs : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
+function missing_parameter_column(op::PlannedOperator, wrt_p)
+    op.vjp === nothing && return nothing
+    columns = BitSet(k for (k, _) in op.vjp.out)
+    for i in wrt_p
+        i in columns || return i
+    end
+    return nothing
+end
+
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
     op.time === nothing && throw(UnsupportedError("operator $(op.name) depends on t and its plan gives it no time-derivative document (spec/plan.md §6.7)"))
@@ -1031,6 +1049,7 @@ ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
     call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? provides(o.op, call) : !has_jacobian(o.op) ? call === :rhs :
     invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op, wrt_p)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -1429,7 +1448,7 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false) -> PlanProblem
+    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
@@ -1448,12 +1467,15 @@ A plan with `forcing` reads data (§8.4): its model, at `model` (default: its
 gives the providers, through EarthSciAST's `providers_from_document` with
 EarthSciIO's cache under `cache_root` (default `dir/data-cache`) and the
 source-name-to-URL-template map `url_overrides`. These three are run-time
-options, in neither the run config nor the plan.
+options, in neither the run config nor the plan. Array inputs are selected by
+`fields` and by the `fields:` patterns in `adjoint.wrt`, using the plan's
+`output.adjoint` when the caller supplies no adjoint.
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
-        threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[]
+        threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
+        adjoint = nothing
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
@@ -1470,10 +1492,12 @@ function plan_problem(
     increments = increment_parameters(schedule)
     !isempty(increments) && haskey(plan, "checkpoint_schedule") &&
         throw(UnsupportedError("the adjoint through uses_increment is not implemented"))
+    adjoint = plan_adjoint(plan, adjoint)
+    wrt = adjoint === nothing ? String[] : adjoint["wrt"]
+    field_patterns = [_glob(w[8:end]) for w in wrt if startswith(w, "fields:")]
     # Array parameters read from run-time slots (D218): the increments, and
     # the gridded fields the run differentiates (M4).
-    inputs = union(increments, Set{String}(String.(fields)))
-    arrays = !isempty(inputs)
+    arrays = !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
     # document instead (spec/plan.md §6.11, D226).
@@ -1608,30 +1632,28 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
-    array_defaults = EarthSciAST.default_forcing_set(first_rhs.prog)
-    for (i, slot) in enumerate(EarthSciAST.forcing_slots(first_rhs.prog))
-        slot.kind === :array_parameter && slot.name in inputs || continue
-        append!(pnames, (increment_element(slot.name, j) for j in eachindex(array_defaults.bufs[i])))
-        append!(p, array_defaults.bufs[i])
-    end
-    # The gridded fields the run differentiates (M4) are array inputs too,
-    # their elements after the scalars; one no document reads is refused.
-    for x in sort!(String.(fields))
-        haskey(get(plan, "forcing", Dict()), x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
-        any(n -> startswith(n, x * "["), pnames) && continue
-        found = false
-        for n in names, d in alldocs(n)
+    if arrays
+        fed = get(plan, "forcing", Dict())
+        for x in fields
+            haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
+        end
+        added = Set{String}()
+        docs_with_arrays = Iterators.flatten(((first_rhs,), (d for n in names for d in alldocs(n)), values(observed)))
+        for d in docs_with_arrays
             dflt = EarthSciAST.default_forcing_set(d.prog)
             for (i, slot) in enumerate(EarthSciAST.forcing_slots(d.prog))
-                (slot.kind === :array_parameter && slot.name == x) || continue
+                x = slot.name
+                slot.kind === :array_parameter && !(x in added) || continue
+                is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
+                is_field || (d === first_rhs && x in increments) || continue
+                push!(added, x)
                 append!(pnames, (increment_element(x, j) for j in eachindex(dflt.bufs[i])))
                 append!(p, dflt.bufs[i])
-                found = true
-                break
             end
-            found && break
         end
-        found || throw(ConfigError("field $x: no derived document reads it as an array parameter (a data-fed parameter's gradient is the forcing stage's)"))
+        for x in fields
+            x in added || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+        end
     end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
@@ -1891,16 +1913,14 @@ function plan_problem(
         x => collect((L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))) for x in sort!(collect(keys(L.offset)))
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
-    # Each array state's index sets (spec/run-config.md §7.2's `where`), as
-    # the first operator's right-hand-side document declares them. A plan
-    # with no operators declares none.
+    # The document that supplies the state layout also supplies its named
+    # index sets, including when the schedule has no operators.
     dims = Dict{String, Vector{Pair{String, Int}}}()
-    rjson = isempty(names) ? nothing :
-        JSON.parsefile(joinpath(dir, "derived/$(first(names)).$(first_kind(first(names))).esm"))
-    rjson === nothing || for x in keys(L.offset)
-        isempty(L.extents[x]) && continue
-        sets = declared_shape(rjson, x, first(names))
-        length(sets) == length(L.extents[x]) && (dims[x] = [s => e for (s, e) in zip(sets, L.extents[x])])
+    for b in EarthSciAST.tile_layout(first_rhs.prog).u
+        isempty(b.sets) && continue
+        extents = get(L.extents, b.name, nothing)
+        extents === nothing && continue
+        length(b.sets) == length(extents) && (dims[b.name] = [s => e for (s, e) in zip(b.sets, extents)])
     end
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
@@ -2414,14 +2434,18 @@ function block_structure(L::DofLayout, vars, loc)
     return BlockDiagonalStructure(length(first(held)), length(vars))
 end
 
+plan_adjoint(plan, adjoint) = adjoint === nothing ? get(get(plan, "output", Dict()), "adjoint", nothing) : adjoint
+
 """
-    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false) -> (Run, PlanProblem)
+    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false, adjoint = nothing) -> (Run, PlanProblem)
 
 A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
 step, over the plan's `time`. A caller's `tspan` other than the plan's is
 refused (the plan is stale, spec/plan.md §3). Run it with [`forward!`](@ref).
 Set `eager_jacobians = true` to validate every native Jacobian build during setup.
+The plan's `output.adjoint` supplies the adjoint. For a plan without sinks,
+pass the run config's `adjoint` to run its adjoint.
 `threads` bounds parallelism within a full-domain RHS via [`plan_problem`](@ref)
 and across the units of a leaf with `dt_scope` `cell` or `shard`
 (spec/partitioning.md §4, D99). `whole_state` is for tests only: scoped leaves
@@ -2431,9 +2455,9 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false
+        eager_jacobians::Bool = false, adjoint = nothing
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint)
     prob, plan = pp.prob, pp.plan
     # Restart files (spec/run-config.md §7.3, D198) are written and read by
     # the Rust runtime only, so far.
@@ -2449,7 +2473,7 @@ function build_plan_run(
         "esm_integrator" => plan["esm_integrator"], "schedule" => plan["schedule"], "step" => plan["step"]
     )
     # build_run makes the forcing epochs' starts tstops (§8.4.3).
-    adjoint = get(get(plan, "output", Dict()), "adjoint", nothing)
+    adjoint = plan_adjoint(plan, adjoint)
     adjoint === nothing || (config["adjoint"] = adjoint)
     haskey(plan, "backend") && (config["backend"] = plan["backend"])  # run-config §7.5, D202
     output = planned_output(plan, pp.layout, prob.tspan)

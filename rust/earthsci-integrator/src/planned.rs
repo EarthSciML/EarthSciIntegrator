@@ -1406,7 +1406,7 @@ pub struct PlannedOperator {
     pub(crate) points: Vec<(usize, usize, usize)>,
     /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
     /// the plan gives one: `vjp_p` (§8.3).
-    pub(crate) vjp: Option<crate::algebraic::Product>,
+    vjp: Option<PlannedProduct>,
     /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
     /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
@@ -1433,6 +1433,15 @@ pub struct PlannedOperator {
 }
 
 impl PlannedOperator {
+    /// The first requested parameter that the compiled VJP omits, if any.
+    pub(crate) fn missing_parameter_column(&self, wrt: &[bool]) -> Option<usize> {
+        let vjp = self.vjp.as_ref()?;
+        let columns: BTreeSet<usize> = vjp.out.iter().map(|&(k, _)| k).collect();
+        wrt.iter()
+            .enumerate()
+            .find_map(|(k, &selected)| (selected && !columns.contains(&k)).then_some(k))
+    }
+
     /// The stage pairs as f64 vectors.
     fn pairs_f64<T: Scalar>(mu: &[MuPair<'_, T>]) -> Vec<(Vec<f64>, Vec<f64>)> {
         mu.iter()
@@ -2235,7 +2244,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         };
         let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
         let wf: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
-        if let Err(e) = pr.0.add(out, &x, p, t, &wf, &[]) {
+        if let Err(e) = crate::algebraic::ProductEval::add(pr, out, &x, p, t, &wf, &[]) {
             // NaN in every parameter cotangent: never mistaken for a gradient.
             self.record("parameter product", e);
             out.iter_mut().for_each(|o| *o = f64::NAN);
@@ -3476,7 +3485,7 @@ fn load_plan_from<T: Scalar>(
         };
         // §6.6 (M4): a right-hand-side operator's parameter product.
         let vjp = match docs.get(&(name.clone(), "vjp".to_string())) {
-            Some(path) => Some(crate::algebraic::Product(Arc::new(PlannedProduct::load(
+            Some(path) => Some(PlannedProduct::load(
                 &files,
                 tspan,
                 name,
@@ -3487,7 +3496,7 @@ fn load_plan_from<T: Scalar>(
                 &forcing,
                 &timeline,
                 path,
-            )?))),
+            )?),
             None => None,
         };
         // An operator reference in a band's column index resolves against

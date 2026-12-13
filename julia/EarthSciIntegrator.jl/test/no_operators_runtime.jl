@@ -46,6 +46,28 @@ using JSON
         end
     end
 
+    @testset "select a named axis of a constant array state" begin
+        mktempdir() do dir
+            fx = joinpath(PFIX, "no_operators")
+            model = JSON.parsefile(joinpath(fx, "model.esm"))
+            model["index_sets"] = Dict("lev" => Dict("kind" => "interval", "size" => 3))
+            model["models"]["M"]["variables"]["x"]["shape"] = ["lev"]
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            cfg = JSON.parsefile(joinpath(fx, "empty.run.json"))
+            cfg["adjoint"]["functional"]["where"] = Dict("lev" => 2)
+            cfg["adjoint"]["wrt"] = ["u0"]
+            rc = joinpath(dir, "empty.run.json")
+            write(rc, JSON.json(cfg))
+            pdir = joinpath(dir, "plan")
+            ESI.write_plan(ESI.plan(rc), pdir)
+            run, pp = ESI.build_plan_run(pdir; adjoint = cfg["adjoint"])
+            ESI.forward!(run)
+            J, ū0, _ = ESI.gradient(run)
+            @test J == 2.0
+            @test findall(!iszero, ū0) == [ESI.layout_dofs(pp, ["M.x"])[2]]
+        end
+    end
+
     @testset "a model with no state runs over the empty state" begin
         mktempdir() do dir
             ESI.write_plan(ESI.plan(joinpath(PFIX, "no_states", "auto.run.json")), dir)

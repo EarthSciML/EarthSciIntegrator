@@ -476,8 +476,10 @@ fn bound_parameters(rc: &RunConfig, root: &Node) -> BTreeSet<String> {
 /// scalar parameters other than data-fed ones that a `params:` entry
 /// matches (`params:numeric`: those with a numeric default) and the array
 /// parameters other than data-fed ones that a `fields:` entry matches. A
-/// right-hand-side operator's parameter products have their columns.
-pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo) -> Vec<String> {
+/// right-hand-side operator's parameter products have their columns, except
+/// for parameters bound by `bind_dt`.
+pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo, root: &Node) -> Vec<String> {
+    let bound = bound_parameters(rc, root);
     let scalar = |v: &earthsci_ast::ModelVariable| v.shape.as_ref().is_none_or(|s| s.is_empty());
     let mut out = std::collections::BTreeSet::new();
     for w in rc
@@ -512,6 +514,7 @@ pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo) -> Vec<String> {
             );
         }
     }
+    out.retain(|p| !bound.contains(p));
     out.into_iter().collect()
 }
 

@@ -59,3 +59,9 @@ The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_sco
 The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1 with the NO source scaled by the emission-scale field `Mini.escale[lon, lat]`, default 1); the schedule as `adjoint_params`, with `wrt` `["u0", "params:*", "fields:Mini.escale"]` (M4, gridded fields).
 
 - **Derived documents**: as `adjoint_params`. The chemistry's `vjp` product has an output `_vjp_Mini_escale` over `[lon, lat]`, the field's cotangent; a runtime built with the field as an input (Julia `plan_problem(...; fields = ["Mini.escale"])`) accumulates it per element. The plan itself does not say which array parameters are fields: `fields:` is matched against the model's array parameters (spec/plan.md §7.6).
+
+## adjoint_rosenbrock
+
+The `chem` leaf uses `Rosenbrock23` with global step control and symbolic Jacobians. The functional is the final mean of `Mini.O3`, differentiated with respect to `u0` and the scalar parameters as in `adjoint_params`.
+
+The chemistry operator adds `time_derivative`, `hess_u`, `hess_p`, `ft_vjp_u` and `ft_vjp_p` documents alongside its `vjp`. The transport operator still adds only `vjp` to its right-hand-side and Jacobian documents. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.
