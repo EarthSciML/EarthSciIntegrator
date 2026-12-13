@@ -241,7 +241,24 @@ fn table_linsolve(facts: &LeafFacts, pointer: &str) -> Result<Value> {
                 )),
             }
         }
-        Class::Column => Ok(json!({"banded": {}})),
+        // A column leaf whose operators all keep their couplings inside a
+        // cell (each has `structure.block`, D224) takes the block row when
+        // its states allow block storage: its column locality comes from
+        // what it reads at other cells, not from its Jacobian (D227).
+        Class::Column => {
+            let storage =
+                (facts.uniform_shapes && facts.blocks_diagonal) || facts.cell_block_shapes;
+            Ok(match facts.block_size {
+                Some(Some(n)) if storage => {
+                    if n <= 16 {
+                        json!({"block_lu": {"pivot": true, "refine": 0}})
+                    } else {
+                        json!({"sparse_block_lu": {"refine": 0}})
+                    }
+                }
+                _ => json!({"banded": {}}),
+            })
+        }
         Class::Stencil | Class::Global => Err(unavailable(
             "an implicit method on a stencil or global leaf has no M2 linear solver; give linsolve",
         )),
@@ -573,10 +590,21 @@ mod tests {
             (r.alg.as_str(), r.dt_scope.as_str(), r.linsolve),
             ("Tsit5", "cell", None)
         );
-        let r = resolve_leaf(&auto, &facts(Class::Column, true), "/s").unwrap();
+        // A column leaf whose Jacobian couples cells has no blocks.
+        let mut column = facts(Class::Column, true);
+        column.block_size = Some(None);
+        let r = resolve_leaf(&auto, &column, "/s").unwrap();
         assert_eq!(r.alg, "TRBDF2");
         assert_eq!(r.linsolve, Some(json!({"banded": {}})));
         assert_eq!(r.dt_scope, "global");
+        // One column only by what it reads at other cells, every operator
+        // with a block, takes the block row (D227).
+        let r = resolve_leaf(&auto, &facts(Class::Column, true), "/s").unwrap();
+        assert_eq!(r.alg, "TRBDF2");
+        assert_eq!(
+            r.linsolve,
+            Some(json!({"block_lu": {"pivot": true, "refine": 0}}))
+        );
         let r = resolve_leaf(&auto, &facts(Class::Column, false), "/s").unwrap();
         assert_eq!((r.alg.as_str(), r.dt_scope.as_str()), ("Tsit5", "global"));
         for stiff in [false, true] {
@@ -687,8 +715,10 @@ mod tests {
             )),
             codes::AUTO_STRATEGY_UNAVAILABLE
         );
+        let mut column = facts(Class::Column, true);
+        column.block_size = Some(None);
         assert_eq!(
-            resolve_leaf(&json!({"alg": "TRBDF2"}), &facts(Class::Column, true), "/s")
+            resolve_leaf(&json!({"alg": "TRBDF2"}), &column, "/s")
                 .unwrap()
                 .linsolve,
             Some(json!({"banded": {}}))

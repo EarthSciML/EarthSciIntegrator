@@ -207,7 +207,10 @@ def _cell_faq(expr):
     )
 
 
-def reseact_mini_doc():
+def reseact_mini_doc(fields=False):
+    """The reseact_mini document; with `fields`, its NO source is scaled by an
+    emission-scale field `escale[lon, lat]` (default 1), an array parameter
+    (spec/toy-problems.md §5.3, M4)."""
     n, m = RM_NLON, RM_NLAT
     # The model's own variables by their local names, the form every binding
     # validates: EarthSciAST.jl does not count `D(Mini.NO2)` inside model
@@ -246,7 +249,15 @@ def reseact_mini_doc():
     )
     chem = {
         "NO2": _cell_faq(_op("-", r)),
-        "NO": _cell_faq(_op("+", r, _op("*", "e0", _op("max", 0, _op("-", 2, "k"))))),
+        "NO": _cell_faq(
+            _op(
+                "+",
+                r,
+                _op("*", "e0", _ix("escale", "i", "j"), _op("max", 0, _op("-", 2, "k")))
+                if fields
+                else _op("*", "e0", _op("max", 0, _op("-", 2, "k"))),
+            )
+        ),
         "O3": _cell_faq(_op("-", r, _op("*", "vd", _ix(X["O3"], "i", "j", "k")))),
     }
 
@@ -304,6 +315,8 @@ def reseact_mini_doc():
         },
         "w": {"type": "unknown"},
     }
+    if fields:
+        variables["escale"] = {"type": "parameter", "shape": ["lon", "lat"], "default": 1.0}
     equations = [
         {
             "lhs": "w",
@@ -325,7 +338,7 @@ def reseact_mini_doc():
     return {
         "esm": "1.3.0",
         "metadata": {
-            "name": "reseact_mini",
+            "name": "reseact_mini_fields" if fields else "reseact_mini",
             "description": "spec/toy-problems.md §5: reseact's shape at toy size (6 x 4 x 5 cells): NO2/NO/O3 chemistry with photolysis varying by longitude and level and a thermal rate from hourly two-record data, periodic upwind advection along lon and a column mean along lev. The M3 fixture for shards, lane pools and per-cell dt (spec/partitioning.md §9).",
         },
         "domain": {"temporal": {"reference_time": "2016-01-01T00:00:00Z"}},
@@ -356,6 +369,9 @@ def reseact_mini_doc():
 
 def write_reseact_mini(root):
     (root / "reseact_mini.esm").write_text(json.dumps(reseact_mini_doc(), indent=2) + "\n")
+    (root / "reseact_mini_fields.esm").write_text(
+        json.dumps(reseact_mini_doc(fields=True), indent=2) + "\n"
+    )
     d = root / "data" / "reseact_mini"
     d.mkdir(parents=True, exist_ok=True)
     for day in (1, 2):

@@ -658,7 +658,11 @@ const PLAN_FILES = String[]
             haskey(p["derived"], "derived/$o.frozen_residual.esm") ? ("frozen_residual",) : ()
         # With `adjoint`, an algebraic operator's parameter products (§6.6,
         # D127), each named by its plan-entry io.
-        product_kinds(o) = Tuple(k for k in ("vjp", "frozen_vjp") if haskey(p["operators"][o], k))
+        # §6.6: parameter products, and the second-order products of an
+        # operator a Rosenbrock leaf advances (M4, D130).
+        product_kinds(o) = Tuple(
+            k for k in ("vjp", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(p["operators"][o], k)
+        )
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
         # An operator the schedule runs only frozen has no Jacobian document,
@@ -683,8 +687,15 @@ const PLAN_FILES = String[]
                 isempty(ops) ? ["derived/state.esm"] : String[]
             )
         )
+        # Products exist only with `adjoint`; a frozen residual's only for an
+        # algebraic operator, a right-hand-side operator's `vjp` only when
+        # `adjoint.wrt` names a parameter (M4).
         for o in ops, k in product_kinds(o)
-            @test haskey(p, "checkpoint_schedule") && p["operators"][o]["kind"] == "algebraic"
+            @test haskey(p, "checkpoint_schedule")
+            algebraic = p["operators"][o]["kind"] == "algebraic"
+            k == "frozen_vjp" && @test algebraic
+            k == "vjp" && !algebraic && @test EarthSciIntegrator.wrt_names_parameters(JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json")))
+            k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") && @test !algebraic
         end
         for (path, x) in p["derived"]
             bytes = read(joinpath(dir, path))
@@ -706,6 +717,15 @@ const PLAN_FILES = String[]
                 io = p["operators"][x["operator"]][x["kind"]]
                 vvars = keys(doc["models"]["VjpEval"]["variables"])
                 @test all(v -> v in vvars, values(io["lam"])) && all(v -> v in vvars, values(io["vjp"]))
+            elseif x["kind"] in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p")
+                # EarthSciASTDiff's second-order product document (§6.6, D130):
+                # its stage inputs and outputs are the plan entry's, in `HvpEval`.
+                @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "HvpEval")
+                @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
+                io = p["operators"][x["operator"]][x["kind"]]
+                hvars = keys(doc["models"]["HvpEval"]["variables"])
+                @test all(m -> all(in(hvars), values(m)), io["mu"]) && all(w -> all(in(hvars), values(w)), io["w"]) &&
+                    all(in(hvars), values(io["hvp"]))
             else
                 # EarthSciASTDiff's evaluation document, as it writes it (§6.2).
                 @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "JacobianEval")

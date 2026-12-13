@@ -316,8 +316,11 @@ fn grouped_parameter_stencil_keeps_a_block() {
     let (reference, _, _) = run_config("parameter-stencil-grouped-dense", &model, &config);
     for solver in ["block_lu", "sparse_block_lu"] {
         config["schedule"]["sequence"][0]["subcycle"]["linsolve"] = json!(solver);
-        let (run, _, _) =
-            run_config(&format!("parameter-stencil-grouped-{solver}"), &model, &config);
+        let (run, _, _) = run_config(
+            &format!("parameter-stencil-grouped-{solver}"),
+            &model,
+            &config,
+        );
         assert_close(&run, &reference);
     }
 }

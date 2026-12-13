@@ -1,0 +1,81 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "Rosenbrock23 chemistry at dt_scope global with an adjoint with respect to u0 and every scalar parameter (M4, D130): the chemistry gets its vjp, hess_u, hess_p, ft_vjp_u and ft_vjp_p products, the transport its vjp.",
+  "model": "../../../toys/reseact_mini.esm",
+  "axes": {
+    "horizontal": [
+      "lon",
+      "lat"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "transport": {
+      "select": {
+        "locality": [
+          "stencil",
+          "column"
+        ]
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "leaf": "transport",
+        "alg": "SSPRK43",
+        "control": {
+          "reltol": 0.0001,
+          "abstol": 1e-06,
+          "dt0": 15
+        }
+      },
+      {
+        "id": "chem",
+        "leaf": "chemistry",
+        "alg": "Rosenbrock23",
+        "jacobian": "symbolic",
+        "control": {
+          "reltol": 0.0001,
+          "abstol": 1e-09,
+          "dt0": 0.5,
+          "dt_scope": "global"
+        },
+        "domain": {
+          "nonnegative": "all",
+          "on_violation": "reject"
+        },
+        "linsolve": {
+          "block_lu": {
+            "pivot": false
+          }
+        }
+      }
+    ]
+  },
+  "step": {
+    "dt": 300,
+    "hit": [
+      "forcing_refresh",
+      "output"
+    ]
+  },
+  "output": {
+    "saveat": 1800
+  },
+  "adjoint": {
+    "functional": {
+      "mean": "Mini.O3",
+      "over": "final"
+    },
+    "wrt": [
+      "u0",
+      "params:*"
+    ]
+  }
+}

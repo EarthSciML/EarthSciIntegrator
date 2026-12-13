@@ -230,10 +230,20 @@
         "vjp": {"type": "object", "additionalProperties": {"type": "string"}}
       }
     },
+    "hvpIo": {
+      "type": "object",
+      "required": ["mu", "w", "hvp"],
+      "additionalProperties": false,
+      "properties": {
+        "mu": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "w": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "hvp": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state"
       ]
     },
     "mapOperatorPlan": {
@@ -337,6 +347,10 @@
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
         },
         "vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's vjp document (spec/plan.md §6.6, D127). Present only when the run config has adjoint."},
+        "hess_u": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_u document (spec/plan.md §6.6, M4): a Rosenbrock leaf advances it, it is not linear in u, and the run config has adjoint."},
+        "hess_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's hess_p document (spec/plan.md §6.6, M4): a Rosenbrock leaf advances it and the run config's adjoint.wrt names a parameter."},
+        "ft_vjp_u": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_u document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config has adjoint."},
+        "ft_vjp_p": {"$ref": "#/$defs/hvpIo", "description": "The inputs and outputs of the operator's ft_vjp_p document (spec/plan.md §6.6, M4): it has a time-derivative document and the run config's adjoint.wrt names a parameter."},
         "frozen_vjp": {"$ref": "#/$defs/productIo", "description": "The inputs and outputs of the operator's frozen_vjp document (spec/plan.md §6.6, D127). Present only when a bound references a state-free observed and the run config has adjoint."},
         "frozen_bands": {
           "description": "The frozen Jacobian document's band list (spec/plan.md §6.5, D124), as structure.bands is written.",

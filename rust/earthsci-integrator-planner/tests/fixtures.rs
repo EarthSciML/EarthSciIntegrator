@@ -39,6 +39,11 @@ const CASES: &[(&str, &str)] = &[
     ("unnamed_lift", "auto"),
     ("toy_photostationary_cells", "kvaerno4"),
     ("toy_robertson", "rodas4"),
+    ("toy_robertson", "adjoint_rodas4"),
+    ("field_source", "auto"),
+    ("reseact_mini", "adjoint_fields"),
+    ("reseact_mini", "adjoint_params"),
+    ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
     ("reseact_mini", "shard"),
     ("reseact_mini", "coupled"),
@@ -102,6 +107,7 @@ const CASES: &[(&str, &str)] = &[
     ("guess_start", "observed"),
     ("argument_bands", "faces"),
     ("argument_bands", "nofaces"),
+    ("argument_behind_observed", "reach"),
     ("toy_phase_joint", "adjoint"),
     ("toy_robertson_dae", "kvaerno4_adjoint"),
     ("toy_robertson_dae", "trbdf2_adjoint"),
@@ -270,6 +276,20 @@ fn plan_observed_shape_variant(
     let path = dir.join("run.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     plan(&path, &Options::default(), &AstDiffBands)
+}
+
+#[test]
+fn behind_probe_falls_back_to_full_reach() {
+    let p = plan_observed_shape_variant("argument_behind_observed", "reach", |model, _| {
+        model["models"]["Col"]["equations"][0]["rhs"] = json!({
+            "op": "faq", "args": [], "output_idx": ["i", "k"],
+            "ranges": {"i": [1, 3], "k": [1, 4], "j": [1, 3], "l": [1, 5]},
+            "reduce": "max", "expr": {"op": "index", "args": ["P", "j", "l"]}
+        });
+    })
+    .unwrap();
+    assert_eq!(p.operator_json("opc")["locality"]["class"], "global");
+    assert_eq!(p.operator_json("opd")["locality"]["class"], "column");
 }
 
 #[test]
@@ -1098,7 +1118,8 @@ fn rhs_sum_catches_broken_splits() {
 fn hand_bands_agree() {
     // The hand-written bands are written fixture by fixture and have none
     // for `forced_column`'s column contraction, so it is left out, and no
-    // argument bands (D105), so `argument_bands` is too, and none for
+    // argument bands (D105), so `argument_bands` and
+    // `argument_behind_observed` (D227) are too, and none for
     // `toy_column_imex`'s stencil seam (M4b, D131), and none for
     // `toy_column_staggered`'s and `toy_column_mixed`'s face sets (D153,
     // D191), none for `cell_block_leaf`'s and `cell_block_wide`'s sums
@@ -1112,6 +1133,7 @@ fn hand_bands_agree() {
             "forced_column"
                 | "reseact_mini"
                 | "argument_bands"
+                | "argument_behind_observed"
                 | "toy_column_imex"
                 | "toy_column_staggered"
                 | "toy_column_mixed"

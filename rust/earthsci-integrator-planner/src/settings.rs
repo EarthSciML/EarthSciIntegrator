@@ -472,6 +472,52 @@ fn bound_parameters(rc: &RunConfig, root: &Node) -> BTreeSet<String> {
     out
 }
 
+/// The parameters `adjoint.wrt` names (§6.6, M4), in code-point order: the
+/// scalar parameters other than data-fed ones that a `params:` entry
+/// matches (`params:numeric`: those with a numeric default) and the array
+/// parameters other than data-fed ones that a `fields:` entry matches. A
+/// right-hand-side operator's parameter products have their columns, except
+/// for parameters bound by `bind_dt`.
+pub fn wrt_parameter_list(rc: &RunConfig, info: &ModelInfo, root: &Node) -> Vec<String> {
+    let bound = bound_parameters(rc, root);
+    let scalar = |v: &earthsci_ast::ModelVariable| v.shape.as_ref().is_none_or(|s| s.is_empty());
+    let mut out = std::collections::BTreeSet::new();
+    for w in rc
+        .at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let w = w.as_str().unwrap_or_default();
+        let params = info
+            .flat
+            .parameters
+            .iter()
+            .filter(|(k, _)| !info.data_fed.contains_key(*k));
+        if w == "params:numeric" {
+            out.extend(
+                params
+                    .filter(|(_, v)| scalar(v) && v.default_scalar().is_some())
+                    .map(|(k, _)| k.clone()),
+            );
+        } else if let Some(p) = w.strip_prefix("params:") {
+            out.extend(
+                params
+                    .filter(|(k, v)| scalar(v) && glob(p, k))
+                    .map(|(k, _)| k.clone()),
+            );
+        } else if let Some(p) = w.strip_prefix("fields:") {
+            out.extend(
+                params
+                    .filter(|(k, v)| !scalar(v) && glob(p, k))
+                    .map(|(k, _)| k.clone()),
+            );
+        }
+    }
+    out.retain(|p| !bound.contains(p));
+    out.into_iter().collect()
+}
+
 /// §7.6 (D78): the checkpoint placeholder, present exactly when the run
 /// config has `adjoint`, after the adjoint's rule 11.
 pub fn checkpoint(rc: &RunConfig, info: &ModelInfo, root: &Node) -> Result<Option<Value>> {

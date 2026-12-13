@@ -499,6 +499,46 @@ pub fn argument_variables(
         .collect()
 }
 
+/// The parameters behind term `t`'s observed argument variables (§5.2.2,
+/// D227): every parameter with a declared shape that has a dimension on a
+/// horizontal or the vertical axis or on a declared face set, that the
+/// definition of an observed of `args` (the term's
+/// [`argument_variables`]) reads, directly or through other observeds'
+/// definitions (a held observed's is not followed). The argument probe
+/// makes an observed argument a state and drops its definition, so what
+/// that definition reads at other cells (a layer thickness formed from the
+/// faces around a level) would go unseen; the behind probe keeps the
+/// definitions and makes these parameters states instead.
+pub fn behind_variables(
+    info: &ModelInfo,
+    axes: &crate::axes::Axes,
+    args: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let observed: BTreeSet<String> = args
+        .iter()
+        .filter(|v| info.is_observed(v))
+        .cloned()
+        .collect();
+    let mut out = BTreeSet::new();
+    for o in live_observeds(info, &observed) {
+        let Some(def) = info.observed_defs.get(&o) else {
+            continue;
+        };
+        for n in info.names_in(def) {
+            if info.is_parameter(&n)
+                && !info.held.contains(&n)
+                && info.array_shapes.get(&n).is_some_and(|sh| {
+                    sh.iter()
+                        .any(|x| axes.role(axes.cell_axis(x)) != crate::axes::Role::Other)
+                })
+            {
+                out.insert(n);
+            }
+        }
+    }
+    out
+}
+
 /// The plan report's `unshaped_argument` warnings (§5.2.2): one per
 /// observed, in code-point order, that some term passes to an operator
 /// reference ([`reference_arguments`]) and that is declared with no `shape`
@@ -685,6 +725,64 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
         Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
     };
     Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
+}
+
+/// §6.6 (M4): EarthSciASTDiff's second-order product document (`hvp`,
+/// esm-jacobian-spec §9.4) of the right-hand-side document `doc` for the
+/// axis pair `wrt` with `stages` stage pairs, written as the Jacobian
+/// document is (no `ic` equations, every state a `default`), and its inputs
+/// and outputs for the plan entry (`mu`, `w`, `hvp`).
+pub fn hvp_product(
+    doc: &Value,
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+    parameters: Option<&[String]>,
+) -> std::result::Result<(Value, Value), String> {
+    let view = crate::astdiff::FlatView::of_document(doc.clone())?;
+    let sv = view.sysview().map_err(|e| e.0)?;
+    // The parameters axis is restricted to the parameters adjoint.wrt
+    // names, as Julia's `hvp_document(flat; parameters)` restricts it.
+    let sv = match parameters {
+        Some(ps) if wrt.1 == earthsci_astdiff::Wrt::Parameters => sv.with_parameters(Some(ps)),
+        _ => sv,
+    };
+    // The second-order bands name the flattened view's variables, as
+    // Julia's `hvp_document(flat)` does (EarthSciASTDiff#95).
+    let entries = earthsci_astdiff::jacobian_bands2_view(&sv, wrt, None).map_err(|e| e.0)?;
+    hvp_product_view(&sv, &entries, wrt, stages)
+}
+
+fn hvp_product_view(
+    sv: &earthsci_astdiff::SysView,
+    entries: &[earthsci_astdiff::JacEntry2],
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+) -> std::result::Result<(Value, Value), String> {
+    let (mut out, io) = earthsci_astdiff::hvp_document(
+        sv,
+        entries,
+        wrt,
+        stages,
+        earthsci_astdiff::HvpForm::Contract,
+        &earthsci_astdiff::ProductOptions::default(),
+    )
+    .map_err(|e| e.0)?;
+    let Some(Value::Object(models)) = out.get_mut("models") else {
+        return Err("hvp_document wrote no models".into());
+    };
+    models.values_mut().for_each(drop_ic);
+    default_states(models).map_err(|e| e.to_string())?;
+    let map = |m: &earthsci_astdiff::IoMap| -> Value {
+        Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+    };
+    Ok((
+        out,
+        json!({
+            "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
+            "w": io.w.iter().map(map).collect::<Vec<_>>(),
+            "hvp": map(&io.hvp),
+        }),
+    ))
 }
 
 /// Gives every state of `models` without a `default` the `default` `1.0`

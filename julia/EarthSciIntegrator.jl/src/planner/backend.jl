@@ -418,7 +418,13 @@ operator-reference arguments ([`argument_variables`](@ref)), from argument
 probe documents ([`argument_probe_document`](@ref)) over the terms that have
 such variables, batched as the probes are ([`probe_batches`](@ref)). A
 batch whose argument probe fails is split in halves, down to single terms;
-a single term's that fails is `band_model_failed`, naming the term.
+a single term's that fails is `band_model_failed`, naming the term. Then
+the bands with respect to the parameters behind its observed arguments
+([`behind_variables`](@ref), D227), from behind probes: the same argument
+probe documents with those parameters as the states, so the observed
+arguments keep their definitions. Behind probes use the same batches and
+search, but when a single term's probe fails, each behind parameter is
+treated as read over its entire shape.
 """
 function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     bind!(b, ctx)
@@ -430,10 +436,18 @@ function all_argument_bands(b::DiffBackend, ctx, terms::AbstractVector{Term})
     for r in probe_batches(sub)
         _argument_bands!(out, b, ctx, terms, args, idx[r])
     end
+    # The behind probes (D227): the observed arguments keep their
+    # definitions, and the parameters behind them are states, so what those
+    # definitions read at other cells is counted.
+    behind = [behind_variables(m, ctx.axes, a) for a in args]
+    idx = [k for k in eachindex(terms) if !isempty(behind[k])]
+    for r in probe_batches(terms[idx])
+        _argument_bands!(out, b, ctx, terms, behind, idx[r]; behind_probe = true)
+    end
     return out
 end
 
-function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVector{Int})
+function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVector{Int}; behind_probe = false)
     isempty(ks) && return out
     allargs = sort!(unique!(reduce(vcat, (args[k] for k in ks))))
     doc = argument_probe_document(ctx.model, terms[ks], allargs)
@@ -443,14 +457,22 @@ function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVec
         document_bands(EarthSciAST.flatten(load_wire(doc)), what; coefficients = false)
     catch e
         e isa InterruptException && rethrow()
-        length(ks) == 1 && (e isa PlannerRefusal ? rethrow() : refuse("band_model_failed", "/model", "$what: " * sprint(showerror, e)))
         e isa PlannerRefusal && e.code != "band_model_failed" && rethrow()
+        if length(ks) == 1
+            if behind_probe
+                k = only(ks)
+                append!(out[k], (_full_argument_band(ctx.model, terms[k].variable, col) for col in args[k]))
+                return out
+            end
+            e isa PlannerRefusal && rethrow()
+            refuse("band_model_failed", "/model", "$what: " * sprint(showerror, e))
+        end
         nothing
     end
     if entries === nothing
         mid = length(ks) ÷ 2
-        _argument_bands!(out, b, ctx, terms, args, ks[1:mid])
-        _argument_bands!(out, b, ctx, terms, args, ks[(mid + 1):end])
+        _argument_bands!(out, b, ctx, terms, args, ks[1:mid]; behind_probe)
+        _argument_bands!(out, b, ctx, terms, args, ks[(mid + 1):end]; behind_probe)
         return out
     end
     index = Dict(probe_state(j) => k for (j, k) in enumerate(ks))
@@ -461,6 +483,17 @@ function _argument_bands!(out, b::DiffBackend, ctx, terms, args, ks::AbstractVec
         push!(out[k], argument_band(BandEntry(en, terms[k].variable), terms[k].variable))
     end
     return out
+end
+
+# Every row may read every element of a behind parameter when the probe
+# fails. Argument bands ignore other axes and do not enter the Jacobian.
+function _full_argument_band(m::PlanModel, row::String, col::String)
+    row_shape = m.shapes[row]
+    contracted = [("_c$d", 1, m.sizes[axis]) for (d, axis) in enumerate(m.shapes[col])]
+    rows = [(1, m.sizes[axis]) for axis in row_shape]
+    row_idx = Union{String, Int}["_r$d" for d in eachindex(row_shape)]
+    col_idx = Any[c[1] for c in contracted]
+    return BandEntry(row, col, rows, row_idx, col_idx, contracted, nothing, true)
 end
 
 """Argument bands need EarthSciASTDiff: none from another backend (§5.2.2)."""
@@ -1160,17 +1193,46 @@ function rosenbrock_time_operators(ctx, schedule)
     return out
 end
 
+"""
+The operators that a Rosenbrock leaf (or `coupled` node) of the resolved
+schedule advances, each with the largest stage count of those methods.
+"""
+function rosenbrock_stages(ctx, schedule)
+    out = Dict{String, Int}()
+    function walk(n)
+        for k in ("leaf", "coupled")
+            haskey(n, k) || continue
+            tab = TABLEAUS[n["alg"]]
+            tab.family === :rosenbrock || continue
+            for o in _as_list(n[k])
+                out[String(o)] = max(get(out, String(o), 0), tab.stages)
+            end
+        end
+        for k in ("sequence", "strang"), c in get(n, k, Any[])
+            walk(c)
+        end
+        for k in ("subcycle", "every")
+            haskey(n, k) && walk(n[k])
+        end
+        return
+    end
+    walk(schedule)
+    return out
+end
+
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
+    rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
-    if schedule !== nothing
-        root = build_snode(schedule, "root", "/schedule", false)
+    root = schedule === nothing ? nothing : build_snode(schedule, "root", "/schedule", false)
+    if root !== nothing
         split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
         union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
     end
+    wrt_params = wrt_parameter_list(ctx, root)
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
@@ -1194,7 +1256,10 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
             push!(docs, ("lagged", d))
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
-        is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
+        product_documents!(b, ctx, op, wrt_params)
+        # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
+        is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params)
+        haskey(b.products, o) && append!(docs, first(b.products[o]))
         for (kind, d) in docs
             # SHA's `sha256(::String)` re-hashes the whole string for every
             # block (its copy's alias check takes the string's `objectid`), so a
