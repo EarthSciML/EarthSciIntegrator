@@ -3770,6 +3770,31 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 (!tol.hold.is_empty())
                     .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
             };
+            let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
+                // D213: non-finite pure outputs reject the trial even
+                // though they do not contribute to the norm.
+                if gr.skipped.iter().any(|&j| {
+                    coarse.is_some_and(|v| !v[j].to_f64().is_finite())
+                        || !fine[j].to_f64().is_finite()
+                }) {
+                    return f64::NAN;
+                }
+                match coarse {
+                    None if gr.err.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
+                    None => f64::NAN,
+                    Some(v) if !gr.err.is_empty() => {
+                        let mut sum = 0.0;
+                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                            let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
+                            let sc = at + reltol * u0.abs().max(v2.abs());
+                            let r = (v2 - v1) / sc;
+                            sum += r * r;
+                        }
+                        (sum / gr.err.len() as f64).sqrt()
+                    }
+                    Some(_) => 0.0,
+                }
+            };
             // D211: the first pair's size is estimated from the child's
             // leaves at the state the leading nodes leave.
             if proposal.is_nan() {
@@ -3806,22 +3831,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
-                // D223: whether the check's single substep ends past the
-                // switch, after the leading nodes at its end.
-                let mut y1_crossed = false;
-                let y1 = if event.is_none() || probe {
+                let (y1, p1) = if event.is_none() || probe {
                     let mut y1 = y.clone();
                     self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
-                    if let (true, Some(l), Some(ra)) = (probe, loc, &regime) {
-                        let mut yb = y1.clone();
-                        self.lead(&gr.child, after, &mut yb, b)?;
-                        let rb = l.eval(&yb, &self.p, b)?;
-                        y1_crossed = l.changed(&masks, ra, &rb).iter().any(|&c| c);
-                    }
+                    let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
-                    Some(y1)
+                    (Some(y1), p1)
                 } else {
-                    None
+                    (None, None)
                 };
                 // Two over [a, m] and [m, b].
                 let mut y2 = y.clone();
@@ -3839,52 +3856,45 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 self.stamp_solves(rm..rm1, b - m);
                 self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
                 drop(trial);
-                // Near a switch at the trial's start, the regime labels
-                // can differ even when the states agree to tolerance.
-                let e = match &y1 {
-                    None if gr.err.iter().all(|&j| y2[j].to_f64().is_finite()) => 0.0,
-                    None => f64::NAN,
-                    Some(y1) if !gr.err.is_empty() => {
-                        let mut sum = 0.0;
-                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
-                            let (u0, v1, v2) = (y[j].to_f64(), y1[j].to_f64(), y2[j].to_f64());
-                            let sc = at + reltol * u0.abs().max(v2.abs());
-                            let r = (v2 - v1) / sc;
-                            sum += r * r;
+                let mut e = trial_error(y1.as_deref(), &y2);
+                // D223: a failed comparison across regimes can include a
+                // jump. Estimate the error of the two halves against four
+                // quarters in the starting regime. Passing probes do not
+                // need the extra leading solve on the coarse endpoint.
+                if e.is_finite() && e > 1.0 {
+                    if let (Some(p1), Some(mut yb), Some(l), Some(ra)) = (p1, y1, loc, &regime) {
+                        restore(self, mark);
+                        self.p = p1;
+                        let coarse_regime = self
+                            .lead(&gr.child, after, &mut yb, b)
+                            .and_then(|_| l.eval(&yb, &self.p, b));
+                        restore(self, mark);
+                        if coarse_regime
+                            .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
+                        {
+                            let counts = (self.rhs_calls, self.integral, self.stop_states.len());
+                            let _reuse = tol
+                                .reuse_jacobian
+                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+                            let quarters = self.probe_quarters(
+                                &gr.child, after, l, &masks, ra, &y, history.clone(), a, b,
+                                &hold_scope,
+                            );
+                            restore(self, mark);
+                            self.rhs_calls = counts.0;
+                            self.integral = counts.1;
+                            self.stop_states.truncate(counts.2);
+                            if let Ok(Some(y4)) = quarters {
+                                e = 2.0 * trial_error(Some(&y4), &y2);
+                            }
                         }
-                        (sum / gr.err.len() as f64).sqrt()
                     }
-                    Some(_) => 0.0,
-                };
-                // D213: a pure output is not in the norm, but a non-finite
-                // value of it rejects the trial as a non-finite E does.
-                let e = if gr.skipped.iter().all(|&j| {
-                    y1.as_ref().is_none_or(|v| v[j].to_f64().is_finite())
-                        && y2[j].to_f64().is_finite()
-                }) {
-                    e
-                } else {
-                    f64::NAN
-                };
+                }
                 let q = if e == 0.0 {
                     1.0 / QMAX
                 } else {
                     (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
-                // D223: a check whose single substep ends past the switch
-                // compares two regimes, and its E is the jump of the maps
-                // and solves there, not the error of the smooth piece: it
-                // decides nothing, and the event trial is taken on the
-                // error test of the trial that crossed (D215). Rejecting
-                // it would shorten the next trials toward the switch,
-                // locate it again, and check again, without end.
-                if probe && y1_crossed && e.is_finite() && e > 1.0 {
-                    if let Some(ev) = &mut event {
-                        ev.probe_end = None;
-                    }
-                    restore(self, mark);
-                    continue;
-                }
                 if e <= 1.0 {
                     if let Some(e) = &mut event {
                         if e.probe_end.take().is_some() {
@@ -4014,6 +4024,50 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             }
         }
         Ok(n)
+    }
+
+    /// Four steps on the pre-switch interval, with the same starting
+    /// regime as the two halves. Only use the estimate when every boundary
+    /// remains in that regime on the live masks (D223).
+    #[allow(clippy::too_many_arguments)]
+    fn probe_quarters(
+        &mut self,
+        child: &SNode,
+        after: usize,
+        locate: &GroupLocate,
+        masks: &[Option<Vec<bool>>],
+        regime: &Regime,
+        y: &[T],
+        mut history: Vec<Vec<f64>>,
+        a: f64,
+        b: f64,
+        scope: &impl Fn() -> Option<TrialHoldScope>,
+    ) -> Result<Option<Vec<T>>, Error> {
+        let m = a + (b - a) / 2.0;
+        let times = [a, a + (m - a) / 2.0, m, m + (b - m) / 2.0, b];
+        if times.windows(2).any(|t| t[0] >= t[1]) {
+            return Ok(None);
+        }
+        let crossed = |state: &[T], params: &[f64], t| {
+            locate
+                .eval(state, params, t)
+                .map(|r| locate.changed(masks, regime, &r).iter().any(|&c| c))
+        };
+        let trial = scope();
+        let mut y4 = y.to_vec();
+        for (i, t) in times.windows(2).enumerate() {
+            if i != 0 {
+                history = self.lead(child, after, &mut y4, t[0])?;
+                if crossed(&y4, &self.p, t[0])? {
+                    return Ok(None);
+                }
+            }
+            self.rest(child, after, &mut history, &mut y4, t[0], t[1])?;
+        }
+        drop(trial);
+        let mut yb = y4.clone();
+        self.lead(child, after, &mut yb, b)?;
+        Ok((!crossed(&yb, &self.p, b)?).then_some(y4))
     }
 
     /// Locates the switch of a trial from `a` to `b` that crossed

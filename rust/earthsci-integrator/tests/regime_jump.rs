@@ -178,7 +178,7 @@ fn whole_substep_past_the_switch_at_the_pre_switch_check() {
 }
 
 fn event_error_is_controlled_after_a_cancelling_trial() {
-    let rc = json!({
+    let mut rc = json!({
         "esm_integrator": "0.1.0",
         "model": "model.esm",
         "operators": {"dyn": {"select": {"variables": ["Box.x", "Box.z"]}}},
@@ -192,4 +192,32 @@ fn event_error_is_controlled_after_a_cancelling_trial() {
     // unchecked event trial would give z = 3/256 instead of 1/64.
     let z = last(&out, &spec, "Box.z")[0];
     assert!((z - 1.0 / 64.0).abs() < 5e-4, "z = {z}");
+
+    // With x' = 1 - g(t), the coarse probe crosses ahead of its halves.
+    // There is no map jump. The passing first trial still cancels the
+    // error of z, which is about 0.0037 on the unchecked event pair.
+    let (out, spec) = run("smooth_error", &rc, "regime_event_smooth_error.esm");
+    let exact = 0.015594615780424856;
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - exact).abs() < 5e-4, "z = {z}");
+
+    // The leading solve has no solution at the initial coarse probe's
+    // endpoint. Passing probes need no such solve, and a failed diagnostic
+    // on a rejected probe must leave the retry free to proceed.
+    rc["operators"]["dyn"] = json!({"select": {"terms": ["Box"]}});
+    rc["operators"]["alg"] = json!({"select": {"terms": ["Box.residual[1]"]}});
+    rc["schedule"]["subcycle"] = json!({"sequence": [
+        {"id": "q_solve", "solve": "alg", "unknowns": ["Box.q"],
+         "method": {"newton": {}, "converged": {"residual": 1e-12}, "maxiter": 8}},
+        {"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"}
+    ]});
+    rc["schedule"]["after"] = json!("q_solve");
+    rc["schedule"]["limits"] = json!([{"max": 1}]);
+    let (out, spec) = run("tight_probe_solve", &rc, "regime_event_probe_solve.esm");
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - exact).abs() < 5e-4, "z = {z}");
+    rc["schedule"]["tolerance"]["abstol"] = json!(0.1);
+    let (out, spec) = run("loose_probe_solve", &rc, "regime_event_probe_solve.esm");
+    let z = last(&out, &spec, "Box.z")[0];
+    assert!((z - 0.011895671726826151).abs() < 1e-8, "z = {z}");
 }
