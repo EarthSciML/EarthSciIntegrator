@@ -34,9 +34,9 @@ end
 maxabs(x) = maximum(abs, x; init = 0.0)
 relerr(a, b) = maxabs(a .- b) / max(maxabs(b), floatmin())
 
-function build_case(case; modify = identity)
+function build_case(case; modify = identity, kwargs...)
     cfg = modify(deepcopy(case["run_config"]))
-    return build_run(cfg; tspan = case["tspan"], saveat = get(case, "saveat", nothing))
+    return build_run(cfg; tspan = case["tspan"], saveat = get(case, "saveat", nothing), kwargs...)
 end
 
 function load_reference(id)
