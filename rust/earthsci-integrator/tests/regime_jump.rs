@@ -146,6 +146,35 @@ fn a_map_that_jumps_at_the_switch() {
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
 
     event_error_is_controlled_after_a_cancelling_trial();
+    whole_substep_past_the_switch_at_the_pre_switch_check();
+}
+
+/// D223: with Forward Euler, which decays faster than the solution, the
+/// single substep of the check before the switch reaches the switch ahead
+/// of the two halves the location followed, and the map after the leaf
+/// takes the new regime there: its difference from the halves is the jump
+/// of `z`, not an error of the smooth piece. Each cell's switch is still
+/// located once, and the outcome is the solution to the tolerance.
+fn whole_substep_past_the_switch_at_the_pre_switch_check() {
+    for (i, &max) in [0.5, 0.37, 0.23].iter().enumerate() {
+        let mut rc = config(max, 1e-4);
+        rc["schedule"]["sequence"][0]["subcycle"]["sequence"][0] =
+            json!({"leaf": "dyn", "alg": "ForwardEuler", "dt": "step"});
+        let test = format!("forward_euler_{i}");
+        let (l0, _, _) = locate_stats();
+        let (out, spec) = run(&test, &rc, "regime_jump.esm");
+        let (l1, _, _) = locate_stats();
+        assert_eq!(l1 - l0, 2, "{test}: located switches for two cells");
+        assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0], "{test}");
+        for (c, (&xi, &k)) in last(&out, &spec, "Box.x").iter().zip(&K).enumerate() {
+            let ts = (1.0 / XC).ln() / k;
+            let exact = XC * (-k * (T - ts) / 2.0).exp();
+            assert!(
+                (xi - exact).abs() < 1e-5,
+                "{test}: cell {c}: x {xi} vs {exact}"
+            );
+        }
+    }
 }
 
 fn event_error_is_controlled_after_a_cancelling_trial() {

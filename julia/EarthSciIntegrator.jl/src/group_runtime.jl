@@ -642,11 +642,19 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             # y₁, one substep over [a, b], off the tape. At a switch it
             # is compared to y₂ on the pre-switch side of the bracket.
             # D209: the trial's held observeds, from its first step on.
+            # D223: whether the check's single substep ends past the switch,
+            # after the leading nodes at its end.
+            y1_crossed = false
             y1, y2, nm, nlead2, rmid = with_trial_holds(node.hold, preset) do
                 y1 = nothing
                 if event === nothing || probe
                     scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
                     y1 = _rest(run, scratch, node, child, history, y, a, b)
+                    if probe && loc !== nothing
+                        yb1, _ = _lead(run, scratch, node, child, y1, b)
+                        rb1 = locate_eval(loc, yb1, _params(run, ctx.mode), b)
+                        y1_crossed = any(locate_changed(loc, masks, regime, rb1))
+                    end
                     restore_trial!()
                 end
                 # y₂, two substeps over [a, m] and [m, b], on the tape.
@@ -662,6 +670,18 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             # differ even when the states agree to tolerance.
             E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
                 all(j -> isfinite(y2[j]), tol.dofs) && all(j -> isfinite(y2[j]), tol.skipped) ? 0.0 : NaN
+            # D223: a check whose single substep ends past the switch
+            # compares two regimes, and its E is the jump of the maps and
+            # solves there, not the error of the smooth piece: it decides
+            # nothing, and the event trial is taken on the error test of the
+            # trial that crossed (D215). Rejecting it would shorten the next
+            # trials toward the switch, locate it again, and check again,
+            # without end.
+            if probe && y1_crossed && isfinite(E) && E > 1
+                discard_trial!()
+                event = (stop = event.stop, crossed_size = event.crossed_size, probe = nothing)
+                continue
+            end
             if isfinite(E) && E <= 1
                 if probe
                     discard_trial!()

@@ -3806,9 +3806,18 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
+                // D223: whether the check's single substep ends past the
+                // switch, after the leading nodes at its end.
+                let mut y1_crossed = false;
                 let y1 = if event.is_none() || probe {
                     let mut y1 = y.clone();
                     self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    if let (true, Some(l), Some(ra)) = (probe, loc, &regime) {
+                        let mut yb = y1.clone();
+                        self.lead(&gr.child, after, &mut yb, b)?;
+                        let rb = l.eval(&yb, &self.p, b)?;
+                        y1_crossed = l.changed(&masks, ra, &rb).iter().any(|&c| c);
+                    }
                     restore(self, mark);
                     Some(y1)
                 } else {
@@ -3862,6 +3871,20 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
                 };
+                // D223: a check whose single substep ends past the switch
+                // compares two regimes, and its E is the jump of the maps
+                // and solves there, not the error of the smooth piece: it
+                // decides nothing, and the event trial is taken on the
+                // error test of the trial that crossed (D215). Rejecting
+                // it would shorten the next trials toward the switch,
+                // locate it again, and check again, without end.
+                if probe && y1_crossed && e.is_finite() && e > 1.0 {
+                    if let Some(ev) = &mut event {
+                        ev.probe_end = None;
+                    }
+                    restore(self, mark);
+                    continue;
+                }
                 if e <= 1.0 {
                     if let Some(e) = &mut event {
                         if e.probe_end.take().is_some() {
