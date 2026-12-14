@@ -2,7 +2,7 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "parameter_stencil_block",
-  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D224, an operator that is column by what an operator reference reads in a parameter and pointwise by its states."
+  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D224, an operator that is column by what an operator reference reads in a parameter and pointwise by its states. Mz is an observed of the constant Mz0: a constant read at other cells is no argument variable (D229)."
  },
  "index_sets": {
   "lon": {
@@ -159,7 +159,24 @@
      ],
      "default": 3.0
     },
-    "Mz": {
+    "E": {
+     "type": "parameter",
+     "shape": [
+      "lon",
+      "lat",
+      "src"
+     ],
+     "default": 0.125
+    },
+    "Fx": {
+     "type": "unknown",
+     "shape": [
+      "lon",
+      "lat",
+      "lev"
+     ]
+    },
+    "Mz0": {
      "type": "parameter",
      "shape": [
       "lon",
@@ -284,22 +301,14 @@
       ]
      ]
     },
-    "E": {
-     "type": "parameter",
-     "shape": [
-      "lon",
-      "lat",
-      "src"
-     ],
-     "default": 0.125
-    },
-    "Fx": {
+    "Mz": {
      "type": "unknown",
      "shape": [
       "lon",
       "lat",
-      "lev"
-     ]
+      "lev_nodes"
+     ],
+     "description": "Mz0 as an observed: argument variables are observeds and data-fed parameters (D229)"
     }
    },
    "equations": [
@@ -640,6 +649,41 @@
         }
        }
       ]
+     }
+    },
+    {
+     "lhs": "Mz",
+     "rhs": {
+      "op": "faq",
+      "args": [],
+      "output_idx": [
+       "i",
+       "j",
+       "k"
+      ],
+      "ranges": {
+       "i": [
+        1,
+        5
+       ],
+       "j": [
+        1,
+        3
+       ],
+       "k": [
+        1,
+        5
+       ]
+      },
+      "expr": {
+       "op": "index",
+       "args": [
+        "Mz0",
+        "i",
+        "j",
+        "k"
+       ]
+      }
      }
     }
    ]

@@ -1185,14 +1185,15 @@ impl Document {
             }
             return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
-        if self.remap.is_none() {
+        if self.remap.is_none() && self.shifts.is_empty() {
             if let Some((sc, cells)) = scoped() {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &[], g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
-        // its output in the plan document's layout.
+        // its output in the plan document's layout; a shifted product
+        // (D230) keeps its own layout.
         let vals: Vec<Vec<f64>> = self
             .shifts
             .iter()
@@ -1208,7 +1209,12 @@ impl Document {
             .zip(&vals)
             .map(|(&(off, _, _), v)| (off, &v[..]))
             .collect();
-        let (blocks, n) = self.remap.as_ref().expect("checked");
+        let Some((blocks, n)) = self.remap.as_ref() else {
+            if let Some((sc, cells)) = scoped() {
+                return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
+            }
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
+        };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
             for &(own, at, len) in blocks {
@@ -1220,6 +1226,23 @@ impl Document {
             return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
         }
         eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
+    }
+
+    /// Reads the shifts of `p` past the plan's parameters into this shifted
+    /// product's shift states (spec/methods.md §16.2): `shifts` as
+    /// [`Self::shifted_of`]'s. A product keeps its own layout.
+    fn set_shifts(&mut self, shifts: &[(String, usize, usize)]) -> Result<(), String> {
+        let own = self.prog.program().state_layout();
+        self.shifts = shifts
+            .iter()
+            .map(|(name, at, len)| {
+                own.iter()
+                    .find(|b| &b.name == name)
+                    .map(|b| (b.flat_offset, *at, *len))
+                    .ok_or_else(|| format!("its shifted product has no {name}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
     }
 
     /// This document as the shifted version of the plan document `plan`
@@ -1270,6 +1293,33 @@ pub(crate) struct Switching {
     rhs: Option<Document>,
     jac: Option<Document>,
     time: Option<Document>,
+    /// The products of spec/plan.md §6.6 the adjoint calls, in their
+    /// shifted forms, by kind, built on first use (D230).
+    products: BTreeMap<String, ShiftedProduct>,
+}
+
+/// A product the adjoint calls in a step's mode (spec/methods.md §16.7,
+/// D230), built on first use: only a gradient needs it.
+pub(crate) struct ShiftedProduct {
+    built: std::sync::OnceLock<Result<Option<ShiftedKind>, String>>,
+    #[allow(clippy::type_complexity)]
+    build: Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync>,
+}
+
+/// A shifted product document; `None` from the build when the document
+/// compares nothing a site holds, so that it holds every mode as it is.
+enum ShiftedKind {
+    Vjp(PlannedProduct),
+    Hvp(PlannedHvp),
+}
+
+impl ShiftedProduct {
+    fn get(&self) -> Result<Option<&ShiftedKind>, String> {
+        match self.built.get_or_init(|| (self.build)()) {
+            Ok(k) => Ok(k.as_ref()),
+            Err(e) => Err(e.clone()),
+        }
+    }
 }
 
 struct SwitchingSite {
@@ -1465,9 +1515,18 @@ impl PlannedOperator {
         t: f64,
         pairs: Vec<(Vec<f64>, Vec<f64>)>,
     ) {
-        let Some(h) = self.hvp.get(kind) else {
+        let Some(mut h) = self.hvp.get(kind) else {
             unimplemented!("{}: {kind} without its product document", self.name)
         };
+        match self.shifted_product(kind, p) {
+            Ok(Some(ShiftedKind::Hvp(s))) => h = s,
+            Ok(_) => {}
+            Err(e) => {
+                self.record(kind, e);
+                out.iter_mut().for_each(|o| *o = f64::NAN);
+                return;
+            }
+        }
         let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
         if let Err(e) = h.add(out, &x, p, t, &pairs) {
             self.record(kind, e);
@@ -1581,6 +1640,21 @@ impl PlannedOperator {
     fn shifted(&self, p: &[f64]) -> Option<&Switching> {
         self.switching.as_ref().filter(|s| p.len() > s.n_params)
     }
+    /// Product `kind` in its shifted form when `p` carries shifts and the
+    /// product's document compares a site; `Ok(None)` for the plan's own.
+    fn shifted_product(&self, kind: &str, p: &[f64]) -> Result<Option<&ShiftedKind>, String> {
+        let Some(s) = self.shifted(p) else {
+            return Ok(None);
+        };
+        match s.products.get(kind) {
+            Some(sp) => sp.get(),
+            None => Err(format!(
+                "no shifted {kind} product, which its switching surfaces need \
+                 (spec/methods.md §16.7)"
+            )),
+        }
+    }
+
     /// The right-hand-side document a call with `p` evaluates.
     fn rhs_doc(&self, p: &[f64]) -> &Document {
         self.shifted(p)
@@ -2239,9 +2313,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.second_order("ft_vjp_p", out, u, p, t, pairs);
     }
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
-        let Some(pr) = &self.vjp else {
+        let Some(mut pr) = self.vjp.as_ref() else {
             unimplemented!("{}: vjp_p without a parameter product", self.name)
         };
+        match self.shifted_product("vjp", p) {
+            Ok(Some(ShiftedKind::Vjp(s))) => pr = s,
+            Ok(_) => {}
+            Err(e) => {
+                self.record("parameter product", e);
+                out.iter_mut().for_each(|o| *o = f64::NAN);
+                return;
+            }
+        }
         let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
         let wf: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
         if let Err(e) = crate::algebraic::ProductEval::add(pr, out, &x, p, t, &wf, &[]) {
@@ -3251,6 +3334,20 @@ fn load_plan_from<T: Scalar>(
     for b in built {
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
+        // The operator's sites and their shift states, for its shifted
+        // products (§16.7, D230).
+        let product_shifts: Option<(Vec<(usize, crate::switching::Site)>, Vec<(String, usize, usize)>)> =
+            switch_progs.get(name).map(|sp| {
+                (
+                    sp.ks.iter().map(|&(k, _, _)| (k, sites[k].0.clone())).collect(),
+                    sp.ks
+                        .iter()
+                        .map(|&(k, slot, n)| {
+                            (crate::switching::shift_name(k), m.params.len() + slot, n)
+                        })
+                        .collect(),
+                )
+            });
         let switching = match switch_progs.remove(name) {
             None => None,
             Some(sp) => {
@@ -3302,6 +3399,7 @@ fn load_plan_from<T: Scalar>(
                         _ => None,
                     },
                     time,
+                    products: BTreeMap::new(),
                 })
             }
         };
@@ -3543,6 +3641,36 @@ fn load_plan_from<T: Scalar>(
                     path,
                 )?;
                 op.hvp.insert(kind.to_string(), h);
+            }
+        }
+        if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
+            for kind in ["vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+                let Some(path) = docs.get(&(name.clone(), kind.to_string())) else {
+                    continue;
+                };
+                let build = shifted_product_builder(
+                    &files,
+                    tspan,
+                    ShiftedProductSpec {
+                        name: name.clone(),
+                        kind: kind.to_string(),
+                        io: entry[kind].clone(),
+                        dofs: m.dofs.clone(),
+                        params: m.params.clone(),
+                        forcing: forcing.clone(),
+                        timeline: timeline.clone(),
+                        path: path.clone(),
+                        sites: mine.clone(),
+                        shifts: shifts.clone(),
+                    },
+                );
+                sw.products.insert(
+                    kind.to_string(),
+                    ShiftedProduct {
+                        built: std::sync::OnceLock::new(),
+                        build,
+                    },
+                );
             }
         }
         operators.push(Arc::new(op));
@@ -4594,6 +4722,88 @@ pub(crate) struct PlannedHvp {
     out: Vec<(usize, usize)>,
 }
 
+/// What a shifted product is built from (spec/methods.md §16.7, D230).
+struct ShiftedProductSpec {
+    name: String,
+    kind: String,
+    io: Value,
+    dofs: Dofs,
+    params: Vec<String>,
+    forcing: BTreeMap<String, PlanForcing>,
+    timeline: Arc<ForcingTimeline>,
+    path: String,
+    sites: Vec<(usize, crate::switching::Site)>,
+    shifts: Vec<(String, usize, usize)>,
+}
+
+/// The build of operator `spec.name`'s product `spec.kind` in its shifted
+/// form, for [`ShiftedProduct`]: its document read on first use.
+#[allow(clippy::type_complexity)]
+fn shifted_product_builder(
+    files: &PlanDocs<'_>,
+    tspan: (f64, f64),
+    spec: ShiftedProductSpec,
+) -> Box<dyn Fn() -> Result<Option<ShiftedKind>, String> + Send + Sync> {
+    // The plan's files are borrowed for loading only: a directory's path is
+    // kept, a plan held in memory keeps the document's bytes.
+    let source: Result<(Option<std::path::PathBuf>, Option<Vec<u8>>), String> = match files.src {
+        PlanFiles::Dir(d, _) => Ok((Some(d.join(&spec.path)), None)),
+        PlanFiles::Memory(m, _) => m
+            .get(&spec.path)
+            .cloned()
+            .map(|b| (None, Some(b)))
+            .ok_or_else(|| format!("the plan has no file {}", spec.path)),
+    };
+    let (arrays, base, compiler) = (
+        files.src.array_inputs(),
+        files.src.base_path(&spec.path),
+        files.compiler,
+    );
+    Box::new(move || {
+        let s = &spec;
+        let text = match &source {
+            Ok((Some(file), _)) => {
+                std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?
+            }
+            Ok((None, Some(b))) => b.clone(),
+            Ok(_) => unreachable!(),
+            Err(e) => return Err(e.clone()),
+        };
+        let doc: Value =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", s.path))?;
+        // A comparison that is no cell of a site is evaluated as written, as
+        // the right-hand side evaluates it (§16.1).
+        let Some(x) = crate::switching::with_shifts(&doc, &s.sites)? else {
+            return Ok(None);
+        };
+        let (_, prog) = build_input(ProblemInput::Json(&x), tspan, arrays, base.clone(), compiler)
+            .map_err(|e| format!("operator {}: {}: {e}", s.name, s.path))?;
+        let err = |e: Error| e.to_string();
+        let mut k = if s.kind == "vjp" {
+            ShiftedKind::Vjp(
+                PlannedProduct::from_program(
+                    prog, &s.name, &s.io, &s.dofs, None, &s.params, &s.forcing, &s.timeline,
+                    &s.path,
+                )
+                .map_err(err)?,
+            )
+        } else {
+            ShiftedKind::Hvp(
+                PlannedHvp::from_program(
+                    prog, &s.name, &s.io, &s.dofs, &s.params, &s.forcing, &s.timeline, &s.path,
+                )
+                .map_err(err)?,
+            )
+        };
+        let doc = match &mut k {
+            ShiftedKind::Vjp(p) => &mut p.doc,
+            ShiftedKind::Hvp(h) => &mut h.doc,
+        };
+        doc.set_shifts(&s.shifts)?;
+        Ok(Some(k))
+    })
+}
+
 impl PlannedHvp {
     #[allow(clippy::too_many_arguments)]
     fn load(
@@ -4610,6 +4820,22 @@ impl PlannedHvp {
         let (_, prog) = files
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
+        Self::from_program(prog, name, io, dofs, params, forcing, timeline, path)
+    }
+
+    /// The product of the program `prog` built from `path`'s document (or
+    /// its shifted form, §16.2).
+    #[allow(clippy::too_many_arguments)]
+    fn from_program(
+        prog: RhsProgram,
+        name: &str,
+        io: &Value,
+        dofs: &Dofs,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+        path: &str,
+    ) -> Result<PlannedHvp, Error> {
         let lv = program_dofs(&prog, |_| false);
         let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
@@ -4779,6 +5005,23 @@ impl PlannedProduct {
         let (_, prog) = files
             .build_program(path, tspan)
             .map_err(|e| refuse(name, path, e))?;
+        Self::from_program(prog, name, io, dofs, frozen, params, forcing, timeline, path)
+    }
+
+    /// The product of the program `prog` built from `path`'s document (or
+    /// its shifted form, §16.2).
+    #[allow(clippy::too_many_arguments)]
+    fn from_program(
+        prog: RhsProgram,
+        name: &str,
+        io: &Value,
+        dofs: &Dofs,
+        frozen: Option<&Dofs>,
+        params: &[String],
+        forcing: &BTreeMap<String, PlanForcing>,
+        timeline: &Arc<ForcingTimeline>,
+        path: &str,
+    ) -> Result<PlannedProduct, Error> {
         let lv = program_dofs(&prog, |_| false);
         let mut doc = Document::new(prog, &lv, params, forcing, timeline.clone())
             .map_err(|e| refuse(name, path, e))?;
@@ -5413,6 +5656,7 @@ mod tests {
             rhs: Some(shifted),
             jac: None,
             time: None,
+            products: BTreeMap::new(),
         };
         assert!(sw.sites[0].block > sw.sites[1].block);
         let shifted = sw.rhs.as_ref().unwrap();

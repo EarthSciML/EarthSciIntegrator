@@ -441,22 +441,6 @@ function occurrences(doc; offsets::Bool = false)
 end
 
 """
-The first comparison of `doc` that the walk of §16.1 reaches, whose operands
-vary, and that is a cell of none of `sites`, or `nothing`. A shifted document
-holds a step's mode only when there is none (D230).
-"""
-function uncovered_comparison(doc, sites::Vector{Pair{Int, Site}})
-    x = SiteIndex()
-    for (_, s) in sites
-        add_site!(x, s)
-    end
-    for (_, s) in occurrences(doc; offsets = true)
-        find_site(x, s, j -> first(sites[j])) === nothing && return s
-    end
-    return nothing
-end
-
-"""
 The sites of a right-hand-side document, each once, in order of first
 appearance: a comparison that is a cell of a site found before it
 ([`find_site`](@ref)) is that site; `b < a` is the site of `a < b`.

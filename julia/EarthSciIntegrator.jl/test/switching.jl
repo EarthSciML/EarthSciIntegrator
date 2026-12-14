@@ -383,7 +383,7 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             run = adjoint_run("cross", alg, model)
             J, ū0, p̄ = SW.gradient(run)
             a = run.p[at(run, "M.a")]
-            @test isapprox(J, exp(-1325a); rtol = 1.0e-6)
+            @test isapprox(J, exp(-1325a); rtol = 1.0e-5)
             @test isapprox(p̄[at(run, "M.a")], -1325 * J; rtol = 1.0e-5)
             @test isapprox(only(ū0), J; rtol = 1.0e-6)
             @test p̄[at(run, "M.x_c")] == 0

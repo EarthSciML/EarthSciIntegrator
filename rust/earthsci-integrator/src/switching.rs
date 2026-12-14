@@ -1007,6 +1007,21 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         self.scale.set(s);
     }
 
+    /// The parameters of a step taken in the current mode (§16.2): `p` with
+    /// the shifts that hold each surface on its side, which the adjoint's
+    /// products read (§16.7, D230). A sliding mode combines both sides, and
+    /// its adjoint is not implemented.
+    pub fn held_parameters(&self, p: &[f64]) -> Result<Vec<f64>, String> {
+        let mode = self.mode.borrow();
+        if !mode.sliding.is_empty() {
+            return Err(
+                "the adjoint of a step sliding on a switching surface (spec/methods.md §16.7)"
+                    .into(),
+            );
+        }
+        Ok(self.ext(p, &mode))
+    }
+
     /// `p` with the shifts of the sides of `mode` (sliding surfaces are
     /// held too: a sliding field is made of held ones).
     fn ext(&self, p: &[f64], mode: &Mode) -> Vec<f64> {

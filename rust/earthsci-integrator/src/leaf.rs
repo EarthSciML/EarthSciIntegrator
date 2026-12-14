@@ -1293,6 +1293,7 @@ impl<T: Scalar> LeafSpec<T> {
         u: &mut [T],
         s: Accepted,
         sample: &mut Option<&mut StopSample<'_, T>>,
+        sw: Option<&crate::switching::Switched<'_, '_, T>>,
     ) -> Result<(), Error> {
         let (w, fsal) = lw;
         let Accepted {
@@ -1304,10 +1305,20 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
+            let p = self.params(call.p, pbuf, h, call);
+            // A leaf with switching surfaces: the step's parameters with the
+            // shifts of the mode it was taken in, which the adjoint's
+            // products hold (spec/methods.md §16.7, D230).
+            let p = match sw {
+                Some(sw) => sw
+                    .held_parameters(p)
+                    .map_err(|e| Error::Unimplemented(format!("leaf {}: {e}", self.id)))?,
+                None => p.to_vec(),
+            };
             out.stage_data.push(StepData {
                 t,
                 h,
-                p: self.params(call.p, pbuf, h, call).to_vec(),
+                p,
                 y: if skipped { Vec::new() } else { w.y().to_vec() },
                 k: if skipped { Vec::new() } else { w.k().to_vec() },
                 clip: clip.clone(),
@@ -1701,12 +1712,6 @@ impl<T: Scalar> LeafSpec<T> {
         } else {
             None
         };
-        if sw.is_some() && call.record_stages {
-            return Err(Error::Unimplemented(format!(
-                "leaf {}: the adjoint of a leaf with switching surfaces (spec/methods.md §16.7)",
-                self.id
-            )));
-        }
         let sw = sw.as_ref();
         let mut out = LeafOutcome {
             steps: Vec::new(),
@@ -2015,6 +2020,7 @@ impl<T: Scalar> LeafSpec<T> {
                     u,
                     step,
                     &mut sample,
+                    sw,
                 )?;
                 held.borrow_mut().commit();
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
@@ -2178,6 +2184,7 @@ impl<T: Scalar> LeafSpec<T> {
                     u,
                     step,
                     &mut sample,
+                    sw,
                 )?;
                 after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
                 t = tnew;
@@ -2326,6 +2333,7 @@ impl<T: Scalar> LeafSpec<T> {
                 u,
                 step,
                 &mut sample,
+                sw,
             )?;
             held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;

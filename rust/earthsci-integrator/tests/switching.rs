@@ -4,7 +4,7 @@
 //! sliding mode, its control that crosses once, and a trajectory that
 //! leaves the surface it slides on.
 
-use earthsci_integrator::conformance::{check_replay, Outcome};
+use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -497,4 +497,100 @@ fn zero_start_resolves_outgoing_modes_before_checking_sliding() {
         check_replay(&spec, &fwd, &u0, &p),
         Outcome::Pass(_)
     ));
+}
+
+/// The gradient of the case's run config with its method replaced by `alg`
+/// and the adjoint `J = mean(x(200))` with respect to `u0` and `M`'s
+/// parameters, the model replaced by `model` when given: `(J, ∂J/∂u0,
+/// ∂J/∂p by name)`, after the frozen-tape central differences (when `fd`)
+/// and the replay check pass.
+#[allow(clippy::type_complexity)]
+fn switching_gradient(
+    case: &str,
+    alg: &str,
+    model: Option<Value>,
+    fd: bool,
+) -> Result<(f64, Vec<f64>, std::collections::BTreeMap<String, f64>), String> {
+    let tag = if model.is_some() { "_time_adjoint" } else { "_adjoint" };
+    let out = plan_case(case, alg, tag, |rc| {
+        rc["adjoint"] = json!({"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]});
+        if alg == "Rodas4" {
+            rc["schedule"]["linsolve"] = "dense_lu".into();
+        }
+        if let Some(m) = &model {
+            rc["model_json"] = m.clone();
+        }
+    });
+    let lp = load_plan::<f64>(&out).map_err(|e| e.to_string())?;
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let rcrun = earthsci_integrator::config::RunConfig::from_value(&json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"],
+        "adjoint": {"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]},
+    }))
+    .map_err(|e| e.to_string())?;
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
+        .map_err(|e| e.to_string())?;
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
+    let g = spec.gradient(&run, &p).map_err(|e| e.to_string())?;
+    if std::env::var("SWDBG").is_ok() {
+        eprintln!("{case}/{alg}: J {} u0 {:?} p {:?} {:?}", g.functional, g.u0, spec.problem.param_names, g.p);
+        for r in &run.tape.records {
+            eprintln!("{r:?}");
+        }
+    }
+    if fd && std::env::var("SWDBG").is_err() {
+        let o = check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]);
+        assert!(matches!(o, Outcome::Pass(_)), "{case}/{alg} fd: {o:?}");
+    }
+    let o = check_replay(&spec, &run, &u0, &p);
+    assert!(matches!(o, Outcome::Pass(_)), "{case}/{alg} replay: {o:?}");
+    let names = spec.problem.param_names.clone();
+    Ok((g.functional, g.u0, names.into_iter().zip(g.p).collect()))
+}
+
+/// The adjoint of a switching leaf holds each step's mode
+/// (spec/methods.md §16.7, D230), as julia/EarthSciIntegrator.jl/test/
+/// switching.jl tests it.
+#[test]
+fn adjoint_holds_each_steps_mode() {
+    // A switch on time alone, x' = -a x before t = 75 and -10 a x after:
+    // the crossing depends on neither the state nor the parameters, so the
+    // frozen-tape gradient is the gradient, J = x(200) = exp(-1325 a).
+    let mut model: Value = serde_json::from_str(
+        &std::fs::read_to_string(conformance().join("toys/switch_cross.esm")).unwrap(),
+    )
+    .unwrap();
+    let m = &mut model["models"]["M"];
+    m["variables"]["x"]["default"] = 1.0.into();
+    m["variables"]["a"]["default"] = 0.001.into();
+    m["equations"][0]["rhs"] = json!({"op": "ifelse", "args": [
+        {"op": "<", "args": ["t", 75]},
+        {"op": "*", "args": [-1, "a", "x"]},
+        {"op": "*", "args": [-10, "a", "x"]}
+    ]});
+    for alg in ["TRBDF2", "Rodas4"] {
+        let (j, u0, p) = switching_gradient("cross", alg, Some(model.clone()), true)
+            .unwrap_or_else(|e| panic!("time/{alg}: {e}"));
+        let want = (-1325.0f64 * 0.001).exp();
+        assert!(((j - want) / want).abs() < 1e-5, "time/{alg}: J {j} vs {want}");
+        assert!(((p["M.a"] + 1325.0 * j) / (1325.0 * j)).abs() < 1e-5, "time/{alg}: {p:?}");
+        assert!(((u0[0] - j) / j).abs() < 1e-6, "time/{alg}: {u0:?}");
+        assert_eq!(p["M.x_c"], 0.0);
+    }
+    // A crossing of the state, x' = a below x_c and 10 a above, from 0:
+    // the located step is held, so ∂J/∂a = 1100 (t* = 100 held), ∂J/∂x_c
+    // = 0 and ∂J/∂x0 = 1.
+    for alg in ["TRBDF2", "Rodas4"] {
+        let (_, u0, p) =
+            switching_gradient("cross", alg, None, false).unwrap_or_else(|e| panic!("cross/{alg}: {e}"));
+        assert!(((p["M.a"] - 1100.0) / 1100.0).abs() < 1e-6, "cross/{alg}: {p:?}");
+        assert_eq!(p["M.x_c"], 0.0);
+        assert_eq!(u0[0], 1.0);
+    }
+    // A step sliding on the surface combines both sides: refused.
+    let e = switching_gradient("slide", "TRBDF2", None, false).expect_err("sliding adjoint");
+    assert!(e.contains("sliding"), "{e}");
 }

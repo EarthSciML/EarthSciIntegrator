@@ -788,9 +788,8 @@ end
 A shifted product (spec/methods.md §16.2, D230), built on first use: the
 adjoint holds each step's mode (§16.7), so its products are evaluated in the
 shifted forms of their documents, as the right-hand side, Jacobian and time
-derivative are. `build()` returns the product, or a message saying why it
-cannot hold the mode (a comparison of the document that is no cell of the
-operator's sites).
+derivative are. `build()` returns `(product, forcing set)`, or `:plain` for
+a document that compares no cell of the operator's sites.
 """
 mutable struct LazyProduct
     const build::Any
@@ -811,7 +810,6 @@ function shifted_product(op, kind::String, p)
         lp.value === nothing && (lp.value = lp.build())
         lp.value
     end
-    v isa AbstractString && throw(UnsupportedError("operator $(op.name): $v"))
     # A product document with no comparison of the sites holds every mode as it is.
     v === :plain && return nothing
     return v
@@ -1802,11 +1800,9 @@ function plan_problem(
         # The products the adjoint calls (spec/plan.md §6.6) in their shifted
         # forms, built on first use (D230): only a gradient needs them.
         function shifted_product_build(kind)
-            json = read_docjson(n, kind)
-            bad = uncovered_comparison(json, mine)
-            bad === nothing || return "derived/$n.$kind.esm compares $(JSON.json(bad.a)) with $(JSON.json(bad.b)), " *
-                "which is no cell of the operator's switching sites, so its product cannot hold a step's mode (spec/methods.md §16.7)"
-            x = with_shifts(json, mine)
+            # A comparison that is no cell of a site is evaluated as written,
+            # as the right-hand side evaluates it (§16.1).
+            x = with_shifts(read_docjson(n, kind), mine)
             x === nothing && return :plain
             raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
                 build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; json = JSON.json(x), arrays)
