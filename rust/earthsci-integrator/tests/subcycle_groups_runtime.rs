@@ -423,6 +423,20 @@ fn try_run_threads(
     Result<ForwardRun<f64>, earthsci_integrator::Error>,
     RunSpec<f64>,
 ) {
+    try_run_lanes(rc, dir, threads, None)
+}
+
+/// [`try_run_threads`] with `lanes` groups per batch (D231), the default
+/// when `None`.
+fn try_run_lanes(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
     let _ = std::fs::remove_dir_all(dir);
     plan(rc, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(dir))
@@ -431,6 +445,9 @@ fn try_run_threads(
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{}: run spec: {e}", dir.display()));
     spec.set_threads(threads);
+    if let Some(n) = lanes {
+        spec.set_lanes(n);
+    }
     let out = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     (out, spec)
 }
@@ -531,4 +548,248 @@ fn groups_on_threads_fail_as_on_one_thread() {
         );
         assert_eq!(many.err(), Some(err.clone()), "{threads} threads");
     }
+}
+
+/// Whether two runs agree bit for bit: every output state, every tape
+/// record (its invocation path included) and the evaluation count.
+fn assert_bitwise(a: &ForwardRun<f64>, b: &ForwardRun<f64>, what: &str) {
+    assert_eq!(a.outputs.len(), b.outputs.len(), "{what}");
+    for ((ta, ua), (tb, ub)) in a.outputs.iter().zip(&b.outputs) {
+        assert_eq!(ta.to_bits(), tb.to_bits(), "{what}");
+        assert!(
+            ua.iter().zip(ub).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{what}: the state at t = {ta} differs"
+        );
+    }
+    assert_eq!(a.tape.records.len(), b.tape.records.len(), "{what}");
+    for (x, y) in a.tape.records.iter().zip(&b.tape.records) {
+        assert!(x.bitwise_eq(y), "{what}:\n{x:?}\n{y:?}");
+    }
+    assert_eq!(a.rhs_calls, b.rhs_calls, "{what}");
+    assert_eq!(a.checkpoint_count(), b.checkpoint_count(), "{what}");
+    for k in 0..a.checkpoint_count() {
+        let a_leaves = rmp_serde::to_vec(&a.checkpoint(k).unwrap().leaves).unwrap();
+        let b_leaves = rmp_serde::to_vec(&b.checkpoint(k).unwrap().leaves).unwrap();
+        assert_eq!(
+            a_leaves, b_leaves,
+            "{what}: checkpoint {k} persistent leaves"
+        );
+    }
+}
+
+/// D231: a grouped subcycle's groups run as lanes of a batch, their
+/// evaluations at their cells served together in lane-program calls, give
+/// the run of every group alone, bit for bit, at every batch size and
+/// thread count (spec/partitioning.md §3.1), and groups do share calls.
+#[test]
+fn groups_as_lanes_match_groups_alone() {
+    for case in ["limits", "faq", "tolerance", "tolerance_whole"] {
+        let (rc, mut model) = fixture_inputs(case);
+        // Twenty cells, so that calls of 8 lanes and of one lane are both
+        // made, and a batch of 3 or 8 has a remainder.
+        let n = 20;
+        model["index_sets"]["cell"]["size"] = n.into();
+        let vars = &mut model["models"]["Box"]["variables"];
+        vars["c"]["default"] = json!((0..n).map(|i| 0.25 + 0.1 * i as f64).collect::<Vec<_>>());
+        vars["s"]["default"] = json!((0..n).map(|i| 1.0 + 2.0 * i as f64).collect::<Vec<_>>());
+        let path = write_inputs(&format!("lanes_{case}"), rc, model);
+        let (alone, _) = try_run_lanes(&path, &scratch(&["lanes", case, "alone"]), 1, Some(1));
+        let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        for threads in [1, 16] {
+            for lanes in [1, 3, 8, 64] {
+                let (r, _) = try_run_lanes(
+                    &path,
+                    &scratch(&["lanes", case, &format!("{lanes}x{threads}")]),
+                    threads,
+                    Some(lanes),
+                );
+                let r = r.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
+                assert_bitwise(
+                    &alone,
+                    &r,
+                    &format!("{case}, {lanes} lanes, {threads} threads"),
+                );
+            }
+        }
+    }
+    let (calls, lanes) = (
+        earthsci_integrator::lanes::GROUP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        earthsci_integrator::lanes::GROUP_LANES_SERVED.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    assert!(
+        lanes > calls,
+        "no lane-program call served more than one group ({calls} calls, {lanes} lanes)"
+    );
+}
+
+/// D231, spec/partitioning.md §3.1 rule 5: a group whose integration
+/// fails ends its lane alone; the run in batches returns the error of the
+/// run of every group alone (the first failed group's, in group order).
+#[test]
+fn a_failing_group_in_a_batch_fails_as_alone() {
+    let (rc, mut model) = fixture_inputs("limits");
+    model["index_sets"]["cell"]["size"] = 4.into();
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["c"]["default"] = json!([0.25, 2.0, 0.25, 2.0]);
+    vars["s"]["default"] = json!([1.0, -40.0, 1.0, 40.0]);
+    let path = write_inputs("lanes_fail", rc, model);
+    let (alone, _) = try_run_lanes(&path, &scratch(&["lanes_fail", "alone"]), 1, Some(1));
+    let err = alone.expect_err("the second group fails");
+    assert!(err.to_string().contains("DtLessThanMin"), "{err}");
+    for threads in [1, 3] {
+        for lanes in [2, 3, 8] {
+            let (r, _) = try_run_lanes(
+                &path,
+                &scratch(&["lanes_fail", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+            );
+            assert_eq!(
+                r.err(),
+                Some(err.clone()),
+                "{lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failing_leaf_has_the_same_invocation_path_in_pooled_groups() {
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "group_domain_failure"},
+        "index_sets": {"cell": {"kind": "interval", "size": 2}},
+        "models": {"Box": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"], "default": [2.0, 0.5]}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                         "ranges": {"i": {"from": "cell"}}, "expr": -1.0}}
+            ]
+        }},
+        "solver": {"stiffness": "low", "time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"decay": {"select": {"components": "Box"}}},
+        "step": {"dt": 1},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": {"sequence": [{
+                "id": "fixed",
+                "leaf": "decay",
+                "alg": "ForwardEuler",
+                "dt": "step",
+                "domain": {"nonnegative": "all"}
+            }]},
+            "group": ["cell"],
+            "limits": [{"max": 1}],
+            "resolution": "none"
+        }]}
+    });
+    let path = write_inputs("lane_leaf_error_path", rc, model);
+    let run = |name, lanes| {
+        try_run_lanes(
+            &path,
+            &scratch(&["lane_leaf_error_path", name]),
+            1,
+            Some(lanes),
+        )
+        .0
+        .expect_err("the second group's updated state violates the domain")
+    };
+    let standalone = run("alone", 1);
+    assert!(
+        standalone
+            .to_string()
+            .contains("DomainViolation at 0/fixed#1"),
+        "{standalone}"
+    );
+    assert_eq!(standalone, run("pooled", 2));
+}
+
+/// D231, spec/partitioning.md §3.1 rule 5, §3.3: groups at different times
+/// share a call, and when a batched call fails (here a test hook refuses
+/// every call over more than one lane that holds the third cell, as a lane
+/// program refuses some batches) its lanes are served again by groups at
+/// one time and then alone, with the results of every group alone, bit for
+/// bit.
+#[test]
+fn a_refused_batched_call_is_served_again_lane_by_lane() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r: Vec<f64> = (0..20).map(|i| 0.05 * 1.2f64.powi(i)).collect();
+    let idx = |v: &str, i: &str| json!({"op": "index", "args": [v, i]});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "mixed_time_groups"},
+        "index_sets": {"cell": {"kind": "interval", "size": r.len()}},
+        "models": {"Mix": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"], "default": 1.5},
+                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                    "ranges": {"i": {"from": "cell"}},
+                    "expr": {"op": "*", "args": [idx("r", "i"), "t",
+                        {"op": "-", "args": [0.25, idx("u", "i")]}]}}}
+            ]
+        }},
+        "solver": {"stiffness": "low", "time_span": {"start": 0, "end": 4}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"decay": {"select": {"components": "Mix"}}},
+        "step": {"dt": 2},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": {"sequence": [{
+                "leaf": "decay",
+                "alg": "ForwardEuler",
+                "dt": "step",
+                "control": {"dt_scope": "global"}
+            }]},
+            "group": ["cell"],
+            "limits": [{"name": "lim", "expr": {"op": "/", "args": [0.05, "Mix.r"]}}],
+            "resolution": "none"
+        }]}
+    });
+    let path = write_inputs("lanes_refused", rc, model);
+    let (alone, _) = try_run_lanes(&path, &scratch(&["lanes_refused", "alone"]), 1, Some(1));
+    let alone = alone.unwrap_or_else(|e| panic!("{e}"));
+    let before = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+    let runs: Vec<_> = [1, 16]
+        .into_iter()
+        .flat_map(|threads| [3, 8, 64].map(|lanes| (threads, lanes)))
+        .map(|(threads, lanes)| {
+            let (r, _) = try_run_lanes(
+                &path,
+                &scratch(&["lanes_refused", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+            );
+            (threads, lanes, r)
+        })
+        .collect();
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+    for (threads, lanes, r) in runs {
+        let r = r.unwrap_or_else(|e| panic!("{lanes} lanes, {threads} threads: {e}"));
+        assert_bitwise(&alone, &r, &format!("{lanes} lanes, {threads} threads"));
+    }
+    let after = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    assert!(
+        after > before,
+        "no batched call of groups failed: the case does not exercise the retry"
+    );
+    let mixed = earthsci_integrator::lanes::MIXED_TIME_LANES.load(Relaxed);
+    assert!(
+        mixed > 1,
+        "no call served groups at different times ({mixed})"
+    );
 }

@@ -93,6 +93,10 @@ The same holds for forcing: a lane's call takes the forcing set its own step sel
 
 `block_lu` and `sparse_block_lu` factor and solve every lane independently (spec/methods.md §4.2, spec/operator-interface.md §4). Under `cell` each lane factors its own $W = I/(h_\ell \gamma) - J_\ell$ with its own $h_\ell$. A singular $W$ in one lane rejects that lane's step only.
 
+### 3.5 Groups of a grouped subcycle as lanes (D231)
+
+A grouped subcycle's groups are independent units (spec/methods.md §18.4, D208), and a runtime may run them as lanes of a batch: each group integrates with its own substeps, controller and solves, and the evaluations it makes at its cell are served together with the other groups' in one lane-program call over the group's index sets, each lane at its own time and state (§3.3). Rules 1–5 of §3.1 hold as for a pool: a group's result is the result of the group run alone, bit for bit, whatever the batch size, which groups share a batch or a call, and the thread count, on every device. Batching is a run-time option of the runtime (Rust `RunSpec::set_lanes`, `run_plan --lanes`, off by default for now), never a run-config or plan key; an evaluation with no lane program over the group's sets is made alone.
+
 ## 4. Executors (D99)
 
 An executor runs one unit of work: under `cell`, the lane pool of one shard over the invocation; under `shard`, the integration of one shard; under `global`, the evaluation of one shard's or tile's part of one stage, Jacobian or factorization. It is **stateless** (architecture §7.3):
