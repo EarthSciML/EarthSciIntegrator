@@ -1141,11 +1141,11 @@ impl Document {
     /// Evaluates the program at the scope's cells with the states `extra`
     /// set (see [`Program::eval_cells_with_extra`]).
     #[allow(clippy::too_many_arguments)]
-    fn eval_scoped<T: Scalar, R>(
+    fn eval_scoped<R>(
         &self,
         sc: &ScopeCells,
         cells: &[i32],
-        u: &[T],
+        read: impl Fn(usize) -> f64,
         pv: impl Fn(usize) -> f64,
         t: f64,
         fs: &ForcingSet,
@@ -1162,7 +1162,7 @@ impl Document {
             let r = match lanes {
                 Some(lanes) => self.prog.eval_cells_by(
                     &mut s,
-                    |j| u[j].to_f64(),
+                    &read,
                     pv,
                     extra,
                     cells,
@@ -1175,25 +1175,13 @@ impl Document {
                 ),
                 // No lane program serves it: evaluated, alone, in the
                 // second pass only (the first pass's results are unused).
-                None if crate::lanes::round_collecting() => self.prog.eval_cells_by(
-                    &mut s,
-                    |j| u[j].to_f64(),
-                    pv,
-                    extra,
-                    cells,
-                    |_, _, _| Ok(()),
-                    g,
-                ),
-                None => self.prog.eval_cells_with_extra(
-                    &mut s,
-                    |j| u[j].to_f64(),
-                    pv,
-                    t,
-                    fs,
-                    extra,
-                    cells,
-                    g,
-                ),
+                None if crate::lanes::round_collecting() => {
+                    self.prog
+                        .eval_cells_by(&mut s, &read, pv, extra, cells, |_, _, _| Ok(()), g)
+                }
+                None => self
+                    .prog
+                    .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
             };
             sc.pool.lock().expect("cell pool").push(s);
             return r;
@@ -1209,23 +1197,16 @@ impl Document {
         let r = match batched {
             Some((b, lane, lanes)) => self.prog.eval_cells_by(
                 &mut s,
-                |j| u[j].to_f64(),
+                &read,
                 pv,
                 extra,
                 cells,
                 |uu, pp, du| lanes.eval_into(&b, lane, uu, pp, t, fs, cells, du),
                 g,
             ),
-            None => self.prog.eval_cells_with_extra(
-                &mut s,
-                |j| u[j].to_f64(),
-                pv,
-                t,
-                fs,
-                extra,
-                cells,
-                g,
-            ),
+            None => self
+                .prog
+                .eval_cells_with_extra(&mut s, &read, pv, t, fs, extra, cells, g),
         };
         sc.pool.lock().expect("cell pool").push(s);
         r
@@ -1285,6 +1266,43 @@ impl Document {
         eval_profile::time(&label, || self.eval_with_scope_inner(u, p, t, at_cells, g))
     }
 
+    /// [`Document::eval`] at the canonical state read through `read`, of
+    /// length `n`: inside a [`CellScope`] where the document is evaluated
+    /// at the scope's cells, only what the cell program reads there is
+    /// read, so a group's evaluation needs no whole-domain state
+    /// (spec/methods.md §18.5); elsewhere the state is formed first. The
+    /// result is [`Document::eval`]'s at that state, bit for bit.
+    pub(crate) fn eval_by<R>(
+        &self,
+        read: impl Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let scoped = (self.held.is_none() && self.remap.is_none())
+            .then(|| self.scope_cells())
+            .flatten();
+        let Some((sc, cells)) = scoped else {
+            let u: Vec<f64> = (0..n).map(read).collect();
+            return self.eval(&u, p, t, g);
+        };
+        let inner = || {
+            let pv = |i: usize| match self.p_index[i] {
+                ParamSource::P(k) => p[k],
+                ParamSource::Fixed(x) => x,
+            };
+            let fs = self
+                .array_inputs
+                .forcing_set(&self.prog, self.timeline.at(t), p)?;
+            self.eval_scoped(&sc, &cells, &read, pv, t, &fs, &[], g)
+        };
+        if !eval_profile::enabled() {
+            return inner();
+        }
+        eval_profile::time(&format!("{}@cells", self.label), inner)
+    }
+
     fn eval_with_scope_inner<T: Scalar, R>(
         &self,
         u: &[T],
@@ -1330,7 +1348,16 @@ impl Document {
                         None => fill()?,
                     };
                     if let Some((sc, cells)) = scoped() {
-                        return self.eval_scoped(&sc, &cells, u, pv, t, &set, &[], g);
+                        return self.eval_scoped(
+                            &sc,
+                            &cells,
+                            |j| u[j].to_f64(),
+                            pv,
+                            t,
+                            &set,
+                            &[],
+                            g,
+                        );
                     }
                     return eval_state(&self.prog, u, pv, t, &set, &[], g);
                 }
@@ -1341,13 +1368,13 @@ impl Document {
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
             if let Some((sc, cells)) = scoped() {
-                return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
+                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
             if let Some((sc, cells)) = scoped() {
-                return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
+                return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &[], g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &[], g);
         }
@@ -1377,7 +1404,7 @@ impl Document {
             g(&out)
         };
         if let Some((sc, cells)) = scoped() {
-            return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
+            return self.eval_scoped(&sc, &cells, |j| u[j].to_f64(), pv, t, &fs, &extra, remap);
         }
         eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
     }
@@ -4187,6 +4214,8 @@ struct PlannedFrozen {
     nf: usize,
     /// Each model DOF's DOF in the frozen layout.
     tolf: Vec<usize>,
+    /// Each frozen-layout DOF's model DOF, `usize::MAX` for a frozen state.
+    fromf: Vec<usize>,
     /// Per frozen observed: its frozen state's DOFs in the frozen layout,
     /// and its slots in the frozen residual document's output.
     fdofs: Vec<Vec<usize>>,
@@ -4340,6 +4369,13 @@ impl PlannedFrozen {
             resid,
             jac,
             nf: lf.n,
+            fromf: {
+                let mut fromf = vec![usize::MAX; lf.n];
+                for (i, &j) in tolf.iter().enumerate() {
+                    fromf[j] = i;
+                }
+                fromf
+            },
             tolf,
             fdofs,
             fslots,
@@ -4792,6 +4828,49 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out
+    }
+
+    fn values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let read = |j: usize| match self.fromf[j] {
+            usize::MAX => 0.0,
+            i => x(i),
+        };
+        self.resid.eval_by(read, self.nf, p, t, |du| {
+            self.fslots
+                .iter()
+                .map(|s| s.iter().map(|&k| du[k]).collect())
+                .collect()
+        })
+    }
+
+    fn limit_value(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(usize, Option<f64>), String> {
+        // The frozen layout's state as `values` forms it, read where the
+        // evaluation reads it.
+        let read = |j: usize| match self.fromf[j] {
+            usize::MAX => 0.0,
+            i => x(i),
+        };
+        self.resid.eval_by(read, self.nf, p, t, |du| {
+            let s = self.fslots.first().map(Vec::as_slice).unwrap_or_default();
+            let v = match s {
+                [k] => Some(du[*k]),
+                _ => s.get(g).map(|&k| du[k]),
+            };
+            (s.len(), v)
+        })
     }
 
     fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {

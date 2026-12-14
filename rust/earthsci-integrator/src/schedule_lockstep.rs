@@ -12,7 +12,8 @@
 //! A lane that ends its substep starts its next one at the next attempt; a
 //! lane that ends its last, or fails, leaves the batch, which goes on with
 //! the others (compaction: the remaining lanes fill the calls). Each lane
-//! keeps its own state copy, persistent state, tape and counts, merged in
+//! keeps its own values (at its group's DOFs), persistent state, tape and
+//! counts, over one copy of the subcycle's start state per thread, merged in
 //! group order exactly as D208's threads merge them, so the result is the
 //! one of the groups run one after another, bit for bit.
 
@@ -62,6 +63,10 @@ impl<T: Scalar> Exec<'_, '_, T> {
                 if leaf.lockstep_refusal().is_some() {
                     return None;
                 }
+                // A lane keeps the group's values at its leaf's DOFs alone.
+                if gr.writes.as_deref() != Some(leaf.dofs.as_slice()) {
+                    return None;
+                }
                 let LeafMethod::Ros(m, _) = &leaf.method else {
                     return None;
                 };
@@ -95,41 +100,45 @@ struct Lane {
 /// Runs the groups `batch` of a grouped subcycle over `[t0, t1]` as one
 /// lock-step batch on the calling thread, each from the state `u0` and the
 /// persistent state `persist0`; `leaves` is each group's leaf
-/// ([`Exec::lockstep_leaves`]) and `spec` the subcycle's limits. Returns
-/// each group's run as D208's threads leave it, with its attempts. A group
+/// ([`Exec::lockstep_leaves`]) and `spec` the subcycle's limits. `model`
+/// is the thread's copy of `u0`, which every lane shares: a lane keeps
+/// only its own values (at its leaf's DOFs, the group's written DOFs) and
+/// places them in `model` for the length of a call, which puts back what
+/// was there, so `model` is `u0` again when the batch ends. Returns each
+/// group's run as D208's threads leave it, with its attempts. A group
 /// after the first failed one (`first_failed`, shared with the other
 /// batches) stops at its next substep or never starts, as on D208's
 /// threads.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn batch<T: Scalar>(
-    seed: &ExecSeed<'_, T>,
+pub(super) fn batch<'m, T: Scalar>(
+    seed: &'m ExecSeed<'m, T>,
     groups: &[GroupRun],
     leaves: &[(String, usize)],
     batch: &[usize],
     sets: &Arc<[String]>,
     spec: &LimitSpec,
     u0: &[T],
+    model: &'m RefCell<&'m mut [T]>,
     persist0: &[LeafPersist],
     t0: f64,
     t1: f64,
-    first_failed: &AtomicUsize,
+    first_failed: &'m AtomicUsize,
 ) -> Vec<(usize, GroupDone<T>, u64)> {
     let sched = seed.sched;
     let nl = batch.len();
-    let mut uus: Vec<Vec<T>> = Vec::with_capacity(nl);
-    let mut pps: Vec<Vec<LeafPersist>> = Vec::with_capacity(nl);
+    // Each lane's values at its group's written DOFs, which are its
+    // leaf's (lockstep_leaves), and its leaf's persistent state.
+    let mut owns: Vec<Vec<T>> = Vec::with_capacity(nl);
+    let mut pps: Vec<LeafPersist> = Vec::with_capacity(nl);
     let mut lanes: Vec<Lane> = Vec::with_capacity(nl);
     let mut skipped = vec![false; nl];
     for (l, &g) in batch.iter().enumerate() {
         // Work is ordered by cost, so a later batch can still hold an
         // earlier group. Skip only the groups after the first failure.
         skipped[l] = first_failed.load(Ordering::Relaxed) < g;
-        uus.push(if skipped[l] { Vec::new() } else { u0.to_vec() });
-        pps.push(if skipped[l] {
-            Vec::new()
-        } else {
-            persist0.to_vec()
-        });
+        let writes = groups[g].writes.as_deref().expect("checked by the caller");
+        owns.push(writes.iter().map(|&j| u0[j]).collect());
+        pps.push(persist0[leaves[g].1].clone());
         lanes.push(Lane {
             g,
             a: t0,
@@ -140,10 +149,11 @@ pub(super) fn batch<T: Scalar>(
             attempts: 0,
         });
     }
-    let mut execs: Vec<Exec<'_, '_, T>> = pps
-        .iter_mut()
-        .zip(batch)
-        .map(|(pp, &g)| seed.exec(pp, Some((first_failed, g))))
+    // A lane's run touches no persistent state but its leaf's, which it
+    // keeps itself.
+    let mut execs: Vec<Exec<'_, '_, T>> = batch
+        .iter()
+        .map(|&g| seed.exec(&mut [], Some((first_failed, g))))
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
     let scope =
@@ -167,19 +177,23 @@ pub(super) fn batch<T: Scalar>(
             let ex = &mut execs[l];
             let (id, idx) = &leaves[lane.g];
             let _s = scope(l);
+            let writes = groups[lane.g].writes.as_deref().expect("checked");
             let started = (|| {
                 ex.check_stop()?;
                 // No leading solves (`after` is 0): the substep's size from
-                // the limits at the group.
-                let (h, _, isstop) =
-                    spec.step_at(&uus[l], &ex.p, lane.a, t1, "remaining", lane.g)?;
+                // the limits at the group, in the model state with the
+                // group's values.
+                let (h, _, isstop) = with_own(model, writes, &owns[l], |u| {
+                    spec.step_at(u, &ex.p, lane.a, t1, "remaining", lane.g)
+                })?;
                 let b = if isstop { t1 } else { lane.a + h };
                 // The leaf node's invocation (exec_node): its path first.
                 let path = ex.path(id);
                 let run = LaneLeaf::begin(
                     &sched.leaves[*idx],
-                    &uus[l],
-                    ex.persist[*idx].clone(),
+                    &owns[l],
+                    model,
+                    pps[l].clone(),
                     ex.p.to_vec(),
                     lane.a,
                     b,
@@ -214,8 +228,8 @@ pub(super) fn batch<T: Scalar>(
                     let lane = &mut lanes[l];
                     let ex = &mut execs[l];
                     let idx = leaves[lane.g].1;
-                    let (out, persist) = run.end(&mut uus[l]);
-                    ex.persist[idx] = persist;
+                    let (out, persist) = run.end(&mut owns[l]);
+                    pps[l] = persist;
                     let path = std::mem::take(&mut lane.path);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
@@ -261,7 +275,7 @@ pub(super) fn batch<T: Scalar>(
     lanes
         .into_iter()
         .zip(ends)
-        .zip(uus.into_iter().zip(pps))
+        .zip(owns.into_iter().zip(pps))
         .zip(skipped)
         .filter(|(_, skipped)| !skipped)
         .map(
@@ -271,7 +285,7 @@ pub(super) fn batch<T: Scalar>(
                     GroupDone {
                         n: lane.res.expect("every lane ended"),
                         u,
-                        persist,
+                        persist: vec![persist],
                         tape,
                         occ,
                         rhs_calls,
@@ -282,4 +296,25 @@ pub(super) fn batch<T: Scalar>(
             },
         )
         .collect()
+}
+
+/// `f` at the model state `model` with a group's values `own` at its
+/// written DOFs `writes`; `model` gets back its values there after.
+fn with_own<T: Scalar, R>(
+    model: &RefCell<&mut [T]>,
+    writes: &[usize],
+    own: &[T],
+    f: impl FnOnce(&[T]) -> R,
+) -> R {
+    let mut m = model.borrow_mut();
+    let saved: Vec<T> = writes
+        .iter()
+        .zip(own)
+        .map(|(&j, &v)| std::mem::replace(&mut m[j], v))
+        .collect();
+    let r = f(&m);
+    for (&j, v) in writes.iter().zip(saved) {
+        m[j] = v;
+    }
+    r
 }

@@ -498,6 +498,26 @@ fn assert_threaded(spec: &RunSpec<f64>, case: &str) {
     }
 }
 
+/// D233: no group's leaf keeps a buffer of the model state's size between
+/// invocations: the groups share one copy of the state per thread, each
+/// group keeping only its own values.
+fn assert_group_local(spec: &RunSpec<f64>, what: &str) {
+    for groups in grouped_subcycles(&spec.schedule.root) {
+        for (g, gr) in groups.iter().enumerate() {
+            for &k in &gr.leaves {
+                let leaf = &spec.schedule.leaves[k];
+                assert!(leaf.is_partial(), "{what}: group {g}");
+                assert_eq!(
+                    leaf.model_sized_buffers(),
+                    0,
+                    "{what}: group {g}'s leaf {} keeps a model-sized buffer",
+                    leaf.id
+                );
+            }
+        }
+    }
+}
+
 /// D208: the groups on several threads give the run on one, bit for bit:
 /// every output state and every tape record, its invocation path included.
 #[test]
@@ -509,9 +529,10 @@ fn groups_on_threads_match_one_thread() {
         let (one, spec) = run_threads(&rc, &scratch(&["threads", case, "1"]), 1);
         if case != "tolerance_whole" {
             assert_threaded(&spec, case);
+            assert_group_local(&spec, case);
         }
         for threads in [2, 3] {
-            let (many, _) = run_threads(
+            let (many, many_spec) = run_threads(
                 &rc,
                 &scratch(&["threads", case, &threads.to_string()]),
                 threads,
@@ -529,6 +550,9 @@ fn groups_on_threads_match_one_thread() {
                 assert!(a.bitwise_eq(b), "{case}, {threads} threads:\n{a:?}\n{b:?}");
             }
             assert_eq!(one.rhs_calls, many.rhs_calls, "{case}");
+            if case != "tolerance_whole" {
+                assert_group_local(&many_spec, case);
+            }
         }
     }
 }
@@ -874,7 +898,7 @@ fn lockstep_lanes_match_groups_alone() {
                 // default minimum, under which batches of fewer than 8
                 // groups run their groups alone.
                 for min in [Some(2), None] {
-                    let (run, _) = try_run_lockstep(
+                    let (run, run_spec) = try_run_lockstep(
                         &path,
                         &scratch(&["lockstep", case, &format!("{lanes}x{threads}x{min:?}")]),
                         threads,
@@ -883,11 +907,9 @@ fn lockstep_lanes_match_groups_alone() {
                         min,
                     );
                     let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                    assert_bitwise(
-                        &alone,
-                        &run,
-                        &format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}"),
-                    );
+                    let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
+                    assert_bitwise(&alone, &run, &what);
+                    assert_group_local(&run_spec, &what);
                 }
             }
         }

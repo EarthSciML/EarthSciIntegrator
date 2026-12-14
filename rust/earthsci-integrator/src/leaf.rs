@@ -852,11 +852,12 @@ impl<T: Scalar> LeafSpec<T> {
     /// A bound invocation for the right-hand-side evaluations of a grouped
     /// subcycle's first-pair estimate (spec/methods.md §18.3, D211): over a
     /// step from `t` of size `h`, with the leaf's held inputs and frozen
-    /// operators taken at the model state `u`, and its parameters bound for
-    /// a node of Δ `h`.
+    /// operators taken at the model state `model`, its background, which its
+    /// calls leave as they find it ([`LeafSpec::bound_over`]), and its
+    /// parameters bound for a node of Δ `h`.
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
-        u: &[T],
+        model: &'a RefCell<&'a mut [T]>,
         p: &[f64],
         t: f64,
         h: f64,
@@ -878,14 +879,26 @@ impl<T: Scalar> LeafSpec<T> {
         };
         let mut buf = p.to_vec();
         let params = self.params(p, &mut buf, h, &call).to_vec();
-        let b = self.bound(u);
+        let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
             held: Vec::new(),
             pending: Vec::new(),
         });
-        b.freeze(&self.gather(u), &params, t, h, &held);
-        EstimateRhs { b, params }
+        let x = self.gather(&model.borrow());
+        b.freeze(&x, &params, t, h, &held);
+        EstimateRhs { b, params, model }
+    }
+
+    /// The length of the model-sized buffers the leaf keeps between
+    /// invocations (a copied background, [`LeafSpec::bound`]); 0 when its
+    /// invocations share the caller's model state, as a grouped
+    /// subcycle's groups do. For tests of memory use.
+    #[doc(hidden)]
+    pub fn model_sized_buffers(&self) -> usize {
+        self.bound_work
+            .lock()
+            .map_or(0, |v| v.iter().map(|w| w.state.len()).sum())
     }
 
     /// Whether the leaf advances only part of the model state: its
@@ -939,6 +952,16 @@ impl<T: Scalar> LeafSpec<T> {
         self.bound_with(None, ModelState::Shared(RefCell::new(model)))
     }
 
+    /// The leaf's calls over the model state `model`, which is the
+    /// background and which other bound leaves on this thread may share
+    /// (the groups of a grouped subcycle, spec/methods.md §18.5): each call
+    /// writes its leaf state into `model` at the leaf's DOFs and puts back
+    /// what was there when it returns, so between calls `model` is as the
+    /// caller left it and nothing sized to the model state is copied.
+    pub(crate) fn bound_over<'a>(&'a self, model: &'a RefCell<&'a mut [T]>) -> Bound<'a, T> {
+        self.bound_with(None, ModelState::Overlay(model))
+    }
+
     fn bound_with<'a>(
         &'a self,
         background: Option<&[T]>,
@@ -956,7 +979,6 @@ impl<T: Scalar> LeafSpec<T> {
                 w.state.clear();
                 w.state.extend_from_slice(background);
             }
-            w.out.resize(self.n_model, T::zero());
         }
         let mut frozen = std::mem::take(&mut w.frozen);
         frozen.clear();
@@ -2457,12 +2479,17 @@ impl<T: Scalar> LeafSpec<T> {
 /// state. A Jacobian entry in a row or column outside the leaf is dropped
 /// (§8.3).
 ///
-/// The model-state vectors are buffers kept across calls ([`BoundWork`]),
-/// and each call writes only the leaf's DOFs of them, so a call costs the
-/// leaf's length, not the model's: the background does not change within
-/// an invocation, an argument buffer is zero outside the leaf's DOFs, and
-/// an operator only adds into its output, so the output buffer's entries
-/// outside the leaf's DOFs, which are never read, need not be reset.
+/// Each call writes only the leaf's DOFs of the model-state vectors, so a
+/// call costs the leaf's length, not the model's: the background does not
+/// change within an invocation, an argument buffer is zero outside the
+/// leaf's DOFs, and an operator only adds into its output, so the output
+/// buffer's entries outside the leaf's DOFs, which are never read, need
+/// not be reset. The model state is the caller's (shared, or shared with
+/// other leaves and put back after each call), or a copy the leaf keeps
+/// ([`BoundWork`]); the output and argument buffers are the calling
+/// thread's, taken for the length of a call, so a leaf keeps nothing sized
+/// to the model state unless it copies its background (a grouped
+/// subcycle has a leaf per group, spec/methods.md §18.5).
 pub struct Bound<'a, T: Scalar> {
     pub leaf: &'a LeafSpec<T>,
     /// The buffers, returned to the leaf's pool when the invocation ends.
@@ -2486,18 +2513,28 @@ pub struct Bound<'a, T: Scalar> {
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
     params: Vec<f64>,
+    model: &'a RefCell<&'a mut [T]>,
 }
 
 impl<T: Scalar> EstimateRhs<'_, T> {
-    /// Adds the leaf's right-hand side at the model state `u` and time `t`
-    /// into `out` at the leaf's DOFs.
-    pub(crate) fn add_rhs(&self, out: &mut [T], u: &[T], t: f64) {
+    /// Adds the leaf's right-hand side at time `t`, at the model state with
+    /// the values `x` at the DOFs `err` (ascending), into `out` at the
+    /// leaf's DOFs among `err` (`out[i]` at `err[i]`).
+    pub(crate) fn add_rhs(&self, out: &mut [T], err: &[usize], x: &[T], t: f64) {
         let leaf = self.b.leaf;
-        let x = leaf.gather(u);
-        let mut f = vec![T::zero(); x.len()];
-        self.b.rhs(&mut f, &x, &self.params, t);
+        let xl: Vec<T> = {
+            let m = self.model.borrow();
+            leaf.dofs
+                .iter()
+                .map(|&j| err.binary_search(&j).map_or(m[j], |i| x[i]))
+                .collect()
+        };
+        let mut f = vec![T::zero(); xl.len()];
+        self.b.rhs(&mut f, &xl, &self.params, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
-            out[j] += v;
+            if let Ok(i) = err.binary_search(&j) {
+                out[i] += v;
+            }
         }
     }
 }
@@ -2523,6 +2560,9 @@ enum ModelState<'a, T> {
     /// The caller's model state, its leaf DOFs set by each call
     /// ([`LeafSpec::bound_shared`]).
     Shared(RefCell<&'a mut [T]>),
+    /// A model state shared with other bound leaves, its leaf DOFs set by
+    /// each call and put back after it ([`LeafSpec::bound_over`]).
+    Overlay(&'a RefCell<&'a mut [T]>),
 }
 
 /// The model-state buffers of a [`Bound`], kept by its leaf across
@@ -2536,12 +2576,12 @@ pub struct BoundWork<T> {
     dofs_id: u64,
     /// `leaf_dofs` as contiguous runs `(model DOF, leaf index, length)`.
     runs: Vec<(usize, usize, usize)>,
-    /// The model state: the background, with the leaf's DOFs set by each call.
+    /// The model state of [`ModelState::Pooled`]: the background, with the
+    /// leaf's DOFs set by each call.
     state: Vec<T>,
-    /// A model-state output; only the leaf's DOFs of it are read.
-    out: Vec<T>,
-    /// Model-state `u`-shaped arguments, zero outside the leaf's DOFs.
-    args: Vec<Vec<T>>,
+    /// Under [`ModelState::Overlay`], the shared model state's values at
+    /// the leaf's DOFs during a call, put back when it returns.
+    saved: Vec<T>,
     /// The storage of [`Bound::frozen`], and a scratch tendency for
     /// [`Bound::freeze`].
     frozen: Vec<T>,
@@ -2570,8 +2610,7 @@ impl<T: Scalar> BoundWork<T> {
                 Vec::new()
             },
             state: Vec::new(),
-            out: Vec::new(),
-            args: Vec::new(),
+            saved: Vec::new(),
             frozen: Vec::new(),
             frozen_k: Vec::new(),
             jac: leaf
@@ -2686,6 +2725,79 @@ fn put_runs<T: Copy>(v: &mut [T], runs: &[(usize, usize, usize)], x: &[T]) {
 fn take_runs<T: Copy>(x: &mut [T], runs: &[(usize, usize, usize)], v: &[T]) {
     for &(m, i, n) in runs {
         x[i..i + n].copy_from_slice(&v[m..m + n]);
+    }
+}
+
+/// `x = v` at `dofs`, `x` cleared first, with `dofs` given as its
+/// [`dof_runs`].
+fn save_runs<T: Copy>(x: &mut Vec<T>, runs: &[(usize, usize, usize)], v: &[T]) {
+    x.clear();
+    for &(m, _, n) in runs {
+        x.extend_from_slice(&v[m..m + n]);
+    }
+}
+
+/// Model-sized buffers kept by each thread for the calls of partial leaves
+/// ([`Bound`]): a call takes them and gives them back, so the buffers a
+/// thread holds are as many as the calls it has in progress, however many
+/// leaves it calls (a grouped subcycle has a leaf per group).
+mod model_buf {
+    use super::Scalar;
+    use std::any::{Any, TypeId};
+    use std::cell::RefCell;
+
+    /// One scalar type's buffers: outputs, whose contents are unspecified,
+    /// and arguments, which are zero.
+    struct Bufs<T> {
+        out: Vec<Vec<T>>,
+        zero: Vec<Vec<T>>,
+    }
+
+    thread_local! {
+        static BUFS: RefCell<Vec<(TypeId, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn with<T: Scalar, R>(f: impl FnOnce(&mut Bufs<T>) -> R) -> R {
+        BUFS.with(|b| {
+            let mut b = b.borrow_mut();
+            let id = TypeId::of::<T>();
+            let k = match b.iter().position(|(t, _)| *t == id) {
+                Some(k) => k,
+                None => {
+                    let bufs: Bufs<T> = Bufs {
+                        out: Vec::new(),
+                        zero: Vec::new(),
+                    };
+                    b.push((id, Box::new(bufs)));
+                    b.len() - 1
+                }
+            };
+            f(b[k].1.downcast_mut().expect("the buffers of their type"))
+        })
+    }
+
+    /// A buffer of length `n` whose contents are unspecified.
+    pub(super) fn take_out<T: Scalar>(n: usize) -> Vec<T> {
+        let mut v = with(|b: &mut Bufs<T>| b.out.pop()).unwrap_or_default();
+        v.resize(n, T::zero());
+        v
+    }
+
+    pub(super) fn put_out<T: Scalar>(v: Vec<T>) {
+        with(|b: &mut Bufs<T>| b.out.push(v));
+    }
+
+    /// A buffer of `n` zeros.
+    pub(super) fn take_zero<T: Scalar>(n: usize) -> Vec<T> {
+        let mut v = with(|b: &mut Bufs<T>| b.zero.pop()).unwrap_or_default();
+        v.resize(n, T::zero());
+        debug_assert!(v.iter().all(|x| x.to_bits_u64() == T::zero().to_bits_u64()));
+        v
+    }
+
+    /// Gives back a buffer from [`take_zero`], zero again.
+    pub(super) fn put_zero<T: Scalar>(v: Vec<T>) {
+        with(|b: &mut Bufs<T>| b.zero.push(v));
     }
 }
 
@@ -2824,17 +2936,16 @@ impl<T: Scalar> Bound<'_, T> {
         let n = self.leaf.n_model;
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
-        while w.args.len() < xs.len() {
-            w.args.push(vec![T::zero(); n]);
-        }
         let BoundWork {
-            state,
-            out: of,
-            args,
-            runs,
-            ..
+            state, runs, saved, ..
         } = w;
+        // The model-sized arguments and output come from the thread's
+        // buffers (no leaf keeps its own: a grouped subcycle has a leaf per
+        // group), the arguments zero outside the calls' leaf DOFs.
+        let mut args: Vec<Vec<T>> = xs.iter().map(|_| model_buf::take_zero(n)).collect();
+        let mut of = out.as_ref().map(|_| model_buf::take_out(n));
         let mut shared;
+        let mut lent = None;
         let st: &[T] = match &self.model {
             ModelState::Pooled => {
                 put_runs(state, runs, u);
@@ -2852,6 +2963,12 @@ impl<T: Scalar> Bound<'_, T> {
                 put_runs(&mut shared, runs, u);
                 &shared
             }
+            ModelState::Overlay(m) => {
+                let mut m = m.borrow_mut();
+                save_runs(saved, runs, &m);
+                put_runs(&mut m, runs, u);
+                &*lent.insert(m)
+            }
         };
         for (a, x) in args.iter_mut().zip(xs) {
             put_runs(a, runs, x);
@@ -2865,12 +2982,11 @@ impl<T: Scalar> Bound<'_, T> {
             small = [arg(0), arg(1)];
             &small[..xs.len()]
         } else {
-            many = args[..xs.len()].iter().map(|a| &a[..]).collect();
+            many = args.iter().map(|a| &a[..]).collect();
             &many
         };
-        match out {
-            None => g(st, xm, None),
-            Some((o, zero)) => {
+        match (out, of.as_mut()) {
+            (Some((o, zero)), Some(of)) => {
                 // A zeroed output is zeroed in the model state directly.
                 if zero {
                     for &(m, _, n) in runs.iter() {
@@ -2882,6 +2998,19 @@ impl<T: Scalar> Bound<'_, T> {
                 g(st, xm, Some(&mut of[..]));
                 take_runs(o, runs, of);
             }
+            _ => g(st, xm, None),
+        }
+        if let Some(m) = lent.as_mut() {
+            put_runs(m, runs, saved);
+        }
+        for mut a in args {
+            for &(m, _, n) in runs.iter() {
+                a[m..m + n].iter_mut().for_each(|x| *x = T::zero());
+            }
+            model_buf::put_zero(a);
+        }
+        if let Some(of) = of {
+            model_buf::put_out(of);
         }
     }
 
@@ -2928,6 +3057,7 @@ impl<T: Scalar> Bound<'_, T> {
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
         let mut shared;
+        let mut lent = None;
         let model_u: &[T] = if partial {
             match &self.model {
                 ModelState::Pooled => {
@@ -2939,6 +3069,12 @@ impl<T: Scalar> Bound<'_, T> {
                     shared = m.borrow_mut();
                     put_runs(&mut shared, &w.runs, u);
                     &shared
+                }
+                ModelState::Overlay(m) => {
+                    let mut m = m.borrow_mut();
+                    save_runs(&mut w.saved, &w.runs, &m);
+                    put_runs(&mut m, &w.runs, u);
+                    &*lent.insert(m)
                 }
             }
         } else {
@@ -2974,6 +3110,9 @@ impl<T: Scalar> Bound<'_, T> {
             } else {
                 op.jac(out, model_u, p, t);
             }
+        }
+        if let Some(m) = lent.as_mut() {
+            put_runs(m, &w.runs, &w.saved);
         }
     }
 
@@ -3481,6 +3620,57 @@ mod tests {
         at.rhs(&mut b, &x, &p, 0.0);
         assert_eq!(a, b);
         assert!(a.iter().all(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn bound_over_evaluates_as_a_copied_background_does_and_puts_it_back() {
+        // `bound_over` evaluates in a model state other leaves share: each
+        // call places the leaf state there and puts back what was there.
+        // Same result as a copied background, the shared state unchanged,
+        // and no model-sized buffer kept by the leaf.
+        let spec = two_leaf_plan();
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let leaf = &spec.schedule.leaves[0];
+        assert!(leaf.is_partial());
+        let mut x = leaf.gather(&u0);
+        x.iter_mut().for_each(|v| *v *= 1.5);
+        let (mut a, mut b) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        let (mut ja, mut jb) = (
+            MatrixStorage::zeros(Structure::Dense, x.len()),
+            MatrixStorage::zeros(Structure::Dense, x.len()),
+        );
+        let bound = leaf.bound(&u0);
+        bound.set_step(0.0, 0.1);
+        bound.rhs(&mut a, &x, &p, 0.0);
+        bound.jac(&mut ja, &x, &p, 0.0);
+        drop(bound);
+        let mut shared = u0.clone();
+        // A value at the leaf's DOF the calls must put back.
+        shared[leaf.dofs[0]] = 7.0;
+        let before = shared.clone();
+        let model = RefCell::new(&mut shared[..]);
+        let over = leaf.bound_over(&model);
+        over.set_step(0.0, 0.1);
+        over.rhs(&mut b, &x, &p, 0.0);
+        over.jac(&mut jb, &x, &p, 0.0);
+        drop(over);
+        assert_eq!(a, b);
+        assert_eq!(ja, jb);
+        assert!(a.iter().all(|&v| v != 0.0));
+        assert_eq!(shared, before);
+        assert_eq!(
+            leaf.model_sized_buffers(),
+            u0.len(),
+            "the copied background's"
+        );
+        leaf.bound_work.lock().unwrap().clear();
+        let model = RefCell::new(&mut shared[..]);
+        let over = leaf.bound_over(&model);
+        over.set_step(0.0, 0.1);
+        over.rhs(&mut b, &x, &p, 0.0);
+        drop(over);
+        assert_eq!(leaf.model_sized_buffers(), 0);
     }
 
     /// `bound_at` requires the leaf state of each call to be the model
