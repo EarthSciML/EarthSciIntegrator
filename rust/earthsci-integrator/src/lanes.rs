@@ -573,15 +573,56 @@ pub(crate) enum Doc {
 /// One cell's evaluation, made by the cell's own integration and served
 /// together with the other lanes of its pool ([`Batcher`]).
 struct Request {
-    ops: Arc<LaneOps>,
-    doc: Doc,
-    cell: usize,
+    target: Target,
     /// The lane's `u` and `aux` columns, in the program's fill order.
     u: Vec<f64>,
     aux: Vec<f64>,
     p: Vec<f64>,
     t: f64,
     fs: earthsci_ast::ForcingSet,
+}
+
+/// What a request evaluates: a document of a `dt_scope` leaf's operator at
+/// one of its unit's cells, or a document at one cell of a grouped
+/// subcycle's group (D231).
+enum Target {
+    Leaf {
+        ops: Arc<LaneOps>,
+        doc: Doc,
+        cell: usize,
+    },
+    Cells {
+        lanes: Arc<CellLanes>,
+        /// The cell's 1-based index on each of the lane sets.
+        cell: Vec<i32>,
+    },
+}
+
+impl Target {
+    /// Whether two requests evaluate the same document (and may share a
+    /// call when their forcing sets and parameters agree too).
+    fn same_document(&self, other: &Target) -> bool {
+        match (self, other) {
+            (
+                Target::Leaf {
+                    ops: a, doc: da, ..
+                },
+                Target::Leaf {
+                    ops: b, doc: db, ..
+                },
+            ) => Arc::ptr_eq(a, b) && da == db,
+            (Target::Cells { lanes: a, .. }, Target::Cells { lanes: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// The cell's coordinates on the lane sets.
+    fn coords(&self) -> &[i32] {
+        match self {
+            Target::Leaf { ops, cell, .. } => &ops.coords[*cell],
+            Target::Cells { cell, .. } => cell,
+        }
+    }
 }
 
 impl LaneOps {
@@ -626,9 +667,11 @@ impl LaneOps {
             .array_inputs
             .forcing_set(&d.prog, self.timeline.at(t), p)?;
         Ok(Request {
-            ops: Arc::clone(self),
-            doc,
-            cell,
+            target: Target::Leaf {
+                ops: Arc::clone(self),
+                doc,
+                cell,
+            },
             u: col(&d.u_fill),
             aux: col(&d.aux_fill),
             p: pv,
@@ -717,13 +760,9 @@ impl LaneDoc {
     /// (A lane program refuses lanes at different times where an observed
     /// of `t` has no per-lane form, `RhsError::MixedTimes`; alone, a lane
     /// is never at mixed times.)
-    fn eval_requests(
-        &self,
-        reqs: &[&Request],
-        coords: &[Vec<i32>],
-    ) -> Vec<Result<Vec<f64>, String>> {
+    fn eval_requests(&self, reqs: &[&Request]) -> Vec<Result<Vec<f64>, String>> {
         let cap = self.lanes.capacity();
-        let d = coords.first().map_or(0, Vec::len);
+        let d = reqs.first().map_or(0, |r| r.target.coords().len());
         let nblocks = self.u_len / cap.max(1);
         let popped = self.pool.lock().expect("lane pool").pop();
         let mut s = popped.unwrap_or_else(|| Scratch {
@@ -737,18 +776,49 @@ impl LaneDoc {
         let mut out = Vec::with_capacity(reqs.len());
         let column = |s: &Scratch, l: usize| (0..nblocks).map(|o| s.du[o * cap + l]).collect();
         for chunk in reqs.chunks(cap.max(1)) {
-            match self.eval_chunk(&mut s, chunk, coords, d) {
+            match self.eval_chunk(&mut s, chunk, d) {
                 Ok(()) => out.extend((0..chunk.len()).map(|l| Ok(column(&s, l)))),
                 Err(e) if chunk.len() == 1 => out.push(Err(e)),
                 Err(_) => {
-                    LANES_EVALUATED_ALONE
-                        .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
-                    for r in chunk {
-                        out.push(
-                            self.eval_chunk(&mut s, std::slice::from_ref(r), coords, d)
-                                .map(|()| column(&s, 0)),
-                        );
+                    // Again by groups of lanes at one time (a lane program
+                    // may refuse lanes at different times, spec/
+                    // partitioning.md §3.3), and a group that still fails
+                    // lane by lane (§3.1 rule 5).
+                    let mut res: Vec<Option<Result<Vec<f64>, String>>> =
+                        (0..chunk.len()).map(|_| None).collect();
+                    let mut by_time: Vec<Vec<usize>> = Vec::new();
+                    for (l, r) in chunk.iter().enumerate() {
+                        match by_time
+                            .iter_mut()
+                            .find(|g| chunk[g[0]].t.to_bits() == r.t.to_bits())
+                        {
+                            Some(g) => g.push(l),
+                            None => by_time.push(vec![l]),
+                        }
                     }
+                    for g in by_time {
+                        let part: Vec<&Request> = g.iter().map(|&l| chunk[l]).collect();
+                        if g.len() > 1
+                            && g.len() < chunk.len()
+                            && self.eval_chunk(&mut s, &part, d).is_ok()
+                        {
+                            LANES_REGROUPED_BY_TIME
+                                .fetch_add(g.len(), std::sync::atomic::Ordering::Relaxed);
+                            for (k, &l) in g.iter().enumerate() {
+                                res[l] = Some(Ok(column(&s, k)));
+                            }
+                            continue;
+                        }
+                        LANES_EVALUATED_ALONE
+                            .fetch_add(g.len(), std::sync::atomic::Ordering::Relaxed);
+                        for (&l, r) in g.iter().zip(&part) {
+                            res[l] = Some(
+                                self.eval_chunk(&mut s, std::slice::from_ref(r), d)
+                                    .map(|()| column(&s, 0)),
+                            );
+                        }
+                    }
+                    out.extend(res.into_iter().map(|r| r.expect("every lane served")));
                 }
             }
         }
@@ -758,13 +828,16 @@ impl LaneDoc {
 
     /// One lane-program call over `chunk` (at most `capacity` requests),
     /// lane `l` the request `chunk[l]`, its output in `s.du`.
-    fn eval_chunk(
-        &self,
-        s: &mut Scratch,
-        chunk: &[&Request],
-        coords: &[Vec<i32>],
-        d: usize,
-    ) -> Result<(), String> {
+    fn eval_chunk(&self, s: &mut Scratch, chunk: &[&Request], d: usize) -> Result<(), String> {
+        let refuse = TEST_REFUSE_CELL.load(std::sync::atomic::Ordering::Relaxed);
+        if refuse > 0
+            && chunk.len() > 1
+            && chunk.iter().any(
+                |r| matches!(&r.target, Target::Cells { cell, .. } if i64::from(cell[0]) == refuse),
+            )
+        {
+            return Err(format!("test: a batched call with cell {refuse} refused"));
+        }
         let cap = self.lanes.capacity();
         let nb = chunk.len();
         let mut ts = Vec::with_capacity(nb);
@@ -775,10 +848,24 @@ impl LaneDoc {
             for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
                 s.aux[off * cap + l] = r.aux[k];
             }
-            s.cells[l * d..(l + 1) * d].copy_from_slice(&coords[r.cell]);
+            s.cells[l * d..(l + 1) * d].copy_from_slice(r.target.coords());
             ts.push(r.t);
         }
-        s.p.copy_from_slice(&chunk[0].p);
+        // Padding lanes hold a copy of the first lane's inputs (spec/
+        // partitioning.md §3.1 rule 2); the program repeats its cell and
+        // time there.
+        if let Some(first) = chunk.first() {
+            for l in nb..cap {
+                for (k, &(off, _)) in self.u_fill.iter().enumerate() {
+                    s.u[off * cap + l] = first.u[k];
+                }
+                for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
+                    s.aux[off * cap + l] = first.aux[k];
+                }
+            }
+        }
+        s.p.clear();
+        s.p.extend_from_slice(&chunk[0].p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lanes
@@ -802,6 +889,29 @@ impl LaneDoc {
 pub static LANES_EVALUATED_ALONE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// How many lanes of failed batched calls were served again in a call of
+/// lanes at one time, over the process.
+pub static LANES_REGROUPED_BY_TIME: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The largest number of lanes a lane-program call at a grouped subcycle's
+/// cells has served, over the process: how the tests see that groups share
+/// calls (D231).
+pub static MAX_GROUP_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests only: when positive, a lane-program call at a grouped subcycle's
+/// cells over more than one lane fails if a lane's cell has this first
+/// index, as a lane program refuses some batches (spec/partitioning.md
+/// §3.1 rule 5); the same lanes in smaller calls, or alone, succeed.
+#[doc(hidden)]
+pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// How many lane-program calls at a grouped subcycle's cells were served,
+/// and over how many lanes in all, over the process.
+pub static GROUP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static GROUP_LANES_SERVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The largest number of distinct times any one lane-program call of a pool
 /// has served, over the process: how the tests see that cells at different
 /// times share a call (U19).
@@ -822,6 +932,47 @@ pub struct Batcher {
     cv: std::sync::Condvar,
     /// Tests only: panic while serving an evaluation of this cell.
     test_panic_cell: Option<usize>,
+    /// When set, a lane runs its own code only while it holds one of these
+    /// permits, so that a batch of many lanes keeps to the run's thread
+    /// count: it gives its permit back while it waits for an evaluation.
+    permits: Option<Arc<Permits>>,
+}
+
+/// A counting semaphore: how many lanes may run their own code at once.
+pub(crate) struct Permits {
+    free: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl Permits {
+    pub(crate) fn new(n: usize) -> Permits {
+        Permits {
+            free: std::sync::Mutex::new(n.max(1)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(&self) {
+        let mut f = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *f == 0 {
+            f = self
+                .cv
+                .wait(f)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *f -= 1;
+    }
+
+    pub(crate) fn release(&self) {
+        *self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        self.cv.notify_one();
+    }
 }
 
 struct BatchState {
@@ -845,6 +996,23 @@ impl Batcher {
             }),
             cv: std::sync::Condvar::new(),
             test_panic_cell,
+            permits: None,
+        }
+    }
+
+    /// A batch of `lanes` lanes whose own code runs only under one of
+    /// `permits` (a grouped subcycle's batch of groups, D231).
+    pub(crate) fn with_permits(lanes: usize, permits: Arc<Permits>) -> Batcher {
+        Batcher {
+            permits: Some(permits),
+            ..Batcher::new(lanes, None)
+        }
+    }
+
+    /// Takes a permit to run, when the batch has permits.
+    pub(crate) fn start(&self) {
+        if let Some(p) = &self.permits {
+            p.acquire();
         }
     }
 
@@ -859,6 +1027,19 @@ impl Batcher {
     }
 
     fn submit(&self, lane: usize, r: Request) -> Result<Vec<f64>, String> {
+        // A waiting lane runs nothing: its permit goes to another lane, and
+        // it takes one again before it goes on.
+        if let Some(p) = &self.permits {
+            p.release();
+        }
+        let res = self.submit_inner(lane, r);
+        if let Some(p) = &self.permits {
+            p.acquire();
+        }
+        res
+    }
+
+    fn submit_inner(&self, lane: usize, r: Request) -> Result<Vec<f64>, String> {
         let mut st = self.lock();
         if let Some(e) = &st.failed {
             return Err(e.clone());
@@ -887,15 +1068,20 @@ impl Batcher {
     /// The lane has no more cells, or it panicked: the pool waits for one
     /// lane fewer. Runs on every exit of a lane ([`LaneGuard`]).
     pub(crate) fn leave(&self, panicked: bool) {
-        let mut st = self.lock();
-        st.active -= 1;
-        if panicked && st.failed.is_none() {
-            st.failed = Some("a lane of the pool panicked".to_string());
+        {
+            let mut st = self.lock();
+            st.active -= 1;
+            if panicked && st.failed.is_none() {
+                st.failed = Some("a lane of the pool panicked".to_string());
+            }
+            if st.failed.is_none() && st.active > 0 && st.pending.len() == st.active {
+                self.serve_guarded(&mut st);
+            }
+            self.cv.notify_all();
         }
-        if st.failed.is_none() && st.active > 0 && st.pending.len() == st.active {
-            self.serve_guarded(&mut st);
+        if let Some(p) = &self.permits {
+            p.release();
         }
-        self.cv.notify_all();
     }
 
     /// Serves the pending evaluations and wakes the lanes. A panic while
@@ -904,7 +1090,11 @@ impl Batcher {
     fn serve_guarded(&self, st: &mut BatchState) {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(c) = self.test_panic_cell {
-                if st.pending.iter().any(|(_, r)| r.cell == c) {
+                if st
+                    .pending
+                    .iter()
+                    .any(|(_, r)| matches!(r.target, Target::Leaf { cell, .. } if cell == c))
+                {
                     panic!("test: a panic serving cell {c}");
                 }
             }
@@ -924,44 +1114,59 @@ impl Batcher {
 
     fn serve(st: &mut BatchState) {
         let pending = std::mem::take(&mut st.pending);
-        // Groups in order of their first request; requests in lane order.
-        let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by_key(|&k| pending[k].0);
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for k in order {
-            let r = &pending[k].1;
-            let same = |g: &Vec<usize>| {
-                let q = &pending[g[0]].1;
-                Arc::ptr_eq(&q.ops, &r.ops)
-                    && q.doc == r.doc
-                    && q.fs.epoch() == r.fs.epoch()
-                    && q.p.len() == r.p.len()
-                    && q.p
-                        .iter()
-                        .zip(&r.p)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-            };
-            match groups.iter_mut().find(|g| same(g)) {
-                Some(g) => g.push(k),
-                None => groups.push(vec![k]),
-            }
-        }
-        for g in groups {
-            let first = &pending[g[0]].1;
-            let mut times: Vec<u64> = g.iter().map(|&k| pending[k].1.t.to_bits()).collect();
-            times.sort_unstable();
-            times.dedup();
-            MIXED_TIME_LANES.fetch_max(times.len(), std::sync::atomic::Ordering::Relaxed);
-            let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
-            let res = first
-                .ops
-                .doc(first.doc)
-                .eval_requests(&reqs, &first.ops.coords);
-            for (&k, col) in g.iter().zip(res) {
-                st.done[pending[k].0] = Some(col);
-            }
+        for (&(lane, _), col) in pending.iter().zip(serve_requests(&pending)) {
+            st.done[lane] = Some(col);
         }
     }
+}
+
+/// Serves the evaluations `pending` (each a lane's request), one
+/// lane-program call per document, forcing set and parameter vector, each
+/// lane at its own time (U19); returns each request's output column, or why
+/// its evaluation failed, in `pending`'s order. Groups are in order of their
+/// first request and requests in lane order, so which lanes share a call is
+/// the same whoever serves them; a lane's value depends only on its own
+/// request either way (spec/partitioning.md §3.1 rules 4 and 5).
+fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>> {
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    order.sort_by_key(|&k| pending[k].0);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for k in order {
+        let r = &pending[k].1;
+        let same = |g: &Vec<usize>| {
+            let q = &pending[g[0]].1;
+            q.target.same_document(&r.target)
+                && q.fs.epoch() == r.fs.epoch()
+                && q.p.len() == r.p.len()
+                && q.p
+                    .iter()
+                    .zip(&r.p)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        match groups.iter_mut().find(|g| same(g)) {
+            Some(g) => g.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    let mut out: Vec<Option<Result<Vec<f64>, String>>> = (0..pending.len()).map(|_| None).collect();
+    for g in groups {
+        let first = &pending[g[0]].1;
+        let mut times: Vec<u64> = g.iter().map(|&k| pending[k].1.t.to_bits()).collect();
+        times.sort_unstable();
+        times.dedup();
+        MIXED_TIME_LANES.fetch_max(times.len(), std::sync::atomic::Ordering::Relaxed);
+        let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
+        let res = match &first.target {
+            Target::Leaf { ops, doc, .. } => ops.doc(*doc).eval_requests(&reqs),
+            Target::Cells { lanes, .. } => lanes.eval_requests(&reqs),
+        };
+        for (&k, col) in g.iter().zip(res) {
+            out[k] = Some(col);
+        }
+    }
+    out.into_iter()
+        .map(|r| r.expect("every request served"))
+        .collect()
 }
 
 /// Leaves a lane's pool when the lane's thread ends, however it ends: on a
@@ -974,5 +1179,485 @@ impl Drop for LaneGuard {
         if let Some(b) = &self.0 {
             b.leave(std::thread::panicking());
         }
+    }
+}
+
+/// The lane capacities a grouped subcycle's evaluations are served at
+/// (D231): the requests of one document fill as many calls of the largest
+/// capacity as they can, then of the next, and the rest are served one per
+/// call, so no call is padded. A padding lane costs as much as a busy one,
+/// which for a document whose cost is per cell (MOSAIC's ASTEM Jacobian,
+/// milliseconds a cell) would cost more than batching saves.
+pub(crate) const GROUP_LANE_LADDER: [usize; 3] = [1, 8, 64];
+
+/// A document evaluated at one cell per lane over a grouped subcycle's
+/// group sets (D231): the `Columns` lane programs of the cell program the
+/// group would call alone (EarthSciAST's `cell_program` is the same lane
+/// program with a gather from one whole-domain state), at the capacities of
+/// [`GROUP_LANE_LADDER`] up to the batch's, and where each lane's column
+/// lies in a whole-domain buffer. Each lane is gathered from its own
+/// group's state, so groups at different times and states share a call.
+pub(crate) struct CellLanes {
+    /// Ascending capacity; every one with the same lane layout.
+    docs: Vec<LaneDoc>,
+    /// Per input element, in fill order: its slot at the cell origin and
+    /// its block (an index into `axes`).
+    gather: Vec<(usize, usize)>,
+    /// Per element of a written block: its lane element, its slot at the
+    /// cell origin and its block.
+    scatter: Vec<(usize, usize, usize)>,
+    /// Per lane block, the whole-domain stride and storage origin of each
+    /// lane set's axis.
+    axes: Vec<Vec<(usize, i64)>>,
+    /// The cell's index range on each lane set.
+    extents: Vec<(i64, i64)>,
+    /// The evaluation profile's label of the batched calls.
+    label: String,
+}
+
+impl CellLanes {
+    /// The lane programs of `doc` over `sets` at the ladder's capacities up
+    /// to `max_lanes`, or `None` where the document has none (a rule reads
+    /// another cell along a set, a block without a set, a block with an
+    /// auxiliary input) or the capacities' layouts differ.
+    pub(crate) fn new(doc: &Document, sets: &[String], max_lanes: usize) -> Option<Arc<CellLanes>> {
+        let prog = doc.prog.program();
+        let kind = LaneKind::Columns {
+            sets: sets.to_vec(),
+        };
+        let mut caps: Vec<usize> = GROUP_LANE_LADDER
+            .iter()
+            .copied()
+            .filter(|&c| c <= max_lanes)
+            .collect();
+        if caps.is_empty() {
+            caps.push(max_lanes.max(1));
+        }
+        let mut docs = Vec::with_capacity(caps.len());
+        for &cap in &caps {
+            let lanes = prog.lanes(kind.clone(), cap).ok()?;
+            let layout = lanes.layout().clone();
+            if !layout.aux.is_empty() {
+                return None;
+            }
+            docs.push((lanes, layout));
+        }
+        let first = &docs[0].1;
+        if docs.iter().any(|(_, l)| {
+            l.u.len() != first.u.len()
+                || l.u
+                    .iter()
+                    .zip(&first.u)
+                    .any(|(a, b)| a.name != b.name || a.offset != b.offset)
+                || l.u_len / l.capacity != first.u_len / first.capacity
+        }) {
+            return None;
+        }
+        let whole = prog.layout();
+        let writes: std::collections::HashSet<&str> =
+            prog.writes().iter().map(String::as_str).collect();
+        let mut gather = Vec::new();
+        let mut fill: Vec<(usize, Source)> = Vec::new();
+        let mut scatter = Vec::new();
+        let mut axes = Vec::new();
+        let mut extents = vec![(1i64, 0i64); sets.len()];
+        for b in &first.u {
+            let wb = whole.block(&b.name)?;
+            let mut cell_axes = vec![(0usize, 0i64); sets.len()];
+            let mut inner: Vec<(usize, i64, i64)> = Vec::new();
+            for (d, set) in wb.sets.iter().enumerate() {
+                let (lo, hi) = wb.storage[d];
+                match sets.iter().position(|s| s == set) {
+                    Some(k) => {
+                        cell_axes[k] = (wb.strides[d], lo);
+                        extents[k] = (lo, hi);
+                    }
+                    None => inner.push((wb.strides[d], lo, hi)),
+                }
+            }
+            if sets.iter().any(|s| !wb.sets.contains(s)) {
+                return None;
+            }
+            // The column, first inner axis fastest (the lane layout's order).
+            let mut column = vec![wb.base];
+            for &(stride, lo, hi) in &inner {
+                let n = (hi - lo + 1).max(0) as usize;
+                let mut next = Vec::with_capacity(column.len() * n);
+                for j in 0..n {
+                    next.extend(column.iter().map(|&c| c + j * stride));
+                }
+                column = next;
+            }
+            if column.len() != b.extents.iter().product::<usize>().max(1) {
+                return None;
+            }
+            let k = axes.len();
+            axes.push(cell_axes);
+            let written = writes.contains(b.name.as_str());
+            for (e, &slot) in column.iter().enumerate() {
+                gather.push((slot, k));
+                fill.push((b.offset + e, Source::Leaf(0)));
+                if written {
+                    scatter.push((b.offset + e, slot, k));
+                }
+            }
+        }
+        let docs = docs
+            .into_iter()
+            .map(|(lanes, layout)| LaneDoc {
+                u_len: layout.u_len,
+                aux_len: layout.aux_len,
+                lanes,
+                prog: doc.prog.clone(),
+                p_of: doc.p_index.clone(),
+                array_inputs: doc.array_inputs.clone(),
+                u_fill: fill.clone(),
+                aux_fill: Vec::new(),
+                pool: Mutex::new(Vec::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+            .collect();
+        Some(Arc::new(CellLanes {
+            docs,
+            gather,
+            scatter,
+            axes,
+            extents,
+            label: format!("{}@lanes", doc.label),
+        }))
+    }
+
+    /// The whole-domain offset of `cell` in lane block `k`.
+    fn offset(&self, k: usize, cell: &[i32]) -> usize {
+        self.axes[k]
+            .iter()
+            .zip(cell)
+            .map(|(&(stride, lo), &c)| (i64::from(c) - lo) as usize * stride)
+            .sum()
+    }
+
+    /// Whether `cell` lies inside every lane set's range.
+    pub(crate) fn holds(&self, cell: &[i32]) -> bool {
+        cell.len() == self.extents.len()
+            && cell
+                .iter()
+                .zip(&self.extents)
+                .all(|(&c, &(lo, hi))| i64::from(c) >= lo && i64::from(c) <= hi)
+    }
+
+    /// The request of an evaluation of the document at `cell` with the
+    /// whole-domain state `u`, parameters `p` (the program's), time `t` and
+    /// forcing set `fs`: the cell's column of `u`.
+    fn request(
+        self: &Arc<Self>,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+    ) -> Request {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let col: Vec<f64> = self
+            .gather
+            .iter()
+            .map(|&(slot, k)| u[slot + offs[k]])
+            .collect();
+        Request {
+            target: Target::Cells {
+                lanes: Arc::clone(self),
+                cell: cell.to_vec(),
+            },
+            u: col,
+            aux: Vec::new(),
+            p: p.to_vec(),
+            t,
+            fs: fs.clone(),
+        }
+    }
+
+    /// Writes a served column `out` of the evaluation at `cell` into `du`
+    /// (whole-domain layout): the cell's rows of every written state;
+    /// every other element of `du` is left as it was.
+    fn scatter(&self, out: &[f64], cell: &[i32], du: &mut [f64]) {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        for &(o, slot, k) in &self.scatter {
+            du[slot + offs[k]] = out[o];
+        }
+    }
+
+    /// Evaluates the document at `cell` with the whole-domain state `u`,
+    /// parameters `p` (the program's), time `t` and forcing set `fs`
+    /// through the lane batch `b` (lane `lane`), and writes the cell's
+    /// rows of every written state into `du` (whole-domain layout); every
+    /// other element of `du` is left as it was.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_into(
+        self: &Arc<Self>,
+        b: &Batcher,
+        lane: usize,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+        du: &mut [f64],
+    ) -> Result<(), String> {
+        let r = self.request(u, p, t, fs, cell);
+        let out = b.submit(lane, r)?;
+        self.scatter(&out, cell, du);
+        Ok(())
+    }
+
+    /// Serves `reqs` (one document, one forcing set, equal parameters) in
+    /// calls of the largest capacity they fill, then the next, and so on
+    /// down to one lane per call (no padding).
+    fn eval_requests(&self, reqs: &[&Request]) -> Vec<Result<Vec<f64>, String>> {
+        MAX_GROUP_LANES.fetch_max(reqs.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut at = 0;
+        while at < reqs.len() {
+            let rest = reqs.len() - at;
+            let doc = self
+                .docs
+                .iter()
+                .rev()
+                .find(|d| d.lanes.capacity() <= rest)
+                .unwrap_or_else(|| self.docs.first().expect("a capacity"));
+            let take = rest.min(doc.lanes.capacity());
+            GROUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
+            out.extend(crate::planned::eval_profile::time(&self.label, || {
+                doc.eval_requests(&reqs[at..at + take])
+            }));
+            at += take;
+        }
+        out
+    }
+}
+
+thread_local! {
+    /// The lane batch the calling thread is a lane of, and its lane (a
+    /// grouped subcycle's group run as a lane, D231).
+    static CELL_BATCH: std::cell::RefCell<Option<(Arc<Batcher>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, the calling thread is lane `lane` of the batch `b`: the
+/// evaluations it makes at a group's cell are posted to `b`. On drop the
+/// lane leaves the batch, however the thread ends.
+pub(crate) struct CellBatchLane {
+    b: Arc<Batcher>,
+}
+
+impl CellBatchLane {
+    pub(crate) fn enter(b: Arc<Batcher>, lane: usize) -> CellBatchLane {
+        b.start();
+        CELL_BATCH.with(|c| *c.borrow_mut() = Some((Arc::clone(&b), lane)));
+        CellBatchLane { b }
+    }
+}
+
+impl Drop for CellBatchLane {
+    fn drop(&mut self) {
+        CELL_BATCH.with(|c| *c.borrow_mut() = None);
+        self.b.leave(std::thread::panicking());
+    }
+}
+
+/// The lane batch of the calling thread, if it is a lane of one.
+pub(crate) fn cell_batch() -> Option<(Arc<Batcher>, usize)> {
+    CELL_BATCH.with(|c| c.borrow().clone())
+}
+
+// ---------------------------------------------------------------------------
+// Lock-step rounds (D232).
+// ---------------------------------------------------------------------------
+
+/// A round in progress on this thread ([`round`]).
+struct RoundState {
+    /// The second pass: evaluations take their served columns.
+    replay: bool,
+    /// The lane whose code runs.
+    lane: usize,
+    /// The first pass's requests, by lane.
+    pending: Vec<(usize, Request)>,
+    /// Per lane, its served requests in the order it made them.
+    served: Vec<std::collections::VecDeque<Served>>,
+}
+
+/// A request and the columns served for it.
+type Served = (Request, Result<Vec<f64>, String>);
+
+thread_local! {
+    static ROUND: std::cell::RefCell<Option<RoundState>> = const { std::cell::RefCell::new(None) };
+    static COLLECT_OUTPUT: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lanes of lock-step rounds whose evaluation was served from a batched
+/// call, and lanes whose evaluation in the second pass was not the one
+/// collected (evaluated alone instead), over the process: how the tests
+/// see the paths taken.
+pub static ROUND_LANES_SERVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub static ROUND_LANES_MISSED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One evaluation round of a lock-step batch (D232) on the calling thread.
+/// `f(l)` runs lane `l`'s code for the round, which evaluates documents at
+/// the lane's cells (inside the lane's cell scope, which `f` enters); it
+/// runs twice for every lane. In the first pass an evaluation that a
+/// document's lane programs can serve ([`CellLanes`]) is only collected,
+/// and its result there is not used; then every collected evaluation is
+/// served, one lane-program call per document, forcing set and parameter
+/// vector, as a batch's are ([`serve_requests`]); in the second pass each
+/// evaluation takes its served column when it is the same request (the
+/// same document, cell, inputs, parameters, time and forcing set, bit for
+/// bit), and is evaluated alone otherwise (one whose inputs came from an
+/// earlier evaluation of the same pass). So `f`'s effects are those of
+/// its second pass, with every value the cell program's (spec/
+/// partitioning.md §3.1 rule 4), whatever the batch. `f` must do the same
+/// thing given the same state: its first pass's effects are overwritten by
+/// its second's.
+pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ROUND.with(|r| *r.borrow_mut() = None);
+        }
+    }
+    let n = lanes.iter().max().map_or(0, |&l| l + 1);
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        assert!(r.is_none(), "a lock-step round inside another");
+        *r = Some(RoundState {
+            replay: false,
+            lane: 0,
+            pending: Vec::new(),
+            served: (0..n).map(|_| std::collections::VecDeque::new()).collect(),
+        });
+    });
+    let _clear = Clear;
+    let set_lane = |l: usize| {
+        ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
+    };
+    let prof = crate::planned::eval_profile::enabled();
+    let clock = std::time::Instant::now();
+    for &l in lanes {
+        set_lane(l);
+        f(l);
+    }
+    if prof {
+        crate::planned::eval_profile::add(
+            "lock-step round: collect",
+            clock.elapsed().as_secs_f64(),
+        );
+    }
+    let pending =
+        ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
+    let clock = std::time::Instant::now();
+    let res = serve_requests(&pending);
+    if prof {
+        crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
+    }
+    let clock = std::time::Instant::now();
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        let st = r.as_mut().expect("a round");
+        st.replay = true;
+        for ((lane, req), col) in pending.into_iter().zip(res) {
+            st.served[lane].push_back((req, col));
+        }
+    });
+    for &l in lanes {
+        set_lane(l);
+        f(l);
+    }
+    if prof {
+        crate::planned::eval_profile::add("lock-step round: replay", clock.elapsed().as_secs_f64());
+    }
+}
+
+/// Whether the calling thread is in the first pass of a [`round`], where
+/// an evaluation's result is not used.
+pub(crate) fn round_collecting() -> bool {
+    ROUND.with(|r| r.borrow().as_ref().is_some_and(|st| !st.replay))
+}
+
+/// A document without a lane program produces no request in the collect
+/// pass. Its consumer still expects a buffer of the document's output size.
+/// The replay replaces all effects of consuming these placeholder values.
+pub(crate) fn with_collect_output<R>(len: usize, f: impl FnOnce(&[f64]) -> R) -> R {
+    COLLECT_OUTPUT.with(|buffer| {
+        let mut values = std::mem::take(&mut *buffer.borrow_mut());
+        values.resize(len, 0.0);
+        let result = f(&values);
+        *buffer.borrow_mut() = values;
+        result
+    })
+}
+
+/// Whether the calling thread is in a [`round`].
+pub(crate) fn in_round() -> bool {
+    ROUND.with(|r| r.borrow().is_some())
+}
+
+/// Whether two requests are the same evaluation, bit for bit.
+fn same_request(a: &Request, b: &Request) -> bool {
+    let bits = |x: &[f64], y: &[f64]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
+    };
+    a.target.same_document(&b.target)
+        && a.target.coords() == b.target.coords()
+        && a.t.to_bits() == b.t.to_bits()
+        && a.fs.epoch() == b.fs.epoch()
+        && bits(&a.p, &b.p)
+        && bits(&a.u, &b.u)
+        && bits(&a.aux, &b.aux)
+}
+
+impl CellLanes {
+    /// Inside a [`round`]: the evaluation of the document at `cell` (as
+    /// [`CellLanes::eval_into`] takes it). In the first pass it is
+    /// collected and `du` is left as it was; in the second, `du` gets its
+    /// served column, or its value alone. `None` outside a round.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn round_eval(
+        self: &Arc<Self>,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+        du: &mut [f64],
+    ) -> Option<Result<(), String>> {
+        let req = self.request(u, p, t, fs, cell);
+        let served = ROUND.with(|r| {
+            let mut r = r.borrow_mut();
+            let st = r.as_mut()?;
+            if !st.replay {
+                let lane = st.lane;
+                st.pending.push((lane, req));
+                return Some(None);
+            }
+            let lane = st.lane;
+            let next = st.served.get_mut(lane).and_then(|q| q.pop_front());
+            Some(Some(match next {
+                Some((q, col)) if same_request(&q, &req) => Ok(col),
+                _ => Err(req),
+            }))
+        })?;
+        let col = match served {
+            None => return Some(Ok(())),
+            Some(Ok(col)) => {
+                ROUND_LANES_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                col
+            }
+            Some(Err(req)) => {
+                ROUND_LANES_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let doc = self.docs.first().expect("a capacity");
+                doc.eval_requests(&[&req]).pop().expect("one request")
+            }
+        };
+        Some(col.map(|c| self.scatter(&c, cell, du)))
     }
 }

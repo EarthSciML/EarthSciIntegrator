@@ -29,6 +29,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The default number of a grouped subcycle's groups run as lanes of one
+/// batch (D231, D232): 64. Lock-step batches (D232) serve the subcycles
+/// they are certified for and made EqWeFiC's MOSAIC column step a few
+/// percent faster on one thread and no slower on sixteen, bit for bit the
+/// same; pooled batches (D231), slower there, run only when asked for.
+pub const DEFAULT_GROUP_LANES: usize = 64;
+
+/// The default fewest groups a lock-step batch must hold for a grouped
+/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
+/// call above one lane. A smaller batch's calls are of one lane each, so it
+/// would pay for building lane programs and gain nothing; its groups run
+/// alone instead.
+pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
+
+/// The size of a grouped subcycle's lock-step batches (D232) with `lanes`
+/// lanes, `groups` groups and `threads` threads: at most the lane count and
+/// `ceil(groups / threads)`, so that no thread is left without a batch;
+/// `None`, every group alone, when that is below `min` (and below 2 in any
+/// case), whose calls would be of one lane each.
+pub fn lockstep_batch(lanes: usize, groups: usize, threads: usize, min: usize) -> Option<usize> {
+    let cap = lanes.min(groups.div_ceil(threads.max(1)));
+    (cap >= min.max(2)).then_some(cap)
+}
+
 /// A node of the built schedule.
 #[derive(Debug, Clone)]
 pub enum SNode {
@@ -864,6 +888,18 @@ pub struct Schedule<T: Scalar> {
     /// The threads a grouped subcycle's groups run on (D208): a run-time
     /// option, which changes no result. Default 1.
     group_threads: std::sync::atomic::AtomicUsize,
+    /// How many groups of a grouped subcycle run as lanes of one batch,
+    /// their evaluations at their cells served together (D231): a run-time
+    /// option, which changes no result. 1 runs every group alone.
+    group_lanes: std::sync::atomic::AtomicUsize,
+    /// Whether the groups of a grouped subcycle that lock-step batches do
+    /// not serve run as lanes of pooled batches (D231): a run-time option,
+    /// which changes no result. Default false.
+    group_pooled: std::sync::atomic::AtomicBool,
+    /// The fewest groups a lock-step batch must hold for a grouped
+    /// subcycle to run in lock-step batches (D232): a run-time option,
+    /// which changes no result.
+    group_min_lockstep: std::sync::atomic::AtomicUsize,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -922,6 +958,9 @@ impl<T: Scalar> Schedule<T> {
             splits: Vec::new(),
             split_hold_first: Vec::new(),
             group_threads: std::sync::atomic::AtomicUsize::new(1),
+            group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
+            group_pooled: std::sync::atomic::AtomicBool::new(false),
+            group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
         };
         if needs.adjoint {
@@ -3419,6 +3458,76 @@ pub enum AdjRecord<T> {
 }
 
 /// Executes the schedule over one macro step.
+#[path = "schedule_lockstep.rs"]
+mod lockstep;
+
+/// What a group run on its own copy of the state left (D208): merged in
+/// group order by [`Exec::groups_parallel`].
+struct GroupDone<T> {
+    n: Result<usize, Error>,
+    /// Values at the group's written DOFs in `GroupRun::writes` order.
+    values: Vec<T>,
+    /// The persistent state of the group's leaves in `GroupRun::leaves` order.
+    persist: Vec<LeafPersist>,
+    tape: Vec<TapeRecord>,
+    occ: HashMap<String, usize>,
+    rhs_calls: u64,
+    integral: f64,
+    invocation_failure: Option<InvocationFailure>,
+}
+
+/// What a group run on its own copy of the state takes from the run of its
+/// grouped subcycle ([`ExecSeed::exec`]).
+struct ExecSeed<'a, T: Scalar> {
+    sched: &'a Schedule<T>,
+    problem: &'a ToyProblem<T>,
+    initial_defaults: Option<&'a [T]>,
+    p: &'a std::borrow::Cow<'a, [f64]>,
+    macro_index: usize,
+    macro_dt: f64,
+    tight_newton: bool,
+    every_last: &'a HashMap<String, f64>,
+    t_start: f64,
+    min_map_time: f64,
+}
+
+impl<'a, T: Scalar> ExecSeed<'a, T> {
+    /// A run of one group with its own persistent state `persist`, an empty
+    /// tape and no replay, adjoint or sampling; `stop` is the group threads'
+    /// first failure and the group's index.
+    fn exec<'b>(
+        &'b self,
+        persist: &'b mut [LeafPersist],
+        stop: Option<(&'b std::sync::atomic::AtomicUsize, usize)>,
+    ) -> Exec<'b, 'b, T> {
+        Exec {
+            sched: self.sched,
+            problem: self.problem,
+            initial_defaults: self.initial_defaults,
+            p: self.p.clone(),
+            macro_index: self.macro_index,
+            macro_dt: self.macro_dt,
+            persist,
+            replay: None,
+            tape_out: Vec::new(),
+            adj: None,
+            stops: Vec::new(),
+            no_reuse: Vec::new(),
+            stop_states: Vec::new(),
+            sample: None,
+            rhs_calls: 0,
+            integral: 0.0,
+            occ: HashMap::new(),
+            tight_newton: self.tight_newton,
+            every_last: self.every_last.clone(),
+            t_start: self.t_start,
+            min_map_time: self.min_map_time,
+            stop,
+            invocation_failure: None,
+        }
+    }
+}
+
 struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
@@ -3446,6 +3555,7 @@ struct Exec<'a, 's, T: Scalar> {
     /// The integral term's increment over this macro step (D26).
     integral: f64,
     occ: HashMap<String, usize>,
+    invocation_failure: Option<InvocationFailure>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
     /// The end of each `every` node's last firing, by id (§4.9), and the
@@ -3458,6 +3568,84 @@ struct Exec<'a, 's, T: Scalar> {
     /// failed, shared by the threads, and this group's index. A group after
     /// a failed one stops at its next substep: its result is never merged.
     stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
+}
+
+/// A run error's invocation path and local group occurrence. Its byte range
+/// identifies the path without touching other paths in the diagnostics.
+struct InvocationFailure {
+    id: String,
+    occurrence: usize,
+    path: std::ops::Range<usize>,
+}
+
+impl InvocationFailure {
+    fn new(
+        id: &str,
+        occurrence: usize,
+        path: &str,
+        mut before: String,
+        after: &str,
+    ) -> (Error, Self) {
+        let start = before.len();
+        before.push_str(path);
+        let end = before.len();
+        before.push_str(after);
+        (
+            Error::Run(before),
+            Self {
+                id: id.to_owned(),
+                occurrence,
+                path: start..end,
+            },
+        )
+    }
+
+    fn renumber(self, error: &mut Error, macro_index: usize, base: &HashMap<String, usize>) {
+        if let Error::Run(message) = error {
+            let occurrence = self.occurrence + base.get(&self.id).copied().unwrap_or_default();
+            message.replace_range(
+                self.path,
+                &invocation_path(macro_index, &self.id, occurrence),
+            );
+        }
+    }
+}
+
+/// Starts every worker before any lane joins the evaluation rendezvous.
+fn run_pooled_group_batch(
+    batch: &[usize],
+    permits: &Arc<crate::lanes::Permits>,
+    run_one: &(impl Fn(usize) + Sync),
+    #[cfg(test)] fail_spawn: Option<usize>,
+) -> std::io::Result<()> {
+    let start = std::sync::RwLock::new(false);
+    let batcher = Arc::new(crate::lanes::Batcher::with_permits(
+        batch.len(),
+        Arc::clone(permits),
+    ));
+    std::thread::scope(|scope| {
+        let mut ready = start.write().expect("batch startup gate");
+        for (lane, &group) in batch.iter().enumerate() {
+            #[cfg(test)]
+            if fail_spawn == Some(lane) {
+                return Err(std::io::Error::other("injected pooled lane spawn failure"));
+            }
+            let batcher = Arc::clone(&batcher);
+            let start = &start;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                // A failed spawn drops the lock with `ready` still false.
+                let ready = *start
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ready {
+                    let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
+                    run_one(group);
+                }
+            })?;
+        }
+        *ready = true;
+        Ok(())
+    })
 }
 
 /// Refuse changes to the immutable values baked into an operator's build.
@@ -3556,11 +3744,41 @@ fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
 }
 
 impl<'a, T: Scalar> Exec<'a, '_, T> {
+    fn group_done(
+        self,
+        group: &GroupRun,
+        n: Result<usize, Error>,
+        u: &[T],
+        persist: Vec<LeafPersist>,
+    ) -> GroupDone<T> {
+        let writes = group.writes.as_ref().expect("a parallel group's writes");
+        GroupDone {
+            n,
+            values: writes.iter().map(|&j| u[j]).collect(),
+            persist,
+            tape: self.tape_out,
+            occ: self.occ,
+            rhs_calls: self.rhs_calls,
+            integral: self.integral,
+            invocation_failure: self.invocation_failure,
+        }
+    }
+
     fn path(&mut self, id: &str) -> String {
         let occurrence = self.occ.entry(id.to_string()).or_insert(0);
         let path = invocation_path(self.macro_index, id, *occurrence);
         *occurrence += 1;
         path
+    }
+
+    fn invocation_error(&mut self, id: &str, path: &str, before: String, after: &str) -> Error {
+        let occurrence = self.occ[id] - 1;
+        let (error, invocation_failure) =
+            InvocationFailure::new(id, occurrence, path, before, after);
+        if self.stop.is_some() {
+            self.invocation_failure = Some(invocation_failure);
+        }
+        error
     }
 
     fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
@@ -4388,21 +4606,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         limits: &Option<usize>,
         tolerance: Option<&GroupTolerance>,
         threads: usize,
+        lanes: usize,
+        lockstep: Option<&[(String, usize)]>,
         u: &mut [T],
         t0: f64,
         t1: f64,
     ) -> Result<Vec<usize>, Error> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
-        struct Done<T> {
-            n: Result<usize, Error>,
-            u: Vec<T>,
-            persist: Vec<LeafPersist>,
-            tape: Vec<TapeRecord>,
-            occ: HashMap<String, usize>,
-            rhs_calls: u64,
-            integral: f64,
-        }
         // The groups are handed out costliest first by their last
         // invocation's wall time (D216), in group order before the first and
         // among equal costs; the merge below is in group order whatever
@@ -4412,76 +4623,154 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let next = AtomicUsize::new(0);
         // The lowest index of a group that failed, or `usize::MAX`.
         let first_failed = AtomicUsize::new(usize::MAX);
-        let slots: Vec<Mutex<Option<Done<T>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
-        let (sched, p, persist) = (self.sched, &self.p, &*self.persist);
-        let (macro_index, macro_dt) = (self.macro_index, self.macro_dt);
-        let (tight_newton, t_start, min_map_time) =
-            (self.tight_newton, self.t_start, self.min_map_time);
-        let every_last = &self.every_last;
-        let initial_defaults = self.initial_defaults;
-        let problem = self.problem;
+        let slots: Vec<Mutex<Option<GroupDone<T>>>> =
+            groups.iter().map(|_| Mutex::new(None)).collect();
+        let seed = ExecSeed {
+            sched: self.sched,
+            problem: self.problem,
+            initial_defaults: self.initial_defaults,
+            p: &self.p,
+            macro_index: self.macro_index,
+            macro_dt: self.macro_dt,
+            tight_newton: self.tight_newton,
+            every_last: &self.every_last,
+            t_start: self.t_start,
+            min_map_time: self.min_map_time,
+        };
+        let persist: &[LeafPersist] = &*self.persist;
         let u0: &[T] = u;
-        let work = || {
-            while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let run_one = |g: usize| {
+            {
                 // Work is ordered by cost, so a later slot can still name an
                 // earlier group. Skip only the groups after the first failure.
                 if first_failed.load(Ordering::Relaxed) < g {
-                    continue;
+                    return;
                 }
                 let started = std::time::Instant::now();
                 let mut uu = u0.to_vec();
                 let mut pp = persist.to_vec();
-                let mut ex = Exec {
-                    sched,
-                    problem,
-                    initial_defaults,
-                    p: p.clone(),
-                    macro_index,
-                    macro_dt,
-                    persist: &mut pp,
-                    replay: None,
-                    tape_out: Vec::new(),
-                    adj: None,
-                    stops: Vec::new(),
-                    no_reuse: Vec::new(),
-                    stop_states: Vec::new(),
-                    sample: None,
-                    rhs_calls: 0,
-                    integral: 0.0,
-                    occ: HashMap::new(),
-                    tight_newton,
-                    every_last: every_last.clone(),
-                    t_start,
-                    min_map_time,
-                    stop: Some((&first_failed, g)),
-                };
+                let mut ex = seed.exec(&mut pp, Some((&first_failed, g)));
                 let n = ex.run_group(
                     &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
                 );
                 if n.is_err() {
                     first_failed.fetch_min(g, Ordering::Relaxed);
                 }
-                let (tape, occ, rhs_calls, integral) =
-                    (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+                let persist = groups[g]
+                    .leaves
+                    .iter()
+                    .map(|&k| std::mem::replace(&mut ex.persist[k], LeafPersist::new(None)))
+                    .collect();
+                let done = ex.group_done(&groups[g], n, &uu, persist);
                 let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
-                *slots[g].lock().expect("group slot") = Some(Done {
-                    n,
-                    u: uu,
-                    persist: pp,
-                    tape,
-                    occ,
-                    rhs_calls,
-                    integral,
-                });
+                *slots[g].lock().expect("group slot") = Some(done);
             }
         };
-        // A panic in any group is re-raised here, after every thread ends.
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(work);
-            }
-        });
+        if let Some(leaves) = lockstep {
+            // D232: the groups in lock-step batches, each batch driven by
+            // one thread, every lane through the same stages together. A
+            // batch holds at most `lanes` groups, and fewer when that
+            // leaves a thread without a batch; which groups share a batch
+            // changes no result.
+            let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
+            debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
+            let batches: Vec<&[usize]> = order.chunks(cap).collect();
+            let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
+            let run_batch = || {
+                while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let started = std::time::Instant::now();
+                    let done = lockstep::batch(
+                        &seed,
+                        groups,
+                        leaves,
+                        batch,
+                        sets,
+                        spec,
+                        u0,
+                        persist,
+                        t0,
+                        t1,
+                        &first_failed,
+                    );
+                    // Each group's share of the batch's time, by attempts
+                    // (D216 orders groups by cost; it changes no result).
+                    let nanos = started.elapsed().as_nanos() as f64;
+                    let total: u64 = done.iter().map(|d| d.2).sum::<u64>().max(1);
+                    for (g, d, attempts) in done {
+                        let share = nanos * attempts as f64 / total as f64;
+                        groups[g]
+                            .cost
+                            .store((share as u64).max(1), Ordering::Relaxed);
+                        *slots[g].lock().expect("group slot") = Some(d);
+                    }
+                }
+            };
+            // A panic in any batch is re-raised here, after every thread ends.
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(batches.len()).max(1) {
+                    s.spawn(run_batch);
+                }
+            });
+        } else if lanes > 1 {
+            // D231: the groups in batches of `lanes`, costliest first, each
+            // group a lane on a thread of its own whose evaluations at its
+            // cell are served with the batch's other lanes in one
+            // lane-program call. At most `threads` lanes run their own code
+            // at once, over every batch.
+            let permits = Arc::new(crate::lanes::Permits::new(threads));
+            let batches: Vec<&[usize]> = order.chunks(lanes).collect();
+            let spawn_failed = AtomicBool::new(false);
+            let spawn_error = |err| {
+                spawn_failed.store(true, Ordering::Relaxed);
+                Error::Run(format!("could not start a pooled group thread: {err}"))
+            };
+            let run_batch = || -> Result<(), Error> {
+                while !spawn_failed.load(Ordering::Relaxed) {
+                    let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    run_pooled_group_batch(
+                        batch,
+                        &permits,
+                        &run_one,
+                        #[cfg(test)]
+                        None,
+                    )
+                    .map_err(spawn_error)?;
+                }
+                Ok(())
+            };
+            // A panic in any group is re-raised here, after every thread ends.
+            std::thread::scope(|s| -> Result<(), Error> {
+                let mut workers = Vec::new();
+                for _ in 0..threads.min(batches.len()) {
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(s, run_batch)
+                            .map_err(spawn_error)?,
+                    );
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                }
+                Ok(())
+            })?;
+        } else {
+            let work = || {
+                while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    run_one(g);
+                }
+            };
+            // A panic in any group is re-raised here, after every thread ends.
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(work);
+                }
+            });
+        }
         let mut counts = Vec::with_capacity(groups.len());
         for (gr, slot) in groups.iter().zip(slots) {
             // Every group up to the first failed one ran to its end: the
@@ -4491,11 +4780,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .expect("group slot")
                 .expect("every group before a failed one ran");
             let writes = gr.writes.as_ref().expect("checked by the caller");
-            for &j in writes {
-                u[j] = d.u[j];
+            for (&j, value) in writes.iter().zip(d.values) {
+                u[j] = value;
             }
-            for &k in &gr.leaves {
-                self.persist[k] = d.persist[k].clone();
+            for (&k, persist) in gr.leaves.iter().zip(d.persist) {
+                self.persist[k] = persist;
             }
             // The group's invocation paths continue each id's occurrences
             // from the groups before it (spec/tape.md §1).
@@ -4503,12 +4792,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
                 self.tape_out.push(r);
             }
+            let mut n = d.n;
+            if let (Some(failure), Err(error)) = (d.invocation_failure, &mut n) {
+                failure.renumber(error, self.macro_index, &self.occ);
+            }
             for (id, k) in d.occ {
                 *self.occ.entry(id).or_insert(0) += k;
             }
             self.rhs_calls += d.rhs_calls;
             debug_assert!(d.integral == 0.0, "no group has an integrand");
-            counts.push(d.n?);
+            counts.push(n?);
         }
         Ok(counts)
     }
@@ -4518,6 +4811,68 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
             None => Cow::Borrowed(plan),
         }
+    }
+
+    /// After leaf `idx`'s invocation at `path` over `[t0, t0 + delta]`: its
+    /// counts and tape record, and the error a return code other than
+    /// Success raises (under replay, `replayed_rejected` is the recorded
+    /// rejected count).
+    fn leaf_record(
+        &mut self,
+        idx: usize,
+        path: String,
+        t0: f64,
+        delta: f64,
+        out: &crate::leaf::LeafOutcome<T>,
+        replayed_rejected: Option<u64>,
+    ) -> Result<(), Error> {
+        let leaf = &self.sched.leaves[idx];
+        self.rhs_calls += out.rhs_calls;
+        self.integral += out.integral;
+        self.stop_states.extend(out.stop_states.iter().cloned());
+        self.tape_out.push(TapeRecord::Leaf {
+            path: path.clone(),
+            t: t0,
+            dt: delta,
+            steps: out.steps.clone(),
+            accepted: out.accepted,
+            rejected: replayed_rejected.unwrap_or(out.rejected),
+            retcode: out.retcode,
+            clips: out.clips.clone(),
+            cells: match &out.units {
+                Some(crate::leaf::UnitOutcome::Cells(c)) => Some(c.clone()),
+                _ => None,
+            },
+            shards: match &out.units {
+                Some(crate::leaf::UnitOutcome::Shards(s)) => Some(s.clone()),
+                _ => None,
+            },
+        });
+        if out.retcode != Retcode::Success {
+            // Under `dt_scope` `cell` or `shard`, the unit that failed
+            // and why its operators did (spec/partitioning.md §2.3).
+            let unit = out
+                .failure
+                .as_ref()
+                .map(|f| format!(", at {f}"))
+                .unwrap_or_default();
+            // Why an operator's evaluation failed, when one did.
+            let faults: String = leaf
+                .ops
+                .iter()
+                .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
+                .collect();
+            return Err(self.invocation_error(
+                &leaf.id,
+                &path,
+                format!(
+                    "leaf {} ({}) returned {:?} at ",
+                    leaf.id, leaf.alg, out.retcode
+                ),
+                &format!("{unit}{faults}"),
+            ));
+        }
+        Ok(())
     }
 
     fn exec(
@@ -4652,46 +5007,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     None
                 };
                 let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
-                self.rhs_calls += out.rhs_calls;
-                self.integral += out.integral;
-                self.stop_states.extend(out.stop_states.iter().cloned());
-                self.tape_out.push(TapeRecord::Leaf {
-                    path: path.clone(),
-                    t: t0,
-                    dt: delta,
-                    steps: out.steps.clone(),
-                    accepted: out.accepted,
-                    rejected: replayed_rejected.unwrap_or(out.rejected),
-                    retcode: out.retcode,
-                    clips: out.clips.clone(),
-                    cells: match &out.units {
-                        Some(crate::leaf::UnitOutcome::Cells(c)) => Some(c.clone()),
-                        _ => None,
-                    },
-                    shards: match &out.units {
-                        Some(crate::leaf::UnitOutcome::Shards(s)) => Some(s.clone()),
-                        _ => None,
-                    },
-                });
-                if out.retcode != Retcode::Success {
-                    // Under `dt_scope` `cell` or `shard`, the unit that failed
-                    // and why its operators did (spec/partitioning.md §2.3).
-                    let unit = out
-                        .failure
-                        .as_ref()
-                        .map(|f| format!(", at {f}"))
-                        .unwrap_or_default();
-                    // Why an operator's evaluation failed, when one did.
-                    let faults: String = leaf
-                        .ops
-                        .iter()
-                        .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
-                        .collect();
-                    return Err(Error::Run(format!(
-                        "leaf {} ({}) returned {:?} at {path}{unit}{faults}",
-                        leaf.id, leaf.alg, out.retcode
-                    )));
-                }
+                self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
                         leaf: *idx,
@@ -4899,9 +5215,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
                         )?;
                         if !o.ok {
-                            return Err(Error::Run(format!(
-                                "solve node {id} ({path}) did not converge at t = {t0} (SolveFailure)"
-                            )));
+                            return Err(self.invocation_error(
+                                id,
+                                &path,
+                                format!("solve node {id} ("),
+                                &format!(") did not converge at t = {t0} (SolveFailure)"),
+                            ));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
                         let last_pass: Vec<f64> = o.last_pass.concat();
@@ -4947,9 +5266,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 for (n, pairs) in &s.last_pass {
                     let n = *n;
                     if off + n > last_pass.len() {
-                        return Err(Error::Run(format!(
-                            "solve node {id} ({path}): the relax last_pass values are shorter than its targets"
-                        )));
+                        return Err(self.invocation_error(
+                            id,
+                            &path,
+                            format!("solve node {id} ("),
+                            "): the relax last_pass values are shorter than its targets",
+                        ));
                     }
                     for &(e, j) in pairs {
                         u[j] = T::from_f64(last_pass[off + e]);
@@ -5120,11 +5442,41 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_threads
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let counts = if threads > 1
-                    && self.adj.is_none()
+                let lanes = self
+                    .sched
+                    .group_lanes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(groups.len());
+                let profiled = crate::planned::eval_profile::enabled().then(|| {
+                    (
+                        std::time::Instant::now(),
+                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
+                    )
+                });
+                let concurrent = self.adj.is_none()
                     && self.sample.is_none()
-                    && groups.iter().all(|gr| gr.writes.is_some())
-                {
+                    && groups.iter().all(|gr| gr.writes.is_some());
+                // D232: lock-step batches where the groups' children are
+                // leaves the lane kernel serves; elsewhere the pooled
+                // batches of D231 only when asked for.
+                let min_cap = self
+                    .sched
+                    .group_min_lockstep
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let lockstep = (concurrent
+                    && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
+                .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
+                .flatten();
+                let pooled = self
+                    .sched
+                    .group_pooled
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let lanes = if lockstep.is_some() || pooled {
+                    lanes
+                } else {
+                    1
+                };
+                let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
                         sets,
@@ -5132,6 +5484,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         limits,
                         tolerance.as_ref(),
                         threads,
+                        lanes,
+                        lockstep.as_deref(),
                         u,
                         t0,
                         t1,
@@ -5153,6 +5507,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
+                if let Some((start, label)) = profiled {
+                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
+                }
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -5907,6 +6264,43 @@ impl<T: Scalar> RunSpec<T> {
         })
     }
 
+    /// How many groups of a grouped subcycle run as lanes of one batch
+    /// (D231, D232); 0 or 1 runs every group alone. Where every group's
+    /// child is one leaf the lock-step lane kernel serves (an adaptive
+    /// Rosenbrock leaf, D232), the batch's lanes go through every stage
+    /// together on one thread, and each lane's evaluations at its cell are
+    /// served together in lane-program calls; elsewhere the groups run
+    /// alone, or as lanes of pooled batches when
+    /// [`set_pooled_lanes`](Self::set_pooled_lanes) asks for them. Default
+    /// [`DEFAULT_GROUP_LANES`]. Like the thread count it changes no result.
+    pub fn set_lanes(&self, lanes: usize) {
+        self.schedule
+            .group_lanes
+            .store(lanes.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a grouped subcycle whose groups lock-step batches do not
+    /// serve runs them, under [`set_lanes`](Self::set_lanes), as lanes of
+    /// pooled batches, each lane on a thread of its own whose evaluations
+    /// are served together (D231). Default false. It changes no result.
+    pub fn set_pooled_lanes(&self, pooled: bool) {
+        self.schedule
+            .group_pooled
+            .store(pooled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The fewest groups a lock-step batch must hold for a grouped
+    /// subcycle to run in lock-step batches (D232); a subcycle whose
+    /// batches, at most `ceil(groups / threads)` and the lane count, would
+    /// hold fewer runs its groups alone (or pooled, when asked for).
+    /// Values below 2 mean 2. Default [`DEFAULT_MIN_LOCKSTEP_LANES`]. It
+    /// changes no result.
+    pub fn set_min_lockstep_lanes(&self, min: usize) {
+        self.schedule
+            .group_min_lockstep
+            .store(min, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
     /// option, which changes no result. Default 1.
@@ -6614,6 +7008,7 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
+            invocation_failure: None,
             tight_newton,
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
@@ -6747,6 +7142,40 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_pooled_spawn_does_not_start_any_group() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let permits = Arc::new(crate::lanes::Permits::new(1));
+        let starts = AtomicUsize::new(0);
+        let run_group = |_| {
+            starts.fetch_add(1, Relaxed);
+        };
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+            .expect_err("startup fails after creating the first worker");
+        assert_eq!(error.to_string(), "injected pooled lane spawn failure");
+        assert_eq!(starts.load(Relaxed), 0);
+        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+            .expect("a subsequent batch can run");
+        assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn invocation_failure_renumbers_only_its_path() {
+        let (mut error, invocation) = InvocationFailure::new(
+            "é",
+            1,
+            "0/é#1",
+            "0/é#1: failure at ".to_owned(),
+            " while evaluating 0/é#10",
+        );
+        invocation.renumber(&mut error, 0, &HashMap::from([("é".to_owned(), 4)]));
+        assert_eq!(
+            error,
+            Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())
+        );
+    }
 
     #[test]
     fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {

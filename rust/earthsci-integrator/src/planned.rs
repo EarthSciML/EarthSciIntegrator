@@ -40,7 +40,7 @@ use earthsci_integrator_solvers::linalg::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -541,7 +541,7 @@ pub(crate) struct Document {
 
 /// Opt-in wall-clock profile of document evaluations, by label: set
 /// `ESI_PROFILE=1` and the totals are printed to stderr at exit.
-mod eval_profile {
+pub(crate) mod eval_profile {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
@@ -557,6 +557,18 @@ mod eval_profile {
                         let t = t.lock().unwrap();
                         let total: f64 = t.values().map(|v| v.1).sum();
                         eprintln!("ESI_PROFILE: {total:.3} s in document evaluations");
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            eprintln!(
+                                "  lanes: {} group calls of {} lanes (most {}), {} lanes served again by time, {} alone, most distinct times {}",
+                                crate::lanes::GROUP_CALLS.load(Relaxed),
+                                crate::lanes::GROUP_LANES_SERVED.load(Relaxed),
+                                crate::lanes::MAX_GROUP_LANES.load(Relaxed),
+                                crate::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed),
+                                crate::lanes::LANES_EVALUATED_ALONE.load(Relaxed),
+                                crate::lanes::MIXED_TIME_LANES.load(Relaxed),
+                            );
+                        }
                         let mut rows: Vec<_> = t.iter().collect();
                         rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                         for (k, (n, secs)) in rows {
@@ -578,11 +590,21 @@ mod eval_profile {
     }
 
     /// Whether `ESI_PROFILE` is set.
-    pub(super) fn enabled() -> bool {
+    pub(crate) fn enabled() -> bool {
         table().is_some()
     }
 
-    pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    /// Adds one call of `secs` under `label`.
+    pub(crate) fn add(label: &str, secs: f64) {
+        if let Some(t) = table() {
+            let mut t = t.lock().unwrap();
+            let e = t.entry(label.to_string()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += secs;
+        }
+    }
+
+    pub(crate) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let Some(t) = table() else { return f() };
         let start = Instant::now();
         let r = f();
@@ -608,7 +630,18 @@ type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
 pub(crate) struct ScopeCells {
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
+    /// The sets the cell program is over.
+    sets: Vec<String>,
+    /// Per cell, the runs of the operator's written fields that lie on it
+    /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
+    writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
+    /// The document's lane programs over the sets, for a group run as a
+    /// lane of a batch (D231); `None` inside when it has none.
+    lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
 }
+
+/// Runs `(canonical start, program offset, length)` of written fields.
+type WriteRuns = Arc<[(usize, usize, usize)]>;
 
 /// How many cells one batch of an evaluation inside a [`CellScope`] holds:
 /// a scope lists one group's cells.
@@ -1047,10 +1080,66 @@ impl Document {
                 Arc::new(ScopeCells {
                     cp,
                     pool: Mutex::new(Vec::new()),
+                    sets: sets.to_vec(),
+                    writes: Mutex::new(HashMap::new()),
+                    lanes: std::sync::OnceLock::new(),
                 })
             });
         built.push((sets.to_vec(), c.clone()));
         c.map(|c| (c, cells))
+    }
+
+    /// Inside a [`CellScope`] where this document is evaluated at the
+    /// scope's cells, the runs of `writes` (the operator's written fields,
+    /// always the same list for one document) on each of the cells: the
+    /// only elements of an evaluation's result that are specified there.
+    /// `None` outside such a scope, or when the layout does not allow it.
+    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Vec<WriteRuns>> {
+        // A shifted document's result is remapped from a whole-domain one.
+        if self.remap.is_some() {
+            return None;
+        }
+        let (sc, cells) = self.scope_cells()?;
+        let d = sc.sets.len();
+        let mut map = sc.writes.lock().expect("write runs");
+        // Repeated cells overwrite the same output rows in the cell program.
+        // Add each row once, and skip the set lookup for a single cell.
+        let mut seen = HashSet::new();
+        cells
+            .chunks_exact(d)
+            .filter(|&cell| cells.len() <= d || seen.insert(cell))
+            .map(|cell| {
+                if let Some(r) = map.get(cell) {
+                    return r.clone();
+                }
+                let r: Option<WriteRuns> =
+                    self.prog.cell_runs(writes, &sc.sets, cell).map(Arc::from);
+                map.insert(cell.to_vec(), r.clone());
+                r
+            })
+            .collect()
+    }
+
+    /// The document's lane programs over the scope's sets, when they serve
+    /// an evaluation at the one cell `cells` (D231, D232).
+    fn cell_lanes(&self, sc: &ScopeCells, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
+        if cells.len() != sc.sets.len() {
+            return None;
+        }
+        let lanes = sc
+            .lanes
+            .get_or_init(|| {
+                let label = format!("{}@lanes-build", self.label);
+                eval_profile::time(&label, || {
+                    crate::lanes::CellLanes::new(
+                        self,
+                        &sc.sets,
+                        *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
+                    )
+                })
+            })
+            .clone()?;
+        lanes.holds(cells).then_some(lanes)
     }
 
     /// Evaluates the program at the scope's cells with the states `extra`
@@ -1067,11 +1156,77 @@ impl Document {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let round = crate::lanes::in_round();
+        let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        if round && lanes.is_none() && crate::lanes::round_collecting() {
+            return Ok(crate::lanes::with_collect_output(
+                self.prog.program().n_states(),
+                g,
+            ));
+        }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
-        let r =
-            self.prog
-                .eval_cells_with_extra(&mut s, |j| u[j].to_f64(), pv, t, fs, extra, cells, g);
+        // A lane of a lock-step batch (D232) evaluates in rounds: its one
+        // cell's evaluation is collected, served with the other lanes' in
+        // one lane-program call, and taken in the round's second pass.
+        if round {
+            let r = match lanes {
+                Some(lanes) => self.prog.eval_cells_by(
+                    &mut s,
+                    |j| u[j].to_f64(),
+                    pv,
+                    extra,
+                    cells,
+                    |uu, pp, du| {
+                        lanes
+                            .round_eval(uu, pp, t, fs, cells, du)
+                            .expect("inside a round")
+                    },
+                    g,
+                ),
+                None => self.prog.eval_cells_with_extra(
+                    &mut s,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    fs,
+                    extra,
+                    cells,
+                    g,
+                ),
+            };
+            sc.pool.lock().expect("cell pool").push(s);
+            return r;
+        }
+        // A group run as a lane of a batch (D231) posts its one cell's
+        // evaluation to the batch, served with the other groups' in one
+        // lane-program call; each lane's value is the cell program's, bit
+        // for bit (spec/partitioning.md §3.1 rule 4).
+        let batched = crate::lanes::cell_batch().and_then(|(b, lane)| {
+            let lanes = self.cell_lanes(sc, cells)?;
+            Some((b, lane, lanes))
+        });
+        let r = match batched {
+            Some((b, lane, lanes)) => self.prog.eval_cells_by(
+                &mut s,
+                |j| u[j].to_f64(),
+                pv,
+                extra,
+                cells,
+                |uu, pp, du| lanes.eval_into(&b, lane, uu, pp, t, fs, cells, du),
+                g,
+            ),
+            None => self.prog.eval_cells_with_extra(
+                &mut s,
+                |j| u[j].to_f64(),
+                pv,
+                t,
+                fs,
+                extra,
+                cells,
+                g,
+            ),
+        };
         sc.pool.lock().expect("cell pool").push(s);
         r
     }
@@ -1138,6 +1293,14 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let scoped = at_cells.then(|| self.scope_cells()).flatten();
+        if scoped.is_none() && crate::lanes::round_collecting() {
+            let len = self
+                .remap
+                .as_ref()
+                .map_or_else(|| self.prog.program().n_states(), |(_, len)| *len);
+            return Ok(crate::lanes::with_collect_output(len, g));
+        }
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
@@ -1145,7 +1308,6 @@ impl Document {
         let fs = self
             .array_inputs
             .forcing_set(&self.prog, self.timeline.at(t), p)?;
-        let scoped = || at_cells.then(|| self.scope_cells()).flatten();
         if let Some((state, binding)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -1174,7 +1336,7 @@ impl Document {
                         Some(holds) => holds.forcing_set(id, fs.epoch(), fill)?,
                         None => fill()?,
                     };
-                    if let Some((sc, cells)) = scoped() {
+                    if let Some((sc, cells)) = scoped {
                         return self.eval_scoped(&sc, &cells, u, pv, t, &set, &[], g);
                     }
                     return eval_state(&self.prog, u, pv, t, &set, &[], g);
@@ -1185,13 +1347,13 @@ impl Document {
                 .zip(vals)
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
-            if let Some((sc, cells)) = scoped() {
+            if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
-            if let Some((sc, cells)) = scoped() {
+            if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &[], g);
@@ -1221,7 +1383,7 @@ impl Document {
             }
             g(&out)
         };
-        if let Some((sc, cells)) = scoped() {
+        if let Some((sc, cells)) = scoped {
             return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
         }
         eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
@@ -1372,6 +1534,45 @@ struct ColumnSets {
     other: Vec<String>,
 }
 
+/// Band points `(k, row, column)` by row: `(row, index in points)`,
+/// ascending.
+fn points_by_row(points: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, r, _))| (r, i))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The band points of `points` whose row and column are both in `dofs`
+/// (ascending): per point, its index in `points` and its row's and
+/// column's positions in `dofs`, in the order of `points`. Found from the
+/// rows of `dofs` through `by_row` ([`points_by_row`] of `points`), so a
+/// leaf over a few cells of a large domain (a grouped subcycle's group)
+/// does not look at every point of the domain.
+fn points_among(
+    points: &[(usize, usize, usize)],
+    by_row: &[(usize, usize)],
+    dofs: &[usize],
+) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    for (lr, &r) in dofs.iter().enumerate() {
+        let lo = by_row.partition_point(|&(row, _)| row < r);
+        for &(row, i) in &by_row[lo..] {
+            if row != r {
+                break;
+            }
+            if let Ok(lc) = dofs.binary_search(&points[i].2) {
+                found.push((i, lr, lc));
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -1409,6 +1610,9 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// `points` by row: (row DOF, index in `points`), ascending; built at
+    /// the first [`PlannedOperator::points_in`].
+    by_row: std::sync::OnceLock<Vec<(usize, usize)>>,
     /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
     /// the plan gives one: `vjp_p` (§8.3).
     vjp: Option<PlannedProduct>,
@@ -1522,17 +1726,20 @@ impl PlannedOperator {
         Ok(Some(h.lowering(&self.name)?))
     }
 
+    /// The band points whose row and column DOFs are both in `dofs`
+    /// (ascending), as [`points_among`] gives them.
+    fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
+        let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
+        points_among(&self.points, by_row, dofs)
+    }
+
     fn leaf_points<'a>(
         &'a self,
         dofs: &'a [usize],
     ) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
-        self.points.iter().filter_map(move |&(k, r, c)| {
-            Some((
-                k,
-                dofs.binary_search(&r).ok()?,
-                dofs.binary_search(&c).ok()?,
-            ))
-        })
+        self.points_in(dofs)
+            .into_iter()
+            .map(|(i, lr, lc)| (self.points[i].0, lr, lc))
     }
 
     fn assemble<T: Scalar>(&self, u: &[T], p: &[f64], t: f64, mut scatter: JacScatter<'_, T>) {
@@ -1715,15 +1922,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
         let ncells = first_cells.len();
         // The operator's Jacobian entries in the leaf stay inside their cell.
-        let loc = |j: usize| dofs.binary_search(&j).ok();
-        for &(_, r, c) in &self.points {
-            if let (Some(lr), Some(lc)) = (loc(r), loc(c)) {
-                if lr % ncells != lc % ncells {
-                    return Err(format!(
-                        "structure.block, but its band entry ({r}, {c}) joins two cells \
-                         (operator-interface.md §8.3)"
-                    ));
-                }
+        for (i, lr, lc) in self.points_in(dofs) {
+            if lr % ncells != lc % ncells {
+                let (_, r, c) = self.points[i];
+                return Err(format!(
+                    "structure.block, but its band entry ({r}, {c}) joins two cells \
+                     (operator-interface.md §8.3)"
+                ));
             }
         }
         Ok(Structure::BlockDiagonal { ncells, n })
@@ -2204,10 +2409,28 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
-        let done = self.rhs_doc(p).eval(u, p, t, |du| {
-            for &(start, off, len) in &self.rhs_writes {
+        let doc = self.rhs_doc(p);
+        // At a scope's cells only their rows of the result are specified:
+        // add only those (the others are never read).
+        let rows = doc.scoped_write_runs(&self.rhs_writes);
+        let done = doc.eval(u, p, t, |du| {
+            let add = |out: &mut [T], &(start, off, len): &(usize, usize, usize)| {
                 for (dst, &value) in out[start..start + len].iter_mut().zip(&du[off..off + len]) {
                     *dst += T::from_f64(value);
+                }
+            };
+            match &rows {
+                Some(rows) => {
+                    for runs in rows {
+                        for r in runs.iter() {
+                            add(out, r);
+                        }
+                    }
+                }
+                None => {
+                    for r in &self.rhs_writes {
+                        add(out, r);
+                    }
                 }
             }
         });
@@ -5346,6 +5569,7 @@ fn build_operator(
         rhs,
         jacobian,
         points,
+        by_row: std::sync::OnceLock::new(),
         time,
         vjp: None,
         hvp: BTreeMap::new(),
@@ -5376,6 +5600,43 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_among_matches_a_scan_of_every_point() {
+        // Duplicates, rows out of order, columns outside the DOFs.
+        let points = [
+            (0, 5, 5),
+            (1, 2, 3),
+            (2, 3, 2),
+            (3, 5, 5),
+            (4, 9, 2),
+            (5, 2, 9),
+            (6, 2, 2),
+            (7, 0, 0),
+            (8, 3, 3),
+        ];
+        let by_row = points_by_row(&points);
+        for dofs in [
+            vec![],
+            vec![2],
+            vec![2, 3],
+            vec![0, 2, 3, 5],
+            vec![0, 2, 3, 5, 9],
+        ] {
+            let scan: Vec<(usize, usize, usize)> = points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(_, r, c))| {
+                    Some((
+                        i,
+                        dofs.binary_search(&r).ok()?,
+                        dofs.binary_search(&c).ok()?,
+                    ))
+                })
+                .collect();
+            assert_eq!(points_among(&points, &by_row, &dofs), scan, "{dofs:?}");
+        }
+    }
 
     #[test]
     fn column_scatter_reuses_only_the_same_layout() {
@@ -5591,6 +5852,14 @@ mod tests {
         };
         let plan = raw(&doc);
         let dofs = Dofs::from_shapes([("Z.a".into(), vec![2, 2]), ("Z.x".into(), vec![2])]);
+        let plain = Document::new(
+            plan.clone(),
+            &dofs,
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
         let shifted = crate::switching::with_shifts(&doc, &sites)
             .unwrap()
             .unwrap();
@@ -5616,8 +5885,15 @@ mod tests {
         let full = shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap();
         assert_eq!(full, 1.0);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
-        assert_eq!(shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap(), full);
-        assert!(shifted.scope_cells().is_none());
+        for (doc, p) in [(&plain, &[][..]), (&shifted, &p[..])] {
+            assert!(doc.scope_cells().is_none());
+            assert_eq!(doc.eval(&u, p, 0.0, |du| du[x + 1]).unwrap(), full);
+            let mut by_pass = Vec::new();
+            crate::lanes::round(&[0], |_| {
+                by_pass.push(doc.eval(&u, p, 0.0, |du| du[x + 1]).unwrap());
+            });
+            assert_eq!(by_pass, [0.0, full]);
+        }
     }
 
     #[test]

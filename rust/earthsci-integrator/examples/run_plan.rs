@@ -9,7 +9,14 @@
 //! needs its model: `--model <path>` (default: the plan's `inputs.model.path`
 //! relative to the plan directory, when that file exists), and optionally
 //! `--cache-dir <dir>` and `--url <source>=<template>` (EarthSciAST's URL
-//! overrides, repeatable). `--threads <n>` runs a `dt_scope` leaf's units,
+//! overrides, repeatable). `--lanes <n>` runs up to `n` groups of a grouped
+//! subcycle as lanes of one lock-step batch where its groups' children are
+//! leaves the lane kernel serves (D232; `--lanes 1` runs every group
+//! alone; a batch of fewer than `--min-lockstep-lanes <n>` groups, default
+//! 8, runs its groups alone), and `--pooled-lanes` also runs the groups of
+//! other grouped subcycles as lanes of pooled batches (D231); none changes
+//! a result.
+//! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
 //!
@@ -35,11 +42,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--lanes <n>] [--pooled-lanes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
+    let mut lanes: Option<usize> = None;
+    let mut pooled = false;
+    let mut min_lockstep: Option<usize> = None;
     let mut serve = false;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -50,6 +60,11 @@ fn main() {
             "--history" => history = true,
             "--serve" => serve = true,
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
+            "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
+            "--pooled-lanes" => pooled = true,
+            "--min-lockstep-lanes" => {
+                min_lockstep = Some(args.next().and_then(|n| n.parse().ok()).expect(usage))
+            }
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -82,7 +97,15 @@ fn main() {
         let lp =
             load_plan_with_array_inputs::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
         eprintln!("load {:.2} s", t0.elapsed().as_secs_f64());
-        serve_runs(lp, threads, std::io::stdin().lock(), std::io::stdout());
+        serve_runs(
+            lp,
+            threads,
+            lanes,
+            pooled,
+            min_lockstep,
+            std::io::stdin().lock(),
+            std::io::stdout(),
+        );
         return;
     }
     let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
@@ -91,6 +114,13 @@ fn main() {
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     spec.history = history;
     spec.set_threads(threads);
+    if let Some(n) = lanes {
+        spec.set_lanes(n);
+    }
+    spec.set_pooled_lanes(pooled);
+    if let Some(n) = min_lockstep {
+        spec.set_min_lockstep_lanes(n);
+    }
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
         Ok(r) => r,
@@ -180,13 +210,28 @@ fn flatten(v: &serde_json::Value) -> Result<Vec<f64>, String> {
 }
 
 /// `--serve` (D218): one run of the loaded plan per request line.
-fn serve_runs(lp: LoadedPlan<f64>, threads: usize, input: impl BufRead, mut output: impl Write) {
+fn serve_runs(
+    lp: LoadedPlan<f64>,
+    threads: usize,
+    lanes: Option<usize>,
+    pooled: bool,
+    min_lockstep: Option<usize>,
+    input: impl BufRead,
+    mut output: impl Write,
+) {
     let dofs = lp.state_dofs.clone();
     let timeline = lp.timeline.clone();
     let initial = lp.initial.clone().expect("a plan read from its directory");
     let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     spec.set_threads(threads);
+    if let Some(n) = lanes {
+        spec.set_lanes(n);
+    }
+    spec.set_pooled_lanes(pooled);
+    if let Some(n) = min_lockstep {
+        spec.set_min_lockstep_lanes(n);
+    }
     let (u0, p0) = (spec.u0(), spec.problem.p.clone());
     let names = spec.problem.param_names.clone();
     let mut array_defaults = serde_json::Map::new();
@@ -335,7 +380,7 @@ mod tests {
             json!({"json": second}),
         );
         let mut reply = Vec::new();
-        serve_runs(lp, 1, input.as_bytes(), &mut reply);
+        serve_runs(lp, 1, None, false, None, input.as_bytes(), &mut reply);
         let reply = String::from_utf8(reply).unwrap();
         for line in reply.lines() {
             let response: Value = serde_json::from_str(line).unwrap();
@@ -360,7 +405,15 @@ mod tests {
             0.6823278038280193, 1.0, 1.2134116627622296, 1.378796700129551
         ]}});
         let mut reply = Vec::new();
-        serve_runs(lp, 1, input.to_string().as_bytes(), &mut reply);
+        serve_runs(
+            lp,
+            1,
+            None,
+            false,
+            None,
+            input.to_string().as_bytes(),
+            &mut reply,
+        );
         let response: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(response["ok"], true, "{response}");
     }
