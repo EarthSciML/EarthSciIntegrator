@@ -153,11 +153,12 @@ decoupled DOFs.
   and `w_i` elements in each (its other axes), `m = Σ nv_i w_i`. Inside a
   column the DOFs are level-major: level `k` holds, in the variables' order,
   every variable with more than `k` levels, each its `w_i` elements in turn,
-  so a variable on a face set adds its elements at the top; when the
-  variable-major order (each variable's levels in turn) gives a narrower
-  band, `2kl + ku + 1`, the column uses it instead (ties keep level-major).
-  `kl` and `ku` are the half-bandwidths of each column's band in local
-  indices.
+  so a variable on a face set adds its elements at the top. A column
+  without a border uses variable-major order (each variable's levels in
+  turn) when it gives a smaller `2kl + ku + 1` (ties keep level-major).
+  Columns with a border keep level-major order to preserve the order of
+  the sums in the bordered solve. `kl` and `ku` are the half-bandwidths
+  of each column's band in local indices.
 - Border: the border variables' elements at the column's horizontal
   position, `nbd = Σ w_i` in the variables' order. The column's matrix is
   `[[A, B], [C, D]]`, `B`, `C` and `D` dense.
@@ -223,14 +224,15 @@ function column_layout(n, ncols, vars, entries)
     m = sum((nv * column_width(v) for (v, nv) in column); init = 0)
     nbd = sum((column_width(v) for v in border); init = 0)
     nmax = maximum((nv for (_, nv) in column); init = 0)
-    entries = collect(Tuple{Int, Int}, entries)
     s = _column_tables(n, ncols, m, nbd, nmax, column, border, false)
     s isa String && return s
+    entries = entries isa AbstractVector{Tuple{Int, Int}} ? entries : collect(Tuple{Int, Int}, entries)
     w = _column_widths(s, entries)
     w isa String && return w
     best = ColumnStructure(ncols, m, nbd, w[1], w[2], s.dof, s.slot, s.decoupled, w[3])
-    if length(column) > 1
-        # The variable-major order, when its band is narrower (operator-interface.md §4).
+    # Keep the order of the sums in a bordered solve. A diagonal band
+    # is already as narrow as possible.
+    if nbd == 0 && length(column) > 1 && (w[1] != 0 || w[2] != 0)
         v = _column_tables(n, ncols, m, nbd, nmax, column, border, true)
         vw = _column_widths(v, entries)
         if 2 * vw[1] + vw[2] < 2 * w[1] + w[2]
@@ -253,7 +255,7 @@ function _column_tables(n, ncols, m, nbd, nmax, column, border, var_major)
     for col in 0:(ncols - 1)
         l = 0
         levels = var_major ? ((k, v, nv) for (v, nv) in column for k in 0:(nv - 1)) :
-                 ((k, v, nv) for k in 0:(nmax - 1) for (v, nv) in column if k < nv)
+            ((k, v, nv) for k in 0:(nmax - 1) for (v, nv) in column if k < nv)
         for (k, v, _) in levels
             for e in 0:(column_width(v) - 1)
                 d = column_var_dof(v, col, k, e)

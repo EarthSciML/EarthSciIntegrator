@@ -209,12 +209,11 @@ enum Place {
 ///   variables' order, every variable with more than `k` levels, each its
 ///   `w_i` elements in turn, so a variable on a face set (one level more
 ///   than its axis) adds its elements at the top. Each column's `m × m`
-///   matrix `A` is a band with half-bandwidths `kl`, `ku`. When the
-///   variable-major order (each variable's levels in turn, the variables in
-///   their order) gives a narrower band, `ld = 2kl + ku + 1`, the column
-///   uses it instead: variables that do not couple, or couple only at
-///   distances of a few levels, then do not multiply each other's
-///   bandwidths. Ties keep the level-major order.
+///   matrix `A` is a band with half-bandwidths `kl`, `ku`. A column
+///   without a border uses variable-major order (each variable's levels in
+///   turn) when it gives a smaller `ld = 2kl + ku + 1`. Ties keep the
+///   level-major order. Columns with a border keep level-major order to
+///   preserve the order of the sums in the bordered solve.
 /// - **Border.** The border variables' elements at the column's horizontal
 ///   position, `b = Σ w_i` of them in the variables' order. The column's
 ///   matrix is `[[A, B], [C, D]]`, `B` (`m × b`), `C` (`b × m`) and `D`
@@ -297,11 +296,13 @@ impl ColumnLayout {
         let nmax = column.iter().map(|c| c.1).max().unwrap_or(0);
         let order =
             |var_major: bool| Self::ordered(n, ncols, m, nbd, nmax, &column, &border, var_major);
-        let entries: Vec<(usize, usize)> = entries.into_iter().collect();
         let mut s = order(false)?;
+        let entries: Vec<(usize, usize)> = entries.into_iter().collect();
         let (kl, ku, couplings) = s.widths(&entries)?;
         (s.kl, s.ku, s.couplings, s.level_major) = (kl, ku, couplings, (kl, ku));
-        if column.len() > 1 {
+        // Keep the order of the sums in a bordered solve. A diagonal band
+        // is already as narrow as possible.
+        if nbd == 0 && column.len() > 1 && (kl != 0 || ku != 0) {
             // The same DOFs in another order: the entries were checked
             // against the columns above, and the other order keeps them.
             let mut v = order(true)?;
@@ -1894,9 +1895,9 @@ impl<T: Scalar> BlockLu<T> {
 
 /// A per-column banded LU with partial pivoting (`banded`, D131;
 /// spec/methods.md §4.2): `dense_lu`'s arithmetic on each column's
-/// level-major matrix restricted to the band. As in LAPACK's `gbtrf`, the
-/// exchange of rows `k` and `p` swaps their entries in columns `k` onward
-/// only, and the forward solve applies exchange `k` just before eliminating
+/// matrix in its layout order, restricted to the band. As in LAPACK's
+/// `gbtrf`, exchanging rows `k` and `p` swaps their entries in columns `k`
+/// onward only. The forward solve applies exchange `k` just before eliminating
 /// column `k`, which gives each entry `dense_lu`'s operations in its order.
 /// The transposed solve is `Uᵀ` by ascending columns, then for
 /// `j = m−1, …, 0`: `y_j ← y_j − l_ij y_i` over ascending `i`, then exchange
@@ -4098,6 +4099,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bordered_banded_lu_preserves_the_order_of_schur_sums() {
+        let vars = [
+            ColumnVar::levels(0, 2, 1, 1),
+            ColumnVar::levels(2, 2, 1, 1),
+            ColumnVar {
+                start: 4,
+                dims: vec![(1, ColumnAxis::Horizontal)],
+            },
+        ];
+        let large = (1_u64 << 54) as f64;
+        let entries = [
+            (0, 0, 1.0),
+            (1, 1, 1.0),
+            (2, 2, 1.0),
+            (3, 3, 1.0),
+            (3, 2, 1.0),
+            (0, 4, large),
+            (1, 4, 1.0),
+            (2, 4, -large),
+            (3, 4, -large),
+            (4, 0, 1.0),
+            (4, 1, 1.0),
+            (4, 2, 1.0),
+        ];
+        let layout =
+            Arc::new(ColumnLayout::new(5, 1, &vars, entries.map(|(r, c, _)| (r, c))).unwrap());
+        // Level-major sums `large - large + 1`. Variable-major saves two
+        // storage rows but rounds `large + 1 - large` to zero.
+        assert_eq!((layout.kl(), layout.ku()), (2, 0));
+        let mut banded = MatrixStorage::<f64>::banded(layout.clone());
+        for (r, c, value) in entries {
+            banded.add(r, c, value);
+        }
+        let mut factors = BandedLu::with_layout(layout);
+        assert!(factors.factor(banded.data()));
+        let mut rhs = [0.0, 0.0, 0.0, 0.0, 1.0];
+        factors.solve(&mut rhs);
+        assert_eq!(rhs, [large, 1.0, -large, 0.0, -1.0]);
     }
 
     #[test]

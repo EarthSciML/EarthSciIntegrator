@@ -148,6 +148,27 @@ const CR = EarthSciIntegrator
         end
     end
 
+    @testset "bordered columns preserve the order of Schur sums" begin
+        vars = [CR.ColumnVar(0, 2, 1, 1), CR.ColumnVar(2, 2, 1, 1), CR.ColumnVar(4, [(1, :horizontal)])]
+        large = 2.0^54
+        entries = [
+            (0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0), (3, 3, 1.0), (3, 2, 1.0),
+            (0, 4, large), (1, 4, 1.0), (2, 4, -large), (3, 4, -large),
+            (4, 0, 1.0), (4, 1, 1.0), (4, 2, 1.0),
+        ]
+        s = CR.column_layout(5, 1, vars, ((r, c) for (r, c, _) in entries))
+        # Level-major sums `large - large + 1`. Variable-major saves two
+        # storage rows but rounds `large + 1 - large` to zero.
+        @test (s.kl, s.ku) == (2, 0)
+        W = CR.BandedJacobian{Float64}(s)
+        for (r, c, v) in entries
+            CR.addentry!(W, r + 1, c + 1, v)
+        end
+        F = CR.lu_factor(W, true)
+        @test CR.issuccess_lu(F)
+        @test CR.lu_solve(F, [0.0, 0.0, 0.0, 0.0, 1.0]) == [large, 1.0, -large, 0.0, -1.0]
+    end
+
     # Other axes inside a level and a bordered column (D191): n on x × lev ×
     # bin, r on lev × bin × comp × x (the horizontal axis last) and w on x ×
     # lev_nodes in the bands, the per-column scalar Tsk on x and Ts on x × soil
