@@ -363,11 +363,11 @@ fn run_phi(mon: &[(usize, usize, f64)], rm: &Regime, r: &Regime) -> f64 {
     }
 }
 
-/// Whether a location's bracket is at a jump (spec/methods.md §18.6,
-/// D228): it has monitors, and none crosses zero continuously in it, from
-/// `σ g > 0` at the end of the bracket's unswitched iterate (`rlo`) to
-/// `σ g ≤ 0` at the end of its switched one (`rhi`) with
-/// `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`, `ρ = sqrt(tol / h)`.
+/// Whether a location's bracket is at a jump (spec/methods.md §18.6, D228).
+/// A monitor brackets a jump when it changes sign across the bracket and
+/// `|g_lo| + |g_hi| > ρ (|g_a| + |g_b|)`, with `ρ = sqrt(tol / h)`.
+/// A bracket containing both kinds of crossing is a jump. When there is
+/// no bracketed crossing, keep the jump fallback for monitored events.
 fn at_jump(
     mon: &[(usize, usize, f64)],
     ra: &Regime,
@@ -376,13 +376,19 @@ fn at_jump(
     rhi: &Regime,
     rho: f64,
 ) -> bool {
-    !mon.is_empty()
-        && !mon.iter().any(|&(m, e, s)| {
-            let (gl, gh) = (rlo.values[m][e], rhi.values[m][e]);
-            s * gl > 0.0
-                && s * gh <= 0.0
-                && gl.abs() + gh.abs() <= rho * (ra.values[m][e].abs() + rb.values[m][e].abs())
-        })
+    let mut continuous = false;
+    for &(m, e, s) in mon {
+        let (gl, gh) = (rlo.values[m][e], rhi.values[m][e]);
+        if s * gl > 0.0 && s * gh <= 0.0 {
+            let magnitude = gl.abs() + gh.abs();
+            let bound = rho * (ra.values[m][e].abs() + rb.values[m][e].abs());
+            if magnitude > bound {
+                return true;
+            }
+            continuous |= magnitude <= bound;
+        }
+    }
+    !mon.is_empty() && !continuous
 }
 
 /// Elementwise `a || b`.
@@ -3414,6 +3420,7 @@ pub enum AdjRecord<T> {
 /// Executes the schedule over one macro step.
 struct Exec<'a, 's, T: Scalar> {
     sched: &'a Schedule<T>,
+    problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
     /// in a resident run.
     initial_defaults: Option<&'a [T]>,
@@ -3450,6 +3457,27 @@ struct Exec<'a, 's, T: Scalar> {
     /// failed, shared by the threads, and this group's index. A group after
     /// a failed one stops at its next substep: its result is never merged.
     stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
+}
+
+/// Refuse changes to the immutable values baked into an operator's build.
+fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
+    for op in &problem.operators {
+        for (i, built, why) in op.fixed_parameters() {
+            let name = &problem.param_names[*i];
+            let Some(&given) = p.get(*i) else {
+                return Err(Error::Config(format!(
+                    "missing fixed parameter {name} (D229)"
+                )));
+            };
+            if given.to_bits() != built.to_bits() {
+                return Err(Error::Config(format!(
+                    "the parameter {name} is {given}, and operator {}'s documents were built with {built}: {why}; plan a model whose default is {given} instead (D229)",
+                    op.name()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What one macro step produced.
@@ -4390,6 +4418,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             (self.tight_newton, self.t_start, self.min_map_time);
         let every_last = &self.every_last;
         let initial_defaults = self.initial_defaults;
+        let problem = self.problem;
         let u0: &[T] = u;
         let work = || {
             while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -4403,6 +4432,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let mut pp = persist.to_vec();
                 let mut ex = Exec {
                     sched,
+                    problem,
                     initial_defaults,
                     p: p.clone(),
                     macro_index,
@@ -4740,6 +4770,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
                     m.op.apply_params(&mut pn, u, p, t, dt);
+                    check_fixed_parameters(self.problem, &pn)?;
                     self.p = std::borrow::Cow::Owned(pn);
                 }
                 if let Some(adj) = &mut self.adj {
@@ -6123,6 +6154,27 @@ impl<T: Scalar> RunSpec<T> {
         self.run(u0, p, Some(tape), true, true, None, false)
     }
 
+    /// Reject D229 placeholders the run did not replace. Algebraic
+    /// unknowns can receive their values from the schedule's solves.
+    fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
+        for (i, (given, default)) in u.iter().zip(&self.problem.u0).enumerate() {
+            if default.is_nan()
+                && given.to_f64().is_nan()
+                && !self
+                    .problem
+                    .algebraic
+                    .values()
+                    .any(|info| info.dofs.contains(&i))
+            {
+                return Err(Error::Config(format!(
+                    "no starting value for {} (D229): supply it in the run's initial state",
+                    self.problem.variables[i],
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -6134,6 +6186,7 @@ impl<T: Scalar> RunSpec<T> {
         start: Option<Start<T>>,
         use_initial_defaults: bool,
     ) -> Result<ForwardRun<T>, Error> {
+        check_fixed_parameters(&self.problem, p)?;
         if self.backend == crate::xla_step::StepBackend::XlaStep {
             if tape.is_some() || tight_newton || history || self.checkpoint_dir.is_some() {
                 return Err(Error::Unimplemented(
@@ -6152,6 +6205,7 @@ impl<T: Scalar> RunSpec<T> {
                     "the xla_step backend starts only at t0: no forward run from a checkpoint (whole-step XLA M1)".into(),
                 ));
             }
+            self.check_initial_state(u0)?;
             #[cfg(feature = "xla")]
             return crate::xla_step::forward(self, u0, p);
             #[cfg(not(feature = "xla"))]
@@ -6189,11 +6243,14 @@ impl<T: Scalar> RunSpec<T> {
         let names = &self.problem.variables;
         let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
             self.check_start(&s.cp)?;
+            check_fixed_parameters(&self.problem, &s.cp.p)?;
+            self.check_initial_state(&s.cp.u)?;
             let streams =
                 crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
             Ok((s.cp, s.counts, streams))
         };
         let fresh = |overwrite: bool| -> Result<_, Error> {
+            self.check_initial_state(u0)?;
             let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
             streams.sample(t0, u0)?;
             let cp = Checkpoint {
@@ -6497,6 +6554,7 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
             k,
             u,
@@ -6539,6 +6597,7 @@ impl<T: Scalar> RunSpec<T> {
         let stops = stops_in(t0, t1);
         let mut ex = Exec {
             sched: &self.schedule,
+            problem: &self.problem,
             initial_defaults,
             p: std::borrow::Cow::Borrowed(p),
             macro_index: k,
@@ -6687,6 +6746,20 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {
+        let regime = |a, b, c| Regime {
+            values: vec![vec![a], vec![b], vec![c]],
+        };
+        let ra = regime(0.5, 0.25, 0.75);
+        let rb = regime(-0.5, -0.25, -0.25);
+        let rlo = regime(0.5, 1e-10, 0.25);
+        let rhi = regime(-0.5, -1e-10, 0.25);
+        let (jump, crossing, later) = ((0, 0, 1.0), (1, 0, 1.0), (2, 0, 1.0));
+        assert!(at_jump(&[crossing, jump], &ra, &rb, &rlo, &rhi, 1e-6));
+        assert!(!at_jump(&[crossing, later], &ra, &rb, &rlo, &rhi, 1e-6));
+    }
 
     #[test]
     fn interleaved_blocks_depend_only_on_edges_between_implicit_unknowns() {

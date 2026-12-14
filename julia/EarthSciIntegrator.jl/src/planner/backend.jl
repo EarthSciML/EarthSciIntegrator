@@ -37,15 +37,18 @@ function DerivedDocument(doc::AbstractDict{String, Any})
 end
 
 """
-    load_wire(doc) -> EarthSciAST.EsmFile
+    load_wire(doc; base_path = nothing) -> EarthSciAST.EsmFile
 
 The document `doc` loaded by EarthSciAST (`load_document`) from its wire form
 ([`wire_form`](@ref)), so it is laid out as the document its `stable_json`
 bytes load to. Every document the planner builds and loads (a derived,
 term or probe document) is loaded through this, as the Rust planner's
-`FlatView::of_document` loads each from its sorted form.
+`FlatView::of_document` loads each from its sorted form. `base_path` is
+where its relative references (`operator_imports`, subsystem `ref`s,
+coupling imports) resolve: the directory of the file it was read from;
+`nothing` resolves them against the working directory.
 """
-load_wire(doc::AbstractDict) = EarthSciAST.load_document(wire_form(doc))
+load_wire(doc::AbstractDict; base_path = nothing) = EarthSciAST.load_document(wire_form(doc); base_path)
 
 """
     wire_form(x)

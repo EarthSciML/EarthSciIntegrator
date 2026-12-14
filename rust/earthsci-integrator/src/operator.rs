@@ -307,6 +307,15 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn fault(&self) -> Option<String> {
         None
     }
+    /// The parameters whose values the operator's documents fixed when
+    /// they were built, by index in the parameter vector, each with its build
+    /// value and the reason: EarthSciAST computes with the built value, so a
+    /// run whose parameter vector holds another value there is refused
+    /// (spec/operator-interface.md §8.2, D229). Empty for every operator
+    /// that reads its parameters from the vector, the toys' included.
+    fn fixed_parameters(&self) -> &[(usize, f64, String)] {
+        &[]
+    }
     /// The operator as `Any`, for a runtime that evaluates operators it built
     /// itself in another way (spec/partitioning.md §3: a plan's operators
     /// over lists of cells). `None` for every other operator.

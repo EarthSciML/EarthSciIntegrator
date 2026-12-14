@@ -84,7 +84,11 @@ fn leaf_reads(
     let defs = crate::held::definitions(info);
     let append_refs = |todo: &mut Vec<String>, name: &str| {
         if let Some(op) = ops.get(name).filter(|op| !op.is_algebraic()) {
-            todo.extend(op.terms.iter().flat_map(|&i| terms[i].names.iter().cloned()));
+            todo.extend(
+                op.terms
+                    .iter()
+                    .flat_map(|&i| terms[i].names.iter().cloned()),
+            );
         }
     };
     let mut primary = Vec::new();

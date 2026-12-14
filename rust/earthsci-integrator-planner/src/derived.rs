@@ -283,7 +283,7 @@ fn tree(
 /// it: a subsystem is found under its parent's `subsystems`, and the
 /// variable among a model's `variables`, or a reaction system's `species` or
 /// `parameters`. `None` when no such declaration exists.
-pub(crate) fn declaration_mut<'a>(
+pub fn declaration_mut<'a>(
     components: &'a mut Map<String, Value>,
     name: &[&str],
 ) -> Option<&'a mut Value> {

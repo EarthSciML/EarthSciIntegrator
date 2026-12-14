@@ -23,7 +23,7 @@
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
 use earthsci_ast::{forcing_from_sample, ForcingSet, ForcingSlot};
-use earthsci_integrator_planner::numeric::{Forcing, Program};
+use earthsci_integrator_planner::numeric::{esm_problem_unset_initial, Forcing, Program};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -947,10 +947,11 @@ impl ModelData {
         tspan: (f64, f64),
         opts: &DataOptions,
     ) -> Result<earthsci_ast::EsmProblem, String> {
-        earthsci_ast::esm_problem(
+        esm_problem_unset_initial(
             earthsci_ast::ProblemInput::Path(path),
             tspan,
-            self.problem_options(names, tspan, opts)?,
+            || self.problem_options(names, tspan, opts),
+            f64::NAN,
         )
         .map_err(|e| format!("EarthSciAST esm_problem of {}: {e}", path.display()))
     }

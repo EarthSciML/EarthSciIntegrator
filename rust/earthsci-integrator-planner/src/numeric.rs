@@ -12,7 +12,7 @@ use earthsci_ast::{
     RhsWorkspace,
 };
 use earthsci_astdiff::{JacEntry, RIdx};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -461,10 +461,125 @@ pub fn forcing_from_elements(
     })
 }
 
-/// The initial state of the problem `prob` in canonical order:
-/// EarthSciAST's `initial_state` (defaults, initialization and `ic`
-/// equations, field initial conditions), matched to the DOFs by
-/// `state_variable_names`.
+/// [`esm_problem`] of `input` with `opts`, every unknown nothing gives a
+/// starting value (no `default`, initial condition or `ic` equation:
+/// EarthSciAST's `E_TREEWALK_MISSING_INITIAL_VALUE`) starting from `fill`
+/// (D229). A model may leave such an unknown's value to each run, as an
+/// inline test's `initial_conditions` does (esm-spec §6.6.2); the planner
+/// builds its documents with `fill` 0, so they are sampled as an unknown
+/// that starts at zero is (§5.5.1), and a runtime with NaN, so a run that
+/// is given no value for one fails rather than starting from a made-up
+/// one.
+pub fn esm_problem_unset_initial(
+    input: ProblemInput<'_>,
+    tspan: (f64, f64),
+    mut opts: impl FnMut() -> Result<ProblemOptions, String>,
+    fill: f64,
+) -> Result<earthsci_ast::EsmProblem, String> {
+    use earthsci_ast::{CompileError, SimulateError};
+    // `ProblemInput` holds only references but is neither `Copy` nor
+    // `Clone`, so each attempt rebuilds it (clippy's needless_match would
+    // have it copied).
+    #[allow(clippy::needless_match)]
+    fn again<'a>(i: &ProblemInput<'a>) -> ProblemInput<'a> {
+        match *i {
+            ProblemInput::Path(p) => ProblemInput::Path(p),
+            ProblemInput::Json(j) => ProblemInput::Json(j),
+            ProblemInput::File(f) => ProblemInput::File(f),
+            ProblemInput::Flattened(f) => ProblemInput::Flattened(f),
+        }
+    }
+    let mut filled = BTreeSet::<String>::new();
+    let mut layout = None;
+    loop {
+        let mut o = opts()?;
+        for name in &filled {
+            o.u0.entry(name.clone()).or_insert(fill);
+        }
+        let load = earthsci_ast::LoadOptions {
+            base_path: o.base_path.clone(),
+            metaparameters: o.metaparameters.clone(),
+        };
+        match esm_problem(again(&input), tspan, o) {
+            Ok(prob) => return Ok(prob),
+            Err(SimulateError::Compile(CompileError::MissingInitialValue { slot, detail })) => {
+                // The diagnostic names variables. An array's override needs
+                // one key for each element in the compiled layout.
+                if layout.is_none() {
+                    layout = Some(initial_slot_names(&input, load)?);
+                }
+                let layout = layout.as_ref().expect("just initialized");
+                let before = filled.len();
+                let listed = detail
+                    .split_once("('")
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map_or("", |(inside, _)| inside);
+                for n in std::iter::once(slot.as_str()).chain(listed.split('\'').step_by(2)) {
+                    let base = n.split('[').next().unwrap_or(n);
+                    let keys = layout.get(base).or_else(|| {
+                        let mut suffixes = layout.iter().filter(|(k, _)| {
+                            k.strip_suffix(base)
+                                .is_some_and(|prefix| prefix.ends_with('.'))
+                        });
+                        let (_, keys) = suffixes.next()?;
+                        suffixes.next().is_none().then_some(keys)
+                    });
+                    if let Some(keys) = keys {
+                        filled.extend(keys.iter().cloned());
+                    }
+                }
+                if filled.len() == before {
+                    return Err(CompileError::MissingInitialValue { slot, detail }.to_string());
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn initial_slot_names(
+    input: &ProblemInput<'_>,
+    mut load: earthsci_ast::LoadOptions,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    use earthsci_ast::simulate_array::ArrayCompiled;
+    let loaded;
+    let flattened;
+    let flat = if let ProblemInput::Flattened(flat) = input {
+        *flat
+    } else {
+        let file: &earthsci_ast::EsmFile = match input {
+            ProblemInput::Path(path) => {
+                if load.base_path.is_none() {
+                    load.base_path = path.parent().map(std::path::Path::to_path_buf);
+                }
+                let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                let json =
+                    earthsci_ast::document_json_text(&text, path).map_err(|e| e.to_string())?;
+                loaded = earthsci_ast::load_string_with_options(&json, &load)
+                    .map_err(|e| e.to_string())?;
+                &loaded
+            }
+            ProblemInput::Json(json) => {
+                loaded = earthsci_ast::load_document_with_options(json, &load)
+                    .map_err(|e| e.to_string())?;
+                &loaded
+            }
+            ProblemInput::File(file) => file,
+            ProblemInput::Flattened(_) => unreachable!(),
+        };
+        flattened = earthsci_ast::flatten(file).map_err(|e| e.to_string())?;
+        &flattened
+    };
+    let compiled = ArrayCompiled::from_flattened(flat).map_err(|e| e.to_string())?;
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in compiled.state_variable_names() {
+        let base = key.split('[').next().unwrap_or(key);
+        names.entry(base.to_string()).or_default().push(key.clone());
+    }
+    Ok(names)
+}
+
+/// EarthSciAST's initial state, matched to the canonical DOFs by slot name.
 fn problem_initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64>, String> {
     let u0 =
         earthsci_ast::initial_state(prob).map_err(|e| format!("EarthSciAST initial state: {e}"))?;
@@ -564,7 +679,15 @@ impl Program {
         tspan: (f64, f64),
         dofs: &Dofs,
     ) -> Result<Program, String> {
-        Ok(Program::build(input, tspan, dofs, HashMap::new(), false)?.0)
+        Ok(Program::build(
+            input.into(),
+            None,
+            tspan,
+            dofs,
+            &|| Ok(HashMap::new()),
+            false,
+        )?
+        .0)
     }
 
     /// [`Program::new`] of the right-hand-side document `doc`, with the
@@ -577,35 +700,42 @@ impl Program {
         tspan: (f64, f64),
         dofs: &Dofs,
     ) -> Result<(Program, Vec<f64>), String> {
-        let providers = default_providers(info)?;
-        let (prog, u0) = Program::build(doc, tspan, dofs, providers, true)?;
+        let providers = || default_providers(info);
+        let (prog, u0) = Program::build(doc.into(), None, tspan, dofs, &providers, true)?;
         Ok((prog, u0.expect("asked for")))
     }
 
-    fn build<'a>(
-        input: impl Into<ProblemInput<'a>>,
+    /// `providers` makes the data providers, once per build EarthSciAST
+    /// is asked for (D229).
+    #[allow(clippy::type_complexity)]
+    fn build(
+        input: ProblemInput<'_>,
+        base_path: Option<&std::path::Path>,
         tspan: (f64, f64),
         dofs: &Dofs,
-        providers: HashMap<String, Box<dyn DataProvider>>,
+        providers: &dyn Fn() -> Result<HashMap<String, Box<dyn DataProvider>>, String>,
         initial: bool,
     ) -> Result<(Program, Option<Vec<f64>>), String> {
         // EarthSciAST has no data providers on wasm32, so there a document
         // with data-fed parameters cannot be built.
         #[cfg(target_arch = "wasm32")]
-        if let Some(name) = providers.keys().min() {
+        if let Some(name) = providers()?.keys().min() {
             return Err(format!(
                 "the data-fed parameter {name} needs a data provider, which \
                  EarthSciAST does not have on wasm32"
             ));
         }
-        let opts = ProblemOptions {
-            compiler: Some(Compiler::Native),
-            #[cfg(not(target_arch = "wasm32"))]
-            providers,
-            ..Default::default()
+        let opts = || {
+            Ok(ProblemOptions {
+                compiler: Some(Compiler::Native),
+                base_path: base_path.map(std::path::Path::to_path_buf),
+                #[cfg(not(target_arch = "wasm32"))]
+                providers: providers()?,
+                ..Default::default()
+            })
         };
-        let prob =
-            esm_problem(input, tspan, opts).map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
+        let prob = esm_problem_unset_initial(input, tspan, opts, 0.0)
+            .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
         let u0 = if initial {
             Some(problem_initial_state(&prob, dofs)?)
         } else {
@@ -673,8 +803,30 @@ impl Program {
         tspan: (f64, f64),
         dofs: &Dofs,
     ) -> Result<Program, String> {
-        let (probe, names) = observed_document(doc)?;
-        let mut prog = Program::new(&probe, tspan, dofs)?;
+        Program::with_observed_at(doc, None, tspan, dofs)
+    }
+
+    /// [`Program::with_observed`] of a document whose relative references
+    /// (`operator_imports`, subsystem `ref`s, data paths) resolve against
+    /// `base_path`, the directory of the file it was read from, as they do
+    /// when the file is loaded from disk; `None` resolves them against the
+    /// working directory.
+    pub fn with_observed_at(
+        doc: &serde_json::Value,
+        base_path: Option<&std::path::Path>,
+        tspan: (f64, f64),
+        dofs: &Dofs,
+    ) -> Result<Program, String> {
+        let (probe, names) = observed_document_at(doc, base_path)?;
+        let mut prog = Program::build(
+            (&probe).into(),
+            base_path,
+            tspan,
+            dofs,
+            &|| Ok(HashMap::new()),
+            false,
+        )?
+        .0;
         let observed = names
             .into_iter()
             .map(|(name, state)| {
@@ -1245,8 +1397,22 @@ pub fn observed_state(k: usize) -> String {
 pub fn observed_document(
     doc: &serde_json::Value,
 ) -> Result<(serde_json::Value, Vec<(String, String)>), String> {
+    observed_document_at(doc, None)
+}
+
+/// [`observed_document`], the document's relative references resolved
+/// against `base_path` (see [`Program::with_observed_at`]).
+fn observed_document_at(
+    doc: &serde_json::Value,
+    base_path: Option<&std::path::Path>,
+) -> Result<(serde_json::Value, Vec<(String, String)>), String> {
     use serde_json::{json, Map, Value};
-    let file = earthsci_ast::load_document(doc).map_err(|e| format!("EarthSciAST load: {e}"))?;
+    let options = earthsci_ast::LoadOptions {
+        base_path: base_path.map(std::path::Path::to_path_buf),
+        ..Default::default()
+    };
+    let file = earthsci_ast::load_document_with_options(doc, &options)
+        .map_err(|e| format!("EarthSciAST load: {e}"))?;
     let flat = earthsci_ast::flatten(&file).map_err(|e| format!("EarthSciAST flatten: {e}"))?;
     let mut observeds: Vec<(&String, Vec<String>)> = flat
         .observed_variables
