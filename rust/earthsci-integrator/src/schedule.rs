@@ -1828,18 +1828,20 @@ fn build_leaf_at<T: Scalar>(
     }
     // A frozen operator's writes are the leaf's too: a state only it
     // writes takes the frozen sum as a constant tendency (D145).
+    // A leaf in a grouped subcycle's child at a group advances the group's
+    // elements of its states (spec/methods.md §18.1, D196): its operators'
+    // writes among the group's DOFs, found from those alone.
+    let among: Option<Vec<usize>> = restrict.map(|r| r.iter().copied().collect());
     let mut dofs: Vec<usize> = ops
         .iter()
         .chain(frozen.iter())
-        .flat_map(|o| o.writes())
+        .flat_map(|o| match &among {
+            Some(r) => o.writes_among(r),
+            None => o.writes(),
+        })
         .collect();
     dofs.sort_unstable();
     dofs.dedup();
-    // A leaf in a grouped subcycle's child at a group advances the group's
-    // elements of its states (spec/methods.md §18.1, D196).
-    if let Some(r) = restrict {
-        dofs.retain(|j| r.contains(j));
-    }
     if dofs.is_empty() {
         return Err(Error::Config(format!(
             "leaf {id}: its operators write nothing"

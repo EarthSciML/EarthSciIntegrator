@@ -1896,6 +1896,12 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn writes(&self) -> Vec<usize> {
         self.writes.clone()
     }
+    fn writes_among(&self, dofs: &[usize]) -> Vec<usize> {
+        dofs.iter()
+            .copied()
+            .filter(|j| self.writes.binary_search(j).is_ok())
+            .collect()
+    }
     fn structure_over(&self, dofs: &[usize], _n_model: usize) -> Result<Structure, String> {
         // §8.3: block_diagonal when every operator of the leaf has a
         // structure.block of class block_diagonal and the leaf's own state variables (those
