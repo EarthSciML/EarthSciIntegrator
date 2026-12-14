@@ -1490,6 +1490,7 @@ type Served = (Request, Result<Vec<f64>, String>);
 
 thread_local! {
     static ROUND: std::cell::RefCell<Option<RoundState>> = const { std::cell::RefCell::new(None) };
+    static COLLECT_OUTPUT: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Lanes of lock-step rounds whose evaluation was served from a batched
@@ -1580,6 +1581,19 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
 /// an evaluation's result is not used.
 pub(crate) fn round_collecting() -> bool {
     ROUND.with(|r| r.borrow().as_ref().is_some_and(|st| !st.replay))
+}
+
+/// A document without a lane program produces no request in the collect
+/// pass. Its consumer still expects a buffer of the document's output size.
+/// The replay replaces all effects of consuming these placeholder values.
+pub(crate) fn with_collect_output<R>(len: usize, f: impl FnOnce(&[f64]) -> R) -> R {
+    COLLECT_OUTPUT.with(|buffer| {
+        let mut values = std::mem::take(&mut *buffer.borrow_mut());
+        values.resize(len, 0.0);
+        let result = f(&values);
+        *buffer.borrow_mut() = values;
+        result
+    })
 }
 
 /// Whether the calling thread is in a [`round`].

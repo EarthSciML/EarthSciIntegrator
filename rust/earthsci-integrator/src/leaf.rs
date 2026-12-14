@@ -923,6 +923,19 @@ impl<T: Scalar> LeafSpec<T> {
         self.bound_with(Some(background), ModelState::Pooled)
     }
 
+    /// Moves a lock-step lane's model state into its bound leaf for the
+    /// invocation. The lane retrieves it before the bound workspace is pooled.
+    fn bound_owned(&self, background: Vec<T>) -> Bound<'_, T> {
+        let bound = self.bound_with(None, ModelState::Pooled);
+        bound
+            .w
+            .borrow_mut()
+            .as_mut()
+            .expect("bound workspace")
+            .state = background;
+        bound
+    }
+
     /// The leaf's calls at the model state `state` itself: every call's
     /// leaf state must be `state` at the leaf's DOFs (as
     /// [`gather`](Self::gather) gives it), so the model state the operators
@@ -2690,6 +2703,11 @@ fn take_runs<T: Copy>(x: &mut [T], runs: &[(usize, usize, usize)], v: &[T]) {
 }
 
 impl<T: Scalar> Bound<'_, T> {
+    fn take_background(&self) -> Vec<T> {
+        let mut work = self.w.borrow_mut();
+        std::mem::take(&mut work.as_mut().expect("bound workspace").state)
+    }
+
     /// Says that the calls that follow belong to the step from `t` of size
     /// `h` (operator-interface.md §8.4.1): every call evaluates its
     /// operators with the forcing that step takes at the call's time

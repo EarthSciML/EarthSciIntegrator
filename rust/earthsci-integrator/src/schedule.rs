@@ -3464,12 +3464,15 @@ mod lockstep;
 /// group order by [`Exec::groups_parallel`].
 struct GroupDone<T> {
     n: Result<usize, Error>,
-    u: Vec<T>,
+    /// Values at the group's written DOFs in `GroupRun::writes` order.
+    values: Vec<T>,
+    /// The persistent state of the group's leaves in `GroupRun::leaves` order.
     persist: Vec<LeafPersist>,
     tape: Vec<TapeRecord>,
     occ: HashMap<String, usize>,
     rhs_calls: u64,
     integral: f64,
+    invocation_failure: Option<InvocationFailure>,
 }
 
 /// What a group run on its own copy of the state takes from the run of its
@@ -3519,6 +3522,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             t_start: self.t_start,
             min_map_time: self.min_map_time,
             stop,
+            invocation_failure: None,
         }
     }
 }
@@ -3550,6 +3554,7 @@ struct Exec<'a, 's, T: Scalar> {
     /// The integral term's increment over this macro step (D26).
     integral: f64,
     occ: HashMap<String, usize>,
+    invocation_failure: Option<InvocationFailure>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
     /// The end of each `every` node's last firing, by id (§4.9), and the
@@ -3562,6 +3567,84 @@ struct Exec<'a, 's, T: Scalar> {
     /// failed, shared by the threads, and this group's index. A group after
     /// a failed one stops at its next substep: its result is never merged.
     stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
+}
+
+/// A run error's invocation path and local group occurrence. Its byte range
+/// identifies the path without touching other paths in the diagnostics.
+struct InvocationFailure {
+    id: String,
+    occurrence: usize,
+    path: std::ops::Range<usize>,
+}
+
+impl InvocationFailure {
+    fn new(
+        id: &str,
+        occurrence: usize,
+        path: &str,
+        mut before: String,
+        after: &str,
+    ) -> (Error, Self) {
+        let start = before.len();
+        before.push_str(path);
+        let end = before.len();
+        before.push_str(after);
+        (
+            Error::Run(before),
+            Self {
+                id: id.to_owned(),
+                occurrence,
+                path: start..end,
+            },
+        )
+    }
+
+    fn renumber(self, error: &mut Error, macro_index: usize, base: &HashMap<String, usize>) {
+        if let Error::Run(message) = error {
+            let occurrence = self.occurrence + base.get(&self.id).copied().unwrap_or_default();
+            message.replace_range(
+                self.path,
+                &invocation_path(macro_index, &self.id, occurrence),
+            );
+        }
+    }
+}
+
+/// Starts every worker before any lane joins the evaluation rendezvous.
+fn run_pooled_group_batch(
+    batch: &[usize],
+    permits: &Arc<crate::lanes::Permits>,
+    run_one: &(impl Fn(usize) + Sync),
+    #[cfg(test)] fail_spawn: Option<usize>,
+) -> std::io::Result<()> {
+    let start = std::sync::RwLock::new(false);
+    let batcher = Arc::new(crate::lanes::Batcher::with_permits(
+        batch.len(),
+        Arc::clone(permits),
+    ));
+    std::thread::scope(|scope| {
+        let mut ready = start.write().expect("batch startup gate");
+        for (lane, &group) in batch.iter().enumerate() {
+            #[cfg(test)]
+            if fail_spawn == Some(lane) {
+                return Err(std::io::Error::other("injected pooled lane spawn failure"));
+            }
+            let batcher = Arc::clone(&batcher);
+            let start = &start;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                // A failed spawn drops the lock with `ready` still false.
+                let ready = *start
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ready {
+                    let _lane = crate::lanes::CellBatchLane::enter(batcher, lane);
+                    run_one(group);
+                }
+            })?;
+        }
+        *ready = true;
+        Ok(())
+    })
 }
 
 /// Refuse changes to the immutable values baked into an operator's build.
@@ -3651,26 +3734,6 @@ fn renumber_path(
     *path = invocation_path(macro_index, &id, b + k);
 }
 
-/// `m` with each invocation path `" at {old}"` it names (the whole path:
-/// not followed by `#` or a digit) replaced by its renumbered `new`.
-fn renumber_message(m: &str, renamed: &[(String, String)]) -> String {
-    let mut m = m.to_string();
-    for (old, new) in renamed.iter().rev() {
-        let pat = format!(" at {old}");
-        let mut from = 0;
-        while let Some(i) = m[from..].find(&pat).map(|i| i + from) {
-            let end = i + pat.len();
-            let whole = !m[end..].starts_with(|c: char| c == '#' || c.is_ascii_digit());
-            if whole {
-                m.replace_range(i..end, &format!(" at {new}"));
-                break;
-            }
-            from = end;
-        }
-    }
-    m
-}
-
 fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
     if occurrence == 0 {
         format!("{macro_index}/{id}")
@@ -3680,11 +3743,41 @@ fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
 }
 
 impl<'a, T: Scalar> Exec<'a, '_, T> {
+    fn group_done(
+        self,
+        group: &GroupRun,
+        n: Result<usize, Error>,
+        u: &[T],
+        persist: Vec<LeafPersist>,
+    ) -> GroupDone<T> {
+        let writes = group.writes.as_ref().expect("a parallel group's writes");
+        GroupDone {
+            n,
+            values: writes.iter().map(|&j| u[j]).collect(),
+            persist,
+            tape: self.tape_out,
+            occ: self.occ,
+            rhs_calls: self.rhs_calls,
+            integral: self.integral,
+            invocation_failure: self.invocation_failure,
+        }
+    }
+
     fn path(&mut self, id: &str) -> String {
         let occurrence = self.occ.entry(id.to_string()).or_insert(0);
         let path = invocation_path(self.macro_index, id, *occurrence);
         *occurrence += 1;
         path
+    }
+
+    fn invocation_error(&mut self, id: &str, path: &str, before: String, after: &str) -> Error {
+        let occurrence = self.occ[id] - 1;
+        let (error, invocation_failure) =
+            InvocationFailure::new(id, occurrence, path, before, after);
+        if self.stop.is_some() {
+            self.invocation_failure = Some(invocation_failure);
+        }
+        error
     }
 
     fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
@@ -4518,7 +4611,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<Vec<usize>, Error> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
         // The groups are handed out costliest first by their last
         // invocation's wall time (D216), in group order before the first and
@@ -4562,19 +4655,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 if n.is_err() {
                     first_failed.fetch_min(g, Ordering::Relaxed);
                 }
-                let (tape, occ, rhs_calls, integral) =
-                    (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral);
+                let persist = groups[g]
+                    .leaves
+                    .iter()
+                    .map(|&k| std::mem::replace(&mut ex.persist[k], LeafPersist::new(None)))
+                    .collect();
+                let done = ex.group_done(&groups[g], n, &uu, persist);
                 let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
-                *slots[g].lock().expect("group slot") = Some(GroupDone {
-                    n,
-                    u: uu,
-                    persist: pp,
-                    tape,
-                    occ,
-                    rhs_calls,
-                    integral,
-                });
+                *slots[g].lock().expect("group slot") = Some(done);
             }
         };
         if let Some(leaves) = lockstep {
@@ -4630,30 +4719,44 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // at once, over every batch.
             let permits = Arc::new(crate::lanes::Permits::new(threads));
             let batches: Vec<&[usize]> = order.chunks(lanes).collect();
-            let run_batch = || {
-                while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let b = Arc::new(crate::lanes::Batcher::with_permits(
-                        batch.len(),
-                        Arc::clone(&permits),
-                    ));
-                    std::thread::scope(|s| {
-                        for (lane, &g) in batch.iter().enumerate() {
-                            let b = Arc::clone(&b);
-                            let run_one = &run_one;
-                            s.spawn(move || {
-                                let _lane = crate::lanes::CellBatchLane::enter(b, lane);
-                                run_one(g);
-                            });
-                        }
-                    });
+            let spawn_failed = AtomicBool::new(false);
+            let spawn_error = |err| {
+                spawn_failed.store(true, Ordering::Relaxed);
+                Error::Run(format!("could not start a pooled group thread: {err}"))
+            };
+            let run_batch = || -> Result<(), Error> {
+                while !spawn_failed.load(Ordering::Relaxed) {
+                    let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    run_pooled_group_batch(
+                        batch,
+                        &permits,
+                        &run_one,
+                        #[cfg(test)]
+                        None,
+                    )
+                    .map_err(spawn_error)?;
                 }
+                Ok(())
             };
             // A panic in any group is re-raised here, after every thread ends.
-            std::thread::scope(|s| {
+            std::thread::scope(|s| -> Result<(), Error> {
+                let mut workers = Vec::new();
                 for _ in 0..threads.min(batches.len()) {
-                    s.spawn(run_batch);
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(s, run_batch)
+                            .map_err(spawn_error)?,
+                    );
                 }
-            });
+                for worker in workers {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                }
+                Ok(())
+            })?;
         } else {
             let work = || {
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -4676,34 +4779,27 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .expect("group slot")
                 .expect("every group before a failed one ran");
             let writes = gr.writes.as_ref().expect("checked by the caller");
-            for &j in writes {
-                u[j] = d.u[j];
+            for (&j, value) in writes.iter().zip(d.values) {
+                u[j] = value;
             }
-            for &k in &gr.leaves {
-                self.persist[k] = d.persist[k].clone();
+            for (&k, persist) in gr.leaves.iter().zip(d.persist) {
+                self.persist[k] = persist;
             }
             // The group's invocation paths continue each id's occurrences
             // from the groups before it (spec/tape.md §1).
-            let mut renamed = Vec::new();
             for mut r in d.tape {
-                let before = r.path().to_string();
                 renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
-                if r.path() != before {
-                    renamed.push((before, r.path().to_string()));
-                }
                 self.tape_out.push(r);
+            }
+            let mut n = d.n;
+            if let (Some(failure), Err(error)) = (d.invocation_failure, &mut n) {
+                failure.renumber(error, self.macro_index, &self.occ);
             }
             for (id, k) in d.occ {
                 *self.occ.entry(id).or_insert(0) += k;
             }
             self.rhs_calls += d.rhs_calls;
             debug_assert!(d.integral == 0.0, "no group has an integrand");
-            // A failed group's error names its invocation by the path the
-            // run of every group one after another gives it.
-            let n = d.n.map_err(|e| match e {
-                Error::Run(m) => Error::Run(renumber_message(&m, &renamed)),
-                e => e,
-            });
             counts.push(n?);
         }
         Ok(counts)
@@ -4765,10 +4861,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .iter()
                 .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
                 .collect();
-            return Err(Error::Run(format!(
-                "leaf {} ({}) returned {:?} at {path}{unit}{faults}",
-                leaf.id, leaf.alg, out.retcode
-            )));
+            return Err(self.invocation_error(
+                &leaf.id,
+                &path,
+                format!(
+                    "leaf {} ({}) returned {:?} at ",
+                    leaf.id, leaf.alg, out.retcode
+                ),
+                &format!("{unit}{faults}"),
+            ));
         }
         Ok(())
     }
@@ -5113,9 +5214,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             &r, &s.info, params, &s.pnames, &s.method, &warm, &initial, id,
                         )?;
                         if !o.ok {
-                            return Err(Error::Run(format!(
-                                "solve node {id} ({path}) did not converge at t = {t0} (SolveFailure)"
-                            )));
+                            return Err(self.invocation_error(
+                                id,
+                                &path,
+                                format!("solve node {id} ("),
+                                &format!(") did not converge at t = {t0} (SolveFailure)"),
+                            ));
                         }
                         let active = crate::algebraic::active_sets(&s.info, &o);
                         let last_pass: Vec<f64> = o.last_pass.concat();
@@ -5161,9 +5265,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 for (n, pairs) in &s.last_pass {
                     let n = *n;
                     if off + n > last_pass.len() {
-                        return Err(Error::Run(format!(
-                            "solve node {id} ({path}): the relax last_pass values are shorter than its targets"
-                        )));
+                        return Err(self.invocation_error(
+                            id,
+                            &path,
+                            format!("solve node {id} ("),
+                            "): the relax last_pass values are shorter than its targets",
+                        ));
                     }
                     for &(e, j) in pairs {
                         u[j] = T::from_f64(last_pass[off + e]);
@@ -6900,6 +7007,7 @@ impl<T: Scalar> RunSpec<T> {
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
+            invocation_failure: None,
             tight_newton,
             every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
             t_start: self.tspan.0,
@@ -7033,6 +7141,40 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_pooled_spawn_does_not_start_any_group() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let permits = Arc::new(crate::lanes::Permits::new(1));
+        let starts = AtomicUsize::new(0);
+        let run_group = |_| {
+            starts.fetch_add(1, Relaxed);
+        };
+        let error = run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, Some(1))
+            .expect_err("startup fails after creating the first worker");
+        assert_eq!(error.to_string(), "injected pooled lane spawn failure");
+        assert_eq!(starts.load(Relaxed), 0);
+        run_pooled_group_batch(&[0, 1, 2], &permits, &run_group, None)
+            .expect("a subsequent batch can run");
+        assert_eq!(starts.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn invocation_failure_renumbers_only_its_path() {
+        let (mut error, invocation) = InvocationFailure::new(
+            "é",
+            1,
+            "0/é#1",
+            "0/é#1: failure at ".to_owned(),
+            " while evaluating 0/é#10",
+        );
+        invocation.renumber(&mut error, 0, &HashMap::from([("é".to_owned(), 4)]));
+        assert_eq!(
+            error,
+            Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())
+        );
+    }
 
     #[test]
     fn a_continuous_crossing_does_not_hide_a_jump_in_the_same_bracket() {

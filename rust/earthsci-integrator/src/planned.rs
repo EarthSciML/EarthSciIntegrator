@@ -40,7 +40,7 @@ use earthsci_integrator_solvers::linalg::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -1102,8 +1102,12 @@ impl Document {
         let (sc, cells) = self.scope_cells()?;
         let d = sc.sets.len();
         let mut map = sc.writes.lock().expect("write runs");
+        // Repeated cells overwrite the same output rows in the cell program.
+        // Add each row once, and skip the set lookup for a single cell.
+        let mut seen = HashSet::new();
         cells
             .chunks_exact(d)
+            .filter(|&cell| cells.len() <= d || seen.insert(cell))
             .map(|cell| {
                 if let Some(r) = map.get(cell) {
                     return r.clone();
@@ -1152,13 +1156,20 @@ impl Document {
         extra: &[(usize, &[f64])],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let round = crate::lanes::in_round();
+        let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        if round && lanes.is_none() && crate::lanes::round_collecting() {
+            return Ok(crate::lanes::with_collect_output(
+                self.prog.program().n_states(),
+                g,
+            ));
+        }
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
         // A lane of a lock-step batch (D232) evaluates in rounds: its one
         // cell's evaluation is collected, served with the other lanes' in
         // one lane-program call, and taken in the round's second pass.
-        if crate::lanes::in_round() {
-            let lanes = self.cell_lanes(sc, cells);
+        if round {
             let r = match lanes {
                 Some(lanes) => self.prog.eval_cells_by(
                     &mut s,
@@ -1171,17 +1182,6 @@ impl Document {
                             .round_eval(uu, pp, t, fs, cells, du)
                             .expect("inside a round")
                     },
-                    g,
-                ),
-                // No lane program serves it: evaluated, alone, in the
-                // second pass only (the first pass's results are unused).
-                None if crate::lanes::round_collecting() => self.prog.eval_cells_by(
-                    &mut s,
-                    |j| u[j].to_f64(),
-                    pv,
-                    extra,
-                    cells,
-                    |_, _, _| Ok(()),
                     g,
                 ),
                 None => self.prog.eval_cells_with_extra(
@@ -1293,6 +1293,14 @@ impl Document {
         at_cells: bool,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        let scoped = at_cells.then(|| self.scope_cells()).flatten();
+        if scoped.is_none() && crate::lanes::round_collecting() {
+            let len = self
+                .remap
+                .as_ref()
+                .map_or_else(|| self.prog.program().n_states(), |(_, len)| *len);
+            return Ok(crate::lanes::with_collect_output(len, g));
+        }
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
@@ -1300,7 +1308,6 @@ impl Document {
         let fs = self
             .array_inputs
             .forcing_set(&self.prog, self.timeline.at(t), p)?;
-        let scoped = || at_cells.then(|| self.scope_cells()).flatten();
         if let Some((state, binding)) = &self.held {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -1329,7 +1336,7 @@ impl Document {
                         Some(holds) => holds.forcing_set(id, fs.epoch(), fill)?,
                         None => fill()?,
                     };
-                    if let Some((sc, cells)) = scoped() {
+                    if let Some((sc, cells)) = scoped {
                         return self.eval_scoped(&sc, &cells, u, pv, t, &set, &[], g);
                     }
                     return eval_state(&self.prog, u, pv, t, &set, &[], g);
@@ -1340,13 +1347,13 @@ impl Document {
                 .zip(vals)
                 .map(|(&o, v)| (o, v.as_slice()))
                 .collect();
-            if let Some((sc, cells)) = scoped() {
+            if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() {
-            if let Some((sc, cells)) = scoped() {
+            if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &[], g);
             }
             return eval_state(&self.prog, u, pv, t, &fs, &[], g);
@@ -1376,7 +1383,7 @@ impl Document {
             }
             g(&out)
         };
-        if let Some((sc, cells)) = scoped() {
+        if let Some((sc, cells)) = scoped {
             return self.eval_scoped(&sc, &cells, u, pv, t, &fs, &extra, remap);
         }
         eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
@@ -5845,6 +5852,14 @@ mod tests {
         };
         let plan = raw(&doc);
         let dofs = Dofs::from_shapes([("Z.a".into(), vec![2, 2]), ("Z.x".into(), vec![2])]);
+        let plain = Document::new(
+            plan.clone(),
+            &dofs,
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
         let shifted = crate::switching::with_shifts(&doc, &sites)
             .unwrap()
             .unwrap();
@@ -5870,8 +5885,15 @@ mod tests {
         let full = shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap();
         assert_eq!(full, 1.0);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
-        assert_eq!(shifted.eval(&u, &p, 0.0, |du| du[x + 1]).unwrap(), full);
-        assert!(shifted.scope_cells().is_none());
+        for (doc, p) in [(&plain, &[][..]), (&shifted, &p[..])] {
+            assert!(doc.scope_cells().is_none());
+            assert_eq!(doc.eval(&u, p, 0.0, |du| du[x + 1]).unwrap(), full);
+            let mut by_pass = Vec::new();
+            crate::lanes::round(&[0], |_| {
+                by_pass.push(doc.eval(&u, p, 0.0, |du| du[x + 1]).unwrap());
+            });
+            assert_eq!(by_pass, [0.0, full]);
+        }
     }
 
     #[test]
