@@ -5,13 +5,14 @@
 //! the one a model of that cell alone gives under the same run config.
 
 use earthsci_integrator::leaf::stop_rule;
-use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::planned::{load_plan, CellScope};
 use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures")
@@ -159,6 +160,32 @@ fn check_against_cells(test: &str, case: &str) -> (Vec<usize>, Vec<f64>) {
         );
     }
     (counts, x)
+}
+
+#[test]
+fn scoped_rhs_adds_repeated_cells_once() {
+    let (run, spec) = run_case("scoped_rhs_duplicates", "limits");
+    let op = spec
+        .problem
+        .operators
+        .iter()
+        .find(|op| op.name() == "decay")
+        .unwrap();
+    let (t, u) = run.outputs.last().unwrap();
+    let mut full = vec![0.0; u.len()];
+    op.rhs(&mut full, u, &spec.problem.p, *t);
+    let writes = op.writes();
+    let [first, second] = writes[..] else {
+        panic!("expected one written DOF per cell, got {writes:?}");
+    };
+    assert_ne!(full[first], 0.0);
+    assert_ne!(full[second], 0.0);
+
+    let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2, 2]));
+    let mut scoped = vec![0.0; u.len()];
+    op.rhs(&mut scoped, u, &spec.problem.p, *t);
+    full[first] = 0.0;
+    assert_eq!(scoped, full);
 }
 
 /// spec/methods.md §18.2 by hand: cell g's substeps are 0.1/k_g with

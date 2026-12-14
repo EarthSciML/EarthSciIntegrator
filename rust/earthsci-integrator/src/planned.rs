@@ -40,7 +40,7 @@ use earthsci_integrator_solvers::linalg::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -608,7 +608,15 @@ type ScopePrograms = Mutex<Vec<(Vec<String>, Option<Arc<ScopeCells>>)>>;
 pub(crate) struct ScopeCells {
     cp: CellProgram,
     pool: Mutex<Vec<CellScratch>>,
+    /// The sets the cell program is over.
+    sets: Vec<String>,
+    /// Per cell, the runs of the operator's written fields that lie on it
+    /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
+    writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
 }
+
+/// Runs `(canonical start, program offset, length)` of written fields.
+type WriteRuns = Arc<[(usize, usize, usize)]>;
 
 /// How many cells one batch of an evaluation inside a [`CellScope`] holds:
 /// a scope lists one group's cells.
@@ -1047,10 +1055,43 @@ impl Document {
                 Arc::new(ScopeCells {
                     cp,
                     pool: Mutex::new(Vec::new()),
+                    sets: sets.to_vec(),
+                    writes: Mutex::new(HashMap::new()),
                 })
             });
         built.push((sets.to_vec(), c.clone()));
         c.map(|c| (c, cells))
+    }
+
+    /// Inside a [`CellScope`] where this document is evaluated at the
+    /// scope's cells, the runs of `writes` (the operator's written fields,
+    /// always the same list for one document) on each of the cells: the
+    /// only elements of an evaluation's result that are specified there.
+    /// `None` outside such a scope, or when the layout does not allow it.
+    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Vec<WriteRuns>> {
+        // A shifted document's result is remapped from a whole-domain one.
+        if self.remap.is_some() {
+            return None;
+        }
+        let (sc, cells) = self.scope_cells()?;
+        let d = sc.sets.len();
+        let mut map = sc.writes.lock().expect("write runs");
+        // Repeated cells overwrite the same output rows in the cell program.
+        // Add each row once, and skip the set lookup for a single cell.
+        let mut seen = HashSet::new();
+        cells
+            .chunks_exact(d)
+            .filter(|&cell| cells.len() <= d || seen.insert(cell))
+            .map(|cell| {
+                if let Some(r) = map.get(cell) {
+                    return r.clone();
+                }
+                let r: Option<WriteRuns> =
+                    self.prog.cell_runs(writes, &sc.sets, cell).map(Arc::from);
+                map.insert(cell.to_vec(), r.clone());
+                r
+            })
+            .collect()
     }
 
     /// Evaluates the program at the scope's cells with the states `extra`
@@ -2204,10 +2245,28 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
-        let done = self.rhs_doc(p).eval(u, p, t, |du| {
-            for &(start, off, len) in &self.rhs_writes {
+        let doc = self.rhs_doc(p);
+        // At a scope's cells only their rows of the result are specified:
+        // add only those (the others are never read).
+        let rows = doc.scoped_write_runs(&self.rhs_writes);
+        let done = doc.eval(u, p, t, |du| {
+            let add = |out: &mut [T], &(start, off, len): &(usize, usize, usize)| {
                 for (dst, &value) in out[start..start + len].iter_mut().zip(&du[off..off + len]) {
                     *dst += T::from_f64(value);
+                }
+            };
+            match &rows {
+                Some(rows) => {
+                    for runs in rows {
+                        for r in runs.iter() {
+                            add(out, r);
+                        }
+                    }
+                }
+                None => {
+                    for r in &self.rhs_writes {
+                        add(out, r);
+                    }
                 }
             }
         });
