@@ -183,7 +183,9 @@ non-positive one `DtLessThanMin`.
 """
 function limit_value(prob::ToyProblem, L::LimitSpec, u, p, t::Float64; tail::String = "")
     best, src = Inf, tail
-    uf, pf = map(_f64, u), map(_f64, p)
+    # A state already in f64 is read as it is, not copied for each step.
+    uf = eltype(u) === Float64 ? u : map(_f64, u)
+    pf = eltype(p) === Float64 ? p : map(_f64, p)
     for e in L.entries
         v, s = e isa String ? (only(only(frozen_values(prob.limits[e], uf, pf, t))), e) : (Float64(e), "max")
         isnan(v) && throw(RunFailure("DtNaN", "step limit $s is NaN at t = $t"))

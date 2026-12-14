@@ -1072,8 +1072,12 @@ function with_background(l::LeafNode, u)
     l.state === nothing && return l
     # `u` is copied once and shared by every operator; an operator in both
     # the leaf's sum and an IMEX part is rebound once, so the parts hold the
-    # same objects as the sum, as they do at build time.
-    ub = copy(u)
+    # same objects as the sum, as they do at build time. A group of a grouped
+    # subcycle (D196) binds `u` itself: its groups run one after another and
+    # nothing changes `u` during the invocation but its operators' calls,
+    # which put back what they write ([`with_full_state`](@ref)), so the
+    # whole model state is not copied for each invocation.
+    ub = get(task_local_storage(), :esi_group_cells, nothing) === nothing ? copy(u) : u
     new = IdDict{Any, Any}()
     re(o) = get!(() -> with_background(o, ub), new, o)
     rebind(s::OperatorSum) = OperatorSum(map(re, s.ops), s.forms_p)

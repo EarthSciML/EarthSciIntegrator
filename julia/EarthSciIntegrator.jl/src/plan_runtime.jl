@@ -1064,14 +1064,14 @@ missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op
 """
 `op` bound to a leaf invocation that starts from the model state `u`
 ([`with_background`](@ref)), which it holds as its background (not a copy:
-the leaf's `with_background` copies `u` once for all of its operators). The
-buffer pool is kept.
+the leaf's `with_background` copies `u` once for all of its operators, or,
+in a group of a grouped subcycle, binds `u` itself). The buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
     return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
 end
 
-"""`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
+"""`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere. `f` reads `full` and does not keep it."""
 function with_full_state(f, o::LeafOperator, x)
     if !(eltype(x) <: Float64 && eltype(o.background) <: Float64)
         # Dual numbers (forward sensitivities). A method that works on primal
@@ -1082,8 +1082,22 @@ function with_full_state(f, o::LeafOperator, x)
         full = similar(bg, promote_type(eltype(bg), eltype(x)))
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))
     end
-    group = get(task_local_storage(), :esi_group_cells, nothing)
-    pool, lk = group === nothing ? (o.pool, o.lock) : (group.programs.state_buffers, group.programs.lock)
+    if get(task_local_storage(), :esi_group_cells, nothing) !== nothing
+        # A grouped subcycle runs its groups one after another (D196), so a
+        # group's call writes the leaf's `x` into the background for the
+        # length of the call and puts back what was there, rather than
+        # copying the whole model state for each call: the call sees the
+        # same values, and only the leaf's DOFs are touched.
+        bg, dofs = o.background, o.leaf.dofs
+        saved = bg[dofs]
+        try
+            place!(bg, dofs, x)
+            return f(bg)
+        finally
+            place!(bg, dofs, saved)
+        end
+    end
+    pool, lk = o.pool, o.lock
     borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
     full = borrowed === nothing ? similar(o.background) : borrowed
     try

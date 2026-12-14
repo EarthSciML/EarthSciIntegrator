@@ -220,6 +220,31 @@ end
         ops = [only(l.ops.ops) for l in leaves]
         @test all(o -> o.background === run.prob.u0 && isempty(o.pool), ops)
         @test ops[1].op.cache === ops[2].op.cache
+        # A group's call writes the leaf's state into the invocation's
+        # background for the length of the call and puts back what was
+        # there, even when the call fails; outside a group the call reads a
+        # copy.
+        bound = only(SG.with_background(leaves[2], run.u).ops.ops)
+        bg = bound.background
+        @test bg == run.u && bg !== run.u
+        @test task_local_storage(:esi_group_cells, sub.cells[2]) do
+            only(SG.with_background(leaves[2], run.u).ops.ops).background === run.u
+        end
+        before = copy(bg)
+        dofs = leaves[2].state.dofs
+        x = bg[dofs] .+ 0.5
+        expected = SG.place!(copy(bg), dofs, x)
+        seen = task_local_storage(:esi_group_cells, sub.cells[2]) do
+            SG.with_full_state(full -> (full === bg, copy(full)), bound, x)
+        end
+        @test seen[1] && seen[2] == expected
+        @test bg == before
+        @test_throws ErrorException task_local_storage(:esi_group_cells, sub.cells[2]) do
+            SG.with_full_state(full -> error("fails"), bound, x)
+        end
+        @test bg == before
+        outside = SG.with_full_state(full -> (full === bg, copy(full)), bound, x)
+        @test !outside[1] && outside[2] == expected
         serial = deepcopy(config)
         delete!(_sg_subcycle(serial), "group")
         for g in 1:2
