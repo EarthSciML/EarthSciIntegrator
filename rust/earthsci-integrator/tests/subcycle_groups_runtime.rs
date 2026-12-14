@@ -426,13 +426,45 @@ fn try_run_threads(
     try_run_lanes(rc, dir, threads, None)
 }
 
-/// [`try_run_threads`] with `lanes` groups per batch (D231), the default
-/// when `None`.
+/// [`try_run_threads`] with `lanes` groups per batch, the default when
+/// `None`, in pooled batches (D231) where lock-step batches (D232) do not
+/// serve the groups.
 fn try_run_lanes(
     rc: &Path,
     dir: &Path,
     threads: usize,
     lanes: Option<usize>,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
+    try_run_batches(rc, dir, threads, lanes, true)
+}
+
+/// [`try_run_threads`] with `lanes` groups per batch, the default when
+/// `None`; `pooled` sets [`RunSpec::set_pooled_lanes`].
+fn try_run_batches(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+    pooled: bool,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
+    try_run_lockstep(rc, dir, threads, lanes, pooled, None)
+}
+
+/// [`try_run_batches`] with the fewest groups of a lock-step batch,
+/// [`RunSpec::set_min_lockstep_lanes`], the default when `None`.
+fn try_run_lockstep(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+    pooled: bool,
+    min: Option<usize>,
 ) -> (
     Result<ForwardRun<f64>, earthsci_integrator::Error>,
     RunSpec<f64>,
@@ -447,6 +479,10 @@ fn try_run_lanes(
     spec.set_threads(threads);
     if let Some(n) = lanes {
         spec.set_lanes(n);
+    }
+    spec.set_pooled_lanes(pooled);
+    if let Some(n) = min {
+        spec.set_min_lockstep_lanes(n);
     }
     let out = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     (out, spec)
@@ -549,6 +585,10 @@ fn groups_on_threads_fail_as_on_one_thread() {
         assert_eq!(many.err(), Some(err.clone()), "{threads} threads");
     }
 }
+
+/// The tests that set the process-wide refusal hook
+/// (`lanes::TEST_REFUSE_CELL`) take turns.
+static REFUSE_HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Whether two runs agree bit for bit: every output state, every tape
 /// record (its invocation path included) and the evaluation count.
@@ -719,6 +759,7 @@ fn a_failing_leaf_has_the_same_invocation_path_in_pooled_groups() {
 #[test]
 fn a_refused_batched_call_is_served_again_lane_by_lane() {
     use std::sync::atomic::Ordering::Relaxed;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let r: Vec<f64> = (0..20).map(|i| 0.05 * 1.2f64.powi(i)).collect();
     let idx = |v: &str, i: &str| json!({"op": "index", "args": [v, i]});
     let model = json!({
@@ -792,4 +833,318 @@ fn a_refused_batched_call_is_served_again_lane_by_lane() {
         mixed > 1,
         "no call served groups at different times ({mixed})"
     );
+}
+
+/// A box per cell with two species, stiff by each cell's own rate `r`:
+/// `u' = −r (u − v) + t/100`, `v' = r (u − v) − v²/2`, its run config a
+/// grouped subcycle over the cells whose child is one adaptive Rosenbrock
+/// leaf (`alg` with `control`), under the limit `limit` (D232).
+fn lockstep_inputs(test: &str, r: &[f64], alg: &str, control: Value, limit: Value) -> PathBuf {
+    let n = r.len();
+    let idx = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let faq = |expr: Value| {
+        json!({"op": "faq", "args": [], "output_idx": ["i"],
+            "ranges": {"i": {"from": "cell"}}, "expr": expr})
+    };
+    let diff = json!({"op": "-", "args": [idx("u"), idx("v")]});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "lockstep_boxes"},
+        "index_sets": {"cell": {"kind": "interval", "size": n}},
+        "models": {"Box": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"],
+                      "default": (0..n).map(|i| 1.0 + 0.05 * i as f64).collect::<Vec<_>>()},
+                "v": {"type": "unknown", "shape": ["cell"], "default": 0.2},
+                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": faq(json!({"op": "+", "args": [
+                    {"op": "*", "args": [{"op": "-", "args": [idx("r")]}, diff]},
+                    {"op": "/", "args": ["t", 100]}]}))},
+                {"lhs": {"op": "D", "args": ["v"], "wrt": "t"},
+                 "rhs": faq(json!({"op": "-", "args": [
+                    {"op": "*", "args": [idx("r"), diff]},
+                    {"op": "/", "args": [{"op": "*", "args": [idx("v"), idx("v")]}, 2]}]}))}
+            ]
+        }},
+        "solver": {"stiffness": "high", "time_span": {"start": 0, "end": 8}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"chem": {"select": {"components": "Box"}}},
+        "step": {"dt": 4},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": {
+                "leaf": "chem",
+                "alg": alg,
+                "jacobian": "symbolic",
+                "linsolve": {"dense_lu": {}},
+                "control": control
+            },
+            "group": ["cell"],
+            "limits": [limit],
+            "resolution": "none"
+        }]}
+    });
+    write_inputs(test, rc, model)
+}
+
+/// Rates over five decades, so that the cells take different numbers of
+/// steps, and reject different attempts.
+fn lockstep_rates(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.3 * 10f64.powf(5.0 * i as f64 / (n - 1) as f64))
+        .collect()
+}
+
+/// The accepted and rejected steps of each group's leaf invocations.
+fn leaf_counts(run: &ForwardRun<f64>) -> Vec<(u64, u64)> {
+    run.tape
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TapeRecord::Leaf {
+                accepted, rejected, ..
+            } => Some((*accepted, *rejected)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D232: a grouped subcycle whose groups' children are adaptive Rosenbrock
+/// leaves runs them as lanes of lock-step batches, every lane through the
+/// same stages together on one thread with its own time, step size,
+/// controller and decisions, its evaluations served together in
+/// lane-program calls; the run is that of every group alone, bit for bit,
+/// at every batch size and thread count (spec/partitioning.md §3.1, §3.5),
+/// with KPP's controller (D222) and the default one, under one limit for
+/// every group and under a limit of each group's own (so that lanes start
+/// their substeps at different times).
+#[test]
+fn lockstep_lanes_match_groups_alone() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = lockstep_rates(20);
+    let kpp = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let pi = json!({"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"});
+    let max = json!({"max": 1.5});
+    let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
+    let cases = [
+        ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
+        ("kpp_own", "KPP_Rodas3", kpp, own.clone()),
+        ("rodas4_max", "Rodas4", pi.clone(), max),
+        ("ros3p_own", "ROS3P", pi, own),
+    ];
+    let served = earthsci_integrator::lanes::ROUND_LANES_SERVED.load(Relaxed);
+    for (case, alg, control, limit) in cases {
+        let path = lockstep_inputs(&format!("lockstep_{case}"), &r, alg, control, limit);
+        let (alone, spec) = try_run_batches(
+            &path,
+            &scratch(&["lockstep", case, "alone"]),
+            1,
+            Some(1),
+            false,
+        );
+        let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        // The groups diverge: their step and rejection counts differ.
+        let counts = leaf_counts(&alone);
+        assert!(
+            counts.iter().any(|c| c.0 != counts[0].0),
+            "{case}: every group took the same steps: {counts:?}"
+        );
+        assert!(
+            counts.iter().any(|c| c.1 > 0),
+            "{case}: no group rejected a step: {counts:?}"
+        );
+        let subcycles = grouped_subcycles(&spec.schedule.root);
+        assert_eq!(subcycles.len(), 1, "{case}");
+        for threads in [1, 16] {
+            for lanes in [1, 3, 8, 64] {
+                // The smallest batches too (a minimum of 2), and the
+                // default minimum, under which batches of fewer than 8
+                // groups run their groups alone.
+                for min in [Some(2), None] {
+                    let (run, _) = try_run_lockstep(
+                        &path,
+                        &scratch(&["lockstep", case, &format!("{lanes}x{threads}x{min:?}")]),
+                        threads,
+                        Some(lanes),
+                        false,
+                        min,
+                    );
+                    let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
+                    assert_bitwise(
+                        &alone,
+                        &run,
+                        &format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}"),
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        earthsci_integrator::lanes::ROUND_LANES_SERVED.load(Relaxed) > served,
+        "no lock-step round served an evaluation"
+    );
+    assert!(
+        earthsci_integrator::lanes::MAX_GROUP_LANES.load(Relaxed) > 1,
+        "no lane-program call served more than one group"
+    );
+}
+
+/// D232, spec/partitioning.md §3.1 rule 5: a group whose leaf fails (here
+/// the stiffest cells need more steps than `maxiters` allows) ends its lane
+/// alone, and the run of lock-step batches returns the error of the run of
+/// every group alone: the first failed group's, in group order.
+#[test]
+fn a_failing_lane_of_a_lockstep_batch_fails_as_alone() {
+    let r = lockstep_rates(12);
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "maxiters": 9, "dt_scope": "global"});
+    let path = lockstep_inputs(
+        "lockstep_fail",
+        &r,
+        "KPP_Rodas3",
+        control,
+        json!({"max": 4}),
+    );
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["lockstep_fail", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let err = alone.expect_err("a stiff group fails");
+    assert!(err.to_string().contains("MaxIters"), "{err}");
+    for threads in [1, 3] {
+        for lanes in [2, 5, 12] {
+            let (run, _) = try_run_lockstep(
+                &path,
+                &scratch(&["lockstep_fail", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+                false,
+                Some(2),
+            );
+            assert_eq!(
+                run.err(),
+                Some(err.clone()),
+                "{lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_threaded_leaf_failure_renumbers_the_entire_invocation_path() {
+    let r = lockstep_rates(12);
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "maxiters": 9, "dt_scope": "global"});
+    let test = "threaded_failure_prefix";
+    let path = lockstep_inputs(test, &r, "KPP_Rodas3", control, json!({"max": 4}));
+    let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    model["models"]["Tracer"] = json!({
+        "variables": {"q": {"type": "unknown", "shape": ["cell"], "default": 1.0}},
+        "equations": [{"lhs": {"op": "D", "args": ["q"], "wrt": "t"},
+            "rhs": {"op": "-", "args": ["q"]}}]
+    });
+    rc["operators"]["tracer"] = json!({"select": {"components": "Tracer"}});
+    let child = &mut rc["schedule"]["sequence"][0]["subcycle"];
+    let mut chem = child.take();
+    chem["id"] = json!("chem_fast");
+    *child = json!({"sequence": [
+        {"id": "chem", "leaf": "tracer", "alg": "RK4", "dt": "step"},
+        chem
+    ]});
+    let path = write_inputs(test, rc, model);
+    let failure = |threads, label| {
+        let (result, _) = try_run_batches(&path, &scratch(&[test, label]), threads, Some(1), false);
+        result.expect_err("a stiff group fails")
+    };
+    let alone = failure(1, "alone");
+    assert!(alone.to_string().contains("/chem_fast#"), "{alone}");
+    assert_eq!(failure(3, "threads"), alone);
+}
+
+/// D232, spec/partitioning.md §3.1 rule 5, §3.3: when a batched call of a
+/// lock-step round fails (a test hook refuses every call over more than
+/// one lane that holds the third cell, as a lane program refuses some
+/// batches), its lanes are served again by groups at one time and then
+/// alone, and the run is that of every group alone, bit for bit.
+#[test]
+fn a_refused_lockstep_call_is_served_again_lane_by_lane() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = lockstep_rates(10);
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let path = lockstep_inputs(
+        "lockstep_refused",
+        &r,
+        "KPP_Rodas3",
+        control,
+        json!({"max": 4}),
+    );
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["lockstep_refused", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    let alone = alone.unwrap_or_else(|e| panic!("{e}"));
+    let before = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+    let runs: Vec<_> = [(1, 4), (1, 10), (3, 10)]
+        .into_iter()
+        .map(|(threads, lanes)| {
+            let (run, _) = try_run_lockstep(
+                &path,
+                &scratch(&["lockstep_refused", &format!("{lanes}x{threads}")]),
+                threads,
+                Some(lanes),
+                false,
+                Some(2),
+            );
+            (threads, lanes, run)
+        })
+        .collect();
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+    for (threads, lanes, run) in runs {
+        let run = run.unwrap_or_else(|e| panic!("{lanes} lanes, {threads} threads: {e}"));
+        assert_bitwise(&alone, &run, &format!("{lanes} lanes, {threads} threads"));
+    }
+    let after = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
+        + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
+    assert!(after > before, "no batched call of a round failed");
+}
+
+/// D232: a grouped subcycle runs in lock-step batches only when a batch,
+/// at most the lane count and `ceil(groups / threads)` groups, would hold
+/// at least the minimum (default 8; never fewer than 2), since a smaller
+/// batch's calls are of one lane each.
+#[test]
+fn lockstep_batches_hold_at_least_the_minimum() {
+    use earthsci_integrator::schedule::{lockstep_batch, DEFAULT_MIN_LOCKSTEP_LANES};
+    let d = DEFAULT_MIN_LOCKSTEP_LANES;
+    assert_eq!(d, 8);
+    // EqWeFiC's column: 59 levels.
+    assert_eq!(lockstep_batch(64, 59, 1, d), Some(59));
+    assert_eq!(lockstep_batch(8, 59, 1, d), Some(8));
+    assert_eq!(lockstep_batch(64, 59, 16, d), None, "4 levels per thread");
+    assert_eq!(lockstep_batch(3, 59, 1, d), None);
+    assert_eq!(lockstep_batch(64, 59, 7, d), Some(9));
+    assert_eq!(lockstep_batch(64, 59, 8, d), Some(8));
+    assert_eq!(lockstep_batch(64, 59, 9, d), None, "7 levels per thread");
+    assert_eq!(lockstep_batch(64, 59, 16, 2), Some(4));
+    assert_eq!(lockstep_batch(64, 59, 16, 0), Some(4), "below 2 means 2");
+    assert_eq!(lockstep_batch(1, 59, 1, 0), None, "one lane is no batch");
+    assert_eq!(lockstep_batch(64, 59 * 300, 16, d), Some(64));
 }
