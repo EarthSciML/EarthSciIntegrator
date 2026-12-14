@@ -10,7 +10,10 @@
 //! relative to the plan directory, when that file exists), and optionally
 //! `--cache-dir <dir>` and `--url <source>=<template>` (EarthSciAST's URL
 //! overrides, repeatable). `--lanes <n>` runs up to `n` groups of a grouped
-//! subcycle as lanes of one batch (D231; default 1, every group alone).
+//! subcycle as lanes of one lock-step batch where its groups' children are
+//! leaves the lane kernel serves (D232; `--lanes 1` runs every group
+//! alone), and `--pooled-lanes` also runs the groups of other grouped
+//! subcycles as lanes of pooled batches (D231); neither changes a result.
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
@@ -37,12 +40,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--lanes <n>] [--pooled-lanes] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
     let mut threads = 1usize;
     let mut lanes: Option<usize> = None;
+    let mut pooled = false;
     let mut serve = false;
     let mut rest = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -54,6 +58,7 @@ fn main() {
             "--serve" => serve = true,
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
+            "--pooled-lanes" => pooled = true,
             "--cache-dir" => data.cache_dir = Some(PathBuf::from(args.next().expect(usage))),
             "--url" => {
                 let kv = args.next().expect(usage);
@@ -90,6 +95,7 @@ fn main() {
             lp,
             threads,
             lanes,
+            pooled,
             std::io::stdin().lock(),
             std::io::stdout(),
         );
@@ -104,6 +110,7 @@ fn main() {
     if let Some(n) = lanes {
         spec.set_lanes(n);
     }
+    spec.set_pooled_lanes(pooled);
     let tl = t0.elapsed().as_secs_f64();
     let run = match spec.forward(&spec.u0(), &spec.problem.p) {
         Ok(r) => r,
@@ -197,6 +204,7 @@ fn serve_runs(
     lp: LoadedPlan<f64>,
     threads: usize,
     lanes: Option<usize>,
+    pooled: bool,
     input: impl BufRead,
     mut output: impl Write,
 ) {
@@ -209,6 +217,7 @@ fn serve_runs(
     if let Some(n) = lanes {
         spec.set_lanes(n);
     }
+    spec.set_pooled_lanes(pooled);
     let (u0, p0) = (spec.u0(), spec.problem.p.clone());
     let names = spec.problem.param_names.clone();
     let mut array_defaults = serde_json::Map::new();
@@ -357,7 +366,7 @@ mod tests {
             json!({"json": second}),
         );
         let mut reply = Vec::new();
-        serve_runs(lp, 1, None, input.as_bytes(), &mut reply);
+        serve_runs(lp, 1, None, false, input.as_bytes(), &mut reply);
         let reply = String::from_utf8(reply).unwrap();
         for line in reply.lines() {
             let response: Value = serde_json::from_str(line).unwrap();
@@ -382,7 +391,7 @@ mod tests {
             0.6823278038280193, 1.0, 1.2134116627622296, 1.378796700129551
         ]}});
         let mut reply = Vec::new();
-        serve_runs(lp, 1, None, input.to_string().as_bytes(), &mut reply);
+        serve_runs(lp, 1, None, false, input.to_string().as_bytes(), &mut reply);
         let response: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(response["ok"], true, "{response}");
     }

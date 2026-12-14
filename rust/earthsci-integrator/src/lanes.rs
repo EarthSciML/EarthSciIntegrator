@@ -1114,43 +1114,59 @@ impl Batcher {
 
     fn serve(st: &mut BatchState) {
         let pending = std::mem::take(&mut st.pending);
-        // Groups in order of their first request; requests in lane order.
-        let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by_key(|&k| pending[k].0);
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for k in order {
-            let r = &pending[k].1;
-            let same = |g: &Vec<usize>| {
-                let q = &pending[g[0]].1;
-                q.target.same_document(&r.target)
-                    && q.fs.epoch() == r.fs.epoch()
-                    && q.p.len() == r.p.len()
-                    && q.p
-                        .iter()
-                        .zip(&r.p)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-            };
-            match groups.iter_mut().find(|g| same(g)) {
-                Some(g) => g.push(k),
-                None => groups.push(vec![k]),
-            }
-        }
-        for g in groups {
-            let first = &pending[g[0]].1;
-            let mut times: Vec<u64> = g.iter().map(|&k| pending[k].1.t.to_bits()).collect();
-            times.sort_unstable();
-            times.dedup();
-            MIXED_TIME_LANES.fetch_max(times.len(), std::sync::atomic::Ordering::Relaxed);
-            let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
-            let res = match &first.target {
-                Target::Leaf { ops, doc, .. } => ops.doc(*doc).eval_requests(&reqs),
-                Target::Cells { lanes, .. } => lanes.eval_requests(&reqs),
-            };
-            for (&k, col) in g.iter().zip(res) {
-                st.done[pending[k].0] = Some(col);
-            }
+        for (&(lane, _), col) in pending.iter().zip(serve_requests(&pending)) {
+            st.done[lane] = Some(col);
         }
     }
+}
+
+/// Serves the evaluations `pending` (each a lane's request), one
+/// lane-program call per document, forcing set and parameter vector, each
+/// lane at its own time (U19); returns each request's output column, or why
+/// its evaluation failed, in `pending`'s order. Groups are in order of their
+/// first request and requests in lane order, so which lanes share a call is
+/// the same whoever serves them; a lane's value depends only on its own
+/// request either way (spec/partitioning.md §3.1 rules 4 and 5).
+fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>> {
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    order.sort_by_key(|&k| pending[k].0);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for k in order {
+        let r = &pending[k].1;
+        let same = |g: &Vec<usize>| {
+            let q = &pending[g[0]].1;
+            q.target.same_document(&r.target)
+                && q.fs.epoch() == r.fs.epoch()
+                && q.p.len() == r.p.len()
+                && q.p
+                    .iter()
+                    .zip(&r.p)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        match groups.iter_mut().find(|g| same(g)) {
+            Some(g) => g.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    let mut out: Vec<Option<Result<Vec<f64>, String>>> = (0..pending.len()).map(|_| None).collect();
+    for g in groups {
+        let first = &pending[g[0]].1;
+        let mut times: Vec<u64> = g.iter().map(|&k| pending[k].1.t.to_bits()).collect();
+        times.sort_unstable();
+        times.dedup();
+        MIXED_TIME_LANES.fetch_max(times.len(), std::sync::atomic::Ordering::Relaxed);
+        let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
+        let res = match &first.target {
+            Target::Leaf { ops, doc, .. } => ops.doc(*doc).eval_requests(&reqs),
+            Target::Cells { lanes, .. } => lanes.eval_requests(&reqs),
+        };
+        for (&k, col) in g.iter().zip(res) {
+            out[k] = Some(col);
+        }
+    }
+    out.into_iter()
+        .map(|r| r.expect("every request served"))
+        .collect()
 }
 
 /// Leaves a lane's pool when the lane's thread ends, however it ends: on a
@@ -1329,6 +1345,46 @@ impl CellLanes {
                 .all(|(&c, &(lo, hi))| i64::from(c) >= lo && i64::from(c) <= hi)
     }
 
+    /// The request of an evaluation of the document at `cell` with the
+    /// whole-domain state `u`, parameters `p` (the program's), time `t` and
+    /// forcing set `fs`: the cell's column of `u`.
+    fn request(
+        self: &Arc<Self>,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+    ) -> Request {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let col: Vec<f64> = self
+            .gather
+            .iter()
+            .map(|&(slot, k)| u[slot + offs[k]])
+            .collect();
+        Request {
+            target: Target::Cells {
+                lanes: Arc::clone(self),
+                cell: cell.to_vec(),
+            },
+            u: col,
+            aux: Vec::new(),
+            p: p.to_vec(),
+            t,
+            fs: fs.clone(),
+        }
+    }
+
+    /// Writes a served column `out` of the evaluation at `cell` into `du`
+    /// (whole-domain layout): the cell's rows of every written state;
+    /// every other element of `du` is left as it was.
+    fn scatter(&self, out: &[f64], cell: &[i32], du: &mut [f64]) {
+        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        for &(o, slot, k) in &self.scatter {
+            du[slot + offs[k]] = out[o];
+        }
+    }
+
     /// Evaluates the document at `cell` with the whole-domain state `u`,
     /// parameters `p` (the program's), time `t` and forcing set `fs`
     /// through the lane batch `b` (lane `lane`), and writes the cell's
@@ -1346,27 +1402,9 @@ impl CellLanes {
         cell: &[i32],
         du: &mut [f64],
     ) -> Result<(), String> {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
-        let col: Vec<f64> = self
-            .gather
-            .iter()
-            .map(|&(slot, k)| u[slot + offs[k]])
-            .collect();
-        let r = Request {
-            target: Target::Cells {
-                lanes: Arc::clone(self),
-                cell: cell.to_vec(),
-            },
-            u: col,
-            aux: Vec::new(),
-            p: p.to_vec(),
-            t,
-            fs: fs.clone(),
-        };
+        let r = self.request(u, p, t, fs, cell);
         let out = b.submit(lane, r)?;
-        for &(o, slot, k) in &self.scatter {
-            du[slot + offs[k]] = out[o];
-        }
+        self.scatter(&out, cell, du);
         Ok(())
     }
 
@@ -1429,4 +1467,183 @@ impl Drop for CellBatchLane {
 /// The lane batch of the calling thread, if it is a lane of one.
 pub(crate) fn cell_batch() -> Option<(Arc<Batcher>, usize)> {
     CELL_BATCH.with(|c| c.borrow().clone())
+}
+
+// ---------------------------------------------------------------------------
+// Lock-step rounds (D232).
+// ---------------------------------------------------------------------------
+
+/// A round in progress on this thread ([`round`]).
+struct RoundState {
+    /// The second pass: evaluations take their served columns.
+    replay: bool,
+    /// The lane whose code runs.
+    lane: usize,
+    /// The first pass's requests, by lane.
+    pending: Vec<(usize, Request)>,
+    /// Per lane, its served requests in the order it made them.
+    served: Vec<std::collections::VecDeque<Served>>,
+}
+
+/// A request and the columns served for it.
+type Served = (Request, Result<Vec<f64>, String>);
+
+thread_local! {
+    static ROUND: std::cell::RefCell<Option<RoundState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lanes of lock-step rounds whose evaluation was served from a batched
+/// call, and lanes whose evaluation in the second pass was not the one
+/// collected (evaluated alone instead), over the process: how the tests
+/// see the paths taken.
+pub static ROUND_LANES_SERVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub static ROUND_LANES_MISSED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One evaluation round of a lock-step batch (D232) on the calling thread.
+/// `f(l)` runs lane `l`'s code for the round, which evaluates documents at
+/// the lane's cells (inside the lane's cell scope, which `f` enters); it
+/// runs twice for every lane. In the first pass an evaluation that a
+/// document's lane programs can serve ([`CellLanes`]) is only collected,
+/// and its result there is not used; then every collected evaluation is
+/// served, one lane-program call per document, forcing set and parameter
+/// vector, as a batch's are ([`serve_requests`]); in the second pass each
+/// evaluation takes its served column when it is the same request (the
+/// same document, cell, inputs, parameters, time and forcing set, bit for
+/// bit), and is evaluated alone otherwise (one whose inputs came from an
+/// earlier evaluation of the same pass). So `f`'s effects are those of
+/// its second pass, with every value the cell program's (spec/
+/// partitioning.md §3.1 rule 4), whatever the batch. `f` must do the same
+/// thing given the same state: its first pass's effects are overwritten by
+/// its second's.
+pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ROUND.with(|r| *r.borrow_mut() = None);
+        }
+    }
+    let n = lanes.iter().max().map_or(0, |&l| l + 1);
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        assert!(r.is_none(), "a lock-step round inside another");
+        *r = Some(RoundState {
+            replay: false,
+            lane: 0,
+            pending: Vec::new(),
+            served: (0..n).map(|_| std::collections::VecDeque::new()).collect(),
+        });
+    });
+    let _clear = Clear;
+    let set_lane = |l: usize| {
+        ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
+    };
+    let prof = crate::planned::eval_profile::enabled();
+    let clock = std::time::Instant::now();
+    for &l in lanes {
+        set_lane(l);
+        f(l);
+    }
+    if prof {
+        crate::planned::eval_profile::add(
+            "lock-step round: collect",
+            clock.elapsed().as_secs_f64(),
+        );
+    }
+    let pending =
+        ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
+    let clock = std::time::Instant::now();
+    let res = serve_requests(&pending);
+    if prof {
+        crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
+    }
+    let clock = std::time::Instant::now();
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        let st = r.as_mut().expect("a round");
+        st.replay = true;
+        for ((lane, req), col) in pending.into_iter().zip(res) {
+            st.served[lane].push_back((req, col));
+        }
+    });
+    for &l in lanes {
+        set_lane(l);
+        f(l);
+    }
+    if prof {
+        crate::planned::eval_profile::add("lock-step round: replay", clock.elapsed().as_secs_f64());
+    }
+}
+
+/// Whether the calling thread is in the first pass of a [`round`], where
+/// an evaluation's result is not used.
+pub(crate) fn round_collecting() -> bool {
+    ROUND.with(|r| r.borrow().as_ref().is_some_and(|st| !st.replay))
+}
+
+/// Whether the calling thread is in a [`round`].
+pub(crate) fn in_round() -> bool {
+    ROUND.with(|r| r.borrow().is_some())
+}
+
+/// Whether two requests are the same evaluation, bit for bit.
+fn same_request(a: &Request, b: &Request) -> bool {
+    let bits = |x: &[f64], y: &[f64]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
+    };
+    a.target.same_document(&b.target)
+        && a.target.coords() == b.target.coords()
+        && a.t.to_bits() == b.t.to_bits()
+        && a.fs.epoch() == b.fs.epoch()
+        && bits(&a.p, &b.p)
+        && bits(&a.u, &b.u)
+        && bits(&a.aux, &b.aux)
+}
+
+impl CellLanes {
+    /// Inside a [`round`]: the evaluation of the document at `cell` (as
+    /// [`CellLanes::eval_into`] takes it). In the first pass it is
+    /// collected and `du` is left as it was; in the second, `du` gets its
+    /// served column, or its value alone. `None` outside a round.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn round_eval(
+        self: &Arc<Self>,
+        u: &[f64],
+        p: &[f64],
+        t: f64,
+        fs: &earthsci_ast::ForcingSet,
+        cell: &[i32],
+        du: &mut [f64],
+    ) -> Option<Result<(), String>> {
+        let req = self.request(u, p, t, fs, cell);
+        let served = ROUND.with(|r| {
+            let mut r = r.borrow_mut();
+            let st = r.as_mut()?;
+            if !st.replay {
+                let lane = st.lane;
+                st.pending.push((lane, req));
+                return Some(None);
+            }
+            let lane = st.lane;
+            let next = st.served.get_mut(lane).and_then(|q| q.pop_front());
+            Some(Some(match next {
+                Some((q, col)) if same_request(&q, &req) => Ok(col),
+                _ => Err(req),
+            }))
+        })?;
+        let col = match served {
+            None => return Some(Ok(())),
+            Some(Ok(col)) => {
+                ROUND_LANES_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                col
+            }
+            Some(Err(req)) => {
+                ROUND_LANES_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let doc = self.docs.first().expect("a capacity");
+                doc.eval_requests(&[&req]).pop().expect("one request")
+            }
+        };
+        Some(col.map(|c| self.scatter(&c, cell, du)))
+    }
 }

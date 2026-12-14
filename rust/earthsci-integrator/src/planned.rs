@@ -1116,6 +1116,28 @@ impl Document {
             .collect()
     }
 
+    /// The document's lane programs over the scope's sets, when they serve
+    /// an evaluation at the one cell `cells` (D231, D232).
+    fn cell_lanes(&self, sc: &ScopeCells, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
+        if cells.len() != sc.sets.len() {
+            return None;
+        }
+        let lanes = sc
+            .lanes
+            .get_or_init(|| {
+                let label = format!("{}@lanes-build", self.label);
+                eval_profile::time(&label, || {
+                    crate::lanes::CellLanes::new(
+                        self,
+                        &sc.sets,
+                        *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
+                    )
+                })
+            })
+            .clone()?;
+        lanes.holds(cells).then_some(lanes)
+    }
+
     /// Evaluates the program at the scope's cells with the states `extra`
     /// set (see [`Program::eval_cells_with_extra`]).
     #[allow(clippy::too_many_arguments)]
@@ -1132,28 +1154,58 @@ impl Document {
     ) -> Result<R, String> {
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
+        // A lane of a lock-step batch (D232) evaluates in rounds: its one
+        // cell's evaluation is collected, served with the other lanes' in
+        // one lane-program call, and taken in the round's second pass.
+        if crate::lanes::in_round() {
+            let lanes = self.cell_lanes(sc, cells);
+            let r = match lanes {
+                Some(lanes) => self.prog.eval_cells_by(
+                    &mut s,
+                    |j| u[j].to_f64(),
+                    pv,
+                    extra,
+                    cells,
+                    |uu, pp, du| {
+                        lanes
+                            .round_eval(uu, pp, t, fs, cells, du)
+                            .expect("inside a round")
+                    },
+                    g,
+                ),
+                // No lane program serves it: evaluated, alone, in the
+                // second pass only (the first pass's results are unused).
+                None if crate::lanes::round_collecting() => self.prog.eval_cells_by(
+                    &mut s,
+                    |j| u[j].to_f64(),
+                    pv,
+                    extra,
+                    cells,
+                    |_, _, _| Ok(()),
+                    g,
+                ),
+                None => self.prog.eval_cells_with_extra(
+                    &mut s,
+                    |j| u[j].to_f64(),
+                    pv,
+                    t,
+                    fs,
+                    extra,
+                    cells,
+                    g,
+                ),
+            };
+            sc.pool.lock().expect("cell pool").push(s);
+            return r;
+        }
         // A group run as a lane of a batch (D231) posts its one cell's
         // evaluation to the batch, served with the other groups' in one
         // lane-program call; each lane's value is the cell program's, bit
         // for bit (spec/partitioning.md §3.1 rule 4).
-        let batched = crate::lanes::cell_batch()
-            .filter(|_| cells.len() == sc.sets.len())
-            .and_then(|(b, lane)| {
-                let lanes = sc
-                    .lanes
-                    .get_or_init(|| {
-                        let label = format!("{}@lanes-build", self.label);
-                        eval_profile::time(&label, || {
-                            crate::lanes::CellLanes::new(
-                                self,
-                                &sc.sets,
-                                *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
-                            )
-                        })
-                    })
-                    .clone()?;
-                lanes.holds(cells).then_some((b, lane, lanes))
-            });
+        let batched = crate::lanes::cell_batch().and_then(|(b, lane)| {
+            let lanes = self.cell_lanes(sc, cells)?;
+            Some((b, lane, lanes))
+        });
         let r = match batched {
             Some((b, lane, lanes)) => self.prog.eval_cells_by(
                 &mut s,

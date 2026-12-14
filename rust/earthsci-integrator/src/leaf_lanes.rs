@@ -1,0 +1,656 @@
+//! A leaf invocation run as one lane of a lock-step batch (D232): the
+//! adaptive step loop of [`LeafSpec::invoke_with`] cut into the phases a
+//! lock-step driver runs for every lane of a batch together, each lane with
+//! its own time, step size, controller state, accept or reject decision and
+//! return code.
+//!
+//! The phases repeat the scalar loop's operations, in its order, for the
+//! leaves it serves ([`LeafSpec::lockstep_refusal`]): an adaptive
+//! Rosenbrock leaf in the transformed form, over the leaf's own DOFs, with
+//! no switching surfaces, frozen operators, integrand, DAE or `dt_scope`
+//! units, invoked with no interior stops, no replay, no recorded stages and
+//! no trial Jacobian reuse. The step's stage algebra and linear solves are
+//! [`Rosenbrock`]'s own phase functions, the ones its scalar `step` calls;
+//! the attempt checks and the controller's decision are the shared
+//! functions of the scalar loop ([`LeafSpec::attempt_refusal`],
+//! [`LeafSpec::decide`], [`LeafSpec::proposal_base`]). So each lane's
+//! arithmetic is the scalar path's, bit for bit, whatever the batch.
+//!
+//! [`Rosenbrock`]: earthsci_integrator_solvers::rosenbrock::Rosenbrock
+
+use super::*;
+use earthsci_integrator_solvers::ros_lanes::RosLanes;
+
+/// What a lane does next ([`LaneLeaf::next`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneNext {
+    /// The invocation reached its end, or ended with a return code.
+    Done,
+    /// A step attempt from the lane's time with its size: run it.
+    Attempt,
+}
+
+/// The attempt in flight.
+#[derive(Debug, Clone, Copy)]
+struct Current {
+    t: f64,
+    h: f64,
+    hc: f64,
+    hc0: f64,
+    is_stop: bool,
+    tnew: f64,
+    interior: bool,
+}
+
+/// One leaf invocation over `[t0, t1]` on a lane (see the module docs).
+pub(crate) struct LaneLeaf<'a, T: Scalar> {
+    leaf: &'a LeafSpec<T>,
+    m: &'a Rosenbrock,
+    ctrl: &'a Controller,
+    b: Bound<'a, T>,
+    held: RefCell<HeldFrozen>,
+    lw: Option<LeafWork<T>>,
+    /// The leaf's state vector.
+    x: Vec<T>,
+    p: Vec<f64>,
+    pbuf: Vec<f64>,
+    args: CallArgs,
+    t0: f64,
+    t1: f64,
+    out: LeafOutcome<T>,
+    persist: LeafPersist,
+    cache: Option<(f64, f64)>,
+    t: f64,
+    hctrl: f64,
+    iter: u64,
+    prev_accepted: bool,
+    maxiters: u64,
+    kpp_rule: bool,
+    forms_ft: bool,
+    cur: Option<Current>,
+    /// Whether the attempt in flight formed `f_t`.
+    has_ft: bool,
+    /// The current attempt's outcome, set by the kernel.
+    outcome: Option<RosOutcome>,
+}
+
+/// The fields of a [`LeafCall`] one invocation keeps.
+#[derive(Debug, Clone, Copy)]
+struct CallArgs {
+    t0: f64,
+    t1: f64,
+    delta: f64,
+    macro_dt: f64,
+    macro_step: usize,
+    tight_newton: bool,
+}
+
+impl CallArgs {
+    /// The call the scalar loop would have, with parameters `p`.
+    fn call<'c>(&self, p: &'c [f64]) -> LeafCall<'c> {
+        LeafCall {
+            p,
+            t0: self.t0,
+            t1: self.t1,
+            delta: self.delta,
+            macro_dt: self.macro_dt,
+            stops: &[],
+            no_reuse: &[],
+            replay: None,
+            record_stages: false,
+            tight_newton: self.tight_newton,
+            macro_step: self.macro_step,
+            reuse_factor: None,
+        }
+    }
+}
+
+impl<T: Scalar> LeafSpec<T> {
+    /// Why this leaf cannot run as a lane of a lock-step batch (D232), or
+    /// `None` when it can: see [`LaneLeaf`].
+    pub(crate) fn lockstep_refusal(&self) -> Option<String> {
+        let why = |s: &str| Some(format!("leaf {}: {s}", self.id));
+        match &self.method {
+            LeafMethod::Ros(m, _) if matches!(m.form, RosForm::Transformed { .. }) => {}
+            _ => return why("not a transformed-form Rosenbrock method"),
+        }
+        if self.dt_mode != DtMode::Adaptive || self.controller.is_none() {
+            return why("not adaptive");
+        }
+        if self.scope.is_some() || self.unit.is_some() {
+            return why("dt_scope units");
+        }
+        if self.dae.is_some() {
+            return why("an index-1 DAE");
+        }
+        if self.integrand.is_some() {
+            return why("an integrand");
+        }
+        if !self.frozen.is_empty() {
+            return why("frozen operators");
+        }
+        if self.ops.iter().any(|o| !o.switches().is_empty()) {
+            return why("switching surfaces");
+        }
+        None
+    }
+}
+
+impl<'a, T: Scalar> LaneLeaf<'a, T> {
+    /// Starts an invocation over `[t0, t1]` from the model state `u`, as
+    /// [`LeafSpec::invoke_global_sampled`] and the start of
+    /// [`LeafSpec::invoke_with`] do: the KPP restart (D222) and the first
+    /// step size. The leaf must pass [`LeafSpec::lockstep_refusal`]; call
+    /// it inside the lane's cell scope (a first step estimated from the
+    /// right-hand side evaluates it, alone).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin(
+        leaf: &'a LeafSpec<T>,
+        u: &[T],
+        mut persist: LeafPersist,
+        p: Vec<f64>,
+        t0: f64,
+        t1: f64,
+        macro_dt: f64,
+        macro_step: usize,
+        tight_newton: bool,
+    ) -> Result<Self, Error> {
+        debug_assert!(leaf.lockstep_refusal().is_none());
+        let LeafMethod::Ros(m, _) = &leaf.method else {
+            unreachable!("checked by lockstep_refusal")
+        };
+        let ctrl = leaf
+            .controller
+            .as_ref()
+            .expect("checked by lockstep_refusal");
+        let partial = leaf.is_partial();
+        let mut lw = leaf.take_work(if partial { leaf.dofs.len() } else { u.len() })?;
+        lw.m.reset_nf();
+        let mut x = std::mem::take(&mut lw.x);
+        if partial {
+            if lw.runs_of != leaf.dofs.id() {
+                lw.runs = dof_runs(&leaf.dofs);
+                lw.runs_of = leaf.dofs.id();
+            }
+            x.resize(leaf.dofs.len(), T::zero());
+            take_runs(&mut x, &lw.runs, u);
+        } else {
+            x.clear();
+            x.extend_from_slice(u);
+        }
+        let b = leaf.bound(if partial { u } else { &[] });
+        let held = RefCell::new(HeldFrozen {
+            held: std::mem::take(&mut persist.held),
+            pending: Vec::new(),
+        });
+        let pbuf = if leaf.binds.is_empty() {
+            Vec::new()
+        } else {
+            p.clone()
+        };
+        let delta = t1 - t0;
+        let mut lane = LaneLeaf {
+            leaf,
+            m,
+            ctrl,
+            b,
+            held,
+            lw: Some(lw),
+            x,
+            p,
+            pbuf,
+            args: CallArgs {
+                t0,
+                t1,
+                delta,
+                macro_dt,
+                macro_step,
+                tight_newton,
+            },
+            t0,
+            t1,
+            out: LeafOutcome {
+                steps: Vec::new(),
+                accepted: 0,
+                rejected: 0,
+                retcode: Retcode::Success,
+                clips: Vec::new(),
+                rhs_calls: 0,
+                integral: 0.0,
+                stage_data: Vec::new(),
+                stop_states: Vec::new(),
+                background: None,
+                units: None,
+                failure: None,
+            },
+            persist,
+            cache: None,
+            t: t0,
+            hctrl: f64::NAN,
+            iter: 0,
+            prev_accepted: false,
+            maxiters: leaf.maxiters.unwrap_or(1_000_000),
+            kpp_rule: ctrl.kind == ControllerKind::KPP,
+            forms_ft: leaf.forms_ft(),
+            cur: None,
+            has_ft: false,
+            outcome: None,
+        };
+        lane.start()?;
+        Ok(lane)
+    }
+
+    /// [`LeafSpec::invoke_with`] before its loop: the KPP restart and the
+    /// first proposal.
+    fn start(&mut self) -> Result<(), Error> {
+        let leaf = self.leaf;
+        let (t0, t1) = (self.t0, self.t1);
+        let dtmin = leaf.dtmin;
+        let dtmax = leaf.dtmax.unwrap_or(t1 - t0);
+        if self.kpp_rule {
+            self.persist.proposal = None;
+            self.persist.ctrl = Some(self.ctrl.initial_state());
+        }
+        if self.persist.proposal.is_none() {
+            let h0 = match leaf.dt0 {
+                Some(d) => fix_dt(d, t0, dtmin, dtmax),
+                None if self.kpp_rule => fix_dt(dtmin.max(1e-5), t0, dtmin, dtmax),
+                None => {
+                    let call = self.args.call(&self.p);
+                    let pb = leaf.params(&self.p, &mut self.pbuf, 0.0, &call);
+                    let inp = InitDtInput {
+                        u0: &self.x,
+                        t0,
+                        dtmin,
+                        dtmax: dtmax.min(t1 - t0),
+                        tol: &leaf.tol,
+                        order: leaf.method.order(),
+                        small: 1e-6,
+                    };
+                    self.b.set_step(t0, inp.dtmax);
+                    self.b.freeze(&self.x, pb, t0, inp.dtmax, &self.held);
+                    let b = &self.b;
+                    let (h0, nf) = initial_dt(&inp, &mut |o, uu, tt| b.rhs(o, uu, pb, tt));
+                    self.out.rhs_calls += nf as u64;
+                    h0
+                }
+            };
+            self.persist.proposal = Some(h0);
+        }
+        self.hctrl = self.persist.proposal.unwrap_or(f64::NAN);
+        self.prev_accepted = self.persist.ctrl.as_ref().is_some_and(|c| c.accepted_any);
+        Ok(())
+    }
+
+    /// The loop's head up to the next attempt: the end, the limits and
+    /// return codes, and a skipped tiny stop step.
+    pub(crate) fn next(&mut self) -> Result<LaneNext, Error> {
+        let leaf = self.leaf;
+        let (dtmin, t1) = (leaf.dtmin, self.t1);
+        let dtmax = leaf.dtmax.unwrap_or(t1 - self.t0);
+        loop {
+            if self.t >= t1 {
+                return Ok(LaneNext::Done);
+            }
+            let t = self.t;
+            // No interior stops: the next stop is the end.
+            let (ts, interior) = (t1, false);
+            let hc0 = fix_dt(self.hctrl, t, dtmin, dtmax);
+            let hc = hc0;
+            let (h, is_stop) = stop_rule(t, hc, ts);
+            self.iter += 1;
+            if let Some(rc) = leaf.attempt_refusal(
+                h,
+                self.iter,
+                self.maxiters,
+                true,
+                false,
+                self.kpp_rule,
+                self.prev_accepted,
+                t,
+                ts,
+            ) {
+                self.out.retcode = rc;
+                return Ok(LaneNext::Done);
+            }
+            let tnew = if is_stop { ts } else { t + h };
+            if is_stop && h < eps_f64(t) {
+                let step = Accepted {
+                    t,
+                    h,
+                    tk1: None,
+                    clip: None,
+                    stop: interior.then_some(tnew),
+                };
+                self.accept(step)?;
+                self.t = tnew;
+                continue;
+            }
+            self.cur = Some(Current {
+                t,
+                h,
+                hc,
+                hc0,
+                is_stop,
+                tnew,
+                interior,
+            });
+            self.outcome = None;
+            self.has_ft = false;
+            leaf.begin_attempt();
+            return Ok(LaneNext::Attempt);
+        }
+    }
+
+    fn accept(&mut self, step: Accepted) -> Result<(), Error> {
+        let leaf = self.leaf;
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let call = self.args.call(&self.p);
+        let LeafWork { m: w, fsal, .. } = &mut lw;
+        let r = leaf.accept(
+            &call,
+            &mut self.out,
+            (w, fsal),
+            &mut self.pbuf,
+            &mut self.cache,
+            &mut self.x,
+            step,
+            &mut None,
+        );
+        self.lw = Some(lw);
+        r
+    }
+
+    fn cur(&self) -> Current {
+        self.cur.expect("an attempt in flight")
+    }
+
+    fn ros(&mut self) -> &mut RosWork<T> {
+        self.lw
+            .as_mut()
+            .and_then(LeafWork::ros)
+            .expect("a Rosenbrock lane's workspace")
+    }
+
+    /// The attempt's parameters, its forcing step and its held inputs
+    /// (`take`'s start): one evaluation of the batch.
+    pub(crate) fn freeze(&mut self) {
+        let c = self.cur();
+        let call = self.args.call(&self.p);
+        let pb = self.leaf.params(&self.p, &mut self.pbuf, c.h, &call);
+        self.b.set_step(c.t, c.h);
+        self.b.freeze(&self.x, pb, c.t, c.h, &self.held);
+    }
+
+    /// Whether some operator holds inputs, so [`LaneLeaf::freeze`]
+    /// evaluates.
+    pub(crate) fn freezes(&self) -> bool {
+        self.b.holds.is_some()
+    }
+
+    /// The parameters of the attempt's calls.
+    fn pb(&self) -> &[f64] {
+        if self.leaf.binds.is_empty() {
+            &self.p
+        } else {
+            &self.pbuf
+        }
+    }
+
+    /// `J(u_n, t_n)` into the workspace: one evaluation of the batch.
+    pub(crate) fn jac(&mut self) {
+        let c = self.cur();
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let w = lw.ros().expect("a Rosenbrock lane's workspace");
+        self.b.jac(&mut w.jac, &self.x, self.pb(), c.t);
+        self.lw = Some(lw);
+    }
+
+    /// Whether the attempt forms `f_t`.
+    pub(crate) fn forms_ft(&self) -> bool {
+        self.forms_ft
+    }
+
+    /// `f_t(u_n, t_n)` into the workspace: one evaluation of the batch.
+    pub(crate) fn ft(&mut self) {
+        let c = self.cur();
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let w = lw.ros().expect("a Rosenbrock lane's workspace");
+        self.b.ft(w.ft_mut(), &self.x, self.pb(), c.t);
+        self.lw = Some(lw);
+        self.has_ft = true;
+    }
+
+    /// Stage `i`'s `f` into the workspace, counted: one evaluation of the
+    /// batch.
+    pub(crate) fn rhs(&mut self, i: usize) {
+        let c = self.cur();
+        let ti = self.m.stage_time(i, c.t, c.h);
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let w = lw.ros().expect("a Rosenbrock lane's workspace");
+        let (fs, y) = w.stage_rhs_io(i);
+        self.b.rhs(fs, y, self.pb(), ti);
+        self.lw = Some(lw);
+    }
+
+    /// Counts stage `i`'s evaluation, as the scalar step does after it.
+    pub(crate) fn count_rhs(&mut self) {
+        self.ros().nf += 1;
+    }
+
+    /// `σI − J` factored; `false` when singular.
+    pub(crate) fn factor(&mut self) -> bool {
+        let h = self.cur().h;
+        let m = self.m;
+        m.factor_formed(self.ros(), h).is_some()
+    }
+
+    /// `U_0 = u_n`.
+    pub(crate) fn stage_start(&mut self) {
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let w = lw.ros().expect("a Rosenbrock lane's workspace");
+        w.y[0].copy_from_slice(&self.x);
+        self.lw = Some(lw);
+    }
+
+    pub(crate) fn stage_state(&mut self, i: usize) {
+        let m = self.m;
+        m.stage_state(self.ros(), i);
+    }
+
+    pub(crate) fn stage_solve(&mut self, i: usize) {
+        let h = self.cur().h;
+        let (m, has_ft) = (self.m, self.has_ft);
+        m.stage_solve(self.ros(), i, h, has_ft);
+    }
+
+    /// The step's end and its error norm.
+    pub(crate) fn finish(&mut self) {
+        let leaf = self.leaf;
+        let m = self.m;
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let w = lw.ros().expect("a Rosenbrock lane's workspace");
+        let mut norm = |e: &[f64], un: &[T], unew: &[T]| leaf.error_norm_noting(e, un, unew);
+        let o = m.finish(w, &self.x, Some(&mut norm));
+        self.lw = Some(lw);
+        self.outcome = Some(o);
+    }
+
+    /// `W` was singular: nothing else is computed.
+    pub(crate) fn singular(&mut self) {
+        self.outcome = Some(RosOutcome::Singular);
+    }
+
+    /// After the attempt: the domain, the controller's decision and, when
+    /// accepted, the step's bookkeeping (the scalar loop after `take`).
+    pub(crate) fn decide(&mut self) -> Result<(), Error> {
+        let leaf = self.leaf;
+        let c = self.cur.take().expect("an attempt in flight");
+        let (e, singular) = match self.outcome.take().expect("the attempt ran") {
+            RosOutcome::Singular => (None, true),
+            RosOutcome::Done(e) => (e, false),
+        };
+        leaf.end_attempt(e);
+        let lw = self.lw.as_ref().expect("a lane's workspace");
+        let violation = !singular
+            && ((leaf.violates(lw.m.unew()) && !leaf.domain.as_ref().is_some_and(|d| d.clip))
+                || leaf.stage_violates(&lw.m));
+        let ctrl = self.ctrl;
+        let cs = self
+            .persist
+            .ctrl
+            .as_mut()
+            .expect("adaptive leaf has controller state");
+        match leaf.decide(ctrl, cs, e, singular, false, violation, c.h) {
+            Decided::Reject(hn) => {
+                self.out.rejected += 1;
+                self.hctrl = hn;
+                self.prev_accepted = false;
+                return Ok(());
+            }
+            Decided::Accept(ev, e) => {
+                let dtmax = leaf.dtmax.unwrap_or(self.t1 - self.t0);
+                let fix = |h: f64, t: f64| fix_dt(h, t, leaf.dtmin, dtmax);
+                let hb = proposal_base(
+                    false,
+                    c.is_stop,
+                    self.prev_accepted,
+                    c.h,
+                    c.hc,
+                    c.hc0,
+                    c.t,
+                    fix,
+                );
+                let prop = ctrl.accept(cs, &ev, e, hb);
+                self.hctrl = fix((c.tnew + prop) - c.tnew, c.tnew);
+            }
+        }
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        let clip = leaf.clip(lw.m.unew_mut());
+        self.lw = Some(lw);
+        let step = Accepted {
+            t: c.t,
+            h: c.h,
+            tk1: Some(c.t),
+            clip,
+            stop: (c.is_stop && c.interior).then_some(c.tnew),
+        };
+        self.accept(step)?;
+        self.held.borrow_mut().commit();
+        self.prev_accepted = true;
+        self.t = c.tnew;
+        Ok(())
+    }
+
+    /// Ends the invocation: the persistent state, the counts, and the
+    /// leaf's state written into the model state `u` (the end of
+    /// [`LeafSpec::invoke_with`] and of
+    /// [`LeafSpec::invoke_global_sampled`]). Returns the outcome and the
+    /// persistent state.
+    pub(crate) fn end(mut self, u: &mut [T]) -> (LeafOutcome<T>, LeafPersist) {
+        let leaf = self.leaf;
+        self.persist.proposal = Some(self.hctrl);
+        self.persist.held = self.held.into_inner().held;
+        let mut lw = self.lw.take().expect("a lane's workspace");
+        self.out.rhs_calls += lw.m.nf() as u64;
+        if leaf.is_partial() {
+            self.out.integral += leaf.psi_const(u) * (self.t1 - self.t0);
+            put_runs(u, &lw.runs, &self.x);
+        } else {
+            u.copy_from_slice(&self.x);
+        }
+        lw.x = std::mem::take(&mut self.x);
+        leaf.put_work(lw);
+        (self.out, self.persist)
+    }
+}
+
+/// The host's lock-step execution of a Rosenbrock attempt over a batch of
+/// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
+/// ([`crate::lanes::round`]), every lane's evaluation at its cells served
+/// together in lane-program calls; the algebra is each lane's own.
+pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
+    pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
+    /// Enters lane `l`'s cell scope for the duration of its evaluations.
+    pub scope: &'l dyn Fn(usize) -> crate::planned::CellScope,
+}
+
+impl<'a, T: Scalar> HostLanes<'_, 'a, T> {
+    fn lane(&mut self, l: usize) -> &mut LaneLeaf<'a, T> {
+        self.lanes[l].as_mut().expect("an active lane")
+    }
+
+    fn round(&mut self, ls: &[usize], f: impl Fn(&mut LaneLeaf<'a, T>)) {
+        let scope = self.scope;
+        let lanes = &mut *self.lanes;
+        crate::lanes::round(ls, |l| {
+            let _s = scope(l);
+            f(lanes[l].as_mut().expect("an active lane"));
+        });
+    }
+}
+
+impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
+    fn begin(&mut self, ls: &[usize]) {
+        // A lane whose operators hold no inputs evaluates nothing here.
+        let mut freezes = Vec::new();
+        for &l in ls {
+            let lane = self.lane(l);
+            if lane.freezes() {
+                freezes.push(l);
+            } else {
+                lane.freeze();
+            }
+        }
+        if !freezes.is_empty() {
+            self.round(&freezes, LaneLeaf::freeze);
+        }
+    }
+    fn jac(&mut self, ls: &[usize]) {
+        self.round(ls, LaneLeaf::jac);
+    }
+    fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
+        ls.iter().map(|&l| self.lane(l).factor()).collect()
+    }
+    fn singular(&mut self, ls: &[usize]) {
+        for &l in ls {
+            self.lane(l).singular();
+        }
+    }
+    fn ft(&mut self, ls: &[usize]) {
+        let with: Vec<usize> = ls
+            .iter()
+            .copied()
+            .filter(|&l| self.lane(l).forms_ft())
+            .collect();
+        if !with.is_empty() {
+            self.round(&with, LaneLeaf::ft);
+        }
+    }
+    fn stage_start(&mut self, ls: &[usize]) {
+        for &l in ls {
+            self.lane(l).stage_start();
+        }
+    }
+    fn stage_state(&mut self, ls: &[usize], i: usize) {
+        for &l in ls {
+            self.lane(l).stage_state(i);
+        }
+    }
+    fn rhs(&mut self, ls: &[usize], i: usize) {
+        self.round(ls, |lane| lane.rhs(i));
+        for &l in ls {
+            self.lane(l).count_rhs();
+        }
+    }
+    fn stage_solve(&mut self, ls: &[usize], i: usize) {
+        for &l in ls {
+            self.lane(l).stage_solve(i);
+        }
+    }
+    fn finish(&mut self, ls: &[usize]) {
+        for &l in ls {
+            self.lane(l).finish();
+        }
+    }
+}

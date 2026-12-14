@@ -29,6 +29,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
+#[path = "leaf_lanes.rs"]
+pub(crate) mod lanes;
+
 /// The leaf's method.
 #[derive(Debug, Clone)]
 pub enum LeafMethod {
@@ -2035,15 +2038,7 @@ impl<T: Scalar> LeafSpec<T> {
 
         let dtmin = self.dtmin;
         let dtmax = self.dtmax.unwrap_or(t1 - t0);
-        // fix_dt_at_bounds: [max(dtmin, eps(t)), dtmax]; a NaN stays NaN, as
-        // Julia's `min` and `max` keep it, and the attempt ends DtNaN.
-        let fix = |h: f64, t: f64| {
-            if h.is_nan() {
-                h
-            } else {
-                h.min(dtmax).max(eps_f64(t).max(dtmin))
-            }
-        };
+        let fix = |h: f64, t: f64| fix_dt(h, t, dtmin, dtmax);
         let ctrl = if adaptive {
             Some(self.controller.as_ref().ok_or_else(|| {
                 Error::Config(format!(
@@ -2137,23 +2132,18 @@ impl<T: Scalar> LeafSpec<T> {
             // accepted and this one lands on the stop, or when a located
             // crossing's bracket sized it (spec/methods.md §16.6).
             // KPP may also start an invocation at exactly dtmin (§8.7).
-            if h.is_nan() {
-                out.retcode = Retcode::DtNaN;
-                break;
-            } else if iter > maxiters {
-                out.retcode = Retcode::MaxIters;
-                break;
-            } else if adaptive
-                && ev.is_none()
-                && dtmin > 0.0
-                && h <= dtmin
-                && !(kpp_rule && iter == 1 && h == dtmin)
-                && (!prev_accepted || t + h < ts)
-            {
-                out.retcode = Retcode::DtLessThanMin;
-                break;
-            } else if adaptive && !prev_accepted && h <= eps_f64(t) {
-                out.retcode = Retcode::Unstable;
+            if let Some(rc) = self.attempt_refusal(
+                h,
+                iter,
+                maxiters,
+                adaptive,
+                ev.is_some(),
+                kpp_rule,
+                prev_accepted,
+                t,
+                ts,
+            ) {
+                out.retcode = rc;
                 break;
             }
             let tnew = if is_stop { ts } else { t + h };
@@ -2202,72 +2192,35 @@ impl<T: Scalar> LeafSpec<T> {
                     .ctrl
                     .as_mut()
                     .expect("adaptive leaf has controller state");
-                let e = e.unwrap_or(2.0);
-                let reject_to = if singular {
-                    // spec/methods.md §4.2, §8.5: rejected as if E were 2,
-                    // OrdinaryDiffEq's set_EEst!(integrator, 2). The step is
-                    // rejected whatever the controller decides (under PID,
-                    // E = 2 can pass accept_safety); the new size is the
-                    // controller's rejection size for E = 2, with no change
-                    // to KPP's rejection flags.
-                    let ev = ctrl.evaluate(cs, e);
-                    Some(ctrl.rejection_size(cs, &ev, h))
-                } else if newton_fail {
-                    // spec/methods.md §5.2 step 8, §8.5: h ← h/failfactor
-                    // (OrdinaryDiffEqCore src/integrators/controllers.jl:488-491).
-                    Some(h / ctrl.failfactor)
-                } else if !e.is_finite() || violation {
-                    // spec/methods.md §7 (non-finite E) and §8.5 (domain).
-                    Some(h * ctrl.qmin)
-                } else {
-                    let ev = ctrl.evaluate(cs, e);
-                    match ev.decision {
-                        // h is the step attempted, shortened if it was a stop step.
-                        Decision::Reject => Some(ctrl.reject(cs, &ev, h)),
-                        Decision::Accept
-                            if sw.is_some_and(|s| {
-                                !is_event && {
-                                    let end = s.monitors(w.unew(), call.p, tnew);
-                                    crate::switching::Switched::<T>::crossed(&mon, &end)
-                                }
-                            }) =>
-                        {
-                            // spec/methods.md §16.6: the step crosses a
-                            // switching surface. It is not taken; the
-                            // crossing is located and the next attempt
-                            // ends there.
-                            let s = sw.expect("checked");
-                            let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
-                                let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
-                                (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
-                            });
-                            event = Some((t, lo, hi));
-                            continue;
-                        }
-                        Decision::Accept => {
-                            // D61 (spec/methods.md §8.6): after a stop step
-                            // shortened from the controller's size hc, the
-                            // proposal comes from the shortened h when the
-                            // previous attempt was accepted, and from hc when
-                            // this is the leaf's first attempt of the run or
-                            // follows a rejection. OrdinaryDiffEqCore 4.19.0
-                            // restores the size modify_dt_for_tstops! saved;
-                            // after an accepted step its second call (in
-                            // loopheader!) saves the shortened size, raised
-                            // to dtmin by the fix_dt_at_bounds! before it.
-                            // The event step of a located crossing
-                            // (spec/methods.md §16.6) proposes from the
-                            // controller's size before it was shortened.
-                            let hb = match (is_stop, prev_accepted) {
-                                _ if is_event => hc0,
-                                (false, _) => h,
-                                (true, true) => fix(h, t),
-                                (true, false) => hc,
-                            };
-                            let prop = ctrl.accept(cs, &ev, e, hb);
-                            hctrl = fix((tnew + prop) - tnew, tnew);
-                            None
-                        }
+                let reject_to = match self.decide(ctrl, cs, e, singular, newton_fail, violation, h)
+                {
+                    Decided::Reject(hn) => Some(hn),
+                    Decided::Accept(..)
+                        if sw.is_some_and(|s| {
+                            !is_event && {
+                                let end = s.monitors(w.unew(), call.p, tnew);
+                                crate::switching::Switched::<T>::crossed(&mon, &end)
+                            }
+                        }) =>
+                    {
+                        // spec/methods.md §16.6: the step crosses a
+                        // switching surface. It is not taken; the
+                        // crossing is located and the next attempt
+                        // ends there.
+                        let s = sw.expect("checked");
+                        let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
+                            let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                            (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
+                        });
+                        event = Some((t, lo, hi));
+                        continue;
+                    }
+                    Decided::Accept(ev, e) => {
+                        let hb =
+                            proposal_base(is_event, is_stop, prev_accepted, h, hc, hc0, t, fix);
+                        let prop = ctrl.accept(cs, &ev, e, hb);
+                        hctrl = fix((tnew + prop) - tnew, tnew);
+                        None
                     }
                 };
                 if let Some(hn) = reject_to {
@@ -2338,6 +2291,141 @@ impl<T: Scalar> LeafSpec<T> {
         persist.held = held.into_inner().held;
         out.rhs_calls += w.nf() as u64;
         Ok(out)
+    }
+}
+
+/// `fix_dt_at_bounds`: `h` within `[max(dtmin, eps(t)), dtmax]`; a NaN
+/// stays NaN, as Julia's `min` and `max` keep it, and the attempt ends
+/// DtNaN.
+pub(crate) fn fix_dt(h: f64, t: f64, dtmin: f64, dtmax: f64) -> f64 {
+    if h.is_nan() {
+        h
+    } else {
+        h.min(dtmax).max(eps_f64(t).max(dtmin))
+    }
+}
+
+/// An adaptive step attempt's outcome under its controller
+/// ([`LeafSpec::decide`]).
+pub(crate) enum Decided {
+    /// Rejected; the next attempt's size.
+    Reject(f64),
+    /// The controller accepts the step with error `e`; its evaluation.
+    Accept(earthsci_integrator_solvers::controller::Evaluation, f64),
+}
+
+/// The size an accepted step's proposal is formed from (D61,
+/// spec/methods.md §8.6): after a stop step shortened from the
+/// controller's size `hc`, the shortened `h` when the previous attempt was
+/// accepted, and `hc` when this is the leaf's first attempt of the run or
+/// follows a rejection. OrdinaryDiffEqCore 4.19.0 restores the size
+/// modify_dt_for_tstops! saved; after an accepted step its second call (in
+/// loopheader!) saves the shortened size, raised to dtmin by the
+/// fix_dt_at_bounds! before it. The event step of a located crossing
+/// (spec/methods.md §16.6) proposes from the controller's size before it
+/// was shortened, `hc0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proposal_base(
+    is_event: bool,
+    is_stop: bool,
+    prev_accepted: bool,
+    h: f64,
+    hc: f64,
+    hc0: f64,
+    t: f64,
+    fix: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    match (is_stop, prev_accepted) {
+        _ if is_event => hc0,
+        (false, _) => h,
+        (true, true) => fix(h, t),
+        (true, false) => hc,
+    }
+}
+
+impl<T: Scalar> LeafSpec<T> {
+    /// The return code that ends the loop before an attempt of size `h`
+    /// from `t` (spec/methods.md §12), checked in SciMLBase `check_error`'s
+    /// order; `None` to attempt it. A step at or below dtmin is allowed
+    /// only when the previous attempt was accepted and this one lands on
+    /// the stop `ts`, or when a located crossing's bracket sized it (`ev`,
+    /// spec/methods.md §16.6). KPP may also start an invocation at exactly
+    /// dtmin (§8.7).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attempt_refusal(
+        &self,
+        h: f64,
+        iter: u64,
+        maxiters: u64,
+        adaptive: bool,
+        ev: bool,
+        kpp_rule: bool,
+        prev_accepted: bool,
+        t: f64,
+        ts: f64,
+    ) -> Option<Retcode> {
+        let dtmin = self.dtmin;
+        if h.is_nan() {
+            Some(Retcode::DtNaN)
+        } else if iter > maxiters {
+            Some(Retcode::MaxIters)
+        } else if adaptive
+            && !ev
+            && dtmin > 0.0
+            && h <= dtmin
+            && !(kpp_rule && iter == 1 && h == dtmin)
+            && (!prev_accepted || t + h < ts)
+        {
+            Some(Retcode::DtLessThanMin)
+        } else if adaptive && !prev_accepted && h <= eps_f64(t) {
+            Some(Retcode::Unstable)
+        } else {
+            None
+        }
+    }
+
+    /// An adaptive attempt of size `h` under the controller: rejected, with
+    /// the next size, or accepted by the controller (a switching crossing
+    /// may still refuse it, spec/methods.md §16.6). `e` is the attempt's
+    /// error, `None` when it has none (a singular `W`, a failed Newton
+    /// solve); `violation` says that its new state or stages leave the
+    /// domain.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decide(
+        &self,
+        ctrl: &Controller,
+        cs: &mut earthsci_integrator_solvers::controller::ControllerState,
+        e: Option<f64>,
+        singular: bool,
+        newton_fail: bool,
+        violation: bool,
+        h: f64,
+    ) -> Decided {
+        let e = e.unwrap_or(2.0);
+        if singular {
+            // spec/methods.md §4.2, §8.5: rejected as if E were 2,
+            // OrdinaryDiffEq's set_EEst!(integrator, 2). The step is
+            // rejected whatever the controller decides (under PID,
+            // E = 2 can pass accept_safety); the new size is the
+            // controller's rejection size for E = 2, with no change
+            // to KPP's rejection flags.
+            let ev = ctrl.evaluate(cs, e);
+            Decided::Reject(ctrl.rejection_size(cs, &ev, h))
+        } else if newton_fail {
+            // spec/methods.md §5.2 step 8, §8.5: h ← h/failfactor
+            // (OrdinaryDiffEqCore src/integrators/controllers.jl:488-491).
+            Decided::Reject(h / ctrl.failfactor)
+        } else if !e.is_finite() || violation {
+            // spec/methods.md §7 (non-finite E) and §8.5 (domain).
+            Decided::Reject(h * ctrl.qmin)
+        } else {
+            let ev = ctrl.evaluate(cs, e);
+            match ev.decision {
+                // h is the step attempted, shortened if it was a stop step.
+                Decision::Reject => Decided::Reject(ctrl.reject(cs, &ev, h)),
+                Decision::Accept => Decided::Accept(ev, e),
+            }
+        }
     }
 }
 
