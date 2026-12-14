@@ -721,10 +721,22 @@ impl DofNames {
             .map(|(name, (first, ext))| (*first, ext.clone(), name.clone()))
             .collect();
         states.sort_by_key(|s| s.0);
-        DofNames {
-            states,
-            variables: variables.to_vec(),
+        // A DOF's variable name is read only where no state holds the DOF.
+        // When the states hold every DOF one after another from 0 (a plan's
+        // canonical layout), it is never read and is not kept: a grouped
+        // subcycle builds a leaf, and these names, for each of its groups.
+        let mut next = 0;
+        let mut contiguous = true;
+        for (first, ext, _) in &states {
+            contiguous &= *first == next;
+            next = first + ext.iter().product::<usize>().max(1);
         }
+        let variables = if contiguous && next >= variables.len() {
+            Vec::new()
+        } else {
+            variables.to_vec()
+        };
+        DofNames { states, variables }
     }
 
     /// Model DOF `dof` as `name[i, j, …]`, the cell's 1-based indices along
@@ -3254,6 +3266,17 @@ mod tests {
         // Without extents, the per-DOF variable names.
         let toy = DofNames::new(&Default::default(), &["y1".into(), "y2".into()]);
         assert_eq!(toy.describe(1), "y2 (DOF 1)");
+        // States that hold every DOF: the variable names are never read,
+        // and are not kept; a DOF past them is still "DOF n".
+        let vars: Vec<String> = (0..9).map(|i| format!("v{i}")).collect();
+        let held = DofNames::new(&ext, &vars);
+        assert!(held.variables.is_empty());
+        assert_eq!(held.describe(8), "c[2]");
+        assert_eq!(held.describe(9), "DOF 9");
+        // A gap (no state at DOF 6): kept, and read there.
+        ext.remove("b");
+        let gap = DofNames::new(&ext, &vars);
+        assert_eq!(gap.describe(6), "v6 (DOF 6)");
         // The first non-finite entry of a leaf over model DOFs [7, 8].
         let m = names
             .nonfinite(&[7, 8], &[1.0, 2.0], &[3.0, f64::NAN], (4, 0.5, 0.1))
