@@ -108,6 +108,46 @@ const CR = EarthSciIntegrator
         @test !CR.issuccess_lu(CR.lu_factor(CR.form_W(J, 1.0, mass), true))
     end
 
+    # Three variables on x × lev that do not couple, each tridiagonal in its
+    # column plus a full first column (every level reads level 0, as a
+    # surface flux does): level-major interleaving makes kl = 3(nv - 1), the
+    # variable-major order nv - 1, and the layout takes the narrower one
+    # (operator-interface.md §4). Its solve equals the level-major layout's
+    # bitwise. The Rust counterpart is linalg.rs's
+    # banded_layout_takes_the_variable_major_order_when_narrower.
+    @testset "variable-major order when narrower" begin
+        ncols, nv, nvar = 3, 6, 3
+        n = ncols * nv * nvar
+        vars = [CR.ColumnVar(i * ncols * nv, nv, ncols, ncols) for i in 0:(nvar - 1)]
+        dd(i, k, c) = i * ncols * nv + k * ncols + c
+        entries = Tuple{Int, Int}[]
+        for i in 0:(nvar - 1), c in 0:(ncols - 1), k in 0:(nv - 1)
+            for kk in max(k - 1, 0):min(k + 1, nv - 1)
+                push!(entries, (dd(i, k, c), dd(i, kk, c)))
+            end
+            push!(entries, (dd(i, k, c), dd(i, 0, c)))
+        end
+        s = CR.column_layout(n, ncols, vars, entries)
+        @test (s.kl, s.ku) == (nv - 1, 1)
+        lm = CR.ColumnStructure(ncols, nvar, nv, ncols, nvar * (nv - 1), nvar)
+        @test (2s.kl + s.ku + 1) < (2lm.kl + lm.ku + 1)
+        rng = MersenneTwister(23)
+        J, Jl = CR.BandedJacobian{Float64}(s), CR.BandedJacobian{Float64}(lm)
+        for (a, b) in entries
+            v = 2 * rand(rng) - 1
+            CR.addentry!(J, a + 1, b + 1, v)
+            CR.addentry!(Jl, a + 1, b + 1, v)
+        end
+        @test CR.todense(J) == CR.todense(Jl)
+        for α in (2.0, 7.0)
+            F, Fl = CR.lu_factor(CR.form_W(J, α), true), CR.lu_factor(CR.form_W(Jl, α), true)
+            b = 2 .* rand(rng, n) .- 1
+            @test CR.lu_solve(F, b) == CR.lu_solve(Fl, b)
+            @test CR.lu_solve_transpose(F, b) == CR.lu_solve_transpose(Fl, b)
+            @test isapprox(CR.lu_solve(F, b), (α * I - CR.todense(J)) \ b; rtol = 1.0e-12)
+        end
+    end
+
     # Other axes inside a level and a bordered column (D191): n on x × lev ×
     # bin, r on lev × bin × comp × x (the horizontal axis last) and w on x ×
     # lev_nodes in the bands, the per-column scalar Tsk on x and Ts on x × soil

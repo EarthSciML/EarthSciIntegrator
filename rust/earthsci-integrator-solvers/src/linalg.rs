@@ -185,6 +185,9 @@ impl ColumnVar {
     }
 }
 
+/// A column order's half-bandwidths `(kl, ku)` and its couplings.
+type Widths = (usize, usize, Vec<(usize, usize)>);
+
 /// Where a leaf DOF is in a [`ColumnLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -206,7 +209,12 @@ enum Place {
 ///   variables' order, every variable with more than `k` levels, each its
 ///   `w_i` elements in turn, so a variable on a face set (one level more
 ///   than its axis) adds its elements at the top. Each column's `m × m`
-///   matrix `A` is a band with half-bandwidths `kl`, `ku`.
+///   matrix `A` is a band with half-bandwidths `kl`, `ku`. When the
+///   variable-major order (each variable's levels in turn, the variables in
+///   their order) gives a narrower band, `ld = 2kl + ku + 1`, the column
+///   uses it instead: variables that do not couple, or couple only at
+///   distances of a few levels, then do not multiply each other's
+///   bandwidths. Ties keep the level-major order.
 /// - **Border.** The border variables' elements at the column's horizontal
 ///   position, `b = Σ w_i` of them in the variables' order. The column's
 ///   matrix is `[[A, B], [C, D]]`, `B` (`m × b`), `C` (`b × m`) and `D`
@@ -227,6 +235,9 @@ pub struct ColumnLayout {
     nbd: usize,
     kl: usize,
     ku: usize,
+    /// The half-bandwidths the level-major order gives (D131's uniform
+    /// structure is stated in them), whichever order the bands use.
+    level_major: (usize, usize),
     /// The leaf DOF of local index `l` of column `col` at `col·m + l`, then
     /// of border entry `j` of column `col` at `ncols·m + col·nbd + j`.
     dof: Vec<usize>,
@@ -284,6 +295,38 @@ impl ColumnLayout {
         let m: usize = column.iter().map(|(v, nv)| nv * v.width()).sum();
         let nbd: usize = border.iter().map(|v| v.width()).sum();
         let nmax = column.iter().map(|c| c.1).max().unwrap_or(0);
+        let order =
+            |var_major: bool| Self::ordered(n, ncols, m, nbd, nmax, &column, &border, var_major);
+        let entries: Vec<(usize, usize)> = entries.into_iter().collect();
+        let mut s = order(false)?;
+        let (kl, ku, couplings) = s.widths(&entries)?;
+        (s.kl, s.ku, s.couplings, s.level_major) = (kl, ku, couplings, (kl, ku));
+        if column.len() > 1 {
+            // The same DOFs in another order: the entries were checked
+            // against the columns above, and the other order keeps them.
+            let mut v = order(true)?;
+            let (vkl, vku, vcouplings) = v.widths(&entries)?;
+            if 2 * vkl + vku < 2 * kl + ku {
+                (v.kl, v.ku, v.couplings, v.level_major) = (vkl, vku, vcouplings, (kl, ku));
+                return Ok(v);
+            }
+        }
+        Ok(s)
+    }
+
+    /// The layout's tables in the level-major order, or in the
+    /// variable-major one, with no bandwidths or couplings yet.
+    #[allow(clippy::too_many_arguments)]
+    fn ordered(
+        n: usize,
+        ncols: usize,
+        m: usize,
+        nbd: usize,
+        nmax: usize,
+        column: &[(&ColumnVar, usize)],
+        border: &[&ColumnVar],
+        var_major: bool,
+    ) -> Result<Self, String> {
         let nb = ncols * m;
         let ncol = ncols * (m + nbd);
         let mut dof = vec![0; ncol];
@@ -300,16 +343,27 @@ impl ColumnLayout {
         };
         for col in 0..ncols {
             let mut l = 0;
-            for k in 0..nmax {
-                for &(v, _) in column.iter().filter(|c| k < c.1) {
-                    for e in 0..v.width() {
-                        put(v.dof(col, k, e), col * m + l, &mut dof)?;
-                        l += 1;
+            if var_major {
+                for &(v, nv) in column {
+                    for k in 0..nv {
+                        for e in 0..v.width() {
+                            put(v.dof(col, k, e), col * m + l, &mut dof)?;
+                            l += 1;
+                        }
+                    }
+                }
+            } else {
+                for k in 0..nmax {
+                    for &(v, _) in column.iter().filter(|c| k < c.1) {
+                        for e in 0..v.width() {
+                            put(v.dof(col, k, e), col * m + l, &mut dof)?;
+                            l += 1;
+                        }
                     }
                 }
             }
             let mut j = 0;
-            for v in &border {
+            for v in border {
                 for e in 0..v.width() {
                     put(v.dof(col, 0, e), nb + col * nbd + j, &mut dof)?;
                     j += 1;
@@ -323,21 +377,27 @@ impl ColumnLayout {
                 decoupled.push(d);
             }
         }
-        let mut s = ColumnLayout {
+        Ok(ColumnLayout {
             ncols,
             m,
             nbd,
             kl: 0,
             ku: 0,
+            level_major: (0, 0),
             dof,
             slot,
             decoupled,
             couplings: Vec::new(),
-        };
+        })
+    }
+
+    /// The half-bandwidths and the couplings `entries` need in this
+    /// layout's order; an entry the layout cannot hold is refused.
+    fn widths(&self, entries: &[(usize, usize)]) -> Result<Widths, String> {
         let (mut kl, mut ku) = (0usize, 0usize);
         let mut couplings = Vec::new();
-        for (r, c) in entries {
-            match (s.place(r), s.place(c)) {
+        for &(r, c) in entries {
+            match (self.place(r), self.place(c)) {
                 (Place::Decoupled(_), _) => {
                     if r != c {
                         return Err(format!(
@@ -354,7 +414,7 @@ impl ColumnLayout {
                     ku = ku.max(b.saturating_sub(a));
                 }
                 (pr, pc) => {
-                    let (ci, cj) = (s.column_of(pr), s.column_of(pc));
+                    let (ci, cj) = (self.column_of(pr), self.column_of(pc));
                     if ci != cj {
                         return Err(format!("entry ({r}, {c}) couples columns {ci} and {cj}"));
                     }
@@ -363,8 +423,7 @@ impl ColumnLayout {
         }
         couplings.sort_unstable();
         couplings.dedup();
-        (s.kl, s.ku, s.couplings) = (kl, ku, couplings);
-        Ok(s)
+        Ok((kl, ku, couplings))
     }
 
     /// `n` variables of one shape (vertical extent `nv`, `stride` before
@@ -377,7 +436,7 @@ impl ColumnLayout {
             .collect();
         let mut s = ColumnLayout::new(ncols * n * nv, ncols, &vars, std::iter::empty())
             .expect("a uniform column layout");
-        (s.kl, s.ku) = (kl, ku);
+        (s.kl, s.ku, s.level_major) = (kl, ku, (kl, ku));
         s
     }
 
@@ -420,6 +479,12 @@ impl ColumnLayout {
     /// The upper half-bandwidth.
     pub fn ku(&self) -> usize {
         self.ku
+    }
+    /// The half-bandwidths of the level-major order, `(kl, ku)`: those of
+    /// D131's uniform structure. The same as [`ColumnLayout::kl`] and
+    /// [`ColumnLayout::ku`] unless the layout uses the variable-major order.
+    pub fn level_major_widths(&self) -> (usize, usize) {
+        self.level_major
     }
     /// The rows of each column's band storage, `2kl + ku + 1`.
     pub fn ld(&self) -> usize {
@@ -3944,6 +4009,92 @@ mod tests {
                     "solve_t {i}: {} vs {}",
                     tb[i],
                     td[i]
+                );
+            }
+        }
+    }
+
+    /// Three variables on `x × lev` that do not couple, each tridiagonal in
+    /// its own column plus a full first column (every level reads level 0,
+    /// as a surface flux does). Level-major interleaving multiplies each
+    /// variable's reach by the number of variables (`kl` = 3·(nv − 1)); the
+    /// variable-major order keeps it at `nv − 1`, and the layout takes it.
+    /// The solve agrees with `dense_lu` on the whole leaf to roundoff, and
+    /// with the level-major layout's bit for bit.
+    #[test]
+    fn banded_layout_takes_the_variable_major_order_when_narrower() {
+        let (ncols, nv, nvar) = (3usize, 6usize, 3usize);
+        let n = ncols * nv * nvar;
+        let vars: Vec<ColumnVar> = (0..nvar)
+            .map(|i| ColumnVar::levels(i * ncols * nv, nv, ncols, ncols))
+            .collect();
+        // DOF of variable i, level k, column c (x fastest).
+        let d = |i: usize, k: usize, c: usize| i * ncols * nv + k * ncols + c;
+        let mut entries = Vec::new();
+        for i in 0..nvar {
+            for c in 0..ncols {
+                for k in 0..nv {
+                    for kk in k.saturating_sub(1)..(k + 2).min(nv) {
+                        entries.push((d(i, k, c), d(i, kk, c)));
+                    }
+                    entries.push((d(i, k, c), d(i, 0, c)));
+                }
+            }
+        }
+        let lay = Arc::new(ColumnLayout::new(n, ncols, &vars, entries.iter().copied()).unwrap());
+        assert_eq!((lay.kl(), lay.ku()), (nv - 1, 1));
+        assert_eq!(lay.level_major_widths(), (nvar * (nv - 1), nvar));
+        // The level-major layout of the same leaf, for the bitwise check.
+        let lm = Arc::new(ColumnLayout::uniform(
+            ncols,
+            nvar,
+            nv,
+            ncols,
+            nvar * (nv - 1),
+            nvar,
+        ));
+        assert!(lay.ld() * lay.m() < lm.ld() * lm.m());
+
+        let mut r = Lcg(23);
+        let mut jb = MatrixStorage::<f64>::banded(lay.clone());
+        let mut jl = MatrixStorage::<f64>::banded(lm.clone());
+        let mut jd = MatrixStorage::<f64>::zeros(Structure::Dense, n);
+        for &(a, b) in &entries {
+            let v = r.next();
+            jb.add(a, b, v);
+            jl.add(a, b, v);
+            jd.add(a, b, v);
+        }
+        for a in 0..n {
+            for b in 0..n {
+                assert_eq!(jb.get(a, b), jd.get(a, b), "({a}, {b})");
+            }
+        }
+        for sigma in [2.0, 7.0] {
+            let (mut wb, mut wl, mut wd) = (jb.clone(), jl.clone(), jd.clone());
+            wb.shifted_negation_masked(&jb, sigma, None);
+            wl.shifted_negation_masked(&jl, sigma, None);
+            wd.shifted_negation_masked(&jd, sigma, None);
+            let mut blu = BandedLu::with_layout(lay.clone());
+            let mut llu = BandedLu::with_layout(lm.clone());
+            let mut dlu = DenseLu::new(n);
+            assert!(blu.factor(wb.data()));
+            assert!(llu.factor(wl.data()));
+            assert!(dlu.factor(wd.data()));
+            let b: Vec<f64> = (0..n).map(|_| r.next()).collect();
+            let (mut xb, mut xl, mut xd) = (b.clone(), b.clone(), b.clone());
+            blu.solve(&mut xb);
+            llu.solve(&mut xl);
+            dlu.solve(&mut xd);
+            let (mut tb, mut tl) = (b.clone(), b.clone());
+            blu.solve_t(&mut tb);
+            llu.solve_t(&mut tl);
+            for i in 0..n {
+                assert_eq!(xb[i].to_bits(), xl[i].to_bits(), "solve {i}");
+                assert_eq!(tb[i].to_bits(), tl[i].to_bits(), "solve_t {i}");
+                assert!(
+                    (xb[i] - xd[i]).abs() <= 1e-11 * (1.0 + xd[i].abs()),
+                    "dense {i}"
                 );
             }
         }
