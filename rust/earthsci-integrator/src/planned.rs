@@ -1527,6 +1527,45 @@ struct ColumnSets {
     other: Vec<String>,
 }
 
+/// Band points `(k, row, column)` by row: `(row, index in points)`,
+/// ascending.
+fn points_by_row(points: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, r, _))| (r, i))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The band points of `points` whose row and column are both in `dofs`
+/// (ascending): per point, its index in `points` and its row's and
+/// column's positions in `dofs`, in the order of `points`. Found from the
+/// rows of `dofs` through `by_row` ([`points_by_row`] of `points`), so a
+/// leaf over a few cells of a large domain (a grouped subcycle's group)
+/// does not look at every point of the domain.
+fn points_among(
+    points: &[(usize, usize, usize)],
+    by_row: &[(usize, usize)],
+    dofs: &[usize],
+) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    for (lr, &r) in dofs.iter().enumerate() {
+        let lo = by_row.partition_point(|&(row, _)| row < r);
+        for &(row, i) in &by_row[lo..] {
+            if row != r {
+                break;
+            }
+            if let Ok(lc) = dofs.binary_search(&points[i].2) {
+                found.push((i, lr, lc));
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -1564,6 +1603,9 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// `points` by row: (row DOF, index in `points`), ascending; built at
+    /// the first [`PlannedOperator::points_in`].
+    by_row: std::sync::OnceLock<Vec<(usize, usize)>>,
     /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
     /// the plan gives one: `vjp_p` (§8.3).
     vjp: Option<PlannedProduct>,
@@ -1677,17 +1719,20 @@ impl PlannedOperator {
         Ok(Some(h.lowering(&self.name)?))
     }
 
+    /// The band points whose row and column DOFs are both in `dofs`
+    /// (ascending), as [`points_among`] gives them.
+    fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
+        let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
+        points_among(&self.points, by_row, dofs)
+    }
+
     fn leaf_points<'a>(
         &'a self,
         dofs: &'a [usize],
     ) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
-        self.points.iter().filter_map(move |&(k, r, c)| {
-            Some((
-                k,
-                dofs.binary_search(&r).ok()?,
-                dofs.binary_search(&c).ok()?,
-            ))
-        })
+        self.points_in(dofs)
+            .into_iter()
+            .map(|(i, lr, lc)| (self.points[i].0, lr, lc))
     }
 
     fn assemble<T: Scalar>(&self, u: &[T], p: &[f64], t: f64, mut scatter: JacScatter<'_, T>) {
@@ -1870,15 +1915,13 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         }
         let ncells = first_cells.len();
         // The operator's Jacobian entries in the leaf stay inside their cell.
-        let loc = |j: usize| dofs.binary_search(&j).ok();
-        for &(_, r, c) in &self.points {
-            if let (Some(lr), Some(lc)) = (loc(r), loc(c)) {
-                if lr % ncells != lc % ncells {
-                    return Err(format!(
-                        "structure.block, but its band entry ({r}, {c}) joins two cells \
-                         (operator-interface.md §8.3)"
-                    ));
-                }
+        for (i, lr, lc) in self.points_in(dofs) {
+            if lr % ncells != lc % ncells {
+                let (_, r, c) = self.points[i];
+                return Err(format!(
+                    "structure.block, but its band entry ({r}, {c}) joins two cells \
+                     (operator-interface.md §8.3)"
+                ));
             }
         }
         Ok(Structure::BlockDiagonal { ncells, n })
@@ -5519,6 +5562,7 @@ fn build_operator(
         rhs,
         jacobian,
         points,
+        by_row: std::sync::OnceLock::new(),
         time,
         vjp: None,
         hvp: BTreeMap::new(),
@@ -5549,6 +5593,43 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_among_matches_a_scan_of_every_point() {
+        // Duplicates, rows out of order, columns outside the DOFs.
+        let points = [
+            (0, 5, 5),
+            (1, 2, 3),
+            (2, 3, 2),
+            (3, 5, 5),
+            (4, 9, 2),
+            (5, 2, 9),
+            (6, 2, 2),
+            (7, 0, 0),
+            (8, 3, 3),
+        ];
+        let by_row = points_by_row(&points);
+        for dofs in [
+            vec![],
+            vec![2],
+            vec![2, 3],
+            vec![0, 2, 3, 5],
+            vec![0, 2, 3, 5, 9],
+        ] {
+            let scan: Vec<(usize, usize, usize)> = points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(_, r, c))| {
+                    Some((
+                        i,
+                        dofs.binary_search(&r).ok()?,
+                        dofs.binary_search(&c).ok()?,
+                    ))
+                })
+                .collect();
+            assert_eq!(points_among(&points, &by_row, &dofs), scan, "{dofs:?}");
+        }
+    }
 
     #[test]
     fn column_scatter_reuses_only_the_same_layout() {
