@@ -344,4 +344,83 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         end
         @test err isa SW.UnsupportedError && occursin("coupled", err.msg)
     end
+
+    # The adjoint and the tangent of a switching leaf (spec/methods.md §16.7,
+    # D230): on the frozen tape a located step is a recorded step, so each
+    # step keeps the mode the forward run took, and a sliding step is refused.
+    @testset "the adjoint holds each step's mode (D230)" begin
+        @isdefined(RESULTS_DIR) || include("conformance.jl")
+        adj = Dict{String, Any}("functional" => Dict{String, Any}("mean" => "M.x", "over" => "final"), "wrt" => ["u0", "params:M.*"])
+        function adjoint_run(case, alg, model = nothing)
+            out = _switch_plan(
+                case, alg, rc -> begin
+                    rc["adjoint"] = adj
+                    alg == "Rodas4" && (rc["schedule"]["linsolve"] = "dense_lu")
+                    model === nothing || (rc["model_json"] = model)
+                end
+            )
+            run, _ = SW.build_plan_run(out; adjoint = adj)
+            SW.forward!(run)
+            @test run.retcode == "Success"
+            return run
+        end
+        at(run, n) = findfirst(==(n), run.prob.pnames)
+        # A switch on time alone, x' = -a x before t = 75 and -10 a x after:
+        # its crossing does not depend on the state or the parameters, so the
+        # frozen-tape gradient is the gradient, J = x(200) = x0 exp(-1325 a).
+        model = JSON.parsefile(joinpath(CONF, "toys", "switch_cross.esm"))
+        m = model["models"]["M"]
+        m["variables"]["x"]["default"] = 1.0
+        m["variables"]["a"]["default"] = 0.001
+        m["equations"][1]["rhs"] = Dict(
+            "op" => "ifelse", "args" => Any[
+                Dict("op" => "<", "args" => Any["t", 75]),
+                Dict("op" => "*", "args" => Any[-1, "a", "x"]),
+                Dict("op" => "*", "args" => Any[-10, "a", "x"]),
+            ]
+        )
+        for alg in ("TRBDF2", "Rodas4")
+            run = adjoint_run("cross", alg, model)
+            J, ū0, p̄ = SW.gradient(run)
+            a = run.p[at(run, "M.a")]
+            @test isapprox(J, exp(-1325a); rtol = 1.0e-6)
+            @test isapprox(p̄[at(run, "M.a")], -1325 * J; rtol = 1.0e-5)
+            @test isapprox(only(ū0), J; rtol = 1.0e-6)
+            @test p̄[at(run, "M.x_c")] == 0
+            case = Dict{String, Any}("id" => "switching.time.$alg")
+            for chk in (
+                    Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12), Dict{String, Any}("check" => "replay"),
+                    Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]),
+                )
+                CHECKS[chk["check"]](case, run, chk)
+                @test last(OUTCOMES).passed
+            end
+        end
+        # A crossing of the state, x' = a below x_c and 10 a above, from 0:
+        # the frozen tape keeps the located step, so the gradient is that of
+        # J = a t* + 10 a (200 - t*) with t* = x_c/a = 100 held, 1100 in a,
+        # 0 in x_c (the crossing time's own dependence is not taken), 1 in x0.
+        for alg in ("TRBDF2", "Rodas4")
+            run = adjoint_run("cross", alg)
+            _, ū0, p̄ = SW.gradient(run)
+            @test isapprox(p̄[at(run, "M.a")], 1100; rtol = 1.0e-6)
+            @test p̄[at(run, "M.x_c")] == 0
+            @test only(ū0) == 1
+            case = Dict{String, Any}("id" => "switching.cross.$alg")
+            for chk in (Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12), Dict{String, Any}("check" => "replay"))
+                CHECKS[chk["check"]](case, run, chk)
+                @test last(OUTCOMES).passed
+            end
+        end
+        # A step sliding on the surface combines both sides; its adjoint is
+        # not implemented.
+        run = adjoint_run("slide", "TRBDF2")
+        err = try
+            SW.gradient(run)
+            nothing
+        catch e
+            e
+        end
+        @test err isa SW.UnsupportedError && occursin("sliding", err.msg)
+    end
 end

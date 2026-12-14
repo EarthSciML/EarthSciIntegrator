@@ -441,6 +441,22 @@ function occurrences(doc; offsets::Bool = false)
 end
 
 """
+The first comparison of `doc` that the walk of §16.1 reaches, whose operands
+vary, and that is a cell of none of `sites`, or `nothing`. A shifted document
+holds a step's mode only when there is none (D230).
+"""
+function uncovered_comparison(doc, sites::Vector{Pair{Int, Site}})
+    x = SiteIndex()
+    for (_, s) in sites
+        add_site!(x, s)
+    end
+    for (_, s) in occurrences(doc; offsets = true)
+        find_site(x, s, j -> first(sites[j])) === nothing && return s
+    end
+    return nothing
+end
+
+"""
 The sites of a right-hand-side document, each once, in order of first
 appearance: a comparison that is a cell of a site found before it
 ([`find_site`](@ref)) is that site; `b < a` is the site of `a < b`.
@@ -661,12 +677,25 @@ const _COUPLED = 1.0e-6
 """`p` with the shifts of the sides of `mode`."""
 function _ext(s::SwitchState, p, mode::SwMode)
     n = length(p)
-    q = zeros(Float64, max(s.np, n))
+    q = zeros(promote_type(eltype(p), Float64), max(s.np, n))
     q[1:n] .= p
     for (i, k) in enumerate(s.ks)
         q[n + k] = mode.side[i] < 0 ? Inf : -Inf
     end
     return q
+end
+
+"""
+The parameters of a step taken in the leaf's current mode (§16.2): `p` with
+the shifts that hold each surface on its side. A sliding mode has no such
+vector: its step combines both sides (§16.5), and its adjoint and tangent are
+not implemented (§16.7).
+"""
+function held_parameters(s::SwitchState, p)
+    isempty(s.mode.sliding) || throw(
+        UnsupportedError("the adjoint and tangent of a step sliding on a switching surface (spec/methods.md §16.7)")
+    )
+    return _ext(s, p, s.mode)
 end
 
 """The leaf's switching functions at `(u, t)`, in the order of its surfaces."""
@@ -742,7 +771,7 @@ end
 
 eval_rhs!(out, w::Switched, u, p, t) = _eval_mode!(w.s, w.s.mode, w.ops, out, u, p, t)
 function rhs!(w::Switched, out, u, p, t)
-    f = _eval_mode!(w.s, w.s.mode, w.ops, zeros(Float64, length(u)), u, p, t)
+    f = _eval_mode!(w.s, w.s.mode, w.ops, zeros(promote_type(eltype(u), eltype(p), Float64), length(u)), u, p, t)
     out .+= f
     return out
 end

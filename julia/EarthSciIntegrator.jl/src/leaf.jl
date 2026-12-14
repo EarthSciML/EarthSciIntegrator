@@ -442,15 +442,16 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     u = copy(u0)
     clipmap = Dict(rec.clips)
     # Switching surfaces (spec/methods.md §16): the forward run's mode
-    # decisions, taken again at the same states. The adjoint and the
-    # frozen-tape tangent of a leaf with switching surfaces are not
-    # implemented (§16.7).
+    # decisions, taken again at the same states (their primal values, under
+    # a tangent). On the frozen tape a located step is a recorded step, so
+    # the adjoint and the tangent hold each step's mode (§16.7, D230): the
+    # adjoint's steps record the parameters with the mode's shifts, and a
+    # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
+    differentiating = states !== nothing || !(eltype(u) <: Float64 && eltype(p) <: Float64)
+    _primal(x) = eltype(x) <: Float64 ? x : map(primal, x)
     if sw !== nothing
-        (states === nothing && eltype(u) === Float64 && eltype(p) === Float64) || throw(
-            UnsupportedError("leaf $(leaf.id): the adjoint and tangent of a leaf with switching surfaces (spec/methods.md §16.7)")
-        )
-        mon = sw_begin!(sw, u, p, rec.t, rec.dt)
+        mon = sw_begin!(sw, _primal(u), _primal(p), rec.t, rec.dt)
     end
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     lb = filter(b -> b.second === :leaf, leaf.bindings)
@@ -469,7 +470,12 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
         pp = apply_bindings(p, lb, h, 0.0, 0.0)
         mask = get(clipmap, n - 1, nothing)    # 0-based clipped DOFs of this step
         tk1 = (reuse_stage && tk1_next !== nothing && (!leaf_bound || hprev == h)) ? tk1_next : t
-        states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        if sw !== nothing && differentiating
+            px = held_parameters(sw, _primal(pp))
+            states === nothing || push!(states, (copy(u), t, h, px, mask, tnew, tk1))
+        else
+            states === nothing || push!(states, (copy(u), t, h, pp, mask, tnew, tk1))
+        end
         if isstop && h < eps(abs(t))
             tk1_next = nothing
         else
@@ -487,7 +493,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
             hprev = h
         end
         if sw !== nothing
-            mon, changed = sw_after_step!(sw, mon, u, p, t, tnew, h)
+            mon, changed = sw_after_step!(sw, mon, _primal(u), _primal(p), t, tnew, h)
             changed && (tk1_next = nothing)
         end
         visit === nothing || visit(tnew, u)

@@ -331,8 +331,8 @@ call `f(du)` on the program's output in its own slot order and return what
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
-        (isempty(shifts) && d.held === nothing) || throw(
-            UnsupportedError("$(basename(d.path)): dual numbers through switching shifts or held inputs are not implemented")
+        d.held === nothing || throw(
+            UnsupportedError("$(basename(d.path)): dual numbers through held inputs are not implemented")
         )
         if !isempty(d.array_inputs.slots)
             for (_, r) in d.array_inputs.slots, k in r
@@ -343,7 +343,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
             end
             fs = fill_array_inputs(d.array_inputs, fs === nothing ? EarthSciAST.default_forcing_set(d.prog) : fs, map(primal, p))
         end
-        return evaluate_generic(f, d, u, p, t, fs)
+        return evaluate_generic(f, d, u, p, t, fs, shifts)
     end
     _check_f64(u, p)
     # A group of a subcycle (D196) evaluates a document only at its
@@ -390,8 +390,10 @@ end
 A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
 `n` DOFs: `src[j]` is the DOF of source-layout DOF `j` (the model's layout
 for a residual document, the frozen layout for a frozen residual document),
-`lam[j]` the DOF of its cotangent input (0 for a state with none), and `out`
-the `(parameter index, output DOF)` of each scalar parameter of the run.
+`lam[j]` the DOF of its cotangent input (0 for a state with none), `out`
+the `(parameter index, output DOF)` of each scalar parameter of the run, and
+`shifts` the switching shifts of a shifted product (spec/methods.md §16.2,
+as [`ShiftedDoc`](@ref)'s; empty for the plan's own).
 """
 struct ParamProduct
     doc::Any
@@ -399,7 +401,9 @@ struct ParamProduct
     src::Vector{Int}
     lam::Vector{Int}
     out::Vector{Tuple{Int, Int}}
+    shifts::Vector{NTuple{3, Int}}
 end
+ParamProduct(doc, n, src, lam, out) = ParamProduct(doc, n, src, lam, out, NTuple{3, Int}[])
 
 """
     evaluate_generic(f, d, u, p, t, fs)
@@ -413,8 +417,8 @@ forcing set `fs` is written into the problem's live forcing buffers (which
 its `f!` reads) before the call, under the document's lock: the problem is
 shared, so these calls are serialized.
 """
-function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
-    fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx)
+function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing, shifts = ())
+    fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx, shifts)
     return lock(d.lock) do
         if d.dataprob[] === nothing
             arrays = Dict{String, Any}(s.name => reshape(copy(b), Tuple(s.shape)) for (s, b) in zip(fs.slots, fs.bufs))
@@ -438,15 +442,20 @@ function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
         end
         EarthSciAST.notify_forcing_refresh!(prob)
         prob.dm.materialize!()
-        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices))
+        _evaluate_generic(f, d, u, p, t, prob.f!, names, view(d.fpidx, indices), shifts)
     end
 end
 
-function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
+function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx, shifts = ())
     T = promote_type(eltype(u), eltype(p), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
+    end
+    # Switching shifts (spec/methods.md §16.2) are constants of the step:
+    # ±Inf holds a comparison, and only its value is compared.
+    for (slot, at, n) in shifts, c in 0:(n - 1)
+        U[slot + c] = T(primal(get(p, at + c, 0.0)))
     end
     P = isempty(fpnames) ? nothing : NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, d.nslots)
@@ -462,7 +471,9 @@ A second-order product document (spec/plan.md §6.6, M4; esm-jacobian-spec
 DOF `j`; `mu[i][j]` and `w[i][j]` the DOFs of stage pair `i`'s inputs for
 model DOF `j` (0 for none; on a time pair `w[i]` has the one DOF of `t`'s
 weight); `out` the `(index, output DOF)` of each output: a model DOF for a
-`["…", "states"]` pair, a parameter index for `["…", "parameters"]`.
+`["…", "states"]` pair, a parameter index for `["…", "parameters"]`; and
+`shifts` the switching shifts of a shifted product (§16.2; empty for the
+plan's own).
 """
 struct HvpProduct
     doc::Any
@@ -472,7 +483,9 @@ struct HvpProduct
     w::Vector{Vector{Int}}
     out::Vector{Tuple{Int, Int}}
     fs::EpochSetRef
+    shifts::Vector{NTuple{3, Int}}
 end
+HvpProduct(doc, n, src, mu, w, out, fs) = HvpProduct(doc, n, src, mu, w, out, fs, NTuple{3, Int}[])
 
 """
 Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
@@ -496,7 +509,7 @@ function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
             end
         end
     end
-    evaluate(H.doc, U, p, t, fs) do du
+    evaluate(H.doc, U, p, t, fs, H.shifts) do du
         for (k, o) in H.out
             out[k] += du[H.doc.perm[o]]
         end
@@ -762,12 +775,46 @@ struct SwitchingDocs
     jac_fs::EpochSetRef
     time_fs::EpochSetRef
     blocks::Vector{EarthSciAST.TileBlock}
+    products::Dict{String, Any}
 end
 
-function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs)
+function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs; products = Dict{String, Any}())
     by_base = Dict(b.base => b for b in EarthSciAST.tile_layout(g.prog).u)
     blocks = EarthSciAST.TileBlock[by_base[gs] for (_, gs, _) in sites]
-    return SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks)
+    return SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, jac_fs, time_fs, blocks, products)
+end
+
+"""
+A shifted product (spec/methods.md §16.2, D230), built on first use: the
+adjoint holds each step's mode (§16.7), so its products are evaluated in the
+shifted forms of their documents, as the right-hand side, Jacobian and time
+derivative are. `build()` returns the product, or a message saying why it
+cannot hold the mode (a comparison of the document that is no cell of the
+operator's sites).
+"""
+mutable struct LazyProduct
+    const build::Any
+    value::Any
+    const lock::ReentrantLock
+end
+LazyProduct(build) = LazyProduct(build, nothing, ReentrantLock())
+
+"""Operator `op`'s product `kind` in its shifted form, for parameters `p` that carry shifts; `nothing` when they carry none."""
+function shifted_product(op, kind::String, p)
+    sw = op.sw
+    (sw === nothing || length(p) <= sw.nparams) && return nothing
+    lp = get(sw.products, kind, nothing)
+    lp === nothing && throw(
+        UnsupportedError("operator $(op.name): no shifted $kind product, which its switching surfaces need (spec/methods.md §16.7)")
+    )
+    v = lock(lp.lock) do
+        lp.value === nothing && (lp.value = lp.build())
+        lp.value
+    end
+    v isa AbstractString && throw(UnsupportedError("operator $(op.name): $v"))
+    # A product document with no comparison of the sites holds every mode as it is.
+    v === :plain && return nothing
+    return v
 end
 
 _doc_forcing(op, d, ref, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, d.prog, t, ref)
@@ -922,13 +969,18 @@ nothing.
 function vjp_p!(op::PlannedOperator, out, u, p, t, w)
     P = op.vjp
     P === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no parameter product (spec/plan.md §6.6)"))
-    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, op.vjp_fs)
+    ref = op.vjp_fs
+    S = shifted_product(op, "vjp", p)
+    S === nothing || ((P, ref) = S)
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, ref)
     return product!(P, out, u, p, t, w, fs)
 end
 
 function _hvp!(op::PlannedOperator, kind, out, u, p, t, pairs)
     H = get(op.hvp, kind, nothing)
     H === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no $kind product (spec/plan.md §6.6)"))
+    S = shifted_product(op, kind, p)
+    S === nothing || (H = first(S))
     fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, H.doc.prog, t, H.fs)
     return hvp!(H, out, u, p, t, pairs, fs)
 end
@@ -958,7 +1010,7 @@ the calls at the point it last saw reuse it.
 function with_band_values(f, op::PlannedOperator, u, p, t)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities): not cached.
-        vals = evaluate(op.jac, u, p, t, op_forcing(op, t, true)) do du
+        vals = evaluate_kind(op, :jac, u, p, t) do du
             [du[s] for (s, _, _) in op.points]
         end
         return f(vals)
@@ -1747,8 +1799,35 @@ function plan_problem(
         srhs = shifted(rhsjson, "rhs", r)
         sjac = j === nothing ? nothing : shifted(read_docjson(n, "jacobian"), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
+        # The products the adjoint calls (spec/plan.md §6.6) in their shifted
+        # forms, built on first use (D230): only a gradient needs them.
+        function shifted_product_build(kind)
+            json = read_docjson(n, kind)
+            bad = uncovered_comparison(json, mine)
+            bad === nothing || return "derived/$n.$kind.esm compares $(JSON.json(bad.a)) with $(JSON.json(bad.b)), " *
+                "which is no cell of the operator's switching sites, so its product cannot hold a step's mode (spec/methods.md §16.7)"
+            x = with_shifts(json, mine)
+            x === nothing && return :plain
+            raw = with_plan_document_error(joinpath(dir, "derived/$n.$kind.esm"), n) do
+                build_plan_document(joinpath(dir, "derived/$n.$kind.esm"), n, tspan; json = JSON.json(x), arrays)
+            end
+            entry = plan["operators"][n]
+            P = kind == "vjp" ? param_product(n, kind, entry, L, pnames, (_, _) -> raw) : hvp_product(n, kind, entry, L, pnames, (_, _) -> raw)
+            shifts = NTuple{3, Int}[
+                (first_slot(P.doc, cell1(shift_name(k), s)), length(pnames) + sites[k][2], site_cells(s)) for (k, s) in mine
+            ]
+            P = kind == "vjp" ? ParamProduct(P.doc, P.n, P.src, P.lam, P.out, shifts) :
+                HvpProduct(P.doc, P.n, P.src, P.mu, P.w, P.out, EpochSetRef(), shifts)
+            return (P, EpochSetRef())
+        end
+        entry = plan["operators"][n]
+        products = Dict{String, Any}(
+            kind => LazyProduct(() -> shifted_product_build(kind))
+                for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, kind)
+        )
         return SwitchingDocs(
-            gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
+            gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef();
+            products
         )
     end
     ops = Dict{String, AbstractOperator}()
