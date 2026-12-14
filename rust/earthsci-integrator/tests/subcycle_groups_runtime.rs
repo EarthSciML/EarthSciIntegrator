@@ -426,6 +426,22 @@ fn try_run_batches(
     Result<ForwardRun<f64>, earthsci_integrator::Error>,
     RunSpec<f64>,
 ) {
+    try_run_lockstep(rc, dir, threads, lanes, pooled, None)
+}
+
+/// [`try_run_batches`] with the fewest groups of a lock-step batch,
+/// [`RunSpec::set_min_lockstep_lanes`], the default when `None`.
+fn try_run_lockstep(
+    rc: &Path,
+    dir: &Path,
+    threads: usize,
+    lanes: Option<usize>,
+    pooled: bool,
+    min: Option<usize>,
+) -> (
+    Result<ForwardRun<f64>, earthsci_integrator::Error>,
+    RunSpec<f64>,
+) {
     let _ = std::fs::remove_dir_all(dir);
     plan(rc, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(dir))
@@ -438,6 +454,9 @@ fn try_run_batches(
         spec.set_lanes(n);
     }
     spec.set_pooled_lanes(pooled);
+    if let Some(n) = min {
+        spec.set_min_lockstep_lanes(n);
+    }
     let out = spec.forward_with_history(&spec.u0(), &spec.problem.p);
     (out, spec)
 }
@@ -851,19 +870,25 @@ fn lockstep_lanes_match_groups_alone() {
         assert_eq!(subcycles.len(), 1, "{case}");
         for threads in [1, 16] {
             for lanes in [1, 3, 8, 64] {
-                let (run, _) = try_run_batches(
-                    &path,
-                    &scratch(&["lockstep", case, &format!("{lanes}x{threads}")]),
-                    threads,
-                    Some(lanes),
-                    false,
-                );
-                let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                assert_bitwise(
-                    &alone,
-                    &run,
-                    &format!("{case}, {lanes} lanes, {threads} threads"),
-                );
+                // The smallest batches too (a minimum of 2), and the
+                // default minimum, under which batches of fewer than 8
+                // groups run their groups alone.
+                for min in [Some(2), None] {
+                    let (run, _) = try_run_lockstep(
+                        &path,
+                        &scratch(&["lockstep", case, &format!("{lanes}x{threads}x{min:?}")]),
+                        threads,
+                        Some(lanes),
+                        false,
+                        min,
+                    );
+                    let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
+                    assert_bitwise(
+                        &alone,
+                        &run,
+                        &format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}"),
+                    );
+                }
             }
         }
     }
@@ -904,12 +929,13 @@ fn a_failing_lane_of_a_lockstep_batch_fails_as_alone() {
     assert!(err.to_string().contains("MaxIters"), "{err}");
     for threads in [1, 3] {
         for lanes in [2, 5, 12] {
-            let (run, _) = try_run_batches(
+            let (run, _) = try_run_lockstep(
                 &path,
                 &scratch(&["lockstep_fail", &format!("{lanes}x{threads}")]),
                 threads,
                 Some(lanes),
                 false,
+                Some(2),
             );
             assert_eq!(
                 run.err(),
@@ -953,12 +979,13 @@ fn a_refused_lockstep_call_is_served_again_lane_by_lane() {
     let runs: Vec<_> = [(1, 4), (1, 10), (3, 10)]
         .into_iter()
         .map(|(threads, lanes)| {
-            let (run, _) = try_run_batches(
+            let (run, _) = try_run_lockstep(
                 &path,
                 &scratch(&["lockstep_refused", &format!("{lanes}x{threads}")]),
                 threads,
                 Some(lanes),
                 false,
+                Some(2),
             );
             (threads, lanes, run)
         })
@@ -971,4 +998,27 @@ fn a_refused_lockstep_call_is_served_again_lane_by_lane() {
     let after = earthsci_integrator::lanes::LANES_EVALUATED_ALONE.load(Relaxed)
         + earthsci_integrator::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed);
     assert!(after > before, "no batched call of a round failed");
+}
+
+/// D232: a grouped subcycle runs in lock-step batches only when a batch,
+/// at most the lane count and `ceil(groups / threads)` groups, would hold
+/// at least the minimum (default 8; never fewer than 2), since a smaller
+/// batch's calls are of one lane each.
+#[test]
+fn lockstep_batches_hold_at_least_the_minimum() {
+    use earthsci_integrator::schedule::{lockstep_batch, DEFAULT_MIN_LOCKSTEP_LANES};
+    let d = DEFAULT_MIN_LOCKSTEP_LANES;
+    assert_eq!(d, 8);
+    // EqWeFiC's column: 59 levels.
+    assert_eq!(lockstep_batch(64, 59, 1, d), Some(59));
+    assert_eq!(lockstep_batch(8, 59, 1, d), Some(8));
+    assert_eq!(lockstep_batch(64, 59, 16, d), None, "4 levels per thread");
+    assert_eq!(lockstep_batch(3, 59, 1, d), None);
+    assert_eq!(lockstep_batch(64, 59, 7, d), Some(9));
+    assert_eq!(lockstep_batch(64, 59, 8, d), Some(8));
+    assert_eq!(lockstep_batch(64, 59, 9, d), None, "7 levels per thread");
+    assert_eq!(lockstep_batch(64, 59, 16, 2), Some(4));
+    assert_eq!(lockstep_batch(64, 59, 16, 0), Some(4), "below 2 means 2");
+    assert_eq!(lockstep_batch(1, 59, 1, 0), None, "one lane is no batch");
+    assert_eq!(lockstep_batch(64, 59 * 300, 16, d), Some(64));
 }

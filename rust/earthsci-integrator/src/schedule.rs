@@ -36,6 +36,23 @@ use std::sync::Arc;
 /// same; pooled batches (D231), slower there, run only when asked for.
 pub const DEFAULT_GROUP_LANES: usize = 64;
 
+/// The default fewest groups a lock-step batch must hold for a grouped
+/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
+/// call above one lane. A smaller batch's calls are of one lane each, so it
+/// would pay for building lane programs and gain nothing; its groups run
+/// alone instead.
+pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
+
+/// The size of a grouped subcycle's lock-step batches (D232) with `lanes`
+/// lanes, `groups` groups and `threads` threads: at most the lane count and
+/// `ceil(groups / threads)`, so that no thread is left without a batch;
+/// `None`, every group alone, when that is below `min` (and below 2 in any
+/// case), whose calls would be of one lane each.
+pub fn lockstep_batch(lanes: usize, groups: usize, threads: usize, min: usize) -> Option<usize> {
+    let cap = lanes.min(groups.div_ceil(threads.max(1)));
+    (cap >= min.max(2)).then_some(cap)
+}
+
 /// A node of the built schedule.
 #[derive(Debug, Clone)]
 pub enum SNode {
@@ -879,6 +896,10 @@ pub struct Schedule<T: Scalar> {
     /// not serve run as lanes of pooled batches (D231): a run-time option,
     /// which changes no result. Default false.
     group_pooled: std::sync::atomic::AtomicBool,
+    /// The fewest groups a lock-step batch must hold for a grouped
+    /// subcycle to run in lock-step batches (D232): a run-time option,
+    /// which changes no result.
+    group_min_lockstep: std::sync::atomic::AtomicUsize,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -939,6 +960,7 @@ impl<T: Scalar> Schedule<T> {
             group_threads: std::sync::atomic::AtomicUsize::new(1),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
+            group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
         };
         if needs.adjoint {
@@ -4562,6 +4584,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // leaves a thread without a batch; which groups share a batch
             // changes no result.
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
+            debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
@@ -5328,9 +5351,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // D232: lock-step batches where the groups' children are
                 // leaves the lane kernel serves; elsewhere the pooled
                 // batches of D231 only when asked for.
-                let lockstep = (concurrent && lanes > 1)
-                    .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
-                    .flatten();
+                let min_cap = self
+                    .sched
+                    .group_min_lockstep
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let lockstep = (concurrent
+                    && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
+                .then(|| self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()))
+                .flatten();
                 let pooled = self
                     .sched
                     .group_pooled
@@ -6151,6 +6179,18 @@ impl<T: Scalar> RunSpec<T> {
         self.schedule
             .group_pooled
             .store(pooled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The fewest groups a lock-step batch must hold for a grouped
+    /// subcycle to run in lock-step batches (D232); a subcycle whose
+    /// batches, at most `ceil(groups / threads)` and the lane count, would
+    /// hold fewer runs its groups alone (or pooled, when asked for).
+    /// Values below 2 mean 2. Default [`DEFAULT_MIN_LOCKSTEP_LANES`]. It
+    /// changes no result.
+    pub fn set_min_lockstep_lanes(&self, min: usize) {
+        self.schedule
+            .group_min_lockstep
+            .store(min, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
