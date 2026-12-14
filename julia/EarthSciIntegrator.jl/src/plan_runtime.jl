@@ -354,9 +354,17 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     w = _acquire(d)
     try
         U, P = w.U, w.P
-        fill!(U, 0.0)
-        @inbounds for i in eachindex(d.perm)
-            U[d.perm[i]] = u[i]
+        if gc === nothing
+            fill!(U, 0.0)
+            @inbounds for i in eachindex(d.perm)
+                U[d.perm[i]] = u[i]
+            end
+        else
+            # Only the slots the cell program reads at the group's cell, as
+            # the whole fill would set them (D196).
+            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm)
+                U[s] = i == 0 ? 0.0 : u[i]
+            end
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]

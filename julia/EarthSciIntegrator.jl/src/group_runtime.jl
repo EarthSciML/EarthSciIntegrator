@@ -351,7 +351,7 @@ function group_cell_program(prog)
                 any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
             end
             try
-                (EarthSciAST.cell_program(prog, cps.sets), Any[])
+                (EarthSciAST.cell_program(prog, cps.sets), Any[], Dict{Tuple{UInt, Vector{Int32}}, Vector{Tuple{Int, Int}}}())
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
@@ -385,7 +385,7 @@ end
 
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
 function group_cells_rhs!(gc, du, U, aux, P, t, set)
-    cp, pool, lk, cells = gc
+    cp, pool, _, lk, cells = gc
     cw = lock(() -> isempty(pool) ? EarthSciAST.rhs_workspace(cp) : pop!(pool), lk)
     try
         EarthSciAST.rhs!(du, cp, cw, U, aux, P, t, set, cells)
@@ -393,6 +393,56 @@ function group_cells_rhs!(gc, du, U, aux, P, t, set)
         lock(() -> push!(pool, cw), lk)
     end
     return du
+end
+
+"""
+    group_cell_slots(gc, prog, perm) -> Vector{Tuple{Int, Int}}
+
+The slots of `prog`'s state buffer that its cell program reads at the
+group's cell, each with the canonical DOF that fills it (`perm[i]` is DOF
+`i`'s slot) or 0 for a slot no DOF fills: every element at the cell of every
+state block that carries all the group sets. The cell program reads nothing
+else (it refuses a rule that reads another cell along a group set, and
+leaves out a state without every set), so filling these slots alone gives
+the same result as filling the whole buffer. Found at a cell's first call.
+"""
+function group_cell_slots(gc, prog, perm)
+    _, _, cache, lk, cells = gc
+    key = (objectid(perm), vec(cells))
+    return lock(lk) do
+        get!(cache, key) do
+            out = Tuple{Int, Int}[]
+            layout = EarthSciAST.tile_layout(prog)
+            cps = get(task_local_storage(), :esi_group_cells, nothing).programs
+            slots = Int[]
+            for block in layout.u
+                dims = [findfirst(==(s), block.sets) for s in cps.sets]
+                any(isnothing, dims) && continue
+                strides = Int[]
+                st = 1
+                for r in block.storage
+                    push!(strides, st)
+                    st *= length(r)
+                end
+                base = block.base
+                for (k, d) in enumerate(dims)
+                    base += (cells[k] - first(block.storage[d])) * strides[d]
+                end
+                others = [d for d in eachindex(block.sets) if !(d in dims)]
+                for idx in Iterators.product((0:(length(block.storage[d]) - 1) for d in others)...)
+                    push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
+                end
+            end
+            inv = Dict{Int, Int}()
+            for (i, s) in enumerate(perm)
+                inv[s] = i
+            end
+            for s in sort!(unique!(slots))
+                push!(out, (s, get(inv, s, 0)))
+            end
+            out
+        end
+    end
 end
 
 """Each group's cell (its index on each group set, the first fastest) of groups of `sizes`."""
