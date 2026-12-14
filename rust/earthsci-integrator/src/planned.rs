@@ -40,7 +40,7 @@ use earthsci_integrator_solvers::linalg::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -1102,8 +1102,12 @@ impl Document {
         let (sc, cells) = self.scope_cells()?;
         let d = sc.sets.len();
         let mut map = sc.writes.lock().expect("write runs");
+        // Repeated cells overwrite the same output rows in the cell program.
+        // Add each row once, and skip the set lookup for a single cell.
+        let mut seen = HashSet::new();
         cells
             .chunks_exact(d)
+            .filter(|&cell| cells.len() <= d || seen.insert(cell))
             .map(|cell| {
                 if let Some(r) = map.get(cell) {
                     return r.clone();

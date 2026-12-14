@@ -322,6 +322,12 @@ struct CellPrograms
 end
 CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), Vector{Float64}[], ReentrantLock())
 
+"""A bound state permutation's inverse and its program slots by cell."""
+struct GroupCellSlots
+    canonical::Vector{Int}
+    by_cell::Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}
+end
+
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
     programs::CellPrograms
@@ -351,7 +357,7 @@ function group_cell_program(prog)
                 any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
             end
             try
-                (EarthSciAST.cell_program(prog, cps.sets), Any[], Dict{Tuple{UInt, Vector{Int32}}, Vector{Tuple{Int, Int}}}())
+                (EarthSciAST.cell_program(prog, cps.sets), Any[], IdDict{Vector{Int}, GroupCellSlots}())
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
@@ -407,10 +413,16 @@ leaves out a state without every set), so filling these slots alone gives
 the same result as filling the whole buffer. Found at a cell's first call.
 """
 function group_cell_slots(gc, prog, perm)
-    _, _, cache, lk, cells = gc
-    key = (objectid(perm), vec(cells))
+    _, _, bindings, lk, cells = gc
     return lock(lk) do
-        get!(cache, key) do
+        slots_for_perm = get!(bindings, perm) do
+            canonical = zeros(Int, EarthSciAST.n_states(prog))
+            for (i, s) in enumerate(perm)
+                canonical[s] = i
+            end
+            GroupCellSlots(canonical, Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}())
+        end
+        get!(slots_for_perm.by_cell, vec(cells)) do
             out = Tuple{Int, Int}[]
             layout = EarthSciAST.tile_layout(prog)
             cps = get(task_local_storage(), :esi_group_cells, nothing).programs
@@ -418,12 +430,7 @@ function group_cell_slots(gc, prog, perm)
             for block in layout.u
                 dims = [findfirst(==(s), block.sets) for s in cps.sets]
                 any(isnothing, dims) && continue
-                strides = Int[]
-                st = 1
-                for r in block.storage
-                    push!(strides, st)
-                    st *= length(r)
-                end
+                strides = block.strides
                 base = block.base
                 for (k, d) in enumerate(dims)
                     base += (cells[k] - first(block.storage[d])) * strides[d]
@@ -433,12 +440,8 @@ function group_cell_slots(gc, prog, perm)
                     push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
                 end
             end
-            inv = Dict{Int, Int}()
-            for (i, s) in enumerate(perm)
-                inv[s] = i
-            end
             for s in sort!(unique!(slots))
-                push!(out, (s, get(inv, s, 0)))
+                push!(out, (s, slots_for_perm.canonical[s]))
             end
             out
         end
