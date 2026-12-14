@@ -192,38 +192,74 @@ pub(crate) fn pattern_linearity(
             .chain(&band.guard)
             .all(|expr| crate::structure::state_independent(expr, sv, state_dependent))
     };
-    let mut memo = HashMap::new();
+    let value = recurrence_linearity(&recurrence_rows, held, &linear);
     Ok(ext.rows.iter().all(|en| {
-        recurrence_linearity(&en.v, &recurrence_rows, held, &linear, &mut memo)
+        column_linearity(&en.v, &recurrence_rows, &value, held)
             .is_none_or(|inner| inner && linear(en))
     }))
 }
 
-/// `None` means this column has no path to an unheld state. The extended
-/// system rejects cycles between distinct recurrences. The self bands
-/// describe the transfer and matter only when a path reaches a state.
+/// The linearity a path through column `column` carries: a recurrence's
+/// [`recurrence_linearity`], `Some(true)` for an unheld state, `None` for a
+/// held one (no path).
+fn column_linearity(
+    column: &str,
+    recurrence_rows: &HashMap<&str, Vec<&JacEntry>>,
+    value: &HashMap<&str, Option<bool>>,
+    held: &BTreeSet<String>,
+) -> Option<bool> {
+    match recurrence_rows.get(column) {
+        Some(_) => value[column],
+        None => (!held.contains(column)).then_some(true),
+    }
+}
+
+/// Every recurrence column's linearity. `None` means the column has no path
+/// to an unheld state. A recurrence's own bands on itself, and on the other
+/// members of its recurrence group (esm-spec §4.3.1.2), describe the
+/// transfer and matter only when a path reaches a state; the members of a
+/// group read one another, so the value is the least fixpoint of the path
+/// rule over the order `None < Some(true) < Some(false)`, in which the rule
+/// is monotone: each column moves at most twice.
 fn recurrence_linearity<'a>(
-    column: &'a str,
     recurrence_rows: &HashMap<&'a str, Vec<&'a JacEntry>>,
     held: &BTreeSet<String>,
     linear: &impl Fn(&JacEntry) -> bool,
-    memo: &mut HashMap<&'a str, Option<bool>>,
-) -> Option<bool> {
-    let Some(rows) = recurrence_rows.get(column) else {
-        return (!held.contains(column)).then_some(true);
-    };
-    if let Some(&result) = memo.get(column) {
-        return result;
+) -> HashMap<&'a str, Option<bool>> {
+    let lin: HashMap<&str, Vec<bool>> = recurrence_rows
+        .iter()
+        .map(|(c, rows)| (*c, rows.iter().map(|en| linear(en)).collect()))
+        .collect();
+    let mut value: HashMap<&'a str, Option<bool>> =
+        recurrence_rows.keys().map(|c| (*c, None)).collect();
+    loop {
+        let mut changed = false;
+        for (&column, rows) in recurrence_rows {
+            let lin = &lin[column];
+            let paths = rows
+                .iter()
+                .zip(lin)
+                .filter(|(en, _)| en.v != column)
+                .filter_map(|(en, l)| {
+                    column_linearity(&en.v, recurrence_rows, &value, held).map(|inner| inner && *l)
+                });
+            let result = paths.reduce(|a, b| a && b).map(|paths_linear| {
+                paths_linear
+                    && rows
+                        .iter()
+                        .zip(lin)
+                        .filter(|(en, _)| en.v == column)
+                        .all(|(_, l)| *l)
+            });
+            if value[column] != result {
+                value.insert(column, result);
+                changed = true;
+            }
+        }
+        if !changed {
+            return value;
+        }
     }
-    let paths = rows.iter().filter(|en| en.v != column).filter_map(|en| {
-        recurrence_linearity(&en.v, recurrence_rows, held, linear, memo)
-            .map(|inner| inner && linear(en))
-    });
-    let result = paths.reduce(|a, b| a && b).map(|paths_linear| {
-        paths_linear && rows.iter().filter(|en| en.v == column).all(|en| linear(en))
-    });
-    memo.insert(column, result);
-    result
 }
 
 fn row_idx(ridx: &[RIdx]) -> Vec<RowIdx> {
@@ -735,5 +771,70 @@ fn full_argument_band(info: &ModelInfo, row: &str, col: &str) -> BandEntry {
             .collect(),
         contracted,
         argument: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A band of row `u` on column `v` whose coefficient is the variable
+    /// `coef` (the tests read linearity off that name).
+    fn entry(u: &str, v: &str, coef: &str) -> JacEntry {
+        JacEntry {
+            u: u.into(),
+            v: v.into(),
+            band: Band {
+                rows: vec![(1, 4)],
+                ridx: vec![RIdx::Name("k".into())],
+                cidx: vec![Expr::Variable("k".into())],
+                contracted: Vec::new(),
+                guard: None,
+                join: None,
+                coef: Expr::Variable(coef.into()),
+            },
+        }
+    }
+
+    fn values(rows: &[JacEntry], held: &[&str]) -> Vec<(String, Option<bool>)> {
+        let mut recurrence_rows: HashMap<&str, Vec<&JacEntry>> = HashMap::new();
+        for en in rows {
+            recurrence_rows.entry(en.u.as_str()).or_default().push(en);
+        }
+        let held: BTreeSet<String> = held.iter().map(|s| s.to_string()).collect();
+        let linear = |en: &JacEntry| !matches!(&en.band.coef, Expr::Variable(c) if c == "nl");
+        let mut out: Vec<(String, Option<bool>)> =
+            recurrence_linearity(&recurrence_rows, &held, &linear)
+                .into_iter()
+                .map(|(c, v)| (c.to_string(), v))
+                .collect();
+        out.sort();
+        out
+    }
+
+    /// The members of an esm-spec §4.3.1.2 recurrence group read one
+    /// another: the path rule is a fixpoint, not a recursion (which never
+    /// returned on such a cycle), and every member carries every path and
+    /// every transfer band of the group.
+    #[test]
+    fn a_recurrence_group_is_a_fixpoint() {
+        let group = |b_self: &str| {
+            vec![
+                entry("A", "B", "c"),
+                entry("A", "x", "c"),
+                entry("B", "A", "c"),
+                entry("B", "B", b_self),
+            ]
+        };
+        let both = |v| vec![("A".to_string(), v), ("B".to_string(), v)];
+        assert_eq!(values(&group("c"), &[]), both(Some(true)));
+        // B's own transfer band depends on the state: so does every path
+        // through the group, A's included
+        assert_eq!(values(&group("nl"), &[]), both(Some(false)));
+        // no path reaches an unheld state: the transfer bands do not matter
+        assert_eq!(values(&group("nl"), &["x"]), both(None));
+        // a single recurrence keeps its old value
+        let single = vec![entry("V", "x", "c"), entry("V", "V", "nl")];
+        assert_eq!(values(&single, &[]), vec![("V".to_string(), Some(false))]);
     }
 }
