@@ -29,6 +29,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The default number of a grouped subcycle's groups run as lanes of one
+/// batch (D231): 1, every group alone, until the batches' overhead is below
+/// what they save (on EqWeFiC's MOSAIC column a batch of 59 levels made the
+/// step 1.5–1.7 times slower, bit for bit the same).
+pub const DEFAULT_GROUP_LANES: usize = 1;
+
 /// A node of the built schedule.
 #[derive(Debug, Clone)]
 pub enum SNode {
@@ -864,6 +870,10 @@ pub struct Schedule<T: Scalar> {
     /// The threads a grouped subcycle's groups run on (D208): a run-time
     /// option, which changes no result. Default 1.
     group_threads: std::sync::atomic::AtomicUsize,
+    /// How many groups of a grouped subcycle run as lanes of one batch,
+    /// their evaluations at their cells served together (D231): a run-time
+    /// option, which changes no result. 1 runs every group alone.
+    group_lanes: std::sync::atomic::AtomicUsize,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -922,6 +932,7 @@ impl<T: Scalar> Schedule<T> {
             splits: Vec::new(),
             split_hold_first: Vec::new(),
             group_threads: std::sync::atomic::AtomicUsize::new(1),
+            group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             restrict: None,
         };
         if needs.adjoint {
@@ -4387,6 +4398,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         limits: &Option<usize>,
         tolerance: Option<&GroupTolerance>,
         threads: usize,
+        lanes: usize,
         u: &mut [T],
         t0: f64,
         t1: f64,
@@ -4420,12 +4432,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let initial_defaults = self.initial_defaults;
         let problem = self.problem;
         let u0: &[T] = u;
-        let work = || {
-            while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let run_one = |g: usize| {
+            {
                 // Work is ordered by cost, so a later slot can still name an
                 // earlier group. Skip only the groups after the first failure.
                 if first_failed.load(Ordering::Relaxed) < g {
-                    continue;
+                    return;
                 }
                 let started = std::time::Instant::now();
                 let mut uu = u0.to_vec();
@@ -4475,12 +4487,51 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 });
             }
         };
-        // A panic in any group is re-raised here, after every thread ends.
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(work);
-            }
-        });
+        if lanes > 1 {
+            // D231: the groups in batches of `lanes`, costliest first, each
+            // group a lane on a thread of its own whose evaluations at its
+            // cell are served with the batch's other lanes in one
+            // lane-program call. At most `threads` lanes run their own code
+            // at once, over every batch.
+            let permits = Arc::new(crate::lanes::Permits::new(threads));
+            let batches: Vec<&[usize]> = order.chunks(lanes).collect();
+            let run_batch = || {
+                while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let b = Arc::new(crate::lanes::Batcher::with_permits(
+                        batch.len(),
+                        Arc::clone(&permits),
+                    ));
+                    std::thread::scope(|s| {
+                        for (lane, &g) in batch.iter().enumerate() {
+                            let b = Arc::clone(&b);
+                            let run_one = &run_one;
+                            s.spawn(move || {
+                                let _lane = crate::lanes::CellBatchLane::enter(b, lane);
+                                run_one(g);
+                            });
+                        }
+                    });
+                }
+            };
+            // A panic in any group is re-raised here, after every thread ends.
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(batches.len()) {
+                    s.spawn(run_batch);
+                }
+            });
+        } else {
+            let work = || {
+                while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    run_one(g);
+                }
+            };
+            // A panic in any group is re-raised here, after every thread ends.
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(work);
+                }
+            });
+        }
         let mut counts = Vec::with_capacity(groups.len());
         for (gr, slot) in groups.iter().zip(slots) {
             // Every group up to the first failed one ran to its end: the
@@ -5119,7 +5170,18 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_threads
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let counts = if threads > 1
+                let lanes = self
+                    .sched
+                    .group_lanes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(groups.len());
+                let profiled = crate::planned::eval_profile::enabled().then(|| {
+                    (
+                        std::time::Instant::now(),
+                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
+                    )
+                });
+                let counts = if (threads > 1 || lanes > 1)
                     && self.adj.is_none()
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some())
@@ -5131,6 +5193,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         limits,
                         tolerance.as_ref(),
                         threads,
+                        lanes,
                         u,
                         t0,
                         t1,
@@ -5152,6 +5215,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
+                if let Some((start, label)) = profiled {
+                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
+                }
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -5909,6 +5975,16 @@ impl<T: Scalar> RunSpec<T> {
     /// The number of executor threads a `dt_scope` `cell` or `shard` leaf
     /// integrates its units on (spec/partitioning.md §4, D99): a run-time
     /// option, which changes no result. Default 1.
+    /// How many groups of a grouped subcycle run as lanes of one batch,
+    /// their evaluations at their cells served together in lane-program
+    /// calls (D231); 0 or 1 runs every group alone. Default
+    /// [`DEFAULT_GROUP_LANES`]. Like the thread count it changes no result.
+    pub fn set_lanes(&self, lanes: usize) {
+        self.schedule
+            .group_lanes
+            .store(lanes.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_threads(&self, threads: usize) {
         // D208: and the threads a grouped subcycle's groups run on.
         self.schedule

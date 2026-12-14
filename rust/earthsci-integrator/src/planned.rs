@@ -541,7 +541,7 @@ pub(crate) struct Document {
 
 /// Opt-in wall-clock profile of document evaluations, by label: set
 /// `ESI_PROFILE=1` and the totals are printed to stderr at exit.
-mod eval_profile {
+pub(crate) mod eval_profile {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
@@ -557,6 +557,18 @@ mod eval_profile {
                         let t = t.lock().unwrap();
                         let total: f64 = t.values().map(|v| v.1).sum();
                         eprintln!("ESI_PROFILE: {total:.3} s in document evaluations");
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            eprintln!(
+                                "  lanes: {} group calls of {} lanes (most {}), {} lanes served again by time, {} alone, most distinct times {}",
+                                crate::lanes::GROUP_CALLS.load(Relaxed),
+                                crate::lanes::GROUP_LANES_SERVED.load(Relaxed),
+                                crate::lanes::MAX_GROUP_LANES.load(Relaxed),
+                                crate::lanes::LANES_REGROUPED_BY_TIME.load(Relaxed),
+                                crate::lanes::LANES_EVALUATED_ALONE.load(Relaxed),
+                                crate::lanes::MIXED_TIME_LANES.load(Relaxed),
+                            );
+                        }
                         let mut rows: Vec<_> = t.iter().collect();
                         rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                         for (k, (n, secs)) in rows {
@@ -578,11 +590,21 @@ mod eval_profile {
     }
 
     /// Whether `ESI_PROFILE` is set.
-    pub(super) fn enabled() -> bool {
+    pub(crate) fn enabled() -> bool {
         table().is_some()
     }
 
-    pub(super) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    /// Adds one call of `secs` under `label`.
+    pub(crate) fn add(label: &str, secs: f64) {
+        if let Some(t) = table() {
+            let mut t = t.lock().unwrap();
+            let e = t.entry(label.to_string()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += secs;
+        }
+    }
+
+    pub(crate) fn time<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let Some(t) = table() else { return f() };
         let start = Instant::now();
         let r = f();
@@ -613,6 +635,9 @@ pub(crate) struct ScopeCells {
     /// Per cell, the runs of the operator's written fields that lie on it
     /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
     writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
+    /// The document's lane programs over the sets, for a group run as a
+    /// lane of a batch (D231); `None` inside when it has none.
+    lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
 }
 
 /// Runs `(canonical start, program offset, length)` of written fields.
@@ -1057,6 +1082,7 @@ impl Document {
                     pool: Mutex::new(Vec::new()),
                     sets: sets.to_vec(),
                     writes: Mutex::new(HashMap::new()),
+                    lanes: std::sync::OnceLock::new(),
                 })
             });
         built.push((sets.to_vec(), c.clone()));
@@ -1106,9 +1132,49 @@ impl Document {
     ) -> Result<R, String> {
         let popped = sc.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| self.prog.cell_scratch(&sc.cp));
-        let r =
-            self.prog
-                .eval_cells_with_extra(&mut s, |j| u[j].to_f64(), pv, t, fs, extra, cells, g);
+        // A group run as a lane of a batch (D231) posts its one cell's
+        // evaluation to the batch, served with the other groups' in one
+        // lane-program call; each lane's value is the cell program's, bit
+        // for bit (spec/partitioning.md §3.1 rule 4).
+        let batched = crate::lanes::cell_batch()
+            .filter(|_| cells.len() == sc.sets.len())
+            .and_then(|(b, lane)| {
+                let lanes = sc
+                    .lanes
+                    .get_or_init(|| {
+                        let label = format!("{}@lanes-build", self.label);
+                        eval_profile::time(&label, || {
+                            crate::lanes::CellLanes::new(
+                                self,
+                                &sc.sets,
+                                *crate::lanes::GROUP_LANE_LADDER.last().expect("a capacity"),
+                            )
+                        })
+                    })
+                    .clone()?;
+                lanes.holds(cells).then_some((b, lane, lanes))
+            });
+        let r = match batched {
+            Some((b, lane, lanes)) => self.prog.eval_cells_by(
+                &mut s,
+                |j| u[j].to_f64(),
+                pv,
+                extra,
+                cells,
+                |uu, pp, du| lanes.eval_into(&b, lane, uu, pp, t, fs, cells, du),
+                g,
+            ),
+            None => self.prog.eval_cells_with_extra(
+                &mut s,
+                |j| u[j].to_f64(),
+                pv,
+                t,
+                fs,
+                extra,
+                cells,
+                g,
+            ),
+        };
         sc.pool.lock().expect("cell pool").push(s);
         r
     }

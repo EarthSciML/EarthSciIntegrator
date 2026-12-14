@@ -1122,6 +1122,42 @@ impl Program {
         cells: &[i32],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
+        self.fill_cells(s, u, p, extra, cells);
+        (s.eval)(&s.u, &s.p, t, fs, cells, &mut s.du)?;
+        Ok(g(&s.du))
+    }
+
+    /// [`Program::eval_cells_with_extra`] with the evaluation done by
+    /// `eval(u, p, du)` on the program-layout state, parameters and result
+    /// instead of the cell program itself: `eval` must write, at every
+    /// listed cell, what the cell program writes there (an evaluation of
+    /// the same cells through another lane program, D231).
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cells_by<R>(
+        &self,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+        eval: impl FnOnce(&[f64], &[f64], &mut [f64]) -> Result<(), String>,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        self.fill_cells(s, u, p, extra, cells);
+        eval(&s.u, &s.p, &mut s.du)?;
+        Ok(g(&s.du))
+    }
+
+    /// Writes into `s` what a cell program reads at `cells`: the canonical
+    /// state's runs there, the states `extra` and the parameters.
+    fn fill_cells(
+        &self,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+    ) {
         // Only what the program can read at the listed cells; the other
         // elements of `s.u` are never read.
         let d = s.reads.sets.len();
@@ -1167,8 +1203,6 @@ impl Program {
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);
         }
-        (s.eval)(&s.u, &s.p, t, fs, cells, &mut s.du)?;
-        Ok(g(&s.du))
     }
 
     /// The names of the program's forcing slots, in slot order.
