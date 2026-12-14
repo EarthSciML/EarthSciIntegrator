@@ -318,6 +318,35 @@ fn document_entries(doc: Value, mode: Mode) -> Result<Vec<BandEntry>, String> {
     }
 }
 
+/// The structure-only entries of a probe document (§5.2.2): those of
+/// [`document_structure`], with EarthSciASTDiff's canonical offsets
+/// (esm-jacobian-spec §2.1), which write each composed column index `x + k`
+/// one way, so that composites reading the same cells merge. A probe's
+/// bands are read only for their points, which the option does not change;
+/// on a stencil composed through a chain of observeds it keeps the entry
+/// list from growing with every spelling of each offset.
+pub fn probe_structure(doc: Value) -> Result<Vec<StructureEntry>, String> {
+    document_view(doc, |sv| {
+        earthsci_astdiff::jacobian_structure_view_with(
+            sv,
+            Wrt::States,
+            None,
+            earthsci_astdiff::StructureOptions {
+                canonical_offsets: true,
+            },
+        )
+    })
+}
+
+/// [`document_entries`] of a probe document: in [`Mode::Structure`] with
+/// [`probe_structure`]'s canonical offsets.
+fn probe_entries(doc: Value, mode: Mode) -> Result<Vec<BandEntry>, String> {
+    match mode {
+        Mode::Structure => Ok(probe_structure(doc)?.iter().map(structure_entry).collect()),
+        Mode::Full => document_entries(doc, mode),
+    }
+}
+
 /// An EarthSciASTDiff failure as a `band_model_failed` message.
 pub fn astdiff_message(e: BandError) -> String {
     format!("EarthSciASTDiff: {}", e.0)
@@ -422,7 +451,7 @@ impl AstDiffBands {
     /// EarthSciASTDiff's message when it fails on it. A band whose row is
     /// not a probe state is the planner's own error.
     fn probe(info: &ModelInfo, terms: &[Term], mode: Mode) -> Result<Probe, BandSourceError> {
-        let entries = match document_entries(derived::probe_document(info, terms), mode) {
+        let entries = match probe_entries(derived::probe_document(info, terms), mode) {
             Ok(e) => e,
             Err(message) => return Ok(Err(message)),
         };
@@ -459,7 +488,7 @@ impl AstDiffBands {
         let doc = derived::rhs_document(info, "term", &[t]);
         let failed = |message| BandSourceError::Failed(BandFailure { term: i, message });
         match mode {
-            Mode::Structure => document_entries(doc, mode).map_err(failed),
+            Mode::Structure => probe_entries(doc, mode).map_err(failed),
             Mode::Full => {
                 let view = FlatView::of_document(doc).map_err(BandSourceError::Internal)?;
                 let sv = view.sysview().map_err(|e| failed(astdiff_message(e)))?;
