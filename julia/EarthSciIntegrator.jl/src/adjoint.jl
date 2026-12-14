@@ -65,7 +65,7 @@ function _leaf_adjoint!(entry, λ, p̄, seeds)
         _, isstop = stop_rule(t, h, ts)
         λ, pc = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, isstop && h < eps(abs(t)), tk1)
         # A step of a leaf with switching surfaces records the parameters with
-        # its mode's shifts after them (D230): those are no parameters.
+        # its mode's shifts after them (D231): those are no parameters.
         p̄ .+= view(pc, eachindex(p̄))
     end
     return λ

@@ -162,6 +162,23 @@ crossed(run, epochs) = [B for r in run.tape.records if r isa EarthSciIntegrator.
         end
     end
 
+    @testset "an initial condition that reads data keeps other states unset" begin
+        doc = toy_doc("data_decay_ic.esm")
+        m = doc["models"]["Decay"]
+        m["variables"]["y"] = Dict("type" => "unknown", "units" => "1")
+        push!(m["equations"], Dict("lhs" => Dict("op" => "D", "args" => ["y"], "wrt" => "t"), "rhs" => 0.0))
+        rc = decay_config(write_toy("data_decay_ic_unset.esm", doc))
+        dir = plan_data_case("data.decay_ic_unset", rc, tspan)
+        run, pp = build_plan_run(dir; saveat, tspan)
+        @test run.u0[EarthSciIntegrator.layout_dofs(pp, ["Decay.u"])] == [1.0, 1.25, 1.5]
+        y = EarthSciIntegrator.layout_dofs(pp, ["Decay.y"])
+        @test all(isnan, run.u0[y])
+        run.u0[y] .= 2.0
+        forward!(run)
+        @test run.retcode == "Success"
+        @test run.u[y] == [2.0]
+    end
+
     @testset "a map source alone reads discrete data (D193)" begin
         doc = decay_step_doc()
         m = doc["models"]["Decay"]

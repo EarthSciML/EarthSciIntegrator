@@ -924,17 +924,24 @@ end
 """
     at_jump(mon, ra, rb, rlo, rhi, ρ) -> Bool
 
-Whether a location's bracket is at a jump (spec/methods.md §18.6, D228): it
-has monitors, and none crosses zero continuously in it, from `σ g > 0` at the
-end of the bracket's unswitched iterate (`rlo`) to `σ g ≤ 0` at the end of
-its switched one (`rhi`) with `|g_lo| + |g_hi| ≤ ρ (|g_a| + |g_b|)`.
+Whether a location's bracket is at a jump (spec/methods.md §18.6, D228).
+A monitor brackets a jump when it changes sign across the bracket and
+`|g_lo| + |g_hi| > ρ (|g_a| + |g_b|)`. A bracket containing both kinds of
+crossing is a jump. When there is no bracketed crossing, keep the jump
+fallback for monitored events.
 """
 function at_jump(mon, ra, rb, rlo, rhi, ρ)
-    isempty(mon) && return false
-    return !any(mon) do (m, e, s)
+    continuous = false
+    for (m, e, s) in mon
         gl, gh = rlo[m][e], rhi[m][e]
-        s * gl > 0.0 && s * gh <= 0.0 && abs(gl) + abs(gh) <= ρ * (abs(ra[m][e]) + abs(rb[m][e]))
+        if s * gl > 0.0 && s * gh <= 0.0
+            magnitude = abs(gl) + abs(gh)
+            bound = ρ * (abs(ra[m][e]) + abs(rb[m][e]))
+            magnitude > bound && return true
+            continuous |= magnitude <= bound
+        end
     end
+    return !isempty(mon) && !continuous
 end
 
 """

@@ -1009,7 +1009,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
 
     /// The parameters of a step taken in the current mode (§16.2): `p` with
     /// the shifts that hold each surface on its side, which the adjoint's
-    /// products read (§16.7, D230). A sliding mode combines both sides, and
+    /// products read (§16.7, D231). A sliding mode combines both sides, and
     /// its adjoint is not implemented.
     pub fn held_parameters(&self, p: &[f64]) -> Result<Vec<f64>, String> {
         let mode = self.mode.borrow();

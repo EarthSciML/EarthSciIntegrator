@@ -140,6 +140,34 @@ fn observed_document_adds_one_probe_state_per_observed() {
     assert!(observed_document(&clash).is_err());
 }
 
+/// A document read from memory whose model is mounted from a file beside it
+/// (a file-relative `ref`) is read against the directory given, as it is
+/// when loaded from its file.
+#[test]
+fn observed_values_of_a_document_with_a_relative_ref() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("observed_relative_ref");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    std::fs::write(
+        dir.join("parts/m.esm"),
+        serde_json::to_vec(&stateful()).unwrap(),
+    )
+    .unwrap();
+    let doc = json!({
+        "esm": "2.6.0",
+        "metadata": {"name": "observed_mounted"},
+        "index_sets": {"cell": {"kind": "interval", "size": 3}},
+        "models": {"M": {"ref": "parts/m.esm"}},
+    });
+    let dofs = dofs_x();
+    let prog = Program::with_observed_at(&doc, Some(&dir), (0.0, 10.0), &dofs).unwrap();
+    let p = prog.default_parameters().to_vec();
+    let obs = prog.observed(&[2.0], &p, 1.0, None).unwrap();
+    assert_eq!(obs["M.a"], vec![6.0]);
+    // Read against the working directory, the file is not found.
+    assert!(Program::with_observed(&doc, (0.0, 10.0), &dofs).is_err());
+}
+
 #[test]
 fn observed_values_of_a_stateful_document() {
     let dofs = dofs_x();

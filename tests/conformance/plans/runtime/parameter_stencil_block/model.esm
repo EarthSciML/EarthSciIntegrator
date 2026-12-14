@@ -2,7 +2,7 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "parameter_stencil_block",
-  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D224, an operator that is column by what an operator reference reads in a parameter and pointwise by its states. Mz is an observed of the constant Mz0: a constant read at other cells is no argument variable (D229)."
+  "description": "The argument_bands fixture's model with Mz varying by level (and a little by column), so that -c * divz(Mz) is not zero: a runtime fixture for D224, an operator that is column by what an operator reference reads in a parameter and pointwise by its states. Mz is an observed of the constant Mz0: a constant read at other cells is no argument variable (D230)."
  },
  "index_sets": {
   "lon": {
@@ -308,7 +308,7 @@
       "lat",
       "lev_nodes"
      ],
-     "description": "Mz0 as an observed: argument variables are observeds and data-fed parameters (D229)"
+     "description": "Mz0 as an observed: argument variables are observeds and data-fed parameters (D230)"
     }
    },
    "equations": [

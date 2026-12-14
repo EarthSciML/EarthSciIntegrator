@@ -236,17 +236,19 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
-    # `ic` equations and the initial state from the document as written.
+    # `ic` equations and the initial state from the document as written. An
+    # unknown the document gives no starting value starts from NaN: a run
+    # supplies it (D218, D229).
     prob, prog, u0 = with_plan_document_error(path, opname) do
         if ic_reads(flat, Set(fed_parameters(flat)))
-            full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
+            full = esm_problem_unset_initial(flat, tspan, NaN; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
-            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true, runtime_array_parameters = arrays)
+            pp = esm_problem_unset_initial(src, tspan, NaN; compiler = :native, u0 = ic_u0, program_build = true, runtime_array_parameters = arrays)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             pp, EarthSciAST.rhs_program(pp), full.u0
         else
-            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, runtime_array_parameters = arrays)
+            prob = esm_problem_unset_initial(flat, tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = arrays)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
     end
@@ -785,7 +787,7 @@ function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, ja
 end
 
 """
-A shifted product (spec/methods.md §16.2, D230), built on first use: the
+A shifted product (spec/methods.md §16.2, D231), built on first use: the
 adjoint holds each step's mode (§16.7), so its products are evaluated in the
 shifted forms of their documents, as the right-hand side, Jacobian and time
 derivative are. `build()` returns `(product, forcing set)`, or `:plain` for
@@ -1798,7 +1800,7 @@ function plan_problem(
         sjac = j === nothing ? nothing : shifted(read_docjson(n, "jacobian"), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
         # The products the adjoint calls (spec/plan.md §6.6) in their shifted
-        # forms, built on first use (D230): only a gradient needs them.
+        # forms, built on first use (D231): only a gradient needs them.
         function shifted_product_build(kind)
             # A comparison that is no cell of a site is evaluated as written,
             # as the right-hand side evaluates it (§16.1).
@@ -2309,7 +2311,7 @@ data_problem(file::EarthSciAST.EsmFile, F::ForcingRuntime, tspan) =
 """The initial state of [`data_problem`](@ref) of `file` (the first operator's derived document), in the canonical order of `L` (§8.4.5)."""
 function data_initial_state(file, F, tspan, L::DofLayout)
     prob = try
-        data_problem(file, F, tspan)
+        esm_problem_unset_initial(file, tspan, NaN; compiler = :native, providers = F.providers)
     catch e
         e isa InterruptException && rethrow()
         throw(ConfigError("building a derived document with the model's data, for the initial state, failed: " * sprint(showerror, e)))

@@ -346,9 +346,9 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
     end
 
     # The adjoint and the tangent of a switching leaf (spec/methods.md §16.7,
-    # D230): on the frozen tape a located step is a recorded step, so each
+    # D231): on the frozen tape a located step is a recorded step, so each
     # step keeps the mode the forward run took, and a sliding step is refused.
-    @testset "the adjoint holds each step's mode (D230)" begin
+    @testset "the adjoint holds each step's mode (D231)" begin
         @isdefined(RESULTS_DIR) || include("conformance.jl")
         adj = Dict{String, Any}("functional" => Dict{String, Any}("mean" => "M.x", "over" => "final"), "wrt" => ["u0", "params:M.*"])
         function adjoint_run(case, alg, model = nothing)

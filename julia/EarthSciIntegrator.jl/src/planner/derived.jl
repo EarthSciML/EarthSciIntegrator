@@ -446,7 +446,7 @@ end
 
 """
 Whether `n` is a data-fed parameter (§4.1). Only these, of the parameters,
-are argument or behind variables (§5.2.2, D229): a parameter that no data
+are argument or behind variables (§5.2.2, D230): a parameter that no data
 rule feeds is constant over the run and held whole wherever it is read, so
 reading it at another cell reaches no other cell's data.
 """
@@ -457,7 +457,7 @@ is_data_param(m::PlanModel, n) = is_param(m, n) && haskey(m.forcing, n)
 
 The variables term `t` reads as operator-reference arguments (§5.2.2,
 D105): every name of [`reference_arguments`](@ref) that is an observed or a
-data-fed parameter (D229) with a declared shape that has a dimension on a horizontal or the
+data-fed parameter (D230) with a declared shape that has a dimension on a horizontal or the
 vertical axis or on a declared face set. (A dimension on any other index set
 reaches nothing, §5.2.3, so an array with only such dimensions is never
 differentiated.) Sorted by code point.
@@ -475,7 +475,7 @@ end
     behind_variables(m, axes, args) -> Vector{String}
 
 The parameters behind a term's observed argument variables `args` (§5.2.2,
-D227): every data-fed parameter (D229) with a declared shape that has a dimension on a
+D227): every data-fed parameter (D230) with a declared shape that has a dimension on a
 horizontal or the vertical axis or on a declared face set, that the
 definition of an observed of `args` reads, directly or through other
 observeds' definitions (a held observed's is not followed). The argument
