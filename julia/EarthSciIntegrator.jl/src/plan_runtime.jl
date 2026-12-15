@@ -100,9 +100,13 @@ checks the problem's `var_map` and `u0` agree with. Workspaces
 concurrent caller, so one document serves every thread, and every plan that
 shares it through a cache.
 """
-struct PlanDocument{P, W}
+struct PlanDocument
     path::String
-    prog::P
+    # EarthSciAST's program, untyped: its type names the model's generated
+    # function, and as a type parameter it made every function the
+    # document reaches compile again for each model. `rhs!` and the other
+    # calls into the program dispatch at run time, once per evaluation.
+    prog::Any
     nslots::Int
     perm::Vector{Int}
     pidx::Vector{Int}
@@ -110,7 +114,7 @@ struct PlanDocument{P, W}
     slots::Dict{String, Int}
     u0::Vector{Float64}
     threads::Int
-    pool::Vector{DocWorkspace{W}}
+    pool::Vector{DocWorkspace}
     lock::ReentrantLock
     # A held operator's document (spec/plan.md §5.4.1, D165): per held
     # observed, the slots of its state, and the held inputs whose values
@@ -276,7 +280,7 @@ function build_flat_document(path::AbstractString, opname::AbstractString, tspan
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)), threads)
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, [w], ReentrantLock(), nothing,
+        String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], ReentrantLock(), nothing,
         prob.f!, prob, flat, fpnames, Int[], Ref{Any}(nothing)
     )
 end
@@ -302,12 +306,12 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
     return _with(d; perm, pidx, fpidx, array_inputs = ArrayInputs(d.prog, pnames))
 end
 
-function _acquire(d::PlanDocument{P, W}) where {P, W}
+function _acquire(d::PlanDocument)::DocWorkspace
     w = lock(d.lock) do
         isempty(d.pool) ? nothing : pop!(d.pool)
     end
     w === nothing || return w
-    return DocWorkspace(d.prog, d.nslots, length(d.pidx), d.threads)::DocWorkspace{W}
+    return DocWorkspace(d.prog, d.nslots, length(d.pidx), d.threads)
 end
 _release(d::PlanDocument, w::DocWorkspace) = lock(() -> push!(d.pool, w), d.lock)
 

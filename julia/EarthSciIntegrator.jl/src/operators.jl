@@ -334,11 +334,16 @@ end
 """The 0-based leaf DOF of border entry `j` of column `col` (both 0-based)."""
 @inline column_border_dof(s::ColumnStructure, col::Integer, j::Integer) = s.dof[s.ncols * s.m + col * s.nbd + j + 1]
 
-"""The coarsest structure every structure in `ss` shares (operator-interface.md §2)."""
-function leaf_structure(ss)
-    s1 = first(ss)
-    s1 isa Union{BlockDiagonalStructure, ColumnStructure, CellBlockStructure} && all(s -> s == s1, ss) && return s1
-    return DenseStructure()
+"""The coarsest structure shared by the items in `ss` after applying `get_structure` (operator-interface.md §2)."""
+function leaf_structure(ss, get_structure = identity)
+    s1 = get_structure(first(ss))
+    shared = s1 isa Union{BlockDiagonalStructure, ColumnStructure, CellBlockStructure}
+    for item in Iterators.drop(ss, 1)
+        # Read every declaration, even after a mismatch.
+        s = get_structure(item)
+        shared = shared && s == s1
+    end
+    return shared ? s1 : DenseStructure()
 end
 
 # Declarations every operator makes (§3). Defaults are the conservative ones.
@@ -753,26 +758,30 @@ The sum `f = Σ_k f_k` of a leaf's operators, in declared order.
 provides it. A sum that does not form one writes NaN to its output instead
 (see the parameter calls below).
 """
-struct OperatorSum{O <: Tuple}
-    ops::O
+struct OperatorSum
+    # Untyped elements: as a tuple, the sum's type named every operator's,
+    # and each combination of operators compiled every method's step again.
+    # A call dispatches at run time once per operator and evaluation.
+    ops::Vector{Any}
     forms_p::NamedTuple{(:vjp_p, :hess_p, :ft_vjp_p), NTuple{3, Bool}}
-    function OperatorSum(ops::Tuple)
+    function OperatorSum(ops::Union{Tuple, AbstractVector})
         forms_p = (
             vjp_p = all(op -> provides(op, :vjp_p), ops),
             hess_p = all(op -> provides(op, :hess_p), ops),
             ft_vjp_p = all(op -> !depends_on_t(op) || provides(op, :ft_vjp_p), ops),
         )
-        return new{typeof(ops)}(ops, forms_p)
+        return OperatorSum(ops, forms_p)
     end
     # The same operators bound afresh (`with_background`) form the same cotangents.
-    OperatorSum(ops::Tuple, forms_p::NamedTuple) = new{typeof(ops)}(ops, forms_p)
+    function OperatorSum(ops::Union{Tuple, AbstractVector}, forms_p::NamedTuple)
+        return new(copyto!(Vector{Any}(undef, length(ops)), ops), forms_p)
+    end
 end
 
 forcing_boundary(s::OperatorSum, t) = any(op -> forcing_boundary(op, t), s.ops)
 forcing_epochs(s::OperatorSum) = sort!(unique!(reduce(vcat, (forcing_epochs(op) for op in s.ops); init = Float64[])))
-OperatorSum(ops::AbstractVector) = OperatorSum(Tuple(ops))
 
-structure(s::OperatorSum) = leaf_structure(map(structure, s.ops))
+structure(s::OperatorSum) = leaf_structure(s.ops, structure)
 writes(s::OperatorSum, N) = sort!(unique!(reduce(vcat, (writes(op, N) for op in s.ops); init = Int[])))
 depends_on_t(s::OperatorSum) = any(depends_on_t, s.ops)
 linear_in_u(s::OperatorSum) = all(linear_in_u, s.ops)
