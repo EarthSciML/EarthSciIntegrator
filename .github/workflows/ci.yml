@@ -63,6 +63,9 @@ jobs:
         version: ["1.10", "1"]
     steps:
       - uses: actions/checkout@v7
+      - name: Test Julia depot cache logic
+        if: matrix.version == '1.10'
+        run: bash tests/ci/julia-depot-cache.sh
       - uses: julia-actions/setup-julia@v3
         id: julia
         with:
@@ -72,13 +75,9 @@ jobs:
         env:
           JULIA_VERSION: ${{ steps.julia.outputs.julia-version }}
           PROJECTS: ${{ hashFiles('julia/EarthSciIntegrator.jl/Project.toml', 'julia/EarthSciIntegrator.jl/test/Project.toml') }}
-        run: |
-          prefix="integrator-julia-v1-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: bash tools/julia-depot-cache.sh key "$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore Julia depot
         uses: actions/cache/restore@v6
-        id: julia-depot
         with:
           path: &julia-depot |
             ~/.julia/artifacts
@@ -88,6 +87,10 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.prefix }}-
+      - name: Snapshot the restored depot
+        id: julia-depot-before
+        if: steps.julia-cache-key.outputs.write == 'true'
+        run: bash tools/julia-depot-cache.sh snapshot ~/.julia > "$RUNNER_TEMP/julia-depot.before"
       # The tests validate the result files they write against
       # spec/schemas/result.schema.json with Python's jsonschema.
       - uses: actions/setup-python@v7
@@ -102,8 +105,16 @@ jobs:
         run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
         env:
           JULIA_NUM_THREADS: "4"
+          # Limit the compiled variants stored for each package.
+          JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
+      - name: Did the run precompile or install anything?
+        id: julia-depot-changed
+        if: ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' }}
+        run: |
+          bash tools/julia-depot-cache.sh snapshot ~/.julia > "$RUNNER_TEMP/julia-depot.after"
+          bash tools/julia-depot-cache.sh changed "$RUNNER_TEMP/julia-depot.before" "$RUNNER_TEMP/julia-depot.after" >> "$GITHUB_OUTPUT"
       - name: Save Julia depot
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.julia-depot.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.julia-depot-changed.outputs.changed == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
