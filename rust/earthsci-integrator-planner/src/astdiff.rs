@@ -886,6 +886,24 @@ mod tests {
     }
 
     #[test]
+    fn nonlinear_update_supersedes_queued_linear_update() {
+        // Both of A's direct state bands are processed before propagation starts.
+        let direct = [entry("A", "x", "c"), entry("A", "x", "nl")];
+        let reverse = entry("B", "A", "c");
+        let recurrence_rows =
+            HashMap::from([("A", direct.iter().collect()), ("B", vec![&reverse])]);
+        let linear = |en: &JacEntry| !matches!(&en.band.coef, Expr::Variable(c) if c == "nl");
+
+        let mut work = LinearityWork::default();
+        let value = recurrence_linearity(&recurrence_rows, &BTreeSet::new(), &linear, &mut work);
+        assert_eq!(
+            value,
+            HashMap::from([("A", Some(false)), ("B", Some(false))])
+        );
+        assert_eq!(work.dependency_visits, 1);
+    }
+
+    #[test]
     fn linearity_propagates_through_a_long_recurrence_chain() {
         let columns: Vec<_> = (0..4096).map(|i| format!("R{i}")).collect();
         let mut recurrence_rows: HashMap<_, Vec<_>> = columns
