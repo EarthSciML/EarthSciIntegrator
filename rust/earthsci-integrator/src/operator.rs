@@ -208,6 +208,16 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn linear_in_u(&self) -> bool;
     /// The DOFs (full-state indices, ascending) the operator writes.
     fn writes(&self) -> Vec<usize>;
+    /// The DOFs among `dofs` (ascending) the operator writes, ascending: a
+    /// grouped subcycle's leaf at a group (spec/methods.md §18.1) takes its
+    /// share without a list of every DOF the operator writes.
+    fn writes_among(&self, dofs: &[usize]) -> Vec<usize> {
+        let w = self.writes();
+        dofs.iter()
+            .copied()
+            .filter(|j| w.binary_search(j).is_ok())
+            .collect()
+    }
     /// The DOFs (full-state indices, ascending) `f_k` may depend on, when the
     /// operator knows them; `None` when it does not. A leaf that advances
     /// part of the state needs them for its adjoint: the states it does not

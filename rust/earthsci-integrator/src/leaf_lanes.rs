@@ -136,16 +136,21 @@ impl<T: Scalar> LeafSpec<T> {
 }
 
 impl<'a, T: Scalar> LaneLeaf<'a, T> {
-    /// Starts an invocation over `[t0, t1]` from the model state `u`, as
+    /// Starts an invocation over `[t0, t1]` from the leaf state `x0` (the
+    /// model state at the leaf's DOFs), as
     /// [`LeafSpec::invoke_global_sampled`] and the start of
     /// [`LeafSpec::invoke_with`] do: the KPP restart (D222) and the first
-    /// step size. The leaf must pass [`LeafSpec::lockstep_refusal`]; call
-    /// it inside the lane's cell scope (a first step estimated from the
-    /// right-hand side evaluates it, alone).
+    /// step size. Its calls place the leaf state in `model`, the background,
+    /// which other lanes share, and put back what was there
+    /// ([`LeafSpec::bound_over`]). The leaf must pass
+    /// [`LeafSpec::lockstep_refusal`]; call it inside the lane's cell scope
+    /// (a first step estimated from the right-hand side evaluates it,
+    /// alone).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         leaf: &'a LeafSpec<T>,
-        u: &mut Vec<T>,
+        x0: &[T],
+        model: &'a RefCell<&'a mut [T]>,
         mut persist: LeafPersist,
         p: Vec<f64>,
         t0: f64,
@@ -162,26 +167,13 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             .controller
             .as_ref()
             .expect("checked by lockstep_refusal");
-        let partial = leaf.is_partial();
-        let mut lw = leaf.take_work(if partial { leaf.dofs.len() } else { u.len() })?;
+        debug_assert_eq!(x0.len(), leaf.dofs.len());
+        let mut lw = leaf.take_work(x0.len())?;
         lw.m.reset_nf();
         let mut x = std::mem::take(&mut lw.x);
-        if partial {
-            if lw.runs_of != leaf.dofs.id() {
-                lw.runs = dof_runs(&leaf.dofs);
-                lw.runs_of = leaf.dofs.id();
-            }
-            x.resize(leaf.dofs.len(), T::zero());
-            take_runs(&mut x, &lw.runs, u);
-        } else {
-            x.clear();
-            x.extend_from_slice(u);
-        }
-        let b = if partial {
-            leaf.bound_owned(std::mem::take(u))
-        } else {
-            leaf.bound(&[])
-        };
+        x.clear();
+        x.extend_from_slice(x0);
+        let b = leaf.bound_over(model);
         let held = RefCell::new(HeldFrozen {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
@@ -543,22 +535,18 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
     }
 
     /// Ends the invocation: the persistent state, the counts, and the
-    /// leaf's state written into the model state `u` (the end of
+    /// leaf's state written into `x` (the end of
     /// [`LeafSpec::invoke_with`] and of
-    /// [`LeafSpec::invoke_global_sampled`]). Returns the outcome and the
-    /// persistent state.
-    pub(crate) fn end(mut self, u: &mut Vec<T>) -> (LeafOutcome<T>, LeafPersist) {
+    /// [`LeafSpec::invoke_global_sampled`]; the leaf has no integrand).
+    /// Returns the outcome and the persistent state.
+    pub(crate) fn end(mut self, x: &mut [T]) -> (LeafOutcome<T>, LeafPersist) {
         let leaf = self.leaf;
+        debug_assert!(leaf.integrand.is_none());
         self.persist.proposal = Some(self.hctrl);
         self.persist.held = self.held.into_inner().held;
         let mut lw = self.lw.take().expect("a lane's workspace");
         self.out.rhs_calls += lw.m.nf() as u64;
-        if leaf.is_partial() {
-            *u = self.b.take_background();
-            put_runs(u, &lw.runs, &self.x);
-        } else {
-            u.copy_from_slice(&self.x);
-        }
+        x.copy_from_slice(&self.x);
         lw.x = std::mem::take(&mut self.x);
         leaf.put_work(lw);
         (self.out, self.persist)

@@ -40,6 +40,40 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// [`values`](Self::values) at the model state read through `x`, of
+    /// length `n`: an evaluator that reads only what it needs (at a group's
+    /// cells, spec/methods.md §18.5) does not form the whole state.
+    fn values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let xs: Vec<f64> = (0..n).map(x).collect();
+        self.values(&xs, p, t)
+    }
+    /// A step limit's value (spec/run-config.md §3.4): the first frozen
+    /// observed at the model state read through `x`, of length `n`, at its
+    /// only element or else at its element `g` (a grouped subcycle's group),
+    /// with its number of elements. An evaluator that reads only what it
+    /// needs (at a group's cells) does not form the whole state.
+    fn limit_value(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(usize, Option<f64>), String> {
+        let v = self.values_by(x, n, p, t)?;
+        let vals = v.first().map(Vec::as_slice).unwrap_or_default();
+        let at = match vals {
+            [one] => Some(*one),
+            _ => vals.get(g).copied(),
+        };
+        Ok((vals.len(), at))
+    }
     /// Which elements of a convergence observed belong to the active subcycle group.
     fn convergence_elements(&self, _observed: usize) -> Option<Vec<bool>> {
         None
@@ -3021,6 +3055,27 @@ impl FrozenEval for RestrictedFrozen {
 
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         self.inner.values(x, p, t)
+    }
+
+    fn limit_value(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(usize, Option<f64>), String> {
+        self.inner.limit_value(x, n, p, t, g)
+    }
+
+    fn values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.inner.values_by(x, n, p, t)
     }
 
     fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {

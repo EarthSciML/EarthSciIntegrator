@@ -229,6 +229,49 @@ fn faq_limit_per_group() {
 }
 
 #[test]
+fn grouped_maps_keep_only_their_targets() {
+    for (case, offset) in [
+        ("cell", json!(0.0)),
+        ("whole", json!({"op": "index", "args": ["v", 1]})),
+    ] {
+        let (mut rc, mut model) = fixture_inputs("limits");
+        let box_model = &mut model["models"]["Box"];
+        box_model["variables"]["v"]["default"] = json!([1.0, 3.0]);
+        box_model["variables"]["mapped"] = json!({"type": "unknown", "shape": ["cell"]});
+        box_model["equations"].as_array_mut().unwrap().push(json!({
+            "lhs": "mapped",
+            "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": {"from": "cell"}},
+                    "expr": {"op": "+", "args": [{"op": "index", "args": ["k", "i"]}, offset]}}
+        }));
+        rc["operators"]["update_x"] = json!({"map": {"Box.x": "Box.mapped"}});
+        let sub = &mut rc["schedule"]["sequence"][0];
+        sub["limits"] = json!([{"max": 0.25}]);
+        sub["subcycle"]["sequence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"map": "update_x"}));
+        let path = write_inputs(&format!("map_{case}"), rc, model);
+        let dir = path.parent().unwrap();
+        let (serial, spec) = run(&path, &dir.join("plan"));
+        let (threaded, _) = run_threads(&path, &dir.join("threaded"), 2);
+        assert_threaded(&spec, case);
+        assert_bitwise(&serial, &threaded, case);
+        let x = last(&serial, &spec, "Box.x");
+        let z = last(&serial, &spec, "Box.z");
+        let offset = f64::from(case == "whole");
+        assert_eq!(x, [z[0] + offset, 40.0 * z[1] + offset]);
+        assert_eq!(spec.schedule.maps.len(), 2);
+        let x_first = spec.problem.extents["Box.x"].0;
+        for (g, map) in spec.schedule.maps.iter().enumerate() {
+            assert_eq!(map.writes, [x_first + g]);
+            let out = map.out.lock().unwrap();
+            assert_eq!(out.as_slice(), [x[g]]);
+            assert!(out.capacity() < spec.problem.n);
+        }
+    }
+}
+
+#[test]
 fn tolerance_per_group() {
     let (counts, x) = check_against_cells("tolerance", "tolerance");
     // Step doubling: two substeps per accepted pair; the stiff cell takes
@@ -374,7 +417,8 @@ fn cell_block_leaf_per_group() {
         std::fs::create_dir_all(&src).unwrap();
         let mut rc = base.clone();
         rc["model"] = fx.join("model.esm").to_str().unwrap().into();
-        let leaf = rc["schedule"].clone();
+        let mut leaf = rc["schedule"].clone();
+        leaf["control"] = json!({"abstol": {"Cond.r": 1e-5}});
         rc["schedule"] = serde_json::json!({
             "subcycle": leaf, "limits": [{"max": 0.25}], "resolution": "none"
         });
@@ -384,6 +428,20 @@ fn cell_block_leaf_per_group() {
         let path = src.join("run.json");
         std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
         let (r, spec) = run(&path, &dir.join("plan"));
+        for leaf in &spec.schedule.leaves {
+            let want: Vec<_> = leaf
+                .dofs
+                .iter()
+                .map(|&j| {
+                    if spec.problem.variables[j] == "Cond.r" {
+                        1e-5
+                    } else {
+                        1e-6
+                    }
+                })
+                .collect();
+            assert_eq!(leaf.tol.abstol, want);
+        }
         let u = r.outputs.last().unwrap().1.clone();
         let subs: Vec<_> = r
             .tape
@@ -525,6 +583,26 @@ fn assert_threaded(spec: &RunSpec<f64>, case: &str) {
     }
 }
 
+/// D233: no group's leaf keeps a buffer of the model state's size between
+/// invocations: the groups share one copy of the state per thread, each
+/// group keeping only its own values.
+fn assert_group_local(spec: &RunSpec<f64>, what: &str) {
+    for groups in grouped_subcycles(&spec.schedule.root) {
+        for (g, gr) in groups.iter().enumerate() {
+            for &k in &gr.leaves {
+                let leaf = &spec.schedule.leaves[k];
+                assert!(leaf.is_partial(), "{what}: group {g}");
+                assert_eq!(
+                    leaf.model_sized_buffers(),
+                    0,
+                    "{what}: group {g}'s leaf {} keeps a model-sized buffer",
+                    leaf.id
+                );
+            }
+        }
+    }
+}
+
 /// D208: the groups on several threads give the run on one, bit for bit:
 /// every output state and every tape record, its invocation path included.
 #[test]
@@ -536,9 +614,10 @@ fn groups_on_threads_match_one_thread() {
         let (one, spec) = run_threads(&rc, &scratch(&["threads", case, "1"]), 1);
         if case != "tolerance_whole" {
             assert_threaded(&spec, case);
+            assert_group_local(&spec, case);
         }
         for threads in [2, 3] {
-            let (many, _) = run_threads(
+            let (many, many_spec) = run_threads(
                 &rc,
                 &scratch(&["threads", case, &threads.to_string()]),
                 threads,
@@ -556,6 +635,9 @@ fn groups_on_threads_match_one_thread() {
                 assert!(a.bitwise_eq(b), "{case}, {threads} threads:\n{a:?}\n{b:?}");
             }
             assert_eq!(one.rhs_calls, many.rhs_calls, "{case}");
+            if case != "tolerance_whole" {
+                assert_group_local(&many_spec, case);
+            }
         }
     }
 }
@@ -967,7 +1049,7 @@ fn lockstep_lanes_match_groups_alone() {
                 // default minimum, under which batches of fewer than 8
                 // groups run their groups alone.
                 for min in [Some(2), None] {
-                    let (run, _) = try_run_lockstep(
+                    let (run, run_spec) = try_run_lockstep(
                         &path,
                         &scratch(&["lockstep", case, &format!("{lanes}x{threads}x{min:?}")]),
                         threads,
@@ -976,11 +1058,9 @@ fn lockstep_lanes_match_groups_alone() {
                         min,
                     );
                     let run = run.unwrap_or_else(|e| panic!("{case}, {lanes} lanes: {e}"));
-                    assert_bitwise(
-                        &alone,
-                        &run,
-                        &format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}"),
-                    );
+                    let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
+                    assert_bitwise(&alone, &run, &what);
+                    assert_group_local(&run_spec, &what);
                 }
             }
         }

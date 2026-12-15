@@ -325,12 +325,13 @@ end
     evaluate(f, d, u, p, t)
 
 Evaluate document `d` at the canonical state `u`, the held inputs and any
-switching shifts. Other state slots are zero. Use the model parameters `p`
-and the forcing set `fs` (the program's default set when `nothing`), then
-call `f(du)` on the program's output in its own slot order and return what
-`f` returns.
+switching shifts. With Float64 states and parameters, `model_to_layout`
+can map the model state `u` to the document's canonical layout. Other
+state slots are zero. Use the model parameters `p` and the forcing set
+`fs` (the program's default set when `nothing`), then call `f(du)` on
+the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         (isempty(shifts) && d.held === nothing) || throw(
@@ -356,13 +357,14 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         U, P = w.U, w.P
         if gc === nothing
             fill!(U, 0.0)
-            @inbounds for i in eachindex(d.perm)
-                U[d.perm[i]] = u[i]
+            layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
+            @inbounds for (i, j) in enumerate(layout)
+                U[d.perm[j]] = u[i]
             end
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm)
+            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm, model_to_layout)
                 U[s] = i == 0 ? 0.0 : u[i]
             end
         end
@@ -1064,14 +1066,14 @@ missing_parameter_column(o::LeafOperator, wrt_p) = missing_parameter_column(o.op
 """
 `op` bound to a leaf invocation that starts from the model state `u`
 ([`with_background`](@ref)), which it holds as its background (not a copy:
-the leaf's `with_background` copies `u` once for all of its operators). The
-buffer pool is kept.
+the leaf's `with_background` copies `u` once for all of its operators, or,
+in a group of a grouped subcycle, binds `u` itself). The buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
     return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
 end
 
-"""`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
+"""`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere. `f` reads `full` and does not keep it."""
 function with_full_state(f, o::LeafOperator, x)
     if !(eltype(x) <: Float64 && eltype(o.background) <: Float64)
         # Dual numbers (forward sensitivities). A method that works on primal
@@ -1082,8 +1084,22 @@ function with_full_state(f, o::LeafOperator, x)
         full = similar(bg, promote_type(eltype(bg), eltype(x)))
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))
     end
-    group = get(task_local_storage(), :esi_group_cells, nothing)
-    pool, lk = group === nothing ? (o.pool, o.lock) : (group.programs.state_buffers, group.programs.lock)
+    if get(task_local_storage(), :esi_group_cells, nothing) !== nothing
+        # A grouped subcycle runs its groups one after another (D196), so a
+        # group's call writes the leaf's `x` into the background for the
+        # length of the call and puts back what was there, rather than
+        # copying the whole model state for each call: the call sees the
+        # same values, and only the leaf's DOFs are touched.
+        bg, dofs = o.background, o.leaf.dofs
+        saved = bg[dofs]
+        try
+            place!(bg, dofs, x)
+            return f(bg)
+        finally
+            place!(bg, dofs, saved)
+        end
+    end
+    pool, lk = o.pool, o.lock
     borrowed = lock(() -> isempty(pool) ? nothing : pop!(pool), lk)
     full = borrowed === nothing ? similar(o.background) : borrowed
     try
