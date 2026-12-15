@@ -753,24 +753,26 @@ The sum `f = Σ_k f_k` of a leaf's operators, in declared order.
 provides it. A sum that does not form one writes NaN to its output instead
 (see the parameter calls below).
 """
-struct OperatorSum{O <: Tuple}
-    ops::O
+struct OperatorSum
+    # Untyped elements: as a tuple, the sum's type named every operator's,
+    # and each combination of operators compiled every method's step again.
+    # A call dispatches at run time once per operator and evaluation.
+    ops::Vector{Any}
     forms_p::NamedTuple{(:vjp_p, :hess_p, :ft_vjp_p), NTuple{3, Bool}}
-    function OperatorSum(ops::Tuple)
+    function OperatorSum(ops::Union{Tuple, AbstractVector})
         forms_p = (
             vjp_p = all(op -> provides(op, :vjp_p), ops),
             hess_p = all(op -> provides(op, :hess_p), ops),
             ft_vjp_p = all(op -> !depends_on_t(op) || provides(op, :ft_vjp_p), ops),
         )
-        return new{typeof(ops)}(ops, forms_p)
+        return new(collect(Any, ops), forms_p)
     end
     # The same operators bound afresh (`with_background`) form the same cotangents.
-    OperatorSum(ops::Tuple, forms_p::NamedTuple) = new{typeof(ops)}(ops, forms_p)
+    OperatorSum(ops::Union{Tuple, AbstractVector}, forms_p::NamedTuple) = new(collect(Any, ops), forms_p)
 end
 
 forcing_boundary(s::OperatorSum, t) = any(op -> forcing_boundary(op, t), s.ops)
 forcing_epochs(s::OperatorSum) = sort!(unique!(reduce(vcat, (forcing_epochs(op) for op in s.ops); init = Float64[])))
-OperatorSum(ops::AbstractVector) = OperatorSum(Tuple(ops))
 
 structure(s::OperatorSum) = leaf_structure(map(structure, s.ops))
 writes(s::OperatorSum, N) = sort!(unique!(reduce(vcat, (writes(op, N) for op in s.ops); init = Int[])))

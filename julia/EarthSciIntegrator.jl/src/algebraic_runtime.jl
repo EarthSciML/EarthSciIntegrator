@@ -1830,10 +1830,10 @@ row's slot in the residual document's output, and `fat` per frozen observed,
 per element, its slot in the frozen residual document's output and its cell
 (0 on a cell no unknown is on).
 """
-struct RelaxCells{O, C1, C2}
+struct RelaxCells{O}
     op::O
-    rcp::C1
-    fcp::C2
+    rcp::Any                        # cell programs, untyped as PlanDocument's `prog`
+    fcp::Any
     F::FrozenDocs
     cells::Matrix{Int32}
     cell_of::Vector{Int}
