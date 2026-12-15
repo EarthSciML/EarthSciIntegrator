@@ -39,7 +39,6 @@ struct Current {
     hc0: f64,
     is_stop: bool,
     tnew: f64,
-    interior: bool,
 }
 
 /// One leaf invocation over `[t0, t1]` on a lane (see the module docs).
@@ -232,13 +231,13 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             has_ft: false,
             outcome: None,
         };
-        lane.start()?;
+        lane.start();
         Ok(lane)
     }
 
     /// [`LeafSpec::invoke_with`] before its loop: the KPP restart and the
     /// first proposal.
-    fn start(&mut self) -> Result<(), Error> {
+    fn start(&mut self) {
         let leaf = self.leaf;
         let (t0, t1) = (self.t0, self.t1);
         let dtmin = leaf.dtmin;
@@ -275,22 +274,21 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         }
         self.hctrl = self.persist.proposal.unwrap_or(f64::NAN);
         self.prev_accepted = self.persist.ctrl.as_ref().is_some_and(|c| c.accepted_any);
-        Ok(())
     }
 
     /// The loop's head up to the next attempt: the end, the limits and
     /// return codes, and a skipped tiny stop step.
-    pub(crate) fn next(&mut self) -> Result<LaneNext, Error> {
+    pub(crate) fn next(&mut self) -> LaneNext {
         let leaf = self.leaf;
         let (dtmin, t1) = (leaf.dtmin, self.t1);
         let dtmax = leaf.dtmax.unwrap_or(t1 - self.t0);
         loop {
             if self.t >= t1 {
-                return Ok(LaneNext::Done);
+                return LaneNext::Done;
             }
             let t = self.t;
             // No interior stops: the next stop is the end.
-            let (ts, interior) = (t1, false);
+            let ts = t1;
             let hc0 = fix_dt(self.hctrl, t, dtmin, dtmax);
             let hc = hc0;
             let (h, is_stop) = stop_rule(t, hc, ts);
@@ -307,7 +305,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 ts,
             ) {
                 self.out.retcode = rc;
-                return Ok(LaneNext::Done);
+                return LaneNext::Done;
             }
             let tnew = if is_stop { ts } else { t + h };
             if is_stop && h < eps_f64(t) {
@@ -316,9 +314,9 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                     h,
                     tk1: None,
                     clip: None,
-                    stop: interior.then_some(tnew),
+                    stop: None,
                 };
-                self.accept(step)?;
+                self.accept(step);
                 self.t = tnew;
                 continue;
             }
@@ -329,21 +327,20 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 hc0,
                 is_stop,
                 tnew,
-                interior,
             });
             self.outcome = None;
             self.has_ft = false;
             leaf.begin_attempt();
-            return Ok(LaneNext::Attempt);
+            return LaneNext::Attempt;
         }
     }
 
-    fn accept(&mut self, step: Accepted) -> Result<(), Error> {
+    fn accept(&mut self, step: Accepted) {
         let leaf = self.leaf;
         let mut lw = self.lw.take().expect("a lane's workspace");
         let call = self.args.call(&self.p);
         let LeafWork { m: w, fsal, .. } = &mut lw;
-        let r = leaf.accept(
+        leaf.accept(
             &call,
             &mut self.out,
             (w, fsal),
@@ -352,9 +349,9 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             &mut self.x,
             step,
             &mut None,
-        );
+        )
+        .expect("lock-step leaves do not sample");
         self.lw = Some(lw);
-        r
     }
 
     fn cur(&self) -> Current {
@@ -479,7 +476,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
 
     /// After the attempt: the domain, the controller's decision and, when
     /// accepted, the step's bookkeeping (the scalar loop after `take`).
-    pub(crate) fn decide(&mut self) -> Result<(), Error> {
+    pub(crate) fn decide(&mut self) {
         let leaf = self.leaf;
         let c = self.cur.take().expect("an attempt in flight");
         let (e, singular) = match self.outcome.take().expect("the attempt ran") {
@@ -502,7 +499,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 self.out.rejected += 1;
                 self.hctrl = hn;
                 self.prev_accepted = false;
-                return Ok(());
+                return;
             }
             Decided::Accept(ev, e) => {
                 let dtmax = leaf.dtmax.unwrap_or(self.t1 - self.t0);
@@ -529,13 +526,12 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             h: c.h,
             tk1: Some(c.t),
             clip,
-            stop: (c.is_stop && c.interior).then_some(c.tnew),
+            stop: None,
         };
-        self.accept(step)?;
+        self.accept(step);
         self.held.borrow_mut().commit();
         self.prev_accepted = true;
         self.t = c.tnew;
-        Ok(())
     }
 
     /// Ends the invocation: the persistent state, the counts, and the

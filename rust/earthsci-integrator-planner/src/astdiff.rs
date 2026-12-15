@@ -226,11 +226,11 @@ fn recurrence_linearity<'a>(
     result
 }
 
-fn row_idx(ridx: &[RIdx]) -> Vec<RowIdx> {
-    ridx.iter()
+fn row_idx(ridx: impl IntoIterator<Item = RIdx>) -> Vec<RowIdx> {
+    ridx.into_iter()
         .map(|r| match r {
-            RIdx::Name(n) => RowIdx::Name(n.clone()),
-            RIdx::Fixed(i) => RowIdx::Fixed(*i),
+            RIdx::Name(n) => RowIdx::Name(n),
+            RIdx::Fixed(i) => RowIdx::Fixed(i),
         })
         .collect()
 }
@@ -250,7 +250,7 @@ fn entry(
         row: u.to_string(),
         col: v.to_string(),
         rows: rows.to_vec(),
-        row_idx: row_idx(ridx),
+        row_idx: row_idx(ridx.iter().cloned()),
         col_idx: cidx.to_vec(),
         contracted: contracted.to_vec(),
         argument: false,
@@ -267,6 +267,20 @@ pub fn band_entry(en: &JacEntry) -> BandEntry {
 pub fn structure_entry(en: &StructureEntry) -> BandEntry {
     let b = &en.band;
     entry(&en.u, &en.v, &b.rows, &b.ridx, &b.cidx, &b.contracted)
+}
+
+/// Move a probe entry's buffers into the locality representation.
+fn into_structure_entry(en: StructureEntry) -> BandEntry {
+    let b = en.band;
+    BandEntry {
+        row: en.u,
+        col: en.v,
+        rows: b.rows,
+        row_idx: row_idx(b.ridx),
+        col_idx: b.cidx,
+        contracted: b.contracted,
+        argument: false,
+    }
 }
 
 /// `read` of the view of the document `doc`, loaded and flattened. A
@@ -307,12 +321,14 @@ pub enum Mode {
 }
 
 /// The entries of the document `doc` in `mode`, as the locality rules
-/// read them; a full band list's coefficients are dropped here.
+/// read them; a full band list's coefficients are dropped here. Keep
+/// EarthSciASTDiff's column expressions since locality and group checks
+/// inspect their form, and integer rewrites can change evaluated indices.
 fn document_entries(doc: Value, mode: Mode) -> Result<Vec<BandEntry>, String> {
     match mode {
         Mode::Structure => Ok(document_structure(doc)?
-            .iter()
-            .map(structure_entry)
+            .into_iter()
+            .map(into_structure_entry)
             .collect()),
         Mode::Full => Ok(document_bands(doc)?.iter().map(band_entry).collect()),
     }

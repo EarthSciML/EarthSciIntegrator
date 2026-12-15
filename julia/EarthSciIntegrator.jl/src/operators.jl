@@ -153,8 +153,12 @@ decoupled DOFs.
   and `w_i` elements in each (its other axes), `m = Σ nv_i w_i`. Inside a
   column the DOFs are level-major: level `k` holds, in the variables' order,
   every variable with more than `k` levels, each its `w_i` elements in turn,
-  so a variable on a face set adds its elements at the top. `kl` and `ku`
-  are the half-bandwidths of each column's band in local indices.
+  so a variable on a face set adds its elements at the top. A column
+  without a border uses variable-major order (each variable's levels in
+  turn) when it gives a smaller `2kl + ku + 1` (ties keep level-major).
+  Columns with a border keep level-major order to preserve the order of
+  the sums in the bordered solve. `kl` and `ku` are the half-bandwidths
+  of each column's band in local indices.
 - Border: the border variables' elements at the column's horizontal
   position, `nbd = Σ w_i` in the variables' order. The column's matrix is
   `[[A, B], [C, D]]`, `B`, `C` and `D` dense.
@@ -220,14 +224,39 @@ function column_layout(n, ncols, vars, entries)
     m = sum((nv * column_width(v) for (v, nv) in column); init = 0)
     nbd = sum((column_width(v) for v in border); init = 0)
     nmax = maximum((nv for (_, nv) in column); init = 0)
+    s = _column_tables(n, ncols, m, nbd, nmax, column, border, false)
+    s isa String && return s
+    entries = entries isa AbstractVector{Tuple{Int, Int}} ? entries : collect(Tuple{Int, Int}, entries)
+    w = _column_widths(s, entries)
+    w isa String && return w
+    best = ColumnStructure(ncols, m, nbd, w[1], w[2], s.dof, s.slot, s.decoupled, w[3])
+    # Keep the order of the sums in a bordered solve. A diagonal band
+    # is already as narrow as possible.
+    if nbd == 0 && length(column) > 1 && (w[1] != 0 || w[2] != 0)
+        v = _column_tables(n, ncols, m, nbd, nmax, column, border, true)
+        vw = _column_widths(v, entries)
+        if 2 * vw[1] + vw[2] < 2 * w[1] + w[2]
+            best = ColumnStructure(ncols, m, nbd, vw[1], vw[2], v.dof, v.slot, v.decoupled, vw[3])
+        end
+    end
+    return best
+end
+
+"""
+The tables of a column layout in the level-major order (`var_major` false)
+or the variable-major one, with no bandwidths or couplings yet; a string
+when the variables overlap or leave the leaf's state.
+"""
+function _column_tables(n, ncols, m, nbd, nmax, column, border, var_major)
     nb = ncols * m
     ncol = ncols * (m + nbd)
     dof = zeros(Int, ncol)
     slot = fill(-1, n)
     for col in 0:(ncols - 1)
         l = 0
-        for k in 0:(nmax - 1), (v, nv) in column
-            k < nv || continue
+        levels = var_major ? ((k, v, nv) for (v, nv) in column for k in 0:(nv - 1)) :
+            ((k, v, nv) for k in 0:(nmax - 1) for (v, nv) in column if k < nv)
+        for (k, v, _) in levels
             for e in 0:(column_width(v) - 1)
                 d = column_var_dof(v, col, k, e)
                 (d < n && slot[d + 1] < 0) || return "the column variables overlap or leave the leaf's state at DOF $d"
@@ -252,7 +281,11 @@ function column_layout(n, ncols, vars, entries)
             push!(decoupled, d)
         end
     end
-    s = ColumnStructure(ncols, m, nbd, 0, 0, dof, slot, decoupled, Tuple{Int, Int}[])
+    return ColumnStructure(ncols, m, nbd, 0, 0, dof, slot, decoupled, Tuple{Int, Int}[])
+end
+
+"""`(kl, ku, couplings)` of `entries` in the order of `s`, or why `s` cannot hold them."""
+function _column_widths(s::ColumnStructure, entries)
     kl = ku = 0
     couplings = Tuple{Int, Int}[]
     for (r, c) in entries
@@ -268,7 +301,7 @@ function column_layout(n, ncols, vars, entries)
             end
         end
     end
-    return ColumnStructure(ncols, m, nbd, kl, ku, dof, slot, decoupled, unique!(sort!(couplings)))
+    return (kl, ku, unique!(sort!(couplings)))
 end
 
 """

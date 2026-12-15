@@ -129,7 +129,7 @@ pub(super) fn batch<'m, T: Scalar>(
     // Each lane's values at its group's written DOFs, which are its
     // leaf's (lockstep_leaves), and its leaf's persistent state.
     let mut owns: Vec<Vec<T>> = Vec::with_capacity(nl);
-    let mut pps: Vec<LeafPersist> = Vec::with_capacity(nl);
+    let mut pps = Vec::with_capacity(nl);
     let mut lanes: Vec<Lane> = Vec::with_capacity(nl);
     let mut skipped = vec![false; nl];
     for (l, &g) in batch.iter().enumerate() {
@@ -137,8 +137,16 @@ pub(super) fn batch<'m, T: Scalar>(
         // earlier group. Skip only the groups after the first failure.
         skipped[l] = first_failed.load(Ordering::Relaxed) < g;
         let writes = groups[g].writes.as_deref().expect("checked by the caller");
-        owns.push(writes.iter().map(|&j| u0[j]).collect());
-        pps.push(persist0[leaves[g].1].clone());
+        owns.push(if skipped[l] {
+            Vec::new()
+        } else {
+            writes.iter().map(|&j| u0[j]).collect()
+        });
+        pps.push(if skipped[l] {
+            LeafPersist::new(None)
+        } else {
+            persist0[leaves[g].1].clone()
+        });
         lanes.push(Lane {
             g,
             a: t0,
@@ -149,11 +157,11 @@ pub(super) fn batch<'m, T: Scalar>(
             attempts: 0,
         });
     }
-    // A lane's run touches no persistent state but its leaf's, which it
-    // keeps itself.
-    let mut execs: Vec<Exec<'_, '_, T>> = batch
-        .iter()
-        .map(|&g| seed.exec(&mut [], Some((first_failed, g))))
+    // Each lane's executor holds only its leaf's persistent state.
+    let mut execs: Vec<Exec<'_, '_, T>> = pps
+        .iter_mut()
+        .zip(batch)
+        .map(|(pp, &g)| seed.exec(std::slice::from_mut(pp), Some((first_failed, g))))
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
     let scope =
@@ -193,7 +201,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     &sched.leaves[*idx],
                     &owns[l],
                     model,
-                    pps[l].clone(),
+                    ex.persist[0].clone(),
                     ex.p.to_vec(),
                     lane.a,
                     b,
@@ -222,14 +230,14 @@ pub(super) fn batch<'m, T: Scalar>(
                 continue;
             };
             match run.next() {
-                Ok(LaneNext::Attempt) => attempting.push(l),
-                Ok(LaneNext::Done) => {
+                LaneNext::Attempt => attempting.push(l),
+                LaneNext::Done => {
                     let run = runs[l].take().expect("running");
                     let lane = &mut lanes[l];
                     let ex = &mut execs[l];
                     let idx = leaves[lane.g].1;
                     let (out, persist) = run.end(&mut owns[l]);
-                    pps[l] = persist;
+                    ex.persist[0] = persist;
                     let path = std::mem::take(&mut lane.path);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
@@ -238,10 +246,6 @@ pub(super) fn batch<'m, T: Scalar>(
                         }
                         Err(e) => fail(lane, e),
                     }
-                }
-                Err(e) => {
-                    runs[l] = None;
-                    fail(&mut lanes[l], e);
                 }
             }
         }
@@ -261,40 +265,20 @@ pub(super) fn batch<'m, T: Scalar>(
         );
         for &l in &attempting {
             lanes[l].attempts += 1;
-            let run = runs[l].as_mut().expect("attempting");
-            if let Err(e) = run.decide() {
-                runs[l] = None;
-                fail(&mut lanes[l], e);
-            }
+            runs[l].as_mut().expect("attempting").decide();
         }
     }
-    let ends: Vec<_> = execs
-        .into_iter()
-        .map(|ex| (ex.tape_out, ex.occ, ex.rhs_calls, ex.integral))
-        .collect();
     lanes
         .into_iter()
-        .zip(ends)
-        .zip(owns.into_iter().zip(pps))
+        .zip(execs)
+        .zip(owns)
         .zip(skipped)
         .filter(|(_, skipped)| !skipped)
-        .map(
-            |(((lane, (tape, occ, rhs_calls, integral)), (u, persist)), _)| {
-                (
-                    lane.g,
-                    GroupDone {
-                        n: lane.res.expect("every lane ended"),
-                        u,
-                        persist: vec![persist],
-                        tape,
-                        occ,
-                        rhs_calls,
-                        integral,
-                    },
-                    lane.attempts + 1,
-                )
-            },
-        )
+        .map(|(((lane, ex), values), _)| {
+            let persist = std::mem::replace(&mut ex.persist[0], LeafPersist::new(None));
+            let done = ex.group_done(lane.res.expect("every lane ended"), values, vec![persist]);
+            (lane.g, done, lane.attempts + 1)
+        })
         .collect()
 }
 

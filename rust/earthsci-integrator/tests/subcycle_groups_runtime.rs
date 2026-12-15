@@ -5,13 +5,14 @@
 //! the one a model of that cell alone gives under the same run config.
 
 use earthsci_integrator::leaf::stop_rule;
-use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::planned::{load_plan, CellScope};
 use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures")
@@ -159,6 +160,32 @@ fn check_against_cells(test: &str, case: &str) -> (Vec<usize>, Vec<f64>) {
         );
     }
     (counts, x)
+}
+
+#[test]
+fn scoped_rhs_adds_repeated_cells_once() {
+    let (run, spec) = run_case("scoped_rhs_duplicates", "limits");
+    let op = spec
+        .problem
+        .operators
+        .iter()
+        .find(|op| op.name() == "decay")
+        .unwrap();
+    let (t, u) = run.outputs.last().unwrap();
+    let mut full = vec![0.0; u.len()];
+    op.rhs(&mut full, u, &spec.problem.p, *t);
+    let writes = op.writes();
+    let [first, second] = writes[..] else {
+        panic!("expected one written DOF per cell, got {writes:?}");
+    };
+    assert_ne!(full[first], 0.0);
+    assert_ne!(full[second], 0.0);
+
+    let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2, 2]));
+    let mut scoped = vec![0.0; u.len()];
+    op.rhs(&mut scoped, u, &spec.problem.p, *t);
+    full[first] = 0.0;
+    assert_eq!(scoped, full);
 }
 
 /// spec/methods.md §18.2 by hand: cell g's substeps are 0.1/k_g with
@@ -603,6 +630,15 @@ fn assert_bitwise(a: &ForwardRun<f64>, b: &ForwardRun<f64>, what: &str) {
         assert!(x.bitwise_eq(y), "{what}:\n{x:?}\n{y:?}");
     }
     assert_eq!(a.rhs_calls, b.rhs_calls, "{what}");
+    assert_eq!(a.checkpoint_count(), b.checkpoint_count(), "{what}");
+    for k in 0..a.checkpoint_count() {
+        let a_leaves = rmp_serde::to_vec(&a.checkpoint(k).unwrap().leaves).unwrap();
+        let b_leaves = rmp_serde::to_vec(&b.checkpoint(k).unwrap().leaves).unwrap();
+        assert_eq!(
+            a_leaves, b_leaves,
+            "{what}: checkpoint {k} persistent leaves"
+        );
+    }
 }
 
 /// D231: a grouped subcycle's groups run as lanes of a batch, their
@@ -679,6 +715,63 @@ fn a_failing_group_in_a_batch_fails_as_alone() {
             );
         }
     }
+}
+
+#[test]
+fn a_failing_leaf_has_the_same_invocation_path_in_pooled_groups() {
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "group_domain_failure"},
+        "index_sets": {"cell": {"kind": "interval", "size": 2}},
+        "models": {"Box": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"], "default": [2.0, 0.5]}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": {"op": "faq", "args": [], "output_idx": ["i"],
+                         "ranges": {"i": {"from": "cell"}}, "expr": -1.0}}
+            ]
+        }},
+        "solver": {"stiffness": "low", "time_span": {"start": 0, "end": 1}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "operators": {"decay": {"select": {"components": "Box"}}},
+        "step": {"dt": 1},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": {"sequence": [{
+                "id": "fixed",
+                "leaf": "decay",
+                "alg": "ForwardEuler",
+                "dt": "step",
+                "domain": {"nonnegative": "all"}
+            }]},
+            "group": ["cell"],
+            "limits": [{"max": 1}],
+            "resolution": "none"
+        }]}
+    });
+    let path = write_inputs("lane_leaf_error_path", rc, model);
+    let run = |name, lanes| {
+        try_run_lanes(
+            &path,
+            &scratch(&["lane_leaf_error_path", name]),
+            1,
+            Some(lanes),
+        )
+        .0
+        .expect_err("the second group's updated state violates the domain")
+    };
+    let standalone = run("alone", 1);
+    assert!(
+        standalone
+            .to_string()
+            .contains("DomainViolation at 0/fixed#1"),
+        "{standalone}"
+    );
+    assert_eq!(standalone, run("pooled", 2));
 }
 
 /// D231, spec/partitioning.md §3.1 rule 5, §3.3: groups at different times
@@ -966,6 +1059,39 @@ fn a_failing_lane_of_a_lockstep_batch_fails_as_alone() {
             );
         }
     }
+}
+
+#[test]
+fn a_threaded_leaf_failure_renumbers_the_entire_invocation_path() {
+    let r = lockstep_rates(12);
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "maxiters": 9, "dt_scope": "global"});
+    let test = "threaded_failure_prefix";
+    let path = lockstep_inputs(test, &r, "KPP_Rodas3", control, json!({"max": 4}));
+    let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut model: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name("model.esm")).unwrap()).unwrap();
+    model["models"]["Tracer"] = json!({
+        "variables": {"q": {"type": "unknown", "shape": ["cell"], "default": 1.0}},
+        "equations": [{"lhs": {"op": "D", "args": ["q"], "wrt": "t"},
+            "rhs": {"op": "-", "args": ["q"]}}]
+    });
+    rc["operators"]["tracer"] = json!({"select": {"components": "Tracer"}});
+    let child = &mut rc["schedule"]["sequence"][0]["subcycle"];
+    let mut chem = child.take();
+    chem["id"] = json!("chem_fast");
+    *child = json!({"sequence": [
+        {"id": "chem", "leaf": "tracer", "alg": "RK4", "dt": "step"},
+        chem
+    ]});
+    let path = write_inputs(test, rc, model);
+    let failure = |threads, label| {
+        let (result, _) = try_run_batches(&path, &scratch(&[test, label]), threads, Some(1), false);
+        result.expect_err("a stiff group fails")
+    };
+    let alone = failure(1, "alone");
+    assert!(alone.to_string().contains("/chem_fast#"), "{alone}");
+    assert_eq!(failure(3, "threads"), alone);
 }
 
 /// D232, spec/partitioning.md §3.1 rule 5, §3.3: when a batched call of a
