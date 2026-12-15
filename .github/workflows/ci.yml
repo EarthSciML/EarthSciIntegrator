@@ -86,7 +86,7 @@ jobs:
             ~/.julia/compiled
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
-          restore-keys: ${{ steps.julia-cache-key.outputs.prefix }}-
+          restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'
@@ -102,7 +102,9 @@ jobs:
         # live in julia/EarthSciIntegrator.jl/test/Project.toml. Four threads,
         # so the M3 invariance variants with 2 to 4 executor threads run them
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
-        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
+        # Use a lighter optimization level for the tests' generated code.
+        # Julia can reuse dependency package images compiled at higher levels.
+        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
