@@ -139,6 +139,7 @@ end
 # does not call them. A sum whose operators do not all provide a parameter
 # call writes NaN for it rather than a partial sum.
 struct SumOpT <: AbstractOperator end      # x' = t x: provides every call
+EarthSciIntegrator.structure(::SumOpT) = BlockDiagonalStructure(1, 1)
 EarthSciIntegrator.depends_on_t(::SumOpT) = true
 EarthSciIntegrator.rhs!(::SumOpT, out, u, p, t) = (out[1] += t * u[1]; out)
 EarthSciIntegrator.ft!(::SumOpT, out, u, p, t) = (out[1] += u[1]; out)
@@ -148,9 +149,24 @@ EarthSciIntegrator.vjp_p!(::SumOpT, out, u, p, t, w) = out
 EarthSciIntegrator.hess_u!(::SumOpT, out, u, p, t, μ) = out
 EarthSciIntegrator.hess_p!(::SumOpT, out, u, p, t, μ) = out
 struct SumOpLinear <: AbstractOperator end  # x' = -x: autonomous, linear, no p calls
+EarthSciIntegrator.structure(::SumOpLinear) = BlockDiagonalStructure(1, 1)
 EarthSciIntegrator.linear_in_u(::SumOpLinear) = true
 EarthSciIntegrator.depends_on_t(::SumOpLinear) = false
 EarthSciIntegrator.rhs!(::SumOpLinear, out, u, p, t) = (out[1] -= u[1]; out)
+
+@testset "OperatorSum selects a shared structure without allocating" begin
+    s = OperatorSum((SumOpT(), SumOpLinear()))
+    @test structure(s) == BlockDiagonalStructure(1, 1)
+    @test (@allocated structure(s)) == 0
+end
+
+@testset "OperatorSum copies offset-indexed operators in order" begin
+    ops = view([SumOpT(), SumOpLinear(), SumOpT()], Base.IdentityUnitRange(2:3))
+    s = OperatorSum(ops)
+    rebound = OperatorSum(ops, s.forms_p)
+    ops[2] = SumOpT()
+    @test s.ops == rebound.ops == [SumOpLinear(), SumOpT()]
+end
 
 @testset "OperatorSum skips calls an operator need not provide" begin
     s = OperatorSum([SumOpT(), SumOpLinear()])
