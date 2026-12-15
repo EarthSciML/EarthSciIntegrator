@@ -101,12 +101,14 @@ end
 # is the same as advancing it in the leaf, so case `frozen` reproduces case
 # `together`. The Rust counterpart is `planned_frozen_forward_euler_equals_together`.
 @testset "planned frozen leaf without a Jacobian document (D151)" begin
+    # The planner fixture tests regenerate these plans and check their bytes.
+    # Use those same artifacts here to exercise the runtime without replanning.
     finals = map(("frozen", "together")) do case
-        out = mktempdir()
-        EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json")), out)
-        case == "frozen" && @test !isfile(joinpath(out, "derived", "pbl.jacobian.esm"))
-        run, _ = EarthSciIntegrator.build_plan_run(out)
+        plan_dir = joinpath(PFIX, "assembly_inline", "$case.golden")
+        case == "frozen" && @test !isfile(joinpath(plan_dir, "derived", "pbl.jacobian.esm"))
+        run, _ = EarthSciIntegrator.build_plan_run(plan_dir)
         forward!(run)
+        @test run.retcode == "Success"
         run.outputs[end][2]
     end
     @test maximum(abs.(finals[1] .- finals[2]) ./ max.(abs.(finals[2]), 1.0e-300)) <= 1.0e-14

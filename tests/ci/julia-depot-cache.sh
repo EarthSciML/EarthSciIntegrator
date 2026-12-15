@@ -41,13 +41,18 @@ export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GITHUB_REF"
 
 prefix=integrator-julia-v2-Linux-X64-1.10.12-projects
-december=$(printf 'prefix=%s-2026-12\nkey=%s-2026-12-123-1\n' "$prefix" "$prefix")
-january=$(printf 'prefix=%s-2027-01\nkey=%s-2027-01-123-1\n' "$prefix" "$prefix")
+december="$prefix-2026-12"
+january="$prefix-2027-01"
 
-test "$(bash "$script" key 2026-12)" = "$december"$'\nwrite=true'
-test "$(bash "$script" key 2027-01)" = "$january"$'\nwrite=true'
+for month in 2026-12 2027-01; do
+  expected=$(printf 'key=%s-%s-123-1\nwrite=true\nrestore-keys<<EOF\n%s-%s-\nEOF\n' "$prefix" "$month" "$prefix" "$month")
+  test "$(bash "$script" key "$month")" = "$expected"
+done
 release=$(GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/release-register.yml@$GITHUB_REF" \
-  bash "$script" key 2026-12)
-manual=$(GITHUB_EVENT_NAME=workflow_dispatch bash "$script" key 2026-12)
-test "$release" = "$december"
-test "$manual" = "$december"
+  bash "$script" key 2027-01)
+manual=$(GITHUB_EVENT_NAME=workflow_dispatch bash "$script" key 2027-01)
+pr=$(GITHUB_EVENT_NAME=pull_request bash "$script" key 2027-01)
+expected=$(printf 'key=%s-123-1\nrestore-keys<<EOF\n%s-\n%s-\nEOF\n' "$january" "$january" "$december")
+test "$release" = "$expected"
+test "$manual" = "$expected"
+test "$pr" = "$expected"
