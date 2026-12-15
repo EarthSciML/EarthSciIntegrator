@@ -5729,6 +5729,8 @@ pub struct RunSpec<T: Scalar> {
     /// replays keep history automatically. Set this to `true` to record
     /// history for later replay or inspection.
     pub history: bool,
+    /// Collect summaries of algebraic solves that converged through recovery.
+    pub record_recoveries: bool,
     /// Store history with checkpoints in a temporary file in this existing
     /// directory. The file lives as long as any clone of the result. The
     /// tape is still kept in memory.
@@ -5758,6 +5760,8 @@ pub struct ForwardRun<T> {
     /// `(t, u)` at each output time.
     pub outputs: Vec<(f64, Vec<T>)>,
     pub tape: Tape,
+    /// Successful solve recoveries in execution order, when requested.
+    pub recoveries: Vec<SolveRecovery>,
     /// In-memory checkpoints. For a run without history or with disk-backed
     /// history, holds only the endpoints. Use [Self::checkpoint] for access
     /// to all stored boundaries regardless of storage.
@@ -5769,6 +5773,15 @@ pub struct ForwardRun<T> {
     /// `q(t_f)`, the integrated auxiliary state of a functional over `time`
     /// (zero otherwise).
     pub integral: f64,
+}
+
+/// A solve that converged after taking one or more recovery actions.
+#[derive(Debug, Clone)]
+pub struct SolveRecovery {
+    pub path: String,
+    pub t: f64,
+    pub iterations: usize,
+    pub recover: Vec<String>,
 }
 
 impl<T> ForwardRun<T> {
@@ -5827,6 +5840,7 @@ impl<T> ForwardRun<T> {
         Ok(Self {
             outputs,
             tape,
+            recoveries: Vec::new(),
             checkpoints,
             disk_checkpoints: None,
             accepted,
@@ -6379,6 +6393,7 @@ impl<T: Scalar> RunSpec<T> {
             wrt_u0,
             wrt_p,
             history: false,
+            record_recoveries: false,
             checkpoint_dir: None,
             backend: rc.backend,
             restart,
@@ -6834,6 +6849,7 @@ impl<T: Scalar> RunSpec<T> {
         let mut out = ForwardRun {
             outputs: vec![(t_start, u.clone())],
             tape: Tape::default(),
+            recoveries: Vec::new(),
             checkpoints: Vec::new(),
             disk_checkpoints,
             accepted: counts[0],
@@ -6958,6 +6974,27 @@ impl<T: Scalar> RunSpec<T> {
                 }
             }
             streams.sample(tb, &u)?;
+            if self.record_recoveries {
+                for record in &mo.records {
+                    if let TapeRecord::Solve {
+                        path,
+                        t,
+                        iterations,
+                        recover,
+                        ..
+                    } = record
+                    {
+                        if !recover.is_empty() {
+                            out.recoveries.push(SolveRecovery {
+                                path: path.clone(),
+                                t: *t,
+                                iterations: *iterations,
+                                recover: recover.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             if history {
                 out.tape.records.extend(mo.records);
                 out.tape.records.push(TapeRecord::Macro {

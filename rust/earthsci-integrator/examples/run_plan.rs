@@ -105,7 +105,7 @@ fn main() {
             pooled,
             min_lockstep,
             std::io::stdin().lock(),
-            std::io::stdout(),
+            (std::io::stdout(), std::io::stderr()),
         );
         return;
     }
@@ -218,13 +218,14 @@ fn serve_runs(
     pooled: bool,
     min_lockstep: Option<usize>,
     input: impl BufRead,
-    mut output: impl Write,
+    (mut output, mut diagnostics): (impl Write, impl Write),
 ) {
     let dofs = lp.state_dofs.clone();
     let timeline = lp.timeline.clone();
     let initial = lp.initial.clone().expect("a plan read from its directory");
-    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+    let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
+    spec.record_recoveries = true;
     spec.set_threads(threads);
     if let Some(n) = lanes {
         spec.set_lanes(n);
@@ -303,21 +304,13 @@ fn serve_runs(
         if let Some(path) = req["json"].as_str() {
             write_json(std::path::Path::new(path), &dofs, &out.outputs)?;
         }
-        for r in &out.tape.records {
-            if let TapeRecord::Solve {
-                path,
-                t,
-                iterations,
-                recover,
-                ..
-            } = r
-            {
-                if !recover.is_empty() {
-                    eprintln!(
-                        "solve {path} at t = {t}: converged after recover {recover:?}, {iterations} iterations in the last attempt"
-                    );
-                }
-            }
+        for r in &out.recoveries {
+            writeln!(
+                diagnostics,
+                "solve {} at t = {}: converged after recover {:?}, {} iterations in the last attempt",
+                r.path, r.t, r.recover, r.iterations
+            )
+            .expect("stderr");
         }
         eprintln!(
             "initial state {ti:.2} s, run {:.2} s",
@@ -397,7 +390,15 @@ mod tests {
             json!({"json": second}),
         );
         let mut reply = Vec::new();
-        serve_runs(lp, 1, None, false, None, input.as_bytes(), &mut reply);
+        serve_runs(
+            lp,
+            1,
+            None,
+            false,
+            None,
+            input.as_bytes(),
+            (&mut reply, std::io::sink()),
+        );
         let reply = String::from_utf8(reply).unwrap();
         for line in reply.lines() {
             let response: Value = serde_json::from_str(line).unwrap();
@@ -429,9 +430,35 @@ mod tests {
             false,
             None,
             input.to_string().as_bytes(),
-            &mut reply,
+            (&mut reply, std::io::sink()),
         );
         let response: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(response["ok"], true, "{response}");
+    }
+
+    #[test]
+    fn resident_forward_reports_recovery() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/box_scaled/recover_method.golden");
+        let lp = load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap();
+        assert!(lp.run_config.adjoint.is_none());
+        let mut reply = Vec::new();
+        let mut diagnostics = Vec::new();
+        serve_runs(
+            lp,
+            1,
+            None,
+            false,
+            None,
+            &b"{}\n"[..],
+            (&mut reply, &mut diagnostics),
+        );
+        let response: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let message = String::from_utf8(diagnostics).unwrap();
+        assert!(
+            message.contains("solve 0/root at t = 0: converged after recover [\"method\"]"),
+            "{message}"
+        );
     }
 }

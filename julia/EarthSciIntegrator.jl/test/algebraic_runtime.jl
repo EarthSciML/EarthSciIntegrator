@@ -383,28 +383,20 @@ end
             @test only(g) ≈ sum([1.0, 2.0, 3.0, 4.0] ./ (1 .+ 3 .* z .^ 2)) rtol = 1.0e-12
         end
     end
-    # D234: a pseudo-time flow across a plateau (the Rust test
-    # ptc_dt_min_crosses_a_plateau). G(z) = 0.3 - 0.65 (1 + tanh((z - 0.95) /
-    # 0.02)) on z >= 0 is nearly flat at 0.3 up to z = 0.85; switched evolution
-    # relaxation keeps dt0 = 1e-3 there and fails in 200 steps, dt_min = 0.1
-    # reaches the root.
+    # D234: after Newton fails, the first PTC step crosses the rise in G from
+    # 0.003 to 0.3. Switched evolution relaxation then shrinks the step from
+    # 0.1 to 0.001 and keeps it there on the plateau, too small to reach the
+    # final descent in 200 iterations. The floor prevents that shrink.
     @testset "ptc dt_min crosses a plateau" begin
         zi = Dict("op" => "index", "args" => ["z", "i"])
+        function edge(amplitude, center, width)
+            x = Dict("op" => "/", "args" => [Dict("op" => "-", "args" => [zi, center]), width])
+            step = Dict("op" => "+", "args" => [1.0, Dict("op" => "tanh", "args" => [x])])
+            return Dict("op" => "*", "args" => [amplitude, step])
+        end
+        rise = Dict("op" => "+", "args" => [0.003, edge(0.1485, 0.00015, 0.00001)])
         # The equation is -G ~ 0, so its residual 0 - (-G) is the rate G.
-        minus_g = Dict(
-            "op" => "-", "args" => [
-                Dict(
-                    "op" => "*", "args" => [
-                        0.65, Dict(
-                            "op" => "+", "args" => [
-                                1.0,
-                                Dict("op" => "tanh", "args" => [Dict("op" => "/", "args" => [Dict("op" => "-", "args" => [zi, 0.95]), 0.02])]),
-                            ]
-                        ),
-                    ]
-                ), 0.3,
-            ]
-        )
+        minus_g = Dict("op" => "-", "args" => [edge(0.65, 0.95, 0.02), rise])
         model = Dict(
             "esm" => "2.1.0", "metadata" => Dict("name" => "ptc_plateau", "description" => "D234: a rate with a plateau"),
             "index_sets" => Dict("k" => Dict("kind" => "interval", "size" => 2)),
@@ -428,20 +420,30 @@ end
             write(joinpath(dir, "model.esm"), JSON.json(model))
             rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
             delete!(rc, "adjoint")
-            ptc = Dict{String, Any}("dt0" => 1.0e-3)
+            ptc = Dict{String, Any}("dt0" => 0.1)
             dt_min === nothing || (ptc["dt_min"] = dt_min)
-            rc["schedule"]["method"] = Dict("ptc" => ptc, "converged" => Dict("residual" => 1.0e-12), "maxiter" => 200)
+            rc["schedule"]["method"] = Dict(
+                "newton" => Dict(), "converged" => Dict("residual" => 1.0e-12), "maxiter" => 1,
+                "recover" => [Dict("method" => Dict("ptc" => ptc, "maxiter" => 200))]
+            )
             write(joinpath(dir, "plateau.run.json"), JSON.json(rc))
             out = mktempdir()
             AR.write_plan(AR.plan(joinpath(dir, "plateau.run.json")), out)
-            run, pp = AR.build_plan_run(out)
-            AR.forward!(run; history = true)
-            return run, pp
+            return AR.build_plan_run(out)
         end
         run, _ = plateau(nothing)
+        node = run.root
+        warm = run.u0[node.info.dofs]
+        failed = AR.run_solve(node.ops, node.info, run.u0, run.p, first(run.tspan), node.method, warm, warm, run.prob.pnames)
+        @test !failed.ok
+        @test failed.recover == ["method"]
+        @test failed.iterations == 200
+        AR.forward!(run; history = true)
         @test run.retcode == "SolveFailure"
         run, pp = plateau(0.1)
+        AR.forward!(run; history = true)
         @test run.retcode == "Success"
+        @test _solve_record(run).recover == ["method"]
         want = 0.95 + 0.02 * atanh(0.3 / 0.65 - 1)
         @test all(abs.(_end(run, pp, "Box.z") .- want) .<= 1.0e-10)
     end
