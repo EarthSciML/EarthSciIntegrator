@@ -25,6 +25,7 @@ use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -238,10 +239,10 @@ struct Regime {
 impl GroupLocate {
     /// The document at the model state `u`.
     fn eval<T: Scalar>(&self, u: &[T], p: &[f64], t: f64) -> Result<Regime, Error> {
-        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let read = |j: usize| u[j].to_f64();
         let values = self
             .doc
-            .values(&uf, p, t)
+            .values_by(&read, u.len(), p, t)
             .map_err(|m| Error::Run(format!("switching document: {m}")))?;
         if values.len() != self.located.len() + self.of.len() {
             return Err(Error::Run(format!(
@@ -588,10 +589,11 @@ pub struct MapSpec<T: Scalar> {
     /// At a subcycle's group (D196): the group's DOFs, the only ones the
     /// map assigns; `None` assigns every target.
     pub only: Option<Vec<usize>>,
-    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
-    /// application changes.
+    /// The operator's writes ([`MapOperator::writes`]), restricted to the
+    /// group's targets for a planned map in a subcycle group.
     pub writes: Vec<usize>,
-    /// The map's output buffer, kept across applications.
+    /// The map's output buffer, kept across applications. A grouped planned
+    /// map keeps one entry per restricted target, in `writes` order.
     pub out: std::sync::Mutex<Vec<T>>,
 }
 
@@ -666,23 +668,19 @@ impl LimitSpec {
         t: f64,
         g: usize,
     ) -> Result<(f64, String), Error> {
-        let uf: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        // Read where the limit's document reads, not converted whole: a
+        // grouped subcycle's limit is evaluated at the group's cells only.
+        let read = |j: usize| u[j].to_f64();
         let (mut best, mut src) = (f64::INFINITY, String::new());
         for e in &self.entries {
             let (v, s) = match e {
                 LimitEntry::Observed(name, f) => {
-                    let v = f
-                        .values(&uf, p, t)
+                    let (count, v) = f
+                        .limit_value(&read, u.len(), p, t, g)
                         .map_err(|m| Error::Run(format!("step limit {name}: {m}")))?;
-                    let vals = v.first().map(Vec::as_slice).unwrap_or_default();
-                    let v = match vals {
-                        [one] => Some(*one),
-                        _ => vals.get(g).copied(),
-                    }
-                    .ok_or_else(|| {
+                    let v = v.ok_or_else(|| {
                         Error::Run(format!(
-                            "step limit {name}: its document gives {} values, none for group {}",
-                            vals.len(),
+                            "step limit {name}: its document gives {count} values, none for group {}",
                             g + 1
                         ))
                     })?;
@@ -1144,9 +1142,13 @@ impl<T: Scalar> Schedule<T> {
                     };
                     binds.push((i, k));
                 }
+                let writes = match (&self.restrict, crate::planned::PlannedMap::of(m.as_ref())) {
+                    (Some(group), Some(map)) => map.writes_among(group),
+                    _ => m.writes(),
+                };
                 self.maps.push(MapSpec {
                     id: id.clone(),
-                    writes: m.writes(),
+                    writes,
                     op: m,
                     bind: BindKind::Node,
                     binds,
@@ -1694,6 +1696,25 @@ fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<
 /// The DOFs whose variable is `name` (a toy problem's variable names are its
 /// qualified names).
 fn variable_dofs<T: Scalar>(pb: &ToyProblem<T>, name: &str) -> Result<Vec<usize>, Error> {
+    // A state of the layout holds its DOFs one after another: no scan of
+    // every DOF's name (a grouped subcycle builds a leaf per group).
+    let held = pb.extents.get(name).map(|(start, ext)| {
+        let len = ext.iter().product::<usize>().max(1);
+        (*start..*start + len).collect::<Vec<usize>>()
+    });
+    let held = held.filter(|v| {
+        v.last()
+            .is_some_and(|&j| j < pb.n && pb.variables[j] == name)
+    });
+    if let Some(v) = held {
+        debug_assert_eq!(
+            v,
+            (0..pb.n)
+                .filter(|&j| pb.variables[j] == name)
+                .collect::<Vec<_>>()
+        );
+        return Ok(v);
+    }
     let v: Vec<usize> = (0..pb.n).filter(|&j| pb.variables[j] == name).collect();
     if v.is_empty() {
         return Err(Error::Config(format!(
@@ -1812,18 +1833,20 @@ fn build_leaf_at<T: Scalar>(
     }
     // A frozen operator's writes are the leaf's too: a state only it
     // writes takes the frozen sum as a constant tendency (D145).
+    // A leaf in a grouped subcycle's child at a group advances the group's
+    // elements of its states (spec/methods.md §18.1, D196): its operators'
+    // writes among the group's DOFs, found from those alone.
+    let among: Option<Vec<usize>> = restrict.map(|r| r.iter().copied().collect());
     let mut dofs: Vec<usize> = ops
         .iter()
         .chain(frozen.iter())
-        .flat_map(|o| o.writes())
+        .flat_map(|o| match &among {
+            Some(r) => o.writes_among(r),
+            None => o.writes(),
+        })
         .collect();
     dofs.sort_unstable();
     dofs.dedup();
-    // A leaf in a grouped subcycle's child at a group advances the group's
-    // elements of its states (spec/methods.md §18.1, D196).
-    if let Some(r) = restrict {
-        dofs.retain(|j| r.contains(j));
-    }
     if dofs.is_empty() {
         return Err(Error::Config(format!(
             "leaf {id}: its operators write nothing"
@@ -2130,9 +2153,8 @@ fn build_leaf_at<T: Scalar>(
     }
 
     let ctl = l.control.clone().unwrap_or_default();
-    let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb)?;
     // Tolerances over the leaf's state vector.
-    tol.abstol = dofs.iter().map(|&j| tol.abstol[j]).collect();
+    let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb, &dofs)?;
     // D213: the states the plan leaves out of the leaf's error norm, its
     // pure outputs; none when that would leave none in it.
     if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
@@ -3379,19 +3401,40 @@ type ControlParts = (Tolerances, ControllerKind, Option<f64>, f64, Option<f64>);
 
 /// Reads `control`. Defaults where the run config omits a key are
 /// DiffEqBase's: `reltol = 1e-3`, `abstol = 1e-6`.
-fn control<T: Scalar>(c: &Control, id: &str, pb: &ToyProblem<T>) -> Result<ControlParts, Error> {
+/// A leaf's control, its `abstol` over the leaf's DOFs `dofs` (ascending).
+fn control<T: Scalar>(
+    c: &Control,
+    id: &str,
+    pb: &ToyProblem<T>,
+    dofs: &[usize],
+) -> Result<ControlParts, Error> {
     let reltol = c.reltol.unwrap_or(1e-3);
-    let mut abstol = vec![1e-6; pb.n];
+    let mut abstol = vec![1e-6; dofs.len()];
     match &c.abstol {
         None => {}
-        Some(v) if v.is_number() => abstol = vec![v.as_f64().unwrap(); pb.n],
+        Some(v) if v.is_number() => abstol = vec![v.as_f64().unwrap(); dofs.len()],
         Some(serde_json::Value::Object(m)) => {
             for (name, val) in m {
-                let x = val.as_f64().ok_or_else(|| {
+                val.as_f64().ok_or_else(|| {
                     Error::Config(format!("leaf {id}: abstol for {name} is not a number"))
                 })?;
-                for j in variable_dofs(pb, name)? {
-                    abstol[j] = x;
+                // The plan's layout indexes its states by name. The
+                // hand-written toys do not have that index.
+                if pb
+                    .extents
+                    .get(name)
+                    .is_none_or(|(j, _)| pb.variables.get(*j) != Some(name))
+                    && !pb.variables.iter().any(|v| v == name)
+                {
+                    return Err(Error::Config(format!(
+                        "{name:?} is not a variable of {}",
+                        pb.name
+                    )));
+                }
+            }
+            for (a, &j) in abstol.iter_mut().zip(dofs) {
+                if let Some(x) = m.get(&pb.variables[j]).and_then(serde_json::Value::as_f64) {
+                    *a = x;
                 }
             }
         }
@@ -3461,19 +3504,44 @@ pub enum AdjRecord<T> {
 #[path = "schedule_lockstep.rs"]
 mod lockstep;
 
-/// What a group run on its own copy of the state left (D208): merged in
+/// What an independent group run left (D208): merged in
 /// group order by [`Exec::groups_parallel`].
 struct GroupDone<T> {
     n: Result<usize, Error>,
-    /// Values at the group's written DOFs in `GroupRun::writes` order.
+    /// Values at the group's written DOFs in [`GroupRun::writes`] order.
     values: Vec<T>,
-    /// The persistent state of the group's leaves in `GroupRun::leaves` order.
+    /// The persistent state of the group's leaves in [`GroupRun::leaves`] order.
     persist: Vec<LeafPersist>,
     tape: Vec<TapeRecord>,
     occ: HashMap<String, usize>,
     rhs_calls: u64,
     integral: f64,
     invocation_failure: Option<InvocationFailure>,
+}
+
+/// A group's values at its written DOFs `writes` in the model state `u`,
+/// taken out: `u` gets back the subcycle's start state `u0` there, so it
+/// is `u0` again when the group wrote nothing else (checked in a debug
+/// build).
+fn take_own<T: Scalar>(u: &mut [T], writes: &[usize], u0: &[T]) -> Vec<T> {
+    let own = writes
+        .iter()
+        .map(|&j| std::mem::replace(&mut u[j], u0[j]))
+        .collect();
+    debug_assert!(
+        u.iter()
+            .zip(u0)
+            .all(|(a, b)| a.to_bits_u64() == b.to_bits_u64()),
+        "a group wrote outside its written DOFs"
+    );
+    own
+}
+
+/// Places a group's values `own` at its written DOFs `writes` in `u`.
+fn put_own<T: Scalar>(u: &mut [T], writes: &[usize], own: &[T]) {
+    for (&j, &v) in writes.iter().zip(own) {
+        u[j] = v;
+    }
 }
 
 /// What a group run on its own copy of the state takes from the run of its
@@ -3746,15 +3814,13 @@ fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
 impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn group_done(
         self,
-        group: &GroupRun,
         n: Result<usize, Error>,
-        u: &[T],
+        values: Vec<T>,
         persist: Vec<LeafPersist>,
     ) -> GroupDone<T> {
-        let writes = group.writes.as_ref().expect("a parallel group's writes");
         GroupDone {
             n,
-            values: writes.iter().map(|&j| u[j]).collect(),
+            values,
             persist,
             tape: self.tape_out,
             occ: self.occ,
@@ -4000,6 +4066,23 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // Elements found repeating a switch (a sliding surface) leave them
         // for the rest of the invocation.
         let mut masks = loc.map(GroupLocate::masks).unwrap_or_default();
+        // The trials run in `u` itself and keep only the group's values,
+        // at the DOFs its child writes (every DOF when it may write
+        // anywhere): each starts from the trial's start values there, and
+        // the rest of `u` is the same in every trial (spec/methods.md
+        // §18.5). `at` is a DOF's position among them.
+        let all: Vec<usize>;
+        let writes: &[usize] = match &gr.writes {
+            Some(w) => w,
+            None => {
+                all = (0..u.len()).collect();
+                &all
+            }
+        };
+        let at = |j: usize| writes.binary_search(&j).expect("a written DOF");
+        let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
+        let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
+        let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
         let (mut a, mut n) = (t0, 0usize);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
@@ -4039,7 +4122,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 Some(s) => s.limit_at(u, &self.p, a, g)?.0,
                 None => f64::INFINITY,
             };
-            let y: Vec<T> = u.to_vec();
+            let y: Vec<T> = own(u);
+            // A trial's error leaves `u` at the trial's start, as it was.
+            macro_rules! tr {
+                ($e:expr) => {
+                    match $e {
+                        Ok(v) => v,
+                        Err(e) => {
+                            put_own(u, writes, &y);
+                            return Err(e);
+                        }
+                    }
+                };
+            }
             let persist: Vec<LeafPersist> =
                 gr.leaves.iter().map(|&k| self.persist[k].clone()).collect();
             let occ = self.occ.clone();
@@ -4064,27 +4159,28 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 (!tol.hold.is_empty())
                     .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
             };
+            // Over the group's values (`err_at`, `skipped_at`).
             let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
                 // D213: non-finite pure outputs reject the trial even
                 // though they do not contribute to the norm.
-                if gr.skipped.iter().any(|&j| {
+                if skipped_at.iter().any(|&j| {
                     coarse.is_some_and(|v| !v[j].to_f64().is_finite())
                         || !fine[j].to_f64().is_finite()
                 }) {
                     return f64::NAN;
                 }
                 match coarse {
-                    None if gr.err.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
+                    None if err_at.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
                     None => f64::NAN,
-                    Some(v) if !gr.err.is_empty() => {
+                    Some(v) if !err_at.is_empty() => {
                         let mut sum = 0.0;
-                        for (&j, &at) in gr.err.iter().zip(&gr.abstol) {
+                        for (&j, &at) in err_at.iter().zip(&gr.abstol) {
                             let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
                             let sc = at + reltol * u0.abs().max(v2.abs());
                             let r = (v2 - v1) / sc;
                             sum += r * r;
                         }
-                        (sum / gr.err.len() as f64).sqrt()
+                        (sum / err_at.len() as f64).sqrt()
                     }
                     Some(_) => 0.0,
                 }
@@ -4103,7 +4199,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // crossed.
             let mut event_from: Option<(Regime, Regime)> = None;
             loop {
-                self.check_stop()?;
+                tr!(self.check_stop());
                 // Once a trial is rejected, the landing tolerance must not
                 // snap its shorter retry back to the same endpoint; an event
                 // trial ends where the location put it.
@@ -4115,9 +4211,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 let m = a + (b - a) / 2.0;
                 if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
-                    return Err(Error::Run(format!(
+                    tr!(Err(Error::Run(format!(
                         "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
-                    )));
+                    ))));
                 }
                 let mark = self.tape_out.len();
                 // D209: the trial's held observeds, from its first step on.
@@ -4126,8 +4222,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
                 let (y1, p1) = if event.is_none() || probe {
-                    let mut y1 = y.clone();
-                    self.rest(&gr.child, after, &mut history.clone(), &mut y1, a, b)?;
+                    put_own(u, writes, &y);
+                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    let y1 = own(u);
                     let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
                     (Some(y1), p1)
@@ -4135,20 +4232,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     (None, None)
                 };
                 // Two over [a, m] and [m, b].
-                let mut y2 = y.clone();
-                self.rest(&gr.child, after, &mut history.clone(), &mut y2, a, m)?;
+                put_own(u, writes, &y);
+                tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
                 let rm = self.tape_out.len();
-                let mut hm = self.lead(&gr.child, after, &mut y2, m)?;
+                let mut hm = tr!(self.lead(&gr.child, after, u, m));
                 // D215: a trial tested for crossing is tested at its
                 // midpoint too, after the leading nodes there.
                 let rmid = match (loc, &regime, event) {
-                    (Some(l), Some(_), None) => Some(l.eval(&y2, &self.p, m)?),
+                    (Some(l), Some(_), None) => Some(tr!(l.eval(u, &self.p, m))),
                     _ => None,
                 };
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
-                self.rest(&gr.child, after, &mut hm, &mut y2, m, b)?;
+                tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                let y2 = own(u);
                 drop(trial);
                 let mut e = trial_error(y1.as_deref(), &y2);
                 // D223: a failed comparison across regimes can include a
@@ -4156,12 +4254,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // quarters in the starting regime. Passing probes do not
                 // need the extra leading solve on the coarse endpoint.
                 if e.is_finite() && e > 1.0 {
-                    if let (Some(p1), Some(mut yb), Some(l), Some(ra)) = (p1, y1, loc, &regime) {
+                    if let (Some(p1), Some(yb), Some(l), Some(ra)) = (p1, y1, loc, &regime) {
                         restore(self, mark);
                         self.p = p1;
+                        put_own(u, writes, &yb);
                         let coarse_regime = self
-                            .lead(&gr.child, after, &mut yb, b)
-                            .and_then(|_| l.eval(&yb, &self.p, b));
+                            .lead(&gr.child, after, u, b)
+                            .and_then(|_| l.eval(u, &self.p, b));
                         restore(self, mark);
                         if coarse_regime
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
@@ -4176,7 +4275,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 l,
                                 &masks,
                                 ra,
-                                &y,
+                                (&mut *u, writes, &y),
                                 history.clone(),
                                 a,
                                 b,
@@ -4216,10 +4315,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         // state, to drop their run when no trial follows.
                         let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
                         let rb0 = self.tape_out.len();
-                        let mut yb = y2.clone();
-                        let hb = self.lead(&gr.child, after, &mut yb, b)?;
+                        put_own(u, writes, &y2);
+                        let hb = tr!(self.lead(&gr.child, after, u, b));
                         let rb1 = self.tape_out.len();
-                        let rb = l.eval(&yb, &self.p, b)?;
+                        let rb = tr!(l.eval(u, &self.p, b));
                         // Right after an event, the elements it changed
                         // that change again are taken held, for the rest
                         // of the invocation.
@@ -4242,7 +4341,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                     mon.push(x);
                                 }
                             }
-                            let (lo, hi, rhi) = self.locate_regime(
+                            let (lo, hi, rhi) = tr!(self.locate_regime(
                                 gr,
                                 after,
                                 l,
@@ -4251,14 +4350,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 ra,
                                 rmid,
                                 rb,
-                                &y,
+                                (&mut *u, writes, &y),
                                 &history,
                                 a,
                                 b,
                                 &|| hold_scope(),
                                 &restore,
                                 mark,
-                            )?;
+                            ));
                             let end = if hi == b - a { b } else { a + hi };
                             let left = a + lo;
                             let mid = a + (left - a) / 2.0;
@@ -4292,9 +4391,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             self.tape_out.truncate(rb0);
                             self.occ = occ_b;
                             self.p = p_b;
-                            u.copy_from_slice(&y2);
+                            put_own(u, writes, &y2);
                         } else {
-                            u.copy_from_slice(&yb);
+                            // `u` holds the state the leading nodes left.
                             carried = Some((hb, rb0, rb1, rb));
                         }
                         a = b;
@@ -4302,7 +4401,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         pre_event = None;
                         break;
                     }
-                    u.copy_from_slice(&y2);
+                    put_own(u, writes, &y2);
                     self.stamp_solves(r0..r1, b - a);
                     proposal = match event {
                         Some(e) => e.crossed_size,
@@ -4330,7 +4429,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Four steps on the pre-switch interval, with the same starting
     /// regime as the two halves. Only use the estimate when every boundary
-    /// remains in that regime on the live masks (D223).
+    /// remains in that regime on the live masks (D223). They run in `u`
+    /// from the group's values `y` at its written DOFs `writes`, and the
+    /// estimate is the group's values there.
     #[allow(clippy::too_many_arguments)]
     fn probe_quarters(
         &mut self,
@@ -4339,7 +4440,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         locate: &GroupLocate,
         masks: &[Option<Vec<bool>>],
         regime: &Regime,
-        y: &[T],
+        (u, writes, y): (&mut [T], &[usize], &[T]),
         mut history: Vec<Vec<f64>>,
         a: f64,
         b: f64,
@@ -4356,20 +4457,20 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .map(|r| locate.changed(masks, regime, &r).iter().any(|&c| c))
         };
         let trial = scope();
-        let mut y4 = y.to_vec();
+        put_own(u, writes, y);
         for (i, t) in times.windows(2).enumerate() {
             if i != 0 {
-                history = self.lead(child, after, &mut y4, t[0])?;
-                if crossed(&y4, &self.p, t[0])? {
+                history = self.lead(child, after, u, t[0])?;
+                if crossed(u, &self.p, t[0])? {
                     return Ok(None);
                 }
             }
-            self.rest(child, after, &mut history, &mut y4, t[0], t[1])?;
+            self.rest(child, after, &mut history, u, t[0], t[1])?;
         }
         drop(trial);
-        let mut yb = y4.clone();
-        self.lead(child, after, &mut yb, b)?;
-        Ok((!crossed(&yb, &self.p, b)?).then_some(y4))
+        let y4: Vec<T> = writes.iter().map(|&j| u[j]).collect();
+        self.lead(child, after, u, b)?;
+        Ok((!crossed(u, &self.p, b)?).then_some(y4))
     }
 
     /// Locates the switch of a trial from `a` to `b` that crossed
@@ -4377,8 +4478,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// trial sizes, at most [`location_tol`] wide, such that the
     /// second run of a trial of size `lo` is in the regime `ra` of its
     /// start at its midpoint and its end and that of size `hi` is not. Each
-    /// iterate runs the two halves from the state `y` the leading nodes
-    /// left at `a` (their `history`) under the trial holds `scope` gives,
+    /// iterate runs the two halves in `u` from the group's values `y` (at
+    /// its written DOFs `writes`) the leading nodes left at `a` (their
+    /// `history`) under the trial holds `scope` gives,
     /// evaluates the switching document after the leading nodes at its
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
@@ -4400,7 +4502,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         ra: &Regime,
         rm: &Regime,
         rb: Regime,
-        y: &[T],
+        (u, writes, y): (&mut [T], &[usize], &[T]),
         history: &[Vec<f64>],
         a: f64,
         b: f64,
@@ -4424,14 +4526,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             LOCATE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
-            let mut yx = y.to_vec();
-            self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
-            let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
-            let rmx = l.eval(&yx, &self.p, mx)?;
-            self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
+            put_own(u, writes, y);
+            self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+            let mut hm = self.lead(&gr.child, after, u, mx)?;
+            let rmx = l.eval(u, &self.p, mx)?;
+            self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
             drop(trial);
-            self.lead(&gr.child, after, &mut yx, bx)?;
-            let r = l.eval(&yx, &self.p, bx)?;
+            self.lead(&gr.child, after, u, bx)?;
+            let r = l.eval(u, &self.p, bx)?;
             restore(self, mark);
             // D215: switched at its midpoint or its end.
             let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
@@ -4469,13 +4571,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             } else {
                 let (bx, mx) = (a + x, a + x / 2.0);
                 let trial = scope();
-                let mut yx = y.to_vec();
-                self.rest(&gr.child, after, &mut history.to_vec(), &mut yx, a, mx)?;
-                let mut hm = self.lead(&gr.child, after, &mut yx, mx)?;
-                self.rest(&gr.child, after, &mut hm, &mut yx, mx, bx)?;
+                put_own(u, writes, y);
+                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                let mut hm = self.lead(&gr.child, after, u, mx)?;
+                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
                 drop(trial);
-                self.lead(&gr.child, after, &mut yx, bx)?;
-                let r = l.eval(&yx, &self.p, bx)?;
+                self.lead(&gr.child, after, u, bx)?;
+                let r = l.eval(u, &self.p, bx)?;
                 restore(self, mark);
                 r
             };
@@ -4503,7 +4605,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn first_pair(
         &mut self,
         gr: &GroupRun,
-        u: &[T],
+        u: &mut [T],
         a: f64,
         hmax: f64,
         reltol: f64,
@@ -4511,12 +4613,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> f64 {
         let sched = self.sched;
         let p = self.p.clone();
+        let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
+        // Every leaf's calls over `u` itself, which they leave as they find
+        // it: each sees `u` with its own state at its DOFs.
+        let model = RefCell::new(u);
         let evals: Vec<_> = gr
             .leaves
             .iter()
-            .map(|&k| sched.leaves[k].estimate_rhs(u, &p, a, hmax, self.macro_dt))
+            .map(|&k| sched.leaves[k].estimate_rhs(&model, &p, a, hmax, self.macro_dt))
             .collect();
-        let u0: Vec<T> = gr.err.iter().map(|&j| u[j]).collect();
         let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
             u0: &u0,
@@ -4527,19 +4632,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             order,
             small: 1e-6 * hmax,
         };
-        let mut um = u.to_vec();
-        let mut fm = vec![T::zero(); u.len()];
+        // The leaves' sum at the error elements only: what each adds at the
+        // others is never read.
+        let mut fm = vec![T::zero(); gr.err.len()];
         let (h, nf) = initial_dt(&inp, &mut |out: &mut [T], x: &[T], t: f64| {
-            for (&j, &v) in gr.err.iter().zip(x) {
-                um[j] = v;
-            }
             fm.fill(T::zero());
             for e in &evals {
-                e.add_rhs(&mut fm, &um, t);
+                e.add_rhs(&mut fm, &gr.err, x, t);
             }
-            for (o, &j) in out.iter_mut().zip(&gr.err) {
-                *o = fm[j];
-            }
+            out.copy_from_slice(&fm);
         });
         self.rhs_calls += (nf * evals.len()) as u64;
         first_pair_size(a, h, hmax)
@@ -4587,8 +4688,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     }
 
     /// A grouped subcycle's groups on `threads` threads (D208). Each group
-    /// runs on its own copy of the state, the parameters, the persistent
-    /// state and an empty tape; the groups are independent (rule 23, and
+    /// starts from the subcycle's initial state, parameters and persistent
+    /// state, with an empty tape. The groups are independent (rule 23, and
     /// [`GroupRun::writes`] holds), so each computes what it computes when
     /// the groups run one after another. The results are merged in group
     /// order: the group's written DOFs, its leaves' persistent state, its
@@ -4639,33 +4740,43 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         };
         let persist: &[LeafPersist] = &*self.persist;
         let u0: &[T] = u;
-        let run_one = |g: usize| {
-            {
-                // Work is ordered by cost, so a later slot can still name an
-                // earlier group. Skip only the groups after the first failure.
-                if first_failed.load(Ordering::Relaxed) < g {
-                    return;
-                }
-                let started = std::time::Instant::now();
-                let mut uu = u0.to_vec();
-                let mut pp = persist.to_vec();
-                let mut ex = seed.exec(&mut pp, Some((&first_failed, g)));
-                let n = ex.run_group(
-                    &groups[g], g, sets, after, limits, tolerance, &mut uu, t0, t1,
-                );
-                if n.is_err() {
-                    first_failed.fetch_min(g, Ordering::Relaxed);
-                }
-                let persist = groups[g]
-                    .leaves
-                    .iter()
-                    .map(|&k| std::mem::replace(&mut ex.persist[k], LeafPersist::new(None)))
-                    .collect();
-                let done = ex.group_done(&groups[g], n, &uu, persist);
-                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                groups[g].cost.store(nanos.max(1), Ordering::Relaxed);
-                *slots[g].lock().expect("group slot") = Some(done);
+        // Group `g` on the model state `uu` and persistent state `pp`, a
+        // thread's: both are the subcycle's start state and persistent
+        // state before and after, the group's own values taken out and put
+        // back (spec/methods.md §18.5: a group writes only its elements,
+        // `GroupRun::writes`, and its leaves' persistent state). So a
+        // thread copies the whole state once, not once per group, and a
+        // group's result holds only its own values.
+        let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
+            // Work is ordered by cost, so a later slot can still name an
+            // earlier group. Skip only the groups after the first failure.
+            if first_failed.load(Ordering::Relaxed) < g {
+                return;
             }
+            let started = std::time::Instant::now();
+            if uu.len() != u0.len() {
+                uu.extend_from_slice(u0);
+            }
+            if pp.len() != persist.len() {
+                pp.extend_from_slice(persist);
+            }
+            let gr = &groups[g];
+            let mut ex = seed.exec(pp, Some((&first_failed, g)));
+            let n = ex.run_group(gr, g, sets, after, limits, tolerance, uu, t0, t1);
+            if n.is_err() {
+                first_failed.fetch_min(g, Ordering::Relaxed);
+            }
+            let writes = gr.writes.as_deref().expect("checked by the caller");
+            let values = take_own(uu, writes, u0);
+            let own_persist = gr
+                .leaves
+                .iter()
+                .map(|&k| std::mem::replace(&mut ex.persist[k], persist[k].clone()))
+                .collect();
+            let done = ex.group_done(n, values, own_persist);
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            gr.cost.store(nanos.max(1), Ordering::Relaxed);
+            *slots[g].lock().expect("group slot") = Some(done);
         };
         if let Some(leaves) = lockstep {
             // D232: the groups in lock-step batches, each batch driven by
@@ -4678,6 +4789,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
+                // The thread's one copy of the start state, which its
+                // batches' lanes share (lockstep::batch).
+                let mut uu = u0.to_vec();
+                let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = std::time::Instant::now();
                     let done = lockstep::batch(
@@ -4688,6 +4803,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         sets,
                         spec,
                         u0,
+                        &model,
                         persist,
                         t0,
                         t1,
@@ -4725,6 +4841,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 spawn_failed.store(true, Ordering::Relaxed);
                 Error::Run(format!("could not start a pooled group thread: {err}"))
             };
+            let run_lane = |g| run_one(g, &mut Vec::new(), &mut Vec::new());
             let run_batch = || -> Result<(), Error> {
                 while !spawn_failed.load(Ordering::Relaxed) {
                     let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) else {
@@ -4733,7 +4850,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     run_pooled_group_batch(
                         batch,
                         &permits,
-                        &run_one,
+                        &run_lane,
                         #[cfg(test)]
                         None,
                     )
@@ -4760,8 +4877,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             })?;
         } else {
             let work = || {
+                let (mut uu, mut pp) = (Vec::new(), Vec::new());
                 while let Some(&g) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    run_one(g);
+                    run_one(g, &mut uu, &mut pp);
                 }
             };
             // A panic in any group is re-raised here, after every thread ends.
@@ -4779,10 +4897,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .into_inner()
                 .expect("group slot")
                 .expect("every group before a failed one ran");
-            let writes = gr.writes.as_ref().expect("checked by the caller");
-            for (&j, value) in writes.iter().zip(d.values) {
-                u[j] = value;
-            }
+            let writes = gr.writes.as_deref().expect("checked by the caller");
+            put_own(u, writes, &d.values);
             for (&k, persist) in gr.leaves.iter().zip(d.persist) {
                 self.persist[k] = persist;
             }
@@ -5049,7 +5165,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // applied recursively (it is not) would find it empty.
                 let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
                 out.clear();
-                out.extend_from_slice(u);
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -5065,24 +5180,34 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     pb = q;
                     &pb
                 };
-                let (eval_time, mask) = match self.recorded(&path)? {
+                let (eval_time, replay_mask) = match self.recorded(&path)? {
                     Some(TapeRecord::Map {
                         eval_time, mask, ..
-                    }) => {
-                        m.op.apply_frozen(&mut out, u, p, eval_time.unwrap_or(t0), dt, mask);
-                        (*eval_time, mask.clone())
-                    }
+                    }) => (*eval_time, Some(mask)),
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
                     None => {
                         let t = t0.max(self.min_map_time);
-                        let mut mask = Vec::new();
-                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
-                        ((t.to_bits() != t0.to_bits()).then_some(t), mask)
+                        ((t.to_bits() != t0.to_bits()).then_some(t), None)
                     }
                 };
                 let t = eval_time.unwrap_or(t0);
+                let mut mask = replay_mask.cloned().unwrap_or_default();
+                let local_map = m
+                    .only
+                    .as_ref()
+                    .and_then(|_| crate::planned::PlannedMap::of(m.op.as_ref()));
+                if let Some(map) = local_map {
+                    map.apply_among(&mut out, &m.writes, u, p, t);
+                } else {
+                    out.extend_from_slice(u);
+                    if let Some(mask) = replay_mask {
+                        m.op.apply_frozen(&mut out, u, p, t, dt, mask);
+                    } else {
+                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
+                    }
+                }
                 // D146: parameter targets, from the same pre-map state.
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
@@ -5099,17 +5224,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         mask: mask.clone(),
                     });
                 }
-                match &m.only {
-                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
-                    None => {
-                        for &j in &m.writes {
-                            u[j] = out[j];
-                        }
+                if local_map.is_some() {
+                    for (&j, &value) in m.writes.iter().zip(&out) {
+                        u[j] = value;
                     }
-                    Some(only) => {
-                        for &j in only {
-                            u[j] = out[j];
-                        }
+                } else {
+                    for &j in m.only.as_deref().unwrap_or(&m.writes) {
+                        u[j] = out[j];
                     }
                 }
                 *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
@@ -7142,6 +7263,34 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaf_abstol_validates_entries_outside_the_leaf() {
+        let pb = crate::toy::toy_problem::<f64>("toy:van_der_pol/nonstiff").unwrap();
+        let control_with = |abstol| Control {
+            abstol: Some(abstol),
+            ..Control::default()
+        };
+        let (tol, ..) = control(
+            &control_with(serde_json::json!({"y": 1e-4, "z": 1e-5})),
+            "part",
+            &pb,
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(tol.abstol, [1e-5]);
+        for (entries, want) in [
+            (
+                serde_json::json!({"y": "bad"}),
+                "abstol for y is not a number",
+            ),
+            (serde_json::json!({"unknown": 1e-4}), "is not a variable"),
+        ] {
+            let error = control(&control_with(entries), "part", &pb, &[1])
+                .expect_err("all entries are validated");
+            assert!(error.to_string().contains(want), "{error}");
+        }
+    }
 
     #[test]
     fn a_failed_pooled_spawn_does_not_start_any_group() {
