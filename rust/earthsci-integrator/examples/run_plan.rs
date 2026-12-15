@@ -31,7 +31,8 @@
 //! parameter keeps the value last given. Every state at every
 //! output time goes to the `json` file as with `--json`, and one JSON line
 //! `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers
-//! each request on standard output.
+//! each request on standard output. A solve that converged only after its
+//! `recover` ladder (spec/methods.md §15.7) is reported on standard error.
 
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
@@ -301,6 +302,22 @@ fn serve_runs(
         })?;
         if let Some(path) = req["json"].as_str() {
             write_json(std::path::Path::new(path), &dofs, &out.outputs)?;
+        }
+        for r in &out.tape.records {
+            if let TapeRecord::Solve {
+                path,
+                t,
+                iterations,
+                recover,
+                ..
+            } = r
+            {
+                if !recover.is_empty() {
+                    eprintln!(
+                        "solve {path} at t = {t}: converged after recover {recover:?}, {iterations} iterations in the last attempt"
+                    );
+                }
+            }
         }
         eprintln!(
             "initial state {ti:.2} s, run {:.2} s",
