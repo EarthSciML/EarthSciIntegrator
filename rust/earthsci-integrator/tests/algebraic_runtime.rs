@@ -5,7 +5,7 @@
 use earthsci_integrator::algebraic::{held_set, run_solve, solve_adjoint, solve_tangent, Residual};
 use earthsci_integrator::config::RunConfig;
 use earthsci_integrator::conformance::{check_fd, check_replay, Outcome};
-use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::planned::{load_plan, LoadedPlan};
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::{ActiveSet, Tape, TapeRecord};
 use earthsci_integrator::Error;
@@ -34,11 +34,15 @@ fn run_case(fixture: &str, case: &str) -> (ForwardRun<f64>, Dofs) {
     .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"))
 }
 
-fn run_config(config: &Path, dir: &Path) -> Result<(ForwardRun<f64>, Dofs), Error> {
+fn plan_config(config: &Path, dir: &Path) -> LoadedPlan<f64> {
     plan(config, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(dir))
         .unwrap_or_else(|e| panic!("{}: plan: {e}", config.display()));
-    let lp = load_plan::<f64>(dir).unwrap();
+    load_plan(dir).unwrap()
+}
+
+fn run_config(config: &Path, dir: &Path) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    let lp = plan_config(config, dir);
     let dofs = lp.state_dofs.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let run = spec.forward_with_history(&spec.u0(), &spec.problem.p)?;
@@ -51,6 +55,16 @@ fn run_variant(
     name: &str,
     change: impl FnOnce(&mut Value, &mut Value),
 ) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    let config = variant_config(fixture, case, name, change);
+    run_config(&config, &config.with_file_name("plan"))
+}
+
+fn variant_config(
+    fixture: &str,
+    case: &str,
+    name: &str,
+    change: impl FnOnce(&mut Value, &mut Value),
+) -> PathBuf {
     let input = fixtures().join(fixture);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("algebraic_runtime")
@@ -65,7 +79,7 @@ fn run_variant(
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
     let config_path = dir.join(config_name);
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    run_config(&config_path, &dir.join("plan"))
+    config_path
 }
 
 fn at_end(run: &ForwardRun<f64>, lp: &Dofs, v: &str) -> Vec<f64> {
@@ -384,6 +398,91 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
     )
     .unwrap();
     assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
+}
+
+/// D234: after Newton fails, the first PTC step crosses the rise in G from
+/// 0.003 to 0.3. Switched evolution relaxation then shrinks the step from
+/// 0.1 to 0.001 and keeps it there on the plateau, too small to reach the
+/// final descent in 200 iterations. The floor prevents that shrink.
+#[test]
+fn ptc_dt_min_crosses_a_plateau() {
+    let plateau = |dt_min: Option<f64>| {
+        let name = match dt_min {
+            Some(_) => "ptc_plateau_dt_min",
+            None => "ptc_plateau",
+        };
+        let config = variant_config("adjoint_box", "newton", name, |model, cfg| {
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            let edge = |amplitude, center, width| {
+                let x = json!({"op": "/", "args": [{"op": "-", "args": [z, center]}, width]});
+                json!({"op": "*", "args": [amplitude,
+                    {"op": "+", "args": [1.0, {"op": "tanh", "args": [x]}]}
+                ]})
+            };
+            let rise = json!({"op": "+", "args": [0.003, edge(0.1485, 0.00015, 0.00001)]});
+            // The equation is -G ~ 0, so its residual 0 - (-G) is the rate G.
+            let minus_g = json!({"op": "-", "args": [edge(0.65, 0.95, 0.02), rise]});
+            *model = json!({
+                "esm": "2.1.0",
+                "metadata": {"name": "ptc_plateau", "description": "D234: a rate with a plateau"},
+                "index_sets": {"k": {"kind": "interval", "size": 2}},
+                "models": {"Box": {
+                    "variables": {"z": {"type": "unknown", "shape": ["k"], "default": 0.0, "lb": 0.0}},
+                    "equations": [{"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "k"}}, "expr": minus_g}, "rhs": 0.0}]
+                }},
+                "solver": {"time_span": {"start": 0, "end": 1}}
+            });
+            cfg.as_object_mut().unwrap().remove("adjoint");
+            let mut ptc = json!({"dt0": 0.1});
+            if let Some(m) = dt_min {
+                ptc["dt_min"] = json!(m);
+            }
+            cfg["schedule"]["method"] = json!({
+                "newton": {}, "converged": {"residual": 1e-12}, "maxiter": 1,
+                "recover": [{"method": {"ptc": ptc, "maxiter": 200}}]
+            });
+        });
+        let lp = plan_config(&config, &config.with_file_name("plan"));
+        RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+    };
+    let spec = plateau(None);
+    let solve = &spec.schedule.solves[0];
+    let u0 = spec.u0();
+    let p = &spec.problem.p;
+    let residual = Residual {
+        ops: &solve.ops,
+        dofs: &solve.info.dofs,
+        u: &u0,
+        t: 0.0,
+        team: None,
+    };
+    let failed = run_solve(
+        &residual,
+        &solve.info,
+        p,
+        &solve.pnames,
+        &solve.method,
+        &solve.initial,
+        &solve.initial,
+        &solve.id,
+    )
+    .unwrap();
+    assert!(!failed.ok);
+    assert_eq!(failed.recover, ["method"]);
+    assert_eq!(failed.iterations, 200);
+    assert!(matches!(spec.forward(&u0, p), Err(Error::Run(ref m)) if m.contains("SolveFailure")));
+    let spec = plateau(Some(0.1));
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    let TapeRecord::Solve { recover, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(recover, &["method"]);
+    let want = 0.95 + 0.02 * (0.3f64 / 0.65 - 1.0).atanh();
+    let z = run.final_state();
+    assert!(close(z, &[want, want], 1e-10), "{z:?} vs {want}");
 }
 
 #[test]
