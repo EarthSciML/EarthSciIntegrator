@@ -383,6 +383,68 @@ end
             @test only(g) ≈ sum([1.0, 2.0, 3.0, 4.0] ./ (1 .+ 3 .* z .^ 2)) rtol = 1.0e-12
         end
     end
+    # D234: a pseudo-time flow across a plateau (the Rust test
+    # ptc_dt_min_crosses_a_plateau). G(z) = 0.3 - 0.65 (1 + tanh((z - 0.95) /
+    # 0.02)) on z >= 0 is nearly flat at 0.3 up to z = 0.85; switched evolution
+    # relaxation keeps dt0 = 1e-3 there and fails in 200 steps, dt_min = 0.1
+    # reaches the root.
+    @testset "ptc dt_min crosses a plateau" begin
+        zi = Dict("op" => "index", "args" => ["z", "i"])
+        # The equation is -G ~ 0, so its residual 0 - (-G) is the rate G.
+        minus_g = Dict(
+            "op" => "-", "args" => [
+                Dict(
+                    "op" => "*", "args" => [
+                        0.65, Dict(
+                            "op" => "+", "args" => [
+                                1.0,
+                                Dict("op" => "tanh", "args" => [Dict("op" => "/", "args" => [Dict("op" => "-", "args" => [zi, 0.95]), 0.02])]),
+                            ]
+                        ),
+                    ]
+                ), 0.3,
+            ]
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "ptc_plateau", "description" => "D234: a rate with a plateau"),
+            "index_sets" => Dict("k" => Dict("kind" => "interval", "size" => 2)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict("z" => Dict("type" => "unknown", "shape" => ["k"], "default" => 0.0, "lb" => 0.0)),
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                                "ranges" => Dict("i" => Dict("from" => "k")), "expr" => minus_g
+                            ), "rhs" => 0.0
+                        ),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        function plateau(dt_min)
+            dir = mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+            delete!(rc, "adjoint")
+            ptc = Dict{String, Any}("dt0" => 1.0e-3)
+            dt_min === nothing || (ptc["dt_min"] = dt_min)
+            rc["schedule"]["method"] = Dict("ptc" => ptc, "converged" => Dict("residual" => 1.0e-12), "maxiter" => 200)
+            write(joinpath(dir, "plateau.run.json"), JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(joinpath(dir, "plateau.run.json")), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            return run, pp
+        end
+        run, _ = plateau(nothing)
+        @test run.retcode == "SolveFailure"
+        run, pp = plateau(0.1)
+        @test run.retcode == "Success"
+        want = 0.95 + 0.02 * atanh(0.3 / 0.65 - 1)
+        @test all(abs.(_end(run, pp, "Box.z") .- want) .<= 1.0e-10)
+    end
     # spec/methods.md §15.7: a scale_param action rescales a parameter, and
     # a bound that reads it (adjoint_box's observed upper bound zcap = cap
     # zmax) is evaluated again from the scaled value; the adjoint carries

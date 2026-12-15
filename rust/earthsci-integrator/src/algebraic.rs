@@ -552,6 +552,9 @@ pub struct SolveMethod {
     pub kind: MethodKind,
     pub dt0: f64,
     pub growth: f64,
+    /// `ptc.dt_min`: the least pseudo-time step the step control may
+    /// leave (D234); 0 without it.
+    pub dt_min: f64,
     pub backtracking: bool,
     /// `converged.residual`; infinite when only `rel_change` is given.
     pub tol: f64,
@@ -879,6 +882,13 @@ fn growth_of(ptc: Option<&Value>) -> f64 {
     }
 }
 
+/// `ptc.dt_min` (D234): 0 when absent, so the step control is unchanged.
+fn dt_min_of(ptc: Option<&Value>) -> f64 {
+    ptc.and_then(|p| p.get("dt_min"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
 impl SolveMethod {
     pub fn from_json(m: &Value, id: &str) -> Result<SolveMethod, Error> {
         let _ = id;
@@ -956,6 +966,7 @@ impl SolveMethod {
                 .and_then(Value::as_f64)
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
+            dt_min: dt_min_of(ptc),
             backtracking: m.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             tol: match conv {
                 None => 1e-10,
@@ -1020,6 +1031,7 @@ impl SolveMethod {
                 .and_then(Value::as_f64)
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
+            dt_min: dt_min_of(ptc),
             backtracking: mm.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
@@ -1037,6 +1049,7 @@ impl SolveMethod {
             kind: MethodKind::Newton,
             dt0: 1e-3,
             growth: 2.0,
+            dt_min: 0.0,
             backtracking: true,
             tol: 1e-10,
             rel_change: None,
@@ -1855,6 +1868,10 @@ fn attempt<T: Scalar>(
                     } else {
                         m.growth.min(go[k] / gn[k])
                     };
+                    // D234: the step never falls below `dt_min`, so a
+                    // pseudo-time flow keeps moving where the residual
+                    // stalls on a plateau.
+                    delta[k] = delta[k].max(m.dt_min);
                 }
                 (z, g, rr) = (znew, gnew, rnew);
             }

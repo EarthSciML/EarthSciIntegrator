@@ -386,6 +386,57 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
     assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
 }
 
+/// D234: a pseudo-time flow across a plateau. On z >= 0 the rate
+/// G(z) = 0.3 - 0.65 (1 + tanh((z - 0.95) / 0.02)) is 0.3, nearly flat, up
+/// to z = 0.85 and falls to its root z* = 0.95 + 0.02 atanh(0.3/0.65 - 1)
+/// (0.938). Switched evolution relaxation sees a level residual on the
+/// plateau and keeps dt0 = 1e-3, so 200 steps move z by about 0.06 and the
+/// attempt fails; with dt_min = 0.1 each step moves z by at least 0.03 and
+/// the solve converges to the root.
+#[test]
+fn ptc_dt_min_crosses_a_plateau() {
+    let plateau = |dt_min: Option<f64>| {
+        let name = match dt_min {
+            Some(_) => "ptc_plateau_dt_min",
+            None => "ptc_plateau",
+        };
+        run_variant("adjoint_box", "newton", name, |model, cfg| {
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            // The equation is -G ~ 0, so its residual 0 - (-G) is the rate G.
+            let minus_g = json!({"op": "-", "args": [{"op": "*", "args": [0.65, {"op": "+", "args": [1.0,
+                {"op": "tanh", "args": [{"op": "/", "args": [{"op": "-", "args": [z, 0.95]}, 0.02]}]}]}]}, 0.3]});
+            *model = json!({
+                "esm": "2.1.0",
+                "metadata": {"name": "ptc_plateau", "description": "D234: a rate with a plateau"},
+                "index_sets": {"k": {"kind": "interval", "size": 2}},
+                "models": {"Box": {
+                    "variables": {"z": {"type": "unknown", "shape": ["k"], "default": 0.0, "lb": 0.0}},
+                    "equations": [{"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "k"}}, "expr": minus_g}, "rhs": 0.0}]
+                }},
+                "solver": {"time_span": {"start": 0, "end": 1}}
+            });
+            cfg.as_object_mut().unwrap().remove("adjoint");
+            let mut ptc = json!({"dt0": 1e-3});
+            if let Some(m) = dt_min {
+                ptc["dt_min"] = json!(m);
+            }
+            cfg["schedule"]["method"] =
+                json!({"ptc": ptc, "converged": {"residual": 1e-12}, "maxiter": 200});
+        })
+    };
+    let failed = plateau(None);
+    assert!(
+        matches!(failed, Err(Error::Run(ref m)) if m.contains("SolveFailure")),
+        "without dt_min: {:?}",
+        failed.as_ref().map(|_| ())
+    );
+    let (run, lp) = plateau(Some(0.1)).unwrap();
+    let want = 0.95 + 0.02 * (0.3f64 / 0.65 - 1.0).atanh();
+    let z = at_end(&run, &lp, "Box.z");
+    assert!(close(&z, &[want, want], 1e-10), "{z:?} vs {want}");
+}
+
 #[test]
 fn relax_snap_requires_a_finite_lower_bound() {
     let result = run_variant("box_relax", "relax", "unbounded_relax_snap", |model, _| {
