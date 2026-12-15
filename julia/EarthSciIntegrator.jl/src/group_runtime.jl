@@ -113,6 +113,8 @@ function _group_limit_value(g::GroupLimit, F::FrozenDocs, u, p, t, fs)
     k = length(ds) == 1 ? ds[1] : ds[g.γ]
     result(du) = [Float64[du[F.resid.perm[k]]]]
     if eltype(u) === Float64 && eltype(p) === Float64
+        length(u) == length(F.tolf) ||
+            throw(DimensionMismatch("grouped limit state has $(length(u)) values for $(length(F.tolf)) model DOFs"))
         return evaluate(result, F.resid, u, p, t, fs; model_to_layout = F.tolf)
     end
     return evaluate(result, F.resid, frozen_state_vector(F, u), p, t, fs)

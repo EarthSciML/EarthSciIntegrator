@@ -96,6 +96,12 @@ end
     empty!(u.reads)
     @test SG.frozen_values(g, u, Float64[], 0.0) == [[3.0]]
     @test u.reads == [1, 2]
+
+    # The first group's own value is present, but the model state is short.
+    first_scope = SG.GroupCells(scope.programs, reshape(Int32[1], 1, 1))
+    @test_throws DimensionMismatch task_local_storage(:esi_group_cells, first_scope) do
+        SG.frozen_values(SG.GroupLimit(F, 1, 2), [2.0], Float64[], 0.0)
+    end
 end
 
 @testset "documents with held values or switching shifts at group cells" begin
