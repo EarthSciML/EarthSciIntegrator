@@ -73,9 +73,17 @@ jobs:
           JULIA_VERSION: ${{ steps.julia.outputs.julia-version }}
           PROJECTS: ${{ hashFiles('julia/EarthSciIntegrator.jl/Project.toml', 'julia/EarthSciIntegrator.jl/test/Project.toml') }}
         run: |
-          prefix="integrator-julia-v1-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
+          # No Manifest is committed, so each run resolves the newest
+          # compatible releases, and a new release of a dependency makes
+          # Pkg.test precompile everything that depends on it. So every push
+          # to main that precompiled something saves the depot under its own
+          # key, and each run restores the newest one: the depot follows the
+          # registry, and a release is precompiled once, not on every run.
+          # Superseded entries are never read again, so GitHub's
+          # least-recently-used eviction removes them first.
+          prefix="integrator-julia-v2-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Restore Julia depot
         uses: actions/cache/restore@v6
         id: julia-depot
@@ -88,6 +96,10 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.prefix }}-
+      - name: Mark the restored depot
+        run: |
+          mkdir -p ~/.julia
+          touch ~/.julia/.restored
       # The tests validate the result files they write against
       # spec/schemas/result.schema.json with Python's jsonschema.
       - uses: actions/setup-python@v7
@@ -102,8 +114,20 @@ jobs:
         run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
         env:
           JULIA_NUM_THREADS: "4"
+          # Bounds the depot: each package keeps its newest precompiled
+          # files only, so the saved depot does not grow with every release.
+          JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
+      - name: Did the run precompile or install anything?
+        id: julia-depot-changed
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        # EarthSciIntegrator itself is compiled again on every commit; only a
+        # dependency precompiled or installed since the restore is news.
+        run: |
+          if [ -n "$(find ~/.julia/compiled ~/.julia/packages ~/.julia/artifacts -path '*/compiled/*/EarthSciIntegrator' -prune -o -newer ~/.julia/.restored -print -quit 2>/dev/null)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save Julia depot
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.julia-depot.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.julia-depot-changed.outputs.changed == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
