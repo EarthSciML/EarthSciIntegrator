@@ -111,9 +111,11 @@ function _group_limit_value(g::GroupLimit, F::FrozenDocs, u, p, t, fs)
     ds = only(F.fdofs)
     length(ds) == 1 || length(ds) == g.n || error("limit document holds $(length(ds)) values for $(g.n) groups")
     k = length(ds) == 1 ? ds[1] : ds[g.γ]
-    return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
-        [Float64[du[F.resid.perm[k]]]]
+    result(du) = [Float64[du[F.resid.perm[k]]]]
+    if eltype(u) === Float64 && eltype(p) === Float64
+        return evaluate(result, F.resid, u, p, t, fs; model_to_layout = F.tolf)
     end
+    return evaluate(result, F.resid, frozen_state_vector(F, u), p, t, fs)
 end
 
 """
@@ -370,7 +372,7 @@ function group_cell_program(prog)
                 any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
             end
             try
-                (EarthSciAST.cell_program(prog, cps.sets), Any[], IdDict{Vector{Int}, GroupCellSlots}())
+                (EarthSciAST.cell_program(prog, cps.sets), Any[], IdDict{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}}, GroupCellSlots}())
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
@@ -415,7 +417,7 @@ function group_cells_rhs!(gc, du, U, aux, P, t, set)
 end
 
 """
-    group_cell_slots(gc, prog, perm) -> Vector{Tuple{Int, Int}}
+    group_cell_slots(gc, prog, perm, model_to_layout = nothing) -> Vector{Tuple{Int, Int}}
 
 The slots of `prog`'s state buffer that its cell program reads at the
 group's cell, each with the canonical DOF that fills it (`perm[i]` is DOF
@@ -423,15 +425,18 @@ group's cell, each with the canonical DOF that fills it (`perm[i]` is DOF
 state block that carries all the group sets. The cell program reads nothing
 else (it refuses a rule that reads another cell along a group set, and
 leaves out a state without every set), so filling these slots alone gives
-the same result as filling the whole buffer. Found at a cell's first call.
+the same result as filling the whole buffer. For a frozen document reading
+the model state, `model_to_layout` maps model DOFs to the frozen layout's
+DOFs before applying `perm`. Found at a cell's first call.
 """
-function group_cell_slots(gc, prog, perm)
+function group_cell_slots(gc, prog, perm, model_to_layout = nothing)
     _, _, bindings, lk, cells = gc
     return lock(lk) do
-        slots_for_perm = get!(bindings, perm) do
+        slots_for_perm = get!(bindings, (perm, model_to_layout)) do
             canonical = zeros(Int, EarthSciAST.n_states(prog))
-            for (i, s) in enumerate(perm)
-                canonical[s] = i
+            layout = model_to_layout === nothing ? eachindex(perm) : model_to_layout
+            for (i, k) in enumerate(layout)
+                canonical[perm[k]] = i
             end
             GroupCellSlots(canonical, Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}())
         end

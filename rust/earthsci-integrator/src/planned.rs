@@ -1275,12 +1275,13 @@ impl Document {
     /// length `n`: inside a [`CellScope`] where the document is evaluated
     /// at the scope's cells, only what the cell program reads there is
     /// read, so a group's evaluation needs no whole-domain state
-    /// (spec/methods.md §18.5); elsewhere the state is formed first. The
-    /// result is [`Document::eval`]'s at that state, bit for bit.
-    pub(crate) fn eval_by<R>(
+    /// (spec/methods.md §18.5); elsewhere the state is formed in `scratch`.
+    /// The result is [`Document::eval`]'s at that state, bit for bit.
+    fn eval_by<R>(
         &self,
         read: impl Fn(usize) -> f64,
         n: usize,
+        scratch: &Mutex<Vec<f64>>,
         p: &[f64],
         t: f64,
         g: impl FnOnce(&[f64]) -> R,
@@ -1289,8 +1290,12 @@ impl Document {
             .then(|| self.scope_cells())
             .flatten();
         let Some((sc, cells)) = scoped else {
-            let u: Vec<f64> = (0..n).map(read).collect();
-            return self.eval(&u, p, t, g);
+            let mut u = std::mem::take(&mut *scratch.lock().unwrap_or_else(|e| e.into_inner()));
+            u.clear();
+            u.extend((0..n).map(read));
+            let out = self.eval(&u, p, t, g);
+            *scratch.lock().unwrap_or_else(|e| e.into_inner()) = u;
+            return out;
         };
         let inner = || {
             let pv = |i: usize| match self.p_index[i] {
@@ -4243,13 +4248,26 @@ struct PlannedFrozen {
     points: Vec<(usize, usize, usize)>,
     /// The frozen residual document's canonical layout.
     layout: Dofs,
-    /// A frozen-layout state buffer, kept across [`values`] calls.
-    ///
-    /// [`values`]: crate::algebraic::FrozenEval::values
+    /// A frozen-layout state buffer, reused for whole-domain evaluations.
     scratch: Mutex<Vec<f64>>,
 }
 
 impl PlannedFrozen {
+    /// Evaluates the frozen document with its added states zeroed.
+    fn eval_by<R>(
+        &self,
+        x: impl Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let read = |j: usize| match self.fromf[j] {
+            usize::MAX => 0.0,
+            i => x(i),
+        };
+        self.resid.eval_by(read, self.nf, &self.scratch, p, t, g)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         files: &PlanDocs<'_>,
@@ -4429,7 +4447,7 @@ impl PlannedFrozen {
 /// canonical DOFs, in target order. It takes no discrete decisions; its
 /// adjoint calls are refused, as the planner refuses an adjoint through a
 /// map (`unsupported_map_adjoint`).
-struct PlannedMap {
+pub(crate) struct PlannedMap {
     name: String,
     frozen: PlannedFrozen,
     /// Per target, in the plan's order, its state DOFs (empty for a
@@ -4437,6 +4455,56 @@ struct PlannedMap {
     targets: Vec<std::ops::Range<usize>>,
     /// The parameter targets (D146): `(target position, parameter index)`.
     params: Vec<(usize, usize)>,
+}
+
+impl PlannedMap {
+    pub(crate) fn of<T: Scalar>(op: &dyn crate::operator::MapOperator<T>) -> Option<&Self> {
+        op.as_any()?.downcast_ref::<Self>()
+    }
+
+    /// The map's targets among the group's DOFs, in ascending order.
+    pub(crate) fn writes_among(&self, group: &BTreeSet<usize>) -> Vec<usize> {
+        let mut writes: Vec<_> = self
+            .targets
+            .iter()
+            .flat_map(|range| group.range(range.clone()).copied())
+            .collect();
+        writes.sort_unstable();
+        writes
+    }
+
+    /// Writes just the selected target values, all evaluated at the same
+    /// pre-map state. A planned map has no decisions to record or replay.
+    pub(crate) fn apply_among<T: Scalar>(
+        &self,
+        out: &mut Vec<T>,
+        writes: &[usize],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+    ) {
+        out.resize(writes.len(), T::from_f64(f64::NAN));
+        if writes.is_empty() {
+            return;
+        }
+        let result = self.frozen.eval_by(
+            |j| u[j].to_f64(),
+            p,
+            t,
+            |du| {
+                for (ds, slots) in self.targets.iter().zip(&self.frozen.fslots) {
+                    let start = writes.partition_point(|&j| j < ds.start);
+                    let end = writes.partition_point(|&j| j < ds.end);
+                    for (dst, &j) in out[start..end].iter_mut().zip(&writes[start..end]) {
+                        *dst = T::from_f64(du[slots[j - ds.start]]);
+                    }
+                }
+            },
+        );
+        if result.is_err() {
+            out.fill(T::from_f64(f64::NAN));
+        }
+    }
 }
 
 impl<T: Scalar> crate::operator::MapOperator<T> for PlannedMap {
@@ -4855,11 +4923,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<Vec<Vec<f64>>, String> {
-        let read = |j: usize| match self.fromf[j] {
-            usize::MAX => 0.0,
-            i => x(i),
-        };
-        self.resid.eval_by(read, self.nf, p, t, |du| {
+        self.eval_by(x, p, t, |du| {
             self.fslots
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
@@ -4875,13 +4939,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         g: usize,
     ) -> Result<(usize, Option<f64>), String> {
-        // The frozen layout's state as `values` forms it, read where the
-        // evaluation reads it.
-        let read = |j: usize| match self.fromf[j] {
-            usize::MAX => 0.0,
-            i => x(i),
-        };
-        self.resid.eval_by(read, self.nf, p, t, |du| {
+        self.eval_by(x, p, t, |du| {
             let s = self.fslots.first().map(Vec::as_slice).unwrap_or_default();
             let v = match s {
                 [k] => Some(du[*k]),
@@ -5690,6 +5748,71 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unscoped_limit_reuses_frozen_layout_scratch() {
+        use crate::algebraic::FrozenEval;
+        use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+
+        let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let doc = json!({
+            "esm": "2.4.0", "metadata": {"name": "limit-scratch"},
+            "index_sets": {"cell": {"kind": "interval", "size": 2}},
+            "models": {
+                "Z": {"variables": {"x": state}, "equations": [rate("Z.x", json!(0.0))]},
+                (FROZEN_COMPONENT): {
+                    "variables": {"frozen_1": state},
+                    "equations": [rate(&format!("{FROZEN_COMPONENT}.frozen_1"), json!("Z.x"))]
+                }
+            }
+        });
+        let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
+        let files = PlanDocs::new(PlanFiles::Memory(&source, false), Compiler::Native);
+        let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
+        let frozen = PlannedFrozen::load(
+            &files,
+            (0.0, 1.0),
+            "limit",
+            &json!({"frozen": ["limit"]}),
+            &layout,
+            &[],
+            &BTreeMap::new(),
+            &Arc::new(ForcingTimeline::empty(0.0)),
+            &[],
+            "limit.esm",
+            None,
+            None,
+        )
+        .unwrap();
+
+        *frozen.scratch.lock().unwrap() = vec![f64::NAN; frozen.nf];
+        let ptr = frozen.scratch.lock().unwrap().as_ptr();
+        for x in [[2.0, 3.0], [5.0, 7.0]] {
+            assert_eq!(
+                frozen.limit_value(&|j| x[j], x.len(), &[], 0.0, 1),
+                Ok((2, Some(x[1])))
+            );
+            let scratch = frozen.scratch.lock().unwrap();
+            assert_eq!(scratch.as_ptr(), ptr);
+            assert_eq!(*scratch, frozen.state(&x));
+        }
+        let _cell = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
+        assert_eq!(
+            frozen.limit_value(
+                &|j| {
+                    assert_eq!(j, 1);
+                    11.0
+                },
+                2,
+                &[],
+                0.0,
+                1
+            ),
+            Ok((2, Some(11.0)))
+        );
+        assert_eq!(*frozen.scratch.lock().unwrap(), frozen.state(&[5.0, 7.0]));
+    }
 
     #[test]
     fn points_among_matches_a_scan_of_every_point() {

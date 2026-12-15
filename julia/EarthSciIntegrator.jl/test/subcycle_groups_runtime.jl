@@ -60,6 +60,44 @@ end
 """The subcycle records of the tape, in order."""
 _sg_records(run) = [r for r in run.tape.records if r isa SG.SubcycleRecord]
 
+struct SGReadState <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Vector{Int}
+end
+Base.size(u::SGReadState) = size(u.values)
+function Base.getindex(u::SGReadState, j::Int)
+    push!(u.reads, j)
+    return u.values[j]
+end
+
+@testset "a scoped limit reads only its group's model DOFs" begin
+    state = Dict("type" => "unknown", "shape" => ["cell"], "default" => 0.0)
+    rate(name, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => rhs)
+    doc = Dict(
+        "esm" => "2.4.0", "metadata" => Dict("name" => "group-limit"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
+        "models" => Dict(
+            "Z" => Dict("variables" => Dict("x" => state), "equations" => [rate("Z.x", 0.0)]),
+            "FrozenEval" => Dict("variables" => Dict("frozen_1" => state), "equations" => [rate("FrozenEval.frozen_1", "Z.x")])
+        )
+    )
+    raw = SG.build_plan_document("limit.esm", "limit", (0.0, 1.0); json = JSON.json(doc))
+    layout = SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"])
+    F = SG.observed_eval("limit", "limit", raw, layout, String[])
+    g = SG.GroupLimit(F, 2, 2)
+    u = SGReadState([2.0, 3.0], Int[])
+    @test F.tolf == [3, 4]
+    scope = SG.GroupCells(SG.CellPrograms(["cell"]), reshape(Int32[2], 1, 1))
+    @test task_local_storage(:esi_group_cells, scope) do
+        @test SG.group_cell_program(F.resid.prog) !== nothing
+        SG.frozen_values(g, u, Float64[], 0.0) == [[3.0]]
+    end
+    @test u.reads == [2]
+    empty!(u.reads)
+    @test SG.frozen_values(g, u, Float64[], 0.0) == [[3.0]]
+    @test u.reads == [1, 2]
+end
+
 @testset "documents with held values or switching shifts at group cells" begin
     state = Dict("type" => "unknown", "shape" => ["cell", "level"], "default" => 0.0)
     rate(name, expr) = Dict("lhs" => Dict("op" => "D", "args" => [name], "wrt" => "t"), "rhs" => expr)

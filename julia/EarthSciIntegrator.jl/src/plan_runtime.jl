@@ -325,12 +325,13 @@ end
     evaluate(f, d, u, p, t)
 
 Evaluate document `d` at the canonical state `u`, the held inputs and any
-switching shifts. Other state slots are zero. Use the model parameters `p`
-and the forcing set `fs` (the program's default set when `nothing`), then
-call `f(du)` on the program's output in its own slot order and return what
-`f` returns.
+switching shifts. With Float64 states and parameters, `model_to_layout`
+can map the model state `u` to the document's canonical layout. Other
+state slots are zero. Use the model parameters `p` and the forcing set
+`fs` (the program's default set when `nothing`), then call `f(du)` on
+the program's output in its own slot order and return what `f` returns.
 """
-function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true)
+function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cells = true, model_to_layout = nothing)
     if !(eltype(u) <: Float64 && eltype(p) <: Float64)
         # Dual numbers (forward sensitivities, M4): the problem's own `f!`.
         (isempty(shifts) && d.held === nothing) || throw(
@@ -356,13 +357,14 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         U, P = w.U, w.P
         if gc === nothing
             fill!(U, 0.0)
-            @inbounds for i in eachindex(d.perm)
-                U[d.perm[i]] = u[i]
+            layout = model_to_layout === nothing ? eachindex(d.perm) : model_to_layout
+            @inbounds for (i, j) in enumerate(layout)
+                U[d.perm[j]] = u[i]
             end
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm)
+            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm, model_to_layout)
                 U[s] = i == 0 ? 0.0 : u[i]
             end
         end

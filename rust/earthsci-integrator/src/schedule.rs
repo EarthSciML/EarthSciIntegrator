@@ -589,10 +589,11 @@ pub struct MapSpec<T: Scalar> {
     /// At a subcycle's group (D196): the group's DOFs, the only ones the
     /// map assigns; `None` assigns every target.
     pub only: Option<Vec<usize>>,
-    /// The operator's writes ([`MapOperator::writes`]), the only DOFs an
-    /// application changes.
+    /// The operator's writes ([`MapOperator::writes`]), restricted to the
+    /// group's targets for a planned map in a subcycle group.
     pub writes: Vec<usize>,
-    /// The map's output buffer, kept across applications.
+    /// The map's output buffer, kept across applications. A grouped planned
+    /// map keeps one entry per restricted target, in `writes` order.
     pub out: std::sync::Mutex<Vec<T>>,
 }
 
@@ -1141,9 +1142,13 @@ impl<T: Scalar> Schedule<T> {
                     };
                     binds.push((i, k));
                 }
+                let writes = match (&self.restrict, crate::planned::PlannedMap::of(m.as_ref())) {
+                    (Some(group), Some(map)) => map.writes_among(group),
+                    _ => m.writes(),
+                };
                 self.maps.push(MapSpec {
                     id: id.clone(),
-                    writes: m.writes(),
+                    writes,
                     op: m,
                     bind: BindKind::Node,
                     binds,
@@ -3410,13 +3415,26 @@ fn control<T: Scalar>(
         Some(v) if v.is_number() => abstol = vec![v.as_f64().unwrap(); dofs.len()],
         Some(serde_json::Value::Object(m)) => {
             for (name, val) in m {
-                let x = val.as_f64().ok_or_else(|| {
+                val.as_f64().ok_or_else(|| {
                     Error::Config(format!("leaf {id}: abstol for {name} is not a number"))
                 })?;
-                for j in variable_dofs(pb, name)? {
-                    if let Ok(i) = dofs.binary_search(&j) {
-                        abstol[i] = x;
-                    }
+                // The plan's layout indexes its states by name. The
+                // hand-written toys do not have that index.
+                if pb
+                    .extents
+                    .get(name)
+                    .is_none_or(|(j, _)| pb.variables.get(*j) != Some(name))
+                    && !pb.variables.iter().any(|v| v == name)
+                {
+                    return Err(Error::Config(format!(
+                        "{name:?} is not a variable of {}",
+                        pb.name
+                    )));
+                }
+            }
+            for (a, &j) in abstol.iter_mut().zip(dofs) {
+                if let Some(x) = m.get(&pb.variables[j]).and_then(serde_json::Value::as_f64) {
+                    *a = x;
                 }
             }
         }
@@ -5147,7 +5165,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // applied recursively (it is not) would find it empty.
                 let mut out = std::mem::take(&mut *m.out.lock().unwrap_or_else(|e| e.into_inner()));
                 out.clear();
-                out.extend_from_slice(u);
                 // The node's bind_dt (D132).
                 let pb: Vec<f64>;
                 let p: &[f64] = if m.binds.is_empty() {
@@ -5163,24 +5180,34 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     pb = q;
                     &pb
                 };
-                let (eval_time, mask) = match self.recorded(&path)? {
+                let (eval_time, replay_mask) = match self.recorded(&path)? {
                     Some(TapeRecord::Map {
                         eval_time, mask, ..
-                    }) => {
-                        m.op.apply_frozen(&mut out, u, p, eval_time.unwrap_or(t0), dt, mask);
-                        (*eval_time, mask.clone())
-                    }
+                    }) => (*eval_time, Some(mask)),
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a map record")))
                     }
                     None => {
                         let t = t0.max(self.min_map_time);
-                        let mut mask = Vec::new();
-                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
-                        ((t.to_bits() != t0.to_bits()).then_some(t), mask)
+                        ((t.to_bits() != t0.to_bits()).then_some(t), None)
                     }
                 };
                 let t = eval_time.unwrap_or(t0);
+                let mut mask = replay_mask.cloned().unwrap_or_default();
+                let local_map = m
+                    .only
+                    .as_ref()
+                    .and_then(|_| crate::planned::PlannedMap::of(m.op.as_ref()));
+                if let Some(map) = local_map {
+                    map.apply_among(&mut out, &m.writes, u, p, t);
+                } else {
+                    out.extend_from_slice(u);
+                    if let Some(mask) = replay_mask {
+                        m.op.apply_frozen(&mut out, u, p, t, dt, mask);
+                    } else {
+                        m.op.apply(&mut out, u, p, t, dt, &mut mask);
+                    }
+                }
                 // D146: parameter targets, from the same pre-map state.
                 if !m.op.param_writes().is_empty() {
                     let mut pn = self.p.to_vec();
@@ -5197,17 +5224,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         mask: mask.clone(),
                     });
                 }
-                match &m.only {
-                    // Every other DOF of `out` is `u`'s (MapOperator::writes).
-                    None => {
-                        for &j in &m.writes {
-                            u[j] = out[j];
-                        }
+                if local_map.is_some() {
+                    for (&j, &value) in m.writes.iter().zip(&out) {
+                        u[j] = value;
                     }
-                    Some(only) => {
-                        for &j in only {
-                            u[j] = out[j];
-                        }
+                } else {
+                    for &j in m.only.as_deref().unwrap_or(&m.writes) {
+                        u[j] = out[j];
                     }
                 }
                 *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
@@ -7240,6 +7263,34 @@ fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaf_abstol_validates_entries_outside_the_leaf() {
+        let pb = crate::toy::toy_problem::<f64>("toy:van_der_pol/nonstiff").unwrap();
+        let control_with = |abstol| Control {
+            abstol: Some(abstol),
+            ..Control::default()
+        };
+        let (tol, ..) = control(
+            &control_with(serde_json::json!({"y": 1e-4, "z": 1e-5})),
+            "part",
+            &pb,
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(tol.abstol, [1e-5]);
+        for (entries, want) in [
+            (
+                serde_json::json!({"y": "bad"}),
+                "abstol for y is not a number",
+            ),
+            (serde_json::json!({"unknown": 1e-4}), "is not a variable"),
+        ] {
+            let error = control(&control_with(entries), "part", &pb, &[1])
+                .expect_err("all entries are validated");
+            assert!(error.to_string().contains(want), "{error}");
+        }
+    }
 
     #[test]
     fn a_failed_pooled_spawn_does_not_start_any_group() {
