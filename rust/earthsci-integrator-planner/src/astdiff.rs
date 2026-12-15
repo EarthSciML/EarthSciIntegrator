@@ -194,24 +194,12 @@ pub(crate) fn pattern_linearity(
     };
     let value = recurrence_linearity(&recurrence_rows, held, &linear);
     Ok(ext.rows.iter().all(|en| {
-        column_linearity(&en.v, &recurrence_rows, &value, held)
-            .is_none_or(|inner| inner && linear(en))
+        let inner = match value.get(en.v.as_str()) {
+            Some(&linearity) => linearity,
+            None => (!held.contains(&en.v)).then_some(true),
+        };
+        inner.is_none_or(|inner| inner && linear(en))
     }))
-}
-
-/// The linearity a path through column `column` carries: a recurrence's
-/// [`recurrence_linearity`], `Some(true)` for an unheld state, `None` for a
-/// held one (no path).
-fn column_linearity(
-    column: &str,
-    recurrence_rows: &HashMap<&str, Vec<&JacEntry>>,
-    value: &HashMap<&str, Option<bool>>,
-    held: &BTreeSet<String>,
-) -> Option<bool> {
-    match recurrence_rows.get(column) {
-        Some(_) => value[column],
-        None => (!held.contains(column)).then_some(true),
-    }
 }
 
 /// Every recurrence column's linearity. `None` means the column has no path
@@ -226,40 +214,42 @@ fn recurrence_linearity<'a>(
     held: &BTreeSet<String>,
     linear: &impl Fn(&JacEntry) -> bool,
 ) -> HashMap<&'a str, Option<bool>> {
-    let lin: HashMap<&str, Vec<bool>> = recurrence_rows
-        .iter()
-        .map(|(c, rows)| (*c, rows.iter().map(|en| linear(en)).collect()))
-        .collect();
     let mut value: HashMap<&'a str, Option<bool>> =
         recurrence_rows.keys().map(|c| (*c, None)).collect();
-    loop {
-        let mut changed = false;
-        for (&column, rows) in recurrence_rows {
-            let lin = &lin[column];
-            let paths = rows
-                .iter()
-                .zip(lin)
-                .filter(|(en, _)| en.v != column)
-                .filter_map(|(en, l)| {
-                    column_linearity(&en.v, recurrence_rows, &value, held).map(|inner| inner && *l)
-                });
-            let result = paths.reduce(|a, b| a && b).map(|paths_linear| {
-                paths_linear
-                    && rows
-                        .iter()
-                        .zip(lin)
-                        .filter(|(en, _)| en.v == column)
-                        .all(|(_, l)| *l)
-            });
-            if value[column] != result {
-                value.insert(column, result);
-                changed = true;
+    let mut readers: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    let mut pending = Vec::new();
+    for (&column, rows) in recurrence_rows {
+        // A self band contributes to every path from this recurrence.
+        let self_linear = rows.iter().filter(|en| en.v == column).all(|en| linear(en));
+        for en in rows.iter().filter(|en| en.v != column) {
+            let path_linear = self_linear && linear(en);
+            if recurrence_rows.contains_key(en.v.as_str()) {
+                readers
+                    .entry(&en.v)
+                    .or_default()
+                    .push((column, path_linear));
+            } else if !held.contains(&en.v) {
+                pending.push((column, path_linear));
             }
         }
-        if !changed {
-            return value;
+    }
+
+    // Propagate only increases, so each reverse edge is visited at most twice.
+    while let Some((column, path_linear)) = pending.pop() {
+        let current = value.get_mut(column).expect("recurrence column");
+        match (*current, path_linear) {
+            (None, _) | (Some(true), false) => *current = Some(path_linear),
+            _ => continue,
+        }
+        if let Some(edges) = readers.get(column) {
+            pending.extend(
+                edges
+                    .iter()
+                    .map(|&(reader, band_linear)| (reader, path_linear && band_linear)),
+            );
         }
     }
+    value
 }
 
 fn row_idx(ridx: &[RIdx]) -> Vec<RowIdx> {
@@ -818,23 +808,50 @@ mod tests {
     /// every transfer band of the group.
     #[test]
     fn a_recurrence_group_is_a_fixpoint() {
-        let group = |b_self: &str| {
+        let group = |a_on_b: &str, b_self: &str| {
             vec![
-                entry("A", "B", "c"),
+                entry("A", "B", a_on_b),
                 entry("A", "x", "c"),
                 entry("B", "A", "c"),
                 entry("B", "B", b_self),
             ]
         };
         let both = |v| vec![("A".to_string(), v), ("B".to_string(), v)];
-        assert_eq!(values(&group("c"), &[]), both(Some(true)));
+        assert_eq!(values(&group("c", "c"), &[]), both(Some(true)));
         // B's own transfer band depends on the state: so does every path
         // through the group, A's included
-        assert_eq!(values(&group("nl"), &[]), both(Some(false)));
+        assert_eq!(values(&group("c", "nl"), &[]), both(Some(false)));
+        // A's band on B alone makes both members nonlinear.
+        assert_eq!(values(&group("nl", "c"), &[]), both(Some(false)));
         // no path reaches an unheld state: the transfer bands do not matter
-        assert_eq!(values(&group("nl"), &["x"]), both(None));
+        assert_eq!(values(&group("c", "nl"), &["x"]), both(None));
+        assert_eq!(values(&group("nl", "c"), &["x"]), both(None));
         // a single recurrence keeps its old value
         let single = vec![entry("V", "x", "c"), entry("V", "V", "nl")];
         assert_eq!(values(&single, &[]), vec![("V".to_string(), Some(false))]);
+    }
+
+    #[test]
+    fn linearity_propagates_through_a_long_recurrence_chain() {
+        let columns: Vec<_> = (0..4096).map(|i| format!("R{i}")).collect();
+        let mut recurrence_rows: HashMap<_, Vec<_>> = columns
+            .iter()
+            .map(|column| (column.as_str(), Vec::new()))
+            .collect();
+        // Put every reader before its dependency in the map's iteration order.
+        let order: Vec<_> = recurrence_rows.keys().copied().collect();
+        let rows: Vec<_> = order
+            .iter()
+            .copied()
+            .zip(order.iter().copied().skip(1).chain(["x"]))
+            .map(|(reader, source)| entry(reader, source, "c"))
+            .collect();
+        for (column, row) in order.into_iter().zip(&rows) {
+            recurrence_rows.get_mut(column).unwrap().push(row);
+        }
+
+        let value = recurrence_linearity(&recurrence_rows, &BTreeSet::new(), &|_| true);
+        assert_eq!(value.len(), columns.len());
+        assert!(value.values().all(|&linearity| linearity == Some(true)));
     }
 }
