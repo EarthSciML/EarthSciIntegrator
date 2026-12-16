@@ -509,14 +509,25 @@ fn newton_shift_recovery_uses_one_gmres_block() {
 }
 
 #[test]
-fn newton_shift_mixed_bounds_uses_absolute_residual_only_when_singular() {
+fn newton_shift_mixed_bounds_retries_unusable_newton_steps() {
     let dy = json!({"op": "-", "args": ["y", 1.0]});
     let singular = json!({
         "lhs": {"op": "*", "args": [dy, dy, dy]},
         "rhs": {"op": "+", "args": [1.0, "x"]}
     });
     let linear = json!({"lhs": dy, "rhs": 1000.0});
-    for (name, equation, root) in [("singular", singular, 2.0), ("linear", linear, 1001.0)] {
+    let small_pivot = json!({
+        "lhs": {"op": "+", "args": [
+            {"op": "*", "args": [1e-4, "y"]},
+            {"op": "*", "args": ["y", "y", "y"]}
+        ]},
+        "rhs": 1.0
+    });
+    for (name, equation, root) in [
+        ("singular", singular, Some(2.0)),
+        ("linear", linear, Some(1001.0)),
+        ("small_pivot", small_pivot, None),
+    ] {
         let (run, lp) = run_variant(
             "adjoint_box",
             "newton",
@@ -526,7 +537,7 @@ fn newton_shift_mixed_bounds_uses_absolute_residual_only_when_singular() {
                 model["models"]["Box"] = json!({
                     "variables": {
                         "x": {"type": "unknown", "default": 0.0, "lb": 0.0, "ub": 1.0},
-                        "y": {"type": "unknown", "default": 1.0, "lb": 0.0}
+                        "y": {"type": "unknown", "default": if root.is_some() { 1.0 } else { 0.0 }, "lb": 0.0}
                     },
                     "equations": [
                         {"lhs": {"op": "+", "args": [1.0, "x"]}, "rhs": 0.0},
@@ -536,13 +547,19 @@ fn newton_shift_mixed_bounds_uses_absolute_residual_only_when_singular() {
                 cfg.as_object_mut().unwrap().remove("adjoint");
                 cfg["schedule"]["unknowns"] = json!(["Box.x", "Box.y"]);
                 cfg["schedule"]["method"] = json!({
-                    "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": 1
+                    "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": if root.is_some() { 1 } else { 4 },
+                    "linesearch": if root.is_some() { "none" } else { "backtracking" }
                 });
             },
         )
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(at_end(&run, &lp, "Box.x"), [0.0]);
-        assert_eq!(at_end(&run, &lp, "Box.y"), [root]);
+        let [y]: [f64; 1] = at_end(&run, &lp, "Box.y").try_into().unwrap();
+        if let Some(root) = root {
+            assert_eq!(y, root);
+        } else {
+            assert!((1e-4 * y + y * y * y - 1.0).abs() <= 1e-10);
+        }
     }
 }
 

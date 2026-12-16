@@ -473,7 +473,7 @@ end
         @test z_end[1] == 0.0
         @test z_end[2] ≈ 1.0 atol = 1.0e-12 rtol = 0
     end
-    @testset "newton shift uses the absolute residual only for a singular mixed-bound system" begin
+    @testset "newton shift retries unusable mixed-bound Newton steps" begin
         fixture = joinpath(PFIX, "adjoint_box")
         model = JSON.parsefile(joinpath(fixture, "model.esm"))
         delete!(model, "index_sets")
@@ -493,8 +493,15 @@ end
         rc["schedule"]["unknowns"] = ["Box.x", "Box.y"]
         rc["schedule"]["method"] = Dict("newton" => Dict("shift" => 1.0), "linsolve" => Dict("dense_lu" => Dict()), "maxiter" => 1)
         equations = model["models"]["Box"]["equations"]
-        for (equation, root) in ((equations[2], 2.0), (Dict("lhs" => dy, "rhs" => 1000.0), 1001.0))
+        small_pivot = Dict("lhs" => Dict("op" => "+", "args" => [
+            Dict("op" => "*", "args" => [1.0e-4, "y"]),
+            Dict("op" => "*", "args" => ["y", "y", "y"]),
+        ]), "rhs" => 1.0)
+        for (equation, root) in ((equations[2], 2.0), (Dict("lhs" => dy, "rhs" => 1000.0), 1001.0), (small_pivot, nothing))
             equations[2] = equation
+            model["models"]["Box"]["variables"]["y"]["default"] = root === nothing ? 0.0 : 1.0
+            rc["schedule"]["method"]["linesearch"] = root === nothing ? "backtracking" : "none"
+            rc["schedule"]["method"]["maxiter"] = root === nothing ? 4 : 1
             dir, out = mktempdir(), mktempdir()
             write(joinpath(dir, "model.esm"), JSON.json(model))
             path = joinpath(dir, "shift.run.json")
@@ -504,7 +511,8 @@ end
             AR.forward!(run; history = true)
             @test run.retcode == "Success"
             @test _end(run, pp, "Box.x") == [0.0]
-            @test _end(run, pp, "Box.y") == [root]
+            y = only(_end(run, pp, "Box.y"))
+            @test root === nothing ? abs(1.0e-4 * y + y * y * y - 1.0) <= 1.0e-10 : y == root
         end
     end
     # D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts

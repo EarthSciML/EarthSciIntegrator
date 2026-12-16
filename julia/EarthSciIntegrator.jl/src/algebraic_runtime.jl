@@ -314,7 +314,7 @@ position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
 largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
 or its largest `|R̃_i|` when the relative maximum is zero or absent.
 With LU and a zero relative maximum, defer the absolute shift until
-factorization fails.
+factorization fails or backtracking rejects the unshifted step.
 """
 function _shift_sigma(c, r, l, h, B, direct)
     σ = zeros(length(r))
@@ -569,8 +569,9 @@ end
 
 """
 Solve `(σI − A) x = b`, with the rows `held` replaced by the identity's,
-block by block: one LU per block (spec/methods.md §15.3, §15.4). `nothing`
-when a factored block is singular. Shifted block solves can take a zero step
+block by block: one LU per block (spec/methods.md §15.3, §15.4). Records any
+fallback shift used in `σ`. Returns `nothing` when a block remains singular.
+Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
 function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = ())
@@ -584,6 +585,7 @@ function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; sk
         if !issuccess_lu(F) && !iszero(shift)
             for (i, q) in enumerate(P)
                 held[q] || (M[i, i] += shift)
+                σ[q] = shift
             end
             F = lu_factor(M, pivot)
         end
@@ -1089,8 +1091,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             else
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
+            skip_zero_rhs = m.block && m.shift !== nothing
             s = if η === nothing
-                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs = m.block && m.shift !== nothing, fallback)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
@@ -1109,8 +1112,29 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             if m.linesearch === :backtracking
                 φ = half_sq(r)
                 done = falses(ng)
-                for a in (2.0^-j for j in 0:10)
-                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * s[i] for i in eachindex(z)], l, h)
+                step = s
+                trials = 11
+                for j in 0:(2 * trials - 1)
+                    if j == trials
+                        retry = false
+                        for (k, shift) in enumerate(fallback)
+                            P = B.blocks[k]
+                            if !iszero(shift) && iszero(σ[first(P)]) && !done[m.per_block ? k : 1]
+                                σ[P] .= shift
+                                retry = true
+                            end
+                        end
+                        retry || break
+                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs)
+                        shifted !== nothing && all(isfinite, shifted) || break
+                        shifted[held] .= b[held]
+                        shifted .*= ω
+                        accepted = done[grp]
+                        shifted[accepted] .= s[accepted]
+                        step = shifted
+                    end
+                    a = 2.0^-(j % trials)
+                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * step[i] for i in eachindex(z)], l, h)
                     pt = half_sq(_R(zt, G(zt), l, h))
                     for k in 1:ng
                         if !done[k] && pt[k] <= (1 - 1.0e-4 * a) * φ[k]
@@ -1119,6 +1143,10 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                         end
                     end
                     all(done) && break
+                end
+                if step !== s
+                    accepted = done[grp]
+                    s[accepted] .= step[accepted]
                 end
                 α[.!done] .= 2.0^-10
             end

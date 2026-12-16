@@ -953,7 +953,7 @@ fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
 /// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
 /// or its largest `|R̃_i|` when the relative maximum is zero or absent.
 /// With LU and a zero relative maximum, defer the absolute shift until
-/// factorization fails.
+/// factorization fails or backtracking rejects the unshifted step.
 fn shift_sigma(
     c: f64,
     rr: &[f64],
@@ -1533,10 +1533,11 @@ fn block_matrices(
 /// Solves `(σI − A) x = b` with the rows `held` replaced by the identity's,
 /// one LU per block (partial pivoting), retrying singular blocks with their
 /// fallback shift when supplied; `None` when a block remains singular.
+/// Records any fallback shift used in `sigma`.
 /// Shifted block solves can take a zero step on a block with an exactly zero RHS.
 fn linsolve(
     a: &Entries,
-    sigma: &[f64],
+    sigma: &mut [f64],
     held: &[bool],
     b: &[f64],
     bl: &Blocks<'_>,
@@ -1557,6 +1558,7 @@ fn linsolve(
                 return Ok(None);
             }
             for (i, &q) in blk.iter().enumerate() {
+                sigma[q] = shift;
                 if !held[q] {
                     mm[i * n + i] += shift;
                 }
@@ -1961,14 +1963,14 @@ fn attempt<T: Scalar>(
                     .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
                     .collect();
                 let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
-                let sigma: Vec<f64> = if m.per_block {
+                let mut sigma: Vec<f64> = if m.per_block {
                     (0..nz).map(|i| 1.0 / delta[grp[i]]).collect()
                 } else {
                     vec![1.0 / delta[0]]
                 };
                 let step = match &m.gmres {
                     Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol, &b),
-                    None => linsolve(&a, &sigma, &held, &b, bl, false, &[])?,
+                    None => linsolve(&a, &mut sigma, &held, &b, bl, false, &[])?,
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -2019,7 +2021,7 @@ fn attempt<T: Scalar>(
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
                 // D235: (D + σ I) s = −R on the free rows, σ tied to the
                 // residual; 0 without `newton.shift`.
-                let (sigma, fallback) = match m.shift {
+                let (mut sigma, fallback) = match m.shift {
                     Some(c) => shift_sigma(c, &rk, l, h, bl, m.gmres.is_none()),
                     None => (vec![0.0], Vec::new()),
                 };
@@ -2032,6 +2034,7 @@ fn attempt<T: Scalar>(
                 } else {
                     m.gmres.as_ref().map(|o| o.rtol)
                 };
+                let skip_zero_rhs = m.block && m.shift.is_some();
                 let step = if let Some(eta) = eta {
                     let shifted = held_krylov_rhs(&mut a, &held, &b);
                     let rhs = shifted.as_deref().unwrap_or(&b);
@@ -2043,8 +2046,7 @@ fn attempt<T: Scalar>(
                         None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    let skip_zero_rhs = m.block && m.shift.is_some();
-                    linsolve(&a, &sigma, &held, &b, bl, skip_zero_rhs, &fallback)?
+                    linsolve(&a, &mut sigma, &held, &b, bl, skip_zero_rhs, &fallback)?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -2053,12 +2055,12 @@ fn attempt<T: Scalar>(
                     return Ok((z, false, k));
                 }
                 // A held row is the identity's: s_i = -R_i exactly (D225).
-                for i in 0..nz {
-                    if held[i] {
-                        s[i] = b[i];
+                let prepare = |s: &mut [f64]| {
+                    for (i, x) in s.iter_mut().enumerate() {
+                        *x = if held[i] { b[i] } else { *x } * omega;
                     }
-                }
-                s.iter_mut().for_each(|x| *x *= omega);
+                };
+                prepare(&mut s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
                 // 2^-10 that decreases its own merit, else 2^-10.
                 let mut alpha = vec![1.0; ng];
@@ -2072,13 +2074,41 @@ fn attempt<T: Scalar>(
                     };
                     let phi = half_sq(&rr);
                     let mut done = vec![false; ng];
-                    for j in 0..=10 {
-                        let aj = 2f64.powi(-j);
+                    let mut shifted = None;
+                    const TRIALS: i32 = 11;
+                    for j in 0..2 * TRIALS {
+                        if j == TRIALS {
+                            let mut retry = false;
+                            for (k, &shift) in fallback.iter().enumerate() {
+                                let blk = &bl.blocks[k];
+                                let group = if m.per_block { k } else { 0 };
+                                if shift != 0.0 && sigma[blk[0]] == 0.0 && !done[group] {
+                                    for &q in blk {
+                                        sigma[q] = shift;
+                                    }
+                                    retry = true;
+                                }
+                            }
+                            if !retry {
+                                break;
+                            }
+                            shifted = linsolve(&a, &mut sigma, &held, &b, bl, skip_zero_rhs, &[])?
+                                .filter(|s| s.iter().all(|x| x.is_finite()));
+                            let Some(step) = &mut shifted else { break };
+                            prepare(step);
+                            for i in 0..nz {
+                                if done[grp[i]] {
+                                    step[i] = s[i];
+                                }
+                            }
+                        }
+                        let step = shifted.as_deref().unwrap_or(&s);
+                        let aj = 2f64.powi(-(j % TRIALS));
                         let zt = proj(
                             &(0..nz)
                                 .map(|i| {
                                     let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
-                                    z[i] + ai * s[i]
+                                    z[i] + ai * step[i]
                                 })
                                 .collect::<Vec<_>>(),
                             l,
@@ -2093,6 +2123,13 @@ fn attempt<T: Scalar>(
                         }
                         if done.iter().all(|&x| x) {
                             break;
+                        }
+                    }
+                    if let Some(step) = shifted {
+                        for i in 0..nz {
+                            if done[grp[i]] {
+                                s[i] = step[i];
+                            }
                         }
                     }
                     for k in 0..ng {
@@ -2961,7 +2998,8 @@ pub fn solve_tangent<T: Scalar>(
         rhs[i] += dot(&row, dp);
     }
     let a = r.gz(z, p);
-    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info), false, &[])?
+    let bl = Blocks::adjoint(info);
+    linsolve(&a, &mut [0.0], held, &rhs, &bl, false, &[])?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -2994,7 +3032,7 @@ pub fn replay_held<T: Scalar>(
             }
         }
         let a = r.gz(&z, p);
-        let s = linsolve(&a, &[0.0], held, &g, &bl, false, &[])?.ok_or_else(|| {
+        let s = linsolve(&a, &mut [0.0], held, &g, &bl, false, &[])?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",
                 r.t
