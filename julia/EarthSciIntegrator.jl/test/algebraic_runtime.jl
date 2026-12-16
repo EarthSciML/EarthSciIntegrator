@@ -493,10 +493,14 @@ end
         rc["schedule"]["unknowns"] = ["Box.x", "Box.y"]
         rc["schedule"]["method"] = Dict("newton" => Dict("shift" => 1.0), "linsolve" => Dict("dense_lu" => Dict()), "maxiter" => 1)
         equations = model["models"]["Box"]["equations"]
-        small_pivot = Dict("lhs" => Dict("op" => "+", "args" => [
-            Dict("op" => "*", "args" => [1.0e-4, "y"]),
-            Dict("op" => "*", "args" => ["y", "y", "y"]),
-        ]), "rhs" => 1.0)
+        small_pivot = Dict(
+            "lhs" => Dict(
+                "op" => "+", "args" => [
+                    Dict("op" => "*", "args" => [1.0e-4, "y"]),
+                    Dict("op" => "*", "args" => ["y", "y", "y"]),
+                ]
+            ), "rhs" => 1.0
+        )
         for (equation, root) in ((equations[2], 2.0), (Dict("lhs" => dy, "rhs" => 1000.0), 1001.0), (small_pivot, nothing))
             equations[2] = equation
             model["models"]["Box"]["variables"]["y"]["default"] = root === nothing ? 0.0 : 1.0
