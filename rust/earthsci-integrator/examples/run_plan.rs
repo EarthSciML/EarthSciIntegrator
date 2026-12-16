@@ -19,6 +19,11 @@
 //! `--threads <n>` runs a `dt_scope` leaf's units,
 //! a grouped subcycle's groups and a top-level pointwise solve's cells on
 //! `n` threads (D99, D208, D217), which changes no result.
+//! `--compiler <name>` names the EarthSciAST compiler that builds every
+//! document of the plan ([`DataOptions::compiler`]): `native` (the default)
+//! or `xla`, which needs this crate's `xla` feature (and its prebuilt
+//! `xla_extension`). The host stepper runs either; a document the named
+//! compiler cannot build is a load error, never another compiler's.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
@@ -43,7 +48,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
-    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--lanes <n>] [--pooled-lanes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
+    let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--lanes <n>] [--pooled-lanes] [--min-lockstep-lanes <n>] [--serve] <plan dir> <variable>...";
     let mut json_out: Option<PathBuf> = None;
     let mut data = DataOptions::default();
     let mut history = false;
@@ -61,6 +66,12 @@ fn main() {
             "--history" => history = true,
             "--serve" => serve = true,
             "--threads" => threads = args.next().and_then(|n| n.parse().ok()).expect(usage),
+            "--compiler" => {
+                let name = args.next().expect(usage);
+                let c =
+                    earthsci_ast::Compiler::parse_named(&name).unwrap_or_else(|e| panic!("{e}"));
+                data.compiler = Some(c);
+            }
             "--lanes" => lanes = Some(args.next().and_then(|n| n.parse().ok()).expect(usage)),
             "--pooled-lanes" => pooled = true,
             "--min-lockstep-lanes" => {
