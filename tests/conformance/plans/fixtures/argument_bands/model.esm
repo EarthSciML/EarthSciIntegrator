@@ -2,7 +2,7 @@
   "esm": "2.4.0",
   "metadata": {
     "name": "argument_bands",
-    "description": "Planner fixture for D105: terms whose locality comes from what operator references read in their array arguments (argument bands), a vertical face set paired with its cell axis by axes.faces, and an argument on an index set that is no axis, which reaches nothing. Mz, the face fluxes, is data-fed: a constant parameter is no argument variable (D230)."
+    "description": "Planner fixture for D105: terms whose locality comes from what operator references read in their array arguments (argument bands), a vertical face set paired with its cell axis by axes.faces, and an argument on an index set that is no axis, which reaches nothing. Mz, the face fluxes, is data-fed: a constant parameter is no argument variable (D235)."
   },
   "domain": {
     "temporal": {

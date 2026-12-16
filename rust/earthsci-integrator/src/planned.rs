@@ -1198,7 +1198,7 @@ impl Document {
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout; a shifted product
-        // (D231) keeps its own layout.
+        // (D236) keeps its own layout.
         let vals: Vec<Vec<f64>> = self
             .shifts
             .iter()
@@ -1299,12 +1299,12 @@ pub(crate) struct Switching {
     jac: Option<Document>,
     time: Option<Document>,
     /// The products of spec/plan.md §6.6 the adjoint calls, in their
-    /// shifted forms, by kind, built on first use (D231).
+    /// shifted forms, by kind, built on first use (D236).
     products: BTreeMap<String, ShiftedProduct>,
 }
 
 /// A product the adjoint calls in a step's mode (spec/methods.md §16.7,
-/// D231), built on first use: only a gradient needs it.
+/// D236), built on first use: only a gradient needs it.
 pub(crate) struct ShiftedProduct {
     built: std::sync::OnceLock<Result<Option<ShiftedKind>, String>>,
     #[allow(clippy::type_complexity)]
@@ -3406,7 +3406,7 @@ fn load_plan_from<T: Scalar>(
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
         // The operator's sites and their shift states, for its shifted
-        // products (§16.7, D231).
+        // products (§16.7, D236).
         let product_shifts: Option<(Vec<(usize, crate::switching::Site)>, Vec<(String, usize, usize)>)> =
             switch_progs.get(name).map(|sp| {
                 (
@@ -4801,7 +4801,7 @@ pub(crate) struct PlannedHvp {
     out: Vec<(usize, usize)>,
 }
 
-/// What a shifted product is built from (spec/methods.md §16.7, D231).
+/// What a shifted product is built from (spec/methods.md §16.7, D236).
 struct ShiftedProductSpec {
     name: String,
     kind: String,

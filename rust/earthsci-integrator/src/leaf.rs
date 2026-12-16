@@ -1308,7 +1308,7 @@ impl<T: Scalar> LeafSpec<T> {
             let p = self.params(call.p, pbuf, h, call);
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
-            // products hold (spec/methods.md §16.7, D231).
+            // products hold (spec/methods.md §16.7, D236).
             let p = match sw {
                 Some(sw) => sw
                     .held_parameters(p)

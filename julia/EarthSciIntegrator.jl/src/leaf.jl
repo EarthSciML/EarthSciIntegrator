@@ -444,7 +444,7 @@ function _leaf_replay(leaf, u0, p, rec, stops, held; states, visit, qacc, qheld)
     # Switching surfaces (spec/methods.md §16): the forward run's mode
     # decisions, taken again at the same states (their primal values, under
     # a tangent). On the frozen tape a located step is a recorded step, so
-    # the adjoint and the tangent hold each step's mode (§16.7, D231): the
+    # the adjoint and the tangent hold each step's mode (§16.7, D236): the
     # adjoint's steps record the parameters with the mode's shifts, and a
     # sliding step, which combines both sides, is refused.
     sw = leaf_switching(leaf, p)
