@@ -511,9 +511,14 @@ fn switching_gradient(
     model: Option<Value>,
     fd: bool,
 ) -> Result<(f64, Vec<f64>, std::collections::BTreeMap<String, f64>), String> {
-    let tag = if model.is_some() { "_time_adjoint" } else { "_adjoint" };
+    let tag = if model.is_some() {
+        "_time_adjoint"
+    } else {
+        "_adjoint"
+    };
     let out = plan_case(case, alg, tag, |rc| {
-        rc["adjoint"] = json!({"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]});
+        rc["adjoint"] =
+            json!({"functional": {"mean": "M.x", "over": "final"}, "wrt": ["u0", "params:M.*"]});
         if alg == "Rodas4" {
             rc["schedule"]["linsolve"] = "dense_lu".into();
         }
@@ -536,7 +541,10 @@ fn switching_gradient(
     let run = spec.forward(&u0, &p).map_err(|e| e.to_string())?;
     let g = spec.gradient(&run, &p).map_err(|e| e.to_string())?;
     if std::env::var("SWDBG").is_ok() {
-        eprintln!("{case}/{alg}: J {} u0 {:?} p {:?} {:?}", g.functional, g.u0, spec.problem.param_names, g.p);
+        eprintln!(
+            "{case}/{alg}: J {} u0 {:?} p {:?} {:?}",
+            g.functional, g.u0, spec.problem.param_names, g.p
+        );
         for r in &run.tape.records {
             eprintln!("{r:?}");
         }
@@ -575,8 +583,14 @@ fn adjoint_holds_each_steps_mode() {
         let (j, u0, p) = switching_gradient("cross", alg, Some(model.clone()), true)
             .unwrap_or_else(|e| panic!("time/{alg}: {e}"));
         let want = (-1325.0f64 * 0.001).exp();
-        assert!(((j - want) / want).abs() < 1e-5, "time/{alg}: J {j} vs {want}");
-        assert!(((p["M.a"] + 1325.0 * j) / (1325.0 * j)).abs() < 1e-5, "time/{alg}: {p:?}");
+        assert!(
+            ((j - want) / want).abs() < 1e-5,
+            "time/{alg}: J {j} vs {want}"
+        );
+        assert!(
+            ((p["M.a"] + 1325.0 * j) / (1325.0 * j)).abs() < 1e-5,
+            "time/{alg}: {p:?}"
+        );
         assert!(((u0[0] - j) / j).abs() < 1e-6, "time/{alg}: {u0:?}");
         assert_eq!(p["M.x_c"], 0.0);
     }
@@ -584,9 +598,12 @@ fn adjoint_holds_each_steps_mode() {
     // the located step is held, so ∂J/∂a = 1100 (t* = 100 held), ∂J/∂x_c
     // = 0 and ∂J/∂x0 = 1.
     for alg in ["TRBDF2", "Rodas4"] {
-        let (_, u0, p) =
-            switching_gradient("cross", alg, None, false).unwrap_or_else(|e| panic!("cross/{alg}: {e}"));
-        assert!(((p["M.a"] - 1100.0) / 1100.0).abs() < 1e-6, "cross/{alg}: {p:?}");
+        let (_, u0, p) = switching_gradient("cross", alg, None, false)
+            .unwrap_or_else(|e| panic!("cross/{alg}: {e}"));
+        assert!(
+            ((p["M.a"] - 1100.0) / 1100.0).abs() < 1e-6,
+            "cross/{alg}: {p:?}"
+        );
         assert_eq!(p["M.x_c"], 0.0);
         assert_eq!(u0[0], 1.0);
     }

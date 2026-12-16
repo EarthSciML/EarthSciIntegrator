@@ -93,13 +93,32 @@ struct GroupLimit
     n::Int
 end
 function frozen_values(g::GroupLimit, u, p, t)
-    v = frozen_values(g.inner, u, p, t)
+    # A planned limit's document is read only at the group's value, not
+    # collected over every group at each substep.
+    l = g.inner
+    l isa PlannedLimit && return _group_limit_value(g, l.values, u, p, t, forcing_set_for(l.forcing, l.values.resid.prog, t, l.cache))
+    l isa FrozenDocs && return _group_limit_value(g, l, u, p, t, nothing)
+    v = frozen_values(l, u, p, t)
     x = only(v)
     length(x) == 1 && return v
     length(x) == g.n || error("limit document holds $(length(x)) values for $(g.n) groups")
     return [Float64[x[g.γ]]]
 end
 forcing_epochs(g::GroupLimit) = forcing_epochs(g.inner)
+
+"""The value at group `g` of the limit whose document is `F`: [`frozen_values`](@ref) of `F` read at the group's element alone."""
+function _group_limit_value(g::GroupLimit, F::FrozenDocs, u, p, t, fs)
+    ds = only(F.fdofs)
+    length(ds) == 1 || length(ds) == g.n || error("limit document holds $(length(ds)) values for $(g.n) groups")
+    k = length(ds) == 1 ? ds[1] : ds[g.γ]
+    result(du) = [Float64[du[F.resid.perm[k]]]]
+    if eltype(u) === Float64 && eltype(p) === Float64
+        length(u) == length(F.tolf) ||
+            throw(DimensionMismatch("grouped limit state has $(length(u)) values for $(length(F.tolf)) model DOFs"))
+        return evaluate(result, F.resid, u, p, t, fs; model_to_layout = F.tolf)
+    end
+    return evaluate(result, F.resid, frozen_state_vector(F, u), p, t, fs)
+end
 
 """
     restrict_problem(prob, keep, γ, n) -> ToyProblem
@@ -311,16 +330,20 @@ end
 
 """
 The cell programs over a subcycle's group sets, by program (`nothing` for a
-program that has none). The groups share the programs, their workspaces and
-the full-state buffers used when evaluating a restricted leaf.
+program that has none). The groups share the programs and their workspaces.
 """
 struct CellPrograms
     sets::Vector{String}
     progs::IdDict{Any, Any}
-    state_buffers::Vector{Vector{Float64}}
     lock::ReentrantLock
 end
-CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), Vector{Float64}[], ReentrantLock())
+CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), ReentrantLock())
+
+"""A bound state permutation's inverse and its program slots by cell."""
+struct GroupCellSlots
+    canonical::Vector{Int}
+    by_cell::Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}
+end
 
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
@@ -351,7 +374,7 @@ function group_cell_program(prog)
                 any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
             end
             try
-                (EarthSciAST.cell_program(prog, cps.sets), Any[])
+                (EarthSciAST.cell_program(prog, cps.sets), Any[], IdDict{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}}, GroupCellSlots}())
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
@@ -385,7 +408,7 @@ end
 
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
 function group_cells_rhs!(gc, du, U, aux, P, t, set)
-    cp, pool, lk, cells = gc
+    cp, pool, _, lk, cells = gc
     cw = lock(() -> isempty(pool) ? EarthSciAST.rhs_workspace(cp) : pop!(pool), lk)
     try
         EarthSciAST.rhs!(du, cp, cw, U, aux, P, t, set, cells)
@@ -393,6 +416,56 @@ function group_cells_rhs!(gc, du, U, aux, P, t, set)
         lock(() -> push!(pool, cw), lk)
     end
     return du
+end
+
+"""
+    group_cell_slots(gc, prog, perm, model_to_layout = nothing) -> Vector{Tuple{Int, Int}}
+
+The slots of `prog`'s state buffer that its cell program reads at the
+group's cell, each with the canonical DOF that fills it (`perm[i]` is DOF
+`i`'s slot) or 0 for a slot no DOF fills: every element at the cell of every
+state block that carries all the group sets. The cell program reads nothing
+else (it refuses a rule that reads another cell along a group set, and
+leaves out a state without every set), so filling these slots alone gives
+the same result as filling the whole buffer. For a frozen document reading
+the model state, `model_to_layout` maps model DOFs to the frozen layout's
+DOFs before applying `perm`. Found at a cell's first call.
+"""
+function group_cell_slots(gc, prog, perm, model_to_layout = nothing)
+    _, _, bindings, lk, cells = gc
+    return lock(lk) do
+        slots_for_perm = get!(bindings, (perm, model_to_layout)) do
+            canonical = zeros(Int, EarthSciAST.n_states(prog))
+            layout = model_to_layout === nothing ? eachindex(perm) : model_to_layout
+            for (i, k) in enumerate(layout)
+                canonical[perm[k]] = i
+            end
+            GroupCellSlots(canonical, Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}())
+        end
+        get!(slots_for_perm.by_cell, vec(cells)) do
+            out = Tuple{Int, Int}[]
+            layout = EarthSciAST.tile_layout(prog)
+            cps = get(task_local_storage(), :esi_group_cells, nothing).programs
+            slots = Int[]
+            for block in layout.u
+                dims = [findfirst(==(s), block.sets) for s in cps.sets]
+                any(isnothing, dims) && continue
+                strides = block.strides
+                base = block.base
+                for (k, d) in enumerate(dims)
+                    base += (cells[k] - first(block.storage[d])) * strides[d]
+                end
+                others = [d for d in eachindex(block.sets) if !(d in dims)]
+                for idx in Iterators.product((0:(length(block.storage[d]) - 1) for d in others)...)
+                    push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
+                end
+            end
+            for s in sort!(unique!(slots))
+                push!(out, (s, slots_for_perm.canonical[s]))
+            end
+            out
+        end
+    end
 end
 
 """Each group's cell (its index on each group set, the first fastest) of groups of `sizes`."""
@@ -491,6 +564,14 @@ to halve, gives `hmax`.
 """
 function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     leaves = [l for l in allnodes(child) if l isa LeafNode]
+    # The estimate's states are the leaves' DOFs `D`, ascending: its
+    # right-hand side reads and writes no other element of the model state,
+    # so a group's estimate holds the group's elements, not the whole state.
+    # A leaf over the whole state takes every DOF.
+    D = any(l -> l.state === nothing, leaves) ? collect(1:length(u)) :
+        sort!(unique!(reduce(vcat, (l.state.dofs for l in leaves))))
+    at(dofs) = Int[searchsortedfirst(D, j) for j in dofs]
+    tolD = Tolerances(tol.reltol, tol.abstol[D], at(tol.dofs))
     return with_held_inputs() do
         evals = map(leaves) do leaf
             nb = filter(b -> b.second !== :leaf, leaf.bindings)
@@ -502,25 +583,26 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
             with_step_start(a) do
                 freeze!(bound.ops, x, pl, a, hmax)
             end
-            (bound, S, pl)
+            # The leaf's DOFs as positions in `D`.
+            (bound, S === nothing ? nothing : at(S.dofs), pl)
         end
         function f!(out, x, t)
             fill!(out, 0.0)
             with_step_start(a) do
-                for (bound, S, pl) in evals
-                    xs = S === nothing ? x : x[S.dofs]
+                for (bound, pos, pl) in evals
+                    xs = pos === nothing ? x : x[pos]
                     fl = zeros(length(xs))
                     eval_rhs!(fl, bound.ops, xs, pl, t)
-                    if S === nothing
+                    if pos === nothing
                         out .+= fl
                     else
-                        out[S.dofs] .+= fl
+                        out[pos] .+= fl
                     end
                 end
             end
             return out
         end
-        h, nf = initial_step(f!, collect(Float64, u), a, order, tol, 0.0, hmax; small = 1.0e-6 * hmax)
+        h, nf = initial_step(f!, collect(Float64, view(u, D)), a, order, tolD, 0.0, hmax; small = 1.0e-6 * hmax)
         run.nf += nf * length(evals)
         _first_pair_size(a, h, hmax)
     end
@@ -661,7 +743,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             end
             # Near a switch at the trial's start, the regime labels can
             # differ even when the states agree to tolerance.
-            E = y1 !== nothing ? error_norm(y2 .- y1, y, y2, tol) :
+            E = y1 !== nothing ? error_norm(_pair_difference(y2, y1), y, y2, tol) :
                 all(j -> isfinite(y2[j]), tol.dofs) && all(j -> isfinite(y2[j]), tol.skipped) ? 0.0 : NaN
             # D223: a failed comparison across regimes can include a
             # jump. Estimate the error of the two halves against four
@@ -682,7 +764,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 finally
                     discard_trial!()
                 end
-                y4 === nothing || (E = 2 * error_norm(y4 .- y2, y, y2, tol))
+                y4 === nothing || (E = 2 * error_norm(_pair_difference(y4, y2), y, y2, tol))
             end
             if isfinite(E) && E <= 1
                 if probe
@@ -791,6 +873,12 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
     end
     return u, n
 end
+
+"""
+`a .- b` taken element by element where it is read, not formed: the error
+norm of a pair reads it only at the group's error elements.
+"""
+_pair_difference(a, b) = Broadcast.instantiate(Broadcast.broadcasted(-, a, b))
 
 """
 Four steps on the pre-switch interval, with the same starting regime as the

@@ -283,9 +283,125 @@ impl Rosenbrock {
         t: f64,
         h: f64,
     ) -> Option<f64> {
+        jac(&mut w.jac, un, t);
+        self.factor_formed(w, h)
+    }
+
+    /// The transformed form's stage state `U_i = u_n + Σ_{j<i} A_ij k_j`
+    /// into `w.y[i]`, `i > 0`, from `w.y[0] = u_n` and the earlier stages'
+    /// increments: one phase of [`Rosenbrock::step`], shared with the
+    /// lock-step lane kernel ([`crate::ros_lanes`]) so that both compute
+    /// it with the same operations.
+    pub fn stage_state<T: Scalar>(&self, w: &mut RosWork<T>, i: usize) {
+        let RosForm::Transformed { a, .. } = &self.form else {
+            unreachable!("a transformed-form phase")
+        };
+        let (lo, hi) = w.y.split_at_mut(i);
+        let yi = &mut hi[0];
+        yi.copy_from_slice(&lo[0]);
+        for j in 0..i {
+            if a[i][j] != 0.0 {
+                let coef = T::from_f64(a[i][j]);
+                for (y, &kv) in yi.iter_mut().zip(w.k[j].iter()) {
+                    *y += coef * kv;
+                }
+            }
+        }
+    }
+
+    /// Whether the transformed form's stage `i` evaluates `f` (it does not
+    /// when it reuses stage `i − 1`'s value).
+    pub fn stage_evaluates(&self, i: usize) -> bool {
+        match &self.form {
+            RosForm::Transformed { reuse_f, .. } => !reuse_f[i],
+            RosForm::Ode23s { .. } => true,
+        }
+    }
+
+    /// The transformed form's stage solve: with `w.fs` holding stage `i`'s
+    /// `f` value, `r_i = (f_i + dtd_i·f_t) + Σ_j dtC_ij k_j` and
+    /// `k_i = Ŵ⁻¹ r_i` into `w.k[i]`. One phase of [`Rosenbrock::step`].
+    pub fn stage_solve<T: Scalar>(&self, w: &mut RosWork<T>, i: usize, h: f64, has_ft: bool) {
+        let RosForm::Transformed { cmat, d, .. } = &self.form else {
+            unreachable!("a transformed-form phase")
+        };
+        // r_i = (f_i + dtd_i·f_t) + Σ_j dtC_ij k_j.
+        w.r.copy_from_slice(&w.fs);
+        if has_ft && d[i] != 0.0 {
+            let dtd = T::from_f64(h * d[i]);
+            for (r, &x) in w.r.iter_mut().zip(w.ft.iter()) {
+                *r += dtd * x;
+            }
+        }
+        if (0..i).any(|j| cmat[i][j] != 0.0) {
+            let ki = &mut w.k[i];
+            ki.iter_mut().for_each(|x| *x = T::zero());
+            for j in 0..i {
+                if cmat[i][j] != 0.0 {
+                    let coef = T::from_f64(cmat[i][j] / h);
+                    let (lo, hi) = w.k.split_at_mut(i);
+                    for (sv, &kv) in hi[0].iter_mut().zip(lo[j].iter()) {
+                        *sv += coef * kv;
+                    }
+                }
+            }
+            // M s_i: dropped on an algebraic row (spec/methods.md §14.2).
+            if let Some(m) = &w.mass {
+                for (sv, &a) in w.k[i].iter_mut().zip(m.iter()) {
+                    if a {
+                        *sv = T::zero();
+                    }
+                }
+            }
+            for (r, &sv) in w.r.iter_mut().zip(w.k[i].iter()) {
+                *r += sv;
+            }
+        }
+        w.lu.solve(&mut w.r);
+        w.k[i].copy_from_slice(&w.r);
+    }
+
+    /// The transformed form's end: `u_{n+1} = u_n + Σ_i b_i k_i` into
+    /// `w.unew` and, when `norm` is given and the method has an estimate,
+    /// the norm of `e = Σ_i b̃_i k_i`. One phase of [`Rosenbrock::step`].
+    pub fn finish<T: Scalar>(
+        &self,
+        w: &mut RosWork<T>,
+        un: &[T],
+        norm: Option<&mut NormFn<'_, T>>,
+    ) -> RosOutcome {
+        let RosForm::Transformed { b, btilde, .. } = &self.form else {
+            unreachable!("a transformed-form phase")
+        };
+        w.unew.copy_from_slice(un);
+        for (i, &bi) in b.iter().enumerate() {
+            if bi != 0.0 {
+                let coef = T::from_f64(bi);
+                for (u, &kv) in w.unew.iter_mut().zip(w.k[i].iter()) {
+                    *u += coef * kv;
+                }
+            }
+        }
+        let (Some(norm), Some(bt)) = (norm, btilde) else {
+            return RosOutcome::Done(None);
+        };
+        w.e.iter_mut().for_each(|v| *v = 0.0);
+        for (i, &bti) in bt.iter().enumerate() {
+            if bti != 0.0 {
+                for (e, &kv) in w.e.iter_mut().zip(w.k[i].iter()) {
+                    *e += bti * kv.to_f64();
+                }
+            }
+        }
+        RosOutcome::Done(Some(norm(&w.e, un, &w.unew)))
+    }
+
+    /// Factors `σI − J` with `σ = 1/(h·γ)` from the Jacobian already in
+    /// `w.jac` ([`Rosenbrock::factor_w`] without forming `J`). Returns `σ`,
+    /// or `None` when singular.
+    pub fn factor_formed<T: Scalar>(&self, w: &mut RosWork<T>, h: f64) -> Option<f64> {
         let dtgamma = h * self.w_gamma();
         let sigma = 1.0 / dtgamma;
-        jac(&mut w.jac, un, t);
         w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
         if w.lu.factor(&w.w) {
             Some(sigma)
@@ -331,91 +447,18 @@ impl Rosenbrock {
         };
         w.y[0].copy_from_slice(un);
         match &self.form {
-            RosForm::Transformed {
-                a,
-                cmat,
-                c,
-                d,
-                b,
-                btilde,
-                reuse_f,
-                ..
-            } => {
-                let s = self.stages;
-                for i in 0..s {
+            RosForm::Transformed { c, reuse_f, .. } => {
+                for i in 0..self.stages {
                     if i > 0 {
-                        let (lo, hi) = w.y.split_at_mut(i);
-                        let yi = &mut hi[0];
-                        yi.copy_from_slice(&lo[0]);
-                        for j in 0..i {
-                            if a[i][j] != 0.0 {
-                                let coef = T::from_f64(a[i][j]);
-                                for (y, &kv) in yi.iter_mut().zip(w.k[j].iter()) {
-                                    *y += coef * kv;
-                                }
-                            }
-                        }
+                        self.stage_state(w, i);
                     }
                     if !reuse_f[i] {
                         f(&mut w.fs, &w.y[i], t + c[i] * h);
                         w.nf += 1;
                     }
-                    // r_i = (f_i + dtd_i·f_t) + Σ_j dtC_ij k_j.
-                    w.r.copy_from_slice(&w.fs);
-                    if has_ft && d[i] != 0.0 {
-                        let dtd = T::from_f64(h * d[i]);
-                        for (r, &x) in w.r.iter_mut().zip(w.ft.iter()) {
-                            *r += dtd * x;
-                        }
-                    }
-                    if (0..i).any(|j| cmat[i][j] != 0.0) {
-                        let ki = &mut w.k[i];
-                        ki.iter_mut().for_each(|x| *x = T::zero());
-                        for j in 0..i {
-                            if cmat[i][j] != 0.0 {
-                                let coef = T::from_f64(cmat[i][j] / h);
-                                let (lo, hi) = w.k.split_at_mut(i);
-                                for (sv, &kv) in hi[0].iter_mut().zip(lo[j].iter()) {
-                                    *sv += coef * kv;
-                                }
-                            }
-                        }
-                        // M s_i: dropped on an algebraic row (spec/methods.md §14.2).
-                        if let Some(m) = &w.mass {
-                            for (sv, &a) in w.k[i].iter_mut().zip(m.iter()) {
-                                if a {
-                                    *sv = T::zero();
-                                }
-                            }
-                        }
-                        for (r, &sv) in w.r.iter_mut().zip(w.k[i].iter()) {
-                            *r += sv;
-                        }
-                    }
-                    w.lu.solve(&mut w.r);
-                    w.k[i].copy_from_slice(&w.r);
+                    self.stage_solve(w, i, h, has_ft);
                 }
-                w.unew.copy_from_slice(un);
-                for (i, &bi) in b.iter().enumerate() {
-                    if bi != 0.0 {
-                        let coef = T::from_f64(bi);
-                        for (u, &kv) in w.unew.iter_mut().zip(w.k[i].iter()) {
-                            *u += coef * kv;
-                        }
-                    }
-                }
-                let (Some(norm), Some(bt)) = (norm, btilde) else {
-                    return RosOutcome::Done(None);
-                };
-                w.e.iter_mut().for_each(|v| *v = 0.0);
-                for (i, &bti) in bt.iter().enumerate() {
-                    if bti != 0.0 {
-                        for (e, &kv) in w.e.iter_mut().zip(w.k[i].iter()) {
-                            *e += bti * kv.to_f64();
-                        }
-                    }
-                }
-                RosOutcome::Done(Some(norm(&w.e, un, &w.unew)))
+                self.finish(w, un, norm)
             }
             RosForm::Ode23s { d, c32 } => {
                 let sig = T::from_f64(sigma);
@@ -530,6 +573,20 @@ pub struct RosWork<T> {
     e: Vec<f64>,
     /// Right-hand-side evaluations made, cumulative.
     pub nf: usize,
+}
+
+impl<T> RosWork<T> {
+    /// Stage `i`'s `f` output buffer and its state `U_i`, for a caller that
+    /// evaluates the stage's right-hand side itself (the lock-step lane
+    /// kernel, [`crate::ros_lanes`]); then [`Rosenbrock::stage_solve`].
+    pub fn stage_rhs_io(&mut self, i: usize) -> (&mut [T], &[T]) {
+        (&mut self.fs, &self.y[i])
+    }
+
+    /// The `f_t(u_n, t_n)` buffer, for a caller that forms it itself.
+    pub fn ft_mut(&mut self) -> &mut [T] {
+        &mut self.ft
+    }
 }
 
 #[cfg(test)]

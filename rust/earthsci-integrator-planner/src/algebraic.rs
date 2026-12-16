@@ -2074,10 +2074,15 @@ fn resolve_ptc(p: &Value) -> Value {
         Some(Value::String(s)) if s == "uncapped" => json!("uncapped"),
         g => json!(g.and_then(Value::as_f64).unwrap_or(2.0)),
     };
-    json!({
+    let mut out = json!({
         "dt0": p.get("dt0").and_then(Value::as_f64).unwrap_or(1.0e-3),
         "growth": growth,
-    })
+    });
+    // D234: the step floor has no default; a plan without it is unchanged.
+    if let Some(m) = p.get("dt_min").and_then(Value::as_f64) {
+        out["dt_min"] = json!(m);
+    }
+    out
 }
 
 /// A `recover` action as written, but a `{"method": M}` step with `M`'s

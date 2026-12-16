@@ -96,8 +96,8 @@ EarthSciIntegrator.vjp_p!(::NoJacDecay, out, u, p, t, w) = out
             )
         )
         run = forward!(build_run(xcase("", "toy:advection_reaction", ar, Dict("dt" => 0.05), [0, 0.1])["run_config"]; tspan = (0, 0.1)))
-        @test run.root.imex[1].ops == (run.prob.operators["transport"],)
-        @test run.root.imex[2].ops == (run.prob.operators["reaction"],)
+        @test run.root.imex[1].ops == [run.prob.operators["transport"]]
+        @test run.root.imex[2].ops == [run.prob.operators["reaction"]]
         # "linearized" runs as asked, also with a linear implicit part: on forced_decay,
         # whose implicit part depends on t, it evaluates f_I at (uₙ, tₙ) instead of
         # (u_{n+1}, tₙ + h), so the two differ; reaction (linear, autonomous) they agree to roundoff.

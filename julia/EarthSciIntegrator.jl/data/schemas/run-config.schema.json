@@ -598,6 +598,10 @@
             "growth": {
               "description": "The cap on the pseudo-time step's growth factor, or \"uncapped\" for switched evolution relaxation (spec/methods.md §15.4, D125).",
               "oneOf": [{"type": "number", "exclusiveMinimum": 1}, {"const": "uncapped"}]
+            },
+            "dt_min": {
+              "description": "The least pseudo-time step the step control leaves: after each update the step is raised to dt_min if it fell below it, so the flow keeps moving where the residual stalls on a plateau (spec/methods.md §15.4, D234). No floor when absent.",
+              "$ref": "#/$defs/positiveNumber"
             }
           }
         },

@@ -3,8 +3,9 @@
 //! the files `plan` of the run config on disk gives, byte for byte.
 
 use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::error::codes::SUBCYCLE_GROUP_COUPLED;
 use earthsci_integrator_planner::numeric;
-use earthsci_integrator_planner::{plan, plan_in_memory, Options};
+use earthsci_integrator_planner::{plan, plan_in_memory, Options, PlanError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,68 @@ fn frozen_and_rhs_only_operators_keep_recurrence_structure() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn composed_indices_keep_their_locality_and_group_checks() {
+    let reverse = |source| {
+        json!({
+            "op": "faq",
+            "args": [],
+            "output_idx": ["i"],
+            "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "index", "args": [source, {"op": "-", "args": [9, "i"]}]}
+        })
+    };
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "composed-indices"},
+        "solver": {"time_span": {"start": 0, "end": 1}},
+        "index_sets": {"cell": {"kind": "interval", "size": 8}},
+        "models": {"M": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "reversed": {"type": "unknown", "shape": ["cell"]}
+            },
+            "equations": [
+                {"lhs": "reversed", "rhs": reverse("u")},
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"}, "rhs": reverse("reversed")}
+            ]
+        }}
+    });
+    let mut rc = json!({
+        "esm_integrator": "0.1.0",
+        "model": "model.esm",
+        "axes": {"horizontal": ["cell"]},
+        "schedule": "auto",
+        "step": {"dt": 1}
+    });
+    let model = serde_json::to_vec(&model).unwrap();
+    let plan = |rc: &serde_json::Value| {
+        plan_in_memory(
+            "composed.run.json",
+            &serde_json::to_vec(rc).unwrap(),
+            &model,
+            &Options::default(),
+            &AstDiffBands,
+        )
+    };
+
+    // The composed column index is 9 - (9 - i). Its spelling matters to
+    // locality and group checks, even though its points coincide with i.
+    let planned = plan(&rc).unwrap();
+    assert!(planned.operators.contains_key("default_global"));
+
+    rc["operators"] = json!({"advance": {"select": {"variables": "M.u"}}});
+    rc["schedule"] = json!({
+        "subcycle": {"leaf": "advance", "alg": "ForwardEuler", "dt": "step"},
+        "group": ["cell"],
+        "limits": [{"max": 1}]
+    });
+    match plan(&rc) {
+        Err(PlanError::Refused(r)) => assert_eq!(r.code, SUBCYCLE_GROUP_COUPLED, "{r:?}"),
+        other => panic!("expected a group coupling refusal, got {other:?}"),
     }
 }
 

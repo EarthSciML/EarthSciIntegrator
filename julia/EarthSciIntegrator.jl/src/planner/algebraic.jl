@@ -1204,6 +1204,7 @@ function resolve_method(ctx, meth::AbstractDict, op)
         p = meth["ptc"]
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
+        haskey(p, "dt_min") && (out["ptc"]["dt_min"] = Float64(p["dt_min"]))  # D234: only when given
     elseif haskey(meth, "relax")
         out["relax"] = Dict{String, Any}(
             String(k) => Dict{String, Any}(String(z) => String(o) for (z, o) in v) for (k, v) in meth["relax"] if k != "group"
@@ -1251,6 +1252,7 @@ function resolve_recover(a)
         p = mm["ptc"]
         g = get(p, "growth", 2.0)
         out["ptc"] = Dict{String, Any}("dt0" => Float64(get(p, "dt0", 1.0e-3)), "growth" => g == "uncapped" ? "uncapped" : Float64(g))
+        haskey(p, "dt_min") && (out["ptc"]["dt_min"] = Float64(p["dt_min"]))  # D234: only when given
     else
         out["newton"] = Dict{String, Any}(k => v for (k, v) in mm["newton"])
         out["linesearch"] = get(mm, "linesearch", "none")

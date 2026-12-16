@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+snapshot() {
+  if [[ ! -d "$1" ]]; then
+    return
+  fi
+  cd "$1"
+
+  if [[ -d compiled ]]; then
+    # Julia touches reused .ji files and publishes new files by renaming them
+    # into place. Keep the inode to detect replacements at the same path.
+    # EarthSciIntegrator itself is recompiled as the checkout changes.
+    find compiled -maxdepth 3 -path 'compiled/*/EarthSciIntegrator' -prune -o \
+      -type f \( -name '*.ji' -o -name '*.so' \) -printf '%p %i %s\n'
+  fi
+  if [[ -d packages ]]; then
+    find packages -mindepth 2 -maxdepth 2 -type d -print
+  fi
+  if [[ -d artifacts ]]; then
+    find artifacts -mindepth 1 -maxdepth 1 -type d -print
+  fi
+}
+
+case "$1" in
+  key)
+    # An unpinned registry can resolve new versions on each run. Within a
+    # month, restore the newest saved depot and give each save its own key.
+    # A fresh prefix each UTC month drops superseded package and artifact
+    # trees from subsequent archives.
+    base="integrator-julia-v2-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
+    prefix="$base-$2"
+    printf 'key=%s-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+    restore_keys="$prefix-"
+
+    # A reusable workflow inherits the caller's workflow ref and push event.
+    if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
+          "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" ]]; then
+      echo 'write=true'
+    else
+      # Restore-only jobs can reuse last month's depot while main seeds a
+      # fresh one. Keep the writer scoped to the current month for pruning.
+      previous_month=$(date -u -d "$2-01 -1 month" +%Y-%m)
+      restore_keys+=$'\n'"$base-$previous_month-"
+    fi
+    printf 'restore-keys<<EOF\n%s\nEOF\n' "$restore_keys"
+    ;;
+  snapshot)
+    snapshot "$2" | LC_ALL=C sort
+    ;;
+  changed)
+    additions=$(LC_ALL=C comm -13 "$2" "$3")
+    if [[ -n "$additions" ]]; then
+      echo 'changed=true'
+    fi
+    ;;
+  *)
+    echo "Usage: $0 {key MONTH|snapshot DEPOT|changed BEFORE AFTER}" >&2
+    exit 2
+    ;;
+esac

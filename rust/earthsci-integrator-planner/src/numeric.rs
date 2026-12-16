@@ -619,11 +619,28 @@ type CellEval =
     dyn FnMut(&[f64], &[f64], f64, &ForcingSet, &[i32], &mut [f64]) -> Result<(), String> + Send;
 
 /// A compiled evaluation at cells, with a factory for each caller's workspace.
-pub struct CellProgram(Box<dyn Fn() -> Box<CellEval> + Send + Sync>);
+pub struct CellProgram {
+    make: Box<dyn Fn() -> Box<CellEval> + Send + Sync>,
+    reads: Arc<CellReads>,
+}
+
+/// The runs `(canonical start, program offset, length)` of a cell
+/// program's reads at one cell.
+type CellRuns = Arc<[(usize, usize, usize)]>;
+
+/// Per cell, the runs of the canonical state a cell program reads there
+/// (see [`Program::cell_runs`]), found at a cell's first call. `None` when
+/// the program's layout does not allow it: then every call copies the
+/// whole of what the program reads.
+struct CellReads {
+    sets: Vec<String>,
+    by_cell: Mutex<HashMap<Vec<i32>, Option<CellRuns>>>,
+}
 
 /// A caller's evaluator and its program-layout state, parameters and result.
 pub struct CellScratch {
     eval: Box<CellEval>,
+    reads: Arc<CellReads>,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -941,15 +958,120 @@ impl Program {
             return None;
         }
         let compiled = Arc::new(self.prog.cell_program(sets, capacity).ok()?);
-        Some(CellProgram(Box::new(move || {
-            let program = Arc::clone(&compiled);
-            let mut workspace = program.new_workspace();
-            Box::new(move |u, p, t, forcing, cells, du| {
-                program
-                    .eval_cells_into(u, &[], p, t, forcing, cells, du, &mut workspace)
-                    .map_err(|e| format!("EarthSciAST evaluation at cells: {e}"))
-            })
-        })))
+        Some(CellProgram {
+            make: Box::new(move || {
+                let program = Arc::clone(&compiled);
+                let mut workspace = program.new_workspace();
+                Box::new(move |u, p, t, forcing, cells, du| {
+                    program
+                        .eval_cells_into(u, &[], p, t, forcing, cells, du, &mut workspace)
+                        .map_err(|e| format!("EarthSciAST evaluation at cells: {e}"))
+                })
+            }),
+            reads: Arc::new(CellReads {
+                sets: sets.to_vec(),
+                by_cell: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    /// The runs `(canonical start, program offset, length)` of `entries`
+    /// (blocks of the canonical state in the program's layout, as
+    /// [`Program::state_map`] lists them) that lie on the cell `cell` (its
+    /// 1-based indices on `sets`): every element of every state block that
+    /// carries all of `sets` and is at those indices. A cell program over
+    /// `sets` reads a state only at its listed cells (it refuses a rule
+    /// that reads another cell along a cell set, and leaves out a state
+    /// without every cell set), so these runs of the program's read map are
+    /// all a call at `cell` can read; for a written map they are all it
+    /// writes. `None` when a block's offset in the program's layout is not
+    /// its offset in the state layout.
+    pub fn cell_runs(
+        &self,
+        entries: &[(usize, usize, usize)],
+        sets: &[String],
+        cell: &[i32],
+    ) -> Option<Vec<(usize, usize, usize)>> {
+        let mut by_off: Vec<(usize, usize, usize)> = entries.to_vec();
+        by_off.sort_by_key(|&(_, off, _)| off);
+        let mut slots = Vec::new();
+        for b in &self.prog.layout().u {
+            let len = b.len();
+            if len == 0 {
+                continue;
+            }
+            // Only blocks the entries touch.
+            let first = by_off.partition_point(|&(_, off, n)| off + n <= b.base);
+            if by_off
+                .get(first)
+                .is_none_or(|&(_, off, _)| off >= b.base + len)
+            {
+                continue;
+            }
+            if self.blocks.get(&b.name).map(|r| r.0) != Some(b.base) {
+                return None;
+            }
+            let dims: Option<Vec<usize>> = sets
+                .iter()
+                .map(|s| b.sets.iter().position(|x| x == s))
+                .collect();
+            let Some(dims) = dims else {
+                continue;
+            };
+            let mut base = b.base;
+            for (&d, &c) in dims.iter().zip(cell) {
+                let (lo, hi) = b.storage[d];
+                let c = i64::from(c);
+                if c < lo || c > hi {
+                    return None;
+                }
+                base += (c - lo) as usize * b.strides[d];
+            }
+            // Every combination of the other axes, first axis fastest.
+            let others: Vec<(usize, usize)> = (0..b.sets.len())
+                .filter(|d| !dims.contains(d))
+                .map(|d| {
+                    let (lo, hi) = b.storage[d];
+                    ((hi - lo + 1).max(0) as usize, b.strides[d])
+                })
+                .collect();
+            let count: usize = others.iter().map(|&(n, _)| n).product();
+            let mut idx = vec![0usize; others.len()];
+            for _ in 0..count {
+                let off = base
+                    + idx
+                        .iter()
+                        .zip(&others)
+                        .map(|(&i, &(_, st))| i * st)
+                        .sum::<usize>();
+                slots.push(off);
+                for (i, &(n, _)) in idx.iter_mut().zip(&others) {
+                    *i += 1;
+                    if *i < n {
+                        break;
+                    }
+                    *i = 0;
+                }
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for off in slots {
+            let k = by_off.partition_point(|&(_, o, n)| o + n <= off);
+            let Some(&(start, o, n)) = by_off.get(k) else {
+                continue;
+            };
+            if off < o || off >= o + n {
+                continue;
+            }
+            let j = start + (off - o);
+            match runs.last_mut() {
+                Some((s0, o0, l)) if *s0 + *l == j && *o0 + *l == off => *l += 1,
+                _ => runs.push((j, off, 1)),
+            }
+        }
+        Some(runs)
     }
 
     /// The buffers of one caller of [`Program::eval_cells_with`] for the
@@ -957,7 +1079,8 @@ impl Program {
     pub fn cell_scratch(&self, cp: &CellProgram) -> CellScratch {
         let n = self.prog.n_states();
         CellScratch {
-            eval: (cp.0)(),
+            eval: (cp.make)(),
+            reads: Arc::clone(&cp.reads),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -999,9 +1122,79 @@ impl Program {
         cells: &[i32],
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        for &(start, off, len) in &self.map {
-            for k in 0..len {
-                s.u[off + k] = u(start + k);
+        self.fill_cells(s, u, p, extra, cells);
+        (s.eval)(&s.u, &s.p, t, fs, cells, &mut s.du)?;
+        Ok(g(&s.du))
+    }
+
+    /// [`Program::eval_cells_with_extra`] with the evaluation done by
+    /// `eval(u, p, du)` on the program-layout state, parameters and result
+    /// instead of the cell program itself: `eval` must write, at every
+    /// listed cell, what the cell program writes there (an evaluation of
+    /// the same cells through another lane program, D231).
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cells_by<R>(
+        &self,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+        eval: impl FnOnce(&[f64], &[f64], &mut [f64]) -> Result<(), String>,
+        g: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        self.fill_cells(s, u, p, extra, cells);
+        eval(&s.u, &s.p, &mut s.du)?;
+        Ok(g(&s.du))
+    }
+
+    /// Writes into `s` what a cell program reads at `cells`: the canonical
+    /// state's runs there, the states `extra` and the parameters.
+    fn fill_cells(
+        &self,
+        s: &mut CellScratch,
+        u: impl Fn(usize) -> f64,
+        p: impl Fn(usize) -> f64,
+        extra: &[(usize, &[f64])],
+        cells: &[i32],
+    ) {
+        // Only what the program can read at the listed cells; the other
+        // elements of `s.u` are never read.
+        let d = s.reads.sets.len();
+        let mut whole = false;
+        for cell in cells.chunks_exact(d.max(1)) {
+            let runs = {
+                let mut by_cell = s.reads.by_cell.lock().expect("cell reads");
+                match by_cell.get(cell) {
+                    Some(r) => r.clone(),
+                    None => {
+                        let r = self
+                            .cell_runs(&self.read_map, &s.reads.sets, cell)
+                            .map(Arc::from);
+                        by_cell.insert(cell.to_vec(), r.clone());
+                        r
+                    }
+                }
+            };
+            match runs {
+                Some(runs) => {
+                    for &(start, off, len) in runs.iter() {
+                        for k in 0..len {
+                            s.u[off + k] = u(start + k);
+                        }
+                    }
+                }
+                None => {
+                    whole = true;
+                    break;
+                }
+            }
+        }
+        if whole || d == 0 {
+            for &(start, off, len) in &self.read_map {
+                for k in 0..len {
+                    s.u[off + k] = u(start + k);
+                }
             }
         }
         for &(off, vals) in extra {
@@ -1010,8 +1203,6 @@ impl Program {
         for (i, slot) in s.p.iter_mut().enumerate() {
             *slot = p(i);
         }
-        (s.eval)(&s.u, &s.p, t, fs, cells, &mut s.du)?;
-        Ok(g(&s.du))
     }
 
     /// The names of the program's forcing slots, in slot order.

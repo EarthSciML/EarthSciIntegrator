@@ -23,6 +23,7 @@ pub mod initdt;
 pub mod linalg;
 pub mod norm;
 pub mod reduction;
+pub mod ros_lanes;
 pub mod rosenbrock;
 pub mod scalar;
 mod sparse_block;

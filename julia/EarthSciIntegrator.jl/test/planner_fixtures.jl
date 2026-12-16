@@ -601,7 +601,10 @@ const PLAN_FILES = String[]
         @test EarthSciIntegrator.gershgorin(J, [3]) == 0.0
     end
 
-    @testset "fixture $fixture/$case" for (fixture, case) in fixture_cases()
+    cases = fixture_cases()
+    frozen_cases = ("frozen", "frozen_auto")
+    @test all(case -> ("assembly_inline", case) in cases, frozen_cases)
+    @testset "fixture $fixture/$case" for (fixture, case) in cases
         key = "$fixture/$case"
         # `validate = "full"` (D188): the band-value files need ForwardDiff's
         # values, which only the numerical checks compute.
@@ -635,14 +638,11 @@ const PLAN_FILES = String[]
         # (§5.2.2, §5.4): on each horizontal axis its offsets reach exactly
         # the radius, -l to u.
         if any(o -> haskey(p["operators"][o]["structure"], "stencil"), ops)
-            horizontal = EarthSciIntegrator.plan_context(
-                EarthSciIntegrator.read_inputs(joinpath(PFIX, fixture, "$case.run.json")), DiffBackend()
-            ).axes.horizontal
             for o in ops
                 st = p["operators"][o]["structure"]
                 haskey(st, "stencil") || continue
                 rad = p["operators"][o]["locality"]["radius"]
-                for (i, X) in enumerate(horizontal)
+                for (i, X) in enumerate(d.ctx.axes.horizontal)
                     offs = [v[i] for v in st["stencil"]["footprint"]]
                     @test (-minimum(offs), maximum(offs)) == Tuple(rad[X])
                 end
@@ -783,6 +783,22 @@ const PLAN_FILES = String[]
             s = bv["samples"][1]
             @test issorted(s["entries"]; by = e -> (e[1], e[2]))
             @test s["t"] == p["time"]["start"] + (p["time"]["end"] - p["time"]["start"]) * 0.25
+        end
+        if fixture == "assembly_inline" && case in frozen_cases
+            # D151: a frozen-only operator has no Jacobian or numerical
+            # checks, and supplies a fallback stiffness classification.
+            @testset "frozen-only pbl (D151)" begin
+                @test !haskey(p["derived"], "derived/pbl.jacobian.esm")
+                @test !isfile(joinpath(dir, "derived", "pbl.jacobian.esm"))
+                @test !isfile(joinpath(dir, "validation", "pbl.bandvalues.json"))
+                for o in ("radiation", "microphysics")
+                    @test haskey(p["derived"], "derived/$o.jacobian.esm")
+                    @test isfile(joinpath(dir, "validation", "$o.bandvalues.json"))
+                end
+                @test [v["check"] for v in p["validation"] if get(v, "operator", nothing) == "pbl"] == ["non_empty"]
+                @test p["operators"]["pbl"]["stiffness"] ==
+                    Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
+            end
         end
         # The golden (§9): a missing one is a failure, not a skip.
         golden = joinpath(PFIX, fixture, "$case.golden")
@@ -926,26 +942,6 @@ const PLAN_FILES = String[]
         dd = EarthSciIntegrator.DerivedDocument(doc)
         @test occursin("1267650600228229401496703205376", dd.bytes)
         @test EarthSciAST.serialize_esm_file(dd.file) == EarthSciAST.serialize_esm_file(EarthSciAST.load_string(dd.bytes))
-    end
-
-    # D151: an operator the schedule runs only frozen gets no Jacobian
-    # document, no `band_model` check and no band values; its stiffness, where
-    # rules 1–3 do not classify it, is `nonstiff` from source `frozen`.
-    @testset "an operator run only frozen has no Jacobian ($case)" for case in ("frozen", "frozen_auto")
-        d = EarthSciIntegrator.plan(joinpath(PFIX, "assembly_inline", "$case.run.json"); validate = "full")
-        dir = mktempdir()
-        write_plan(d, dir; bandvalues = true)
-        p = JSON.parsefile(joinpath(dir, "plan.json"))
-        @test !haskey(p["derived"], "derived/pbl.jacobian.esm")
-        @test !isfile(joinpath(dir, "derived", "pbl.jacobian.esm"))
-        @test !isfile(joinpath(dir, "validation", "pbl.bandvalues.json"))
-        for o in ("radiation", "microphysics")
-            @test haskey(p["derived"], "derived/$o.jacobian.esm")
-            @test isfile(joinpath(dir, "validation", "$o.bandvalues.json"))
-        end
-        @test [v["check"] for v in p["validation"] if get(v, "operator", nothing) == "pbl"] == ["non_empty"]
-        @test p["operators"]["pbl"]["stiffness"] ==
-            Dict("class" => "nonstiff", "source" => case == "frozen" ? "run_config" : "frozen")
     end
 
     # The 18 scalar unknowns per cell block exceed the automatic threshold.
@@ -1298,12 +1294,14 @@ const PLAN_FILES = String[]
         # The probe itself succeeds, so planning does not split it.
         @test probe !== nothing
         # Band for band, in order, every field `serialize_band` writes (but
-        # `coef`) equals each term's bands from its own document.
-        individual_dicts = [EarthSciIntegrator.term_band_dicts(b, ctx, t) for t in terms]
+        # `coef`) equals each term's bands from its own document. Reuse the
+        # isolated differentiation for the direct and serialized comparisons.
+        individual_entries = [EarthSciIntegrator.term_entries(b, ctx, t) for t in terms]
+        individual_dicts = [map(EarthSciIntegrator.band_json, entries) for entries in individual_entries]
         @test probe == individual_dicts
         # all_term_bands gives the same, every field of every BandEntry.
         fields(x) = ntuple(i -> getfield(x, i), fieldcount(typeof(x)))
-        individual_fields = [map(fields, EarthSciIntegrator.term_bands(b, ctx, t)) for t in terms]
+        individual_fields = [map(en -> fields(BandEntry(en)), entries) for entries in individual_entries]
         @test [map(fields, x) for x in EarthSciIntegrator.all_term_bands(b, ctx, terms)] == individual_fields
         # A BandEntry read from EarthSciASTDiff's entry equals one read from
         # `serialize_band`'s dictionary.

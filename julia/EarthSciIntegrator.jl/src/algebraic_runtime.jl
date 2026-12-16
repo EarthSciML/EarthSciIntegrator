@@ -289,6 +289,7 @@ struct SolveMethod
     per_block::Bool                  # step_scope block (D172): each block of the linsolve takes its own line search or pseudo-time step
     relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
+    dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -334,7 +335,7 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept"
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0))
     )
 end
 
@@ -390,7 +391,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false
+        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0))
     )
 end
 
@@ -1007,6 +1008,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 # Keep the shift for a zero-residual block while other blocks iterate.
                 m.per_block && isinf(m.growth) && gn[k] == 0 && continue
                 δ[k] *= gn[k] == 0 ? m.growth : min(m.growth, go[k] / gn[k])
+                # D234: the step never falls below dt_min.
+                δ[k] = max(δ[k], m.dt_min)
             end
             z, g, r, n = znew, gnew, rnew, nnew
         else
@@ -1830,10 +1833,10 @@ row's slot in the residual document's output, and `fat` per frozen observed,
 per element, its slot in the frozen residual document's output and its cell
 (0 on a cell no unknown is on).
 """
-struct RelaxCells{O, C1, C2}
+struct RelaxCells{O}
     op::O
-    rcp::C1
-    fcp::C2
+    rcp::Any                        # cell programs, untyped as PlanDocument's `prog`
+    fcp::Any
     F::FrozenDocs
     cells::Matrix{Int32}
     cell_of::Vector{Int}

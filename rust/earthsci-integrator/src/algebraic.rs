@@ -40,6 +40,40 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// [`values`](Self::values) at the model state read through `x`, of
+    /// length `n`: an evaluator that reads only what it needs (at a group's
+    /// cells, spec/methods.md §18.5) does not form the whole state.
+    fn values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let xs: Vec<f64> = (0..n).map(x).collect();
+        self.values(&xs, p, t)
+    }
+    /// A step limit's value (spec/run-config.md §3.4): the first frozen
+    /// observed at the model state read through `x`, of length `n`, at its
+    /// only element or else at its element `g` (a grouped subcycle's group),
+    /// with its number of elements. An evaluator that reads only what it
+    /// needs (at a group's cells) does not form the whole state.
+    fn limit_value(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(usize, Option<f64>), String> {
+        let v = self.values_by(x, n, p, t)?;
+        let vals = v.first().map(Vec::as_slice).unwrap_or_default();
+        let at = match vals {
+            [one] => Some(*one),
+            _ => vals.get(g).copied(),
+        };
+        Ok((vals.len(), at))
+    }
     /// Which elements of a convergence observed belong to the active subcycle group.
     fn convergence_elements(&self, _observed: usize) -> Option<Vec<bool>> {
         None
@@ -552,6 +586,9 @@ pub struct SolveMethod {
     pub kind: MethodKind,
     pub dt0: f64,
     pub growth: f64,
+    /// `ptc.dt_min`: the least pseudo-time step the step control may
+    /// leave (D234); 0 without it.
+    pub dt_min: f64,
     pub backtracking: bool,
     /// `converged.residual`; infinite when only `rel_change` is given.
     pub tol: f64,
@@ -879,6 +916,13 @@ fn growth_of(ptc: Option<&Value>) -> f64 {
     }
 }
 
+/// `ptc.dt_min` (D234): 0 when absent, so the step control is unchanged.
+fn dt_min_of(ptc: Option<&Value>) -> f64 {
+    ptc.and_then(|p| p.get("dt_min"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
 impl SolveMethod {
     pub fn from_json(m: &Value, id: &str) -> Result<SolveMethod, Error> {
         let _ = id;
@@ -956,6 +1000,7 @@ impl SolveMethod {
                 .and_then(Value::as_f64)
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
+            dt_min: dt_min_of(ptc),
             backtracking: m.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             tol: match conv {
                 None => 1e-10,
@@ -1020,6 +1065,7 @@ impl SolveMethod {
                 .and_then(Value::as_f64)
                 .unwrap_or(1e-3),
             growth: growth_of(ptc),
+            dt_min: dt_min_of(ptc),
             backtracking: mm.get("linesearch").and_then(Value::as_str) == Some("backtracking"),
             maxiter: mm.get("maxiter").and_then(Value::as_u64).unwrap_or(100) as usize,
             recover: vec![],
@@ -1037,6 +1083,7 @@ impl SolveMethod {
             kind: MethodKind::Newton,
             dt0: 1e-3,
             growth: 2.0,
+            dt_min: 0.0,
             backtracking: true,
             tol: 1e-10,
             rel_change: None,
@@ -1855,6 +1902,10 @@ fn attempt<T: Scalar>(
                     } else {
                         m.growth.min(go[k] / gn[k])
                     };
+                    // D234: the step never falls below `dt_min`, so a
+                    // pseudo-time flow keeps moving where the residual
+                    // stalls on a plateau.
+                    delta[k] = delta[k].max(m.dt_min);
                 }
                 (z, g, rr) = (znew, gnew, rnew);
             }
@@ -3004,6 +3055,27 @@ impl FrozenEval for RestrictedFrozen {
 
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         self.inner.values(x, p, t)
+    }
+
+    fn limit_value(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        g: usize,
+    ) -> Result<(usize, Option<f64>), String> {
+        self.inner.limit_value(x, n, p, t, g)
+    }
+
+    fn values_by(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        self.inner.values_by(x, n, p, t)
     }
 
     fn convergence_elements(&self, observed: usize) -> Option<Vec<bool>> {

@@ -82,15 +82,15 @@ at a cell (`fill`, `(block offset, species, start)`: the unit's state of leaf
 species `species` when it is positive, else the model state at canonical DOF
 `start + cell - 1`, a constant of the leaf). A block with no entry (a band
 field) is zero, as in the whole-domain evaluation. Workspaces are pooled,
-each of the concrete type `LaneWork{W}`.
+each a `LaneWork`.
 
 Lanes past a call's count `nb` are never read: EarthSciAST's lane program pads
 a short batch itself, each padding lane a copy of an active lane's inputs
 (the last active lane's state and cell, the first lane's time), and discards
 its outputs (spec/partitioning.md §3.1 rule 2).
 """
-struct LaneDoc{P, W}
-    lp::P
+struct LaneDoc
+    lp::Any                         # untyped, as PlanDocument's `prog`
     L::Int
     pidx::Vector{Int}
     array_inputs::ArrayInputs
@@ -98,7 +98,7 @@ struct LaneDoc{P, W}
     nu::Int
     na::Int
     offsets::Dict{String, Int}
-    pool::Vector{LaneWork{W}}
+    pool::Vector{LaneWork}
     # The forcing set of a call without data, built once, so that every lane
     # takes the same set and lanes batch (§3.2); `nothing` when the program
     # reads data.
@@ -136,12 +136,12 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, [w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
 
-function _acquire(d::LaneDoc{P, W}) where {P, W}
+function _acquire(d::LaneDoc)::LaneWork
     lock(d.lock)
     w = try
         isempty(d.pool) ? nothing : pop!(d.pool)
@@ -149,9 +149,9 @@ function _acquire(d::LaneDoc{P, W}) where {P, W}
         unlock(d.lock)
     end
     w === nothing || return w
-    return LaneWork(d.lp, d.nu, d.na, length(d.pidx), d.L)::LaneWork{W}
+    return LaneWork(d.lp, d.nu, d.na, length(d.pidx), d.L)
 end
-function _release(d::LaneDoc{P, W}, w::LaneWork{W}) where {P, W}
+function _release(d::LaneDoc, w::LaneWork)
     lock(d.lock)
     try
         push!(d.pool, w)

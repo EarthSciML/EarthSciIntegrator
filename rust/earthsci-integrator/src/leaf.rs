@@ -29,6 +29,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
+#[path = "leaf_lanes.rs"]
+pub(crate) mod lanes;
+
 /// The leaf's method.
 #[derive(Debug, Clone)]
 pub enum LeafMethod {
@@ -718,10 +721,22 @@ impl DofNames {
             .map(|(name, (first, ext))| (*first, ext.clone(), name.clone()))
             .collect();
         states.sort_by_key(|s| s.0);
-        DofNames {
-            states,
-            variables: variables.to_vec(),
+        // A DOF's variable name is read only where no state holds the DOF.
+        // When the states hold every DOF one after another from 0 (a plan's
+        // canonical layout), it is never read and is not kept: a grouped
+        // subcycle builds a leaf, and these names, for each of its groups.
+        let mut next = 0;
+        let mut contiguous = true;
+        for (first, ext, _) in &states {
+            contiguous &= *first == next;
+            next = first + ext.iter().product::<usize>().max(1);
         }
+        let variables = if contiguous && next >= variables.len() {
+            Vec::new()
+        } else {
+            variables.to_vec()
+        };
+        DofNames { states, variables }
     }
 
     /// Model DOF `dof` as `name[i, j, …]`, the cell's 1-based indices along
@@ -837,11 +852,12 @@ impl<T: Scalar> LeafSpec<T> {
     /// A bound invocation for the right-hand-side evaluations of a grouped
     /// subcycle's first-pair estimate (spec/methods.md §18.3, D211): over a
     /// step from `t` of size `h`, with the leaf's held inputs and frozen
-    /// operators taken at the model state `u`, and its parameters bound for
-    /// a node of Δ `h`.
+    /// operators taken at the model state `model`, its background, which its
+    /// calls leave as they find it ([`LeafSpec::bound_over`]), and its
+    /// parameters bound for a node of Δ `h`.
     pub(crate) fn estimate_rhs<'a>(
         &'a self,
-        u: &[T],
+        model: &'a RefCell<&'a mut [T]>,
         p: &[f64],
         t: f64,
         h: f64,
@@ -863,14 +879,26 @@ impl<T: Scalar> LeafSpec<T> {
         };
         let mut buf = p.to_vec();
         let params = self.params(p, &mut buf, h, &call).to_vec();
-        let b = self.bound(u);
+        let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
             held: Vec::new(),
             pending: Vec::new(),
         });
-        b.freeze(&self.gather(u), &params, t, h, &held);
-        EstimateRhs { b, params }
+        let x = self.gather(&model.borrow());
+        b.freeze(&x, &params, t, h, &held);
+        EstimateRhs { b, params, model }
+    }
+
+    /// The length of the model-sized buffers the leaf keeps between
+    /// invocations (a copied background, [`LeafSpec::bound`]); 0 when its
+    /// invocations share the caller's model state, as a grouped
+    /// subcycle's groups do. For tests of memory use.
+    #[doc(hidden)]
+    pub fn model_sized_buffers(&self) -> usize {
+        self.bound_work
+            .lock()
+            .map_or(0, |v| v.iter().map(|w| w.state.len()).sum())
     }
 
     /// Whether the leaf advances only part of the model state: its
@@ -924,6 +952,16 @@ impl<T: Scalar> LeafSpec<T> {
         self.bound_with(None, ModelState::Shared(RefCell::new(model)))
     }
 
+    /// The leaf's calls over the model state `model`, which is the
+    /// background and which other bound leaves on this thread may share
+    /// (the groups of a grouped subcycle, spec/methods.md §18.5): each call
+    /// writes its leaf state into `model` at the leaf's DOFs and puts back
+    /// what was there when it returns, so between calls `model` is as the
+    /// caller left it and nothing sized to the model state is copied.
+    pub(crate) fn bound_over<'a>(&'a self, model: &'a RefCell<&'a mut [T]>) -> Bound<'a, T> {
+        self.bound_with(None, ModelState::Overlay(model))
+    }
+
     fn bound_with<'a>(
         &'a self,
         background: Option<&[T]>,
@@ -941,7 +979,6 @@ impl<T: Scalar> LeafSpec<T> {
                 w.state.clear();
                 w.state.extend_from_slice(background);
             }
-            w.out.resize(self.n_model, T::zero());
         }
         let mut frozen = std::mem::take(&mut w.frozen);
         frozen.clear();
@@ -2041,15 +2078,7 @@ impl<T: Scalar> LeafSpec<T> {
 
         let dtmin = self.dtmin;
         let dtmax = self.dtmax.unwrap_or(t1 - t0);
-        // fix_dt_at_bounds: [max(dtmin, eps(t)), dtmax]; a NaN stays NaN, as
-        // Julia's `min` and `max` keep it, and the attempt ends DtNaN.
-        let fix = |h: f64, t: f64| {
-            if h.is_nan() {
-                h
-            } else {
-                h.min(dtmax).max(eps_f64(t).max(dtmin))
-            }
-        };
+        let fix = |h: f64, t: f64| fix_dt(h, t, dtmin, dtmax);
         let ctrl = if adaptive {
             Some(self.controller.as_ref().ok_or_else(|| {
                 Error::Config(format!(
@@ -2143,23 +2172,18 @@ impl<T: Scalar> LeafSpec<T> {
             // accepted and this one lands on the stop, or when a located
             // crossing's bracket sized it (spec/methods.md §16.6).
             // KPP may also start an invocation at exactly dtmin (§8.7).
-            if h.is_nan() {
-                out.retcode = Retcode::DtNaN;
-                break;
-            } else if iter > maxiters {
-                out.retcode = Retcode::MaxIters;
-                break;
-            } else if adaptive
-                && ev.is_none()
-                && dtmin > 0.0
-                && h <= dtmin
-                && !(kpp_rule && iter == 1 && h == dtmin)
-                && (!prev_accepted || t + h < ts)
-            {
-                out.retcode = Retcode::DtLessThanMin;
-                break;
-            } else if adaptive && !prev_accepted && h <= eps_f64(t) {
-                out.retcode = Retcode::Unstable;
+            if let Some(rc) = self.attempt_refusal(
+                h,
+                iter,
+                maxiters,
+                adaptive,
+                ev.is_some(),
+                kpp_rule,
+                prev_accepted,
+                t,
+                ts,
+            ) {
+                out.retcode = rc;
                 break;
             }
             let tnew = if is_stop { ts } else { t + h };
@@ -2209,72 +2233,35 @@ impl<T: Scalar> LeafSpec<T> {
                     .ctrl
                     .as_mut()
                     .expect("adaptive leaf has controller state");
-                let e = e.unwrap_or(2.0);
-                let reject_to = if singular {
-                    // spec/methods.md §4.2, §8.5: rejected as if E were 2,
-                    // OrdinaryDiffEq's set_EEst!(integrator, 2). The step is
-                    // rejected whatever the controller decides (under PID,
-                    // E = 2 can pass accept_safety); the new size is the
-                    // controller's rejection size for E = 2, with no change
-                    // to KPP's rejection flags.
-                    let ev = ctrl.evaluate(cs, e);
-                    Some(ctrl.rejection_size(cs, &ev, h))
-                } else if newton_fail {
-                    // spec/methods.md §5.2 step 8, §8.5: h ← h/failfactor
-                    // (OrdinaryDiffEqCore src/integrators/controllers.jl:488-491).
-                    Some(h / ctrl.failfactor)
-                } else if !e.is_finite() || violation {
-                    // spec/methods.md §7 (non-finite E) and §8.5 (domain).
-                    Some(h * ctrl.qmin)
-                } else {
-                    let ev = ctrl.evaluate(cs, e);
-                    match ev.decision {
-                        // h is the step attempted, shortened if it was a stop step.
-                        Decision::Reject => Some(ctrl.reject(cs, &ev, h)),
-                        Decision::Accept
-                            if sw.is_some_and(|s| {
-                                !is_event && {
-                                    let end = s.monitors(w.unew(), call.p, tnew);
-                                    crate::switching::Switched::<T>::crossed(&mon, &end)
-                                }
-                            }) =>
-                        {
-                            // spec/methods.md §16.6: the step crosses a
-                            // switching surface. It is not taken; the
-                            // crossing is located and the next attempt
-                            // ends there.
-                            let s = sw.expect("checked");
-                            let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
-                                let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
-                                (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
-                            });
-                            event = Some((t, lo, hi));
-                            continue;
-                        }
-                        Decision::Accept => {
-                            // D61 (spec/methods.md §8.6): after a stop step
-                            // shortened from the controller's size hc, the
-                            // proposal comes from the shortened h when the
-                            // previous attempt was accepted, and from hc when
-                            // this is the leaf's first attempt of the run or
-                            // follows a rejection. OrdinaryDiffEqCore 4.19.0
-                            // restores the size modify_dt_for_tstops! saved;
-                            // after an accepted step its second call (in
-                            // loopheader!) saves the shortened size, raised
-                            // to dtmin by the fix_dt_at_bounds! before it.
-                            // The event step of a located crossing
-                            // (spec/methods.md §16.6) proposes from the
-                            // controller's size before it was shortened.
-                            let hb = match (is_stop, prev_accepted) {
-                                _ if is_event => hc0,
-                                (false, _) => h,
-                                (true, true) => fix(h, t),
-                                (true, false) => hc,
-                            };
-                            let prop = ctrl.accept(cs, &ev, e, hb);
-                            hctrl = fix((tnew + prop) - tnew, tnew);
-                            None
-                        }
+                let reject_to = match self.decide(ctrl, cs, e, singular, newton_fail, violation, h)
+                {
+                    Decided::Reject(hn) => Some(hn),
+                    Decided::Accept(..)
+                        if sw.is_some_and(|s| {
+                            !is_event && {
+                                let end = s.monitors(w.unew(), call.p, tnew);
+                                crate::switching::Switched::<T>::crossed(&mon, &end)
+                            }
+                        }) =>
+                    {
+                        // spec/methods.md §16.6: the step crosses a
+                        // switching surface. It is not taken; the
+                        // crossing is located and the next attempt
+                        // ends there.
+                        let s = sw.expect("checked");
+                        let (lo, hi) = self.locate(s, &mon, call.p, h, t, |x| {
+                            let a = take(w, &mut pbuf, fsal, cache, u, t, x, false);
+                            (!a.singular && !a.newton_fail).then(|| w.unew().to_vec())
+                        });
+                        event = Some((t, lo, hi));
+                        continue;
+                    }
+                    Decided::Accept(ev, e) => {
+                        let hb =
+                            proposal_base(is_event, is_stop, prev_accepted, h, hc, hc0, t, fix);
+                        let prop = ctrl.accept(cs, &ev, e, hb);
+                        hctrl = fix((tnew + prop) - tnew, tnew);
+                        None
                     }
                 };
                 if let Some(hn) = reject_to {
@@ -2349,6 +2336,141 @@ impl<T: Scalar> LeafSpec<T> {
     }
 }
 
+/// `fix_dt_at_bounds`: `h` within `[max(dtmin, eps(t)), dtmax]`; a NaN
+/// stays NaN, as Julia's `min` and `max` keep it, and the attempt ends
+/// DtNaN.
+pub(crate) fn fix_dt(h: f64, t: f64, dtmin: f64, dtmax: f64) -> f64 {
+    if h.is_nan() {
+        h
+    } else {
+        h.min(dtmax).max(eps_f64(t).max(dtmin))
+    }
+}
+
+/// An adaptive step attempt's outcome under its controller
+/// ([`LeafSpec::decide`]).
+pub(crate) enum Decided {
+    /// Rejected; the next attempt's size.
+    Reject(f64),
+    /// The controller accepts the step with error `e`; its evaluation.
+    Accept(earthsci_integrator_solvers::controller::Evaluation, f64),
+}
+
+/// The size an accepted step's proposal is formed from (D61,
+/// spec/methods.md §8.6): after a stop step shortened from the
+/// controller's size `hc`, the shortened `h` when the previous attempt was
+/// accepted, and `hc` when this is the leaf's first attempt of the run or
+/// follows a rejection. OrdinaryDiffEqCore 4.19.0 restores the size
+/// modify_dt_for_tstops! saved; after an accepted step its second call (in
+/// loopheader!) saves the shortened size, raised to dtmin by the
+/// fix_dt_at_bounds! before it. The event step of a located crossing
+/// (spec/methods.md §16.6) proposes from the controller's size before it
+/// was shortened, `hc0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proposal_base(
+    is_event: bool,
+    is_stop: bool,
+    prev_accepted: bool,
+    h: f64,
+    hc: f64,
+    hc0: f64,
+    t: f64,
+    fix: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    match (is_stop, prev_accepted) {
+        _ if is_event => hc0,
+        (false, _) => h,
+        (true, true) => fix(h, t),
+        (true, false) => hc,
+    }
+}
+
+impl<T: Scalar> LeafSpec<T> {
+    /// The return code that ends the loop before an attempt of size `h`
+    /// from `t` (spec/methods.md §12), checked in SciMLBase `check_error`'s
+    /// order; `None` to attempt it. A step at or below dtmin is allowed
+    /// only when the previous attempt was accepted and this one lands on
+    /// the stop `ts`, or when a located crossing's bracket sized it (`ev`,
+    /// spec/methods.md §16.6). KPP may also start an invocation at exactly
+    /// dtmin (§8.7).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attempt_refusal(
+        &self,
+        h: f64,
+        iter: u64,
+        maxiters: u64,
+        adaptive: bool,
+        ev: bool,
+        kpp_rule: bool,
+        prev_accepted: bool,
+        t: f64,
+        ts: f64,
+    ) -> Option<Retcode> {
+        let dtmin = self.dtmin;
+        if h.is_nan() {
+            Some(Retcode::DtNaN)
+        } else if iter > maxiters {
+            Some(Retcode::MaxIters)
+        } else if adaptive
+            && !ev
+            && dtmin > 0.0
+            && h <= dtmin
+            && !(kpp_rule && iter == 1 && h == dtmin)
+            && (!prev_accepted || t + h < ts)
+        {
+            Some(Retcode::DtLessThanMin)
+        } else if adaptive && !prev_accepted && h <= eps_f64(t) {
+            Some(Retcode::Unstable)
+        } else {
+            None
+        }
+    }
+
+    /// An adaptive attempt of size `h` under the controller: rejected, with
+    /// the next size, or accepted by the controller (a switching crossing
+    /// may still refuse it, spec/methods.md §16.6). `e` is the attempt's
+    /// error, `None` when it has none (a singular `W`, a failed Newton
+    /// solve); `violation` says that its new state or stages leave the
+    /// domain.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decide(
+        &self,
+        ctrl: &Controller,
+        cs: &mut earthsci_integrator_solvers::controller::ControllerState,
+        e: Option<f64>,
+        singular: bool,
+        newton_fail: bool,
+        violation: bool,
+        h: f64,
+    ) -> Decided {
+        let e = e.unwrap_or(2.0);
+        if singular {
+            // spec/methods.md §4.2, §8.5: rejected as if E were 2,
+            // OrdinaryDiffEq's set_EEst!(integrator, 2). The step is
+            // rejected whatever the controller decides (under PID,
+            // E = 2 can pass accept_safety); the new size is the
+            // controller's rejection size for E = 2, with no change
+            // to KPP's rejection flags.
+            let ev = ctrl.evaluate(cs, e);
+            Decided::Reject(ctrl.rejection_size(cs, &ev, h))
+        } else if newton_fail {
+            // spec/methods.md §5.2 step 8, §8.5: h ← h/failfactor
+            // (OrdinaryDiffEqCore src/integrators/controllers.jl:488-491).
+            Decided::Reject(h / ctrl.failfactor)
+        } else if !e.is_finite() || violation {
+            // spec/methods.md §7 (non-finite E) and §8.5 (domain).
+            Decided::Reject(h * ctrl.qmin)
+        } else {
+            let ev = ctrl.evaluate(cs, e);
+            match ev.decision {
+                // h is the step attempted, shortened if it was a stop step.
+                Decision::Reject => Decided::Reject(ctrl.reject(cs, &ev, h)),
+                Decision::Accept => Decided::Accept(ev, e),
+            }
+        }
+    }
+}
+
 /// A leaf's calls over its state vector (operator-interface.md §1, §8.2),
 /// for one invocation: [`LeafSpec::bound`].
 ///
@@ -2365,12 +2487,17 @@ impl<T: Scalar> LeafSpec<T> {
 /// state. A Jacobian entry in a row or column outside the leaf is dropped
 /// (§8.3).
 ///
-/// The model-state vectors are buffers kept across calls ([`BoundWork`]),
-/// and each call writes only the leaf's DOFs of them, so a call costs the
-/// leaf's length, not the model's: the background does not change within
-/// an invocation, an argument buffer is zero outside the leaf's DOFs, and
-/// an operator only adds into its output, so the output buffer's entries
-/// outside the leaf's DOFs, which are never read, need not be reset.
+/// Each call writes only the leaf's DOFs of the model-state vectors, so a
+/// call costs the leaf's length, not the model's: the background does not
+/// change within an invocation, an argument buffer is zero outside the
+/// leaf's DOFs, and an operator only adds into its output, so the output
+/// buffer's entries outside the leaf's DOFs, which are never read, need
+/// not be reset. The model state is the caller's (shared, or shared with
+/// other leaves and put back after each call), or a copy the leaf keeps
+/// ([`BoundWork`]); the output and argument buffers are the calling
+/// thread's, taken for the length of a call, so a leaf keeps nothing sized
+/// to the model state unless it copies its background (a grouped
+/// subcycle has a leaf per group, spec/methods.md §18.5).
 pub struct Bound<'a, T: Scalar> {
     pub leaf: &'a LeafSpec<T>,
     /// The buffers, returned to the leaf's pool when the invocation ends.
@@ -2394,18 +2521,28 @@ pub struct Bound<'a, T: Scalar> {
 pub(crate) struct EstimateRhs<'a, T: Scalar> {
     b: Bound<'a, T>,
     params: Vec<f64>,
+    model: &'a RefCell<&'a mut [T]>,
 }
 
 impl<T: Scalar> EstimateRhs<'_, T> {
-    /// Adds the leaf's right-hand side at the model state `u` and time `t`
-    /// into `out` at the leaf's DOFs.
-    pub(crate) fn add_rhs(&self, out: &mut [T], u: &[T], t: f64) {
+    /// Adds the leaf's right-hand side at time `t`, at the model state with
+    /// the values `x` at the DOFs `err` (ascending), into `out` at the
+    /// leaf's DOFs among `err` (`out[i]` at `err[i]`).
+    pub(crate) fn add_rhs(&self, out: &mut [T], err: &[usize], x: &[T], t: f64) {
         let leaf = self.b.leaf;
-        let x = leaf.gather(u);
-        let mut f = vec![T::zero(); x.len()];
-        self.b.rhs(&mut f, &x, &self.params, t);
+        let xl: Vec<T> = {
+            let m = self.model.borrow();
+            leaf.dofs
+                .iter()
+                .map(|&j| err.binary_search(&j).map_or(m[j], |i| x[i]))
+                .collect()
+        };
+        let mut f = vec![T::zero(); xl.len()];
+        self.b.rhs(&mut f, &xl, &self.params, t);
         for (&j, &v) in leaf.dofs.iter().zip(&f) {
-            out[j] += v;
+            if let Ok(i) = err.binary_search(&j) {
+                out[i] += v;
+            }
         }
     }
 }
@@ -2431,6 +2568,9 @@ enum ModelState<'a, T> {
     /// The caller's model state, its leaf DOFs set by each call
     /// ([`LeafSpec::bound_shared`]).
     Shared(RefCell<&'a mut [T]>),
+    /// A model state shared with other bound leaves, its leaf DOFs set by
+    /// each call and put back after it ([`LeafSpec::bound_over`]).
+    Overlay(&'a RefCell<&'a mut [T]>),
 }
 
 /// The model-state buffers of a [`Bound`], kept by its leaf across
@@ -2444,12 +2584,12 @@ pub struct BoundWork<T> {
     dofs_id: u64,
     /// `leaf_dofs` as contiguous runs `(model DOF, leaf index, length)`.
     runs: Vec<(usize, usize, usize)>,
-    /// The model state: the background, with the leaf's DOFs set by each call.
+    /// The model state of [`ModelState::Pooled`]: the background, with the
+    /// leaf's DOFs set by each call.
     state: Vec<T>,
-    /// A model-state output; only the leaf's DOFs of it are read.
-    out: Vec<T>,
-    /// Model-state `u`-shaped arguments, zero outside the leaf's DOFs.
-    args: Vec<Vec<T>>,
+    /// Under [`ModelState::Overlay`], the shared model state's values at
+    /// the leaf's DOFs during a call, put back when it returns.
+    saved: Vec<T>,
     /// The storage of [`Bound::frozen`], and a scratch tendency for
     /// [`Bound::freeze`].
     frozen: Vec<T>,
@@ -2478,8 +2618,7 @@ impl<T: Scalar> BoundWork<T> {
                 Vec::new()
             },
             state: Vec::new(),
-            out: Vec::new(),
-            args: Vec::new(),
+            saved: Vec::new(),
             frozen: Vec::new(),
             frozen_k: Vec::new(),
             jac: leaf
@@ -2594,6 +2733,79 @@ fn put_runs<T: Copy>(v: &mut [T], runs: &[(usize, usize, usize)], x: &[T]) {
 fn take_runs<T: Copy>(x: &mut [T], runs: &[(usize, usize, usize)], v: &[T]) {
     for &(m, i, n) in runs {
         x[i..i + n].copy_from_slice(&v[m..m + n]);
+    }
+}
+
+/// `x = v` at `dofs`, `x` cleared first, with `dofs` given as its
+/// [`dof_runs`].
+fn save_runs<T: Copy>(x: &mut Vec<T>, runs: &[(usize, usize, usize)], v: &[T]) {
+    x.clear();
+    for &(m, _, n) in runs {
+        x.extend_from_slice(&v[m..m + n]);
+    }
+}
+
+/// Model-sized buffers kept by each thread for the calls of partial leaves
+/// ([`Bound`]): a call takes them and gives them back, so the buffers a
+/// thread holds are as many as the calls it has in progress, however many
+/// leaves it calls (a grouped subcycle has a leaf per group).
+mod model_buf {
+    use super::Scalar;
+    use std::any::{Any, TypeId};
+    use std::cell::RefCell;
+
+    /// One scalar type's buffers: outputs, whose contents are unspecified,
+    /// and arguments, which are zero.
+    struct Bufs<T> {
+        out: Vec<Vec<T>>,
+        zero: Vec<Vec<T>>,
+    }
+
+    thread_local! {
+        static BUFS: RefCell<Vec<(TypeId, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn with<T: Scalar, R>(f: impl FnOnce(&mut Bufs<T>) -> R) -> R {
+        BUFS.with(|b| {
+            let mut b = b.borrow_mut();
+            let id = TypeId::of::<T>();
+            let k = match b.iter().position(|(t, _)| *t == id) {
+                Some(k) => k,
+                None => {
+                    let bufs: Bufs<T> = Bufs {
+                        out: Vec::new(),
+                        zero: Vec::new(),
+                    };
+                    b.push((id, Box::new(bufs)));
+                    b.len() - 1
+                }
+            };
+            f(b[k].1.downcast_mut().expect("the buffers of their type"))
+        })
+    }
+
+    /// A buffer of length `n` whose contents are unspecified.
+    pub(super) fn take_out<T: Scalar>(n: usize) -> Vec<T> {
+        let mut v = with(|b: &mut Bufs<T>| b.out.pop()).unwrap_or_default();
+        v.resize(n, T::zero());
+        v
+    }
+
+    pub(super) fn put_out<T: Scalar>(v: Vec<T>) {
+        with(|b: &mut Bufs<T>| b.out.push(v));
+    }
+
+    /// A buffer of `n` zeros.
+    pub(super) fn take_zero<T: Scalar>(n: usize) -> Vec<T> {
+        let mut v = with(|b: &mut Bufs<T>| b.zero.pop()).unwrap_or_default();
+        v.resize(n, T::zero());
+        debug_assert!(v.iter().all(|x| x.to_bits_u64() == T::zero().to_bits_u64()));
+        v
+    }
+
+    /// Gives back a buffer from [`take_zero`], zero again.
+    pub(super) fn put_zero<T: Scalar>(v: Vec<T>) {
+        with(|b: &mut Bufs<T>| b.zero.push(v));
     }
 }
 
@@ -2732,17 +2944,16 @@ impl<T: Scalar> Bound<'_, T> {
         let n = self.leaf.n_model;
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
-        while w.args.len() < xs.len() {
-            w.args.push(vec![T::zero(); n]);
-        }
         let BoundWork {
-            state,
-            out: of,
-            args,
-            runs,
-            ..
+            state, runs, saved, ..
         } = w;
+        // The model-sized arguments and output come from the thread's
+        // buffers (no leaf keeps its own: a grouped subcycle has a leaf per
+        // group), the arguments zero outside the calls' leaf DOFs.
+        let mut args: Vec<Vec<T>> = xs.iter().map(|_| model_buf::take_zero(n)).collect();
+        let mut of = out.as_ref().map(|_| model_buf::take_out(n));
         let mut shared;
+        let mut lent = None;
         let st: &[T] = match &self.model {
             ModelState::Pooled => {
                 put_runs(state, runs, u);
@@ -2760,6 +2971,12 @@ impl<T: Scalar> Bound<'_, T> {
                 put_runs(&mut shared, runs, u);
                 &shared
             }
+            ModelState::Overlay(m) => {
+                let mut m = m.borrow_mut();
+                save_runs(saved, runs, &m);
+                put_runs(&mut m, runs, u);
+                &*lent.insert(m)
+            }
         };
         for (a, x) in args.iter_mut().zip(xs) {
             put_runs(a, runs, x);
@@ -2773,12 +2990,11 @@ impl<T: Scalar> Bound<'_, T> {
             small = [arg(0), arg(1)];
             &small[..xs.len()]
         } else {
-            many = args[..xs.len()].iter().map(|a| &a[..]).collect();
+            many = args.iter().map(|a| &a[..]).collect();
             &many
         };
-        match out {
-            None => g(st, xm, None),
-            Some((o, zero)) => {
+        match (out, of.as_mut()) {
+            (Some((o, zero)), Some(of)) => {
                 // A zeroed output is zeroed in the model state directly.
                 if zero {
                     for &(m, _, n) in runs.iter() {
@@ -2790,6 +3006,19 @@ impl<T: Scalar> Bound<'_, T> {
                 g(st, xm, Some(&mut of[..]));
                 take_runs(o, runs, of);
             }
+            _ => g(st, xm, None),
+        }
+        if let Some(m) = lent.as_mut() {
+            put_runs(m, runs, saved);
+        }
+        for mut a in args {
+            for &(m, _, n) in runs.iter() {
+                a[m..m + n].iter_mut().for_each(|x| *x = T::zero());
+            }
+            model_buf::put_zero(a);
+        }
+        if let Some(of) = of {
+            model_buf::put_out(of);
         }
     }
 
@@ -2836,6 +3065,7 @@ impl<T: Scalar> Bound<'_, T> {
         let mut guard = self.w.borrow_mut();
         let w = guard.as_mut().expect("a bound leaf has its buffers");
         let mut shared;
+        let mut lent = None;
         let model_u: &[T] = if partial {
             match &self.model {
                 ModelState::Pooled => {
@@ -2847,6 +3077,12 @@ impl<T: Scalar> Bound<'_, T> {
                     shared = m.borrow_mut();
                     put_runs(&mut shared, &w.runs, u);
                     &shared
+                }
+                ModelState::Overlay(m) => {
+                    let mut m = m.borrow_mut();
+                    save_runs(&mut w.saved, &w.runs, &m);
+                    put_runs(&mut m, &w.runs, u);
+                    &*lent.insert(m)
                 }
             }
         } else {
@@ -2882,6 +3118,9 @@ impl<T: Scalar> Bound<'_, T> {
             } else {
                 op.jac(out, model_u, p, t);
             }
+        }
+        if let Some(m) = lent.as_mut() {
+            put_runs(m, &w.runs, &w.saved);
         }
     }
 
@@ -3174,6 +3413,17 @@ mod tests {
         // Without extents, the per-DOF variable names.
         let toy = DofNames::new(&Default::default(), &["y1".into(), "y2".into()]);
         assert_eq!(toy.describe(1), "y2 (DOF 1)");
+        // States that hold every DOF: the variable names are never read,
+        // and are not kept; a DOF past them is still "DOF n".
+        let vars: Vec<String> = (0..9).map(|i| format!("v{i}")).collect();
+        let held = DofNames::new(&ext, &vars);
+        assert!(held.variables.is_empty());
+        assert_eq!(held.describe(8), "c[2]");
+        assert_eq!(held.describe(9), "DOF 9");
+        // A gap (no state at DOF 6): kept, and read there.
+        ext.remove("b");
+        let gap = DofNames::new(&ext, &vars);
+        assert_eq!(gap.describe(6), "v6 (DOF 6)");
         // The first non-finite entry of a leaf over model DOFs [7, 8].
         let m = names
             .nonfinite(&[7, 8], &[1.0, 2.0], &[3.0, f64::NAN], (4, 0.5, 0.1))
@@ -3378,6 +3628,57 @@ mod tests {
         at.rhs(&mut b, &x, &p, 0.0);
         assert_eq!(a, b);
         assert!(a.iter().all(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn bound_over_evaluates_as_a_copied_background_does_and_puts_it_back() {
+        // `bound_over` evaluates in a model state other leaves share: each
+        // call places the leaf state there and puts back what was there.
+        // Same result as a copied background, the shared state unchanged,
+        // and no model-sized buffer kept by the leaf.
+        let spec = two_leaf_plan();
+        let u0 = spec.u0();
+        let p = spec.problem.p.clone();
+        let leaf = &spec.schedule.leaves[0];
+        assert!(leaf.is_partial());
+        let mut x = leaf.gather(&u0);
+        x.iter_mut().for_each(|v| *v *= 1.5);
+        let (mut a, mut b) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        let (mut ja, mut jb) = (
+            MatrixStorage::zeros(Structure::Dense, x.len()),
+            MatrixStorage::zeros(Structure::Dense, x.len()),
+        );
+        let bound = leaf.bound(&u0);
+        bound.set_step(0.0, 0.1);
+        bound.rhs(&mut a, &x, &p, 0.0);
+        bound.jac(&mut ja, &x, &p, 0.0);
+        drop(bound);
+        let mut shared = u0.clone();
+        // A value at the leaf's DOF the calls must put back.
+        shared[leaf.dofs[0]] = 7.0;
+        let before = shared.clone();
+        let model = RefCell::new(&mut shared[..]);
+        let over = leaf.bound_over(&model);
+        over.set_step(0.0, 0.1);
+        over.rhs(&mut b, &x, &p, 0.0);
+        over.jac(&mut jb, &x, &p, 0.0);
+        drop(over);
+        assert_eq!(a, b);
+        assert_eq!(ja, jb);
+        assert!(a.iter().all(|&v| v != 0.0));
+        assert_eq!(shared, before);
+        assert_eq!(
+            leaf.model_sized_buffers(),
+            u0.len(),
+            "the copied background's"
+        );
+        leaf.bound_work.lock().unwrap().clear();
+        let model = RefCell::new(&mut shared[..]);
+        let over = leaf.bound_over(&model);
+        over.set_step(0.0, 0.1);
+        over.rhs(&mut b, &x, &p, 0.0);
+        drop(over);
+        assert_eq!(leaf.model_sized_buffers(), 0);
     }
 
     /// `bound_at` requires the leaf state of each call to be the model
