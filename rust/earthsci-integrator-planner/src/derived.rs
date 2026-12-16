@@ -425,7 +425,8 @@ pub fn probe_document(info: &ModelInfo, terms: &[Term]) -> Value {
 /// ([`probe_document`]) in which every variable of `args` is instead a
 /// state of its own shape with the zero right-hand side: its definition (an
 /// observed's equation) and its data rule (a data-fed parameter's) are
-/// dropped. Its bands with row `probe_state(k)` and column in `args` are
+/// dropped. Every other state but the probe states is a parameter there
+/// (D236). Its bands with row `probe_state(k)` and column in `args` are
 /// the `k`-th term's argument bands (D105).
 pub fn argument_probe_document(
     info: &ModelInfo,
@@ -597,6 +598,39 @@ fn wire_defines(lhs: &Value, v: &str) -> bool {
     }
 }
 
+/// An argument probe's other states as parameters (§5.2.2): every state
+/// of the model, solved unknown and held observed that `tree` declares as a
+/// state, other than the variables of `args`, is declared a parameter of
+/// its shape and `default` instead, and its state and `ic` equations are
+/// dropped. The probe states keep theirs. Only bands with a column in
+/// `args` are read from an argument probe, and whether a variable that is
+/// not a column is a state or a parameter changes none of them; as
+/// parameters these are not EarthSciASTDiff's targets, so it inlines and
+/// differentiates only what moves with the variables of `args`, not again
+/// everything that moves with the model's states, which the term bands
+/// already did.
+fn demote_other_states(info: &ModelInfo, tree: &mut Tree, args: &BTreeSet<String>) {
+    let others = info
+        .states
+        .iter()
+        .chain(&info.solved)
+        .chain(&info.held)
+        .filter(|s| !args.contains(*s));
+    for s in others {
+        let local = s.rsplit_once('.').map_or(s.as_str(), |(_, v)| v);
+        let c = tree.at(component_of(s));
+        let Some(var) = c.variables.get_mut(local) else {
+            continue;
+        };
+        if var["type"] != "unknown" {
+            continue;
+        }
+        var["type"] = json!("parameter");
+        let (d, ic) = (d_of(s), json!({"op": "ic", "args": [s]}));
+        c.equations.retain(|eq| eq["lhs"] != d && eq["lhs"] != ic);
+    }
+}
+
 /// [`rhs_document`] (`probe` false) or [`probe_document`] (`probe` true) of
 /// `terms`, so the two documents are built by the same code; with `args`,
 /// the argument probe ([`argument_probe_document`]).
@@ -651,6 +685,9 @@ fn term_document(
                 .collect();
             let rhs = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
             c.equations.push(json!({"lhs": d_of(v), "rhs": rhs}));
+        }
+        if !args.is_empty() {
+            demote_other_states(info, &mut tree, args);
         }
     }
     let mut models = tree.to_json();
