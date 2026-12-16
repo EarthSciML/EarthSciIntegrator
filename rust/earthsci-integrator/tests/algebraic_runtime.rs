@@ -400,6 +400,107 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
     assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
 }
 
+/// D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
+/// A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
+/// p = 1 − a − c, q = 1 − b − c, rates g = (p − 0.7, q − 0.8, p + q − 1.3).
+/// g_C − g_A − g_B = 0.2 everywhere, so the three rows have no interior
+/// solution and with all three free (the start, all supersaturated) the
+/// Newton system is exactly singular along (+1, +1, −1), which leaves the
+/// liquid unchanged. The solution is C = 0.35 alone (p = q = 0.65, A and B
+/// undersaturated). Plain Newton fails at its first linear solve; with
+/// `newton.shift` the shifted step moves along the null direction and the
+/// iteration converges, quadratically at the end.
+fn degenerate_triple(name: &str, newton: Value) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    run_variant("adjoint_box", "newton", name, |model, cfg| {
+        let e = |k: usize| json!({"op": "index", "args": ["z", k]});
+        let liquid = |s: usize| json!({"op": "-", "args": [{"op": "-", "args": [1.0, e(s)]}, e(3)]});
+        let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let g = json!({"op": "-", "args": [
+            {"op": "+", "args": [
+                {"op": "*", "args": [at("alpha"), liquid(1)]},
+                {"op": "*", "args": [at("beta"), liquid(2)]}]},
+            at("K")]});
+        *model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "degenerate_triple", "description": "D235: three salts, one the sum of the other two"},
+            "index_sets": {"salt": {"kind": "interval", "size": 3}},
+            "models": {"Box": {
+                "variables": {
+                    "z": {"type": "unknown", "shape": ["salt"], "default": 0.0, "lb": 0.0, "ub": 1.0},
+                    "K": {"type": "parameter", "shape": ["salt"], "default": [0.7, 0.8, 1.3]},
+                    "alpha": {"type": "parameter", "shape": ["salt"], "default": [1.0, 0.0, 1.0]},
+                    "beta": {"type": "parameter", "shape": ["salt"], "default": [0.0, 1.0, 1.0]}
+                },
+                "equations": [
+                    // The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                    {"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "salt"}},
+                        "expr": {"op": "-", "args": [g]}}, "rhs": 0.0}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        cfg.as_object_mut().unwrap().remove("adjoint");
+        cfg["schedule"]["method"] = json!({
+            "newton": newton, "linesearch": "backtracking",
+            "converged": {"residual": 1e-12}, "maxiter": 50
+        });
+    })
+}
+
+#[test]
+fn newton_shift_solves_a_degenerate_triple() {
+    let plain = degenerate_triple("degenerate_triple", json!({}));
+    assert!(
+        matches!(plain, Err(Error::Run(ref m)) if m.contains("SolveFailure")),
+        "{plain:?}"
+    );
+    for c in [0.1, 1.0, 10.0] {
+        let (run, lp) =
+            degenerate_triple(&format!("degenerate_triple_shift_{c}"), json!({"shift": c}))
+                .unwrap_or_else(|e| panic!("shift {c}: {e}"));
+        let TapeRecord::Solve {
+            iterations,
+            recover,
+            ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert!(recover.is_empty());
+        assert!(*iterations <= 12, "shift {c}: {iterations} iterations");
+        let z = at_end(&run, &lp, "Box.z");
+        assert!(close(&z, &[0.0, 0.0, 0.35], 1e-12), "shift {c}: {z:?}");
+    }
+}
+
+/// D235: on a nonsingular problem the shift changes the iterates but not the
+/// solution beyond the tolerance.
+#[test]
+fn newton_shift_keeps_the_solution() {
+    let (plain, lp) = run_case("adjoint_box", "newton");
+    let (shifted, lq) = run_variant("adjoint_box", "newton", "adjoint_box_shift", |_, cfg| {
+        cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+    })
+    .unwrap();
+    let (a, b) = (at_end(&plain, &lp, "Box.z"), at_end(&shifted, &lq, "Box.z"));
+    assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn newton_shift_with_inexact_is_refused() {
+    let config = variant_config("adjoint_box", "newton", "adjoint_box_shift_inexact", |_, cfg| {
+        cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0, "inexact": true});
+    });
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let r = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None);
+    assert!(
+        matches!(r, Err(Error::Unimplemented(ref m)) if m.contains("newton.shift")),
+        "{:?}",
+        r.err()
+    );
+}
+
 /// D234: after Newton fails, the first PTC step crosses the rise in G from
 /// 0.003 to 0.3. Switched evolution relaxation then shrinks the step from
 /// 0.1 to 0.001 and keeps it there on the plateau, too small to reach the

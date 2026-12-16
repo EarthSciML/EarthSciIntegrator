@@ -612,6 +612,9 @@ pub struct SolveMethod {
     /// `newton.chord` (D220): the Jacobian of the last iteration that
     /// formed one, while the iteration contracts.
     pub chord: bool,
+    /// `newton.shift` (D235): the factor `c` of the residual-tied diagonal
+    /// shift of the Newton system; `None` without it.
+    pub shift: Option<f64>,
     /// `linsolve` `gmres` (D136).
     pub gmres: Option<GmresOpts>,
     /// `step_scope` `block` (D172): each block of the linsolve takes its own
@@ -923,9 +926,67 @@ fn dt_min_of(ptc: Option<&Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// `newton.shift` (D235): its factor, a positive number; refused with
+/// `newton.inexact`, whose Krylov step solves the unshifted system.
+fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
+    let Some(v) = m.get("newton").and_then(|n| n.get("shift")) else {
+        return Ok(None);
+    };
+    let c = v
+        .as_f64()
+        .filter(|c| *c > 0.0 && c.is_finite())
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "solve: newton.shift {v} is not a positive number (spec/methods.md §15.3)"
+            ))
+        })?;
+    if m["newton"]["inexact"].as_bool() == Some(true) {
+        return Err(Error::Unimplemented(
+            "solve: newton.shift with newton.inexact is not implemented (spec/methods.md §15.3, D235)".into(),
+        ));
+    }
+    Ok(Some(c))
+}
+
+/// The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
+/// position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
+/// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
+/// or, when it has none, its largest `|R̃_i|`.
+fn shift_sigma(c: f64, rr: &[f64], l: &[f64], h: &[f64], bl: &Blocks<'_>) -> Vec<f64> {
+    let mut sigma = vec![0.0; rr.len()];
+    for blk in bl.blocks.iter() {
+        let mut boxed = false;
+        let mut rel = 0.0f64;
+        let mut abs = 0.0f64;
+        for &i in blk.iter() {
+            let w = h[i] - l[i];
+            if w.is_finite() && w > 0.0 {
+                boxed = true;
+                rel = rel.max(rr[i].abs() / w);
+            }
+            abs = abs.max(rr[i].abs());
+        }
+        let mu = c * if boxed { rel } else { abs };
+        for &i in blk.iter() {
+            sigma[i] = mu;
+        }
+    }
+    sigma
+}
+
 impl SolveMethod {
     pub fn from_json(m: &Value, id: &str) -> Result<SolveMethod, Error> {
         let _ = id;
+        for a in m
+            .get("recover")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(mm) = a.get("method") {
+                shift_of(mm)?;
+            }
+        }
         let conv = m.get("converged");
         // The frozen observeds, in the frozen documents' order (spec/plan.md
         // §6.5): picard's freeze list, then the rel_change observed if not
@@ -1037,6 +1098,7 @@ impl SolveMethod {
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
             chord: m["newton"]["chord"].as_bool().unwrap_or(false),
+            shift: shift_of(m)?,
             gmres: GmresOpts::parse(m.get("linsolve"))?,
             scale: m
                 .get("scale")
@@ -1071,6 +1133,8 @@ impl SolveMethod {
             recover: vec![],
             inexact: mm["newton"]["inexact"].as_bool().unwrap_or(false),
             chord: mm["newton"]["chord"].as_bool().unwrap_or(false),
+            // Checked with the node's method (`from_json`).
+            shift: shift_of(mm).ok().flatten(),
             relax: None,
             accept: false,
             ..self.clone()
@@ -1095,6 +1159,7 @@ impl SolveMethod {
             scale: BTreeMap::new(),
             inexact: false,
             chord: false,
+            shift: None,
             gmres: None,
             per_block: false,
             relax: None,
@@ -1914,6 +1979,12 @@ fn attempt<T: Scalar>(
                 // above.
                 let held: Vec<bool> = (0..nz).map(|i| at_bound(i, &z, &gk)).collect();
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
+                // D235: (D + σ I) s = −R on the free rows, σ tied to the
+                // residual; 0 without `newton.shift`.
+                let sigma = match m.shift {
+                    Some(c) => shift_sigma(c, &rk, l, h, bl),
+                    None => vec![0.0],
+                };
                 let eta = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                     let nr = norm2(&rk);
@@ -1930,11 +2001,11 @@ fn attempt<T: Scalar>(
                         return Ok((z, false, k));
                     }
                     match &m.gmres {
-                        Some(o) => gmres(&a, &[0.0], &held, rhs, o, eta, &b),
+                        Some(o) => gmres(&a, &sigma, &held, rhs, o, eta, &b),
                         None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    linsolve(&a, &[0.0], &held, &b, bl)?
+                    linsolve(&a, &sigma, &held, &b, bl)?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));

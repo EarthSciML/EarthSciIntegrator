@@ -290,6 +290,46 @@ struct SolveMethod
     relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
+    shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
+end
+
+"""
+`newton.shift` (D235): its factor, a positive number, or `nothing`; refused
+with `newton.inexact`, whose Krylov step solves the unshifted system.
+"""
+function _shift(m::AbstractDict)
+    n = get(m, "newton", nothing)
+    (n isa AbstractDict && haskey(n, "shift")) || return nothing
+    c = n["shift"]
+    (c isa Real && !(c isa Bool) && isfinite(c) && c > 0) ||
+        throw(ConfigError("solve: newton.shift $c is not a positive number (spec/methods.md §15.3)"))
+    get(n, "inexact", false) === true &&
+        throw(UnsupportedError("solve: newton.shift with newton.inexact is not implemented (spec/methods.md §15.3, D235)"))
+    return Float64(c)
+end
+
+"""
+The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
+position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
+largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box, or,
+when it has none, its largest `|R̃_i|`.
+"""
+function _shift_sigma(c, r, l, h, B)
+    σ = zeros(length(r))
+    for P in B.blocks
+        boxed, rel, ab = false, 0.0, 0.0
+        for i in P
+            w = h[i] - l[i]
+            if isfinite(w) && w > 0
+                boxed = true
+                rel = max(rel, abs(r[i]) / w)
+            end
+            ab = max(ab, abs(r[i]))
+        end
+        μ = c * (boxed ? rel : ab)
+        σ[P] .= μ
+    end
+    return σ
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -327,6 +367,9 @@ function SolveMethod(m::AbstractDict, id)
     pivot = ls isa AbstractDict && haskey(ls, "block_lu") ? Bool(get(ls["block_lu"], "pivot", true)) : true
     p = get(m, "ptc", Dict{String, Any}())
     _refuse_chord(m)
+    for a in get(m, "recover", Any[])
+        a isa AbstractDict && haskey(a, "method") && _shift(a["method"])
+    end
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
@@ -335,7 +378,7 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0))
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m)
     )
 end
 
@@ -391,7 +434,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0))
+        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm)
     )
 end
 
@@ -1017,6 +1060,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # `mid` takes a bound, else -G_z's row.
             held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
             b = -rk
+            # D235: (D + σI) s = -R on the free rows, σ tied to the residual;
+            # 0 without newton.shift.
+            σ = m.shift === nothing ? 0.0 : _shift_sigma(m.shift, rk, l, h, B)
             η = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                 nr = _norm2(rk)
@@ -1027,13 +1073,13 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
             s = if η === nothing
-                _linsolve(A, 0.0, held, b, B, m.pivot)
+                _linsolve(A, σ, held, b, B, m.pivot)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
                 m.gmres === nothing ?
                     _krylov_step(A, held, rhs, B, m, η * _norm2(b)) :
-                    _gmres(A, 0.0, held, rhs, m.gmres, η, b)
+                    _gmres(A, σ, held, rhs, m.gmres, η, b)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k

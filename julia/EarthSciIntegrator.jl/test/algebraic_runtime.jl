@@ -447,6 +447,93 @@ end
         want = 0.95 + 0.02 * atanh(0.3 / 0.65 - 1)
         @test all(abs.(_end(run, pp, "Box.z") .- want) .<= 1.0e-10)
     end
+    # D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
+    # A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
+    # p = 1 - a - c, q = 1 - b - c, rates g = (p - 0.7, q - 0.8, p + q - 1.3).
+    # g_C - g_A - g_B = 0.2 everywhere, so with all three free (the start) the
+    # Newton system is exactly singular along (+1, +1, -1). The solution is
+    # C = 0.35 alone. Plain Newton fails at its first linear solve; with
+    # newton.shift the iteration converges.
+    @testset "newton shift solves a degenerate triple" begin
+        e(k) = Dict("op" => "index", "args" => ["z", k])
+        liquid(s) = Dict("op" => "-", "args" => [Dict("op" => "-", "args" => [1.0, e(s)]), e(3)])
+        at(v) = Dict("op" => "index", "args" => [v, "i"])
+        g = Dict(
+            "op" => "-", "args" => [
+                Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [at("alpha"), liquid(1)]), Dict("op" => "*", "args" => [at("beta"), liquid(2)])]),
+                at("K"),
+            ]
+        )
+        model = Dict(
+            "esm" => "2.1.0", "metadata" => Dict("name" => "degenerate_triple", "description" => "D235: three salts, one the sum of the other two"),
+            "index_sets" => Dict("salt" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Box" => Dict(
+                    "variables" => Dict(
+                        "z" => Dict("type" => "unknown", "shape" => ["salt"], "default" => 0.0, "lb" => 0.0, "ub" => 1.0),
+                        "K" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.7, 0.8, 1.3]),
+                        "alpha" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [1.0, 0.0, 1.0]),
+                        "beta" => Dict("type" => "parameter", "shape" => ["salt"], "default" => [0.0, 1.0, 1.0]),
+                    ),
+                    "equations" => [
+                        # The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                        Dict(
+                            "lhs" => Dict(
+                                "op" => "faq", "output_idx" => ["i"], "args" => [],
+                                "ranges" => Dict("i" => Dict("from" => "salt")), "expr" => Dict("op" => "-", "args" => [g])
+                            ), "rhs" => 0.0
+                        ),
+                    ]
+                )
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1))
+        )
+        function triple(newton)
+            dir = mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+            delete!(rc, "adjoint")
+            rc["schedule"]["method"] = Dict(
+                "newton" => newton, "linesearch" => "backtracking", "converged" => Dict("residual" => 1.0e-12), "maxiter" => 50
+            )
+            write(joinpath(dir, "triple.run.json"), JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(joinpath(dir, "triple.run.json")), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            return run, pp
+        end
+        run, _ = triple(Dict{String, Any}())
+        @test run.retcode == "SolveFailure"
+        for c in (0.1, 1.0, 10.0)
+            run, pp = triple(Dict{String, Any}("shift" => c))
+            @test run.retcode == "Success"
+            rec = _solve_record(run)
+            @test isempty(rec.recover)
+            @test rec.iterations <= 12
+            @test all(abs.(_end(run, pp, "Box.z") .- [0.0, 0.0, 0.35]) .<= 1.0e-12)
+        end
+    end
+    # D235: on a nonsingular problem the shift changes the iterates but not
+    # the solution beyond the tolerance; with inexact it is refused.
+    @testset "newton shift keeps the solution" begin
+        run0, pp0 = _run_case("adjoint_box", "newton")
+        function shifted(newton)
+            dir = mktempdir()
+            cp(joinpath(PFIX, "adjoint_box", "model.esm"), joinpath(dir, "model.esm"))
+            rc = JSON.parsefile(joinpath(PFIX, "adjoint_box", "newton.run.json"))
+            rc["schedule"]["method"]["newton"] = newton
+            write(joinpath(dir, "shift.run.json"), JSON.json(rc))
+            out = mktempdir()
+            AR.write_plan(AR.plan(joinpath(dir, "shift.run.json")), out)
+            return out
+        end
+        run1, pp1 = AR.build_plan_run(shifted(Dict{String, Any}("shift" => 1.0)))
+        AR.forward!(run1; history = true)
+        @test run1.retcode == "Success"
+        @test all(abs.(_end(run1, pp1, "Box.z") .- _end(run0, pp0, "Box.z")) .<= 1.0e-12)
+        @test_throws AR.UnsupportedError AR.build_plan_run(shifted(Dict{String, Any}("shift" => 1.0, "inexact" => true)))
+    end
     # spec/methods.md §15.7: a scale_param action rescales a parameter, and
     # a bound that reads it (adjoint_box's observed upper bound zcap = cap
     # zmax) is evaluated again from the scaled value; the adjoint carries
