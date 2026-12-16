@@ -447,6 +447,62 @@ end
         want = 0.95 + 0.02 * atanh(0.3 / 0.65 - 1)
         @test all(abs.(_end(run, pp, "Box.z") .- want) .<= 1.0e-10)
     end
+    @testset "newton shift skips a converged singular block" begin
+        fixture = joinpath(PFIX, "block_steps")
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        pair = model["models"]["Pair"]
+        pair["variables"]["z0"]["default"][1] = 0.0
+        pair["variables"]["c"]["default"][2] = 1.0
+        args = pair["equations"][1]["lhs"]["expr"]["args"]
+        z = Dict("op" => "index", "args" => ["z", "i"])
+        args[1]["args"][2] = Dict("op" => "*", "args" => [z, z, z])
+        args[2]["args"][2]["args"][1] = z
+        rc = JSON.parsefile(joinpath(fixture, "newton_block.run.json"))
+        rc["schedule"]["method"]["linsolve"] = Dict("block_lu" => Dict())
+        rc["schedule"]["method"]["newton"] = Dict("shift" => 1.0)
+        dir, out = mktempdir(), mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "shift.run.json")
+        write(path, JSON.json(rc))
+        AR.write_plan(AR.plan(path), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        # At the warm start, cell 1 has G = G_z = 0, and cell 2 has G = 1.
+        @test run.retcode == "Success"
+        z_end = _end(run, pp, "Pair.z")
+        @test z_end[1] == 0.0
+        @test z_end[2] ≈ 1.0 atol = 1.0e-12 rtol = 0
+    end
+    @testset "newton shift uses the absolute residual when boxed rows are satisfied" begin
+        fixture = joinpath(PFIX, "adjoint_box")
+        model = JSON.parsefile(joinpath(fixture, "model.esm"))
+        delete!(model, "index_sets")
+        dy = Dict("op" => "-", "args" => ["y", 1.0])
+        model["models"]["Box"] = Dict(
+            "variables" => Dict(
+                "x" => Dict("type" => "unknown", "default" => 0.0, "lb" => 0.0, "ub" => 1.0),
+                "y" => Dict("type" => "unknown", "default" => 1.0, "lb" => 0.0)
+            ),
+            "equations" => [
+                Dict("lhs" => Dict("op" => "+", "args" => [1.0, "x"]), "rhs" => 0.0),
+                Dict("lhs" => Dict("op" => "*", "args" => [dy, dy, dy]), "rhs" => Dict("op" => "+", "args" => [1.0, "x"])),
+            ]
+        )
+        rc = JSON.parsefile(joinpath(fixture, "newton.run.json"))
+        delete!(rc, "adjoint")
+        rc["schedule"]["unknowns"] = ["Box.x", "Box.y"]
+        rc["schedule"]["method"] = Dict("newton" => Dict("shift" => 1.0), "linsolve" => Dict("dense_lu" => Dict()), "maxiter" => 1)
+        dir, out = mktempdir(), mktempdir()
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        path = joinpath(dir, "shift.run.json")
+        write(path, JSON.json(rc))
+        AR.write_plan(AR.plan(path), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        @test run.retcode == "Success"
+        @test _end(run, pp, "Box.x") == [0.0]
+        @test _end(run, pp, "Box.y") == [2.0]
+    end
     # D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
     # A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
     # p = 1 - a - c, q = 1 - b - c, rates g = (p - 0.7, q - 0.8, p + q - 1.3).

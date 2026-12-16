@@ -951,22 +951,20 @@ fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
 /// The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
 /// position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
 /// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
-/// or, when it has none, its largest `|R̃_i|`.
+/// or its largest `|R̃_i|` when the relative maximum is zero or absent.
 fn shift_sigma(c: f64, rr: &[f64], l: &[f64], h: &[f64], bl: &Blocks<'_>) -> Vec<f64> {
     let mut sigma = vec![0.0; rr.len()];
     for blk in bl.blocks.iter() {
-        let mut boxed = false;
         let mut rel = 0.0f64;
         let mut abs = 0.0f64;
         for &i in blk.iter() {
             let w = h[i] - l[i];
             if w.is_finite() && w > 0.0 {
-                boxed = true;
                 rel = rel.max(rr[i].abs() / w);
             }
             abs = abs.max(rr[i].abs());
         }
-        let mu = c * if boxed { rel } else { abs };
+        let mu = c * if rel == 0.0 { abs } else { rel };
         for &i in blk.iter() {
             sigma[i] = mu;
         }
@@ -1511,17 +1509,22 @@ fn block_matrices(
 }
 
 /// Solves `(σI − A) x = b` with the rows `held` replaced by the identity's,
-/// one LU per block (partial pivoting); `None` when a block is singular.
+/// one LU per block (partial pivoting); `None` when a factored block is singular.
+/// Shifted block solves can take a zero step on a block with an exactly zero RHS.
 fn linsolve(
     a: &Entries,
     sigma: &[f64],
     held: &[bool],
     b: &[f64],
     bl: &Blocks<'_>,
+    skip_zero_rhs: bool,
 ) -> Result<Option<Vec<f64>>, Error> {
     let ms = block_matrices(a, sigma, held, bl)?;
     let mut x = vec![0.0; b.len()];
     for (blk, mm) in bl.blocks.iter().zip(&ms) {
+        if skip_zero_rhs && blk.iter().all(|&q| b[q] == 0.0) {
+            continue;
+        }
         let n = blk.len();
         let mut lu = DenseLu::<f64>::new(n);
         if !lu.factor(mm) {
@@ -1930,7 +1933,7 @@ fn attempt<T: Scalar>(
                 };
                 let step = match &m.gmres {
                     Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol, &b),
-                    None => linsolve(&a, &sigma, &held, &b, bl)?,
+                    None => linsolve(&a, &sigma, &held, &b, bl, false)?,
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -2005,7 +2008,7 @@ fn attempt<T: Scalar>(
                         None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    linsolve(&a, &sigma, &held, &b, bl)?
+                    linsolve(&a, &sigma, &held, &b, bl, m.block && m.shift.is_some())?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -2454,7 +2457,15 @@ pub fn run_solve<T: Scalar>(
                 // An attempt with another method from the warm start (D125).
                 actions.push("method".to_string());
                 let m2 = m.recover_method(mm);
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[], &mut last)?;
+                // The Newton shift uses the linear solver's blocks, even
+                // when the primary relaxation used a different partition.
+                let recovery_blocks = if m2.shift.is_some() && m.kind == MethodKind::Relax {
+                    Some(Blocks::new(info, &m2)?)
+                } else {
+                    None
+                };
+                let bl = recovery_blocks.as_ref().unwrap_or(&bl);
+                (z, ok, it) = attempt(r, fz, bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[], &mut last)?;
             }
         }
     }
@@ -2914,7 +2925,7 @@ pub fn solve_tangent<T: Scalar>(
         rhs[i] += dot(&row, dp);
     }
     let a = r.gz(z, p);
-    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info))?
+    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info), false)?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -2947,7 +2958,7 @@ pub fn replay_held<T: Scalar>(
             }
         }
         let a = r.gz(&z, p);
-        let s = linsolve(&a, &[0.0], held, &g, &bl)?.ok_or_else(|| {
+        let s = linsolve(&a, &[0.0], held, &g, &bl, false)?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",
                 r.t

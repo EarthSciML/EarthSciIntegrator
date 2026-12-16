@@ -311,22 +311,21 @@ end
 """
 The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
 position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
-largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box, or,
-when it has none, its largest `|R̃_i|`.
+largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
+or its largest `|R̃_i|` when the relative maximum is zero or absent.
 """
 function _shift_sigma(c, r, l, h, B)
     σ = zeros(length(r))
     for P in B.blocks
-        boxed, rel, ab = false, 0.0, 0.0
+        rel, ab = 0.0, 0.0
         for i in P
             w = h[i] - l[i]
             if isfinite(w) && w > 0
-                boxed = true
                 rel = max(rel, abs(r[i]) / w)
             end
             ab = max(ab, abs(r[i]))
         end
-        μ = c * (boxed ? rel : ab)
+        μ = c * (iszero(rel) ? ab : rel)
         σ[P] .= μ
     end
     return σ
@@ -563,12 +562,14 @@ end
 """
 Solve `(σI − A) x = b`, with the rows `held` replaced by the identity's,
 block by block: one LU per block (spec/methods.md §15.3, §15.4). `nothing`
-when a block is singular.
+when a factored block is singular. Shifted block solves can take a zero step
+on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false)
     Ms = _block_matrices(A, σ, held, B)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
+        skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
         F = lu_factor(Ms[k], pivot)
         issuccess_lu(F) || return nothing
         x[P] = lu_solve(F, b[P])
@@ -1073,7 +1074,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
             s = if η === nothing
-                _linsolve(A, σ, held, b, B, m.pivot)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs = m.block && m.shift !== nothing)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
