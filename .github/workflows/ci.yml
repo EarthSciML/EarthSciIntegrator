@@ -105,19 +105,9 @@ jobs:
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
-        run: |
-          # EarthSciAST's example workload dominated precompilation on 1.10.
-          # Current Julia has less time to spare for first-use compilation
-          # in the planner tests.
-          if [[ "$JULIA_MATRIX_VERSION" == '1.10' ]]; then
-            cat > julia/EarthSciIntegrator.jl/LocalPreferences.toml <<'EOF'
-          [EarthSciAST]
-          precompile_workload = false
-          EOF
-          fi
-          julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
+        # Keep EarthSciAST's default workload to reuse restored package images.
+        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
         env:
-          JULIA_MATRIX_VERSION: ${{ matrix.version }}
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"

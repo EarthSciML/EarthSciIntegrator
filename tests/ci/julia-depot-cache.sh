@@ -61,3 +61,12 @@ expected=$(printf 'key=%s-123-1\nrestore-keys<<EOF\n%s-\n%s-2027-01-\n%s-\n%s-20
 test "$release" = "$expected"
 test "$manual" = "$expected"
 test "$pr" = "$expected"
+
+# Restored EarthSciAST images were built with the default workload.
+awk '
+  /^[[:space:]]*(\[|EOF)/ { earthsciast = /^[[:space:]]*\[EarthSciAST\][[:space:]]*$/ }
+  earthsciast && /^[[:space:]]*precompile_workload[[:space:]]*=[[:space:]]*false([[:space:]#]|$)/ {
+    print "Julia CI must keep the default EarthSciAST precompile workload" > "/dev/stderr"
+    exit 1
+  }
+' "$(dirname "$0")/../../.github/workflows/ci.yml"
