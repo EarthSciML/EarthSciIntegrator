@@ -413,7 +413,8 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
 fn degenerate_triple(name: &str, newton: Value) -> Result<(ForwardRun<f64>, Dofs), Error> {
     run_variant("adjoint_box", "newton", name, |model, cfg| {
         let e = |k: usize| json!({"op": "index", "args": ["z", k]});
-        let liquid = |s: usize| json!({"op": "-", "args": [{"op": "-", "args": [1.0, e(s)]}, e(3)]});
+        let liquid =
+            |s: usize| json!({"op": "-", "args": [{"op": "-", "args": [1.0, e(s)]}, e(3)]});
         let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
         let g = json!({"op": "-", "args": [
             {"op": "+", "args": [
@@ -489,9 +490,14 @@ fn newton_shift_keeps_the_solution() {
 
 #[test]
 fn newton_shift_with_inexact_is_refused() {
-    let config = variant_config("adjoint_box", "newton", "adjoint_box_shift_inexact", |_, cfg| {
-        cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0, "inexact": true});
-    });
+    let config = variant_config(
+        "adjoint_box",
+        "newton",
+        "adjoint_box_shift_inexact",
+        |_, cfg| {
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0, "inexact": true});
+        },
+    );
     let lp = plan_config(&config, &config.with_file_name("plan"));
     let r = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None);
     assert!(
