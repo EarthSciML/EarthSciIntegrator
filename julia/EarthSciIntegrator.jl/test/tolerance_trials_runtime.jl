@@ -43,10 +43,27 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
-@testset "tolerance.reuse_jacobian is refused by the Julia runtime" begin
+@testset "tolerance.reuse_jacobian (D219)" begin
+    # toy_regime_switch's Jacobian does not depend on the step size: reusing
+    # it over a trial's start point gives the run without reuse, bit for bit.
     c = _tt_config("hold")
+    plain, pp, _ = _tt_run(c)
     c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
-    @test_throws TT.ConfigError _tt_run(c)
+    formed, reused = TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]
+    run, _, _ = _tt_run(c)
+    @test run.u == plain.u
+    @test _tt_substeps(run) == _tt_substeps(plain)
+    @test TT.JAC_REUSE_STATS[1][] > formed
+    @test TT.JAC_REUSE_STATS[2][] > reused
+    # A Rosenbrock leaf that is no W-method is refused.
+    c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["alg"] = "Rodas4"
+    err = try
+        _tt_run(c)
+        nothing
+    catch e
+        e
+    end
+    @test err isa TT.ConfigError && occursin("W-method", err.msg)
 end
 
 @testset "tolerance.hold entries are checked" begin

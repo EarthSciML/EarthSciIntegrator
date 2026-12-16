@@ -786,7 +786,13 @@ function _advance!(
     end
     if mode isa ForwardMode
         cs = get!(() -> ControllerState(node.tab.controller), mode.controllers, node.id)
-        out = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        # D219: in a grouped trial that reuses Jacobians, the leaf's point
+        # outside its steps: its background and its unbound parameters.
+        run_leaf() = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
+            task_local_storage(:esi_jac_reuse) !== nothing ?
+            task_local_storage(run_leaf, :esi_jac_leaf, (node.id, collect(Float64, model), collect(Float64, _params(run, ctx)))) :
+            run_leaf()
         push!(mode.tape, out.record)
         if mode.tape === run.tape
             run.accepted += out.record.accepted

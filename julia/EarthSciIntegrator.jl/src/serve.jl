@@ -23,6 +23,7 @@ mutable struct PlanServer
     initial_flat::Any
     initial_json::Any
     array_defaults::Dict{String, Any}
+    initial_seconds::Float64   # the last run's time to make its initial state
 end
 
 """
@@ -49,7 +50,7 @@ function PlanServer(
     flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
     dofs = Dict{String, Vector{Int}}(x => d for (x, d) in pp.prob.variables)
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames))
-    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}())
+    return PlanServer(run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, Dict{String, Any}(), 0.0)
 end
 
 """
@@ -111,7 +112,8 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
     flat = EarthSciAST.flatten(EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path))))
-    prob = esm_problem_unset_initial(flat, s.run.tspan, NaN; compiler = :native, runtime_array_parameters = true)
+    # Built as the plan's documents are (`build_plan_document`).
+    prob = esm_problem_unset_initial(flat, s.run.tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = true)
     vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
     return Float64[
         prob.u0[
@@ -174,7 +176,9 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         s.array_defaults[name] = value
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
+    t0 = time()
     u = initial_with_defaults(s, defaults)
+    s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x
     end
@@ -239,7 +243,8 @@ function serve_plan(
             tr = time() - t
             json = get(req, "json", nothing)
             json === nothing || write_states_json(String(json), s.run)
-            println(diagnostics, "run ", round(tr; digits = 2), " s")
+            ti = s.initial_seconds
+            println(diagnostics, "initial state ", round(ti; digits = 2), " s, run ", round(tr - ti; digits = 2), " s")
             OrderedDict("ok" => true, "seconds" => time() - t)
         catch e
             e isa InterruptException && rethrow()
