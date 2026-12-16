@@ -952,10 +952,20 @@ fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
 /// position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
 /// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
 /// or its largest `|R̃_i|` when the relative maximum is zero or absent.
-fn shift_sigma(c: f64, rr: &[f64], l: &[f64], h: &[f64], bl: &Blocks<'_>) -> Vec<f64> {
+/// With LU and a zero relative maximum, defer the absolute shift until
+/// factorization fails.
+fn shift_sigma(
+    c: f64,
+    rr: &[f64],
+    l: &[f64],
+    h: &[f64],
+    bl: &Blocks<'_>,
+    direct: bool,
+) -> (Vec<f64>, Vec<f64>) {
     let mut sigma = vec![0.0; rr.len()];
-    for blk in bl.blocks.iter() {
-        let mut rel = 0.0f64;
+    let mut fallback = Vec::new();
+    for (k, blk) in bl.blocks.iter().enumerate() {
+        let mut rel = f64::NEG_INFINITY;
         let mut abs = 0.0f64;
         for &i in blk.iter() {
             let w = h[i] - l[i];
@@ -964,12 +974,17 @@ fn shift_sigma(c: f64, rr: &[f64], l: &[f64], h: &[f64], bl: &Blocks<'_>) -> Vec
             }
             abs = abs.max(rr[i].abs());
         }
-        let mu = c * if rel == 0.0 { abs } else { rel };
+        let mu = c * if rel > 0.0 { rel } else { abs };
+        if direct && rel == 0.0 && mu != 0.0 {
+            fallback.resize(k + 1, 0.0);
+            fallback[k] = mu;
+            continue;
+        }
         for &i in blk.iter() {
             sigma[i] = mu;
         }
     }
-    sigma
+    (sigma, fallback)
 }
 
 impl SolveMethod {
@@ -1390,7 +1405,14 @@ fn proj(z: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
 
 fn reform(z: &[f64], g: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
     (0..z.len())
-        .map(|i| z[i] - mid(l[i], z[i] + g[i], h[i]))
+        .map(|i| {
+            // min/max can hide a NaN rate by clamping it to a bound.
+            if g[i].is_nan() {
+                f64::INFINITY
+            } else {
+                z[i] - mid(l[i], z[i] + g[i], h[i])
+            }
+        })
         .collect()
 }
 
@@ -1509,7 +1531,8 @@ fn block_matrices(
 }
 
 /// Solves `(σI − A) x = b` with the rows `held` replaced by the identity's,
-/// one LU per block (partial pivoting); `None` when a factored block is singular.
+/// one LU per block (partial pivoting), retrying singular blocks with their
+/// fallback shift when supplied; `None` when a block remains singular.
 /// Shifted block solves can take a zero step on a block with an exactly zero RHS.
 fn linsolve(
     a: &Entries,
@@ -1518,17 +1541,29 @@ fn linsolve(
     b: &[f64],
     bl: &Blocks<'_>,
     skip_zero_rhs: bool,
+    fallback: &[f64],
 ) -> Result<Option<Vec<f64>>, Error> {
-    let ms = block_matrices(a, sigma, held, bl)?;
+    let mut ms = block_matrices(a, sigma, held, bl)?;
     let mut x = vec![0.0; b.len()];
-    for (blk, mm) in bl.blocks.iter().zip(&ms) {
+    for (k, (blk, mm)) in bl.blocks.iter().zip(&mut ms).enumerate() {
         if skip_zero_rhs && blk.iter().all(|&q| b[q] == 0.0) {
             continue;
         }
         let n = blk.len();
         let mut lu = DenseLu::<f64>::new(n);
         if !lu.factor(mm) {
-            return Ok(None);
+            let shift = fallback.get(k).copied().unwrap_or(0.0);
+            if shift == 0.0 {
+                return Ok(None);
+            }
+            for (i, &q) in blk.iter().enumerate() {
+                if !held[q] {
+                    mm[i * n + i] += shift;
+                }
+            }
+            if !lu.factor(mm) {
+                return Ok(None);
+            }
         }
         let mut xb: Vec<f64> = blk.iter().map(|&q| b[q]).collect();
         lu.solve(&mut xb);
@@ -1933,7 +1968,7 @@ fn attempt<T: Scalar>(
                 };
                 let step = match &m.gmres {
                     Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol, &b),
-                    None => linsolve(&a, &sigma, &held, &b, bl, false)?,
+                    None => linsolve(&a, &sigma, &held, &b, bl, false, &[])?,
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -1984,9 +2019,9 @@ fn attempt<T: Scalar>(
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
                 // D235: (D + σ I) s = −R on the free rows, σ tied to the
                 // residual; 0 without `newton.shift`.
-                let sigma = match m.shift {
-                    Some(c) => shift_sigma(c, &rk, l, h, bl),
-                    None => vec![0.0],
+                let (sigma, fallback) = match m.shift {
+                    Some(c) => shift_sigma(c, &rk, l, h, bl, m.gmres.is_none()),
+                    None => (vec![0.0], Vec::new()),
                 };
                 let eta = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
@@ -2008,7 +2043,8 @@ fn attempt<T: Scalar>(
                         None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    linsolve(&a, &sigma, &held, &b, bl, m.block && m.shift.is_some())?
+                    let skip_zero_rhs = m.block && m.shift.is_some();
+                    linsolve(&a, &sigma, &held, &b, bl, skip_zero_rhs, &fallback)?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -2925,7 +2961,7 @@ pub fn solve_tangent<T: Scalar>(
         rhs[i] += dot(&row, dp);
     }
     let a = r.gz(z, p);
-    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info), false)?
+    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info), false, &[])?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -2958,7 +2994,7 @@ pub fn replay_held<T: Scalar>(
             }
         }
         let a = r.gz(&z, p);
-        let s = linsolve(&a, &[0.0], held, &g, &bl, false)?.ok_or_else(|| {
+        let s = linsolve(&a, &[0.0], held, &g, &bl, false, &[])?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",
                 r.t

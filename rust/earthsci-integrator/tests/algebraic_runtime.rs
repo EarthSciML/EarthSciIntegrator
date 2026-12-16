@@ -426,6 +426,32 @@ fn newton_shift_skips_converged_singular_block() {
 }
 
 #[test]
+fn newton_shift_rejects_nan_rate_at_lower_bound() {
+    let run = run_variant(
+        "block_steps",
+        "newton_block",
+        "newton_shift_nan_rate",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z"]["lb"] = json!(0.0);
+            pair["variables"]["z0"]["default"] = json!([0.0, 0.0]);
+            pair["variables"]["c"]["default"] = json!([-0.25, 0.25]);
+            pair["equations"][0]["lhs"]["expr"] = json!({"op": "sqrt", "args": [
+                {"op": "+", "args": [
+                    {"op": "index", "args": ["z", "i"]},
+                    {"op": "index", "args": ["c", "i"]}
+                ]}
+            ]});
+            pair["equations"][0]["rhs"] = json!(1.0);
+            cfg["schedule"]["method"]["linsolve"] = json!({"block_lu": {}});
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+        },
+    );
+    // G is undefined in cell 1, while cell 2 can reach z = 0.75.
+    assert!(matches!(run, Err(Error::Run(ref msg)) if msg.contains("SolveFailure")));
+}
+
+#[test]
 fn newton_shift_recovery_uses_one_gmres_block() {
     let config = variant_config(
         "block_steps",
@@ -483,35 +509,41 @@ fn newton_shift_recovery_uses_one_gmres_block() {
 }
 
 #[test]
-fn newton_shift_uses_absolute_residual_when_boxed_rows_are_satisfied() {
-    let (run, lp) = run_variant(
-        "adjoint_box",
-        "newton",
-        "newton_shift_mixed_bounds",
-        |model, cfg| {
-            let dy = json!({"op": "-", "args": ["y", 1.0]});
-            model.as_object_mut().unwrap().remove("index_sets");
-            model["models"]["Box"] = json!({
-                "variables": {
-                    "x": {"type": "unknown", "default": 0.0, "lb": 0.0, "ub": 1.0},
-                    "y": {"type": "unknown", "default": 1.0, "lb": 0.0}
-                },
-                "equations": [
-                    {"lhs": {"op": "+", "args": [1.0, "x"]}, "rhs": 0.0},
-                    {"lhs": {"op": "*", "args": [dy, dy, dy]},
-                        "rhs": {"op": "+", "args": [1.0, "x"]}}
-                ]
-            });
-            cfg.as_object_mut().unwrap().remove("adjoint");
-            cfg["schedule"]["unknowns"] = json!(["Box.x", "Box.y"]);
-            cfg["schedule"]["method"] = json!({
-                "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": 1
-            });
-        },
-    )
-    .unwrap();
-    assert_eq!(at_end(&run, &lp, "Box.x"), [0.0]);
-    assert_eq!(at_end(&run, &lp, "Box.y"), [2.0]);
+fn newton_shift_mixed_bounds_uses_absolute_residual_only_when_singular() {
+    let dy = json!({"op": "-", "args": ["y", 1.0]});
+    let singular = json!({
+        "lhs": {"op": "*", "args": [dy, dy, dy]},
+        "rhs": {"op": "+", "args": [1.0, "x"]}
+    });
+    let linear = json!({"lhs": dy, "rhs": 1000.0});
+    for (name, equation, root) in [("singular", singular, 2.0), ("linear", linear, 1001.0)] {
+        let (run, lp) = run_variant(
+            "adjoint_box",
+            "newton",
+            &format!("newton_shift_mixed_bounds_{name}"),
+            |model, cfg| {
+                model.as_object_mut().unwrap().remove("index_sets");
+                model["models"]["Box"] = json!({
+                    "variables": {
+                        "x": {"type": "unknown", "default": 0.0, "lb": 0.0, "ub": 1.0},
+                        "y": {"type": "unknown", "default": 1.0, "lb": 0.0}
+                    },
+                    "equations": [
+                        {"lhs": {"op": "+", "args": [1.0, "x"]}, "rhs": 0.0},
+                        equation
+                    ]
+                });
+                cfg.as_object_mut().unwrap().remove("adjoint");
+                cfg["schedule"]["unknowns"] = json!(["Box.x", "Box.y"]);
+                cfg["schedule"]["method"] = json!({
+                    "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": 1
+                });
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(at_end(&run, &lp, "Box.x"), [0.0]);
+        assert_eq!(at_end(&run, &lp, "Box.y"), [root]);
+    }
 }
 
 /// D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts

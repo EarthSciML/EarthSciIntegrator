@@ -313,11 +313,14 @@ The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
 position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
 largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
 or its largest `|R̃_i|` when the relative maximum is zero or absent.
+With LU and a zero relative maximum, defer the absolute shift until
+factorization fails.
 """
-function _shift_sigma(c, r, l, h, B)
+function _shift_sigma(c, r, l, h, B, direct)
     σ = zeros(length(r))
-    for P in B.blocks
-        rel, ab = 0.0, 0.0
+    fallback = Float64[]
+    for (k, P) in enumerate(B.blocks)
+        rel, ab = -Inf, 0.0
         for i in P
             w = h[i] - l[i]
             if isfinite(w) && w > 0
@@ -325,10 +328,15 @@ function _shift_sigma(c, r, l, h, B)
             end
             ab = max(ab, abs(r[i]))
         end
-        μ = c * (iszero(rel) ? ab : rel)
-        σ[P] .= μ
+        μ = c * (rel > 0 ? rel : ab)
+        if direct && iszero(rel) && !iszero(μ)
+            append!(fallback, zeros(k - length(fallback)))
+            fallback[k] = μ
+        else
+            σ[P] .= μ
+        end
     end
-    return σ
+    return σ, fallback
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -565,12 +573,20 @@ block by block: one LU per block (spec/methods.md §15.3, §15.4). `nothing`
 when a factored block is singular. Shifted block solves can take a zero step
 on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = ())
     Ms = _block_matrices(A, σ, held, B)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
         skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
-        F = lu_factor(Ms[k], pivot)
+        M = Ms[k]
+        shift = get(fallback, k, 0.0)
+        F = lu_factor(iszero(shift) ? M : copy(M), pivot)
+        if !issuccess_lu(F) && !iszero(shift)
+            for (i, q) in enumerate(P)
+                held[q] || (M[i, i] += shift)
+            end
+            F = lu_factor(M, pivot)
+        end
         issuccess_lu(F) || return nothing
         x[P] = lu_solve(F, b[P])
     end
@@ -1063,7 +1079,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             b = -rk
             # D235: (D + σI) s = -R on the free rows, σ tied to the residual;
             # 0 without newton.shift.
-            σ = m.shift === nothing ? 0.0 : _shift_sigma(m.shift, rk, l, h, B)
+            σ, fallback = m.shift === nothing ? (0.0, ()) : _shift_sigma(m.shift, rk, l, h, B, m.gmres === nothing)
             η = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                 nr = _norm2(rk)
@@ -1074,7 +1090,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
             s = if η === nothing
-                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs = m.block && m.shift !== nothing)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs = m.block && m.shift !== nothing, fallback)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k

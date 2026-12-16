@@ -473,7 +473,7 @@ end
         @test z_end[1] == 0.0
         @test z_end[2] ≈ 1.0 atol = 1.0e-12 rtol = 0
     end
-    @testset "newton shift uses the absolute residual when boxed rows are satisfied" begin
+    @testset "newton shift uses the absolute residual only for a singular mixed-bound system" begin
         fixture = joinpath(PFIX, "adjoint_box")
         model = JSON.parsefile(joinpath(fixture, "model.esm"))
         delete!(model, "index_sets")
@@ -492,16 +492,20 @@ end
         delete!(rc, "adjoint")
         rc["schedule"]["unknowns"] = ["Box.x", "Box.y"]
         rc["schedule"]["method"] = Dict("newton" => Dict("shift" => 1.0), "linsolve" => Dict("dense_lu" => Dict()), "maxiter" => 1)
-        dir, out = mktempdir(), mktempdir()
-        write(joinpath(dir, "model.esm"), JSON.json(model))
-        path = joinpath(dir, "shift.run.json")
-        write(path, JSON.json(rc))
-        AR.write_plan(AR.plan(path), out)
-        run, pp = AR.build_plan_run(out)
-        AR.forward!(run; history = true)
-        @test run.retcode == "Success"
-        @test _end(run, pp, "Box.x") == [0.0]
-        @test _end(run, pp, "Box.y") == [2.0]
+        equations = model["models"]["Box"]["equations"]
+        for (equation, root) in ((equations[2], 2.0), (Dict("lhs" => dy, "rhs" => 1000.0), 1001.0))
+            equations[2] = equation
+            dir, out = mktempdir(), mktempdir()
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "shift.run.json")
+            write(path, JSON.json(rc))
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            @test run.retcode == "Success"
+            @test _end(run, pp, "Box.x") == [0.0]
+            @test _end(run, pp, "Box.y") == [root]
+        end
     end
     # D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
     # A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
