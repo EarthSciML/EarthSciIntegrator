@@ -612,6 +612,9 @@ pub struct SolveMethod {
     /// `newton.chord` (D220): the Jacobian of the last iteration that
     /// formed one, while the iteration contracts.
     pub chord: bool,
+    /// `newton.shift` (D235): the factor `c` of the residual-tied diagonal
+    /// shift of the Newton system; `None` without it.
+    pub shift: Option<f64>,
     /// `linsolve` `gmres` (D136).
     pub gmres: Option<GmresOpts>,
     /// `step_scope` `block` (D172): each block of the linsolve takes its own
@@ -923,9 +926,80 @@ fn dt_min_of(ptc: Option<&Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// `newton.shift` (D235): its factor, a positive number; refused with
+/// `newton.inexact`, whose Krylov step solves the unshifted system.
+fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
+    let Some(v) = m.get("newton").and_then(|n| n.get("shift")) else {
+        return Ok(None);
+    };
+    let c = v
+        .as_f64()
+        .filter(|c| *c > 0.0 && c.is_finite())
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "solve: newton.shift {v} is not a positive number (spec/methods.md §15.3)"
+            ))
+        })?;
+    if m["newton"]["inexact"].as_bool() == Some(true) {
+        return Err(Error::Unimplemented(
+            "solve: newton.shift with newton.inexact is not implemented (spec/methods.md §15.3, D235)".into(),
+        ));
+    }
+    Ok(Some(c))
+}
+
+/// The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
+/// position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
+/// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
+/// or its largest `|R̃_i|` when the relative maximum is zero or absent.
+/// With LU and a zero relative maximum, defer the absolute shift until
+/// factorization fails or backtracking rejects the unshifted step.
+fn shift_sigma(
+    c: f64,
+    rr: &[f64],
+    l: &[f64],
+    h: &[f64],
+    bl: &Blocks<'_>,
+    direct: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut sigma = vec![0.0; rr.len()];
+    let mut fallback = Vec::new();
+    for (k, blk) in bl.blocks.iter().enumerate() {
+        let mut rel = f64::NEG_INFINITY;
+        let mut abs = 0.0f64;
+        for &i in blk.iter() {
+            let w = h[i] - l[i];
+            if w.is_finite() && w > 0.0 {
+                rel = rel.max(rr[i].abs() / w);
+            }
+            abs = abs.max(rr[i].abs());
+        }
+        let mu = c * if rel > 0.0 { rel } else { abs };
+        if direct && rel == 0.0 && mu != 0.0 {
+            fallback.resize(k + 1, 0.0);
+            fallback[k] = mu;
+            continue;
+        }
+        for &i in blk.iter() {
+            sigma[i] = mu;
+        }
+    }
+    (sigma, fallback)
+}
+
 impl SolveMethod {
     pub fn from_json(m: &Value, id: &str) -> Result<SolveMethod, Error> {
         let _ = id;
+        for a in m
+            .get("recover")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(mm) = a.get("method") {
+                shift_of(mm)?;
+            }
+        }
         let conv = m.get("converged");
         // The frozen observeds, in the frozen documents' order (spec/plan.md
         // §6.5): picard's freeze list, then the rel_change observed if not
@@ -1037,6 +1111,7 @@ impl SolveMethod {
             recover,
             inexact: m["newton"]["inexact"].as_bool().unwrap_or(false),
             chord: m["newton"]["chord"].as_bool().unwrap_or(false),
+            shift: shift_of(m)?,
             gmres: GmresOpts::parse(m.get("linsolve"))?,
             scale: m
                 .get("scale")
@@ -1071,6 +1146,8 @@ impl SolveMethod {
             recover: vec![],
             inexact: mm["newton"]["inexact"].as_bool().unwrap_or(false),
             chord: mm["newton"]["chord"].as_bool().unwrap_or(false),
+            // Checked with the node's method (`from_json`).
+            shift: shift_of(mm).ok().flatten(),
             relax: None,
             accept: false,
             ..self.clone()
@@ -1095,6 +1172,7 @@ impl SolveMethod {
             scale: BTreeMap::new(),
             inexact: false,
             chord: false,
+            shift: None,
             gmres: None,
             per_block: false,
             relax: None,
@@ -1327,7 +1405,14 @@ fn proj(z: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
 
 fn reform(z: &[f64], g: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
     (0..z.len())
-        .map(|i| z[i] - mid(l[i], z[i] + g[i], h[i]))
+        .map(|i| {
+            // min/max can hide a NaN rate by clamping it to a bound.
+            if g[i].is_nan() {
+                f64::INFINITY
+            } else {
+                z[i] - mid(l[i], z[i] + g[i], h[i])
+            }
+        })
         .collect()
 }
 
@@ -1446,21 +1531,41 @@ fn block_matrices(
 }
 
 /// Solves `(σI − A) x = b` with the rows `held` replaced by the identity's,
-/// one LU per block (partial pivoting); `None` when a block is singular.
+/// one LU per block (partial pivoting), retrying singular blocks with their
+/// fallback shift when supplied; `None` when a block remains singular.
+/// Records any fallback shift used in `sigma`.
+/// Shifted block solves can take a zero step on a block with an exactly zero RHS.
 fn linsolve(
     a: &Entries,
-    sigma: &[f64],
+    sigma: &mut [f64],
     held: &[bool],
     b: &[f64],
     bl: &Blocks<'_>,
+    skip_zero_rhs: bool,
+    fallback: &[f64],
 ) -> Result<Option<Vec<f64>>, Error> {
-    let ms = block_matrices(a, sigma, held, bl)?;
+    let mut ms = block_matrices(a, sigma, held, bl)?;
     let mut x = vec![0.0; b.len()];
-    for (blk, mm) in bl.blocks.iter().zip(&ms) {
+    for (k, (blk, mm)) in bl.blocks.iter().zip(&mut ms).enumerate() {
+        if skip_zero_rhs && blk.iter().all(|&q| b[q] == 0.0) {
+            continue;
+        }
         let n = blk.len();
         let mut lu = DenseLu::<f64>::new(n);
         if !lu.factor(mm) {
-            return Ok(None);
+            let shift = fallback.get(k).copied().unwrap_or(0.0);
+            if shift == 0.0 {
+                return Ok(None);
+            }
+            for (i, &q) in blk.iter().enumerate() {
+                sigma[q] = shift;
+                if !held[q] {
+                    mm[i * n + i] += shift;
+                }
+            }
+            if !lu.factor(mm) {
+                return Ok(None);
+            }
         }
         let mut xb: Vec<f64> = blk.iter().map(|&q| b[q]).collect();
         lu.solve(&mut xb);
@@ -1858,14 +1963,14 @@ fn attempt<T: Scalar>(
                     .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
                     .collect();
                 let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
-                let sigma: Vec<f64> = if m.per_block {
+                let mut sigma: Vec<f64> = if m.per_block {
                     (0..nz).map(|i| 1.0 / delta[grp[i]]).collect()
                 } else {
                     vec![1.0 / delta[0]]
                 };
                 let step = match &m.gmres {
                     Some(o) => gmres(&a, &sigma, &held, &b, o, o.rtol, &b),
-                    None => linsolve(&a, &sigma, &held, &b, bl)?,
+                    None => linsolve(&a, &mut sigma, &held, &b, bl, false, &[])?,
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -1914,6 +2019,12 @@ fn attempt<T: Scalar>(
                 // above.
                 let held: Vec<bool> = (0..nz).map(|i| at_bound(i, &z, &gk)).collect();
                 let b: Vec<f64> = rk.iter().map(|x| -x).collect();
+                // D235: (D + σ I) s = −R on the free rows, σ tied to the
+                // residual; 0 without `newton.shift`.
+                let (mut sigma, fallback) = match m.shift {
+                    Some(c) => shift_sigma(c, &rk, l, h, bl, m.gmres.is_none()),
+                    None => (vec![0.0], Vec::new()),
+                };
                 let eta = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                     let nr = norm2(&rk);
@@ -1923,6 +2034,7 @@ fn attempt<T: Scalar>(
                 } else {
                     m.gmres.as_ref().map(|o| o.rtol)
                 };
+                let skip_zero_rhs = m.block && m.shift.is_some();
                 let step = if let Some(eta) = eta {
                     let shifted = held_krylov_rhs(&mut a, &held, &b);
                     let rhs = shifted.as_deref().unwrap_or(&b);
@@ -1930,11 +2042,11 @@ fn attempt<T: Scalar>(
                         return Ok((z, false, k));
                     }
                     match &m.gmres {
-                        Some(o) => gmres(&a, &[0.0], &held, rhs, o, eta, &b),
+                        Some(o) => gmres(&a, &sigma, &held, rhs, o, eta, &b),
                         None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
                     }
                 } else {
-                    linsolve(&a, &[0.0], &held, &b, bl)?
+                    linsolve(&a, &mut sigma, &held, &b, bl, skip_zero_rhs, &fallback)?
                 };
                 let Some(mut s) = step else {
                     return Ok((z, false, k));
@@ -1943,12 +2055,12 @@ fn attempt<T: Scalar>(
                     return Ok((z, false, k));
                 }
                 // A held row is the identity's: s_i = -R_i exactly (D225).
-                for i in 0..nz {
-                    if held[i] {
-                        s[i] = b[i];
+                let prepare = |s: &mut [f64]| {
+                    for (i, x) in s.iter_mut().enumerate() {
+                        *x = if held[i] { b[i] } else { *x } * omega;
                     }
-                }
-                s.iter_mut().for_each(|x| *x *= omega);
+                };
+                prepare(&mut s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
                 // 2^-10 that decreases its own merit, else 2^-10.
                 let mut alpha = vec![1.0; ng];
@@ -1962,13 +2074,41 @@ fn attempt<T: Scalar>(
                     };
                     let phi = half_sq(&rr);
                     let mut done = vec![false; ng];
-                    for j in 0..=10 {
-                        let aj = 2f64.powi(-j);
+                    let mut shifted = None;
+                    const TRIALS: i32 = 11;
+                    for j in 0..2 * TRIALS {
+                        if j == TRIALS {
+                            let mut retry = false;
+                            for (k, &shift) in fallback.iter().enumerate() {
+                                let blk = &bl.blocks[k];
+                                let group = if m.per_block { k } else { 0 };
+                                if shift != 0.0 && sigma[blk[0]] == 0.0 && !done[group] {
+                                    for &q in blk {
+                                        sigma[q] = shift;
+                                    }
+                                    retry = true;
+                                }
+                            }
+                            if !retry {
+                                break;
+                            }
+                            shifted = linsolve(&a, &mut sigma, &held, &b, bl, skip_zero_rhs, &[])?
+                                .filter(|s| s.iter().all(|x| x.is_finite()));
+                            let Some(step) = &mut shifted else { break };
+                            prepare(step);
+                            for i in 0..nz {
+                                if done[grp[i]] {
+                                    step[i] = s[i];
+                                }
+                            }
+                        }
+                        let step = shifted.as_deref().unwrap_or(&s);
+                        let aj = 2f64.powi(-(j % TRIALS));
                         let zt = proj(
                             &(0..nz)
                                 .map(|i| {
                                     let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
-                                    z[i] + ai * s[i]
+                                    z[i] + ai * step[i]
                                 })
                                 .collect::<Vec<_>>(),
                             l,
@@ -1983,6 +2123,13 @@ fn attempt<T: Scalar>(
                         }
                         if done.iter().all(|&x| x) {
                             break;
+                        }
+                    }
+                    if let Some(step) = shifted {
+                        for i in 0..nz {
+                            if done[grp[i]] {
+                                s[i] = step[i];
+                            }
                         }
                     }
                     for k in 0..ng {
@@ -2383,7 +2530,15 @@ pub fn run_solve<T: Scalar>(
                 // An attempt with another method from the warm start (D125).
                 actions.push("method".to_string());
                 let m2 = m.recover_method(mm);
-                (z, ok, it) = attempt(r, fz, &bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[], &mut last)?;
+                // The Newton shift uses the linear solver's blocks, even
+                // when the primary relaxation used a different partition.
+                let recovery_blocks = if m2.shift.is_some() && m.kind == MethodKind::Relax {
+                    Some(Blocks::new(info, &m2)?)
+                } else {
+                    None
+                };
+                let bl = recovery_blocks.as_ref().unwrap_or(&bl);
+                (z, ok, it) = attempt(r, fz, bl, warm, &pp, &m2, &l, &h, 1.0, &d, &[], &mut last)?;
             }
         }
     }
@@ -2843,7 +2998,8 @@ pub fn solve_tangent<T: Scalar>(
         rhs[i] += dot(&row, dp);
     }
     let a = r.gz(z, p);
-    linsolve(&a, &[0.0], held, &rhs, &Blocks::adjoint(info))?
+    let bl = Blocks::adjoint(info);
+    linsolve(&a, &mut [0.0], held, &rhs, &bl, false, &[])?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -2876,7 +3032,7 @@ pub fn replay_held<T: Scalar>(
             }
         }
         let a = r.gz(&z, p);
-        let s = linsolve(&a, &[0.0], held, &g, &bl)?.ok_or_else(|| {
+        let s = linsolve(&a, &mut [0.0], held, &g, &bl, false, &[])?.ok_or_else(|| {
             Error::Run(format!(
                 "solve replay: the free block is singular at t = {}",
                 r.t

@@ -290,6 +290,53 @@ struct SolveMethod
     relax::Any                       # relax's observeds (D173): part => (unknown => observed); nothing for another method
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
+    shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
+end
+
+"""
+`newton.shift` (D235): its factor, a positive number, or `nothing`; refused
+with `newton.inexact`, whose Krylov step solves the unshifted system.
+"""
+function _shift(m::AbstractDict)
+    n = get(m, "newton", nothing)
+    (n isa AbstractDict && haskey(n, "shift")) || return nothing
+    c = n["shift"]
+    (c isa Real && !(c isa Bool) && isfinite(c) && c > 0) ||
+        throw(ConfigError("solve: newton.shift $c is not a positive number (spec/methods.md §15.3)"))
+    get(n, "inexact", false) === true &&
+        throw(UnsupportedError("solve: newton.shift with newton.inexact is not implemented (spec/methods.md §15.3, D235)"))
+    return Float64(c)
+end
+
+"""
+The diagonal shift of `newton.shift` (spec/methods.md §15.3, D235), per
+position: in each block of the linear solve, `c ρ_b`, `ρ_b` the block's
+largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
+or its largest `|R̃_i|` when the relative maximum is zero or absent.
+With LU and a zero relative maximum, defer the absolute shift until
+factorization fails or backtracking rejects the unshifted step.
+"""
+function _shift_sigma(c, r, l, h, B, direct)
+    σ = zeros(length(r))
+    fallback = Float64[]
+    for (k, P) in enumerate(B.blocks)
+        rel, ab = -Inf, 0.0
+        for i in P
+            w = h[i] - l[i]
+            if isfinite(w) && w > 0
+                rel = max(rel, abs(r[i]) / w)
+            end
+            ab = max(ab, abs(r[i]))
+        end
+        μ = c * (rel > 0 ? rel : ab)
+        if direct && iszero(rel) && !iszero(μ)
+            append!(fallback, zeros(k - length(fallback)))
+            fallback[k] = μ
+        else
+            σ[P] .= μ
+        end
+    end
+    return σ, fallback
 end
 
 """A solve node's `gmres` linsolve options (spec/methods.md §15.3, D136), or `nothing` for a direct one."""
@@ -327,6 +374,9 @@ function SolveMethod(m::AbstractDict, id)
     pivot = ls isa AbstractDict && haskey(ls, "block_lu") ? Bool(get(ls["block_lu"], "pivot", true)) : true
     p = get(m, "ptc", Dict{String, Any}())
     _refuse_chord(m)
+    for a in get(m, "recover", Any[])
+        a isa AbstractDict && haskey(a, "method") && _shift(a["method"])
+    end
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(m, "linesearch", "none")), Float64(get(conv, "residual", Inf)), rc,
@@ -335,7 +385,7 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0))
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m)
     )
 end
 
@@ -391,7 +441,7 @@ function recover_method(m::SolveMethod, mm::AbstractDict)
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0))
+        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm)
     )
 end
 
@@ -519,14 +569,26 @@ end
 
 """
 Solve `(σI − A) x = b`, with the rows `held` replaced by the identity's,
-block by block: one LU per block (spec/methods.md §15.3, §15.4). `nothing`
-when a block is singular.
+block by block: one LU per block (spec/methods.md §15.3, §15.4). Records any
+fallback shift used in `σ`. Returns `nothing` when a block remains singular.
+Shifted block solves can take a zero step
+on a block with an exactly zero RHS.
 """
-function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool)
+function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; skip_zero_rhs = false, fallback = ())
     Ms = _block_matrices(A, σ, held, B)
     x = zeros(length(b))
     for (k, P) in enumerate(B.blocks)
-        F = lu_factor(Ms[k], pivot)
+        skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
+        M = Ms[k]
+        shift = get(fallback, k, 0.0)
+        F = lu_factor(iszero(shift) ? M : copy(M), pivot)
+        if !issuccess_lu(F) && !iszero(shift)
+            for (i, q) in enumerate(P)
+                held[q] || (M[i, i] += shift)
+                σ[q] = shift
+            end
+            F = lu_factor(M, pivot)
+        end
         issuccess_lu(F) || return nothing
         x[P] = lu_solve(F, b[P])
     end
@@ -1017,6 +1079,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # `mid` takes a bound, else -G_z's row.
             held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
             b = -rk
+            # D235: (D + σI) s = -R on the free rows, σ tied to the residual;
+            # 0 without newton.shift.
+            σ, fallback = m.shift === nothing ? (0.0, ()) : _shift_sigma(m.shift, rk, l, h, B, m.gmres === nothing)
             η = if m.inexact
                 # Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
                 nr = _norm2(rk)
@@ -1026,14 +1091,15 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             else
                 m.gmres === nothing ? nothing : m.gmres.rtol
             end
+            skip_zero_rhs = m.block && m.shift !== nothing
             s = if η === nothing
-                _linsolve(A, 0.0, held, b, B, m.pivot)
+                _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs, fallback)
             else
                 rhs = _held_krylov_rhs!(A, held, b)
                 all(isfinite, rhs) || return z, false, k
                 m.gmres === nothing ?
                     _krylov_step(A, held, rhs, B, m, η * _norm2(b)) :
-                    _gmres(A, 0.0, held, rhs, m.gmres, η, b)
+                    _gmres(A, σ, held, rhs, m.gmres, η, b)
             end
             s === nothing && return z, false, k
             all(isfinite, s) || return z, false, k
@@ -1046,8 +1112,29 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             if m.linesearch === :backtracking
                 φ = half_sq(r)
                 done = falses(ng)
-                for a in (2.0^-j for j in 0:10)
-                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * s[i] for i in eachindex(z)], l, h)
+                step = s
+                trials = 11
+                for j in 0:(2 * trials - 1)
+                    if j == trials
+                        retry = false
+                        for (k, shift) in enumerate(fallback)
+                            P = B.blocks[k]
+                            if !iszero(shift) && iszero(σ[first(P)]) && !done[m.per_block ? k : 1]
+                                σ[P] .= shift
+                                retry = true
+                            end
+                        end
+                        retry || break
+                        shifted = _linsolve(A, σ, held, b, B, m.pivot; skip_zero_rhs)
+                        shifted !== nothing && all(isfinite, shifted) || break
+                        shifted[held] .= b[held]
+                        shifted .*= ω
+                        accepted = done[grp]
+                        shifted[accepted] .= s[accepted]
+                        step = shifted
+                    end
+                    a = 2.0^-(j % trials)
+                    zt = _proj(Float64[z[i] + (done[grp[i]] ? α[grp[i]] : a) * step[i] for i in eachindex(z)], l, h)
                     pt = half_sq(_R(zt, G(zt), l, h))
                     for k in 1:ng
                         if !done[k] && pt[k] <= (1 - 1.0e-4 * a) * φ[k]
@@ -1056,6 +1143,10 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                         end
                     end
                     all(done) && break
+                end
+                if step !== s
+                    accepted = done[grp]
+                    s[accepted] .= step[accepted]
                 end
                 α[.!done] .= 2.0^-10
             end

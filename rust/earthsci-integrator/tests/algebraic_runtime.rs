@@ -400,6 +400,276 @@ fn uncapped_ptc_keeps_shift_for_converged_block() {
     assert!(close(&at_end(&run, &lp, "Pair.z"), &[0.0, 100.0], 1e-12));
 }
 
+#[test]
+fn newton_shift_skips_converged_singular_block() {
+    let (run, lp) = run_variant(
+        "block_steps",
+        "newton_block",
+        "newton_shift_zero_block",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z0"]["default"][0] = json!(0.0);
+            pair["variables"]["c"]["default"][1] = json!(1.0);
+            let expr = &mut pair["equations"][0]["lhs"]["expr"];
+            let z = json!({"op": "index", "args": ["z", "i"]});
+            expr["args"][0]["args"][1] = json!({"op": "*", "args": [z, z, z]});
+            expr["args"][1]["args"][1]["args"][0] = z;
+            cfg["schedule"]["method"]["linsolve"] = json!({"block_lu": {}});
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+        },
+    )
+    .unwrap();
+    // At the warm start, cell 1 has G = G_z = 0, and cell 2 has G = 1.
+    let z = at_end(&run, &lp, "Pair.z");
+    assert_eq!(z[0], 0.0);
+    assert!((z[1] - 1.0).abs() <= 1e-12);
+}
+
+#[test]
+fn newton_shift_rejects_nan_rate_at_lower_bound() {
+    let run = run_variant(
+        "block_steps",
+        "newton_block",
+        "newton_shift_nan_rate",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z"]["lb"] = json!(0.0);
+            pair["variables"]["z0"]["default"] = json!([0.0, 0.0]);
+            pair["variables"]["c"]["default"] = json!([-0.25, 0.25]);
+            pair["equations"][0]["lhs"]["expr"] = json!({"op": "sqrt", "args": [
+                {"op": "+", "args": [
+                    {"op": "index", "args": ["z", "i"]},
+                    {"op": "index", "args": ["c", "i"]}
+                ]}
+            ]});
+            pair["equations"][0]["rhs"] = json!(1.0);
+            cfg["schedule"]["method"]["linsolve"] = json!({"block_lu": {}});
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+        },
+    );
+    // G is undefined in cell 1, while cell 2 can reach z = 0.75.
+    assert!(matches!(run, Err(Error::Run(ref msg)) if msg.contains("SolveFailure")));
+}
+
+#[test]
+fn newton_shift_recovery_uses_one_gmres_block() {
+    let config = variant_config(
+        "block_steps",
+        "newton_block",
+        "newton_shift_gmres_recovery",
+        |model, cfg| {
+            let pair = &mut model["models"]["Pair"];
+            pair["variables"]["z"]["lb"] = json!(0.0);
+            pair["variables"]["z"]["ub"] = json!(1.0);
+            pair["variables"]["z0"]["default"] = json!([0.5, 0.5]);
+            pair["variables"]["a"] = json!({"type": "parameter", "default": 0.125});
+            pair["variables"]["c"]["default"] = json!([0.0625, 0.75]);
+            pair["variables"]["capacity"] = json!({"type": "unknown", "shape": ["cell"]});
+            let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+            let slope = json!({"op": "ifelse", "args": [
+                {"op": "==", "args": ["i", 1]}, "a", 1.0
+            ]});
+            pair["equations"][0]["lhs"]["expr"] = json!({"op": "-", "args": [
+                {"op": "*", "args": [slope, at("z")]}, at("c")
+            ]});
+            pair["equations"].as_array_mut().unwrap().push(json!({
+                "lhs": "capacity", "rhs": "z0"
+            }));
+            cfg["schedule"]["method"] = json!({
+                "relax": {"capacity": {"Pair.z": "Pair.capacity"}, "group": ["cell"]},
+                "linsolve": {"gmres": {}}, "converged": {"residual": 1e-12}, "maxiter": 1,
+                "recover": [{"method": {"newton": {"shift": 1.0}}}]
+            });
+        },
+    );
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let mut p = spec.problem.p.clone();
+    // The planner checks the default rate's sign. Supply the positive rate
+    // derivative in the first cell through the runtime parameter instead.
+    let a = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Pair.a")
+        .unwrap();
+    p[a] = -0.125;
+    let run = spec.forward_with_history(&spec.u0(), &p).unwrap();
+    // Recovery restarts at (0.5, 0.5). The shared shift is 1/4. A shift of
+    // 1/8 for the first cell would cancel its −1/8 diagonal in ILU.
+    let TapeRecord::Solve { recover, .. } = solve_record(&run.tape) else {
+        unreachable!();
+    };
+    assert_eq!(recover, &["method"]);
+    assert!(close(
+        &at_end(&run, &lp.state_dofs, "Pair.z"),
+        &[1.0, 0.75],
+        1e-12
+    ));
+}
+
+#[test]
+fn newton_shift_mixed_bounds_retries_unusable_newton_steps() {
+    let dy = json!({"op": "-", "args": ["y", 1.0]});
+    let singular = json!({
+        "lhs": {"op": "*", "args": [dy, dy, dy]},
+        "rhs": {"op": "+", "args": [1.0, "x"]}
+    });
+    let linear = json!({"lhs": dy, "rhs": 1000.0});
+    let small_pivot = json!({
+        "lhs": {"op": "+", "args": [
+            {"op": "*", "args": [1e-4, "y"]},
+            {"op": "*", "args": ["y", "y", "y"]}
+        ]},
+        "rhs": 1.0
+    });
+    for (name, equation, root) in [
+        ("singular", singular, Some(2.0)),
+        ("linear", linear, Some(1001.0)),
+        ("small_pivot", small_pivot, None),
+    ] {
+        let (run, lp) = run_variant(
+            "adjoint_box",
+            "newton",
+            &format!("newton_shift_mixed_bounds_{name}"),
+            |model, cfg| {
+                model.as_object_mut().unwrap().remove("index_sets");
+                model["models"]["Box"] = json!({
+                    "variables": {
+                        "x": {"type": "unknown", "default": 0.0, "lb": 0.0, "ub": 1.0},
+                        "y": {"type": "unknown", "default": if root.is_some() { 1.0 } else { 0.0 }, "lb": 0.0}
+                    },
+                    "equations": [
+                        {"lhs": {"op": "+", "args": [1.0, "x"]}, "rhs": 0.0},
+                        equation
+                    ]
+                });
+                cfg.as_object_mut().unwrap().remove("adjoint");
+                cfg["schedule"]["unknowns"] = json!(["Box.x", "Box.y"]);
+                cfg["schedule"]["method"] = json!({
+                    "newton": {"shift": 1.0}, "linsolve": {"dense_lu": {}}, "maxiter": if root.is_some() { 1 } else { 4 },
+                    "linesearch": if root.is_some() { "none" } else { "backtracking" }
+                });
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(at_end(&run, &lp, "Box.x"), [0.0]);
+        let [y]: [f64; 1] = at_end(&run, &lp, "Box.y").try_into().unwrap();
+        if let Some(root) = root {
+            assert_eq!(y, root);
+        } else {
+            assert!((1e-4 * y + y * y * y - 1.0).abs() <= 1e-10);
+        }
+    }
+}
+
+/// D235's degenerate triple, a toy of MOSAIC's MESA with letovicite: salts
+/// A (ion P), B (ion Q) and C = A + B in [0, 1] exchange with a liquid
+/// p = 1 − a − c, q = 1 − b − c, rates g = (p − 0.7, q − 0.8, p + q − 1.3).
+/// g_C − g_A − g_B = 0.2 everywhere, so the three rows have no interior
+/// solution and with all three free (the start, all supersaturated) the
+/// Newton system is exactly singular along (+1, +1, −1), which leaves the
+/// liquid unchanged. The solution is C = 0.35 alone (p = q = 0.65, A and B
+/// undersaturated). Plain Newton fails at its first linear solve; with
+/// `newton.shift` the shifted step moves along the null direction and the
+/// iteration converges, quadratically at the end.
+fn degenerate_triple(name: &str, newton: Value) -> Result<(ForwardRun<f64>, Dofs), Error> {
+    run_variant("adjoint_box", "newton", name, |model, cfg| {
+        let e = |k: usize| json!({"op": "index", "args": ["z", k]});
+        let liquid =
+            |s: usize| json!({"op": "-", "args": [{"op": "-", "args": [1.0, e(s)]}, e(3)]});
+        let at = |v: &str| json!({"op": "index", "args": [v, "i"]});
+        let g = json!({"op": "-", "args": [
+            {"op": "+", "args": [
+                {"op": "*", "args": [at("alpha"), liquid(1)]},
+                {"op": "*", "args": [at("beta"), liquid(2)]}]},
+            at("K")]});
+        *model = json!({
+            "esm": "2.1.0",
+            "metadata": {"name": "degenerate_triple", "description": "D235: three salts, one the sum of the other two"},
+            "index_sets": {"salt": {"kind": "interval", "size": 3}},
+            "models": {"Box": {
+                "variables": {
+                    "z": {"type": "unknown", "shape": ["salt"], "default": 0.0, "lb": 0.0, "ub": 1.0},
+                    "K": {"type": "parameter", "shape": ["salt"], "default": [0.7, 0.8, 1.3]},
+                    "alpha": {"type": "parameter", "shape": ["salt"], "default": [1.0, 0.0, 1.0]},
+                    "beta": {"type": "parameter", "shape": ["salt"], "default": [0.0, 1.0, 1.0]}
+                },
+                "equations": [
+                    // The equation is -g ~ 0, so its residual 0 - (-g) is the rate g.
+                    {"lhs": {"op": "faq", "output_idx": ["i"], "args": [],
+                        "ranges": {"i": {"from": "salt"}},
+                        "expr": {"op": "-", "args": [g]}}, "rhs": 0.0}
+                ]
+            }},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        cfg.as_object_mut().unwrap().remove("adjoint");
+        cfg["schedule"]["method"] = json!({
+            "newton": newton, "linesearch": "backtracking",
+            "converged": {"residual": 1e-12}, "maxiter": 50
+        });
+    })
+}
+
+#[test]
+fn newton_shift_solves_a_degenerate_triple() {
+    let plain = degenerate_triple("degenerate_triple", json!({}));
+    assert!(
+        matches!(plain, Err(Error::Run(ref m)) if m.contains("SolveFailure")),
+        "{plain:?}"
+    );
+    for c in [0.1, 1.0, 10.0] {
+        let (run, lp) =
+            degenerate_triple(&format!("degenerate_triple_shift_{c}"), json!({"shift": c}))
+                .unwrap_or_else(|e| panic!("shift {c}: {e}"));
+        let TapeRecord::Solve {
+            iterations,
+            recover,
+            ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert!(recover.is_empty());
+        assert!(*iterations <= 12, "shift {c}: {iterations} iterations");
+        let z = at_end(&run, &lp, "Box.z");
+        assert!(close(&z, &[0.0, 0.0, 0.35], 1e-12), "shift {c}: {z:?}");
+    }
+}
+
+/// D235: on a nonsingular problem the shift changes the iterates but not the
+/// solution beyond the tolerance.
+#[test]
+fn newton_shift_keeps_the_solution() {
+    let (plain, lp) = run_case("adjoint_box", "newton");
+    let (shifted, lq) = run_variant("adjoint_box", "newton", "adjoint_box_shift", |_, cfg| {
+        cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
+    })
+    .unwrap();
+    let (a, b) = (at_end(&plain, &lp, "Box.z"), at_end(&shifted, &lq, "Box.z"));
+    assert!(close(&a, &b, 1e-12), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn newton_shift_with_inexact_is_refused() {
+    let config = variant_config(
+        "adjoint_box",
+        "newton",
+        "adjoint_box_shift_inexact",
+        |_, cfg| {
+            cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0, "inexact": true});
+        },
+    );
+    let lp = plan_config(&config, &config.with_file_name("plan"));
+    let r = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None);
+    assert!(
+        matches!(r, Err(Error::Unimplemented(ref m)) if m.contains("newton.shift")),
+        "{:?}",
+        r.err()
+    );
+}
+
 /// D234: after Newton fails, the first PTC step crosses the rise in G from
 /// 0.003 to 0.3. Switched evolution relaxation then shrinks the step from
 /// 0.1 to 0.001 and keeps it there on the plateau, too small to reach the
