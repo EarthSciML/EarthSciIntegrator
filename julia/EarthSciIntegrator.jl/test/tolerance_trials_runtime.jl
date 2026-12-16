@@ -66,6 +66,52 @@ _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.Subc
     @test err isa TT.ConfigError && occursin("W-method", err.msg)
 end
 
+@testset "A retry matches the held sample used by the Jacobian" begin
+    input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
+    u, p, t = [1.0], [2.0], 0.0
+    TT.with_trial_jacobians(true, t) do
+        task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
+            sample(phase) = begin
+                values = task_local_storage(:esi_held_inputs)
+                values[input] = TT.trial_held(() -> [[phase]], input)
+                TT._trial_reuse(u)
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs() do
+                    reuse = sample(0.0)
+                    TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
+                    @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
+                end
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs(() -> sample(1.0))
+                # This half-step starts from the old point but uses the new
+                # whole-step sample, even though its own phase would be zero.
+                TT.with_held_inputs() do
+                    @test TT._trial_jacobian(sample(0.0), u, t) === nothing
+                end
+            end
+        end
+    end
+end
+
+@testset "The Jacobian key shares the invocation's background and parameters" begin
+    config = Dict(
+        "esm_integrator" => string(TT.SPEC_VERSION), "model" => "toy:forced_decay",
+        "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "decay", "alg" => "ROS2", "dt" => "step"),
+    )
+    run = TT.build_run(config; tspan = (0.0, 1.0))
+    background = copy(run.u0)
+    ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
+    TT.with_trial_jacobians(true, 0.0) do
+        TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
+        cache = task_local_storage(:esi_jac_reuse)
+        at = first(cache.leaves[run.root.id])
+        @test at.model === background
+        @test at.p === run.p
+    end
+end
+
 @testset "tolerance.hold entries are checked" begin
     for name in ("Box.x", "Box.nobody")
         c, m = _tt_config("hold"), _tt_model()

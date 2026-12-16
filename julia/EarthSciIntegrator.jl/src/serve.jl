@@ -38,6 +38,7 @@ function PlanServer(
         url_overrides = Dict{String, String}()
     )
     run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true)
+    run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
     rel = if isempty(names)
@@ -54,14 +55,14 @@ function PlanServer(
 end
 
 """
-    flatten_default(value) -> Vector{Float64}
+    flatten_default(value) -> (shape, elements)
 
 A variable's value as a document's `default` writes it (a number, or arrays
 nested with the first index outermost), flattened column-major (the first
 index fastest), as the canonical layout orders an array's elements.
 """
 function flatten_default(v)
-    v isa Real && !(v isa Bool) && return Float64[v]
+    v isa Real && !(v isa Bool) && return Int[], Float64[v]
     v isa AbstractVector || throw(ConfigError("neither a number nor an array"))
     shape = Int[]
     at = v
@@ -80,7 +81,7 @@ function flatten_default(v)
         (x isa Real && !(x isa Bool)) || throw(ConfigError("an array of other than numbers"))
         out[f] = x
     end
-    return out
+    return shape, out
 end
 
 """
@@ -94,10 +95,6 @@ document is built again with the defaults edited.
 """
 function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     (isempty(defaults) || !ic_reads(s.initial_flat, Set{String}(keys(defaults)))) && return copy(s.u0)
-    plan = s.pp.plan
-    haskey(plan, "forcing") && ic_reads(s.initial_flat, Set{String}(keys(plan["forcing"]))) && throw(
-        UnsupportedError("an `ic` equation of $(basename(s.initial_path)) reads data: its initial state with other defaults is not implemented (§8.4.5)")
-    )
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
     doc = deepcopy(s.initial_json)
     for (name, value) in defaults
@@ -111,7 +108,11 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
         var === nothing && continue
         (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
     end
-    flat = EarthSciAST.flatten(EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path))))
+    file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
+    if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
+        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout)
+    end
+    flat = EarthSciAST.flatten(file)
     # Built as the plan's documents are (`build_plan_document`).
     prob = esm_problem_unset_initial(flat, s.run.tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = true)
     vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
@@ -136,15 +137,16 @@ scalar parameters are the plan's with the values given, and an array
 parameter keeps the value last given, in this run and later ones, as the
 Rust runtime's `ForcingTimeline::set_array_parameter`. The run gives the
 results of the plan with its documents' defaults edited to the same values.
+Throws a `RunFailure` with the recorded diagnostic if integration fails.
 """
 function serve_run!(s::PlanServer, values::AbstractDict)
     run = s.run
     p = copy(s.p)
-    arrays = Dict{String, Any}()
+    arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
     given = Dict{String, Vector{Float64}}()
     for (name, value) in values
         name = String(name)
-        x = try
+        shape, x = try
             flatten_default(value)
         catch e
             e isa ConfigError || rethrow()
@@ -153,27 +155,22 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         if haskey(s.dofs, name)
             length(x) == length(s.dofs[name]) ||
                 throw(ConfigError("$name: $(length(x)) values for $(length(s.dofs[name])) elements"))
+            shape == s.pp.layout.extents[name] ||
+                throw(ConfigError("$name: expected shape $(s.pp.layout.extents[name]), got $shape"))
             given[name] = x
         elseif haskey(s.pindex, name)
             length(x) == 1 || throw(ConfigError("$name: a scalar parameter given $(length(x)) values"))
+            isempty(shape) || throw(ConfigError("$name: expected a scalar, got shape $shape"))
             p[s.pindex[name]] = x[1]
         else
+            extents = get(s.pp.array_extents, name, nothing)
+            extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
             r = increment_range(s.pp.prob.pnames, name, length(x))
-            r === nothing && throw(
-                ConfigError(
-                    any(n -> startswith(n, name * "["), s.pp.prob.pnames) ?
-                        "$name: $(length(x)) values for an array parameter of another size" :
-                        "$name is no state, scalar parameter or array parameter a document reads"
-                )
-            )
+            r === nothing && throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
+            shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
             p[r] = x
-            arrays[name] = value
+            arrays[name] = (r, x, value)
         end
-    end
-    # The array parameters hold for later runs.
-    for (name, value) in arrays
-        s.p[increment_range(s.pp.prob.pnames, name, length(flatten_default(value)))] = flatten_default(value)
-        s.array_defaults[name] = value
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
@@ -186,13 +183,22 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     for op in values_of_held(s.pp.prob)
         op.held.initial = held_values(op.held, u, p, run.tspan[1])
     end
+    # Retain array overrides only after initialization succeeds.
+    for (name, (r, x, value)) in arrays
+        s.p[r] = x
+        s.array_defaults[name] = value
+    end
     run.u0 = u
     run.p = p
-    forward!(run)
-    return run
+    return require_run_success(forward!(run))
 end
 
 values_of_held(prob) = [op for op in values(prob.operators) if op isa PlannedOperator && op.held !== nothing]
+
+function require_run_success(run::Run)
+    run.retcode == "Success" || throw(RunFailure(run.retcode, run.failure))
+    return run
+end
 
 """
     write_states_json(path, run)
@@ -223,7 +229,8 @@ the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
 at every output time goes to the `json` file, when given, and one JSON line
 `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers each
 request on `output`. The load time and each run's times go to
-`diagnostics`.
+`diagnostics`. Plans with Zarr output sinks cannot be served because the
+destinations are fixed across requests.
 """
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,

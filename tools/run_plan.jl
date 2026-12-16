@@ -15,6 +15,7 @@
 # One JSON line `{"ok": true, "seconds": s}` or `{"ok": false, "error":
 # "..."}` answers each request on standard output; the load and run times go
 # to standard error. The protocol is `run_plan --serve`'s.
+# Plans with Zarr output sinks must run without `--serve`.
 #
 # `--threads <n>` bounds the threads a run uses (start Julia with at least
 # that many, `-t <n>`); `--model <path>`, `--cache-dir <dir>` and
@@ -60,7 +61,7 @@ function main(args)
     t0 = time()
     run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides = urls)
     tl = time() - t0
-    forward!(run)
+    EarthSciIntegrator.require_run_success(forward!(run))
     u = run.outputs[end][2]
     dofs = Dict(run.prob.variables)
     for v in vars

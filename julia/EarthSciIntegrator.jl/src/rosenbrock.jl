@@ -160,13 +160,15 @@ const W_METHODS = ("ROS2",)
 """
 A Jacobian and the point it was formed at (D219): the leaf, its model state
 outside the step (the invocation's background), the step's state and time,
-and the parameters before the step's `bind_dt` bindings, compared bit for bit.
+the parameters before the step's `bind_dt` bindings, and the effective held
+inputs, compared bit for bit.
 """
 struct JacAt
     model::Vector{Float64}
     u::Vector{Float64}
     t::Float64
     p::Vector{Float64}
+    held::Union{Nothing, IdDict}
     J::Any
 end
 
@@ -197,34 +199,44 @@ function with_trial_jacobians(f, on::Bool, start::Float64)
 end
 
 _same_bits(a::AbstractVector, b::AbstractVector) =
-    length(a) == length(b) && all(i -> reinterpret(UInt64, Float64(a[i])) == reinterpret(UInt64, Float64(b[i])), eachindex(a, b))
+    a === b || (length(a) == length(b) && all(i -> reinterpret(UInt64, Float64(a[i])) == reinterpret(UInt64, Float64(b[i])), eachindex(a, b)))
 
-_matches(j::JacAt, model, u, t, p) =
+function _same_trial_holds(a, b)
+    a === b && return true
+    (a === nothing || b === nothing || length(a) != length(b)) && return false
+    return all(a) do (input, x)
+        y = get(b, input, nothing)
+        y !== nothing && length(x) == length(y) && all(i -> _same_bits(x[i], y[i]), eachindex(x))
+    end
+end
+
+_matches(j::JacAt, model, u, t, p, held) =
     reinterpret(UInt64, j.t) == reinterpret(UInt64, Float64(t)) && _same_bits(j.u, u) && _same_bits(j.p, p) &&
-    _same_bits(j.model, model)
+    _same_bits(j.model, model) && _same_trial_holds(j.held, held)
 
-"""The trial cache and the leaf's point (`(id, model, p)`), when this step may reuse a Jacobian (D219); else `nothing`."""
+"""The trial cache, leaf's point and held inputs for a reusable step (D219); else `nothing`."""
 function _trial_reuse(u)
     eltype(u) === Float64 || return nothing
     tls = task_local_storage()
     cache = get(tls, :esi_jac_reuse, nothing)
     leaf = get(tls, :esi_jac_leaf, nothing)
     (cache === nothing || leaf === nothing) && return nothing
-    return cache, leaf
+    return cache, leaf, get(tls, :esi_held_inputs, nothing)
 end
 
-function _trial_jacobian((cache, (id, model, p)), u, t)
+function _trial_jacobian((cache, (id, model, p), held), u, t)
     entry = get(cache.leaves, id, nothing)
     entry === nothing && return nothing
     for j in entry
-        j !== nothing && _matches(j, model, u, t, p) && return j
+        j !== nothing && _matches(j, model, u, t, p, held) && return j
     end
     return nothing
 end
 
-function _save_trial_jacobian!((cache, (id, model, p)), u, t, J)
+function _save_trial_jacobian!((cache, (id, model, p), held), u, t, J)
     entry = get!(() -> Union{Nothing, JacAt}[nothing, nothing], cache.leaves, id)
-    at = JacAt(model, copy(u), Float64(t), p, _jac_snapshot(J))
+    # hold! replaces entries in the invocation's dictionary with new samples.
+    at = JacAt(model, copy(u), Float64(t), p, held === nothing ? nothing : copy(held), _jac_snapshot(J))
     t == cache.start && entry[1] === nothing && (entry[1] = at)
     entry[2] = at
     return nothing
