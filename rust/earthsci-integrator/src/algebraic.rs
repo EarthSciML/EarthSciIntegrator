@@ -2652,11 +2652,19 @@ pub struct SolveSpec<T: Scalar> {
 
 impl SolveTeam {
     /// The cells along the cell axis of `ops` with the most cells, when
-    /// every operator is pointwise over cell axes that include it and the
-    /// unknowns `dofs` lie in at least two of its cells.
+    /// every operator is pointwise over cell axes that include it, uses a
+    /// compiler with cell programs, and `dofs` span at least two cells.
     pub fn of<T: Scalar>(ops: &[Arc<dyn Operator<T>>], dofs: &[usize]) -> Option<SolveTeam> {
         let mut axes: Option<Vec<String>> = None;
         for op in ops {
+            // All documents of a planned operator use the same compiler.
+            if op
+                .as_any()
+                .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>())
+                .is_some_and(|p| p.rhs.prog.program().compiler() != earthsci_ast::Compiler::Native)
+            {
+                return None;
+            }
             let Some(Some(a)) = op.cell_axes() else {
                 return None;
             };

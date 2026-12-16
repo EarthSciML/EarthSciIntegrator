@@ -4093,7 +4093,8 @@ fn load_plan_from<T: Scalar>(
             );
         }
     }
-    let run_config = RunConfig::from_value(&rc)?;
+    let mut run_config = RunConfig::from_value(&rc)?;
+    run_config.compiler = files.compiler;
     Ok(LoadedPlan {
         problem,
         run_config,
