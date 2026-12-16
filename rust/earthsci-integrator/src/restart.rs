@@ -191,6 +191,9 @@ pub struct RestartFile<T> {
     pub times: Vec<f64>,
     /// The plan's identity ([`plan_sha256`]), `None` for a run without a plan.
     pub plan_sha256: Option<String>,
+    /// The compiler used for plan documents. Older files imply `native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<String>,
     /// The initial state's and parameters' identity ([`start_sha256`]).
     pub start_sha256: String,
     /// The checkpoint at the restart time (spec/tape.md §4).
@@ -324,6 +327,7 @@ mod tests {
             algs: vec![("root".into(), "Euler".into())],
             times: vec![0.5, 1.0],
             plan_sha256: Some("ab".into()),
+            compiler: Some("native".into()),
             start_sha256: start_sha256(&[1.0_f64], &[2.0]),
             checkpoint: cp(k),
             accepted: 7,
@@ -430,6 +434,7 @@ mod tests {
             ],
             times: vec![0.2, 0.4],
             plan_sha256: Some("0123".into()),
+            compiler: Some("native".into()),
             start_sha256: "4567".into(),
             checkpoint: cp,
             accepted: 12,

@@ -36,6 +36,90 @@ fn work() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("xla_step_m1")
 }
 
+#[test]
+fn host_compiler_whole_domain_solve_has_no_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = repo().join("tests/conformance/plans/fixtures/toy_phase_joint/per_cell.run.json");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir.path()))
+        .unwrap();
+    for compiler in [Compiler::Native, Compiler::Xla] {
+        let data = DataOptions {
+            compiler: Some(compiler),
+            ..DataOptions::default()
+        };
+        let lp = load_plan_with::<f64>(dir.path(), &data).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        assert_eq!(
+            spec.schedule.solves[0].team.is_some(),
+            compiler == Compiler::Native
+        );
+        let forward = || spec.forward(&spec.u0(), &spec.problem.p).unwrap();
+        let serial = forward();
+        spec.set_threads(16);
+        assert_eq!(forward().outputs, serial.outputs);
+    }
+}
+
+#[test]
+fn host_compiler_restart_requires_the_same_compiler() {
+    use earthsci_integrator::restart;
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        time: Some(json!({"start": 0.0, "end": 0.2})),
+        ..Options::default()
+    };
+    let config = json!({
+        "esm_integrator": earthsci_integrator::SPEC_VERSION,
+        "model": repo().join("tests/conformance/toys/forced_decay.esm"),
+        "operators": operators("forced_decay.esm"),
+        "schedule": {"leaf": "decay", "alg": "ForwardEuler", "dt": 0.1},
+        "step": {"dt": 0.1},
+        "restart": {"path": "restart", "from": "latest"},
+    });
+    let config_path = dir.path().join("case.run.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let plan_dir = dir.path().join("plan");
+    plan(&config_path, &options, &AstDiffBands)
+        .and_then(|p| p.write(&plan_dir))
+        .unwrap();
+    let run = |compiler| {
+        let data = DataOptions {
+            compiler,
+            ..DataOptions::default()
+        };
+        let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.forward(&spec.u0(), &spec.problem.p)
+    };
+    let restarts = dir.path().join("restart");
+    run(Some(Compiler::Xla)).unwrap();
+    let path = restarts.join(restart::file_name(2));
+    assert_eq!(
+        restart::read::<f64>(&path).unwrap().compiler.as_deref(),
+        Some("xla")
+    );
+    let err = run(None).unwrap_err().to_string();
+    assert!(
+        err.contains("written with compiler xla, this run uses native"),
+        "{err}"
+    );
+    assert_eq!(run(Some(Compiler::Xla)).unwrap().outputs[0].0, 0.2);
+
+    std::fs::remove_dir_all(&restarts).unwrap();
+    run(None).unwrap();
+    let mut legacy = restart::read::<f64>(&path).unwrap();
+    legacy.compiler = None;
+    restart::write(&restarts, &legacy).unwrap();
+    assert_eq!(run(None).unwrap().outputs[0].0, 0.2);
+    let err = run(Some(Compiler::Xla)).unwrap_err().to_string();
+    assert!(
+        err.contains("written with compiler native, this run uses xla"),
+        "{err}"
+    );
+}
+
 /// The toys, copied once, and a scaled advection_reaction with `n` cells.
 fn toys() -> PathBuf {
     static ONCE: Mutex<bool> = Mutex::new(false);
