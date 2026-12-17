@@ -1552,14 +1552,27 @@ function plan_problem(
     function build_doc(op, kind)
         path, h, _ = checked_path(op, kind)
         workers = kind == "rhs" ? rhs_workers : 1
-        cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
+        entry = get(plan["operators"], op, nothing)
+        observeds_only = kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing")
+        function build()
+            d = build_plan_document(path, op, tspan; arrays, threads = workers)
+            observeds_only || return d
+            # Only FrozenEval's equations should run with the frozen document's default forcing.
+            terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
+            flat = with_plan_document_error(path, op) do
+                EarthSciAST.select(d.prog; terms).flat
+            end
+            return build_plan_document(path, op, tspan; flat, arrays, threads = workers)
+        end
+        cache === nothing && return build()
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
         # interval determine its build. Reuse it, under this plan's path, if
         # its workspaces also have the same worker budget.
         key = arrays ? h * ":runtime_arrays" : h
         workers > 1 && (key *= ":threads=$workers")
-        d = get!(() -> build_plan_document(path, op, tspan; arrays, threads = workers), cache, (key, tspan))
+        observeds_only && (key *= ":observeds_only")
+        d = get!(build, cache, (key, tspan))
         return _with(d; path)
     end
     docs = Dict{Tuple{String, String}, PlanDocument}()
@@ -2068,8 +2081,8 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     length(names) == length(fdofs) || throw(
         ConfigError("operator '$name': the plan entry lists $(length(names)) frozen observeds, its frozen residual document $(length(fdofs))")
     )
-    # D245: the frozen residual document also gives the residual.
-    gives = get(entry, "frozen_gives_residual", false) === true
+    # D245: build_doc selects the observeds alone when the residual reads data.
+    gives = get(entry, "frozen_gives_residual", false) === true && !haskey(entry, "forcing")
     return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives)
 end
 

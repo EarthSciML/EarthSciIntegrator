@@ -69,9 +69,8 @@ maps each model DOF to its DOF there, `fdofs[m]` lists the DOFs of
 `FrozenEval.frozen_m`, and `points` the frozen Jacobian's band points whose
 row and column are unknowns, as `(slot, row, col)`: the slot of the band
 field in `jac`'s output, and the positions of the row and column among the
-operator's unknowns. `gives_residual` is the plan entry's
-`frozen_gives_residual` (D245): the frozen residual document also gives the
-residual in the unknowns' slots.
+operator's unknowns. `gives_residual` means the evaluator includes the
+residual in the unknowns' slots (`frozen_gives_residual` in the plan, D245).
 """
 struct FrozenDocs
     names::Vector{String}            # the frozen observeds O_m, in order (the plan entry's `frozen`)
@@ -501,31 +500,29 @@ end
     SolveEvals()
 
 A solve invocation's last whole-domain evaluation of `G` or of the frozen
-observeds (spec/methods.md §15.10, D245): the unknowns `z` and parameters `p`
-it was made at, and what it gave (`g`, `vals`, `nothing` where it gave
-none). An evaluation at the unknowns and parameters of the last one takes its
-values; the frozen residual document gives both when it gives the residual.
+observeds (spec/methods.md §15.10, D245): the unknowns `z` it was made at
+and what it gave (`g`, `vals`, `nothing` where it gave none). When recovery
+changes a parameter, the invocation discards the previous evaluation.
 """
 mutable struct SolveEvals
     z::Any
-    p::Any
     g::Any
     vals::Any
 end
-SolveEvals() = SolveEvals(nothing, nothing, nothing, nothing)
+SolveEvals() = SolveEvals(nothing, nothing, nothing)
 
 # Equal element for element: a zero only to a zero of the same sign, any NaN
 # to any NaN.
 _same_values(a, b) = length(a) == length(b) && all(i -> isequal(a[i], b[i]), eachindex(a, b))
 
-_evals_at(E::SolveEvals, z, p) = E.z !== nothing && _same_values(E.z, z) && _same_values(E.p, p)
+_evals_at(E::SolveEvals, z) = E.z !== nothing && _same_values(E.z, z)
 
-function _evals_keep!(E::SolveEvals, z, p, g, vals)
-    if _evals_at(E, z, p)
+function _evals_keep!(E::SolveEvals, z, g, vals)
+    if _evals_at(E, z)
         E.g === nothing && (E.g = g)
         E.vals === nothing && (E.vals = vals)
     else
-        E.z, E.p, E.g, E.vals = copy(z), copy(p), g, vals
+        E.z, E.g, E.vals = copy(z), g, vals
     end
     return nothing
 end
@@ -545,18 +542,18 @@ end
 
 """`G(z)` (§15.1), from the invocation's last evaluation when it was at `z` and `p` (D245)."""
 function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t)
-    _evals_at(E, z, p) && E.g !== nothing && return copy(E.g)
+    _evals_at(E, z) && E.g !== nothing && return copy(E.g)
     g = residual_at(ops, dofs, u, z, p, t)
-    _evals_keep!(E, z, p, copy(g), nothing)
+    _evals_keep!(E, z, copy(g), nothing)
     return g
 end
 
 """The frozen observeds at `z`, from the invocation's last evaluation when it was at `z` and `p`, keeping `G` when the frozen residual document gives it (D245)."""
 function eval_frozen!(E::SolveEvals, ops, F, dofs, u, z, p, t)
-    _evals_at(E, z, p) && E.vals !== nothing && return deepcopy(E.vals)
+    _evals_at(E, z) && E.vals !== nothing && return deepcopy(E.vals)
     x = _with_z(u, dofs, z)
     vals, g = _one_document(ops, F, p) ? frozen_values_with_residual(F, x, p, t, dofs) : (frozen_values(F, x, p, t), nothing)
-    _evals_keep!(E, z, p, g, deepcopy(vals))
+    _evals_keep!(E, z, g, deepcopy(vals))
     return vals
 end
 
@@ -1069,6 +1066,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     G(z) = eval_residual!(evals, ops, dofs, u, z, p, t) .* d
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
     active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
+    jac_observeds(z, x) = m.relchange == 0 ? frozen_values(F, x, p, t) : eval_frozen!(evals, ops, F, dofs, u, z, p, t)
     function O(z)
         values = eval_frozen!(evals, ops, F, dofs, u, z, p, t)[m.relchange]
         # Keep the indexing used by the l1_by norm.
@@ -1118,7 +1116,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         gk, rk = g, r
         if m.kind === :picard && !isempty(frelax)
             x = _with_z(u, dofs, z)
-            ov = frozen_values(F, x, p, t)
+            ov = jac_observeds(z, x)
             ob = deepcopy(ov)
             if obar !== nothing
                 for (i, w) in frelax
@@ -1140,9 +1138,11 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         elseif chord && !fresh
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
+        elseif m.kind === :picard
+            x = _with_z(u, dofs, z)
+            A = frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
         else
-            A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
-                residual_jacobian(ops, dofs, u, z, p, t)
+            A = residual_jacobian(ops, dofs, u, z, p, t)
         end
         if !chord || fresh
             for (rc, v) in A
@@ -1530,7 +1530,9 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
             i === nothing && throw(ConfigError("solve: recover scale_param $(a["scale_param"]) is not a scalar parameter"))
             for _ in 1:Int(get(a, "max", 1))
                 ok && break
+                previous = pp[i]
                 pp[i] *= Float64(a["by"])
+                isequal(previous, pp[i]) || (evals.z = nothing)
                 l, h, d = box(pp)
                 push!(actions, "scale_param")
                 z, ok, it = solve_attempt(ops, info, u, warm, pp, t, m, l, h, 1.0, d; cells = cells, last = last, evals = evals)

@@ -204,6 +204,7 @@ function bind!(b::DiffBackend, ctx)
     empty!(b.report)
     empty!(b.frozen)
     empty!(b.frozen_bands)
+    empty!(b.frozen_observeds)
     empty!(b.products)
     empty!(b.observed_docs)
     return b

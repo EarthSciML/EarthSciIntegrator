@@ -10,6 +10,16 @@ using JSON
 
 const AR = EarthSciIntegrator
 
+struct CountedFrozenDocument
+    doc::AR.PlanDocument
+    perm::Vector{Int}
+    calls::Base.RefValue{Int}
+end
+function AR.evaluate(f, d::CountedFrozenDocument, args...)
+    d.calls[] += 1
+    return AR.evaluate(f, d.doc, args...)
+end
+
 """Plan the fixture case, run it forward, and return the run and its problem."""
 function _run_case(fixture, case)
     out = mktempdir()
@@ -119,6 +129,23 @@ end
         # convergence, at rate 0.64 in the slowest cell; Newton is quadratic.
         it = _solve_record(run).iterations
         @test case == "newton_rel_change" ? it <= 8 : 30 <= it <= 100
+    end
+    @testset "Picard reuses observeds from rel_change for the Jacobian" begin
+        run, _ = _run_case("toy_picard_roots", "rel_change")
+        node = run.root
+        i = node.info
+        F = i.frozen
+        d = CountedFrozenDocument(F.resid, F.resid.perm, Ref(0))
+        counted = AR.FrozenDocs(F.names, d, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+        info = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, counted, i.blocks)
+        u = run.u0
+        l, h = AR.bound_values(info, run.p)
+        for frelax in (Tuple{Int, Float64}[], [(1, 0.9)])
+            d.calls[] = 0
+            _, ok, it = AR.solve_attempt(node.ops, info, u, u[i.dofs], run.p, 0.0, node.method, l, h, 1.0; frelax)
+            @test ok
+            @test d.calls[] == it + 1
+        end
     end
     @testset "picard_faces l1_by (D137)" begin
         run, pp = _run_case("toy_picard_roots", "l1_by_face")
@@ -405,6 +432,58 @@ end
         @test E.z == z2 && E.vals === nothing && g3 != g1
         # -0.0 is not 0.0 to the memo.
         @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])
+    end
+    @testset "solve memo misses do not copy unrelated gridded parameters" begin
+        run, _ = _run_case("box_relax_last", "last")
+        node = run.root
+        u = run.u0
+        dofs = node.info.dofs
+        z = u[dofs]
+        p = vcat(run.p, zeros(100_000))
+        E = AR.SolveEvals()
+        AR.eval_residual!(E, node.ops, dofs, u, z, p, 0.0)
+        z2 = z .+ 0.5
+        @test (@allocated AR.eval_residual!(E, node.ops, dofs, u, z2, p, 0.0)) < sizeof(p)
+    end
+    @testset "reusing a planner backend releases frozen observeds" begin
+        backend = AR.DiffBackend()
+        AR.plan(joinpath(PFIX, "toy_picard_roots", "rel_change.run.json"); backend)
+        @test Set(keys(backend.frozen_observeds)) == Set(["picard"])
+        AR.plan(joinpath(PFIX, "box_relax_last", "last.run.json"); backend)
+        @test Set(keys(backend.frozen_observeds)) == Set(["salt"])
+    end
+    @testset "relax reads file forcing only in the residual" begin
+        ref, rp = _run_case("box_relax_last", "last")
+        mktempdir() do dir
+            toy = joinpath(CONF, "toys", "data_decay.esm")
+            data = JSON.parsefile(toy)["data_sources"]["Scale"]
+            cp(joinpath(dirname(toy), data["source"]["url_template"]), joinpath(dir, "scale.nc"))
+            data["source"]["url_template"] = "scale.nc"
+            fixture = joinpath(PFIX, "box_relax_last")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["data_sources"] = Dict("Scale" => data)
+            model["index_sets"]["class"] = Dict("kind" => "interval", "size" => 2)
+            salt = model["models"]["Salt"]
+            salt["variables"]["land"] = Dict(
+                "type" => "parameter", "shape" => ["cell"], "default" => 4.0,
+                "update" => Dict("kind" => "data", "source" => "Scale", "from" => Dict("file_variable" => "S"))
+            )
+            salt["variables"]["table"] = Dict("type" => "parameter", "shape" => ["class"], "default" => [0.0, 1.0])
+            lhs = only(e["lhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "faq")
+            land = Dict("op" => "index", "args" => ["land", "i"])
+            lookup = Dict("op" => "index", "args" => ["table", Dict("op" => "floor", "args" => [land])])
+            lhs["expr"] = Dict("op" => "+", "args" => [lhs["expr"], lookup])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "last.run.json")
+            write(path, read(joinpath(fixture, "last.run.json"), String))
+            AR.write_plan(AR.plan(path), dir)
+            run, pp = AR.build_plan_run(dir)
+            @test pp.plan["operators"]["salt"]["frozen_gives_residual"] === true
+            AR.forward!(run; history = true)
+            @test run.retcode == "Success"
+            @test _end(run, pp, "Salt.E") == _end(ref, rp, "Salt.E")
+            @test _end(run, pp, "Salt.W") == _end(ref, rp, "Salt.W")
+        end
     end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
