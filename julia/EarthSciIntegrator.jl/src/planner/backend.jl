@@ -1270,14 +1270,14 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
     rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
-    # §6.2: an operator only implicit split stages differentiate, with a
-    # band column outside its writes, has a `split_jacobian` document.
+    # §6.2: an operator only implicit split fast stages differentiate, with
+    # a band column outside its writes, has a `split_jacobian` document.
     split_jac = Set{String}()
     root = schedule === nothing ? nothing : build_snode(schedule, "root", "/schedule", false)
     if root !== nothing
-        split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
+        split_only, implicit, implicit_fast = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
         union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
-        union!(split_jac, setdiff(intersect(split_only, implicit), rhs_only))
+        union!(split_jac, intersect(split_only, implicit_fast))
     end
     wrt_params = wrt_parameter_list(ctx, root)
     derived = Dict{String, Any}()

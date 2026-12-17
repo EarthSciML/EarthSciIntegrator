@@ -1776,7 +1776,7 @@ function plan_problem(
         gsites = NTuple{3, Int}[(sites[k][2], first_slot(g, cell1(function_name(k), s)), site_cells(s)) for (k, s) in mine]
         r, j, tdoc = plan_docs
         srhs = shifted(rhsjson, "rhs", r)
-        sjac = j === nothing ? nothing : shifted(read_docjson(n, "jacobian"), "jacobian", j)
+        sjac = j === nothing ? nothing : shifted(JSON.parsefile(j.path), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
         return SwitchingDocs(
             gsites, Int8[sites[k][1].zero for (k, _) in mine], length(pnames), g, srhs, sjac, stime, EpochSetRef(), EpochSetRef(), EpochSetRef(), EpochSetRef()
