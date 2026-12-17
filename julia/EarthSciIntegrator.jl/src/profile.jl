@@ -2,8 +2,9 @@
 # node, derived document, solve, leaf and grouped subcycle, in the format the
 # Rust runtime writes too.
 #
-# The profile is off unless switched on with `profile_enable!`; then every
-# hook is one load of `_PROFILE_ON`. Counting changes nothing a run computes.
+# The profile is off unless switched on with `profile_enable!`; while it is
+# off, every hook is one load of `_PROFILE_ON`. It counts the work of forward
+# runs only (`_PROFILE_RUNS`). Counting changes nothing a run computes.
 
 const PROFILE_FORMAT_VERSION = 1
 
@@ -42,18 +43,23 @@ mutable struct _ProfileTable
     # Per group (1-based), rejections and trials not yet given to their
     # grouped subcycle.
     pending_groups::Vector{NTuple{2, Int}}
-    # The solve and the leaf whose work is counted, innermost last.
-    solves::Vector{String}
-    leaves::Vector{String}
 end
 _ProfileTable() = _ProfileTable(
     NTuple{3, String}[], Set{String}(), Dict{String, _ProfileNode}(), Dict{Tuple{String, Symbol}, _ProfileDoc}(),
-    0, 0, 0.0, 0, NTuple{2, Int}[], String[], String[]
+    0, 0, 0.0, 0, NTuple{2, Int}[]
 )
 
 const _PROFILE_ON = Ref(false)
 const _PROFILE = Ref(_ProfileTable())
 const _PROFILE_LOCK = ReentrantLock()
+# The forward runs in progress: work outside them (loading a plan, its initial state) is not counted.
+const _PROFILE_RUNS = Threads.Atomic{Int}(0)
+
+"""Whether work is counted now: the profile is on and a forward run is in progress."""
+@inline _profile_active() = _PROFILE_ON[] && _PROFILE_RUNS[] > 0
+
+# The solves and the leaves whose work is counted, innermost last, per task.
+_profile_stack(key::Symbol) = get!(() -> String[], task_local_storage(), key)::Vector{String}
 
 """
     profile_enable!(on = true)
@@ -121,11 +127,13 @@ function _profile_run_start(run)
     _PROFILE_ON[] || return nothing
     _profile_register!(run.root)
     lock(() -> (_PROFILE[].runs += 1), _PROFILE_LOCK)
+    Threads.atomic_add!(_PROFILE_RUNS, 1)
     return (time_ns(), Base.gc_bytes())
 end
 
 function _profile_run_stop(s)
     s === nothing && return nothing
+    Threads.atomic_sub!(_PROFILE_RUNS, 1)
     dt = (time_ns() - s[1]) / 1.0e9
     bytes = Base.gc_bytes() - s[2]
     lock(_PROFILE_LOCK) do
@@ -140,14 +148,14 @@ _profile_macro_step() = (_PROFILE_ON[] && lock(() -> (_PROFILE[].macro_steps += 
 
 """Add `n` to the counter `c` of the node `id`."""
 function profile_count(id::AbstractString, c::Symbol, n::Integer = 1)
-    _PROFILE_ON[] || return nothing
+    _profile_active() || return nothing
     k = _counter_index(c)
     lock(() -> (_pnode(_PROFILE[], id).counters[k] += n), _PROFILE_LOCK)
     return nothing
 end
 
 """The start of a document evaluation: its clock reading, `nothing` when the profile is off."""
-@inline _profile_document_start() = _PROFILE_ON[] ? time_ns() : nothing
+@inline _profile_document_start() = _profile_active() ? time_ns() : nothing
 
 """Count the evaluation started at `t0` of the document at `path` at `at` (`:domain` or `:cells`) serving `served` cells."""
 @inline _profile_document_stop(::Nothing, path, at, served) = nothing
@@ -206,8 +214,8 @@ end
 
 """`f()` with its solve counters going to the solve `id` (`_profile_solve_count`)."""
 function _profile_in_solve(f, id)
-    _PROFILE_ON[] || return f()
-    st = _PROFILE[].solves
+    _profile_active() || return f()
+    st = _profile_stack(:esi_profile_solves)
     push!(st, String(id))
     try
         return f()
@@ -218,16 +226,16 @@ end
 
 """Add `n` to the counter `c` of the solve running now."""
 function _profile_solve_count(c::Symbol, n::Integer = 1)
-    _PROFILE_ON[] || return nothing
-    st = _PROFILE[].solves
+    _profile_active() || return nothing
+    st = _profile_stack(:esi_profile_solves)
     isempty(st) || profile_count(last(st), c, n)
     return nothing
 end
 
 """`f()` with its leaf counters going to the leaf `id` (`_profile_leaf_count`)."""
 function _profile_in_leaf(f, id)
-    _PROFILE_ON[] || return f()
-    st = _PROFILE[].leaves
+    _profile_active() || return f()
+    st = _profile_stack(:esi_profile_leaves)
     push!(st, String(id))
     try
         return f()
@@ -238,8 +246,8 @@ end
 
 """Add `n` to the counter `c` of the leaf running now."""
 function _profile_leaf_count(c::Symbol, n::Integer = 1)
-    _PROFILE_ON[] || return nothing
-    st = _PROFILE[].leaves
+    _profile_active() || return nothing
+    st = _profile_stack(:esi_profile_leaves)
     isempty(st) || profile_count(last(st), c, n)
     return nothing
 end

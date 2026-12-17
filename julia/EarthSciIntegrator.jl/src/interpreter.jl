@@ -1065,6 +1065,14 @@ end
 
 function _forward!(run::Run, checkpoints, io, keep_history)
     profiled = _profile_run_start(run)
+    try
+        return _forward_run!(run, checkpoints, io, keep_history)
+    finally
+        _profile_run_stop(profiled)
+    end
+end
+
+function _forward_run!(run::Run, checkpoints, io, keep_history)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
     stream_sample!(streams, run.tspan[1], run.u0)
@@ -1188,7 +1196,6 @@ function _forward!(run::Run, checkpoints, io, keep_history)
     end
     sort!(run.outputs; by = first)
     run.u = u
-    _profile_run_stop(profiled)
     return run
 end
 

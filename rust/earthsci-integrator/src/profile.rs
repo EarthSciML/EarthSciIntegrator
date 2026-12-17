@@ -6,7 +6,8 @@
 //! WebAssembly, the environment variable `ESI_PROFILE`; while it is off,
 //! every hook is one relaxed atomic load. With `ESI_PROFILE` set the table is printed to
 //! standard error when the process exits, and with `ESI_PROFILE_JSON` the
-//! machine-readable report is written to that file too.
+//! machine-readable report is written to that file too. It counts the work
+//! of forward runs only.
 //!
 //! Times need a clock. On `wasm32` there is none unless the host gives one
 //! ([`set_clock`]); the report then holds the counts and no times. Counting
@@ -53,6 +54,17 @@ fn init_from_environment() -> bool {
         print_at_exit();
     }
     STATE.load(Ordering::Relaxed) == 2
+}
+
+/// The forward runs in progress: work outside them (loading a plan, its
+/// initial state) is not counted.
+static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether work is counted now: the profile is on and a forward run is in
+/// progress.
+#[inline]
+fn active() -> bool {
+    enabled() && RUNS.load(Ordering::Relaxed) > 0
 }
 
 /// Switches the profile on or off. What was counted is kept; see [`reset`].
@@ -256,6 +268,7 @@ pub(crate) fn run() -> Option<Span<'static>> {
         return None;
     }
     table().runs += 1;
+    RUNS.fetch_add(1, Ordering::Relaxed);
     Some(Span {
         what: SpanOf::Run,
         start: now(),
@@ -282,6 +295,9 @@ pub(crate) struct Span<'a> {
 
 impl Drop for Span<'_> {
     fn drop(&mut self) {
+        if let SpanOf::Run = self.what {
+            RUNS.fetch_sub(1, Ordering::Relaxed);
+        }
         let Some(dt) = self.start.and_then(|s| now().map(|n| n - s)) else {
             return;
         };
@@ -301,7 +317,7 @@ impl Drop for Span<'_> {
 /// serving `served` cells or lanes (0 over the whole domain).
 #[inline]
 pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() -> R) -> R {
-    if !enabled() {
+    if !active() {
         return f();
     }
     let start = now();
@@ -321,7 +337,7 @@ pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() ->
 /// Adds `n` to the counter `c` of the node `id`.
 #[inline]
 pub(crate) fn count(id: &str, c: Counter, n: u64) {
-    if !enabled() {
+    if !active() {
         return;
     }
     let mut t = table();
@@ -399,7 +415,7 @@ thread_local! {
 /// Makes `id` the solve the counters of [`solve_count`] go to on this
 /// thread, until the guard is dropped. `None` when the profile is off.
 pub(crate) fn solve(id: &str) -> Option<SolveGuard> {
-    if !enabled() {
+    if !active() {
         return None;
     }
     SOLVES.with(|s| s.borrow_mut().push(id.to_string()));
@@ -417,7 +433,7 @@ impl Drop for SolveGuard {
 /// Adds `n` to the counter `c` of the solve running on this thread.
 #[inline]
 pub(crate) fn solve_count(c: Counter, n: u64) {
-    if !enabled() {
+    if !active() {
         return;
     }
     SOLVES.with(|s| {

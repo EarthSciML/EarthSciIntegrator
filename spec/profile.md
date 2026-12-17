@@ -15,7 +15,7 @@ A run profile counts and times the work of runs: each schedule node's invocation
 | Write the JSON file | `write_json(path)` | `profile_write_json(path)` |
 | A clock | `set_clock(fn() -> f64)`, for `wasm32` hosts | `time_ns` |
 
-The profile counts everything that runs while it is on, over every run of the process, until it is reset. It is off by default. While it is off, a hook costs one load of a flag and the runtimes allocate nothing for it.
+The profile counts the work of the forward runs made while it is on, over every run of the process, until it is reset. Work outside a forward run, such as loading a plan or computing its initial state, is not counted. It is off by default. While it is off, a hook costs one load of a flag and the runtimes allocate nothing for it.
 
 Rust's command-line tool `run_plan` (and any program linking the Rust runtime outside WebAssembly) prints the table to standard error when the process exits if `ESI_PROFILE` is set, and with `ESI_PROFILE_JSON=<file>` also writes the report there. Julia's `tools/run_plan.jl` does the same with the same two variables.
 
