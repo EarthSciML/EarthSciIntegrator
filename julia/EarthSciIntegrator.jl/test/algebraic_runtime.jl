@@ -10,6 +10,17 @@ using JSON
 
 const AR = EarthSciIntegrator
 
+"""A model state that records the DOFs read from it."""
+struct ARReadState <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Vector{Int}
+end
+Base.size(u::ARReadState) = size(u.values)
+function Base.getindex(u::ARReadState, j::Int)
+    push!(u.reads, j)
+    return u.values[j]
+end
+
 """Plan the fixture case, run it forward, and return the run and its problem."""
 function _run_case(fixture, case)
     out = mktempdir()
@@ -358,6 +369,31 @@ end
             @test reinterpret(UInt64, o.z) == reinterpret(UInt64, w.z)
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
+            node.cells === nothing && continue
+            # An evaluation at a cell reads the model state at that cell's
+            # elements only, and writes the values at that cell only, the
+            # values of the evaluation at every cell.
+            rc = node.cells
+            names = node.ops[1].layout.names
+            x = copy(u)
+            x[node.info.dofs] = o.z
+            all_cells = collect(1:size(rc.cells, 2))
+            gall = AR.relax_residual!(fill(NaN, length(o.z)), rc, x, run.p, 0.0, all_cells)
+            vall = AR.relax_frozen!(AR.frozen_values(rc.F, x, run.p, 0.0), rc, x, run.p, 0.0, all_cells)
+            for c in all_cells
+                at_cell = Set(i for (i, n) in enumerate(names) if parse(Int, match(r"\[(\d+)", n)[1]) == rc.cells[1, c])
+                xr = ARReadState(copy(x), Int[])
+                g = AR.relax_residual!(fill(NaN, length(o.z)), rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                on = rc.cell_of .== c
+                @test reinterpret(UInt64, g[on]) == reinterpret(UInt64, gall[on]) && all(isnan, g[.!on])
+                xr = ARReadState(copy(x), Int[])
+                v = AR.relax_frozen!([fill(NaN, length(w)) for w in vall], rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                for (k, at) in enumerate(rc.fat), (e, (_, cell)) in enumerate(at)
+                    @test cell == c ? v[k][e] === vall[k][e] : isnan(v[k][e])
+                end
+            end
         end
     end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))

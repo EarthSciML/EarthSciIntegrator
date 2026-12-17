@@ -769,7 +769,7 @@ end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, u), p, t, fs)
+    return evaluate_frozen(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F, u, p, t, fs)
 end
 
 """
@@ -2212,10 +2212,10 @@ end
 PlannedMap(name, F, targets, params = Tuple{Int, Int}[]) = PlannedMap(name, F, targets, params, nothing, EpochSetRef())
 forcing_epochs(op::PlannedMap) = op.forcing === nothing ? Float64[] : discrete_epochs(op.forcing)
 
-function frozen_values(op::PlannedMap, u, p, t)
-    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
-    return frozen_values(op.F, u, p, t, fs)
-end
+"""The forcing set the map document of `op` is evaluated with at `t` (`nothing`: the document's own)."""
+map_forcing_set(op::PlannedMap, t) = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, op.F.resid.prog, t, op.cache)
+
+frozen_values(op::PlannedMap, u, p, t) = frozen_values(op.F, u, p, t, map_forcing_set(op, t))
 
 param_writes(op::PlannedMap) = Int[i for (_, i) in op.params]
 function apply_params!(op::PlannedMap, pout, u, p, t, Δ)

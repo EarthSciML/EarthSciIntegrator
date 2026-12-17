@@ -66,19 +66,72 @@ function restrict_info(info::AlgebraicInfo, keep::Set{Int})
     )
 end
 
-"""A map operator restricted to a group (D196): it assigns the group's elements of its targets (`keep`, model DOFs) and leaves the others as they are."""
+"""
+A map operator restricted to a group (D196): it assigns the group's elements
+of its targets (`keep`, model DOFs) and leaves the others as they are. For a
+[`PlannedMap`](@ref), `writes` lists each assigned element as `(model DOF,
+DOF of its value in the map document's frozen layout)`, in the order the map
+assigns them, and only those elements are written; `nothing` for another map
+operator, which is applied to a copy of the state.
+"""
 struct GroupMap{M <: AbstractMapOperator} <: AbstractMapOperator
     op::M
     keep::Vector{Int}
+    writes::Union{Nothing, Vector{Tuple{Int, Int}}}
 end
+GroupMap(op::AbstractMapOperator, keep::Vector{Int}) = GroupMap(op, keep, group_map_writes(op, keep))
 opname(g::GroupMap) = opname(g.op)
 mask_length(g::GroupMap, N) = mask_length(g.op, N)
 param_writes(::GroupMap) = Int[]
 forcing_epochs(g::GroupMap) = forcing_epochs(g.op)
 function apply!(g::GroupMap, out, mask, u, p, t, Δ)
+    g.writes === nothing || return apply_group_writes!(g.op, g.writes, out, u, p, t)
     full = copy(out)
     apply!(g.op, full, mask, u, p, t, Δ)
     out[g.keep] = full[g.keep]
+    return out
+end
+
+"""
+The elements of the planned map `op` at the group's DOFs `keep`, as
+[`GroupMap`](@ref)'s `writes`: target by target, in element order, each
+target element in `keep` with its frozen observed's element (the observed's
+one element for a target the map fills from a scalar). `nothing` when a
+target and its observed differ in length otherwise, which [`apply!`](@ref)
+of the map refuses.
+"""
+group_map_writes(op, keep) = nothing
+function group_map_writes(op::PlannedMap, keep::Vector{Int})
+    F = op.F::FrozenDocs
+    kept = Set(keep)
+    out = Tuple{Int, Int}[]
+    for (ds, fd) in zip(op.targets, F.fdofs)
+        isempty(ds) && continue     # a parameter target writes no state (D146)
+        (length(fd) == length(ds) || length(fd) == 1) || return nothing
+        for (e, d) in enumerate(ds)
+            d in kept && push!(out, (d, fd[length(fd) == 1 ? 1 : e]))
+        end
+    end
+    return out
+end
+
+"""
+[`apply!`](@ref) of the planned map `op` at a group's elements `writes`
+([`GroupMap`](@ref)): the map document is evaluated at the model state `u`
+(at the group's cells when it has a cell program, spec/methods.md §18.5) and
+each listed element of `out` is set to its value, the same value the map's
+whole assignment gives it. No other element of `out` is read or written.
+"""
+function apply_group_writes!(op::PlannedMap, writes::Vector{Tuple{Int, Int}}, out, u, p, t)
+    eltype(u) === Float64 && eltype(p) === Float64 ||
+        throw(UnsupportedError("map $(op.name): a planned map is evaluated in Float64 only"))
+    F = op.F::FrozenDocs
+    perm = F.resid.perm::Vector{Int}
+    evaluate_frozen(F, u, p, t, map_forcing_set(op, t)) do du
+        @inbounds for (d, k) in writes
+            out[d] = du[perm[k]]
+        end
+    end
     return out
 end
 
@@ -351,74 +404,147 @@ end
 # Evaluation at the group's cells (spec/methods.md §18.5)
 
 """
+A program's cell program over a subcycle's group sets, shared by the groups:
+the EarthSciAST cell program `cp`, its workspaces (taken and returned under
+`lock`, as groups on threads, D239, evaluate it at once) and, per binding of
+the program's state buffer (a state permutation and, for a frozen document
+reading the model state, the model-to-layout map), the canonical DOF that
+fills each slot (0 for a slot no DOF fills), built under `lock`.
+"""
+struct SharedCellProgram
+    cp::Any                          # an EarthSciAST.CellProgram, untyped as PlanDocument's `prog`
+    pool::Vector{Any}
+    canonical::Vector{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Int}}}
+    lock::ReentrantLock
+end
+
+"""
 The cell programs over a subcycle's group sets, by program (`nothing` for a
 program that has none). The groups share the programs and their workspaces.
 """
 struct CellPrograms
     sets::Vector{String}
-    progs::IdDict{Any, Any}
+    progs::IdDict{Any, Union{Nothing, SharedCellProgram}}
     lock::ReentrantLock
 end
-CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Any}(), ReentrantLock())
+CellPrograms(sets) = CellPrograms(sets, IdDict{Any, Union{Nothing, SharedCellProgram}}(), ReentrantLock())
 
-"""A bound state permutation's inverse and its program slots by cell."""
-struct GroupCellSlots
-    canonical::Vector{Int}
-    by_cell::Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}
+"""
+    GroupCellProgram
+
+A program at one group's cell ([`group_cell_program`](@ref)): the shared
+[`SharedCellProgram`](@ref), the group sets, the group's cell (its index on
+each group set) and, per binding of the program's state buffer, the slots
+the cell program reads at the cell, each with the canonical DOF that fills
+it ([`group_cell_slots`](@ref)). The slots are found at the group's first
+evaluation with the binding and kept by the group, which runs on one task at
+a time and reads them without a lock.
+"""
+struct GroupCellProgram
+    shared::SharedCellProgram
+    sets::Vector{String}
+    cells::Matrix{Int32}
+    slots::Vector{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}}
 end
 
 """One group's cells: the shared [`CellPrograms`](@ref) and the group's one cell, its index on each group set."""
 struct GroupCells
     programs::CellPrograms
     cells::Matrix{Int32}
-    # The group's own memo of `programs`' entries, by program: a group runs
-    # on one task at a time, so it reads this without the shared lock, which
-    # groups on threads (D239) would otherwise take at every evaluation.
-    memo::IdDict{Any, Any}
+    # The group's own programs at its cell, by program: a group runs on one
+    # task at a time, so it reads this without the shared lock, which groups
+    # on threads (D239) would otherwise take at every evaluation.
+    memo::IdDict{Any, Union{Nothing, GroupCellProgram}}
 end
-GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(programs, cells, IdDict{Any, Any}())
+GroupCells(programs::CellPrograms, cells::Matrix{Int32}) =
+    GroupCells(programs, cells, IdDict{Any, Union{Nothing, GroupCellProgram}}())
 
 """
-    group_cell_program(prog) -> Union{Nothing, Tuple}
+    group_cell_program(prog) -> Union{Nothing, GroupCellProgram}
 
 Inside a group's run ([`GroupedSubcycleNode`](@ref)), the cell program of
-`prog` over the group sets with the group's cell, or `nothing`: outside a
+`prog` over the group sets at the group's cell, or `nothing`: outside a
 group, or for a program with no cell program over the sets (a rule that
 reads another cell along a set, a state the program writes that lacks a set,
 or a state with a repeated group set). Those programs are evaluated over
 the whole domain.
 """
-function group_cell_program(prog)
+function group_cell_program(prog)::Union{Nothing, GroupCellProgram}
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
-    gc = gc::GroupCells
-    cached = get(gc.memo, prog, missing)
-    cached === missing || return cached
-    out = _group_cell_program(gc, prog)
-    gc.memo[prog] = out
-    return out
+    return _group_cell_program(gc::GroupCells, prog)
 end
 
 function _group_cell_program(gc::GroupCells, prog)
+    cached = get(gc.memo, prog, missing)
+    cached === missing || return cached
     cps = gc.programs
-    entry = lock(cps.lock) do
+    shared = lock(cps.lock) do
         get!(cps.progs, prog) do
             # EarthSciAST's cell copy keeps one stride per group set and
             # would read or write the wrong slot if that set repeats.
-            layout = EarthSciAST.tile_layout(prog)
-            for blocks in (layout.u, layout.aux), block in blocks
-                any(set -> count(==(set), block.sets) > 1, cps.sets) && return nothing
-            end
+            repeats_cell_set(EarthSciAST.tile_layout(prog), cps.sets) && return nothing
             try
-                (EarthSciAST.cell_program(prog, cps.sets), Any[], IdDict{Tuple{Vector{Int}, Union{Nothing, Vector{Int}}}, GroupCellSlots}())
+                SharedCellProgram(EarthSciAST.cell_program(prog, cps.sets), Any[], Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Int}}[], cps.lock)
             catch err
                 err isa EarthSciAST.EarthSciASTError || rethrow()
                 nothing
             end
         end
     end
-    entry === nothing && return nothing
-    return (entry..., cps.lock, gc.cells)
+    out = shared === nothing ? nothing :
+        GroupCellProgram(shared, cps.sets, gc.cells, Tuple{Vector{Int}, Union{Nothing, Vector{Int}}, Vector{Tuple{Int, Int}}}[])
+    gc.memo[prog] = out
+    return out
+end
+
+"""Whether a state or auxiliary block of the tile layout `layout` carries one of the cell sets `sets` more than once."""
+function repeats_cell_set(layout, sets)
+    for blocks in (layout.u, layout.aux), block in blocks
+        any(set -> count(==(set), block.sets) > 1, sets) && return true
+    end
+    return false
+end
+
+"""
+    cell_read_slots(layout, sets, cell) -> Vector{Int}
+
+The slots of a program's state buffer (`layout` its tile layout) that its
+EarthSciAST cell program over the cell sets `sets` reads when it is evaluated
+at `cell` (its index on each set), in increasing order: every element at the
+cell of every state block that carries all the sets. The cell program reads
+nothing else of the state (API_SPEC §5.8: it refuses a rule that reads
+another cell along a cell set, and leaves out a state that lacks a set), so
+filling these slots alone gives the evaluation the values a fill of the whole
+buffer would. A block that repeats a cell set ([`repeats_cell_set`](@ref)) is
+not covered.
+"""
+function cell_read_slots(layout, sets, cell::AbstractVector{<:Integer})
+    slots = Int[]
+    for block in layout.u
+        dims = [findfirst(==(s), block.sets) for s in sets]
+        any(isnothing, dims) && continue
+        strides = block.strides
+        base = block.base
+        for (k, d) in enumerate(dims)
+            base += (Int(cell[k]) - first(block.storage[d])) * strides[d]
+        end
+        others = [d for d in eachindex(block.sets) if !(d in dims)]
+        for idx in Iterators.product((0:(length(block.storage[d]) - 1) for d in others)...)
+            push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
+        end
+    end
+    return sort!(unique!(slots))
+end
+
+"""The canonical DOF that fills each slot of a state buffer of `n` slots bound by `perm` (and `model_to_layout`, see [`group_cell_slots`](@ref)); 0 for a slot no DOF fills."""
+function canonical_of_slots(n::Int, perm::Vector{Int}, model_to_layout)
+    canonical = zeros(Int, n)
+    layout = model_to_layout === nothing ? eachindex(perm) : model_to_layout
+    for (i, k) in enumerate(layout)
+        canonical[perm[k]] = i
+    end
+    return canonical
 end
 
 """The slots of a solve's convergence observed that belong to the current group."""
@@ -443,11 +569,14 @@ function group_convergence_elements(F::FrozenDocs, observed::Int)
 end
 
 """The cell program of [`group_cell_program`](@ref) evaluated at its cell into `du`, from whole-domain buffers."""
-function group_cells_rhs!(gc, du, U, aux, P, t, set)
-    cp, pool, _, lk, cells = gc
-    cw = lock(() -> isempty(pool) ? EarthSciAST.rhs_workspace(cp) : pop!(pool), lk)
+function group_cells_rhs!(gc::GroupCellProgram, du, U, aux, P, t, set)
+    shared = gc.shared
+    lk, pool = shared.lock, shared.pool
+    cw = lock(lk) do
+        isempty(pool) ? EarthSciAST.rhs_workspace(shared.cp) : pop!(pool)
+    end
     try
-        EarthSciAST.rhs!(du, cp, cw, U, aux, P, t, set, cells)
+        EarthSciAST.rhs!(du, shared.cp, cw, U, aux, P, t, set, gc.cells)
     finally
         lock(() -> push!(pool, cw), lk)
     end
@@ -458,50 +587,28 @@ end
     group_cell_slots(gc, prog, perm, model_to_layout = nothing) -> Vector{Tuple{Int, Int}}
 
 The slots of `prog`'s state buffer that its cell program reads at the
-group's cell, each with the canonical DOF that fills it (`perm[i]` is DOF
-`i`'s slot) or 0 for a slot no DOF fills: every element at the cell of every
-state block that carries all the group sets. The cell program reads nothing
-else (it refuses a rule that reads another cell along a group set, and
-leaves out a state without every set), so filling these slots alone gives
-the same result as filling the whole buffer. For a frozen document reading
-the model state, `model_to_layout` maps model DOFs to the frozen layout's
-DOFs before applying `perm`. Found at a cell's first call.
+group's cell ([`cell_read_slots`](@ref)), each with the canonical DOF that
+fills it (`perm[i]` is DOF `i`'s slot) or 0 for a slot no DOF fills. For a
+frozen document reading the model state, `model_to_layout` maps model DOFs
+to the frozen layout's DOFs before applying `perm`. Found at the group's
+first call with the binding and kept by the group.
 """
-function group_cell_slots(gc, prog, perm, model_to_layout = nothing)
-    _, _, bindings, lk, cells = gc
-    return lock(lk) do
-        slots_for_perm = get!(bindings, (perm, model_to_layout)) do
-            canonical = zeros(Int, EarthSciAST.n_states(prog))
-            layout = model_to_layout === nothing ? eachindex(perm) : model_to_layout
-            for (i, k) in enumerate(layout)
-                canonical[perm[k]] = i
-            end
-            GroupCellSlots(canonical, Dict{Vector{Int32}, Vector{Tuple{Int, Int}}}())
-        end
-        get!(slots_for_perm.by_cell, vec(cells)) do
-            out = Tuple{Int, Int}[]
-            layout = EarthSciAST.tile_layout(prog)
-            cps = get(task_local_storage(), :esi_group_cells, nothing).programs
-            slots = Int[]
-            for block in layout.u
-                dims = [findfirst(==(s), block.sets) for s in cps.sets]
-                any(isnothing, dims) && continue
-                strides = block.strides
-                base = block.base
-                for (k, d) in enumerate(dims)
-                    base += (cells[k] - first(block.storage[d])) * strides[d]
-                end
-                others = [d for d in eachindex(block.sets) if !(d in dims)]
-                for idx in Iterators.product((0:(length(block.storage[d]) - 1) for d in others)...)
-                    push!(slots, base + sum((i * strides[d] for (i, d) in zip(idx, others)); init = 0))
-                end
-            end
-            for s in sort!(unique!(slots))
-                push!(out, (s, slots_for_perm.canonical[s]))
-            end
-            out
-        end
+function group_cell_slots(gc::GroupCellProgram, prog, perm::Vector{Int}, model_to_layout = nothing)
+    for (q, m, slots) in gc.slots
+        (q === perm && m === model_to_layout) && return slots
     end
+    shared = gc.shared
+    canonical = lock(shared.lock) do
+        for (q, m, c) in shared.canonical
+            (q === perm && m === model_to_layout) && return c
+        end
+        c = canonical_of_slots(EarthSciAST.n_states(prog), perm, model_to_layout)
+        push!(shared.canonical, (perm, model_to_layout, c))
+        return c
+    end
+    slots = Tuple{Int, Int}[(s, canonical[s]) for s in cell_read_slots(EarthSciAST.tile_layout(prog), gc.sets, vec(gc.cells))]
+    push!(gc.slots, (perm, model_to_layout, slots))
+    return slots
 end
 
 """Each group's cell (its index on each group set, the first fastest) of groups of `sizes`."""
