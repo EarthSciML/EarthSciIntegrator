@@ -354,3 +354,90 @@ end
         end
     end
 end
+
+# `static_block_lu` (D246, spec/methods.md §4.2) on a box per cell of six
+# species reacting, the network of rust/earthsci-integrator/tests/
+# subcycle_groups_runtime.rs's `network_inputs`: its block is sparse and
+# fills when eliminated in the plan's order, which is not the leaf order.
+# Against dense_lu and block_lu without pivoting, to roundoff, on a leaf over
+# every cell and on a grouped subcycle; and on the cell-scoped leaf of
+# pointwise_chemistry.
+function _network_run(linsolve; grouped = false, n = 12)
+    r = [0.3 * 10.0^(5 * (i - 1) / (n - 1)) for i in 1:n]
+    x(v) = Dict("op" => "index", "args" => [v, "i"])
+    op(o, a...) = Dict("op" => o, "args" => collect(Any, a))
+    faq(e) = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
+    eq(s, rhs) = Dict("lhs" => Dict("op" => "D", "args" => [s], "wrt" => "t"), "rhs" => faq(rhs))
+    r1 = op("*", x("r"), op("*", x("a"), x("b")))
+    r2 = x("c")
+    r3 = op("*", op("*", x("r"), 0.1), op("*", x("c"), x("e")))
+    r4 = op("*", 2, x("d"))
+    r5 = op("*", x("r"), x("f"))
+    r6 = op("*", 0.1, x("e"))
+    state(v) = Dict("type" => "unknown", "shape" => ["cell"], "default" => v)
+    model = Dict(
+        "esm" => "1.3.0", "metadata" => Dict("name" => "static_block_network"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => n)),
+        "models" => Dict(
+            "Box" => Dict(
+                "variables" => Dict(
+                    "a" => state(1.0), "b" => state(0.8), "c" => state(0.1), "d" => state(0.05), "e" => state(0.5), "f" => state(0.2),
+                    "r" => Dict("type" => "parameter", "shape" => ["cell"], "default" => r)
+                ),
+                "equations" => [
+                    eq("a", op("-", r2, r1)), eq("b", op("+", op("-", 0, r1), r4)), eq("c", op("-", op("-", r1, r2), r3)),
+                    eq("d", op("-", r3, r4)), eq("e", op("-", op("-", r5, r3), r6)), eq("f", op("-", r4, r5)),
+                ]
+            )
+        ),
+        "solver" => Dict("stiffness" => "high", "time_span" => Dict("start" => 0, "end" => 8))
+    )
+    leaf = Dict(
+        "leaf" => "chem", "alg" => "KPP_Rodas3", "jacobian" => "symbolic", "linsolve" => linsolve,
+        "control" => Dict("controller" => "KPP", "dt0" => 0.01, "reltol" => 1.0e-4, "abstol" => 1.0e-9, "dt_scope" => "global")
+    )
+    node = grouped ? Dict("id" => "groups", "subcycle" => leaf, "group" => ["cell"], "limits" => [Dict("max" => 2)], "resolution" => "none") :
+        merge(leaf, Dict("id" => "chem_all"))
+    config = Dict(
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "operators" => Dict("chem" => Dict("select" => Dict("components" => "Box"))),
+        "step" => Dict("dt" => 4), "schedule" => Dict("sequence" => [node])
+    )
+    return mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        input = joinpath(dir, "case.run.json")
+        write(input, JSON.json(config))
+        out = joinpath(dir, "plan")
+        CB.write_plan(CB.plan(input), out)
+        run, _ = CB.build_plan_run(out)
+        CB.forward!(run; history = true)
+        run
+    end
+end
+
+_largest_relative_difference(a, b) = maximum(
+    abs(x - y) / max(abs(x), abs(y), 1.0e-12) for ((_, ua), (_, ub)) in zip(a.outputs, b.outputs) for (x, y) in zip(ua, ub)
+)
+
+@testset "static_block_lu" begin
+    run = _network_run("static_block_lu")
+    @test run.retcode == "Success"
+    leaf = only(_cb_leaves(run.root))
+    @test leaf.linsolve.kind === :static_block_lu
+    P = leaf.linsolve.pattern
+    @test P.n == 6 && P.order != 0:5 && length(P) < 36
+    for ref in (_network_run(Dict("dense_lu" => Dict())), _network_run(Dict("block_lu" => Dict("pivot" => false))))
+        @test ref.retcode == "Success"
+        @test _largest_relative_difference(run, ref) < 1.0e-9
+    end
+    grouped = _network_run("static_block_lu"; grouped = true)
+    @test grouped.retcode == "Success"
+    @test _largest_relative_difference(grouped, _network_run(Dict("dense_lu" => Dict()); grouped = true)) < 1.0e-9
+
+    scoped = _cell_block_run("named"; fixture = "pointwise_chemistry", solver = "static_block_lu", macro_dt = 600)
+    ref = _cell_block_run("named"; fixture = "pointwise_chemistry", macro_dt = 600)
+    @test scoped.retcode == ref.retcode == "Success"
+    leaf = only(_cb_leaves(scoped.root))
+    @test leaf.linsolve.kind === :static_block_lu
+    @test leaf.scope !== nothing
+    @test scoped.outputs[end][2] ≈ ref.outputs[end][2] rtol = 1.0e-12
+end

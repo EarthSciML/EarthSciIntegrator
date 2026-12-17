@@ -356,6 +356,23 @@ impl Implicit {
         )
     }
 
+    /// A workspace for `static_block_lu` (D246): `ncells` blocks of
+    /// `pattern` in `block_diagonal` storage over a state of length `n`.
+    pub fn static_block_workspace<T: Scalar>(
+        &self,
+        n: usize,
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> ImplicitWork<T> {
+        let width = pattern.size();
+        assert_eq!(ncells * width, n);
+        self.workspace_with_matrices(
+            n,
+            MatrixStorage::zeros(Structure::BlockDiagonal { ncells, n: width }, n),
+            LinearSolver::static_block(ncells, pattern),
+        )
+    }
+
     fn workspace_with_matrices<T: Scalar>(
         &self,
         n: usize,

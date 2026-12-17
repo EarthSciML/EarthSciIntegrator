@@ -1078,7 +1078,7 @@ fn pow2(s: i32) -> f64 {
     f64::from_bits(((s + 1023) as u64) << 52)
 }
 
-fn lu_multiple<T: Scalar>(entry: T, pivot: T, inverse: T) -> T {
+pub(crate) fn lu_multiple<T: Scalar>(entry: T, pivot: T, inverse: T) -> T {
     if inverse.is_finite() {
         entry * inverse
     } else {
@@ -2628,6 +2628,8 @@ pub enum LinearSolver<T> {
     /// `block_lu` on `cell_block` storage (D179).
     CellBlock(CellBlockLu<T>),
     SparseBlock(SparseBlockLu<T>),
+    /// `static_block_lu` on `block_diagonal` storage (D246).
+    StaticBlock(crate::static_block::StaticBlockLu<T>),
 }
 
 /// Which direct solver a leaf uses.
@@ -2641,6 +2643,10 @@ pub enum LinsolveKind {
     SparseBlockLu,
     /// `banded`, per column with partial pivoting (D131).
     Banded,
+    /// `static_block_lu` (D246): each cell's block over the fixed pattern
+    /// and elimination order of the leaf's operators, without pivoting.
+    /// Built with its pattern ([`LinearSolver::static_block`]).
+    StaticBlockLu,
 }
 
 impl<T: Scalar> LinearSolver<T> {
@@ -2669,7 +2675,19 @@ impl<T: Scalar> LinearSolver<T> {
             (LinsolveKind::DenseLu, Structure::Column { .. }) => {
                 Err("dense_lu with column matrix storage: the leaf's storage is per column".into())
             }
+            (LinsolveKind::StaticBlockLu, _) => {
+                Err("static_block_lu needs its block pattern (LinearSolver::static_block)".into())
+            }
         }
+    }
+
+    /// `static_block_lu` (D246) for `ncells` blocks of `pattern` in
+    /// `block_diagonal` storage.
+    pub fn static_block(
+        ncells: usize,
+        pattern: Arc<crate::static_block::StaticBlockPattern>,
+    ) -> Self {
+        LinearSolver::StaticBlock(crate::static_block::StaticBlockLu::new(ncells, pattern))
     }
 
     /// Factors `a`; `false` when it is singular.
@@ -2690,6 +2708,12 @@ impl<T: Scalar> LinearSolver<T> {
                 };
                 lu.factor(a)
             }
+            LinearSolver::StaticBlock(lu) => {
+                let MatrixStorage::BlockDiagonal { data, .. } = a else {
+                    panic!("static_block_lu needs block_diagonal storage");
+                };
+                lu.factor(data)
+            }
         }
     }
 
@@ -2701,6 +2725,7 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Banded(lu) => lu.solve(b),
             LinearSolver::CellBlock(lu) => lu.solve(b),
             LinearSolver::SparseBlock(lu) => lu.solve(b),
+            LinearSolver::StaticBlock(lu) => lu.solve(b),
         }
     }
 
@@ -2712,6 +2737,7 @@ impl<T: Scalar> LinearSolver<T> {
             LinearSolver::Banded(lu) => lu.solve_t(b),
             LinearSolver::CellBlock(lu) => lu.solve_t(b),
             LinearSolver::SparseBlock(lu) => lu.solve_t(b),
+            LinearSolver::StaticBlock(lu) => lu.solve_t(b),
         }
     }
 }

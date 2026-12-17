@@ -873,7 +873,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     # A block solver needs a planned leaf's cell partition (D179).
     ls = get(spec, "linsolve", nothing)
     kind = ls isa AbstractDict && length(ls) == 1 ? only(keys(ls)) : ls
-    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu") ? kind : nothing
+    block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu", "static_block_lu") ? kind : nothing
     bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
@@ -940,6 +940,11 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
         # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
         # sum (operator-interface.md §3, D145).
         jac_ops = ops[jac_indices]
+        # D246: static_block_lu eliminates the blocks in the order the plan
+        # records for the operators, over their entries' fill.
+        if linsolve.kind === :static_block_lu
+            linsolve = LinsolveSpec(:static_block_lu, false, static_block_pattern(jac_ops, st, id))
+        end
         # D131: a banded W holds the couplings inside each column only.
         if linsolve.kind === :banded
             for op in jac_ops

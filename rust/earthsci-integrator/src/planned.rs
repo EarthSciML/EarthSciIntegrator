@@ -1610,6 +1610,11 @@ fn points_among(
     found
 }
 
+/// An operator's elimination order of a leaf's variables and the entries
+/// `(row, col)` of a cell's block its Jacobian can fill
+/// ([`PlannedOperator::static_block`], D246).
+pub(crate) type StaticBlock = (Vec<usize>, BTreeSet<(usize, usize)>);
+
 /// An operator built from a plan (§8).
 pub struct PlannedOperator {
     pub(crate) name: String,
@@ -1629,6 +1634,10 @@ pub struct PlannedOperator {
     /// Pointwise with `structure.block`: `None` for a `block_diagonal`
     /// block, the block's `cell_axes` for a `cell_block` one (D179).
     cell_axes: Option<Option<Vec<String>>>,
+    /// A `block_diagonal` `structure.block`'s elimination order (its
+    /// `ordering`), as each variable's canonical DOFs; empty without one.
+    /// `static_block_lu` eliminates a leaf's blocks in it (D246).
+    block_order: Vec<std::ops::Range<usize>>,
     depends_on_t: bool,
     linear_in_u: bool,
     /// Canonical DOFs written, ascending.
@@ -1768,6 +1777,32 @@ impl PlannedOperator {
     fn points_in(&self, dofs: &[usize]) -> Vec<(usize, usize, usize)> {
         let by_row = self.by_row.get_or_init(|| points_by_row(&self.points));
         points_among(&self.points, by_row, dofs)
+    }
+
+    /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
+    /// with `ncells` cells: the operator's recorded elimination order of the
+    /// leaf's variables that it holds (each the variable's index in the
+    /// leaf, `dofs` being species-major, §8.3), and the entries `(row, col)`
+    /// of a cell's block that its Jacobian can fill. `None` when the
+    /// operator records no `block_diagonal` order.
+    pub(crate) fn static_block(&self, dofs: &[usize], ncells: usize) -> Option<StaticBlock> {
+        if self.block_order.is_empty() || ncells == 0 {
+            return None;
+        }
+        let order = self
+            .block_order
+            .iter()
+            .filter_map(|r| {
+                let k = dofs.partition_point(|&d| d < r.start);
+                (k < dofs.len() && dofs[k] < r.end).then_some(k / ncells)
+            })
+            .collect();
+        let edges = self
+            .points_in(dofs)
+            .into_iter()
+            .map(|(_, lr, lc)| (lr / ncells, lc / ncells))
+            .collect();
+        Some((order, edges))
     }
 
     fn leaf_points<'a>(
@@ -5667,6 +5702,25 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
+    // The block's elimination order (D246): `ordering` holds 1-based
+    // positions in `vars`.
+    let block_order = if blockable {
+        let vars = st["block"]["vars"].as_array().cloned().unwrap_or_default();
+        st["block"]["ordering"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| {
+                k.as_u64()
+                    .and_then(|k| vars.get((k as usize).checked_sub(1)?))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(format!("structure.block.ordering entry {k}")))
+            })
+            .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     // A column operator's axis, its face sets and the other axes, which the
     // plan lists (D131, D153, D191).
     let names = |key: &str| -> Vec<String> {
@@ -5709,6 +5763,7 @@ fn build_operator(
                     .collect()
             })
         }),
+        block_order,
         depends_on_t,
         linear_in_u,
         writes,

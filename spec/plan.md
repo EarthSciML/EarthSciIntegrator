@@ -662,7 +662,7 @@ A leaf or `coupled` node is written with exactly these keys:
 | `uses_increment` | when given | bindings in written order (§7.1, spec/run-config.md §4.12) |
 | `control` | always | object below |
 | `jacobian` | methods that form $J$ (Rosenbrock, SDIRK, `IMEXEuler`, `Theta`) | given, or `symbolic` |
-| `linsolve` | methods that form $J$ | object form with every option this spec defaults: `{"block_lu": {"pivot": P, "refine": R}}` (defaults `true`, 0), `{"sparse_block_lu": {"refine": R}}` (0), `{"dense_lu": {}}`, `{"banded": {}}`, `{"block_tridiagonal": {}}`, `{"matrix_free": {}}`; Krylov options as given |
+| `linsolve` | methods that form $J$ | object form with every option this spec defaults: `{"block_lu": {"pivot": P, "refine": R}}` (defaults `true`, 0), `{"sparse_block_lu": {"refine": R}}` (0), `{"static_block_lu": {}}` (D246), `{"dense_lu": {}}`, `{"banded": {}}`, `{"block_tridiagonal": {}}`, `{"matrix_free": {}}`; Krylov options as given |
 | `domain` | always | `{"on_violation": V, "check_stages": B}` (defaults `reject`, `false`) plus `nonnegative` when given or when a state the leaf advances has the model bound `lb` 0 alone (the union, spec/run-config.md §4.2, D95) |
 | `imex`, `implicit_solve` | `IMEXEuler` | `imex` as lists of operator names in leaf order, a locality name expanded to the leaf's operators of that class; `implicit_solve` given or `converged` |
 | `implicit_solve` | `BackwardEuler`, when given | as given (D166: `"linearized"` is one linearly implicit step, spec/methods.md §6) |

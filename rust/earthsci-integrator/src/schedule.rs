@@ -23,6 +23,7 @@ use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
+use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -1872,6 +1873,7 @@ fn build_leaf_at<T: Scalar>(
     let mut column_layout = None;
     let mut cell_layout: Option<Arc<CellBlockLayout>> = None;
     let mut block_reduction = None;
+    let mut static_pattern = None;
     // A block_diagonal leaf's blocks must cover its state vector, so no
     // entry passes through block_lu unsolved (§2); an operator's
     // structure_over that says otherwise refuses the leaf.
@@ -2054,6 +2056,22 @@ fn build_leaf_at<T: Scalar>(
             // the leaf stores them dense (operator-interface.md §8.3).
             if matches!(ls, LinsolveKind::DenseLu) {
                 structure = Structure::Dense;
+            }
+            // D246: static_block_lu eliminates the blocks in the order the
+            // plan records for the operators, over their entries' fill.
+            if matches!(ls, LinsolveKind::StaticBlockLu) {
+                let Structure::BlockDiagonal { ncells, n } = structure else {
+                    unreachable!("linsolve refuses static_block_lu on other storage")
+                };
+                let w_ops: Vec<_> = ops
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| in_w(k))
+                    .map(|(_, o)| o)
+                    .collect();
+                static_pattern = Some(Arc::new(static_block_pattern(
+                    &w_ops, &dofs, ncells, n, id,
+                )?));
             }
             if tab.family == Family::Rosenbrock {
                 LeafMethod::Ros(Rosenbrock::from_tableau(tab).map_err(Error::Config)?, ls)
@@ -2274,6 +2292,7 @@ fn build_leaf_at<T: Scalar>(
             dense: structure == Structure::Dense
                 && column_layout.is_none()
                 && cell_layout.is_none(),
+            static_pattern: &static_pattern,
             alg: &alg,
             method: &method,
             dt_mode,
@@ -2313,6 +2332,7 @@ fn build_leaf_at<T: Scalar>(
         column_layout,
         cell_layout,
         block_reduction,
+        static_pattern,
         alg,
         method,
         dt_mode,
@@ -2828,6 +2848,7 @@ struct ScopeInputs<'a, T: Scalar> {
     dofs: &'a [usize],
     cells: Structure,
     dense: bool,
+    static_pattern: &'a Option<Arc<StaticBlockPattern>>,
     alg: &'a str,
     method: &'a LeafMethod,
     dt_mode: DtMode,
@@ -2984,6 +3005,7 @@ fn scope_plan<T: Scalar>(
         domain,
         imex_implicit: x.imex_implicit.to_vec(),
         dense: x.dense,
+        static_pattern: x.static_pattern.clone(),
         ops: x.ops.to_vec(),
         sources,
     };
@@ -3300,10 +3322,11 @@ fn linsolve(
             "dense_lu" => Some(LinsolveKind::DenseLu),
             "block_lu" => Some(LinsolveKind::BlockLu { pivot: true }),
             "sparse_block_lu" => Some(LinsolveKind::SparseBlockLu),
+            "static_block_lu" => Some(LinsolveKind::StaticBlockLu),
             "banded" => Some(LinsolveKind::Banded),
             o => {
                 return Err(Error::Unimplemented(format!(
-                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
+                    "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, static_block_lu, banded)"
                 )))
             }
         },
@@ -3372,9 +3395,17 @@ fn linsolve(
                         )))
                     }
                 },
+                "static_block_lu" => match opts {
+                    Value::Object(o) if o.is_empty() => Some(LinsolveKind::StaticBlockLu),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "leaf {id}: static_block_lu takes no options, not {opts}"
+                        )))
+                    }
+                },
                 o => {
                     return Err(Error::Unimplemented(format!(
-                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, banded)"
+                        "leaf {id}: linsolve {o:?} is not implemented (dense_lu, block_lu, sparse_block_lu, static_block_lu, banded)"
                     )))
                 }
             }
@@ -3393,8 +3424,66 @@ fn linsolve(
         (LinsolveKind::SparseBlockLu, false) => Err(Error::Config(format!(
             "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
+        (LinsolveKind::StaticBlockLu, false) => Err(Error::Config(format!(
+            "leaf {id}: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"
+        ))),
         _ => Ok(kind),
     }
+}
+
+/// `static_block_lu`'s symbolic factorization of a `block_diagonal` leaf
+/// over `dofs` (`ncells` blocks of `n` variables) whose Jacobian the
+/// operators `ops` form (D246, spec/methods.md §4.2): the entries of a
+/// cell's block that their Jacobians can fill, eliminated in the order the
+/// plan records for their `structure.block`. Every operator must record
+/// one, and each, restricted to the leaf's variables, must be the same and
+/// hold every one of them.
+fn static_block_pattern<T: Scalar>(
+    ops: &[&Arc<dyn crate::operator::Operator<T>>],
+    dofs: &[usize],
+    ncells: usize,
+    n: usize,
+    id: &str,
+) -> Result<StaticBlockPattern, Error> {
+    let mut order: Option<(Vec<usize>, String)> = None;
+    let mut edges = BTreeSet::new();
+    for o in ops {
+        let Some((oo, oe)) = o
+            .as_any()
+            .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>())
+            .and_then(|p| p.static_block(dofs, ncells))
+        else {
+            return Err(Error::Config(format!(
+                "leaf {id}: static_block_lu needs every operator it factors to record a \
+                 block_diagonal elimination order (structure.block), and operator {} does not \
+                 (spec/methods.md §4.2, D246)",
+                o.name()
+            )));
+        };
+        match &order {
+            None => order = Some((oo, o.name().to_string())),
+            Some((first, name)) if *first != oo => {
+                return Err(Error::Config(format!(
+                    "leaf {id}: static_block_lu needs one elimination order, and operators \
+                     {name} and {} record different orders of the leaf's variables (D246)",
+                    o.name()
+                )))
+            }
+            Some(_) => {}
+        }
+        edges.extend(oe);
+    }
+    let Some((order, name)) = order else {
+        return Err(Error::Config(format!(
+            "leaf {id}: static_block_lu with no operator whose Jacobian it factors (D246)"
+        )));
+    };
+    StaticBlockPattern::new(n, &order, edges).map_err(|e| {
+        Error::Config(format!(
+            "leaf {id}: static_block_lu: operator {name}'s recorded elimination order \
+             does not cover the leaf's {n} variables: {e} (D246)"
+        ))
+    })
 }
 
 type ControlParts = (Tolerances, ControllerKind, Option<f64>, f64, Option<f64>);
@@ -7469,5 +7558,33 @@ mod tests {
             ls(serde_json::json!({"block_lu": {"refine": 1}})),
             Err(Error::Unimplemented(_))
         ));
+        // D246: static_block_lu takes no options and needs block_diagonal
+        // storage.
+        for ok in [
+            serde_json::json!("static_block_lu"),
+            serde_json::json!({"static_block_lu": {}}),
+        ] {
+            assert!(matches!(ls(ok), Ok(LinsolveKind::StaticBlockLu)));
+        }
+        assert!(matches!(
+            ls(serde_json::json!({"static_block_lu": {"pivot": false}})),
+            Err(Error::Config(_))
+        ));
+        for structure in [
+            Structure::Dense,
+            Structure::Column {
+                ncols: 2,
+                n: 3,
+                nv: 4,
+                stride: 1,
+                kl: 1,
+                ku: 1,
+            },
+        ] {
+            assert!(matches!(
+                linsolve(Some(&serde_json::json!("static_block_lu")), structure, "l"),
+                Err(Error::Config(_))
+            ));
+        }
     }
 }
