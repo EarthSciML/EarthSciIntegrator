@@ -16,6 +16,26 @@
 //! Methods see the leaf's right-hand side as a closure `f(out, u, t)` that
 //! overwrites `out`; the core crate builds it from the leaf's operators.
 
+/// Work the method steps count on the calling thread, for a run profile
+/// (EarthSciIntegrator's spec/profile.md): a caller reads a counter before
+/// and after a call and takes the difference. Counting changes no result.
+pub mod counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FACTORIZATIONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Iteration matrices a method step has factored on this thread.
+    pub fn factorizations() -> u64 {
+        FACTORIZATIONS.with(Cell::get)
+    }
+
+    pub(crate) fn factored() {
+        FACTORIZATIONS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 pub mod controller;
 pub mod erk;
 pub mod implicit;

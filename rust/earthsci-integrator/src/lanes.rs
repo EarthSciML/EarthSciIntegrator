@@ -1211,7 +1211,7 @@ pub(crate) struct CellLanes {
     axes: Vec<Vec<(usize, i64)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
-    /// The evaluation profile's label of the batched calls.
+    /// The document's name in the run profile (spec/profile.md §3.5).
     label: String,
 }
 
@@ -1323,7 +1323,7 @@ impl CellLanes {
             scatter,
             axes,
             extents,
-            label: format!("{}@lanes", doc.label),
+            label: doc.label.clone(),
         }))
     }
 
@@ -1426,9 +1426,12 @@ impl CellLanes {
             let take = rest.min(doc.lanes.capacity());
             GROUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
-            out.extend(crate::planned::eval_profile::time(&self.label, || {
-                doc.eval_requests(&reqs[at..at + take])
-            }));
+            out.extend(crate::profile::document(
+                &self.label,
+                crate::profile::At::Lanes,
+                take,
+                || doc.eval_requests(&reqs[at..at + take]),
+            ));
             at += take;
         }
         out
@@ -1540,26 +1543,14 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     let set_lane = |l: usize| {
         ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
     };
-    let prof = crate::planned::eval_profile::enabled();
-    let clock = std::time::Instant::now();
+    crate::profile::round(lanes.len());
     for &l in lanes {
         set_lane(l);
         f(l);
     }
-    if prof {
-        crate::planned::eval_profile::add(
-            "lock-step round: collect",
-            clock.elapsed().as_secs_f64(),
-        );
-    }
     let pending =
         ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
-    let clock = std::time::Instant::now();
     let res = serve_requests(&pending);
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
-    }
-    let clock = std::time::Instant::now();
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         let st = r.as_mut().expect("a round");
@@ -1571,9 +1562,6 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     for &l in lanes {
         set_lane(l);
         f(l);
-    }
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: replay", clock.elapsed().as_secs_f64());
     }
 }
 

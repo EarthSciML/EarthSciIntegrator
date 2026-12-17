@@ -584,12 +584,14 @@ function _linsolve(A::AbstractDict, σ, held, b, B::SolveBlocks, pivot::Bool; sk
         skip_zero_rhs && all(i -> iszero(b[i]), P) && continue
         M = Ms[k]
         shift = get(fallback, k, 0.0)
+        _profile_solve_count(:factorizations)
         F = lu_factor(iszero(shift) ? M : copy(M), pivot)
         if !issuccess_lu(F) && !iszero(shift)
             for (i, q) in enumerate(P)
                 held[q] || (M[i, i] += shift)
                 σ[q] = shift
             end
+            _profile_solve_count(:factorizations)
             F = lu_factor(M, pivot)
         end
         issuccess_lu(F) || return nothing
@@ -666,7 +668,7 @@ function _krylov_step(A::AbstractDict, held, b, B::SolveBlocks, m::SolveMethod, 
         out
     end
     prec = if m.block
-        Fs = [lu_factor(M, m.pivot) for M in _block_matrices(A, 0.0, held, B)]
+        Fs = [(_profile_solve_count(:factorizations); lu_factor(M, m.pivot)) for M in _block_matrices(A, 0.0, held, B)]
         all(issuccess_lu, Fs) || return nothing
         v -> begin
             out = zeros(n)
@@ -972,6 +974,7 @@ from the previous iterate, so the starting iterate cannot meet it.
 function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l, h, ω, d = ones(length(info.dofs)); frelax = Tuple{Int, Float64}[], cells = nothing, last = nothing)
     dofs = info.dofs
     F = _frozen(info, m)
+    _profile_solve_count(:attempts)
     m.kind === :relax && return relax_attempt(ops, info, F, u, z0, p, t, m, l, h; cells = cells, last = last)
     # The iteration works on the scaled residual D·G (§15.1, D125); the
     # convergence test on the unscaled one.
@@ -990,6 +993,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     n = _ninf(r)
     isfinite(n) || return z, false, 0
     m.relchange == 0 && conv(z, g) <= m.tol && return z, true, 0
+    F !== nothing && m.relchange != 0 && _profile_solve_count(:start_evaluations)
     o = m.relchange == 0 ? nothing : O(z)
     B = SolveBlocks(info, m)
     # The step's groups (D172): the linsolve's blocks under `step_scope`
@@ -1020,6 +1024,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     kept = nothing
     fresh = true
     for k in 1:m.maxiter
+        _profile_solve_count(:iterations)
         # underrelax_frozen (D139): the picard step solves the frozen system
         # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
         # G + (J(Ō_k) − J(O)) z, exact when the residual is affine in the
@@ -1037,6 +1042,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             obar = ob
             A = frozen_jacobian(F, x, length(z), p, t; vals = ob)
             Ao = frozen_jacobian(F, x, length(z), p, t; vals = ov)
+            _profile_solve_count(:jacobians, 2)
             sh = zeros(length(z))
             for ((rw, c), v) in A
                 sh[rw] += v * z[c]
@@ -1050,6 +1056,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # A copy: a Krylov step removes the held rows' entries from A.
             A = copy(kept)
         else
+            _profile_solve_count(:jacobians)
             A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
                 residual_jacobian(ops, dofs, u, z, p, t)
         end
@@ -1228,6 +1235,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     dofs = info.dofs
     nz = length(z0)
     z = _proj(z0, l, h)
+    _profile_solve_count(:start_evaluations)
     vals = frozen_values(F, _with_z(u, dofs, z), p, t)
     sizes = length.(vals)
     # D221: the frozen observed of each `last_pass` target, and the iterate
@@ -1251,6 +1259,8 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     aold = zeros(nz)
     g = zeros(nz)
     for k in 1:m.maxiter
+        _profile_solve_count(:iterations)
+        _profile_solve_count(:blocks_iterated, count(!, stopped))
         # D190: a pass evaluates the documents at the cells of the blocks
         # still taking passes, when that is not every cell; a stopped block's
         # values are never read again.
@@ -1344,6 +1354,7 @@ when it has an evaluation at cells (`vals` the attempt's last values).
 """
 function _relax_report!(last, reported, F, cells, vals, x, p, t)
     (last === nothing || isempty(reported)) && return nothing
+    _profile_solve_count(:observed_evaluations)
     empty!(last)
     vv = cells === nothing ? frozen_values(F, x, p, t) :
         relax_frozen!(vals, cells, x, p, t, collect(1:size(cells.cells, 2)))
@@ -1365,6 +1376,7 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
     # Referenced bounds and scales are evaluated once per invocation (D125),
     # and again from the scaled parameters after a scale_param action (§15.7).
     function box(pv)
+        info.frozen === nothing || _profile_solve_count(:start_evaluations)
         obs = observed_values(info, _with_z(u, info.dofs, warm), pv, t)
         l, h = bound_values(info, pv, obs)
         d = scale_values(info, m, pv, pnames, obs, id)
@@ -1426,6 +1438,7 @@ function run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, init
     # `last_pass` observeds are at its solution.
     if ok && isempty(last) && m.kind === :relax && !isempty(m.relax["last_pass"])
         F = _frozen(info, m)
+        _profile_solve_count(:observed_evaluations)
         vals = frozen_values(F, _with_z(u, info.dofs, z), pp, t)
         for (_, o) in m.relax["last_pass"]
             k = findfirst(==(o), F.names)
@@ -1582,7 +1595,9 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
         p = _params(run, ctx)
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
-        o = run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells)
+        o = _profile_in_solve(node.id) do
+            run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells)
+        end
         o.ok || throw(RunFailure("SolveFailure", "solve node $(node.id) ($path) did not converge at t = $ta"))
         lp = reduce(vcat, o.last_pass; init = Float64[])
         push!(mode.tape, SolveRecord(path, ta, tb - ta, o.z, o.iterations, o.recover, active_sets(info, o), lp))
@@ -1680,7 +1695,9 @@ function dae_initialize(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64)
     p = _params(run, ctx)
     uf = Float64.(u)
     z0 = uf[d.info.dofs]
-    o = run_solve(d.ops, d.info, uf, p, ta, d.init, z0, run.u0[d.info.dofs], run.prob.pnames; id = node.id)
+    o = _profile_in_solve(node.id) do
+        run_solve(d.ops, d.info, uf, p, ta, d.init, z0, run.u0[d.info.dofs], run.prob.pnames; id = node.id)
+    end
     o.ok || throw(RunFailure("InitialFailure", "the consistent initialization of $(node.id) did not converge at t = $ta"))
     z = o.z
     mode = ctx.mode
@@ -2052,6 +2069,7 @@ end
 # its program-layout output.
 function _relax_cells_eval(f, rc::RelaxCells, pool, cp, d::PlanDocument, x, p, t, fs, act)
     _check_f64(x, p)
+    profiled = _profile_document_start()
     w = lock(rc.lock) do
         isempty(pool) ? nothing : pop!(pool)
     end
@@ -2076,6 +2094,7 @@ function _relax_cells_eval(f, rc::RelaxCells, pool, cp, d::PlanDocument, x, p, t
         lock(rc.lock) do
             push!(pool, w)
         end
+        _profile_document_stop(profiled, d.path, :cells, length(act))
     end
 end
 

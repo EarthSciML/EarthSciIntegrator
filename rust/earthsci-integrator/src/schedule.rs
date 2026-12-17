@@ -1640,6 +1640,32 @@ impl<T: Scalar> Schedule<T> {
             .collect()
     }
 
+    /// The schedule's nodes as `(id, path, kind)` in its order, for the
+    /// run profile (spec/profile.md §3.1): a node's path is its ancestors'
+    /// ids and its own, joined by `/`; a grouped subcycle's child is its
+    /// groups' one child.
+    pub(crate) fn profile_nodes(&self) -> Vec<(String, String, String)> {
+        crate::profile::walk(&self.root, &|n: &SNode| match n {
+            SNode::Leaf { id, .. } => (id.as_str(), "leaf", vec![]),
+            SNode::Map { id, .. } => (id.as_str(), "map", vec![]),
+            SNode::Solve { id, .. } => (id.as_str(), "solve", vec![]),
+            SNode::SplitExplicit { id, .. } => (id.as_str(), "split_explicit", vec![]),
+            SNode::Sequence { id, children, .. } => {
+                (id.as_str(), "sequence", children.iter().collect())
+            }
+            SNode::Strang { id, children } => (id.as_str(), "strang", children.iter().collect()),
+            SNode::Subcycle { id, child, .. } | SNode::AdaptiveSubcycle { id, child, .. } => {
+                (id.as_str(), "subcycle", vec![child.as_ref()])
+            }
+            SNode::GroupedSubcycle { id, groups, .. } => (
+                id.as_str(),
+                "subcycle",
+                groups.iter().take(1).map(|g| &g.child).collect(),
+            ),
+            SNode::Every { id, child, .. } => (id.as_str(), "every", vec![child.as_ref()]),
+        })
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -4216,6 +4242,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     ))));
                 }
                 let mark = self.tape_out.len();
+                crate::profile::group_trial(g, false);
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4413,6 +4440,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     break;
                 }
                 restore(self, mark);
+                crate::profile::group_trial(g, true);
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -4943,6 +4971,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         replayed_rejected: Option<u64>,
     ) -> Result<(), Error> {
         let leaf = &self.sched.leaves[idx];
+        crate::profile::count(&leaf.id, crate::profile::Counter::Steps, out.accepted);
+        crate::profile::count(&leaf.id, crate::profile::Counter::Rejected, out.rejected);
         self.rhs_calls += out.rhs_calls;
         self.integral += out.integral;
         self.stop_states.extend(out.stop_states.iter().cloned());
@@ -5011,6 +5041,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         is_root: bool,
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
+        let _profiled = crate::profile::node(node.id());
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
@@ -5122,7 +5153,13 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     None
                 };
+                let factored = earthsci_integrator_solvers::counters::factorizations();
                 let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
+                crate::profile::count(
+                    id,
+                    crate::profile::Counter::Factorizations,
+                    earthsci_integrator_solvers::counters::factorizations() - factored,
+                );
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
@@ -5568,12 +5605,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     .group_lanes
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(groups.len());
-                let profiled = crate::planned::eval_profile::enabled().then(|| {
-                    (
-                        std::time::Instant::now(),
-                        format!("subcycle {id} ({lanes} lanes, {threads} threads)"),
-                    )
-                });
                 let concurrent = self.adj.is_none()
                     && self.sample.is_none()
                     && groups.iter().all(|gr| gr.writes.is_some());
@@ -5628,9 +5659,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
-                if let Some((start, label)) = profiled {
-                    crate::planned::eval_profile::add(&label, start.elapsed().as_secs_f64());
-                }
+                crate::profile::take_rounds(id);
+                crate::profile::take_groups(id, &counts);
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -6754,6 +6784,10 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
+        let _profiled = crate::profile::run();
+        if crate::profile::enabled() {
+            crate::profile::register_nodes(self.schedule.profile_nodes());
+        }
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
@@ -7158,6 +7192,7 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
+        crate::profile::macro_step();
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
@@ -7197,6 +7232,7 @@ impl<T: Scalar> RunSpec<T> {
                 // step.after (D138): the leading solve and map nodes at t0,
                 // then the limits on the state and parameters they leave
                 // give the macro step's end; their records carry its Δ.
+                let _profiled = crate::profile::node(self.schedule.root.id());
                 let mut history = Vec::new();
                 ex.exec_sequence(children, increments.as_ref(), 0..j, &mut history, u, t0, t0)?;
                 let (h, reason, isstop) = lim.step(u, &ex.p, t0, tau, "tstop")?;

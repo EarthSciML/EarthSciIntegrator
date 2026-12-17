@@ -197,6 +197,7 @@ pub(super) fn batch<'m, T: Scalar>(
                 let b = if isstop { t1 } else { lane.a + h };
                 // The leaf node's invocation (exec_node): its path first.
                 let path = ex.path(id);
+                crate::profile::invoked(id);
                 let run = LaneLeaf::begin(
                     &sched.leaves[*idx],
                     &owns[l],

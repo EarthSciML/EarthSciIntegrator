@@ -2113,7 +2113,7 @@ mod lowered {
     fn forward_f64(spec: &RunSpec<f64>, u0: &[f64], p: &[f64]) -> Result<ForwardRun<f64>, Error> {
         let (plan, prog) = compile(spec, p.len(), None)?;
         let need = needed_samples(spec, &plan);
-        let profile = std::env::var_os("ESI_PROFILE").is_some();
+        let profile = crate::profile::enabled();
         if profile {
             eprintln!(
                 "xla_step: {} steps, {} samples, K_max {}, built and compiled in {:.2} s",

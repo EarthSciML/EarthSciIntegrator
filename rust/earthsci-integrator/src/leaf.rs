@@ -1859,6 +1859,11 @@ impl<T: Scalar> LeafSpec<T> {
                                 if let Some(cached) = cached {
                                     o.clone_from(&cached.matrix);
                                     reused = true;
+                                    crate::profile::count(
+                                        &self.id,
+                                        crate::profile::Counter::JacobianReuses,
+                                        1,
+                                    );
                                     JAC_REUSE_STATS[1]
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     return;
@@ -1868,6 +1873,7 @@ impl<T: Scalar> LeafSpec<T> {
                                 Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
                                 None => b.jac(o, uu, pb, tt),
                             }
+                            crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
                             if trial_reuse {
                                 JAC_REUSE_STATS[0]
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1919,10 +1925,12 @@ impl<T: Scalar> LeafSpec<T> {
                         Some(s) => s.rhs_part(part, o, uu, pb, tt),
                         None => b.rhs_part(part, o, uu, pb, tt),
                     };
-                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| match sw
-                    {
-                        Some(s) => s.jac_part(part, o, uu, pb, tt),
-                        None => b.jac_part(part, o, uu, pb, tt),
+                    let mut jp = |part: Part, o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
+                        crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
+                        match sw {
+                            Some(s) => s.jac_part(part, o, uu, pb, tt),
+                            None => b.jac_part(part, o, uu, pb, tt),
+                        }
                     };
                     let mut nrm =
                         |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);

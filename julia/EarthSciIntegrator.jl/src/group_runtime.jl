@@ -513,7 +513,7 @@ end
 
 """One substep of the child after its leading solves: the rest of its sequence (with `after`) or the child, over `[a, b]`."""
 function _rest(run, ctx, node::GroupedSubcycleNode, child, history, u, a, b)
-    node.after > 0 || return advance!(run, ctx, child, u, a, b)
+    node.after > 0 || return advance_node!(run, ctx, child, u, a, b)
     return advance_sequence!(run, ctx, child, (node.after + 1):length(child.children), copy(history), u, a, b)
 end
 
@@ -538,6 +538,7 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
         u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
         push!(counts, n)
     end
+    _profile_take_groups(node.id, counts)
     push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
     return u
 end
@@ -737,6 +738,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 m = a + (b - a) / 2
                 (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
                     throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
+                _profile_group_trial(γ, false)
                 # D215: a trial tested for crossing is tested at its midpoint
                 # too, after the leading nodes there.
                 tested = loc !== nothing && event === nothing
@@ -879,6 +881,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 end
                 # Rejected: nothing of the pair remains.
                 discard_trial!()
+                _profile_group_trial(γ, true)
                 rejected_end = b
                 event = nothing
                 event_from = nothing

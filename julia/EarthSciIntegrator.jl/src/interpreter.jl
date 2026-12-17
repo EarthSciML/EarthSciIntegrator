@@ -774,6 +774,8 @@ function _advance!(
             run.prob.pnames, run.tspan; sample = ctx.sample
         )
         push!(mode.tape, out.record)
+        profile_count(node.id, :steps, out.record.accepted)
+        profile_count(node.id, :rejected, out.record.rejected)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
@@ -791,12 +793,16 @@ function _advance!(
         # outside its steps: its background and its unbound parameters.
         # Schedule nodes return new states and replace parameter vectors
         # when applying maps, increments or bindings.
-        run_leaf() = leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        run_leaf() = _profile_in_leaf(node.id) do
+            leaf_forward(node, cs, u, pinv, ta, tb, path, ctx.Δmacro, stops; sample = ctx.sample)
+        end
         out = node.method isa RosenbrockMethod && haskey(task_local_storage(), :esi_jac_reuse) &&
             task_local_storage(:esi_jac_reuse) !== nothing ?
             task_local_storage(run_leaf, :esi_jac_leaf, (node.id, model, params)) :
             run_leaf()
         push!(mode.tape, out.record)
+        profile_count(node.id, :steps, out.record.accepted)
+        profile_count(node.id, :rejected, out.record.rejected)
         if mode.tape === run.tape
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
@@ -867,7 +873,7 @@ function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, 
     for i in range
         child = node.children[i]
         if inc === nothing
-            u = advance!(run, ctx, child, u, ta, tb)
+            u = advance_node!(run, ctx, child, u, ta, tb)
             continue
         end
         before = u[inc.capture[i]]
@@ -880,7 +886,7 @@ function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, 
             end
             call = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, p, nothing, ctx.min_map_time)
         end
-        u = advance!(run, call, child, u, ta, tb)
+        u = advance_node!(run, call, child, u, ta, tb)
         push!(history, u[inc.capture[i]] .- before)
     end
     return u
@@ -894,11 +900,11 @@ function advance!(run::Run, ctx::ExecCtx, node::StrangNode, u, ta::Float64, tb::
     tm = ta + (tb - ta) / 2
     n = length(node.children)
     for i in 1:(n - 1)
-        u = advance!(run, ctx, node.children[i], u, ta, tm)
+        u = advance_node!(run, ctx, node.children[i], u, ta, tm)
     end
-    u = advance!(run, ctx, node.children[n], u, ta, tb)
+    u = advance_node!(run, ctx, node.children[n], u, ta, tb)
     for i in (n - 1):-1:1
-        u = advance!(run, ctx, node.children[i], u, tm, tb)
+        u = advance_node!(run, ctx, node.children[i], u, tm, tb)
     end
     return u
 end
@@ -907,7 +913,7 @@ function advance!(run::Run, ctx::ExecCtx, node::EveryNode, u, ta::Float64, tb::F
     next_firing(node, ta) < tb || return u
     a = get(run.every_last, node.id, run.tspan[1])
     child_ctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ctx.mode, ctx.increment_params, ctx.sample, max(ctx.min_map_time, ta))
-    u = advance!(run, child_ctx, node.child, u, a, tb)
+    u = advance_node!(run, child_ctx, node.child, u, a, tb)
     run.every_last[node.id] = tb
     return u
 end
@@ -956,7 +962,7 @@ function advance!(run::Run, ctx::ExecCtx, node::AdaptiveSubcycleNode, u, ta::Flo
         end
         h, _, isstop = limit_step(run.prob, node.limits, u, p, a, tb, "remaining")
         b = isstop ? tb : a + h
-        u = advance!(run, ctx, node.child, u, a, b)
+        u = advance_node!(run, ctx, node.child, u, a, b)
         a, n = b, n + 1
     end
     if mode isa ForwardMode
@@ -974,7 +980,7 @@ function advance!(run::Run, ctx::ExecCtx, node::SubcycleNode, u, ta::Float64, tb
     for i in 0:(node.n - 1)
         a = ta + i * δ
         b = i == node.n - 1 ? tb : ta + (i + 1) * δ
-        u = advance!(run, ctx, node.child, u, a, b)
+        u = advance_node!(run, ctx, node.child, u, a, b)
     end
     mode = ctx.mode
     if mode isa ForwardMode
@@ -1058,6 +1064,7 @@ function drain_output!(run, streams, stream_only)
 end
 
 function _forward!(run::Run, checkpoints, io, keep_history)
+    profiled = _profile_run_start(run)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
     stream_sample!(streams, run.tspan[1], run.u0)
@@ -1112,12 +1119,15 @@ function _forward!(run::Run, checkpoints, io, keep_history)
                 checkpoint!(k, ta, u)
             end
             lead = 0
+            _profile_macro_step()
             if run.limits !== nothing
                 lead = run.limits.after
                 if lead > 0
                     # step.after (D138): the leading solve nodes run first,
                     # at ta, and the limits are evaluated on their result.
                     ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
+                    # The root's time, as a node of its own (spec/profile.md §3.1).
+                    root_profiled = _PROFILE_ON[] ? _profile_node_start(run.root.id) : nothing
                     n0 = length(run.tape.records)
                     history = Vector{eltype(u)}[]
                     u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
@@ -1143,10 +1153,11 @@ function _forward!(run::Run, checkpoints, io, keep_history)
             end
             if lead == 0
                 ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
-                u = advance!(run, ctx, run.root, u, ta, tb)
+                u = advance_node!(run, ctx, run.root, u, ta, tb)
             else
                 ctx.Δmacro = tb - ta
                 u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+                root_profiled === nothing || _profile_node_stop(run.root.id, root_profiled)
             end
             keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
             drain_output!(run, streams, stream_only)
@@ -1177,6 +1188,7 @@ function _forward!(run::Run, checkpoints, io, keep_history)
     end
     sort!(run.outputs; by = first)
     run.u = u
+    _profile_run_stop(profiled)
     return run
 end
 
@@ -1238,7 +1250,7 @@ function rerun_macro(run::Run, k::Integer)
     fend = frozen_checkpoint(run)
     restore_frozen!(run, cp.frozen)
     u = try
-        advance!(run, ctx, run.root, copy(cp.u), ta, tb)
+        advance_node!(run, ctx, run.root, copy(cp.u), ta, tb)
     finally
         run.pcur = pend
         restore_frozen!(run, fend)
@@ -1270,13 +1282,13 @@ function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace =
             finish = frozen_checkpoint(run)
             restore_frozen!(run, run.checkpoints[k + 1].frozen, frozen)
             try
-                return advance!(run, ctx, run.root, u, ta, tb)
+                return advance_node!(run, ctx, run.root, u, ta, tb)
             finally
                 restore_frozen!(run, finish, frozen)
             end
         end
     end
-    return advance!(run, ctx, run.root, u, ta, tb)
+    return advance_node!(run, ctx, run.root, u, ta, tb)
 end
 
 """

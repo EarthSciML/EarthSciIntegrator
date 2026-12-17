@@ -1,0 +1,332 @@
+//! The run profile (spec/profile.md, D247) on toy plans, as
+//! julia/EarthSciIntegrator.jl/test/profile_runtime.jl tests it: the counts
+//! agree with the tape, are the same with lock-step batches as with the
+//! groups run alone, and are the ones the Julia runtime counts.
+//!
+//! The profile is the process's, so this file holds one test.
+
+use earthsci_integrator::planned::load_plan;
+use earthsci_integrator::profile;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::tape::TapeRecord;
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/plans/fixtures")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("profile_runtime")
+        .join(name)
+}
+
+/// Plans `rc` into `dir`, runs it forward with `lanes` groups per batch
+/// (the default when `None`), and returns the run and the profile's report
+/// of that run alone.
+fn profiled(rc: &Path, dir: &Path, lanes: Option<usize>) -> (ForwardRun<f64>, Value) {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    if let Some(n) = lanes {
+        spec.set_lanes(n);
+        spec.set_min_lockstep_lanes(2);
+    }
+    profile::reset();
+    profile::set_enabled(true);
+    let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+    profile::set_enabled(false);
+    let run = run.unwrap_or_else(|e| panic!("{}: forward: {e}", dir.display()));
+    (run, profile::report())
+}
+
+fn row<'a>(r: &'a Value, section: &str, path: &str) -> &'a Value {
+    r[section]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["path"] == path)
+        .unwrap_or_else(|| panic!("no {section} row {path}: {r:#}"))
+}
+
+/// The invocations of each node id on the tape, and the leaves' steps.
+fn from_tape(run: &ForwardRun<f64>) -> (BTreeMap<String, u64>, BTreeMap<String, (u64, u64)>) {
+    let mut invocations = BTreeMap::new();
+    let mut steps = BTreeMap::new();
+    for r in &run.tape.records {
+        let path = match r {
+            TapeRecord::Leaf { path, .. }
+            | TapeRecord::Map { path, .. }
+            | TapeRecord::Solve { path, .. }
+            | TapeRecord::Subcycle { path, .. } => path,
+            _ => continue,
+        };
+        // `<macro step>/<id>` or `<macro step>/<id>#<occurrence>`.
+        let id = path.split_once('/').unwrap().1;
+        let id = id.split('#').next().unwrap().to_string();
+        *invocations.entry(id.clone()).or_insert(0) += 1;
+        if let TapeRecord::Leaf {
+            accepted, rejected, ..
+        } = r
+        {
+            let e = steps.entry(id).or_insert((0, 0));
+            e.0 += accepted;
+            e.1 += rejected;
+        }
+    }
+    (invocations, steps)
+}
+
+/// Every node the tape records was invoked as often as the profile counts,
+/// and every leaf took the steps the profile counts, but under `trials`, the
+/// path of a subcycle with `tolerance`: the tape keeps its accepted substeps
+/// only, the profile counts every trial's.
+fn agrees_with_tape(run: &ForwardRun<f64>, r: &Value, what: &str, trials: Option<&str>) {
+    let (invocations, steps) = from_tape(run);
+    let skipped = |path: &str| trials.is_some_and(|t| path.starts_with(&format!("{t}/")));
+    for n in r["nodes"].as_array().unwrap() {
+        let path = n["path"].as_str().unwrap();
+        let id = path.rsplit('/').next().unwrap();
+        if skipped(path) {
+            continue;
+        }
+        if let Some(&k) = invocations.get(id) {
+            assert_eq!(n["invocations"], json!(k), "{what}: {path}");
+        }
+    }
+    for (id, (accepted, rejected)) in steps {
+        let l = r["leaves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["path"].as_str().unwrap().ends_with(&id))
+            .unwrap();
+        if skipped(l["path"].as_str().unwrap()) {
+            continue;
+        }
+        assert_eq!(l["steps"], json!(accepted), "{what}: {id}");
+        assert_eq!(l["rejected"], json!(rejected), "{what}: {id}");
+    }
+}
+
+/// A box per cell with two species, stiff by each cell's own rate, under a
+/// grouped subcycle whose child is one adaptive Rosenbrock leaf (D232), as
+/// subcycle_groups_runtime.rs builds it.
+fn lockstep_inputs(n: usize) -> PathBuf {
+    let r: Vec<f64> = (0..n)
+        .map(|i| 0.3 * 10f64.powf(5.0 * i as f64 / (n - 1) as f64))
+        .collect();
+    let idx = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let faq = |expr: Value| {
+        json!({"op": "faq", "args": [], "output_idx": ["i"],
+            "ranges": {"i": {"from": "cell"}}, "expr": expr})
+    };
+    let diff = json!({"op": "-", "args": [idx("u"), idx("v")]});
+    let model = json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "lockstep_boxes"},
+        "index_sets": {"cell": {"kind": "interval", "size": n}},
+        "models": {"Box": {
+            "variables": {
+                "u": {"type": "unknown", "shape": ["cell"],
+                      "default": (0..n).map(|i| 1.0 + 0.05 * i as f64).collect::<Vec<_>>()},
+                "v": {"type": "unknown", "shape": ["cell"], "default": 0.2},
+                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": faq(json!({"op": "+", "args": [
+                    {"op": "*", "args": [{"op": "-", "args": [idx("r")]}, diff]},
+                    {"op": "/", "args": ["t", 100]}]}))},
+                {"lhs": {"op": "D", "args": ["v"], "wrt": "t"},
+                 "rhs": faq(json!({"op": "-", "args": [
+                    {"op": "*", "args": [idx("r"), diff]},
+                    {"op": "/", "args": [{"op": "*", "args": [idx("v"), idx("v")]}, 2]}]}))}
+            ]
+        }},
+        "solver": {"stiffness": "high", "time_span": {"start": 0, "end": 8}}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0",
+        "model": "model.esm",
+        "operators": {"chem": {"select": {"components": "Box"}}},
+        "step": {"dt": 4},
+        "schedule": {"sequence": [{
+            "id": "groups",
+            "subcycle": {
+                "id": "chem_leaf",
+                "leaf": "chem",
+                "alg": "Rodas4",
+                "jacobian": "symbolic",
+                "linsolve": {"dense_lu": {}},
+                "control": {"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"}
+            },
+            "group": ["cell"],
+            "limits": [{"max": 1.5}],
+            "resolution": "none"
+        }]}
+    });
+    let dir = scratch("lockstep_inputs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    std::fs::write(dir.join("run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    dir.join("run.json")
+}
+
+#[test]
+fn profile_counts() {
+    // Off, nothing is counted.
+    profile::reset();
+    let r = profile::report();
+    assert_eq!(r["run"]["runs"], json!(0));
+    assert_eq!(r["format"], json!("earthsci-integrator profile"));
+
+    // A relax solve at cells (D190): cell 1 stops after pass 4, cell 2
+    // after pass 9.
+    let rc = fixtures().join("box_relax_group").join("grouped.run.json");
+    let (run, r) = profiled(&rc, &scratch("box_relax_group"), None);
+    agrees_with_tape(&run, &r, "box_relax_group", None);
+    assert_eq!(r["run"]["runs"], json!(1));
+    let path = r["nodes"][0]["path"].as_str().unwrap().to_string();
+    let s = row(&r, "solves", &path);
+    let want = json!({
+        "path": path, "invocations": 1, "attempts": 1, "iterations": 9, "blocks_iterated": 13,
+        "jacobians": 0, "factorizations": 0, "start_evaluations": 2, "observed_evaluations": 0,
+    });
+    assert_eq!(s, &want, "{r:#}");
+    let docs: BTreeMap<String, (u64, u64)> = r["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                format!(
+                    "{}@{}",
+                    d["document"].as_str().unwrap(),
+                    d["at"].as_str().unwrap()
+                ),
+                (
+                    d["evaluations"].as_u64().unwrap(),
+                    d["served"].as_u64().unwrap(),
+                ),
+            )
+        })
+        .collect();
+    eprintln!("box_relax_group documents: {docs:?}");
+    // Passes 5 to 9 evaluate the residual and the frozen observeds at cell
+    // 2 alone.
+    assert_eq!(docs.get("salt.residual@cells"), Some(&(5, 5)), "{docs:?}");
+    assert_eq!(docs.get("salt.frozen_residual@cells").map(|x| x.1), Some(5));
+    let table = profile::format_table(&r);
+    assert!(table.contains("schedule nodes account for"), "{table}");
+
+    // Step doubling of grouped trials, with a Newton solve and a leaf.
+    let rc = fixtures()
+        .join("toy_subcycle_groups")
+        .join("tolerance.run.json");
+    let (run, r) = profiled(&rc, &scratch("toy_subcycle_groups"), None);
+    agrees_with_tape(&run, &r, "toy_subcycle_groups", Some("root/groups"));
+    let sub = row(&r, "subcycles", "root/groups");
+    eprintln!("toy_subcycle_groups: {sub:#} {:#}", r["solves"]);
+    let groups = sub["groups"].as_u64().unwrap() as usize;
+    let by_group = |k: &str| -> Vec<u64> {
+        sub[k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap())
+            .collect()
+    };
+    let (acc, rej, tri) = (
+        by_group("substeps_by_group"),
+        by_group("rejected_by_group"),
+        by_group("trials_by_group"),
+    );
+    assert_eq!(acc.len(), groups);
+    let tape_counts = run
+        .tape
+        .records
+        .iter()
+        .find_map(|x| match x {
+            TapeRecord::Subcycle {
+                groups: Some(g), ..
+            } => Some(g.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        acc,
+        tape_counts.iter().map(|&x| x as u64).collect::<Vec<_>>()
+    );
+    for g in 0..groups {
+        // Each accepted pair is two substeps of one accepted trial.
+        assert_eq!(tri[g], acc[g] / 2 + rej[g], "group {g}");
+    }
+    // The same counts as the Julia runtime's (profile_runtime.jl): each
+    // trial runs the leaf three times, a whole substep and two halves; the
+    // subcycle runs its child sequence's children itself.
+    assert_eq!(tri, [8, 504]);
+    assert_eq!(rej, [0, 0]);
+    let invoked = |p: &str| row(&r, "nodes", &format!("root/groups/{p}"))["invocations"].clone();
+    assert_eq!(invoked("root.0.subcycle"), json!(0));
+    assert_eq!(invoked("root.0.subcycle/z_solve"), json!(1024));
+    assert_eq!(invoked("root.0.subcycle/root.0.subcycle.1"), json!(1536));
+    let leaf = row(
+        &r,
+        "leaves",
+        "root/groups/root.0.subcycle/root.0.subcycle.1",
+    );
+    assert_eq!(leaf["steps"], json!(1536));
+    let solve = row(&r, "solves", "root/groups/root.0.subcycle/z_solve");
+    let want = json!({
+        "path": "root/groups/root.0.subcycle/z_solve", "invocations": 1024, "attempts": 1024,
+        "iterations": 11, "blocks_iterated": 0, "jacobians": 11, "factorizations": 11,
+        "start_evaluations": 0, "observed_evaluations": 0,
+    });
+    assert_eq!(solve, &want);
+
+    // Lock-step batches (D232) count the leaves' work as the groups run
+    // alone do.
+    let rc = lockstep_inputs(6);
+    let (alone, ra) = profiled(&rc, &scratch("lockstep_alone"), Some(1));
+    let (batched, rb) = profiled(&rc, &scratch("lockstep_batched"), Some(64));
+    agrees_with_tape(&alone, &ra, "alone", None);
+    agrees_with_tape(&batched, &rb, "batched", None);
+    let la = row(&ra, "leaves", "root/groups/chem_leaf");
+    let lb = row(&rb, "leaves", "root/groups/chem_leaf");
+    eprintln!("lock-step leaves: {la:#} {lb:#}");
+    for k in [
+        "steps",
+        "rejected",
+        "jacobians",
+        "jacobian_reuses",
+        "factorizations",
+    ] {
+        assert_eq!(la[k], lb[k], "{k}");
+    }
+    assert!(la["rejected"].as_u64().unwrap() > 0);
+    assert_eq!(
+        la["factorizations"].as_u64().unwrap(),
+        la["steps"].as_u64().unwrap() + la["rejected"].as_u64().unwrap()
+    );
+    let (sa, sb) = (
+        row(&ra, "subcycles", "root/groups"),
+        row(&rb, "subcycles", "root/groups"),
+    );
+    assert_eq!(sa["substeps"], sb["substeps"]);
+    assert_eq!(sa["rounds"], json!(0));
+    assert!(sb["rounds"].as_u64().unwrap() > 0);
+    assert!(sb["round_lanes"].as_u64().unwrap() > sb["rounds"].as_u64().unwrap());
+    assert!(rb["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["at"] == "lanes"));
+}
