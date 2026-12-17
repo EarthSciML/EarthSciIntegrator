@@ -263,6 +263,10 @@ function build_run(
         s.threads = Int(threads)
         s.whole_state = whole_state
     end
+    # D239: a grouped subcycle's groups run on the same executor threads.
+    for n in nodes
+        n isa GroupedSubcycleNode && (n.threads = Int(threads))
+    end
 
     step = get(config, "step", Dict{String, Any}())
     for k in keys(step)
