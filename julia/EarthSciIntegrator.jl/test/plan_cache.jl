@@ -142,3 +142,52 @@ end
     write(code, "module Package; answer = 42; end")
     @test EarthSciIntegrator._tree_hash(package, nested_cache, out_dir) != baseline
 end
+
+# A whole-domain document has millions of state elements; its slot map and the
+# canonical layout's element names are held per variable rather than per
+# element, and behave as the per-element dictionary and name list did.
+@testset "compact document slots and canonical layout names" begin
+    EI = EarthSciIntegrator
+    s = EI.DocSlots(Dict("a" => (1, [2, 3]), "b" => (7, Int[]), "e" => (8, [0])), ["a", "b", "e"], 7)
+    full = Dict("a[$i,$j]" => 1 + (i - 1) + 2 * (j - 1) for i in 1:2, j in 1:3)
+    full["b"] = 7
+    @test length(s) == 7
+    @test Dict(s) == full
+    @test all(s[k] == v for (k, v) in full)
+    @test !haskey(s, "a[3,1]") && !haskey(s, "a[1]") && !haskey(s, "a") && !haskey(s, "b[1]") && !haskey(s, "c")
+    @test get(s, "a[0,1]", -1) == -1 && get(() -> -2, s, "a[x,1]") == -2
+    @test_throws KeyError s["e[1]"]
+    @test EI.block_slots(s, "a") == 1:6 && EI.block_slots(s, "c") === nothing
+
+    # The build's layout check compares EarthSciAST's StateLayout with the
+    # slots block by block, and agrees with the element-by-element check.
+    vm = EI.EarthSciAST.StateLayout(["s"], ["a" => ([1, 1], [2, 3]), "b" => ([1], [2])])
+    ok = EI.DocSlots(Dict("s" => (1, Int[]), "a" => (2, [2, 3]), "b" => (8, [2])), ["s", "a", "b"], 9)
+    @test Dict(String(k) => Int(v) for (k, v) in vm) == Dict(ok)
+    @test EI.same_layout(ok, vm)
+    moved = EI.DocSlots(Dict("s" => (1, Int[]), "b" => (2, [2]), "a" => (4, [2, 3])), ["s", "b", "a"], 9)
+    @test !EI.same_layout(moved, vm)
+    @test !EI.same_layout(EI.DocSlots(Dict("s" => (1, Int[]), "a" => (2, [3, 2]), "b" => (8, [2])), ["s", "a", "b"], 9), vm)
+    halo = EI.EarthSciAST.StateLayout(["s"], ["a" => ([0, 1], [1, 3]), "b" => ([1], [2])])
+    @test !EI.same_layout(ok, halo)
+    @test !EI.same_layout(ok, Dict(ok))
+
+    ext = Dict("y" => [2], "x" => [2, 2], "s" => Int[], "z" => [0], "w" => [1])
+    L = EI.DofLayout(ext)
+    names = String[]
+    for v in sort!(collect(keys(ext)))
+        append!(names, EI.element_name(v, c) for c in EI.cells(ext[v]))
+    end
+    @test collect(L.names) == names
+    @test all(L.offset[v] == findfirst(n -> n == v || startswith(n, v * "["), names) - 1 for v in ("s", "w", "x", "y"))
+    @test L.names == EI.DofLayout(copy(ext)).names
+    @test L.names != EI.DofLayout(Dict("y" => [2])).names
+
+    # Positions of one layout's elements in another: whole variables where
+    # their extents agree, element by element where they do not.
+    Lf = EI.DofLayout(Dict("x" => [2, 2], "y" => [3], "s" => Int[], "w" => [1], "z" => [0], "F" => [2]))
+    Ls = EI.DofLayout(Dict("x" => [2, 2], "y" => [2], "s" => Int[], "w" => [1], "z" => [0]))
+    at = Dict(n => i for (i, n) in enumerate(Lf.names))
+    @test EI.layout_positions(n -> error(n), Lf, Ls) == [at[n] for n in Ls.names]
+    @test_throws ErrorException EI.layout_positions(n -> error(n), Ls, Lf)
+end

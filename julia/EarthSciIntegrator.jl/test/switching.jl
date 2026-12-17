@@ -306,9 +306,13 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
             js = SW.layout_dofs(pp, ["M.x"])
             op = only(values(Dict(pp.prob.operators)))
             expected_threads = applicable(SW.EarthSciAST.rhs_workspace, op.rhs.prog, 2) ? min(2, Threads.nthreads()) : 1
-            @test op.sw.rhs.d.threads == op.rhs.threads == expected_threads
-            @test op.sw.jac.d.threads == op.sw.time.d.threads == 1
-            @test op.sw.g.threads == 1
+            # The switching documents are built when first asked for.
+            @test SW.built_switching(op) === nothing
+            sw = SW.op_switching(op)
+            @test SW.built_switching(op) === sw
+            @test sw.rhs.d.threads == op.rhs.threads == expected_threads
+            @test sw.jac.d.threads == sw.time.d.threads == 1
+            @test sw.g.threads == 1
             k, c = 1.0e-4, (0.0, 0.0, 1.0e-4, 0.0)
             # x = 0, below every threshold: g < 0.
             u = zeros(N)
