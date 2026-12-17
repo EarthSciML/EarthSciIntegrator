@@ -1021,6 +1021,140 @@ end
         end
     end
 
+    @testset "states of a component mounted with lift_over (esm-spec §4.7)" begin
+        # A column component whose state already has a shape, mounted over
+        # `x`: the mount writes its equation as a `faq` over
+        # `D(index(Col.q, …))` and records no `lifted_shapes` entry, since the
+        # state declares its lifted shape. The planner reads that spelling as
+        # a state equation, as Rust's does, and writes `D(Col.q) = faq(…)`.
+        col = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "col"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict(
+                        "q" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 2.0),
+                        "k" => Dict("type" => "parameter", "default" => -0.5),
+                    ),
+                    "equations" => [
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => ["q"], "wrt" => "t"),
+                            "rhs" => Dict(
+                                "op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "lev")),
+                                "expr" => Dict("op" => "*", "args" => ["k", Dict("op" => "index", "args" => ["q", "i"])])
+                            ),
+                        ),
+                    ],
+                )
+            ),
+        )
+        host = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "host"),
+            "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => 2), "lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict("Col" => Dict("ref" => "col.esm", "lift_over" => ["x"])),
+        )
+        tmp = mktempdir()
+        write(joinpath(tmp, "col.esm"), JSON.json(col))
+        write(joinpath(tmp, "main.esm"), JSON.json(host))
+        write(
+            joinpath(tmp, "run.json"), JSON.json(
+                Dict(
+                    "esm_integrator" => "0.1.0", "model" => "main.esm", "time" => Dict("start" => 0, "duration" => 1),
+                    "schedule" => "auto", "step" => Dict("dt" => 0.25)
+                )
+            )
+        )
+        inp = EarthSciIntegrator.read_inputs(joinpath(tmp, "run.json"))
+        @test !haskey(inp.flat.lifted_shapes, "Col.q")
+        m = EarthSciIntegrator.plan_model(inp)
+        @test m.states == ["Col.q"]
+        @test only(m.state_eqs)[2:3] == ("Col.q", false)
+        @test m.shapes["Col.q"] == ["x", "lev"]
+        plan = EarthSciIntegrator.plan(joinpath(tmp, "run.json"))
+        dir = joinpath(tmp, "plan")
+        EarthSciIntegrator.write_plan(plan, dir)
+        p = JSON.parsefile(joinpath(dir, "plan.json"))
+        ops = [o for (o, e) in p["operators"] if "Col.q" in e["writes"]]
+        @test length(ops) == 1
+        doc = JSON.parsefile(joinpath(dir, "derived", "$(only(ops)).rhs.esm"))
+        eq = only(e for e in doc["models"]["Col"]["equations"] if e["lhs"]["op"] == "D")
+        @test eq["lhs"] == Dict("op" => "D", "args" => ["Col.q"], "wrt" => "t")
+        @test eq["rhs"]["op"] == "faq"
+        run, _ = EarthSciIntegrator.build_plan_run(dir)
+        EarthSciIntegrator.forward!(run)
+        @test run.retcode == "Success"
+        @test isapprox(run.u, fill(2.0 * exp(-0.5), 6); rtol = 1.0e-2)
+    end
+
+    @testset "an indexed derivative with reversed cell targets is refused" begin
+        faq(body) = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i"],
+            "ranges" => Dict("i" => [1, 3]), "expr" => body
+        )
+        reverse_i = Dict("op" => "-", "args" => [4, "i"])
+        indexed_q = Dict("op" => "index", "args" => ["q", reverse_i])
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "column"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict("q" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 0.0)),
+                    "equations" => [
+                        Dict("lhs" => faq(Dict("op" => "D", "args" => [indexed_q], "wrt" => "t")), "rhs" => faq("i")),
+                    ]
+                )
+            )
+        )
+        mktempdir() do dir
+            path = joinpath(dir, "run.json")
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            write(
+                path, JSON.json(
+                    Dict(
+                        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "duration" => 1),
+                        "schedule" => "auto", "step" => Dict("dt" => 0.25)
+                    )
+                )
+            )
+            @test refusal(() -> EarthSciIntegrator.plan(path)) == ("unsupported_indexed_derivative", "/model")
+        end
+    end
+
+    @testset "an indexed derivative with transposed named axes is refused" begin
+        faq(body) = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+            "ranges" => Dict("i" => Dict("from" => "y"), "j" => Dict("from" => "x")), "expr" => body
+        )
+        indexed_q = Dict("op" => "index", "args" => ["q", "i", "j"])
+        lhs = faq(Dict("op" => "D", "args" => [indexed_q], "wrt" => "t"))
+        # q[1,2] gets 12 by subscript, but 21 if the RHS is aligned by axis name.
+        rhs = faq(Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [10, "i"]), "j"]))
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "square"),
+            "index_sets" => Dict(a => Dict("kind" => "interval", "size" => 2) for a in ("x", "y")),
+            "models" => Dict(
+                "Grid" => Dict(
+                    "variables" => Dict("q" => Dict("type" => "unknown", "shape" => ["x", "y"], "default" => 0.0)),
+                    "equations" => [Dict("lhs" => lhs, "rhs" => rhs)]
+                )
+            )
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "run.json")
+            write(
+                path, JSON.json(
+                    Dict(
+                        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "duration" => 1),
+                        "schedule" => "auto"
+                    )
+                )
+            )
+            inp = EarthSciIntegrator.read_inputs(path)
+            @test refusal(() -> EarthSciIntegrator.plan_model(inp)) == ("unsupported_indexed_derivative", "/model")
+        end
+    end
+
     @testset "time (§7.2, D74)" begin
         m = EarthSciIntegrator.plan_model(EarthSciIntegrator.read_inputs(joinpath(PFIX, "toy_robertson", "rodas4.run.json")))
         @test EarthSciIntegrator.time_seconds(m, "1970-01-02T00:00:00Z", "/x") == 86400.0

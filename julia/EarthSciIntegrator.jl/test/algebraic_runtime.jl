@@ -159,6 +159,29 @@ end
         @test rec.active == Dict("Box.z" => ([1], [0], Int[]))
         @test rec.recover == (case == "recover_method" ? ["method"] : String[])
     end
+    @testset "newton.chord refreshes the Jacobian when a bound releases (D220)" begin
+        dir = mktempdir()
+        src = joinpath(PFIX, "box_scaled")
+        model = JSON.parsefile(joinpath(src, "model.esm"))
+        bx = model["models"]["Box"]
+        bx["variables"]["z"]["default"] = 1.0
+        bx["variables"]["zmax"]["default"] = [10.0, 10.0]
+        dz = Dict("op" => "-", "args" => Any[Dict("op" => "index", "args" => Any["z", "i"]), 1.0])
+        bx["equations"][1]["lhs"]["expr"] = Dict("op" => "+", "args" => Any[2.0, Dict("op" => "*", "args" => Any[2.25, dz, dz, dz])])
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        cfg = JSON.parsefile(joinpath(src, "recover_method.run.json"))
+        cfg["schedule"]["method"] = Dict("newton" => Dict("chord" => true), "converged" => Dict("residual" => 1.0e-12))
+        write(joinpath(dir, "chord.run.json"), JSON.json(cfg))
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(dir, "chord.run.json")), out)
+        run, pp = AR.build_plan_run(out)
+        AR.forward!(run; history = true)
+        # The first step moves the held row to zero, reducing the residual
+        # norm from 1 to 0.25; the derivative at the old iterate is zero, so
+        # a kept Jacobian would be singular on the released row.
+        root = 1 - cbrt(8 / 9)
+        @test isapprox(_end(run, pp, "Box.z"), [root, root]; atol = 1.0e-12)
+    end
     @testset "a scale that is not positive fails the invocation" begin
         out = mktempdir()
         AR.write_plan(AR.plan(joinpath(PFIX, "box_scaled", "recover_method.run.json")), out)

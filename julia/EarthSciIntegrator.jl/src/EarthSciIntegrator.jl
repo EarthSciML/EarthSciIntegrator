@@ -146,6 +146,7 @@ include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
 include("group_runtime.jl")
+include("serve.jl")
 
 """
     odefunction(ops::OperatorSum; inplace=true)
@@ -163,7 +164,7 @@ export SPEC_VERSION, UnsupportedError, ConfigError, ReplayMismatchError
 export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_vjp_p!
 export apply!, map_vjp!, map_jvp!
 export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
-export plan_problem, build_plan_run, PlannedOperator
+export plan_problem, build_plan_run, PlannedOperator, serve_plan
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names
 

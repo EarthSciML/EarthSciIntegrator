@@ -117,6 +117,10 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
                 full = plan(input; validate = "full")
                 @test full.ctx.backend.report["band_model"]["Fp"] <= 1.0e-10
             end
+            # D151, D175: a split node's frozen operator is classified frozen,
+            # the operators it advances split_explicit (as Rust's planner does).
+            @test data["operators"]["F"]["stiffness"]["source"] == "frozen"
+            @test data["operators"]["S"]["stiffness"]["source"] == "split_explicit"
             @test data["operators"]["Fu"]["held"] == ["Fp.c", "Fp.pl", "Fp.prev"]
             @test data["operators"]["Fu"]["lagged"] == ["Fp.pl"]
             @test data["operators"]["Fu"]["carried"] == ["Fp.prev"]
