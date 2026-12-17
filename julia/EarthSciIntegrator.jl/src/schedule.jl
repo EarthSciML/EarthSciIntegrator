@@ -942,7 +942,13 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
             throw(UnsupportedError("leaf $id: jacobian '$jacobian' is not implemented in this stage (symbolic is)"))
         st = structure(opsum)
         auto_banded = split && ls === nothing && st isa ColumnStructure
-        linsolve = parse_linsolve(auto_banded ? "banded" : ls, st, id)
+        # A non-pointwise leaf gets block storage only by inference under
+        # interleave. Use sparse LU for wide blocks when at most an eighth of
+        # their slots are needed, counting W's diagonal even where J has none.
+        op = interleave ? only(ops) : nothing
+        auto_sparse = op isa LeafOperator && op.op.class != "pointwise" && st isa BlockDiagonalStructure && st.n >= 96 &&
+            count(p -> p[2] != p[3], op.points) <= N * (st.n ÷ 8 - 1)
+        linsolve = parse_linsolve(auto_banded ? "banded" : auto_sparse ? "sparse_block_lu" : ls, st, id)
         # `jac_indices` excludes the IMEX explicit part, θ = 0 and the frozen
         # sum (operator-interface.md §3, D145).
         jac_ops = ops[jac_indices]

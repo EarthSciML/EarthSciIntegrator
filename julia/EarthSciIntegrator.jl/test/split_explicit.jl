@@ -1,4 +1,5 @@
 using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rerun_macro, write_plan
+using LinearAlgebra: Bidiagonal, I
 
 @testset "split_explicit plans and runs WRF RK3" begin
     dt, substeps, steps, epssm = 0.125, 4, 4, 0.2
@@ -405,31 +406,37 @@ end
     @test ib(loc, [(1, 8, 8)], 9) == EarthSciIntegrator.BlockDiagonalStructure(9, 1)
 end
 
-@testset "an implicit split fast stage of array states factors independent blocks" begin
-    # Fp writes p over x and reads Fu.u, which the fast stage holds; its
-    # Jacobian couples each cell to itself only, so its Theta leaf is
-    # block_diagonal (one block per cell) instead of dense, and each cell
-    # takes the scalar θ-step of the reference below.
-    dt, substeps, steps, epssm, c = 0.125, 4, 4, 0.2, 1.5
+@testset "an implicit split fast stage factors independent $nz-level columns" for (nz, solver) in ((3, :block_lu), (123, :sparse_block_lu))
+    # Fp's horizontal stencil reads Fu.u, held during Fp's step. Only the
+    # vertical couplings of Fp.p enter the implicit solve.
+    dt, substeps, steps, epssm, c, b = 0.125, 4, 4, 0.2, 1.5, 0.5
     θ = (1 + epssm) / 2
-    n = 3
-    p0, u0 = [0.5, 0.7, 0.9], [1.0, 1.1, 1.2]
-    ix(v) = Dict("op" => "index", "args" => [v, "i"])
-    faq(e) = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "x")), "expr" => e)
+    nx = 3
+    p0 = [0.5 + 0.05i + 0.002k for i in 1:nx, k in 1:nz]
+    u0 = [1.0 + 0.1i - 0.003k for i in 1:nx, k in 1:nz]
+    x, z = [1, nx], [1, nz]
+    ix(v, i = "i", k = "k") = Dict("op" => "index", "args" => Any[v, i, k])
+    faq(e, xr = x, zr = z) = Dict("op" => "faq", "args" => [], "output_idx" => ["i", "k"], "ranges" => Dict("i" => xr, "k" => zr), "expr" => e)
+    pieces(regions, values) = Dict("op" => "makearray", "args" => [], "regions" => regions, "values" => values)
+    state(a) = Dict("type" => "unknown", "shape" => ["x", "z"], "default" => [a[i, :] for i in 1:nx])
     deriv(x) = Dict("op" => "D", "args" => [x], "wrt" => "t")
     mul(a...) = Dict("op" => "*", "args" => Any[a...])
     plus(a...) = Dict("op" => "+", "args" => Any[a...])
+    horizontal = pieces([[[1, nx - 1], z], [[nx, nx], z]], [
+        faq(ix("Fu.u", plus("i", 1)), [1, nx - 1]), faq(ix("Fu.u"), [nx, nx]),
+    ])
+    vertical = pieces([[x, [1, 1]], [x, [2, nz]]], [
+        faq(mul(-c, ix("p")), x, [1, 1]),
+        faq(plus(mul(-c, ix("p")), mul(b, ix("p", "i", plus("k", -1)))), x, [2, nz]),
+    ])
     models = Dict(
         "Fu" => Dict(
-            "variables" => Dict("u" => Dict("type" => "unknown", "shape" => ["x"], "default" => u0)),
+            "variables" => Dict("u" => state(u0)),
             "equations" => [Dict("lhs" => deriv("u"), "rhs" => faq(mul(-2, ix("Fp.p"))))]
         ),
         "Fp" => Dict(
-            "variables" => Dict(
-                "p" => Dict("type" => "unknown", "shape" => ["x"], "default" => p0),
-                "c" => Dict("type" => "parameter", "default" => c)
-            ),
-            "equations" => [Dict("lhs" => deriv("p"), "rhs" => faq(plus(mul(2, ix("Fu.u")), mul(-1, "c", ix("p")))))]
+            "variables" => Dict("p" => state(p0)),
+            "equations" => [Dict("lhs" => deriv("p"), "rhs" => plus(horizontal, vertical))]
         ),
         "S" => Dict(
             "variables" => Dict("q" => Dict("type" => "unknown", "default" => 2.0)),
@@ -438,11 +445,12 @@ end
     )
     model = Dict(
         "esm" => "1.3.0", "metadata" => Dict("name" => "split-blocks"),
-        "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => n)),
+        "index_sets" => Dict("x" => Dict("kind" => "interval", "size" => nx), "z" => Dict("kind" => "interval", "size" => nz)),
         "models" => models, "solver" => Dict("time_span" => Dict("start" => 0, "end" => steps * dt))
     )
     config = Dict(
-        "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => dt), "axes" => Dict("horizontal" => ["x"]),
+        "esm_integrator" => "0.1.0", "model" => "model.esm", "step" => Dict("dt" => dt),
+        "axes" => Dict("horizontal" => ["x"], "vertical" => "z"),
         "operators" => Dict(k => Dict("select" => Dict("components" => k)) for k in keys(models)),
         "schedule" => Dict(
             "split_explicit" => Dict(
@@ -451,15 +459,21 @@ end
             )
         )
     )
-    function reference(p, u)
+    function reference()
+        A = Bidiagonal(fill(-c, nz), fill(b, nz - 1), :L)
+        p, u = copy(p0), copy(u0)
         for _ in 1:steps
-            pn, un = p, u
+            pn, un = copy(p), copy(u)
             for (h, count) in ((dt / 3, 1), (dt / 2, 2), (dt, substeps))
-                p, u = pn, un
+                p, u = copy(pn), copy(un)
                 τ = h / count
                 for _ in 1:count
-                    u += τ * (-2p)
-                    p = (p + τ * (2u - (1 - θ) * c * p)) / (1 + τ * θ * c)
+                    u .-= 2τ .* p
+                    for i in 1:nx
+                        col = p[i, :]
+                        forcing = u[min(i + 1, nx), :]
+                        p[i, :] = (I - τ * θ * A) \ (col + τ * (forcing + (1 - θ) * (A * col)))
+                    end
                 end
             end
         end
@@ -471,13 +485,15 @@ end
         write_plan(plan(joinpath(dir, "split.run.json")), joinpath(dir, "plan"))
         run, pp = build_plan_run(joinpath(dir, "plan"))
         fp = only(l for l in run.root.fast if l.opnames == ["Fp"])
-        @test EarthSciIntegrator.structure(fp.ops) == EarthSciIntegrator.BlockDiagonalStructure(n, 1)
+        @test only(fp.ops.ops).op.class == "stencil"
+        @test EarthSciIntegrator.structure(fp.ops) == EarthSciIntegrator.BlockDiagonalStructure(nx, nz)
+        @test fp.linsolve.kind === solver
         forward!(run)
         @test run.retcode == "Success"
-        ref = [reference(p0[i], u0[i]) for i in 1:n]
+        pref, uref = reference()
         p = run.u[EarthSciIntegrator.variable_dofs(pp.prob, "Fp.p")]
         u = run.u[EarthSciIntegrator.variable_dofs(pp.prob, "Fu.u")]
-        @test p ≈ first.(ref) rtol = 1.0e-12
-        @test u ≈ last.(ref) rtol = 1.0e-12
+        @test p ≈ vec(pref) rtol = 1.0e-12
+        @test u ≈ vec(uref) rtol = 1.0e-12
     end
 end
