@@ -1759,8 +1759,8 @@ function plan_problem(
     # model's: every scalar parameter any of the documents reads, at its
     # default, in code-point order of their names (§8.2).
     state_doc = if isempty(names)
-        path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
-        build_plan_document(path, "state", tspan; arrays)
+        state_path, _, _ = checked_rel(STATE_DOCUMENT, "the state document")
+        build_plan_document(state_path, "state", tspan; arrays)
     end
     first_rhs = state_doc === nothing ? built[first(names)][1] : state_doc
     # A held operator's documents hold its held observeds as states beside

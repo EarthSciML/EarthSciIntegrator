@@ -52,20 +52,15 @@ fn planned_gradient(id: &str, rtol: f64) {
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
     // The model path is relative to the cases file (spec/toy-problems.md §4.2).
+    let model_path = repo()
+        .join("tests/conformance/m2")
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model_path.to_str().unwrap());
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
-    let cfgdir = base.join("m2");
-    std::fs::create_dir_all(&cfgdir).unwrap();
-    let toys = base.join("toys");
-    if !toys.exists() {
-        std::fs::create_dir_all(&toys).unwrap();
-        for e in std::fs::read_dir(repo().join("tests/conformance/toys")).unwrap() {
-            let e = e.unwrap();
-            if e.file_type().unwrap().is_file() {
-                std::fs::copy(e.path(), toys.join(e.file_name())).unwrap();
-            }
-        }
-    }
-    let rcpath = cfgdir.join(format!("{id}.json"));
+    std::fs::create_dir_all(&base).unwrap();
+    let rcpath = base.join(format!("{id}.json"));
     std::fs::write(&rcpath, serde_json::to_string(&rc).unwrap()).unwrap();
     let dir = base.join(id);
     let _ = std::fs::remove_dir_all(&dir);
