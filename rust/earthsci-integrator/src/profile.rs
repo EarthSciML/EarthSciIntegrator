@@ -448,7 +448,14 @@ pub fn report() -> Value {
             .into_iter()
             .map(|id| (id.clone(), id.clone(), String::new())),
     );
-    let children_seconds = |path: &str| -> f64 {
+    // The time of a node's children, a child that was not invoked (whose
+    // parent runs its children itself) counting its own children's.
+    fn children_seconds(
+        order: &[(String, String, String)],
+        stats: &dyn Fn(&str) -> f64,
+        invoked: &dyn Fn(&str) -> bool,
+        path: &str,
+    ) -> f64 {
         order
             .iter()
             .filter(|(_, p, _)| {
@@ -456,9 +463,17 @@ pub fn report() -> Value {
                     .and_then(|r| r.strip_prefix('/'))
                     .is_some_and(|r| !r.contains('/'))
             })
-            .map(|(id, _, _)| stats(id).seconds)
+            .map(|(id, p, _)| {
+                if invoked(id) {
+                    stats(id)
+                } else {
+                    children_seconds(order, stats, invoked, p)
+                }
+            })
             .sum()
-    };
+    }
+    let seconds_of = |id: &str| stats(id).seconds;
+    let invoked = |id: &str| stats(id).invocations > 0;
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
     let mut solves = Vec::new();
@@ -470,7 +485,11 @@ pub fn report() -> Value {
             "kind": kind,
             "invocations": s.invocations,
             "seconds": secs(s.seconds),
-            "self_seconds": secs(s.seconds - children_seconds(path)),
+            "self_seconds": secs(if s.invocations > 0 {
+                s.seconds - children_seconds(&order, &seconds_of, &invoked, path)
+            } else {
+                0.0
+            }),
         }));
         let c = |k: Counter| s.counters[k as usize];
         let has_solve = [
@@ -643,14 +662,21 @@ pub fn format_table(r: &Value) -> String {
         if rows.is_empty() {
             return;
         }
+        // As wide as the longest path.
+        let w = rows
+            .iter()
+            .map(|x| x["path"].as_str().unwrap_or("").chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(40);
         let _ = writeln!(o, "\n{title}");
-        let _ = write!(o, "  {:<40}", "path");
+        let _ = write!(o, "  {:<w$}", "path");
         for c in cols {
             let _ = write!(o, " {:>width$}", c, width = c.len().max(10));
         }
         let _ = writeln!(o);
         for row in rows {
-            let _ = write!(o, "  {:<40}", row["path"].as_str().unwrap_or(""));
+            let _ = write!(o, "  {:<w$}", row["path"].as_str().unwrap_or(""));
             for c in cols {
                 let _ = write!(o, " {:>width$}", u(&row[*c]), width = c.len().max(10));
             }

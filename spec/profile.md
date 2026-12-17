@@ -53,7 +53,7 @@ A node's **path** is the ids of its ancestors and its own, from the root, joined
 | `kind` | `leaf`, `map`, `solve`, `sequence`, `strang`, `subcycle`, `every` or `split_explicit` |
 | `invocations` | the node's invocations, over all groups and trials |
 | `seconds` | their wall time, the node's children included |
-| `self_seconds` | `seconds` less its children's `seconds` |
+| `self_seconds` | `seconds` less its children's `seconds` (a child that was not invoked counting its own children's); `0` for a node not invoked |
 
 The root is timed as a node also when `step.after` runs its children without invoking it. A grouped subcycle whose child is a sequence runs the sequence's children itself, so the sequence shows no invocations. *Informative:* the leaves of a grouped subcycle run as lanes of lock-step batches (D232) run together, so they have no time of their own: their invocations, steps, Jacobians and factorizations are counted (§3.2), and their time is the subcycle's. When groups run on several threads (D208, D231), the times of the nodes under the subcycle add up over the threads and can exceed the subcycle's.
 

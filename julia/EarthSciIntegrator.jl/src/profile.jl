@@ -263,11 +263,13 @@ function _profile_report(t::_ProfileTable)
     for id in sort!(collect(setdiff(keys(t.nodes), t.known)))
         push!(order, (id, id, ""))
     end
+    # The time of a node's children, a child that was not invoked (whose parent runs its children itself)
+    # counting its own children's.
     function children_seconds(path)
         s = 0.0
         for (id, p, _) in order
             if startswith(p, path * "/") && !occursin('/', p[(length(path) + 2):end])
-                s += stats(id).seconds
+                s += stats(id).invocations > 0 ? stats(id).seconds : children_seconds(p)
             end
         end
         return s
@@ -278,7 +280,7 @@ function _profile_report(t::_ProfileTable)
         push!(
             nodes, OrderedDict{String, Any}(
                 "path" => path, "kind" => kind, "invocations" => s.invocations,
-                "seconds" => s.seconds, "self_seconds" => s.seconds - children_seconds(path),
+                "seconds" => s.seconds, "self_seconds" => s.invocations > 0 ? s.seconds - children_seconds(path) : 0.0,
             )
         )
         c(k) = s.counters[_counter_index(k)]
@@ -396,13 +398,14 @@ function profile_table(io::IO = stderr, r = profile_report())
     function section(title, key, cols)
         rows = r[key]
         isempty(rows) && return
-        print(io, "\n", title, "\n  ", rpad("path", 40))
+        w = max(40, maximum(x -> length(x["path"]), rows))   # as wide as the longest path
+        print(io, "\n", title, "\n  ", rpad("path", w))
         for c in cols
             print(io, " ", lpad(c, max(length(c), 10)))
         end
         println(io)
         for row in rows
-            print(io, "  ", rpad(row["path"], 40))
+            print(io, "  ", rpad(row["path"], w))
             for c in cols
                 print(io, " ", lpad(row[c], max(length(c), 10)))
             end

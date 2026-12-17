@@ -36,7 +36,7 @@ def counts(report):
                     continue
                 if isinstance(value, bool):
                     continue
-                if isinstance(value, int | list):
+                if isinstance(value, (int, list)):
                     fields[field] = value
             out[(section, key)] = fields
     return out
@@ -63,7 +63,7 @@ def differences(a, b):
             if va == vb:
                 continue
             if isinstance(va, list) and isinstance(vb, list) and len(va) == len(vb):
-                diff = [i + 1 for i, (x, y) in enumerate(zip(va, vb, strict=True)) if x != y]
+                diff = [i + 1 for i in range(len(va)) if va[i] != vb[i]]
                 shown = ", ".join(f"group {i}: {va[i - 1]} vs {vb[i - 1]}" for i in diff[:8])
                 more = f" and {len(diff) - 8} more" if len(diff) > 8 else ""
                 lines.append(
