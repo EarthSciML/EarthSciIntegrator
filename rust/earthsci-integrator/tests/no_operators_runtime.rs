@@ -100,6 +100,8 @@ fn a_model_with_no_state_runs_over_the_empty_state() {
     let defaults = serde_json::json!({"S.a": 3.0});
     assert!(lp
         .initial
+        .as_ref()
+        .unwrap()
         .with_defaults(defaults.as_object().unwrap())
         .unwrap()
         .is_empty());

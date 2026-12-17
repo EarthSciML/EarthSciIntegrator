@@ -59,7 +59,12 @@ fn a_state_with_no_default_starts_from_each_runs_value() {
     assert!(lp.problem.u0[iy].is_nan(), "{:?}", lp.problem.u0);
     // A run's defaults give it.
     let defaults = json!({"M.y": 3.0}).as_object().unwrap().clone();
-    let u0 = lp.initial.with_defaults(&defaults).unwrap();
+    let u0 = lp
+        .initial
+        .as_ref()
+        .unwrap()
+        .with_defaults(&defaults)
+        .unwrap();
     assert_eq!((u0[ix], u0[iy]), (1.0, 3.0));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
     let fwd = spec.forward(&u0, &spec.problem.p).unwrap();
@@ -100,6 +105,8 @@ fn a_run_supplies_nested_array_defaults_and_requires_even_held_states() {
     let defaults = json!({"M.S.x": [2.0, 4.0]});
     let mut u0 = lp
         .initial
+        .as_ref()
+        .unwrap()
         .with_defaults(defaults.as_object().unwrap())
         .unwrap();
     assert_eq!([u0[x[0]], u0[x[1]]], [2.0, 4.0]);
