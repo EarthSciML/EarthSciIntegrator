@@ -8,6 +8,43 @@ using Test
 
 @isdefined(REPO) || include("paths.jl")
 
+@testset "time bands use contiguous document slots" begin
+    EI = EarthSciIntegrator
+    fixture = joinpath(PFIX, "field_source")
+    model = JSON.parsefile(joinpath(fixture, "model.esm"))
+    model["index_sets"]["cell"]["size"] = 64
+    model["index_sets"]["level"] = Dict("kind" => "interval", "size" => 64)
+    box = model["models"]["Box"]
+    push!(box["variables"]["u"]["shape"], "level")
+    eq = only(box["equations"])
+    eq["rhs"]["output_idx"] = ["i", "j"]
+    eq["rhs"]["ranges"]["j"] = Dict("from" => "level")
+    eq["rhs"]["expr"] = "t"
+    rc = JSON.parsefile(joinpath(fixture, "auto.run.json"))
+    delete!(rc, "adjoint")
+    rc["schedule"]["alg"] = "Rodas4"
+    rc["schedule"]["linsolve"] = "dense_lu"
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(model))
+        cfg = joinpath(dir, "run.json")
+        write(cfg, JSON.json(rc))
+        out = joinpath(dir, "plan")
+        write_plan(plan(cfg), out)
+        pp = EI.plan_problem(out)
+        op = pp.prob.operators["source"]
+        entry = pp.plan["operators"]["source"]
+        # Isolate time-band setup from Jacobian scattering and native compilation.
+        rebuild() = EI.planned_operator("source", entry, pp.layout, op.rhs, nothing, op.time; nparams = length(pp.prob.p))
+        built = rebuild()
+        @test built.time_points == [
+            (1, op.time.slots["JacobianEval.J_1[$i,$j]"], i + 64 * (j - 1)) for j in 1:64 for i in 1:64
+        ]
+        # Allow space for the scatter points and vector growth. Per-cell name
+        # formatting and parsing would allocate several times this budget.
+        @test (@allocated rebuild()) < 128 * length(built.time_points)
+    end
+end
+
 function _plan_tree(dir)
     out = Dict{String, Vector{UInt8}}()
     for (root, _, files) in walkdir(dir), f in files
