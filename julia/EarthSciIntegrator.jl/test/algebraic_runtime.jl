@@ -360,6 +360,52 @@ end
             @test isapprox(o.z, want; atol = 1.0e-12)
         end
     end
+    @testset "box_relax_last: one evaluation per relax pass (D245)" begin
+        # The frozen residual document gives the residual: a pass evaluates
+        # it once, at cells or over the whole domain, and the last-pass
+        # observeds come from the passes. The iterate, the passes and the
+        # last-pass values are those of the two documents, bit for bit.
+        out = mktempdir()
+        AR.write_plan(AR.plan(joinpath(PFIX, "box_relax_last", "last.run.json")), out)
+        @test JSON.parsefile(joinpath(out, "plan.json"))["operators"]["salt"]["frozen_gives_residual"] === true
+        run, pp = AR.build_plan_run(out)
+        node = run.root
+        @test node isa AR.SolveNode
+        F = node.info.frozen
+        @test F.gives_residual
+        # The same documents, read as two: G from the residual document.
+        F2 = AR.FrozenDocs(F.names, F.resid, F.jac, F.nf, F.tolf, F.fdofs, F.points, false)
+        i = node.info
+        info2 = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+        sets = AR._relax_sets(node.method, only(node.ops))
+        cells2 = AR.relax_cells(only(node.ops), info2, sets)
+        if node.cells !== nothing
+            @test node.cells.rcp === nothing
+            @test cells2.rcp !== nothing
+        end
+        u = Float64.(run.u0)
+        init = u[node.info.dofs]
+        solve(info, cells) = AR.run_solve(node.ops, info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells)
+        bits(o) = (reinterpret(UInt64, o.z), o.ok, o.iterations, [reinterpret(UInt64, v) for v in o.last_pass])
+        one = solve(node.info, node.cells)
+        @test one.ok && one.iterations == 9
+        @test isapprox(only(one.last_pass), [10.0 - 6.0232220185800935, 0.995, 10.0 - 9.933]; atol = 1.0e-12)
+        for o in (solve(node.info, nothing), solve(info2, cells2), solve(info2, nothing))
+            @test bits(o) == bits(one)
+        end
+        # The memo of an invocation's last evaluation: G at the same
+        # unknowns and parameters is the stored one, a different z evaluates.
+        E = AR.SolveEvals()
+        g1 = AR.eval_residual!(E, node.ops, i.dofs, u, init, run.p, 0.0)
+        @test E.g == g1 && E.vals === nothing
+        v, g2 = AR.eval_both!(E, node.ops, F, i.dofs, u, init, run.p, 0.0)
+        @test reinterpret(UInt64, g2) == reinterpret(UInt64, g1) && E.vals == v
+        z2 = init .+ 0.5
+        g3 = AR.eval_residual!(E, node.ops, i.dofs, u, z2, run.p, 0.0)
+        @test E.z == z2 && E.vals === nothing && g3 != g1
+        # -0.0 is not 0.0 to the memo.
+        @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])
+    end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
         ode, opp = _run_case("toy_robertson", "rodas4")
         run, pp = _run_case("toy_robertson_dae", case)

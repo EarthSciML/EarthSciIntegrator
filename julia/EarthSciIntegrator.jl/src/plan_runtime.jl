@@ -2068,7 +2068,9 @@ function frozen_docs(name, entry, L::DofLayout, pnames, doc, zdofs)
     length(names) == length(fdofs) || throw(
         ConfigError("operator '$name': the plan entry lists $(length(names)) frozen observeds, its frozen residual document $(length(fdofs))")
     )
-    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points)
+    # D245: the frozen residual document also gives the residual.
+    gives = get(entry, "frozen_gives_residual", false) === true
+    return FrozenDocs(names, r, j, length(Lf.names), tolf, fdofs, points, gives)
 end
 
 """

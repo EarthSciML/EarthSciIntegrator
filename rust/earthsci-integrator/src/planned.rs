@@ -4247,6 +4247,10 @@ struct PlannedFrozen {
     /// The frozen Jacobian's band points among the unknowns: (output slot,
     /// row position, column position).
     points: Vec<(usize, usize, usize)>,
+    /// When the document also gives the residual (the plan entry's
+    /// `frozen_gives_residual`, spec/plan.md §6.5, D245): each model DOF's
+    /// slot in its output.
+    gslots: Option<Vec<usize>>,
     /// The frozen residual document's canonical layout.
     layout: Dofs,
     /// A frozen-layout state buffer, reused for whole-domain evaluations.
@@ -4337,6 +4341,23 @@ impl PlannedFrozen {
             fslots.push(r.clone().map(|j| off + j - r.start).collect());
             fdofs.push(r.collect());
         }
+        // D245: the residual's slots, by model DOF.
+        let gslots = if entry["frozen_gives_residual"].as_bool() == Some(true) {
+            let mut g = vec![0usize; dofs.n];
+            for (st, (start, _)) in &dofs.states {
+                let r = lf.dofs_of(st).expect("checked above");
+                let (off, _) = resid
+                    .prog
+                    .block_range(st)
+                    .ok_or_else(|| refuse(name, rpath, format!("no block {st}")))?;
+                for (k, j) in r.clone().enumerate() {
+                    g[start + k] = off + j - r.start;
+                }
+            }
+            Some(g)
+        } else {
+            None
+        };
         if lf.n != dofs.n + fdofs.iter().map(Vec::len).sum::<usize>() {
             return Err(refuse(
                 name,
@@ -4417,6 +4438,7 @@ impl PlannedFrozen {
             fdofs,
             fslots,
             points,
+            gslots,
             layout: lf,
             scratch: Mutex::new(Vec::new()),
         })
@@ -4643,9 +4665,18 @@ impl DocCells {
         let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-        let r = d
-            .prog
-            .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g);
+        let run = || {
+            d.prog
+                .eval_cells_with(&mut s, |j| u[j], pv, t, &fs, cells, g)
+        };
+        // Counted under the document's label (`<op>/rhs@relax-cells`,
+        // `<op>/resid@relax-cells`), so the profile shows a relaxation's
+        // passes (D245).
+        let r = if eval_profile::enabled() {
+            eval_profile::time(&d.label, run)
+        } else {
+            run()
+        };
         self.pool.lock().expect("cell pool").push(s);
         r
     }
@@ -4655,13 +4686,16 @@ impl DocCells {
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
 struct PlannedRelaxCells {
-    resid: DocCells,
+    /// The residual operator's document, `None` when the frozen residual
+    /// document gives the residual (D245).
+    resid: Option<DocCells>,
     frozen: DocCells,
     /// The number of cell sets and each cell's 1-based indices on them.
     d: usize,
     cells: Vec<i32>,
     /// The cell of each unknown, by position, and its residual's offset in
-    /// the residual document's output.
+    /// the residual document's output, or in the frozen residual
+    /// document's when that gives the residual (D245).
     cell_of: Vec<usize>,
     r_off: Vec<usize>,
     /// Per frozen observed, per element: its offset in the frozen residual
@@ -4738,12 +4772,23 @@ impl PlannedRelaxCells {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
             return Ok(None);
         }
-        let (Some(rdoc), Some(fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
+        let (Some(mut rdoc), Some(mut fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
             return Ok(None);
         };
+        rdoc.label = format!("{}@relax-cells", op.rhs.label);
+        fdoc.label = format!("{}@relax-cells", fz.resid.label);
         let build = |d: &Document| d.prog.cell_program(sets, RELAX_CELL_CAPACITY);
-        let (Some(rcp), Some(fcp)) = (build(&rdoc), build(&fdoc)) else {
+        let Some(fcp) = build(&fdoc) else {
             return Ok(None);
+        };
+        // D245: a frozen residual document that gives the residual serves
+        // both; the residual operator's document is not evaluated.
+        let rcp = match &fz.gslots {
+            Some(_) => None,
+            None => match build(&rdoc) {
+                Some(cp) => Some(cp),
+                None => return Ok(None),
+            },
         };
         // The cells, in order of first appearance over the unknowns.
         let mut index: HashMap<Vec<i32>, usize> = HashMap::new();
@@ -4768,6 +4813,10 @@ impl PlannedRelaxCells {
                 n
             });
             cell_of.push(c);
+            if let Some(g) = &fz.gslots {
+                r_off.push(g[dof]);
+                continue;
+            }
             // The first written field ending after this DOF may contain it.
             let field = op
                 .rhs_writes
@@ -4802,11 +4851,11 @@ impl PlannedRelaxCells {
             );
         }
         Ok(Some(PlannedRelaxCells {
-            resid: DocCells {
+            resid: rcp.map(|cp| DocCells {
                 doc: rdoc,
-                cp: rcp,
+                cp,
                 pool: Mutex::new(Vec::new()),
-            },
+            }),
             frozen: DocCells {
                 doc: fdoc,
                 cp: fcp,
@@ -4846,14 +4895,21 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
         let (flat, on) = self.listed(cells);
-        let done = self.resid.eval(x, p, t, &flat, |du| {
+        let write = |du: &[f64], g: &mut [f64]| {
             for (i, &c) in self.cell_of.iter().enumerate() {
                 if on[c] {
                     // As the residual operator accumulates its rows.
                     g[i] = 0.0 + du[self.r_off[i]];
                 }
             }
-        });
+        };
+        let done = match &self.resid {
+            Some(resid) => resid.eval(x, p, t, &flat, |du| write(du, g)),
+            None => {
+                let uf = self.frozen_state(x);
+                self.frozen.eval(&uf, p, t, &flat, |du| write(du, g))
+            }
+        };
         if done.is_err() {
             for (i, &c) in self.cell_of.iter().enumerate() {
                 if on[c] {
@@ -4872,19 +4928,64 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
         let (flat, on) = self.listed(cells);
+        let uf = self.frozen_state(x);
+        self.frozen
+            .eval(&uf, p, t, &flat, |du| self.write_frozen(du, &on, vals))
+    }
+
+    fn gives_residual(&self) -> bool {
+        self.resid.is_none()
+    }
+
+    fn both(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        cells: &[usize],
+        g: &mut [f64],
+        vals: &mut [Vec<f64>],
+    ) -> Result<(), String> {
+        if self.resid.is_some() {
+            self.frozen(x, p, t, cells, vals)?;
+            self.residual(x, p, t, cells, g);
+            return Ok(());
+        }
+        // D245: one evaluation of the frozen residual document.
+        let (flat, on) = self.listed(cells);
+        let uf = self.frozen_state(x);
+        self.frozen.eval(&uf, p, t, &flat, |du| {
+            self.write_frozen(du, &on, vals);
+            for (i, &c) in self.cell_of.iter().enumerate() {
+                if on[c] {
+                    // As the residual operator accumulates its rows.
+                    g[i] = 0.0 + du[self.r_off[i]];
+                }
+            }
+        })
+    }
+}
+
+impl PlannedRelaxCells {
+    /// The frozen layout's state at the model state `x`.
+    fn frozen_state(&self, x: &[f64]) -> Vec<f64> {
         let mut uf = vec![0.0; self.nf];
         for (i, &j) in self.tolf.iter().enumerate() {
             uf[j] = x[i];
         }
-        self.frozen.eval(&uf, p, t, &flat, |du| {
-            for (v, at) in vals.iter_mut().zip(&self.f_at) {
-                for (e, &(off, c)) in at.iter().enumerate() {
-                    if c.is_some_and(|c| on[c]) {
-                        v[e] = du[off];
-                    }
+        uf
+    }
+
+    /// The frozen observeds from the frozen residual document's output
+    /// `du`, into `vals` at each element on a cell `on` marks.
+    fn write_frozen(&self, du: &[f64], on: &[bool], vals: &mut [Vec<f64>]) {
+        for (v, at) in vals.iter_mut().zip(&self.f_at) {
+            for (e, &(off, c)) in at.iter().enumerate() {
+                if c.is_some_and(|c| on[c]) {
+                    v[e] = du[off];
                 }
             }
-        })
+        }
     }
 }
 
@@ -4912,6 +5013,36 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
                 .collect()
+        });
+        *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
+        out
+    }
+
+    fn gives_residual(&self) -> bool {
+        self.gslots.is_some()
+    }
+
+    fn values_with_residual(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        t: f64,
+        dofs: &[usize],
+    ) -> Result<crate::algebraic::ValuesWithResidual, String> {
+        let Some(gs) = &self.gslots else {
+            return Ok((self.values(x, p, t)?, None));
+        };
+        let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
+        self.state_into(x, &mut uf);
+        let out = self.resid.eval(&uf, p, t, |du| {
+            let vals = self
+                .fslots
+                .iter()
+                .map(|s| s.iter().map(|&k| du[k]).collect())
+                .collect();
+            // As the residual operator accumulates its rows.
+            let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
+            (vals, Some(g))
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out

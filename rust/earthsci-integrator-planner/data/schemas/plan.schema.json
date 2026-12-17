@@ -316,6 +316,10 @@
           "minItems": 1,
           "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
         },
+        "frozen_gives_residual": {
+          "description": "The frozen residual document also gives the residual G in the slots of the operator's unknowns (spec/plan.md §6.5, D245): written, as true, when a relax node solves the operator. Absent, the document gives the frozen observeds alone.",
+          "const": true
+        },
         "held": {
           "description": "The operator's held observeds in code-point order (spec/plan.md §5.4.1, D165): held at the start of each step of the node that advances it, states with the zero right-hand side in its documents; the held-values document derived/<op>.held.esm's FrozenEval.frozen_k holds the k-th. Present only when non-empty.",
           "type": "array",

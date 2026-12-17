@@ -162,6 +162,10 @@ mutable struct DiffBackend <: PlanBackend
     # operator: (kind, document) pairs, and the frozen Jacobian's bands.
     frozen::Dict{String, Vector{Tuple{String, Any}}}
     frozen_bands::Dict{String, Vector{Dict{String, Any}}}
+    # By operator, the document of its frozen observeds alone, which its
+    # frozen parameter product differentiates (§6.6): the emitted frozen
+    # residual document also gives the residual under a relax node (D245).
+    frozen_observeds::Dict{String, Any}
     # An algebraic operator's parameter products (spec/plan.md §6.6, D127),
     # by operator: (kind, document) pairs, and each product's plan-entry io.
     products::Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}
@@ -174,7 +178,7 @@ end
 DiffBackend(; validate::AbstractString = "structural") = DiffBackend(
     nothing, Dict{String, OperatorArtifacts}(), nothing, nothing, nothing, nothing, Dict{String, Any}(), Dict{String, Any}(),
     Dict{String, Any}(),
-    Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(),
+    Dict{String, Vector{Tuple{String, Any}}}(), Dict{String, Vector{Dict{String, Any}}}(), Dict{String, Any}(),
     Dict{String, Tuple{Vector{Tuple{String, Any}}, Dict{String, Any}}}(), Dict{String, Any}(), check_validate(validate)
 )
 
