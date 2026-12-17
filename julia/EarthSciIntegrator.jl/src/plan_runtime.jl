@@ -1245,9 +1245,13 @@ scalars), `n` the number of the leaf's state variables; otherwise `column`
 when its own operators give it columns ([`column_structure`](@ref)), else
 `dense` (§8.3). When `block_solver` names `block_lu` or `sparse_block_lu`,
 the leaf needs `block_diagonal` or `cell_block` storage
-([`cell_block_structure`](@ref), D179).
+([`cell_block_structure`](@ref), D179). With `interleave` (a Theta leaf of
+one operator and the automatic solver), a leaf that would be `dense`, or
+whose operator is not pointwise and that is not `column`, is `block_diagonal` over the blocks its
+Jacobian's points leave independent, when there are two or more
+([`interleaved_blocks`](@ref)), as Rust's leaf is.
 """
-function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
+function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing, interleave = false)
     all(o -> o isa PlannedOperator, ops) ||
         throw(ConfigError("leaf $id mixes operators a plan supplies with others"))
     leaf = leaf_state(ops, prob.N, id)
@@ -1264,6 +1268,11 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
     else
         column_structure(ops[1:nown], ops[jac_indices], L, loc, length(leaf.dofs))
     end
+    # A column leaf keeps its banded storage (a split leaf factors it banded).
+    if interleave && length(ops) == 1 && !(st isa ColumnStructure) && (st isa DenseStructure || only(ops).class != "pointwise")
+        ib = interleaved_blocks(loc, only(ops).points, length(leaf.dofs))
+        ib === nothing || (st = ib)
+    end
     if block_solver !== nothing && !(st isa BlockDiagonalStructure)
         cb = cell_block_structure(ops[jac_indices], L, loc, vars, length(leaf.dofs))
         cb isa CellBlockStructure || throw(
@@ -1279,6 +1288,31 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
         LeafOperator(o, leaf, loc[o.writes], pts, st, bg, Vector{Float64}[], ReentrantLock())
     end
     return AbstractOperator[bound...], leaf
+end
+
+"""
+    interleaved_blocks(loc, points, n) -> BlockDiagonalStructure or nothing
+
+The finest `block_diagonal` storage of a leaf of `n` DOFs (`loc` the leaf
+index of each model DOF, 0 outside the leaf) that holds every Jacobian point
+`(_, row, col)` of `points` between two of the leaf's DOFs: in species-major
+storage leaf DOF `i` is in block `(i - 1) % ncells`, so `ncells` is the
+greatest common divisor of `n` and of every such point's distance
+`|loc[row] - loc[col]|`. `nothing` when that is 1. A point into a DOF outside
+the leaf (a state the leaf holds, as a split fast stage holds the states
+its operator reads but does not write) does not enter the leaf's matrix.
+The rule is Rust's (`interleaved_blocks`, schedule.rs). For an implicit split
+fast stage whose own-column bands (`split_jacobian`, spec/plan.md §6.2)
+couple only the levels of a column, the blocks are the columns.
+"""
+function interleaved_blocks(loc, points, n)
+    nblocks = n
+    for (_, r, c) in points
+        (loc[r] > 0 && loc[c] > 0) || continue
+        nblocks = gcd(nblocks, abs(loc[r] - loc[c]))
+        nblocks == 1 && return nothing
+    end
+    return nblocks > 1 ? BlockDiagonalStructure(nblocks, n ÷ nblocks) : nothing
 end
 
 """

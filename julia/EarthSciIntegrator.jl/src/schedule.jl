@@ -425,8 +425,8 @@ state (the hand-written toy problems) by [`bind_part_leaf`](@ref) when they
 write part of it. `nothing` for a leaf that writes every DOF, which advances
 the whole state as it is.
 """
-function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing)
-    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver)
+function bind_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:nown, block_solver = nothing, interleave = false)
+    any(binds_to_leaf, ops) && return bind_planned_leaf(ops, prob, id; nown, jac_indices, block_solver, interleave)
     N = prob.N
     length(unique(reduce(vcat, (writes(o, N) for o in ops); init = Int[]))) == N && return nothing
     return bind_part_leaf(ops, prob, id)
@@ -874,7 +874,13 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     ls = get(spec, "linsolve", nothing)
     kind = ls isa AbstractDict && length(ls) == 1 ? only(keys(ls)) : ls
     block_solver = !isempty(jac_indices) && kind in ("block_lu", "sparse_block_lu") ? kind : nothing
-    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver)
+    # A Theta leaf of one operator with the automatic solver factors the
+    # blocks its Jacobian's points leave independent (`interleaved_blocks`),
+    # as Rust's does: an implicit split fast stage of a horizontal stencil
+    # whose own-column bands couple each column only.
+    interleave = tab.family === :theta && !iszero(theta) && lk == "leaf" && (ls === nothing || ls == "auto") &&
+        length(ops) == 1
+    bound = bind_leaf(ops, prob, id; nown = nleaf, jac_indices, block_solver, interleave)
     leafstate = bound === nothing ? nothing : bound[2]
     bound === nothing || (ops = bound[1])
     frozen_ops = ops[(nleaf + 1):end]
