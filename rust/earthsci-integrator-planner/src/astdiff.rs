@@ -676,7 +676,8 @@ impl BandSource for AstDiffBands {
     /// from argument probe documents ([`derived::argument_probe_document`])
     /// over the terms that have such variables, batched as the probes are.
     /// A batch whose argument probe fails is split in halves, down to single
-    /// terms; a single term's that fails is `band_model_failed` for it. Then
+    /// terms. A failing single-term argument probe is retried with the model's
+    /// states, and a failure there is `band_model_failed` for that term. Then
     /// the bands with respect to the parameters behind its observed
     /// arguments ([`derived::behind_variables`], D227), from behind probes:
     /// the same argument probe documents with those parameters as the
@@ -720,8 +721,8 @@ impl BandSource for AstDiffBands {
 
 /// The argument bands of the terms at positions `ks` into `out`: one
 /// argument probe, or when it fails each half in turn, down to single
-/// terms. A failing single-term behind probe gets a conservative reach;
-/// a failing ordinary argument probe is `band_model_failed`.
+/// terms. A failing single-term behind probe gets a conservative reach.
+/// A failing single-term ordinary probe is retried with the model's states.
 fn argument_search(
     info: &ModelInfo,
     terms: &[Term],
@@ -736,7 +737,14 @@ fn argument_search(
     let all: BTreeSet<String> = ks.iter().flat_map(|&k| args[k].iter().cloned()).collect();
     let ts: Vec<&Term> = ks.iter().map(|&k| &terms[k]).collect();
     let doc = derived::argument_probe_document(info, &ts, &all);
-    match document_entries(doc, Mode::Structure) {
+    let mut entries = document_entries(doc, Mode::Structure);
+    if entries.is_err() && ks.len() == 1 && !behind_probe {
+        // EarthSciASTDiff can infer an undeclared observed extent only
+        // while that observed depends on a differentiation target.
+        let doc = derived::argument_probe_document_with_states(info, &ts, &all);
+        entries = document_entries(doc, Mode::Structure);
+    }
+    match entries {
         Ok(entries) => {
             let index: HashMap<String, usize> = ks
                 .iter()

@@ -218,6 +218,52 @@ fn composed_indices_keep_their_locality_and_group_checks() {
 }
 
 #[test]
+fn argument_probe_preserves_inferred_observed_extent() {
+    // Differentiating exp with respect to P requires recognizing B[1] as a
+    // scalar read. B's extent is inferred when q remains a state target.
+    let model = json!({
+        "esm": "2.4.0",
+        "metadata": {"name": "inferred-observed-extent"},
+        "solver": {"time_span": {"start": 0, "end": 1}},
+        "index_sets": {"lev": {"kind": "interval", "size": 3}},
+        "models": {"M": {
+            "operators": {"pick": {"params": ["X"], "body": {"op": "index", "args": ["X", "i"]}}},
+            "variables": {
+                "q": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+                "P": {"type": "parameter", "shape": ["lev"], "default": [0.1, 0.2, 0.3]},
+                "A": {"type": "unknown", "shape": ["lev"]},
+                "B": {"type": "unknown"}
+            },
+            "equations": [
+                {"lhs": "A", "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                    "expr": {"op": "apply_operator", "args": [], "name": "pick", "bindings": {"X": "P"}}}},
+                {"lhs": "B", "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": [1, 3]},
+                    "expr": {"op": "index", "args": ["q", "i"]}}},
+                {"lhs": {"op": "D", "args": ["q"], "wrt": "t"},
+                 "rhs": {"op": "exp", "args": [{"op": "+", "args": ["A", {"op": "index", "args": ["B", 1]}]}]}}
+            ]
+        }}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm", "axes": {"vertical": "lev"},
+        "operators": {"advance": {"select": {"variables": ["M.q"]}}},
+        "schedule": {"leaf": "advance", "alg": "ForwardEuler", "dt": "step"}, "step": {"dt": 0.1}
+    });
+    let planned = plan_in_memory(
+        "inferred-observed-extent.run.json",
+        &serde_json::to_vec(&rc).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(
+        planned.operator_json("advance")["locality"]["class"],
+        "column"
+    );
+}
+
+#[test]
 fn every_case_plans_the_same_in_memory() {
     let cases = cases();
     assert!(cases.len() > 50, "{} cases", cases.len());

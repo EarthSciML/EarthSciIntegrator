@@ -388,7 +388,7 @@ pub fn domain_json(domain: &Domain) -> Result<Option<Value>> {
 /// The right-hand-side document of an operator named `name` whose terms are
 /// `terms` (§6.1). Also the document of a single term (§5.2.2).
 pub fn rhs_document(info: &ModelInfo, name: &str, terms: &[&Term]) -> Value {
-    term_document(info, name, terms, false, &BTreeSet::new())
+    term_document(info, name, terms, false, &BTreeSet::new(), false)
 }
 
 /// The component of the probe document's new states (§5.2.2): the name
@@ -418,7 +418,7 @@ pub fn probe_state(k: usize) -> String {
 /// are carried as in every derived document (§6.1.5).
 pub fn probe_document(info: &ModelInfo, terms: &[Term]) -> Value {
     let terms: Vec<&Term> = terms.iter().collect();
-    term_document(info, "probe", &terms, true, &BTreeSet::new())
+    term_document(info, "probe", &terms, true, &BTreeSet::new(), false)
 }
 
 /// §5.2.2's argument probe: the probe document of `terms`
@@ -433,7 +433,16 @@ pub fn argument_probe_document(
     terms: &[&Term],
     args: &BTreeSet<String>,
 ) -> Value {
-    term_document(info, "probe", terms, true, args)
+    term_document(info, "probe", terms, true, args, true)
+}
+
+/// The argument probe with the model's states kept as differentiation targets.
+pub(crate) fn argument_probe_document_with_states(
+    info: &ModelInfo,
+    terms: &[&Term],
+    args: &BTreeSet<String>,
+) -> Value {
+    term_document(info, "probe", terms, true, args, false)
 }
 
 /// Every name in a binding of an operator reference that term `t`'s
@@ -640,6 +649,7 @@ fn term_document(
     terms: &[&Term],
     probe: bool,
     args: &BTreeSet<String>,
+    demote_states: bool,
 ) -> Value {
     let mut by_eq: BTreeMap<usize, Vec<&Term>> = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -686,7 +696,7 @@ fn term_document(
             let rhs = json!({"op": "makearray", "args": [], "regions": [region], "values": [0.0]});
             c.equations.push(json!({"lhs": d_of(v), "rhs": rhs}));
         }
-        if !args.is_empty() {
+        if demote_states && !args.is_empty() {
             demote_other_states(info, &mut tree, args);
         }
     }
