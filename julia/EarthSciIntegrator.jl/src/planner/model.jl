@@ -204,13 +204,6 @@ function differentiated_variable(lhs)
     return x.args[1].name
 end
 
-"""The variable a non-lifted `D(x, t)` equation differentiates, or `nothing`."""
-function derivative_variable(eq::Equation)
-    lhs = eq.lhs
-    (lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && lhs.args[1] isa VarExpr) || return nothing
-    return lhs.args[1].name
-end
-
 """Every reaction-system path of the document: top-level systems and their subsystems, and reaction systems mounted as model subsystems."""
 function reaction_system_paths(file::EarthSciAST.EsmFile)
     out = Set{String}()
@@ -290,7 +283,13 @@ function plan_model(inp::PlanInputs)
             push!(state_eqs, (i, lv, true))
             continue
         end
-        dv = derivative_variable(eq)
+        # Any spelling of the derivative, as Rust's planner reads it: `D(x)`,
+        # and the `faq` over `D(index(x, …))` that a `lift_over` mount writes
+        # for a component whose states already have a shape (esm-spec §4.7).
+        # Such a state declares its lifted shape and has no `lifted_shapes`
+        # entry, so its equation is not a pointwise lift: its right-hand side
+        # is the whole-array `faq`, and §6.1.2 writes it as `D(x) = R`.
+        dv = differentiated_variable(eq.lhs)
         if dv !== nothing && haskey(flat.state_variables, dv)
             push!(state_eqs, (i, dv, false))
         elseif eq.lhs isa VarExpr && haskey(flat.observed_variables, eq.lhs.name)
