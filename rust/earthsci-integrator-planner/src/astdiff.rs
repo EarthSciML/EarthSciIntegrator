@@ -684,6 +684,7 @@ impl BandSource for AstDiffBands {
     /// states, so the observed arguments keep their definitions. Behind
     /// probes use the same batches, search and retry. If the retry fails,
     /// each behind parameter is treated as read over its entire shape.
+    /// A successful retry also treats reads in joined filters conservatively.
     fn argument_bands(
         &self,
         info: &ModelInfo,
@@ -742,6 +743,22 @@ fn argument_search(
         // while that observed depends on a differentiation target.
         let doc = derived::argument_probe_document_with_states(info, &ts, &all);
         entries = document_entries(doc, Mode::Structure);
+        if behind_probe && entries.is_ok() {
+            // Joined faq bands count read sites in the body, so even a
+            // successful retry can miss reads in the filter.
+            let (k, t) = (ks[0], ts[0]);
+            let live = derived::live_observeds(info, &t.names);
+            let mut reads = BTreeSet::new();
+            for expr in std::iter::once(&t.expr)
+                .chain(live.iter().filter_map(|n| info.observed_defs.get(n)))
+            {
+                joined_filter_reads(info, expr, &mut reads);
+            }
+            out[k].extend(
+                all.intersection(&reads)
+                    .map(|col| full_argument_band(info, &t.variable, col)),
+            );
+        }
     }
     match entries {
         Ok(entries) => {
@@ -784,8 +801,17 @@ fn argument_search(
     }
 }
 
-/// The locality fallback for a read-only parameter whose behind probe
-/// failed: every row may read every element of the parameter. Argument
+fn joined_filter_reads(info: &ModelInfo, expr: &Expr, reads: &mut BTreeSet<String>) {
+    if let Expr::Operator(node) = expr {
+        if let (Some(_), Some(filter)) = (&node.join, &node.filter) {
+            reads.extend(info.close_over_observeds(&info.names_in(filter)));
+        }
+        node.for_each_child(&mut |child| joined_filter_reads(info, child, reads));
+    }
+}
+
+/// The locality fallback for a read-only parameter whose reads may be
+/// missing from the behind probe: every row may read every element. Argument
 /// bands ignore dimensions on other axes and do not enter the Jacobian.
 fn full_argument_band(info: &ModelInfo, row: &str, col: &str) -> BandEntry {
     let row_shape = &info.shapes[row];

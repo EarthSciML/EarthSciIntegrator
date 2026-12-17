@@ -6,7 +6,7 @@ use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::error::codes::SUBCYCLE_GROUP_COUPLED;
 use earthsci_integrator_planner::numeric;
 use earthsci_integrator_planner::{plan, plan_in_memory, Options, PlanError};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
@@ -267,12 +267,32 @@ fn argument_probe_preserves_inferred_observed_extent() {
 fn behind_probe_preserves_column_selection_with_inferred_observed_extent() {
     // Retaining q as a state lets the probe infer B's extent. The read of
     // P stays at the same longitude through C, preserving column locality.
+    assert_behind_probe_locality(None, "column");
+}
+
+#[test]
+fn behind_probe_retry_counts_cross_column_filter_reads() {
+    // The join pairs levels, leaving every longitude j in the filter's window.
+    assert_behind_probe_locality(
+        Some(json!({
+            "op": "faq", "args": [], "output_idx": ["i", "k"],
+            "ranges": {"i": [1, 2], "k": [1, 3], "s": [1, 3], "j": [1, 2]},
+            "join": [{"on": [["k", "s"]]}],
+            "expr": 1,
+            "filter": {"op": ">", "args": [{"op": "index", "args": ["P", "j", "k"]}, 0]}
+        })),
+        "global",
+    );
+}
+
+fn assert_behind_probe_locality(c_rhs: Option<Value>, locality: &str) {
     let grid = |expr| {
         json!({
             "op": "faq", "args": [], "output_idx": ["i", "k"],
             "ranges": {"i": [1, 2], "k": [1, 3]}, "expr": expr
         })
     };
+    let c_rhs = c_rhs.unwrap_or_else(|| grid(json!({"op": "index", "args": ["P", "i", "k"]})));
     let model = json!({
         "esm": "2.4.0",
         "metadata": {"name": "behind-inferred-observed-extent"},
@@ -289,7 +309,7 @@ fn behind_probe_preserves_column_selection_with_inferred_observed_extent() {
                 "B": {"type": "unknown"}
             },
             "equations": [
-                {"lhs": "C", "rhs": grid(json!({"op": "index", "args": ["P", "i", "k"]}))},
+                {"lhs": "C", "rhs": c_rhs},
                 {"lhs": "A", "rhs": grid(json!({"op": "apply_operator", "args": [], "name": "pick", "bindings": {"X": "C"}}))},
                 {"lhs": "B", "rhs": {"op": "faq", "args": [], "output_idx": ["k"], "ranges": {"k": [1, 3]},
                     "expr": {"op": "index", "args": ["q", "k"]}}},
@@ -302,7 +322,7 @@ fn behind_probe_preserves_column_selection_with_inferred_observed_extent() {
     let rc = json!({
         "esm_integrator": "0.1.0", "model": "model.esm",
         "axes": {"horizontal": ["lon"], "vertical": "lev"},
-        "operators": {"advance": {"select": {"variables": ["M.u"], "locality": "column"}}},
+        "operators": {"advance": {"select": {"variables": ["M.u"], "locality": locality}}},
         "schedule": "auto", "step": {"dt": 0.1}
     });
     let planned = plan_in_memory(
@@ -315,7 +335,7 @@ fn behind_probe_preserves_column_selection_with_inferred_observed_extent() {
     .unwrap();
     assert_eq!(
         planned.operator_json("advance")["locality"]["class"],
-        "column"
+        locality
     );
 }
 
