@@ -22,10 +22,17 @@ using Test
                 "equations" => [
                     Dict("lhs" => Dict("op" => "D", "args" => ["M.x"], "wrt" => "t"), "rhs" => "M.a"),
                     Dict("lhs" => Dict("op" => "ic", "args" => ["M.x"]), "rhs" => "M.a"),
-                    # An array parameter read at a scalar parameter's value.
+                    # Use constant subscripts for live array reads and let
+                    # the served scalar select the entry.
                     Dict(
                         "lhs" => Dict("op" => "D", "args" => ["M.y"], "wrt" => "t"),
-                        "rhs" => Dict("op" => "index", "args" => ["M.tab", "M.k"]),
+                        "rhs" => Dict(
+                            "op" => "ifelse", "args" => [
+                                Dict("op" => "==", "args" => ["M.k", 1]),
+                                Dict("op" => "index", "args" => ["M.tab", 1]),
+                                Dict("op" => "index", "args" => ["M.tab", 2]),
+                            ],
+                        ),
                     ),
                 ],
             ),
