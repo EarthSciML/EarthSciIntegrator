@@ -100,7 +100,23 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
             data = plan_dict(draft)
             @test !haskey(data["derived"], "derived/S.jacobian.esm")
             @test !haskey(data["derived"], "derived/Fu.jacobian.esm")
-            @test haskey(data["derived"], "derived/Fp.jacobian.esm") == (mode == "implicit")
+            # §6.2: only the implicit fast stage differentiates Fp, and its
+            # band in column Fu.u falls outside its writes, so its Jacobian
+            # document is the split one, with the own-column bands only; the
+            # plan's structure keeps every band.
+            @test !haskey(data["derived"], "derived/Fp.jacobian.esm")
+            @test haskey(data["derived"], "derived/Fp.split_jacobian.esm") == (mode == "implicit")
+            fp_bands = data["operators"]["Fp"]["structure"]["bands"]
+            @test any(b -> b["col"] == "Fu.u", fp_bands)
+            if mode == "implicit"
+                @test data["derived"]["derived/Fp.split_jacobian.esm"]["kind"] == "split_jacobian"
+                bytes = EarthSciIntegrator.derived_files(draft.ctx.backend)["derived/Fp.split_jacobian.esm"]
+                fields = keys(JSON.parse(bytes)["models"]["JacobianEval"]["variables"])
+                @test length(fields) == count(b -> b["col"] == "Fp.p", fp_bands)
+                # §8.1: the numerical band check holds Fu.u at its sample.
+                full = plan(input; validate = "full")
+                @test full.ctx.backend.report["band_model"]["Fp"] <= 1.0e-10
+            end
             @test data["operators"]["Fu"]["held"] == ["Fp.c", "Fp.pl", "Fp.prev"]
             @test data["operators"]["Fu"]["lagged"] == ["Fp.pl"]
             @test data["operators"]["Fu"]["carried"] == ["Fp.prev"]

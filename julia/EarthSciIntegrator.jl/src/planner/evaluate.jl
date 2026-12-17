@@ -639,7 +639,8 @@ direction of the colour of entry `i`'s column `c`, which is
 ``∂f_r/∂u_c`` when no other column of that colour enters row `r`. `JI`
 covers every row of `P`. `off` is `nothing`, or the first `(r, k, v)`, `r` in
 `rows`, with a nonzero partial `v` in the direction of a colour `k` (0-based)
-that no pattern column of row `r` has: a dependence the bands omit.
+that no pattern column of row `r` has: a dependence the bands omit. A column
+of colour -1 is not seeded: the partials are those with it held.
 """
 function forwarddiff_colours(
         B::BuiltDocument, u::Vector{Float64}, t, P::BandPattern, colour::Vector{Int}, rows;
@@ -659,7 +660,8 @@ function _forwarddiff_colours(
     x = D[D(u[j], zero_partials) for j in 1:n]
     members = [Int[] for _ in 1:ncolours]
     for c in 1:n
-        push!(members[colour[c] + 1], c)
+        # A column of colour -1 is held at its value, never seeded.
+        colour[c] >= 0 && push!(members[colour[c] + 1], c)
     end
     checked = falses(n)
     for r in rows

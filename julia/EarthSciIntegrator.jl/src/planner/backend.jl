@@ -136,6 +136,10 @@ mutable struct OperatorArtifacts
     # document and its build.
     held::Union{Nothing, DerivedDocument}
     held_built::Union{Nothing, BuiltDocument}
+    # An operator that only implicit split stages differentiate (§6.2,
+    # `split_jacobian`): the indices of its bands whose column it writes,
+    # which alone its Jacobian document carries; `nothing` for all bands.
+    jac_bands::Union{Nothing, Vector{Int}}
 end
 
 """
@@ -550,9 +554,43 @@ function artifacts!(b::DiffBackend, ctx, op::PlanOperator; coefficients::Bool = 
     dicts = Dict{String, Any}[band_json(en) for en in entries]
     a = OperatorArtifacts(
         d, entries, dicts, BandEntry[BandEntry(x) for x in dicts], EarthSciASTDiff.sysview(diff_flat(d.flat)),
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
     )
     return b.ops[op.name] = a
+end
+
+"""
+The bands the operator's Jacobian document carries, as `(entries, bands)`:
+every band, or for a `split_jacobian` operator ([`split_jacobian!`](@ref))
+those whose column it writes, in their original relative order (§6.2).
+"""
+function jacobian_bands(a::OperatorArtifacts)
+    a.jac_bands === nothing && return a.entries, a.bands
+    return a.entries[a.jac_bands], a.bands[a.jac_bands]
+end
+
+"""
+    split_jacobian!(b, ctx, op) -> Bool
+
+Restrict the operator's Jacobian document to the bands whose column the
+operator writes, and return `true`, when some band's column falls outside
+its `writes` (§6.2, `split_jacobian`). The caller decides that only implicit
+split stages differentiate the operator. Such a stage takes derivatives with
+every other state held at its supplied value, so the other columns are never
+read, and differentiating them can cost far more than the document a stage
+reads (a horizontal stencil of states the stage holds). The plan's
+`structure.bands` stays the full structural list. Must be called before the
+Jacobian document is first built.
+"""
+function split_jacobian!(b::DiffBackend, ctx, op::PlanOperator)
+    a = artifacts!(b, ctx, op)
+    writes = Set{String}(op.writes)
+    keep = [k for (k, x) in enumerate(a.bands) if x.col in writes]
+    length(keep) == length(a.bands) && return false
+    (a.jac === nothing && a.jac_built === nothing) ||
+        error("operator $(op.name): its Jacobian document was built before its split_jacobian bands were chosen")
+    a.jac_bands = keep
+    return true
 end
 
 """The operator's Jacobian document (§6.2), built on first use."""
@@ -560,7 +598,8 @@ function jacobian_document!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     # §6.2 item 5: the right-hand-side document's stubs, so the data-fed
     # parameters keep their data rules (EarthSciASTDiff#55).
-    a.jac === nothing && (a.jac = DerivedDocument(jacobian_document(a.rhs.flat, a.entries; data_sources = a.rhs.file.data_sources)))
+    a.jac === nothing &&
+        (a.jac = DerivedDocument(jacobian_document(a.rhs.flat, first(jacobian_bands(a)); data_sources = a.rhs.file.data_sources)))
     return a.jac
 end
 
@@ -737,10 +776,11 @@ function jac_built!(b::DiffBackend, ctx, op::PlanOperator)
     a = artifacts!(b, ctx, op)
     if a.jac_built === nothing
         L = layout!(b, ctx)
+        _, bands = jacobian_bands(a)
         a.jac_built = build_document(
-            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, a.bands), probes = held_probes(ctx, op)
+            jacobian_document!(b, ctx, op).flat, L, ctx.time; fields = band_fields(L, bands), probes = held_probes(ctx, op)
         )
-        a.points = band_points(L, a.bands; operators = a.rhs.flat.template_registry)
+        a.points = band_points(L, bands; operators = a.rhs.flat.template_registry)
     end
     return a.jac_built
 end
@@ -1230,17 +1270,24 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
     rstages = schedule === nothing ? Dict{String, Int}() : rosenbrock_stages(ctx, schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
+    # §6.2: an operator only implicit split stages differentiate, with a
+    # band column outside its writes, has a `split_jacobian` document.
+    split_jac = Set{String}()
     root = schedule === nothing ? nothing : build_snode(schedule, "root", "/schedule", false)
     if root !== nothing
         split_only, implicit = split_jacobian_uses(root, o -> has_own_jacobian_column(ctx.ops[o].writes, ctx.ops[o].structure))
         union!(rhs_only, frozen_only(root), setdiff(split_only, implicit))
+        union!(split_jac, setdiff(intersect(split_only, implicit), rhs_only))
     end
     wrt_params = wrt_parameter_list(ctx, root)
     derived = Dict{String, Any}()
     for o in names
         op = ctx.ops[o]
         docs = Any[(is_algebraic(op) ? "residual" : "rhs", artifacts!(b, ctx, op).rhs)]
-        o in rhs_only || push!(docs, ("jacobian", jacobian_document!(b, ctx, op)))
+        if !(o in rhs_only)
+            kind = o in split_jac && !is_algebraic(op) && split_jacobian!(b, ctx, op) ? "split_jacobian" : "jacobian"
+            push!(docs, (kind, jacobian_document!(b, ctx, op)))
+        end
         if o in timed
             # §6.7: the document, and the time bands in the plan's structure.
             push!(docs, ("time_derivative", time_document!(b, ctx, op)))
@@ -1432,6 +1479,14 @@ function band_model_check!(b::DiffBackend, ctx, op::PlanOperator)
     P = BandPattern(a.points, ndofs(L))
     colour = colour_columns(P)
     rows = state_dofs(L, op.writes)
+    # A split_jacobian document (§6.2) is the Jacobian with every state the
+    # operator does not write held at its sampled value: only its own
+    # columns are seeded.
+    if a.jac_bands !== nothing
+        own = falses(length(colour))
+        own[rows] .= true
+        colour[.!own] .= -1
+    end
     worst = 0.0
     samples = BandValueSample[]
     for (s, (t, u)) in enumerate(samples!(b, ctx))
@@ -1565,7 +1620,7 @@ function derived_files(b::DiffBackend)
     out = Dict{String, String}()
     for (o, a) in b.ops
         out["derived/$o.$(is_algebraic(b.ctx.ops[o]) ? "residual" : "rhs").esm"] = a.rhs.bytes
-        a.jac === nothing || (out["derived/$o.jacobian.esm"] = a.jac.bytes)
+        a.jac === nothing || (out["derived/$o.$(a.jac_bands === nothing ? "jacobian" : "split_jacobian").esm"] = a.jac.bytes)
         a.time === nothing || (out["derived/$o.time_derivative.esm"] = a.time.bytes)
         a.held === nothing || (out["derived/$o.held.esm"] = a.held.bytes)
     end
