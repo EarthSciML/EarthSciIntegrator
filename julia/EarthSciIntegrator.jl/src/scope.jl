@@ -200,7 +200,7 @@ lane-layout output. Lanes past `nb` are padding, which the program fills
 """
 function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
     w = _acquire(d)
-    try
+    return try
         L = d.L
         U = w.u
         fill!(U, 0.0)
