@@ -101,6 +101,10 @@ using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rer
             @test !haskey(data["derived"], "derived/S.jacobian.esm")
             @test !haskey(data["derived"], "derived/Fu.jacobian.esm")
             @test haskey(data["derived"], "derived/Fp.jacobian.esm") == (mode == "implicit")
+            # D151, D175: a split node's frozen operator is classified frozen,
+            # the operators it advances split_explicit (as Rust's planner does).
+            @test data["operators"]["F"]["stiffness"]["source"] == "frozen"
+            @test data["operators"]["S"]["stiffness"]["source"] == "split_explicit"
             @test data["operators"]["Fu"]["held"] == ["Fp.c", "Fp.pl", "Fp.prev"]
             @test data["operators"]["Fu"]["lagged"] == ["Fp.pl"]
             @test data["operators"]["Fu"]["carried"] == ["Fp.prev"]
