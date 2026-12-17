@@ -55,6 +55,8 @@ end
         output = zarr_json(plan_dir, "plan.json")["output"]
         expected = zarr_json(dir, "expected.json")
         store = joinpath(dir, "results.zarr")
+        @test_throws "serve mode does not support plans with Zarr output sinks" EarthSciIntegrator.PlanServer(plan_dir)
+        @test !ispath(store)
         for sink in output["sinks"]
             @test sink["path"] == store
             sink["path"] = "/RUN_CONFIG_DIR/results.zarr"

@@ -204,11 +204,47 @@ function differentiated_variable(lhs)
     return x.args[1].name
 end
 
-"""The variable a non-lifted `D(x, t)` equation differentiates, or `nothing`."""
-function derivative_variable(eq::Equation)
-    lhs = eq.lhs
-    (lhs isa OpExpr && lhs.op == "D" && length(lhs.args) == 1 && lhs.args[1] isa VarExpr) || return nothing
-    return lhs.args[1].name
+"""Whether a range visits the cell indices of a full axis in order."""
+function full_state_range(range, n, sizes)
+    if range isa EarthSciAST.IndexSetRef
+        return isempty(range.of) && get(sizes, range.from, nothing) == n
+    end
+    range isa AbstractVector && length(range) in (2, 3) || return false
+    all(x -> x isa Integer || x isa IntExpr, range) || return false
+    return _int(first(range)) == 1 && _int(last(range)) == n &&
+        (length(range) == 2 || _int(range[2]) == 1)
+end
+
+"""Whether writing `D(x) = rhs` preserves the targets of a state equation."""
+function whole_state_derivative(lhs::OpExpr, rhs, shape, sizes)
+    lhs.op == "D" && return length(lhs.args) == 1 && lhs.args[1] isa VarExpr
+    lhs.op == "faq" && isempty(lhs.args) && lhs.filter === nothing && lhs.join === nothing &&
+        lhs.key === nothing && lhs.distinct !== true || return false
+    d = lhs.expr_body
+    d isa OpExpr && d.op == "D" && length(d.args) == 1 || return false
+    ix = only(d.args)
+    ix isa OpExpr && ix.op == "index" || return false
+    output, ranges = lhs.output_idx, lhs.ranges
+    (shape !== nothing && !isempty(shape) && output !== nothing && ranges !== nothing) || return false
+    length(output) == length(shape) == length(ranges) == length(ix.args) - 1 && allunique(output) || return false
+    rhs_faq = rhs isa OpExpr && rhs.op == "faq"
+    array_faq = rhs_faq && rhs.output_idx !== nothing && !isempty(rhs.output_idx)
+    if array_faq
+        rhs.output_idx == output && rhs.ranges !== nothing && rhs.expr_body !== nothing || return false
+        # EarthSciAST aligns by name when both shapes have distinct named axes.
+        axes = EarthSciAST._producer_index_sets(rhs)
+        axes !== nothing && axes != shape && allunique(axes) && allunique(shape) && return false
+    else
+        isdisjoint(output, EarthSciAST.free_variables(rhs)) || return false
+        rhs_faq && rhs.ranges !== nothing && !isdisjoint(output, keys(rhs.ranges)) && return false
+    end
+    for (axis, name, subscript) in zip(shape, output, @view ix.args[2:end])
+        subscript isa VarExpr && subscript.name == name || return false
+        n = get(sizes, axis, nothing)
+        n !== nothing && full_state_range(get(ranges, name, nothing), n, sizes) || return false
+        array_faq && !full_state_range(get(rhs.ranges, name, nothing), n, sizes) && return false
+    end
+    return true
 end
 
 """Every reaction-system path of the document: top-level systems and their subsystems, and reaction systems mounted as model subsystems."""
@@ -290,8 +326,14 @@ function plan_model(inp::PlanInputs)
             push!(state_eqs, (i, lv, true))
             continue
         end
-        dv = derivative_variable(eq)
+        dv = differentiated_variable(eq.lhs)
         if dv !== nothing && haskey(flat.state_variables, dv)
+            # A shaped `lift_over` mount can wrap `D(index(x, …))` without a
+            # `lifted_shapes` entry. §6.1.2 writes `D(x) = R` for the full array.
+            whole_state_derivative(eq.lhs, eq.rhs, flat.state_variables[dv].shape, sizes) || refuse(
+                "unsupported_indexed_derivative", "/model",
+                "indexed derivative for $dv must cover the whole state in right-hand-side output order"
+            )
             push!(state_eqs, (i, dv, false))
         elseif eq.lhs isa VarExpr && haskey(flat.observed_variables, eq.lhs.name)
             observed_defs[eq.lhs.name] = eq.rhs

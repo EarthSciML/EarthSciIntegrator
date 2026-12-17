@@ -1,0 +1,190 @@
+using EarthSciIntegrator
+using JSON
+using Test
+@isdefined(REPO) || include("paths.jl")
+
+# D218: a plan loaded once and run once per request, each with its own
+# defaults, as the Rust runtime's `run_plan --serve`.
+@testset "Runs of a loaded plan with other defaults" begin
+    ESI = EarthSciIntegrator
+    model(a) = Dict(
+        "esm" => "2.6.0", "metadata" => Dict("name" => "served"),
+        "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2)),
+        "models" => Dict(
+            "M" => Dict(
+                "variables" => Dict(
+                    "x" => Dict("type" => "unknown", "shape" => ["cell"]),
+                    "y" => Dict("type" => "unknown", "default" => 1.0),
+                    "a" => Dict("type" => "parameter", "shape" => ["cell"], "default" => a),
+                    "tab" => Dict("type" => "parameter", "shape" => ["cell"], "default" => [10.0, 20.0]),
+                    "k" => Dict("type" => "parameter", "default" => 2.0),
+                ),
+                "equations" => [
+                    Dict("lhs" => Dict("op" => "D", "args" => ["M.x"], "wrt" => "t"), "rhs" => "M.a"),
+                    Dict("lhs" => Dict("op" => "ic", "args" => ["M.x"]), "rhs" => "M.a"),
+                    # An array parameter read at a scalar parameter's value.
+                    Dict(
+                        "lhs" => Dict("op" => "D", "args" => ["M.y"], "wrt" => "t"),
+                        "rhs" => Dict("op" => "index", "args" => ["M.tab", "M.k"]),
+                    ),
+                ],
+            ),
+        ),
+        "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
+    )
+    config = Dict(
+        "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
+        "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
+        "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "main", "alg" => "ForwardEuler", "dt" => "step"),
+    )
+    planned(dir, a) = begin
+        mkpath(dir)
+        write(joinpath(dir, "model.esm"), JSON.json(model(a)))
+        write(joinpath(dir, "run.json"), JSON.json(config))
+        ESI.write_plan(ESI.plan(joinpath(dir, "run.json")), joinpath(dir, "plan"))
+        joinpath(dir, "plan")
+    end
+    mktempdir() do dir
+        plan = planned(joinpath(dir, "base"), [1.0, 2.0])
+        first, second, third = (joinpath(dir, "$k.json") for k in ("first", "second", "third"))
+        input = IOBuffer(
+            join(
+                [
+                    JSON.json(Dict("values" => Dict("M.a" => [3, 5]), "json" => first)),
+                    # The array parameter holds; the scalar one is the plan's again.
+                    JSON.json(Dict("json" => second)),
+                    JSON.json(Dict("values" => Dict("M.x" => [7, 9], "M.y" => 0.5, "M.k" => 1), "json" => third)),
+                    JSON.json(Dict("values" => Dict("M.nope" => 1))),
+                    JSON.json(Dict("values" => Dict("M.a" => [1, 2, 3]))),
+                    "not json",
+                ], "\n"
+            ) * "\n"
+        )
+        output, diagnostics = IOBuffer(), IOBuffer()
+        serve_plan(plan; input, output, diagnostics)
+        replies = [JSON.parse(l) for l in split(String(take!(output)), '\n'; keepempty = false)]
+        @test length(replies) == 6
+        @test all(r -> r["ok"], replies[1:3])
+        @test !any(r -> r["ok"], replies[4:6])
+        @test occursin("M.nope is no state, scalar parameter or array parameter", replies[4]["error"])
+        @test occursin("M.a: 3 values for an array parameter of another size", replies[5]["error"])
+        @test occursin("load", String(take!(diagnostics)))
+        for path in (first, second)
+            r = JSON.parsefile(path)
+            @test r["t"] == [0.0, 1.0]
+            # x starts at a (its `ic` equation, with the run's a) and grows by a.
+            @test r["states"]["M.x"] == [[3.0, 5.0], [6.0, 10.0]]
+            @test r["states"]["M.y"] == [[1.0], [21.0]]
+        end
+        r = JSON.parsefile(third)
+        @test r["states"]["M.x"] == [[7.0, 9.0], [10.0, 14.0]]
+        @test r["states"]["M.y"] == [[0.5], [10.5]]
+        # The run is the run of the plan with its defaults edited.
+        edited = planned(joinpath(dir, "edited"), [3.0, 5.0])
+        run, _ = build_plan_run(edited)
+        forward!(run)
+        s = ESI.PlanServer(plan)
+        served = ESI.serve_run!(s, Dict{String, Any}("M.a" => [3, 5]))
+        @test served.outputs == run.outputs
+    end
+end
+
+@testset "Array overrides are validated before they are retained" begin
+    ESI = EarthSciIntegrator
+    mktempdir() do dir
+        doc = Dict(
+            "esm" => "2.6.0", "metadata" => Dict("name" => "served_array"),
+            "index_sets" => Dict("cell" => Dict("kind" => "interval", "size" => 2), "level" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "M" => Dict(
+                    "variables" => Dict(
+                        "x" => Dict("type" => "unknown", "default" => 1.0),
+                        "scale" => Dict("type" => "parameter", "default" => 1.0),
+                        "tab" => Dict("type" => "parameter", "shape" => ["cell", "level"], "default" => [[9, 10, 11], [19, 20, 21]]),
+                    ),
+                    "equations" => [
+                        Dict("lhs" => Dict("op" => "ic", "args" => ["x"]), "rhs" => Dict("op" => "sqrt", "args" => ["scale"])),
+                        Dict(
+                            "lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"),
+                            "rhs" => Dict("op" => "*", "args" => ["scale", Dict("op" => "index", "args" => ["tab", 2, 2])]),
+                        ),
+                    ],
+                ),
+            ),
+            "solver" => Dict("time_span" => Dict("start" => 0, "end" => 1)),
+        )
+        config = Dict(
+            "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
+            "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
+            "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "main", "alg" => "ForwardEuler", "dt" => "step"),
+        )
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        rc = joinpath(dir, "run.json")
+        write(rc, JSON.json(config))
+        plan_dir = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc), plan_dir)
+        s = ESI.PlanServer(plan_dir)
+        tab = [[1, 2, 3], [4, 5, 6]]
+        @test ESI.serve_run!(s, Dict("M.tab" => tab)).u == [6.0]
+        for bad in ([[1, 4], [2, 5], [3, 6]], [1, 4, 2, 5, 3, 6], [[1, 2, 3], [4, 5]])
+            @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.tab" => bad))
+        end
+        @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.scale" => [1]))
+        @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
+        # The shape is valid, but evaluating the IC fails with this scale.
+        @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
+        @test s.array_defaults["M.tab"] == tab
+        @test ESI.serve_run!(s, Dict()).u == [6.0]
+    end
+end
+
+@testset "A failed solve publishes no trajectory" begin
+    ESI = EarthSciIntegrator
+    mktempdir() do dir
+        fixture = joinpath(PFIX, "box_state_scale")
+        plan_dir = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(joinpath(fixture, "late_scale.run.json")), plan_dir)
+        json = joinpath(dir, "failed.json")
+        input = IOBuffer(JSON.json(Dict("json" => json)) * "\n")
+        output = IOBuffer()
+        serve_plan(plan_dir; input, output, diagnostics = IOBuffer())
+        reply = JSON.parse(String(take!(output)))
+        @test reply["ok"] == false
+        @test occursin("SolveFailure", reply["error"])
+        @test occursin("not positive", reply["error"])
+        @test !ispath(json)
+    end
+end
+
+@testset "Served ICs use the plan's data providers" begin
+    ESI = EarthSciIntegrator
+    mktempdir() do dir
+        model = joinpath(dir, "model.esm")
+        toys = joinpath(CONF, "toys")
+        cp(joinpath(toys, "data"), joinpath(dir, "data"))
+        doc = JSON.parsefile(joinpath(toys, "data_decay_ic.esm"))
+        decay = doc["models"]["Decay"]
+        decay["variables"]["bias"] = Dict("type" => "parameter", "default" => 1.0)
+        decay["variables"]["v"] = Dict("type" => "unknown")
+        push!(
+            decay["equations"],
+            Dict("lhs" => Dict("op" => "ic", "args" => ["v"]), "rhs" => "bias"),
+            Dict("lhs" => Dict("op" => "D", "args" => ["v"], "wrt" => "t"), "rhs" => "bias"),
+        )
+        write(model, JSON.json(doc))
+        config = Dict(
+            "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
+            "operators" => Dict("decay" => Dict("select" => Dict("components" => "Decay"))),
+            "step" => Dict("dt" => 3600, "hit" => ["forcing_refresh"]),
+            "schedule" => Dict("leaf" => "decay", "alg" => "ForwardEuler", "dt" => "step"),
+        )
+        rc = joinpath(dir, "run.json")
+        write(rc, JSON.json(config))
+        plan_dir = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc; tspan = [79200, 82800]), plan_dir)
+        s = ESI.PlanServer(plan_dir; model)
+        @test s.u0 == [1.0, 1.25, 1.5, 1.0]
+        @test ESI.serve_run!(s, Dict("Decay.bias" => 2.0)).u0 == [1.0, 1.25, 1.5, 2.0]
+        @test ESI.serve_run!(s, Dict()).u0 == s.u0
+    end
+end

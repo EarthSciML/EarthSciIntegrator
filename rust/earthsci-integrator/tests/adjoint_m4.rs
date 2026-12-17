@@ -18,9 +18,8 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn cases(path: &str) -> Vec<Value> {
-    let v: Value =
-        serde_json::from_str(&std::fs::read_to_string(repo().join(path)).unwrap()).unwrap();
+fn cases(path: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     v["cases"].as_array().unwrap().clone()
 }
 
@@ -38,8 +37,9 @@ fn close(a: f64, b: f64, rtol: f64) -> bool {
 /// The M2 case `id` with its M1 case's adjoint: planned, loaded and run
 /// forward; then its gradient checks.
 fn planned_gradient(id: &str, rtol: f64) {
-    let m2 = cases("tests/conformance/m2/cases.json");
-    let m1 = cases("tests/conformance/m1/cases.json");
+    let m2_dir = repo().join("tests/conformance/m2");
+    let m2 = cases(&m2_dir.join("cases.json"));
+    let m1 = cases(&repo().join("tests/conformance/m1/cases.json"));
     let c2 = m2.iter().find(|c| c["id"] == id).unwrap();
     let c1 = m1.iter().find(|c| c["id"] == id[3..]).unwrap();
     let model = c2["layout"][0].as_str().unwrap().split('.').next().unwrap();
@@ -52,8 +52,7 @@ fn planned_gradient(id: &str, rtol: f64) {
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
     // Resolve the model relative to the cases file before writing the scratch config.
-    let model_path = repo()
-        .join("tests/conformance/m2")
+    let model_path = m2_dir
         .join(rc["model"].as_str().unwrap())
         .canonicalize()
         .unwrap();
