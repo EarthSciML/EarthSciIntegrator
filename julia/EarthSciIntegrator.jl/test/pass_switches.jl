@@ -79,13 +79,15 @@ using Test
     @testset "one place builds a Problem" begin
         src = joinpath(@__DIR__, "..", "src")
         call = r"(?<![\w`])(EarthSciAST\.)?esm_problem(_unset_initial)?\("
+        elsewhere = String[]
         for f in readdir(src; join = true)
             endswith(f, ".jl") || continue
             basename(f) == "pass_switches.jl" && continue
             for (i, line) in enumerate(eachline(f))
                 code = replace(line, r"#.*$" => "", r"`[^`]*`" => "")
-                @test !occursin(call, code) || (basename(f), i, line) === nothing
+                occursin(call, code) && push!(elsewhere, "$(basename(f)):$i: $line")
             end
         end
+        @test isempty(elsewhere)
     end
 end
