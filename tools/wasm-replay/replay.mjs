@@ -10,19 +10,35 @@
 // Each line of <requests.jsonl> is a request of `run_plan --serve`; the
 // first [n] lines are run (default: all). Each run's states at every
 // output time go to <out dir>/<the basename of the request's "json">, or
-// <out dir>/out_<line>.json, as `run_plan --serve` writes them. Standard
-// error gets the load time and, per request, "initial state <s> s, run
+// <out dir>/out_<line>.json, as `run_plan --serve` writes them. Output names
+// must be unique among the selected requests, and times.json is reserved.
+// Standard error gets the load time and, per request, "initial state <s> s, run
 // <s> s" in run_plan's words; <out dir>/times.json gets the same numbers.
 // [options JSON] is the module's load options, for example
 // '{"lanes": 8, "min_lockstep_lanes": 8}' (default '{}', run_plan's defaults).
-import { readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, relative, basename, sep } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join, basename, isAbsolute } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const [wasmPath, planDir, requestsPath, outDir, nArg, optionsArg] = process.argv.slice(2);
 if (!outDir) {
   console.error("usage: node replay.mjs <module.wasm> <plan dir> <requests.jsonl> <out dir> [n] [options JSON]");
   process.exit(2);
+}
+const lines = readFileSync(requestsPath, "utf8").split("\n").filter((l) => l.trim() !== "");
+const n = nArg ? Math.min(Number(nArg), lines.length) : lines.length;
+const timingName = "times.json";
+const usedNames = new Set([timingName]);
+const outputNames = [];
+for (let i = 0; i < n; i++) {
+  const req = JSON.parse(lines[i]);
+  const name = req.json ? basename(req.json) : `out_${i}.json`;
+  if (usedNames.has(name)) {
+    console.error(`request ${i}: output name ${JSON.stringify(name)} is already used or reserved`);
+    process.exit(1);
+  }
+  usedNames.add(name);
+  outputNames.push(name);
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -68,32 +84,22 @@ function check(code, what) {
   }
 }
 
-// The plan's files, by their paths relative to the plan directory.
-function files(dir) {
-  const out = [];
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    if (statSync(path).isDirectory()) out.push(...files(path));
-    else out.push(path);
-  }
-  return out;
-}
-
 const times = { load: null, runs: [] };
 const t0 = performance.now();
-for (const path of files(planDir)) {
-  const rel = relative(planDir, path).split(sep).join("/");
-  check(wasm.esi_add_file(...put(encoder.encode(rel)), ...put(readFileSync(path))), rel);
+const manifest = readFileSync(join(planDir, "plan.json"));
+const derived = Object.keys(JSON.parse(manifest).derived ?? {});
+for (const rel of ["plan.json", ...derived]) {
+  if (isAbsolute(rel) || rel.split(/[/\\]/).includes("..")) {
+    throw new Error(`invalid plan file path ${JSON.stringify(rel)}`);
+  }
+  const bytes = rel === "plan.json" ? manifest : readFileSync(join(planDir, rel));
+  check(wasm.esi_add_file(...put(encoder.encode(rel)), ...put(bytes)), rel);
 }
 check(wasm.esi_load(...put(encoder.encode(optionsArg ?? "{}"))), "load");
 times.load = (performance.now() - t0) / 1e3;
 console.error(`load ${times.load.toFixed(2)} s`);
 
-const lines = readFileSync(requestsPath, "utf8").split("\n").filter((l) => l.trim() !== "");
-const n = nArg ? Math.min(Number(nArg), lines.length) : lines.length;
-for (let i = 0; i < n; i++) {
-  const req = JSON.parse(lines[i]);
-  const name = req.json ? basename(req.json) : `out_${i}.json`;
+for (const [i, name] of outputNames.entries()) {
   const ta = performance.now();
   check(wasm.esi_prepare(...put(encoder.encode(lines[i]))), `request ${i}: initial state`);
   const tb = performance.now();
@@ -106,5 +112,5 @@ for (let i = 0; i < n; i++) {
 }
 times.threads_started = u32(wasm.esi_threads_started());
 times.memory_bytes = wasm.memory.buffer.byteLength;
-writeFileSync(join(outDir, "times.json"), JSON.stringify(times, null, 1) + "\n");
+writeFileSync(join(outDir, timingName), JSON.stringify(times, null, 1) + "\n");
 console.error(`module memory ${(times.memory_bytes / 2 ** 20).toFixed(0)} MiB`);

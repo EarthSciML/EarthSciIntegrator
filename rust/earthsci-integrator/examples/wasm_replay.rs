@@ -174,18 +174,19 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
 #[no_mangle]
 pub extern "C" fn esi_run() -> i32 {
     // Taken out for the run, so that the run can log.
-    let (server, prepared) = STATE.with(|s| {
+    let run = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        (s.server.take(), s.prepared.take())
+        let prepared = s.prepared.take()?;
+        Some((s.server.take()?, prepared))
     });
-    let (
-        Some(mut server),
-        Some(Prepared {
+    let Some((
+        mut server,
+        Prepared {
             values,
             mut u,
             mut p,
-        }),
-    ) = (server, prepared)
+        },
+    )) = run
     else {
         return answer(Err("no request is prepared".into()));
     };
@@ -215,4 +216,40 @@ pub extern "C" fn esi_init() {
 #[no_mangle]
 pub extern "C" fn esi_threads_started() -> usize {
     earthsci_integrator::threads_started()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with_array_inputs;
+    use std::path::Path;
+
+    #[test]
+    fn an_unprepared_run_keeps_the_plan_and_array_overrides() {
+        fn prepare(request: &[u8]) -> i32 {
+            let ptr = esi_alloc(request.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(request.as_ptr(), ptr, request.len());
+                esi_prepare(ptr, request.len())
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden");
+        let lp = load_plan_with_array_inputs(&dir, &DataOptions::default()).unwrap();
+        let server = Server::new(lp).unwrap();
+        STATE.with(|s| s.borrow_mut().server = Some(server));
+
+        assert_eq!(prepare(br#"{"values":{"Box.s":[3.0,20.0]}}"#), 0);
+        assert_eq!(esi_run(), 0);
+        let states = STATE.with(|s| s.borrow().answer.clone());
+
+        assert_eq!(esi_run(), 1);
+        STATE.with(|s| assert_eq!(s.borrow().answer, b"no request is prepared"));
+
+        assert_eq!(prepare(b"{}"), 0);
+        assert_eq!(esi_run(), 0);
+        STATE.with(|s| assert_eq!(s.borrow().answer, states));
+    }
 }

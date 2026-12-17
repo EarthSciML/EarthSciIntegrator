@@ -43,11 +43,15 @@ pub use earthsci_integrator_solvers::Scalar;
 /// this crate implements.
 pub const SPEC_VERSION: &str = "0.1.0";
 
-/// The number of threads this crate's runtime has started in this process:
-/// executor threads of a `dt_scope` leaf, a grouped subcycle's group threads
-/// and pooled lanes, and a solve's threads (spec/partitioning.md §4). With
-/// one thread it starts none (D248), so the runtime runs where threads
-/// cannot be started (`wasm32-unknown-unknown`).
+/// The number of threads this crate's runtime has started in this process,
+/// including `dt_scope` executors, grouped subcycles, pooled lanes and
+/// solves (spec/partitioning.md §4).
+///
+/// With one executor and grouped-subcycle pooling off, groups and lock-step
+/// batches run on the calling thread (D248). Native `dt_scope: cell` lane
+/// pools and opt-in grouped-subcycle pools can start one thread per lane
+/// even with one executor.
+/// On `wasm32`, the runtime uses one executor and disables both pools.
 pub fn threads_started() -> usize {
     THREADS_STARTED.load(std::sync::atomic::Ordering::Relaxed)
 }

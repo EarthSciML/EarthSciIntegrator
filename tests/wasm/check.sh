@@ -55,7 +55,32 @@ check() {
     echo "$case: the native runs with the C library's math functions, against them:"
     "${NODE:-node}" "$root/tests/wasm/difference.mjs" "$work/$case/native" "$work/$case/wasm"
 }
-"$target/$out/examples/plan_one" "$root/tests/wasm/lockstep_boxes/run.json" "$work/lockstep_boxes/plan"
-check lockstep_boxes "$work/lockstep_boxes/plan" "$root/tests/wasm/lockstep_boxes/requests.jsonl"
+lockstep_plan=$work/lockstep_boxes/plan
+"$target/$out/examples/plan_one" "$root/tests/wasm/lockstep_boxes/run.json" "$lockstep_plan"
+# Replay must leave unrelated files alone. A dangling link in saved results
+# catches an attempt to read those files without needing a large fixture.
+mkdir -p "$lockstep_plan/saved-results"
+ln -sfn missing.json "$lockstep_plan/saved-results/state.json"
+check lockstep_boxes "$lockstep_plan" "$root/tests/wasm/lockstep_boxes/requests.jsonl"
 check toy_subcycle_groups "$root/tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden" \
     "$root/tests/wasm/toy_subcycle_groups/requests.jsonl"
+
+check_collision() {
+    local name=$1
+    shift
+    printf '%s\n' "$@" > "$work/collision.jsonl"
+    if "${NODE:-node}" "$root/tools/wasm-replay/replay.mjs" \
+        "$target/wasm32-unknown-unknown/$out/examples/wasm_replay.wasm" \
+        "$lockstep_plan" "$work/collision.jsonl" "$work/collision" > "$work/collision.log" 2>&1; then
+        echo "replay accepted colliding output name $name" >&2
+        exit 1
+    fi
+    if ! grep -F "output name \"$name\" is already used or reserved" "$work/collision.log"; then
+        cat "$work/collision.log" >&2
+        exit 1
+    fi
+    test ! -e "$work/collision"
+}
+check_collision state.json '{"json":"step-200/state.json"}' '{"json":"step-201/state.json"}'
+check_collision times.json '{"json":"step-200/times.json"}'
+check_collision out_1.json '{"json":"out_1.json"}' '{}'

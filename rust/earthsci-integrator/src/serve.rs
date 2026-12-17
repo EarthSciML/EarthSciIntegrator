@@ -37,8 +37,11 @@ pub struct Server {
 impl Server {
     /// The server of a plan loaded with its array parameters in run-time
     /// slots (`load_plan_with_array_inputs` or
-    /// `load_plan_files_with_array_inputs`).
+    /// `load_plan_files_with_array_inputs`). The plan must have an initializer.
     pub fn new(lp: LoadedPlan<f64>) -> Result<Self, Error> {
+        let initial = lp
+            .initial
+            .ok_or_else(|| Error::Config("the loaded plan has no initializer".into()))?;
         let mut spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None)?;
         spec.record_recoveries = true;
         let (u0, p0) = (spec.u0(), spec.problem.p.clone());
@@ -46,7 +49,7 @@ impl Server {
             spec,
             dofs: lp.state_dofs,
             timeline: lp.timeline,
-            initial: lp.initial,
+            initial,
             u0,
             p0,
             array_defaults: Map::new(),

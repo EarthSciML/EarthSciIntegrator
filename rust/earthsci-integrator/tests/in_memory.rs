@@ -175,4 +175,11 @@ fn a_plan_in_memory_runs_with_other_values() {
     assert_eq!(disk, run(memory(), values));
     // The values took effect.
     assert_ne!(disk, run(memory(), &serde_json::Map::new()));
+
+    let mut lp = memory();
+    assert!(lp.initial.take().is_some());
+    assert!(matches!(
+        Server::new(lp),
+        Err(earthsci_integrator::Error::Config(_))
+    ));
 }

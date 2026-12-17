@@ -2634,8 +2634,9 @@ pub struct LoadedPlan<T: Scalar> {
     /// epoch for a plan without `forcing`. Its refresh times are the
     /// `forcing_refresh` tstops.
     pub timeline: Arc<ForcingTimeline>,
-    /// The plan's initial state for other defaults (D218).
-    pub initial: InitialStates,
+    /// The plan's initial state for other defaults (D218). The plan loaders
+    /// populate it for plans from disk or memory.
+    pub initial: Option<InitialStates>,
 }
 
 /// A loaded plan's initial state with other `default`s of its variables
@@ -4134,7 +4135,7 @@ fn load_plan_from<T: Scalar>(
         tspan,
         state_dofs,
         timeline,
-        initial,
+        initial: Some(initial),
     })
 }
 

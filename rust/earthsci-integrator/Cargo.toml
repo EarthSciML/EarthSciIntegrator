@@ -72,3 +72,4 @@ test = true
 [[example]]
 name = "wasm_replay"
 crate-type = ["cdylib"]
+test = true
