@@ -668,8 +668,8 @@ impl LimitSpec {
         t: f64,
         g: usize,
     ) -> Result<(f64, String), Error> {
-        // Read where the limit's document reads, not converted whole: a
-        // grouped subcycle's limit is evaluated at the group's cells only.
+        // With a cell program, the limit reads only the values it needs at
+        // the active group's cells.
         let read = |j: usize| u[j].to_f64();
         let (mut best, mut src) = (f64::INFINITY, String::new());
         for e in &self.entries {
@@ -5740,6 +5740,7 @@ pub struct RunSpec<T: Scalar> {
     /// the run config's `backend` (run-config §7.5, D202) when the spec is
     /// built.
     pub backend: crate::xla_step::StepBackend,
+    compiler: earthsci_ast::Compiler,
     /// Restart files (spec/run-config.md §7.3, D198): where a forward run
     /// writes them, at which macro-step boundaries, and the file it starts
     /// from. Its times are tstops. A replay neither reads nor writes them.
@@ -6396,6 +6397,7 @@ impl<T: Scalar> RunSpec<T> {
             record_recoveries: false,
             checkpoint_dir: None,
             backend: rc.backend,
+            compiler: rc.compiler,
             restart,
         })
     }
@@ -6578,7 +6580,7 @@ impl<T: Scalar> RunSpec<T> {
     /// (spec/tape.md §6): its interval, macro step, leaves and methods,
     /// under `step.limits` the restart times up to it, which are tstops
     /// and so shape the macro steps before it, its plan (`plan_sha256`) and
-    /// its initial state and parameters (`start`).
+    /// its document compiler, initial state and parameters.
     fn read_restart(&self, path: &std::path::Path, start: Option<&str>) -> Result<Start<T>, Error> {
         let f: RestartFile<T> = crate::restart::read(path)?;
         let bad = |m: String| Error::Config(format!("restart file {}: {m}", path.display()));
@@ -6617,6 +6619,13 @@ impl<T: Scalar> RunSpec<T> {
                 "restart_run_mismatch: written under another plan (plan_sha256 {}, this run's {}): another model, schedule, tolerance, step, output or restart setting",
                 f.plan_sha256.as_deref().unwrap_or("none"),
                 ours.unwrap_or("none")
+            )));
+        }
+        let compiler = f.compiler.as_deref().unwrap_or("native");
+        if compiler != self.compiler.as_str() {
+            return Err(bad(format!(
+                "restart_run_mismatch: written with compiler {compiler}, this run uses {}",
+                self.compiler.as_str()
             )));
         }
         if start.is_some_and(|s| s != f.start_sha256) {
@@ -7044,6 +7053,7 @@ impl<T: Scalar> RunSpec<T> {
                             algs: self.schedule.algs(),
                             times: r.times.clone(),
                             plan_sha256: r.plan_sha256.clone(),
+                            compiler: Some(self.compiler.as_str().into()),
                             start_sha256: start_sha256.clone().unwrap_or_default(),
                             checkpoint: cp.clone(),
                             accepted,

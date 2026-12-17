@@ -1453,14 +1453,15 @@ end
 
 What a run of a plan needs besides its schedule: the problem (a
 [`ToyProblem`](@ref) container holding the planned operators, the canonical
-initial state and the model's parameters), the parsed `plan.json`, and the
-canonical layout.
+initial state and the model's parameters), the parsed `plan.json`, the
+canonical layout, and the shapes of arrays in the parameter vector.
 """
 struct PlanProblem
     prob::ToyProblem
     plan::AbstractDict
     layout::DofLayout
     forcing::Union{Nothing, ForcingRuntime}
+    array_extents::Dict{String, Vector{Int}}
 end
 
 function increment_parameters(node, out = Set{String}())
@@ -1665,27 +1666,27 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
+    array_extents = Dict{String, Vector{Int}}()
     if arrays
         fed = get(plan, "forcing", Dict())
         for x in fields
             haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
         end
-        added = Set{String}()
         docs_with_arrays = Iterators.flatten(((first_rhs,), (d for n in names for d in alldocs(n)), values(observed)))
         for d in docs_with_arrays
             dflt = EarthSciAST.default_forcing_set(d.prog)
             for (i, slot) in enumerate(EarthSciAST.forcing_slots(d.prog))
                 x = slot.name
-                slot.kind === :array_parameter && !(x in added) || continue
+                slot.kind === :array_parameter && !haskey(array_extents, x) || continue
                 is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
                 is_field || (d === first_rhs && x in increments) || (array_parameters && !haskey(fed, x)) || continue
-                push!(added, x)
+                array_extents[x] = collect(Int, slot.shape)
                 append!(pnames, (increment_element(x, j) for j in eachindex(dflt.bufs[i])))
                 append!(p, dflt.bufs[i])
             end
         end
         for x in fields
-            x in added || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+            haskey(array_extents, x) || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
         end
     end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
@@ -1959,7 +1960,7 @@ function plan_problem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims
     )
-    return PlanProblem(prob, plan, L, F)
+    return PlanProblem(prob, plan, L, F, array_extents)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
