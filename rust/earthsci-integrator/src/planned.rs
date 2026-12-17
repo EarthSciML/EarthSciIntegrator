@@ -29,7 +29,8 @@ use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
 use earthsci_ast::{
-    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, SlotKind,
+    rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram,
+    RhsSelection, SlotKind, TermOrigin,
 };
 use earthsci_integrator_planner::numeric::{
     band_field, band_operators, band_scatter, esm_problem_unset_initial, CellProgram, CellScratch,
@@ -4233,6 +4234,8 @@ struct PlannedFrozen {
     /// The frozen observeds, in order (the plan entry's `frozen`).
     names: Vec<String>,
     resid: Document,
+    /// The frozen observeds alone, when `resid` also computes G.
+    observeds: Option<Document>,
     jac: Option<Document>,
     /// The length of the frozen layout.
     nf: usize,
@@ -4270,7 +4273,14 @@ impl PlannedFrozen {
             usize::MAX => 0.0,
             i => x(i),
         };
-        self.resid.eval_by(read, self.nf, &self.scratch, p, t, g)
+        self.observeds.as_ref().unwrap_or(&self.resid).eval_by(
+            read,
+            self.nf,
+            &self.scratch,
+            p,
+            t,
+            g,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4358,6 +4368,27 @@ impl PlannedFrozen {
         } else {
             None
         };
+        let observeds = if gslots.is_some() {
+            // Keep the original state and output layout, including the zero
+            // derivatives of model states, when selecting the frozen terms.
+            let selection = RhsSelection {
+                writes: Some(lf.states.keys().cloned().collect()),
+                terms: Some(vec![TermOrigin::Component {
+                    component: FROZEN_MODEL.into(),
+                }]),
+            };
+            let prog = resid
+                .prog
+                .program()
+                .select(&selection)
+                .map_err(|e| refuse(name, rpath, e))?;
+            let mut doc = Document::new(prog, &lf, params, forcing, timeline.clone())
+                .map_err(|e| refuse(name, rpath, e))?;
+            doc.label = resid.label.clone();
+            Some(doc)
+        } else {
+            None
+        };
         if lf.n != dofs.n + fdofs.iter().map(Vec::len).sum::<usize>() {
             return Err(refuse(
                 name,
@@ -4425,6 +4456,7 @@ impl PlannedFrozen {
         Ok(PlannedFrozen {
             names,
             resid,
+            observeds,
             jac,
             nf: lf.n,
             fromf: {
@@ -4686,16 +4718,15 @@ impl DocCells {
 /// residual operator's right-hand-side document and the frozen residual
 /// document, each a cell program over the node's cell sets.
 struct PlannedRelaxCells {
-    /// The residual operator's document, `None` when the frozen residual
-    /// document gives the residual (D245).
-    resid: Option<DocCells>,
+    resid: DocCells,
     frozen: DocCells,
+    /// The combined document and its residual output offsets (D245).
+    combined: Option<(DocCells, Vec<usize>)>,
     /// The number of cell sets and each cell's 1-based indices on them.
     d: usize,
     cells: Vec<i32>,
     /// The cell of each unknown, by position, and its residual's offset in
-    /// the residual document's output, or in the frozen residual
-    /// document's when that gives the residual (D245).
+    /// the residual document's output.
     cell_of: Vec<usize>,
     r_off: Vec<usize>,
     /// Per frozen observed, per element: its offset in the frozen residual
@@ -4772,23 +4803,30 @@ impl PlannedRelaxCells {
         if sets.is_empty() || op.held.is_some() || op.switching.is_some() {
             return Ok(None);
         }
-        let (Some(mut rdoc), Some(mut fdoc)) = (op.rhs.plain_copy(), fz.resid.plain_copy()) else {
+        let build = |d: &Document| {
+            let mut doc = d.plain_copy()?;
+            doc.label = format!("{}@relax-cells", d.label);
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            Some(DocCells {
+                doc,
+                cp,
+                pool: Mutex::new(Vec::new()),
+            })
+        };
+        let (Some(resid), Some(frozen)) = (
+            build(&op.rhs),
+            build(fz.observeds.as_ref().unwrap_or(&fz.resid)),
+        ) else {
             return Ok(None);
         };
-        rdoc.label = format!("{}@relax-cells", op.rhs.label);
-        fdoc.label = format!("{}@relax-cells", fz.resid.label);
-        let build = |d: &Document| d.prog.cell_program(sets, RELAX_CELL_CAPACITY);
-        let Some(fcp) = build(&fdoc) else {
-            return Ok(None);
-        };
-        // D245: a frozen residual document that gives the residual serves
-        // both; the residual operator's document is not evaluated.
-        let rcp = match &fz.gslots {
-            Some(_) => None,
-            None => match build(&rdoc) {
-                Some(cp) => Some(cp),
-                None => return Ok(None),
-            },
+        let combined = match &fz.gslots {
+            Some(g) => {
+                let Some(doc) = build(&fz.resid) else {
+                    return Ok(None);
+                };
+                Some((doc, dofs.iter().map(|&d| g[d]).collect()))
+            }
+            None => None,
         };
         // The cells, in order of first appearance over the unknowns.
         let mut index: HashMap<Vec<i32>, usize> = HashMap::new();
@@ -4799,7 +4837,7 @@ impl PlannedRelaxCells {
         for (i, (z, &dof)) in names.iter().zip(dofs).enumerate() {
             let k = elems[i];
             if !by_var.contains_key(z.as_str()) {
-                let Some(c) = block_cells(&rdoc.prog, z, sets) else {
+                let Some(c) = block_cells(&resid.doc.prog, z, sets) else {
                     return Ok(None);
                 };
                 by_var.insert(z.as_str(), c);
@@ -4813,10 +4851,6 @@ impl PlannedRelaxCells {
                 n
             });
             cell_of.push(c);
-            if let Some(g) = &fz.gslots {
-                r_off.push(g[dof]);
-                continue;
-            }
             // The first written field ending after this DOF may contain it.
             let field = op
                 .rhs_writes
@@ -4836,7 +4870,7 @@ impl PlannedRelaxCells {
                 earthsci_integrator_planner::derived::FROZEN_COMPONENT,
                 m + 1
             );
-            let Some(coords) = block_cells(&fdoc.prog, &name, sets) else {
+            let Some(coords) = block_cells(&frozen.doc.prog, &name, sets) else {
                 return Ok(None);
             };
             if coords.len() != slots.len() {
@@ -4851,16 +4885,9 @@ impl PlannedRelaxCells {
             );
         }
         Ok(Some(PlannedRelaxCells {
-            resid: rcp.map(|cp| DocCells {
-                doc: rdoc,
-                cp,
-                pool: Mutex::new(Vec::new()),
-            }),
-            frozen: DocCells {
-                doc: fdoc,
-                cp: fcp,
-                pool: Mutex::new(Vec::new()),
-            },
+            resid,
+            frozen,
+            combined,
             d: sets.len(),
             cells,
             cell_of,
@@ -4895,21 +4922,14 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
 
     fn residual(&self, x: &[f64], p: &[f64], t: f64, cells: &[usize], g: &mut [f64]) {
         let (flat, on) = self.listed(cells);
-        let write = |du: &[f64], g: &mut [f64]| {
+        let done = self.resid.eval(x, p, t, &flat, |du| {
             for (i, &c) in self.cell_of.iter().enumerate() {
                 if on[c] {
                     // As the residual operator accumulates its rows.
                     g[i] = 0.0 + du[self.r_off[i]];
                 }
             }
-        };
-        let done = match &self.resid {
-            Some(resid) => resid.eval(x, p, t, &flat, |du| write(du, g)),
-            None => {
-                let uf = self.frozen_state(x);
-                self.frozen.eval(&uf, p, t, &flat, |du| write(du, g))
-            }
-        };
+        });
         if done.is_err() {
             for (i, &c) in self.cell_of.iter().enumerate() {
                 if on[c] {
@@ -4934,7 +4954,7 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
     }
 
     fn gives_residual(&self) -> bool {
-        self.resid.is_none()
+        self.combined.is_some()
     }
 
     fn both(
@@ -4946,23 +4966,26 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
         g: &mut [f64],
         vals: &mut [Vec<f64>],
     ) -> Result<(), String> {
-        if self.resid.is_some() {
-            self.frozen(x, p, t, cells, vals)?;
-            self.residual(x, p, t, cells, g);
-            return Ok(());
-        }
-        // D245: one evaluation of the frozen residual document.
-        let (flat, on) = self.listed(cells);
-        let uf = self.frozen_state(x);
-        self.frozen.eval(&uf, p, t, &flat, |du| {
-            self.write_frozen(du, &on, vals);
-            for (i, &c) in self.cell_of.iter().enumerate() {
-                if on[c] {
-                    // As the residual operator accumulates its rows.
-                    g[i] = 0.0 + du[self.r_off[i]];
+        if let Some((doc, offsets)) = &self.combined {
+            let (flat, on) = self.listed(cells);
+            let uf = self.frozen_state(x);
+            let done = doc.eval(&uf, p, t, &flat, |du| {
+                self.write_frozen(du, &on, vals);
+                for (i, &c) in self.cell_of.iter().enumerate() {
+                    if on[c] {
+                        g[i] = 0.0 + du[offsets[i]];
+                    }
                 }
+            });
+            if done.is_ok() {
+                return Ok(());
             }
-        })
+        }
+        // The standalone residual turns evaluation faults into NaNs so the
+        // solve can recover. A fault in the observeds still propagates.
+        self.frozen(x, p, t, cells, vals)?;
+        self.residual(x, p, t, cells, g);
+        Ok(())
     }
 }
 
@@ -5008,7 +5031,8 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
         let mut uf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
         self.state_into(x, &mut uf);
-        let out = self.resid.eval(&uf, p, t, |du| {
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let out = doc.eval(&uf, p, t, |du| {
             self.fslots
                 .iter()
                 .map(|s| s.iter().map(|&k| du[k]).collect())
@@ -5045,7 +5069,9 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
             (vals, Some(g))
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
-        out
+        // If the observeds succeed alone, the solve can evaluate G through
+        // the standalone residual's usual failure handling when it needs G.
+        out.or_else(|_| self.values(x, p, t).map(|vals| (vals, None)))
     }
 
     fn values_by(

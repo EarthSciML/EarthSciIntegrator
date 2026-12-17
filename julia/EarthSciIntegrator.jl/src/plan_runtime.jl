@@ -211,6 +211,48 @@ function with_plan_document_error(f, path, opname)
     end
 end
 
+"""Keep the frozen outputs and the observed definitions they and the initial conditions read."""
+function frozen_observeds_flat(flat)
+    terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
+    flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
+    # those definitions only when a retained equation actually reads them.
+    equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
+    ics = vcat(flat.initialization_equations, [Equation(VarExpr(n), rhs) for (n, rhs) in flat.field_ics])
+    roots = Set{String}()
+    for eq in EarthSciAST._tpl_augmented_equations(ics, flat.template_registry)
+        union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+    end
+    defs = Dict{String, Vector{ASTExpr}}()
+    # Arrayed definitions can be filed as states in the flattened system.
+    names = [defined_name(eq.lhs) for eq in flat.equations]
+    for (eq, n) in zip(equations, names)
+        if n === nothing
+            union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
+        else
+            push!(get!(Vector{ASTExpr}, defs, n), eq.lhs, eq.rhs)
+        end
+    end
+    live = Set{String}()
+    todo = collect(roots)
+    while !isempty(todo)
+        name = pop!(todo)
+        name in live && continue
+        push!(live, name)
+        for expr in get(defs, name, ())
+            append!(todo, EarthSciAST.free_variables(expr))
+        end
+    end
+    keep = [n === nothing || n in live for n in names]
+    kept_var(k) = !haskey(defs, k) || k in live
+    return EarthSciAST.FlattenedSystem(
+        flat; equations = flat.equations[keep], equation_contributions = flat.equation_contributions[keep],
+        observed_variables = filter(p -> kept_var(first(p)), flat.observed_variables),
+        state_variables = filter(p -> kept_var(first(p)), flat.state_variables),
+        lifted_shapes = filter(p -> kept_var(first(p)), flat.lifted_shapes)
+    )
+end
+
 """
 Load and build the derived document at `path` (§8.1). The document is loaded
 and flattened once, and the problem is built as its program (EarthSciAST's
@@ -1555,12 +1597,9 @@ function plan_problem(
         entry = get(plan["operators"], op, nothing)
         observeds_only = kind == "frozen_residual" && get(entry, "frozen_gives_residual", false) === true && haskey(entry, "forcing")
         function build()
-            d = build_plan_document(path, op, tspan; arrays, threads = workers)
-            observeds_only || return d
-            # Only FrozenEval's equations should run with the frozen document's default forcing.
-            terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
+            observeds_only || return build_plan_document(path, op, tspan; arrays, threads = workers)
             flat = with_plan_document_error(path, op) do
-                EarthSciAST.select(d.prog; terms).flat
+                frozen_observeds_flat(EarthSciAST.flatten(EarthSciAST.load_path(path)))
             end
             return build_plan_document(path, op, tspan; flat, arrays, threads = workers)
         end

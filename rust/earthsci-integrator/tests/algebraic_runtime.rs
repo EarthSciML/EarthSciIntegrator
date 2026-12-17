@@ -1644,3 +1644,96 @@ fn relax_evaluates_one_document_per_pass() {
         assert_eq!((n1, n2), want, "at cells {at_cells}");
     }
 }
+
+#[test]
+fn relax_recovers_from_combined_residual_faults() {
+    let (reference, dofs) = run_case("box_relax_last", "last");
+    for (name, grouped, index, recover) in [
+        ("bounds", false, json!("class"), true),
+        (
+            "cell_pass",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": ">=", "args": [{"op": "index", "args": ["E", "i"]}, 1.0]}, "class", 1
+            ]}),
+            true,
+        ),
+        (
+            "snap",
+            true,
+            json!({"op": "ifelse", "args": [
+                {"op": "and", "args": [{"op": "==", "args": [{"op": "index", "args": ["T", "i"]}, 1.0]},
+                    {"op": "==", "args": [{"op": "index", "args": ["E", "i"]}, 0.0]}]}, "class", 1
+            ]}),
+            false,
+        ),
+    ] {
+        let config = variant_config(
+            "box_relax_last",
+            "last",
+            &format!("relax_fault_{name}"),
+            |m, c| {
+                m["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+                let salt = &mut m["models"]["Salt"];
+                salt["variables"]["class"] = json!({"type": "parameter", "default": 2.0});
+                salt["variables"]["table"] =
+                    json!({"type": "parameter", "shape": ["class"], "default": [0.0, 0.0]});
+                let eq = salt["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|eq| eq["lhs"]["op"] == "faq")
+                    .unwrap();
+                let expr = eq["lhs"]["expr"].take();
+                eq["lhs"]["expr"] = json!({"op": "+", "args": [expr,
+                    {"op": "index", "args": ["table", {"op": "floor", "args": [index]}]}
+                ]});
+                let method = &mut c["schedule"]["method"];
+                if grouped {
+                    method["relax"]["group"] = json!(["cell"]);
+                }
+                if recover {
+                    method["recover"] = json!([{"scale_param": "Salt.class", "by": 0.5, "max": 1}]);
+                }
+            },
+        );
+        let lp = plan_config(&config, &config.with_file_name("plan"));
+        let spec = RunSpec::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        assert_eq!(
+            spec.schedule.solves[0].info.relax_cells.is_some(),
+            grouped,
+            "{name}"
+        );
+        let mut p = spec.problem.p.clone();
+        let class = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == "Salt.class")
+            .unwrap();
+        // The plan validates its documents at their defaults. Supply the
+        // out-of-range class for the solve itself.
+        p[class] = 4.0;
+        let run = spec
+            .forward_with_history(&spec.u0(), &p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let TapeRecord::Solve {
+            recover: actions, ..
+        } = solve_record(&run.tape)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            actions.as_slice(),
+            if recover { &["scale_param"] } else { &[][..] },
+            "{name}"
+        );
+        for field in ["Salt.E", "Salt.W"] {
+            assert_eq!(
+                at_end(&run, &dofs, field),
+                at_end(&reference, &dofs, field),
+                "{name}: {field}"
+            );
+        }
+    }
+}

@@ -477,12 +477,42 @@ end
             path = joinpath(dir, "last.run.json")
             write(path, read(joinpath(fixture, "last.run.json"), String))
             AR.write_plan(AR.plan(path), dir)
-            run, pp = AR.build_plan_run(dir)
-            @test pp.plan["operators"]["salt"]["frozen_gives_residual"] === true
-            AR.forward!(run; history = true)
-            @test run.retcode == "Success"
-            @test _end(run, pp, "Salt.E") == _end(ref, rp, "Salt.E")
-            @test _end(run, pp, "Salt.W") == _end(ref, rp, "Salt.W")
+            @testset "indexed recurrence = $indexed" for indexed in (false, true)
+                if indexed
+                    # Exercise the loader with an indexed recurrence in the combined
+                    # artifact. EarthSciAST 0.20's planner build cannot bind a live
+                    # array read inside a sweep. With the file's first class (1),
+                    # the recurrence adds zero to G. With the default (4), log faults.
+                    rel = "derived/salt.frozen_residual.esm"
+                    combined = JSON.parsefile(joinpath(dir, rel))
+                    salt = combined["models"]["Salt"]
+                    salt["variables"]["accum"] = Dict("type" => "unknown", "shape" => ["cell"])
+                    op(name, args...) = Dict("op" => name, "args" => Any[args...])
+                    region(expr) = Dict("op" => "faq", "args" => [], "output_idx" => ["i"], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => expr)
+                    lag = op("index", "Salt.accum", op("-", "i", 1))
+                    input = op("log", op("-", 2, op("floor", op("index", "Salt.land", 1))))
+                    push!(
+                        salt["equations"], Dict(
+                            "lhs" => region(op("index", "Salt.accum", "i")),
+                            "rhs" => region(op("ifelse", op("<=", "i", 1), input, op("+", lag, input)))
+                        )
+                    )
+                    rate = only(e["rhs"] for e in salt["equations"] if e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"] == ["Salt.E"])
+                    rate["expr"] = op("+", rate["expr"], op("index", "Salt.accum", only(rate["output_idx"])))
+                    bytes = JSON.json(combined)
+                    write(joinpath(dir, rel), bytes)
+                    planpath = joinpath(dir, "plan.json")
+                    plan = JSON.parsefile(planpath)
+                    plan["derived"][rel]["sha256"] = bytes2hex(AR.sha256(bytes))
+                    write(planpath, JSON.json(plan))
+                end
+                run, pp = AR.build_plan_run(dir)
+                @test pp.plan["operators"]["salt"]["frozen_gives_residual"] === true
+                AR.forward!(run; history = true)
+                @test run.retcode == "Success"
+                @test _end(run, pp, "Salt.E") == _end(ref, rp, "Salt.E")
+                @test _end(run, pp, "Salt.W") == _end(ref, rp, "Salt.W")
+            end
         end
     end
     @testset "robertson_dae $case" for (case, rtol) in (("rodas4", 1.0e-8), ("kvaerno4", 1.0e-6), ("trbdf2", 1.0e-4), ("inconsistent", 1.0e-8))
