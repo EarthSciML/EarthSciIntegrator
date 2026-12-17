@@ -63,7 +63,7 @@ static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 /// Whether work is counted now: the profile is on and a forward run is in
 /// progress.
 #[inline]
-fn active() -> bool {
+pub(crate) fn active() -> bool {
     enabled() && RUNS.load(Ordering::Relaxed) > 0
 }
 
@@ -201,6 +201,7 @@ struct Table {
     nodes: HashMap<String, NodeStats>,
     documents: HashMap<String, [DocStats; 4]>,
     runs: u64,
+    xla_step_runs: u64,
     macro_steps: u64,
     run_seconds: f64,
     /// Lock-step rounds not yet given to their grouped subcycle.
@@ -262,29 +263,34 @@ pub(crate) fn invoked(id: &str) {
     t.nodes.get_mut(id).expect("inserted").invocations += 1;
 }
 
-/// Times one forward run.
-pub(crate) fn run() -> Option<Span<'static>> {
+/// Times one forward run. A lowered run contributes only to the run totals.
+pub(crate) fn run(lowered: bool) -> Option<Span<'static>> {
     if !enabled() {
         return None;
     }
-    table().runs += 1;
-    RUNS.fetch_add(1, Ordering::Relaxed);
+    let mut t = table();
+    t.runs += 1;
+    t.xla_step_runs += u64::from(lowered);
+    drop(t);
+    if !lowered {
+        RUNS.fetch_add(1, Ordering::Relaxed);
+    }
     Some(Span {
-        what: SpanOf::Run,
+        what: SpanOf::Run { lowered },
         start: now(),
     })
 }
 
-/// Counts one macro step.
-pub(crate) fn macro_step() {
+/// Counts `n` macro steps.
+pub(crate) fn macro_steps(n: usize) {
     if enabled() {
-        table().macro_steps += 1;
+        table().macro_steps += n as u64;
     }
 }
 
 enum SpanOf<'a> {
     Node(&'a str),
-    Run,
+    Run { lowered: bool },
 }
 
 /// A timed span (see [`node`], [`run`]).
@@ -295,7 +301,7 @@ pub(crate) struct Span<'a> {
 
 impl Drop for Span<'_> {
     fn drop(&mut self) {
-        if let SpanOf::Run = self.what {
+        if let SpanOf::Run { lowered: false } = self.what {
             RUNS.fetch_sub(1, Ordering::Relaxed);
         }
         let Some(dt) = self.start.and_then(|s| now().map(|n| n - s)) else {
@@ -308,7 +314,7 @@ impl Drop for Span<'_> {
                     s.seconds += dt;
                 }
             }
-            SpanOf::Run => t.run_seconds += dt,
+            SpanOf::Run { .. } => t.run_seconds += dt,
         }
     }
 }
@@ -580,6 +586,9 @@ pub fn report() -> Value {
     run.insert("macro_steps".into(), json!(t.macro_steps));
     run.insert("seconds".into(), secs(t.run_seconds));
     run.insert("allocated_bytes".into(), Value::Null);
+    if t.xla_step_runs > 0 {
+        run.insert("xla_step_runs".into(), json!(t.xla_step_runs));
+    }
     json!({
         "format": "earthsci-integrator profile",
         "version": FORMAT_VERSION,
@@ -620,6 +629,12 @@ pub fn format_table(r: &Value) -> String {
             b / 1048576.0
         )),
     );
+    if let Some(n) = run["xla_step_runs"].as_u64() {
+        let _ = writeln!(
+            o,
+            "  {n} xla_step runs included in totals only (detailed counters unavailable)"
+        );
+    }
     let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
     // The time the top nodes account for: the root's, or its children's
     // when the root was not invoked as a node (`step.after`).

@@ -36,6 +36,7 @@ enum Source {
 
 /// One derived document's lane program and its inputs.
 struct LaneDoc {
+    label: String,
     lanes: LaneProgram,
     prog: Arc<Program>,
     /// Each parameter of the program, from the problem's `p` (§8.2).
@@ -109,6 +110,7 @@ impl LaneDoc {
         let u_fill = fill(&layout.u)?;
         let aux_fill = fill(&layout.aux)?;
         Ok(LaneDoc {
+            label: doc.label.clone(),
             u_len: layout.u_len,
             aux_len: layout.aux_len,
             lanes,
@@ -184,8 +186,8 @@ impl LaneDoc {
             .array_inputs
             .forcing_set(&self.prog, timeline.at(t), p)
             .and_then(|fs| {
-                self.lanes
-                    .eval_into(
+                crate::profile::document(&self.label, crate::profile::At::Lanes, nb, || {
+                    self.lanes.eval_into(
                         &s.u,
                         &s.aux,
                         &s.p,
@@ -196,7 +198,8 @@ impl LaneDoc {
                         &mut s.du,
                         &mut s.ws,
                     )
-                    .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+                })
+                .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
             });
         if res.is_ok() {
             g(&s.du, cap);
@@ -868,8 +871,8 @@ impl LaneDoc {
         s.p.extend_from_slice(&chunk[0].p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.lanes
-            .eval_times_into(
+        crate::profile::document(&self.label, crate::profile::At::Lanes, nb, || {
+            self.lanes.eval_times_into(
                 &s.u,
                 &s.aux,
                 &s.p,
@@ -880,7 +883,8 @@ impl LaneDoc {
                 &mut s.du,
                 &mut s.ws,
             )
-            .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+        })
+        .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
     }
 }
 
@@ -1211,8 +1215,6 @@ pub(crate) struct CellLanes {
     axes: Vec<Vec<(usize, i64)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
-    /// The document's name in the run profile (spec/profile.md §3.5).
-    label: String,
 }
 
 impl CellLanes {
@@ -1305,6 +1307,7 @@ impl CellLanes {
         let docs = docs
             .into_iter()
             .map(|(lanes, layout)| LaneDoc {
+                label: doc.label.clone(),
                 u_len: layout.u_len,
                 aux_len: layout.aux_len,
                 lanes,
@@ -1323,7 +1326,6 @@ impl CellLanes {
             scatter,
             axes,
             extents,
-            label: doc.label.clone(),
         }))
     }
 
@@ -1426,12 +1428,7 @@ impl CellLanes {
             let take = rest.min(doc.lanes.capacity());
             GROUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
-            out.extend(crate::profile::document(
-                &self.label,
-                crate::profile::At::Lanes,
-                take,
-                || doc.eval_requests(&reqs[at..at + take]),
-            ));
+            out.extend(doc.eval_requests(&reqs[at..at + take]));
             at += take;
         }
         out

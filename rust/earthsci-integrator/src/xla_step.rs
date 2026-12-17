@@ -2080,6 +2080,7 @@ mod lowered {
         u0: &[T],
         p: &[f64],
     ) -> Result<ForwardRun<T>, Error> {
+        let profiled = crate::profile::run(true);
         let spec64 = (spec as &dyn std::any::Any)
             .downcast_ref::<RunSpec<f64>>()
             .ok_or_else(|| refuse(format!("precision {}", T::NAME)))?;
@@ -2099,7 +2100,7 @@ mod lowered {
                 every: c.every,
             })
             .collect();
-        ForwardRun::from_memory(
+        let run = ForwardRun::from_memory(
             outputs,
             fwd.tape,
             checkpoints,
@@ -2107,7 +2108,11 @@ mod lowered {
             fwd.rejected,
             fwd.rhs_calls,
             fwd.integral,
-        )
+        )?;
+        if profiled.is_some() {
+            crate::profile::macro_steps(spec.bounds.len().saturating_sub(1));
+        }
+        Ok(run)
     }
 
     fn forward_f64(spec: &RunSpec<f64>, u0: &[f64], p: &[f64]) -> Result<ForwardRun<f64>, Error> {

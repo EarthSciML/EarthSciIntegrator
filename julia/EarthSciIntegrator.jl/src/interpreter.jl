@@ -1126,45 +1126,48 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
                 push!(run.every_at, copy(run.every_last))
                 checkpoint!(k, ta, u)
             end
-            lead = 0
             _profile_macro_step()
-            if run.limits !== nothing
-                lead = run.limits.after
-                if lead > 0
-                    # step.after (D138): the leading solve nodes run first,
-                    # at ta, and the limits are evaluated on their result.
-                    ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
-                    # The root's time, as a node of its own (spec/profile.md §3.1).
-                    root_profiled = _PROFILE_ON[] ? _profile_node_start(run.root.id) : nothing
-                    n0 = length(run.tape.records)
-                    history = Vector{eltype(u)}[]
-                    u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
-                end
-                τ = next_stop(run.tstops, ta)
-                # The parameters as maps have left them (D146), as Rust's limits read.
-                h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
-                tb = isstop ? τ : ta + h
-                if keep_history
-                    push!(run.bounds, tb)
-                    push!(run.reasons, reason)
-                end
-                if lead > 0
-                    # The leading nodes' records carry the macro step's Δ.
-                    for i in (n0 + 1):length(run.tape.records)
-                        r = run.tape.records[i]
-                        run.tape.records[i] = stamp_dt(r, tb - ta)
+            lead = run.limits === nothing ? 0 : run.limits.after
+            # Time the whole root invocation when step.after runs its children directly.
+            root_profiled = lead > 0 && _PROFILE_ON[] ? _profile_node_start(run.root.id) : nothing
+            local tb, reason
+            try
+                if run.limits !== nothing
+                    if lead > 0
+                        # step.after (D138): the leading solve nodes run first,
+                        # at ta, and the limits are evaluated on their result.
+                        ctx = ExecCtx(k, NaN, Dict{String, Int}(), mode)
+                        n0 = length(run.tape.records)
+                        history = Vector{eltype(u)}[]
+                        u = advance_sequence!(run, ctx, run.root, 1:lead, history, u, ta, ta)
                     end
+                    τ = next_stop(run.tstops, ta)
+                    # The parameters as maps have left them (D146), as Rust's limits read.
+                    h, reason, isstop = limit_step(run.prob, run.limits, u, _params(run, mode), ta, τ, "tstop")
+                    tb = isstop ? τ : ta + h
+                    if keep_history
+                        push!(run.bounds, tb)
+                        push!(run.reasons, reason)
+                    end
+                    if lead > 0
+                        # The leading nodes' records carry the macro step's Δ.
+                        for i in (n0 + 1):length(run.tape.records)
+                            r = run.tape.records[i]
+                            run.tape.records[i] = stamp_dt(r, tb - ta)
+                        end
+                    end
+                else
+                    tb = run.bounds[k + 2]
+                    reason = run.reasons[k + 1]
                 end
-            else
-                tb = run.bounds[k + 2]
-                reason = run.reasons[k + 1]
-            end
-            if lead == 0
-                ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
-                u = advance_node!(run, ctx, run.root, u, ta, tb)
-            else
-                ctx.Δmacro = tb - ta
-                u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+                if lead == 0
+                    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
+                    u = advance_node!(run, ctx, run.root, u, ta, tb)
+                else
+                    ctx.Δmacro = tb - ta
+                    u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
+                end
+            finally
                 root_profiled === nothing || _profile_node_stop(run.root.id, root_profiled)
             end
             keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))

@@ -379,6 +379,8 @@ function profile_table(io::IO = stderr, r = profile_report())
         rs === nothing ? "" : ", " * _fixed(rs, 3) * " s",
         alloc === nothing ? "" : ", " * _fixed(alloc / 1048576, 1) * " MiB allocated"
     )
+    xla_runs = get(run, "xla_step_runs", nothing)
+    xla_runs === nothing || println(io, "  $xla_runs xla_step runs included in totals only (detailed counters unavailable)")
     nodes = r["nodes"]
     if rs !== nothing && !isempty(nodes) && rs > 0
         root = nodes[1]

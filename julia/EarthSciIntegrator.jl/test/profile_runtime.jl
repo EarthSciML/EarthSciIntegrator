@@ -9,11 +9,14 @@ using JSON
 
 const PR = EarthSciIntegrator
 
-"""Plan the fixture case, run it forward with the profile on, and return the run and the profile's report of that run alone."""
-function _profiled_case(fixture, case)
+function _profile_case(fixture, case; tspan = nothing, threads = 1, model = nothing)
     out = mktempdir()
-    PR.write_plan(PR.plan(joinpath(PFIX, fixture, "$case.run.json")), out)
-    run, _ = PR.build_plan_run(out)
+    PR.write_plan(PR.plan(joinpath(PFIX, fixture, "$case.run.json"); tspan), out)
+    run, _ = PR.build_plan_run(out; threads, model)
+    return run
+end
+
+function _run_profiled!(run)
     profile_reset!()
     profile_enable!()
     try
@@ -21,8 +24,13 @@ function _profiled_case(fixture, case)
     finally
         profile_enable!(false)
     end
-    PR.require_run_success(run)
     return run, profile_report()
+end
+
+function _profiled_case(fixture, case; kwargs...)
+    run, r = _run_profiled!(_profile_case(fixture, case; kwargs...))
+    PR.require_run_success(run)
+    return run, r
 end
 
 _row(r, section, path) = only(x for x in r[section] if x["path"] == path)
@@ -105,4 +113,34 @@ end
     @test (solve["invocations"], solve["attempts"], solve["iterations"], solve["blocks_iterated"]) == (1024, 1024, 11, 0)
     @test (solve["jacobians"], solve["factorizations"], solve["start_evaluations"], solve["observed_evaluations"]) ==
         (11, 11, 0, 0)
+
+    @testset "scoped Rosenbrock leaf" begin
+        model = joinpath(CONF, "toys", "reseact_mini.esm")
+        for threads in (1, 2)
+            run = _profile_case("reseact_mini", "cell"; tspan = (79200.0, 79500.0), threads, model)
+            threads == 1 && (run.root.children[2].scope.capacity = 1)
+            _, r = _run_profiled!(run)
+            PR.require_run_success(run)
+            _agrees_with_tape(run, r)
+            leaf = _row(r, "leaves", "root/chem")
+            attempts = leaf["steps"] + leaf["rejected"]
+            @test attempts > 0
+            @test leaf["jacobians"] == leaf["factorizations"] == attempts
+            docs = Dict(d["document"] => d["served"] for d in r["documents"] if d["at"] == "lanes")
+            @test docs["chemistry.rhs"] > 0
+            @test docs["chemistry.jacobian"] == attempts
+        end
+    end
+
+    @testset "failed limit after a leading solve" begin
+        run = _profile_case("toy_solve_limit", "after")
+        run.limits.entries[1] = 0.0
+        _, r = _run_profiled!(run)
+        @test run.retcode == "DtLessThanMin"
+        root = _row(r, "nodes", "root")
+        child = _row(r, "nodes", "root/z_solve")
+        @test root["invocations"] == child["invocations"] == 1
+        @test root["seconds"] >= child["seconds"] > 0
+        @test root["self_seconds"] >= 0
+    end
 end

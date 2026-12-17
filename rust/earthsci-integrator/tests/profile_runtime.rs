@@ -28,13 +28,19 @@ fn scratch(name: &str) -> PathBuf {
 /// Plans `rc` into `dir`, runs it forward with `lanes` groups per batch
 /// (the default when `None`), and returns the run and the profile's report
 /// of that run alone.
-fn profiled(rc: &Path, dir: &Path, lanes: Option<usize>) -> (ForwardRun<f64>, Value) {
+fn profiled(
+    rc: &Path,
+    dir: &Path,
+    lanes: Option<usize>,
+    threads: usize,
+) -> (ForwardRun<f64>, Value) {
     let _ = std::fs::remove_dir_all(dir);
     plan(rc, &Options::default(), &AstDiffBands)
         .and_then(|p| p.write(dir))
         .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
     let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.set_threads(threads);
     if let Some(n) = lanes {
         spec.set_lanes(n);
         spec.set_min_lockstep_lanes(2);
@@ -191,7 +197,7 @@ fn profile_counts() {
     // A relax solve at cells (D190): cell 1 stops after pass 4, cell 2
     // after pass 9.
     let rc = fixtures().join("box_relax_group").join("grouped.run.json");
-    let (run, r) = profiled(&rc, &scratch("box_relax_group"), None);
+    let (run, r) = profiled(&rc, &scratch("box_relax_group"), None, 1);
     agrees_with_tape(&run, &r, "box_relax_group", None);
     assert_eq!(r["run"]["runs"], json!(1));
     let path = r["nodes"][0]["path"].as_str().unwrap().to_string();
@@ -231,7 +237,7 @@ fn profile_counts() {
     let rc = fixtures()
         .join("toy_subcycle_groups")
         .join("tolerance.run.json");
-    let (run, r) = profiled(&rc, &scratch("toy_subcycle_groups"), None);
+    let (run, r) = profiled(&rc, &scratch("toy_subcycle_groups"), None, 1);
     agrees_with_tape(&run, &r, "toy_subcycle_groups", Some("root/groups"));
     let sub = row(&r, "subcycles", "root/groups");
     eprintln!("toy_subcycle_groups: {sub:#} {:#}", r["solves"]);
@@ -295,8 +301,8 @@ fn profile_counts() {
     // Lock-step batches (D232) count the leaves' work as the groups run
     // alone do.
     let rc = lockstep_inputs(6);
-    let (alone, ra) = profiled(&rc, &scratch("lockstep_alone"), Some(1));
-    let (batched, rb) = profiled(&rc, &scratch("lockstep_batched"), Some(64));
+    let (alone, ra) = profiled(&rc, &scratch("lockstep_alone"), Some(1), 1);
+    let (batched, rb) = profiled(&rc, &scratch("lockstep_batched"), Some(64), 1);
     agrees_with_tape(&alone, &ra, "alone", None);
     agrees_with_tape(&batched, &rb, "batched", None);
     let la = row(&ra, "leaves", "root/groups/chem_leaf");
@@ -329,4 +335,76 @@ fn profile_counts() {
         .unwrap()
         .iter()
         .any(|d| d["at"] == "lanes"));
+
+    // Run the same Rosenbrock leaf over independent cells, both on the caller
+    // and through pooled lane workers.
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&rc).unwrap()).unwrap();
+    let mut leaf = config["schedule"]["sequence"][0]["subcycle"].take();
+    leaf["control"]["dt_scope"] = json!("cell");
+    for (threads, lanes) in [(1, 1), (2, 2)] {
+        leaf["partition"] = json!({"lanes": lanes});
+        config["schedule"] = leaf.clone();
+        let dir = scratch(&format!("scoped_{threads}"));
+        let scoped = rc.with_file_name(format!("scoped_{threads}.json"));
+        std::fs::write(&scoped, serde_json::to_vec(&config).unwrap()).unwrap();
+        let (run, r) = profiled(&scoped, &dir, None, threads);
+        agrees_with_tape(&run, &r, "scoped", None);
+        let l = row(&r, "leaves", "chem_leaf");
+        let attempts = l["steps"].as_u64().unwrap() + l["rejected"].as_u64().unwrap();
+        assert!(attempts > 0);
+        assert_eq!(l["factorizations"], json!(attempts));
+        assert_eq!(l["jacobians"], json!(attempts));
+        let lanes_served = |name| {
+            r["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["document"] == name && d["at"] == "lanes")
+                .unwrap_or_else(|| panic!("no lane evaluations of {name}: {r:#}"))["served"]
+                .as_u64()
+                .unwrap()
+        };
+        assert!(lanes_served("chem.rhs") > 0);
+        assert_eq!(lanes_served("chem.jacobian"), attempts);
+    }
+
+    #[cfg(feature = "xla")]
+    xla_profile();
+}
+
+#[cfg(feature = "xla")]
+fn xla_profile() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    use earthsci_integrator::xla_step::StepBackend;
+
+    let rc = fixtures().join("toy_source_decay_map/map.run.json");
+    let dir = scratch("xla_profile");
+    let _ = std::fs::remove_dir_all(&dir);
+    plan(&rc, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .write(&dir)
+        .unwrap();
+    let data = DataOptions {
+        compiler: Some(earthsci_ast::Compiler::Xla),
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap();
+    let mut spec =
+        RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.backend = StepBackend::XlaStep;
+    profile::reset();
+    profile::set_enabled(true);
+    let run = spec.forward(&spec.u0(), &spec.problem.p);
+    profile::set_enabled(false);
+    assert!(run.unwrap().accepted > 8);
+    let r = profile::report();
+    assert_eq!(r["run"]["runs"], json!(1));
+    assert_eq!(r["run"]["macro_steps"], json!(8));
+    assert_eq!(r["run"]["xla_step_runs"], json!(1));
+    assert!(r["run"]["seconds"].as_f64().unwrap() > 0.0);
+    for section in ["nodes", "leaves", "solves", "subcycles", "documents"] {
+        assert_eq!(r[section], json!([]), "{section}");
+    }
+    assert!(profile::format_table(&r).contains("detailed counters unavailable"));
 }

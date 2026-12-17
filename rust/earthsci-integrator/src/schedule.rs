@@ -5153,13 +5153,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     None
                 };
-                let factored = earthsci_integrator_solvers::counters::factorizations();
                 let out = leaf.invoke_sampled(u, &mut self.persist[*idx], &call, sample)?;
-                crate::profile::count(
-                    id,
-                    crate::profile::Counter::Factorizations,
-                    earthsci_integrator_solvers::counters::factorizations() - factored,
-                );
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
                     adj.push(AdjRecord::Leaf {
@@ -6784,7 +6778,7 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
-        let _profiled = crate::profile::run();
+        let _profiled = crate::profile::run(false);
         if crate::profile::enabled() {
             crate::profile::register_nodes(self.schedule.profile_nodes());
         }
@@ -7192,7 +7186,7 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
-        crate::profile::macro_step();
+        crate::profile::macro_steps(1);
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,

@@ -1486,7 +1486,18 @@ impl<T: Scalar> LeafSpec<T> {
         if let Some(plan) = &self.scope {
             return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
         }
-        self.invoke_global_sampled(u, persist, call, None, sample)
+        if !crate::profile::active() {
+            return self.invoke_global_sampled(u, persist, call, None, sample);
+        }
+        // Scoped units reach this branch on the executor that factors their matrices.
+        let factored = earthsci_integrator_solvers::counters::factorizations();
+        let out = self.invoke_global_sampled(u, persist, call, None, sample)?;
+        crate::profile::count(
+            &self.id,
+            crate::profile::Counter::Factorizations,
+            earthsci_integrator_solvers::counters::factorizations() - factored,
+        );
+        Ok(out)
     }
 
     /// Invokes a global leaf, optionally adding its split-explicit stage's

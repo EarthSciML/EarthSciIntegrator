@@ -40,6 +40,8 @@ The report is one JSON object:
 
 Times are seconds of wall time (`null` without a clock). Every count is a non-negative integer.
 
+When Rust runs the lowered `xla_step` backend, `run.xla_step_runs` counts those runs. Their run time and macro steps are included in the totals. The lowered backend provides no node, document, solve, leaf or subcycle rows.
+
 ## 3. What is counted
 
 Names come from the plan: a node's path is made of the schedule's node ids, and a document's name is its file name in the plan directory. The runtimes hold no list of names.
