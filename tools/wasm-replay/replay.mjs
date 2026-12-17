@@ -11,7 +11,8 @@
 // first [n] lines are run (default: all). Each run's states at every
 // output time go to <out dir>/<the basename of the request's "json">, or
 // <out dir>/out_<line>.json, as `run_plan --serve` writes them. Output names
-// must be unique among the selected requests, and times.json is reserved.
+// must be unique among the selected requests, ignoring case, and any casing
+// of times.json is reserved.
 // Standard error gets the load time and, per request, "initial state <s> s, run
 // <s> s" in run_plan's words; <out dir>/times.json gets the same numbers.
 // [options JSON] is the module's load options, for example
@@ -28,16 +29,17 @@ if (!outDir) {
 const lines = readFileSync(requestsPath, "utf8").split("\n").filter((l) => l.trim() !== "");
 const n = nArg ? Math.min(Number(nArg), lines.length) : lines.length;
 const timingName = "times.json";
-const usedNames = new Set([timingName]);
+const usedNames = new Set([timingName.toLowerCase()]);
 const outputNames = [];
 for (let i = 0; i < n; i++) {
   const req = JSON.parse(lines[i]);
   const name = req.json ? basename(req.json) : `out_${i}.json`;
-  if (usedNames.has(name)) {
+  const key = name.toLowerCase();
+  if (usedNames.has(key)) {
     console.error(`request ${i}: output name ${JSON.stringify(name)} is already used or reserved`);
     process.exit(1);
   }
-  usedNames.add(name);
+  usedNames.add(key);
   outputNames.push(name);
 }
 mkdirSync(outDir, { recursive: true });

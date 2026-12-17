@@ -83,4 +83,5 @@ check_collision() {
 }
 check_collision state.json '{"json":"step-200/state.json"}' '{"json":"step-201/state.json"}'
 check_collision times.json '{"json":"step-200/times.json"}'
+check_collision Times.json '{"json":"step-200/Times.json"}'
 check_collision out_1.json '{"json":"out_1.json"}' '{}'
