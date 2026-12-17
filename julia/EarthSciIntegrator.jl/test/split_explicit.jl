@@ -422,13 +422,17 @@ end
     deriv(x) = Dict("op" => "D", "args" => [x], "wrt" => "t")
     mul(a...) = Dict("op" => "*", "args" => Any[a...])
     plus(a...) = Dict("op" => "+", "args" => Any[a...])
-    horizontal = pieces([[[1, nx - 1], z], [[nx, nx], z]], [
-        faq(ix("Fu.u", plus("i", 1)), [1, nx - 1]), faq(ix("Fu.u"), [nx, nx]),
-    ])
-    vertical = pieces([[x, [1, 1]], [x, [2, nz]]], [
-        faq(mul(-c, ix("p")), x, [1, 1]),
-        faq(plus(mul(-c, ix("p")), mul(b, ix("p", "i", plus("k", -1)))), x, [2, nz]),
-    ])
+    horizontal = pieces(
+        [[[1, nx - 1], z], [[nx, nx], z]], [
+            faq(ix("Fu.u", plus("i", 1)), [1, nx - 1]), faq(ix("Fu.u"), [nx, nx]),
+        ]
+    )
+    vertical = pieces(
+        [[x, [1, 1]], [x, [2, nz]]], [
+            faq(mul(-c, ix("p")), x, [1, 1]),
+            faq(plus(mul(-c, ix("p")), mul(b, ix("p", "i", plus("k", -1)))), x, [2, nz]),
+        ]
+    )
     models = Dict(
         "Fu" => Dict(
             "variables" => Dict("u" => state(u0)),
