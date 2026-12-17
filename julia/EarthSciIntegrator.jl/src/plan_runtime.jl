@@ -1505,6 +1505,29 @@ struct PlanProblem
     layout::DofLayout
     forcing::Union{Nothing, ForcingRuntime}
     array_extents::Dict{String, Vector{Int}}
+    baked_defaults::Dict{String, Float64}
+end
+
+"""Record scalar served parameters that a document's runtime kernel bakes into its build (D229)."""
+function record_baked_defaults!(baked, d, defaults, tspan)
+    classes = EarthSciAST.parameter_classes(d.prob)
+    candidates = Set(n for (n, c) in classes if haskey(defaults, n) && c in (:structural, :const_folded))
+    # EarthSciAST also marks IC-only reads structural. Serving recomputes
+    # those ICs, so check the build without ICs when they could explain a mark.
+    if ic_reads(d.flat, candidates)
+        flat, u0 = without_ic(d.flat, d.prob)
+        prob = esm_problem_unset_initial(flat, tspan, NaN; u0, compiler = :native, program_build = true, runtime_array_parameters = true)
+        classes = EarthSciAST.parameter_classes(prob)
+    end
+    for name in candidates
+        get(classes, name, nothing) in (:structural, :const_folded) || continue
+        default = d.flat.parameters[name].default
+        default isa Float64 || continue
+        v = get!(baked, name, default)
+        v === default ||
+            throw(ConfigError("parameter $name is baked with conflicting defaults $v and $default in the plan's documents"))
+    end
+    return nothing
 end
 
 function increment_parameters(node, out = Set{String}())
@@ -2003,7 +2026,13 @@ function plan_problem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims
     )
-    return PlanProblem(prob, plan, L, F, array_extents)
+    baked_defaults = Dict{String, Float64}()
+    if array_parameters
+        for d in values(docs)
+            record_baked_defaults!(baked_defaults, d, defaults, tspan)
+        end
+    end
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
