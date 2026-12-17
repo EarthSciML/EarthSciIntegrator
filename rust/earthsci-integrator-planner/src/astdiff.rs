@@ -682,9 +682,8 @@ impl BandSource for AstDiffBands {
     /// arguments ([`derived::behind_variables`], D227), from behind probes:
     /// the same argument probe documents with those parameters as the
     /// states, so the observed arguments keep their definitions. Behind
-    /// probes use the same batches and search, but when a single term's
-    /// probe fails, each behind parameter is treated as read over its
-    /// entire shape.
+    /// probes use the same batches, search and retry. If the retry fails,
+    /// each behind parameter is treated as read over its entire shape.
     fn argument_bands(
         &self,
         info: &ModelInfo,
@@ -721,8 +720,8 @@ impl BandSource for AstDiffBands {
 
 /// The argument bands of the terms at positions `ks` into `out`: one
 /// argument probe, or when it fails each half in turn, down to single
-/// terms. A failing single-term behind probe gets a conservative reach.
-/// A failing single-term ordinary probe is retried with the model's states.
+/// terms. A failing single-term probe is retried with the model's states.
+/// If a behind probe still fails, it gets a conservative reach.
 fn argument_search(
     info: &ModelInfo,
     terms: &[Term],
@@ -738,7 +737,7 @@ fn argument_search(
     let ts: Vec<&Term> = ks.iter().map(|&k| &terms[k]).collect();
     let doc = derived::argument_probe_document(info, &ts, &all);
     let mut entries = document_entries(doc, Mode::Structure);
-    if entries.is_err() && ks.len() == 1 && !behind_probe {
+    if entries.is_err() && ks.len() == 1 {
         // EarthSciASTDiff can infer an undeclared observed extent only
         // while that observed depends on a differentiation target.
         let doc = derived::argument_probe_document_with_states(info, &ts, &all);

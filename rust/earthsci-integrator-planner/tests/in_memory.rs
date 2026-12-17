@@ -264,6 +264,62 @@ fn argument_probe_preserves_inferred_observed_extent() {
 }
 
 #[test]
+fn behind_probe_preserves_column_selection_with_inferred_observed_extent() {
+    // Retaining q as a state lets the probe infer B's extent. The read of
+    // P stays at the same longitude through C, preserving column locality.
+    let grid = |expr| {
+        json!({
+            "op": "faq", "args": [], "output_idx": ["i", "k"],
+            "ranges": {"i": [1, 2], "k": [1, 3]}, "expr": expr
+        })
+    };
+    let model = json!({
+        "esm": "2.4.0",
+        "metadata": {"name": "behind-inferred-observed-extent"},
+        "solver": {"time_span": {"start": 0, "end": 1}},
+        "index_sets": {"lon": {"kind": "interval", "size": 2}, "lev": {"kind": "interval", "size": 3}},
+        "models": {"M": {
+            "operators": {"pick": {"params": ["X"], "body": {"op": "index", "args": ["X", "i", "k"]}}},
+            "variables": {
+                "u": {"type": "unknown", "shape": ["lon", "lev"], "default": 1.0},
+                "q": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+                "P": {"type": "parameter", "shape": ["lon", "lev"], "default": [[1, 2, 3], [4, 5, 6]]},
+                "C": {"type": "unknown", "shape": ["lon", "lev"]},
+                "A": {"type": "unknown", "shape": ["lon", "lev"]},
+                "B": {"type": "unknown"}
+            },
+            "equations": [
+                {"lhs": "C", "rhs": grid(json!({"op": "index", "args": ["P", "i", "k"]}))},
+                {"lhs": "A", "rhs": grid(json!({"op": "apply_operator", "args": [], "name": "pick", "bindings": {"X": "C"}}))},
+                {"lhs": "B", "rhs": {"op": "faq", "args": [], "output_idx": ["k"], "ranges": {"k": [1, 3]},
+                    "expr": {"op": "index", "args": ["q", "k"]}}},
+                {"lhs": {"op": "D", "args": ["q"], "wrt": "t"}, "rhs": 0},
+                {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+                 "rhs": {"op": "exp", "args": [{"op": "+", "args": ["A", {"op": "index", "args": ["B", 1]}]}]}}
+            ]
+        }}
+    });
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "axes": {"horizontal": ["lon"], "vertical": "lev"},
+        "operators": {"advance": {"select": {"variables": ["M.u"], "locality": "column"}}},
+        "schedule": "auto", "step": {"dt": 0.1}
+    });
+    let planned = plan_in_memory(
+        "behind-inferred-observed-extent.run.json",
+        &serde_json::to_vec(&rc).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    assert_eq!(
+        planned.operator_json("advance")["locality"]["class"],
+        "column"
+    );
+}
+
+#[test]
 fn every_case_plans_the_same_in_memory() {
     let cases = cases();
     assert!(cases.len() > 50, "{} cases", cases.len());
