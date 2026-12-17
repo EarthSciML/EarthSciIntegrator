@@ -127,8 +127,12 @@ end
         plan_dir = joinpath(dir, "plan")
         ESI.write_plan(ESI.plan(rc), plan_dir)
         s = ESI.PlanServer(plan_dir)
+        pending = copy(s.pp.pending_baked_defaults)
+        @test any("M.scale" in candidates for (_, candidates) in pending)
         tab = [[1, 2, 3], [4, 5, 6]]
         @test ESI.serve_run!(s, Dict("M.tab" => tab)).u == [6.0]
+        @test ESI.serve_run!(s, Dict("M.scale" => 1.0)).u == [6.0]
+        @test s.pp.pending_baked_defaults == pending
         for bad in ([[1, 4], [2, 5], [3, 6]], [1, 4, 2, 5, 3, 6], [[1, 2, 3], [4, 5]])
             @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.tab" => bad))
         end
@@ -136,6 +140,9 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
         @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
+        @test isempty(s.pp.pending_baked_defaults)
+        @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
+        @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab
         # Reusing the caller's nested buffers must not change the retained
         # array, which both initialization and the RHS read on the next run.

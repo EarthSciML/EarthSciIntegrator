@@ -1506,19 +1506,11 @@ struct PlanProblem
     forcing::Union{Nothing, ForcingRuntime}
     array_extents::Dict{String, Vector{Int}}
     baked_defaults::Dict{String, Float64}
+    pending_baked_defaults::Vector{Tuple{PlanDocument, Set{String}}}
 end
 
 """Record scalar served parameters that a document's runtime kernel bakes into its build (D229)."""
-function record_baked_defaults!(baked, d, defaults, tspan)
-    classes = EarthSciAST.parameter_classes(d.prob)
-    candidates = Set(n for (n, c) in classes if haskey(defaults, n) && c in (:structural, :const_folded))
-    # EarthSciAST also marks IC-only reads structural. Serving recomputes
-    # those ICs, so check the build without ICs when they could explain a mark.
-    if ic_reads(d.flat, candidates)
-        flat, u0 = without_ic(d.flat, d.prob)
-        prob = esm_problem_unset_initial(flat, tspan, NaN; u0, compiler = :native, program_build = true, runtime_array_parameters = true)
-        classes = EarthSciAST.parameter_classes(prob)
-    end
+function record_baked_defaults!(baked, d, candidates, classes)
     for name in candidates
         get(classes, name, nothing) in (:structural, :const_folded) || continue
         default = d.flat.parameters[name].default
@@ -1526,6 +1518,19 @@ function record_baked_defaults!(baked, d, defaults, tspan)
         v = get!(baked, name, default)
         v === default ||
             throw(ConfigError("parameter $name is baked with conflicting defaults $v and $default in the plan's documents"))
+    end
+    return nothing
+end
+
+"""Resolve and cache the pending document classifications for a changed scalar (or all of them for default validation)."""
+function resolve_baked_defaults!(baked, pending, tspan, name = nothing)
+    for i in reverse(eachindex(pending))
+        d, candidates = pending[i]
+        (name === nothing || name in candidates) || continue
+        flat, u0 = without_ic(d.flat, d.prob)
+        prob = esm_problem_unset_initial(flat, tspan, NaN; u0, compiler = :native, program_build = true, runtime_array_parameters = true)
+        record_baked_defaults!(baked, d, candidates, EarthSciAST.parameter_classes(prob))
+        deleteat!(pending, i)
     end
     return nothing
 end
@@ -2027,12 +2032,28 @@ function plan_problem(
         Function[], nothing, false, algebraic, limits, switching, dims
     )
     baked_defaults = Dict{String, Float64}()
+    pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]
     if array_parameters
+        matching_defaults = true
         for d in values(docs)
-            record_baked_defaults!(baked_defaults, d, defaults, tspan)
+            classes = EarthSciAST.parameter_classes(d.prob)
+            candidates = Set{String}(n for (n, c) in classes if haskey(defaults, n) && c in (:structural, :const_folded))
+            for name in candidates
+                v = d.flat.parameters[name].default
+                matching_defaults &= !(v isa Float64) || v === defaults[name]
+            end
+            # IC-only reads can be marked structural. Defer checking the build
+            # without ICs until a request tries to change a candidate.
+            if ic_reads(d.flat, candidates)
+                push!(pending_baked_defaults, (d, candidates))
+            else
+                record_baked_defaults!(baked_defaults, d, candidates, classes)
+            end
         end
+        # Resolve eagerly if documents may bake different defaults for a scalar.
+        matching_defaults || resolve_baked_defaults!(baked_defaults, pending_baked_defaults, tspan)
     end
-    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults)
+    return PlanProblem(prob, plan, L, F, array_extents, baked_defaults, pending_baked_defaults)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""

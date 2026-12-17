@@ -642,7 +642,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
                 # on the run's tape (not in a trial's scratch context).
                 ctx.mode.tape === run.tape && (grun.tape = gtape)
                 gctx = ExecCtx(ctx.k, ctx.Δmacro, copy(occ0), ForwardMode(gtape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-                err = nothing
+                local group_err = nothing
                 result = nothing
                 try
                     # The child writes no parameter, so a group's array
@@ -657,10 +657,10 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
                     uγ, n = group
                     result = (values = uγ[node.writes[γ]], n = n)
                 catch e
-                    err = e
+                    group_err = e
                     Threads.atomic_min!(failed, γ)
                 end
-                results[γ] = (; result, tape = gtape, occ = gctx.occ, err, grun.accepted, grun.rejected, grun.nf, grun.pending_outputs)
+                results[γ] = (; result, tape = gtape, occ = gctx.occ, err = group_err, grun.accepted, grun.rejected, grun.nf, grun.pending_outputs)
                 node.costs[γ] = (time_ns() - t0) / 1.0e9
             end
         end
@@ -670,7 +670,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     counts = Int[]
     shift = Dict{String, Int}()
     tape = ctx.mode.tape
-    err = nothing
+    merge_err = nothing
     first_failed = failed[]
     for γ in 1:min(G, first_failed)
         r = results[γ]
@@ -681,7 +681,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
         for rec in r.tape.records
             push!(tape, _shift_path(rec, shift))
         end
-        γ == first_failed && (err = _shift_failure(r.err, shift))
+        γ == first_failed && (merge_err = _shift_failure(r.err, shift))
         for (id, c) in r.occ
             shift[id] = get(shift, id, 0) + c - get(occ0, id, 0)
         end
@@ -693,7 +693,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     for (id, d) in shift
         ctx.occ[id] = get(occ0, id, 0) + d
     end
-    first_failed <= G && throw(err)
+    first_failed <= G && throw(merge_err)
     return out, counts
 end
 
@@ -864,9 +864,10 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, f
     # D219: the Jacobians of the trials from one start point, kept until an
     # accepted pair moves it.
     outer_reuse = get(task_local_storage(), :esi_jac_reuse, nothing)
+    cancelled() = failed !== nothing && γ > failed[]
     try
         while a != tb
-            failed !== nothing && γ > failed[] && return nothing
+            cancelled() && return nothing
             node.reuse_jacobian && task_local_storage(:esi_jac_reuse, TrialJacobians(a))
             if carried === nothing
                 n0 = length(tape.records)
@@ -930,7 +931,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, f
             event = nothing
             event_from = nothing
             while true
-                failed !== nothing && γ > failed[] && return nothing
+                cancelled() && return nothing
                 # A retry must shorten the interval, even within the landing
                 # tolerance; an event trial ends where the location put it.
                 probe = event !== nothing && event.probe !== nothing
@@ -1028,10 +1029,12 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, f
                             for x in locate_monitors(loc, live, changed, regime, rmid)
                                 any(y -> y[1] == x[1] && y[2] == x[2], mon) || push!(mon, x)
                             end
-                            lo, hi, rhi = _locate_regime(
+                            location = _locate_regime(
                                 run, ctx, node, child, loc, live, mon, regime, rmid, rb, y, history, a, b, ctrls, preset,
-                                restore_trial!, discard_trial!
+                                discard_trial!, cancelled
                             )
+                            location === nothing && return nothing
+                            lo, hi, rhi = location
                             Threads.atomic_add!(LOCATE_STATS[1], 1)
                             stop = hi == b - a ? b : a + hi
                             left = a + lo
@@ -1159,7 +1162,7 @@ locate_stats() = (LOCATE_STATS[1][], LOCATE_STATS[2][], LOCATE_STATS[3][])
 located_jumps() = LOCATE_STATS[4][]
 
 """
-    _locate_regime(...) -> (lo, hi, rhi)
+    _locate_regime(...) -> (lo, hi, rhi) or nothing on cancellation
 
 Locates the switch of a trial from `a` to `b` that crossed (spec/methods.md
 §18.6, D212, D214, D215): the bracket `(lo, hi]` of trial sizes, at most
@@ -1177,7 +1180,7 @@ jump ([`at_jump`](@ref), D228), the regime at the end of an iterate
 tolerance after the locator's 200 iterates ends the run with
 `LocationFailure` (spec/methods.md §12).
 """
-function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, restore_trial!, discard_trial!)
+function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, history, a, b, ctrls, preset, discard_trial!, cancelled)
     tol = location_tol(a, b)
     sl = SwitchLocator(b - a, tol, located_phi(mon, ra), run_phi(mon, rm, rb), !isempty(mon))
     rhi = rb
@@ -1187,22 +1190,32 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
     function iterate(x)
         bx, mx = a + x, a + x / 2
         scratch = ExecCtx(ctx.k, ctx.Δmacro, copy(ctx.occ), ForwardMode(Tape(), ctrls), ctx.increment_params, nothing, ctx.min_map_time)
-        yx, rmx = with_trial_holds(node.hold, preset) do
+        half_pair = with_trial_holds(node.hold, preset) do
             ym = _rest(run, scratch, node, child, history, y, a, mx)
+            cancelled() && return nothing
             ym, hm = _lead(run, scratch, node, child, ym, mx)
             rmx = locate_eval(loc, ym, _params(run, ctx.mode), mx)
+            cancelled() && return nothing
             _rest(run, scratch, node, child, hm, ym, mx, bx), rmx
         end
+        if half_pair === nothing || cancelled()
+            discard_trial!()
+            return nothing
+        end
+        yx, rmx = half_pair
         yx, _ = _lead(run, scratch, node, child, yx, bx)
         r = locate_eval(loc, yx, _params(run, ctx.mode), bx)
         discard_trial!()
         return rmx, r
     end
     while true
+        cancelled() && return nothing
         x = locator_next(sl)
         x === nothing && break
         Threads.atomic_add!(LOCATE_STATS[3], 1)
-        rmx, r = iterate(x)
+        regimes = iterate(x)
+        regimes === nothing && return nothing
+        rmx, r = regimes
         # D215: switched at its midpoint or its end.
         switched = any(locate_changed(loc, masks, ra, rmx)) || any(locate_changed(loc, masks, ra, r))
         locator_update!(sl, x, switched, run_phi(mon, rmx, r))
@@ -1225,7 +1238,13 @@ function _locate_regime(run, ctx, node, child, loc, masks, mon, ra, rm, rb, y, h
     h = b - a
     if at_jump(mon, ra, rb, rlo, rhi, sqrt(tol / h))
         x = hi + tol
-        past = x >= h ? rb : iterate(x)[2]
+        past = rb
+        if x < h
+            cancelled() && return nothing
+            regimes = iterate(x)
+            regimes === nothing && return nothing
+            past = regimes[2]
+        end
         Threads.atomic_add!(LOCATE_STATS[4], 1)
         # Past the jump in the start's regime: no switch beyond the band,
         # and the switched iterate's regime stands.

@@ -406,6 +406,18 @@ function SG.frozen_values(l::SGCancelLimit, u, p, t)
     return [[0.1]]
 end
 
+struct SGFailingLimit
+    arrived::Threads.Atomic{Int}
+    value::Float64
+end
+function SG.frozen_values(l::SGFailingLimit, u, p, t)
+    Threads.atomic_add!(l.arrived, 1)
+    while l.arrived[] < 2
+        yield()
+    end
+    return [[l.value]]
+end
+
 @testset "groups on threads are the groups one after another (D238)" begin
     for case in ("limits", "faq", "tolerance")
         @testset "$case" begin
@@ -454,6 +466,22 @@ end
                     @test [r.path for r in threaded.tape.records] == [r.path for r in serial.tape.records]
                     @test last(threaded.tape.records).retcode == "Unstable"
                     @test occursin("($(last(threaded.tape.records).path))", threaded.failure)
+                end
+                if Threads.nthreads() > 1
+                    @testset "concurrent failures keep the first group's diagnostic" begin
+                        threaded.u0 .= start
+                        arrived = Threads.Atomic{Int}(0)
+                        entry = only(node.limits[1].entries)
+                        node.probs[1].limits[entry] = SGFailingLimit(arrived, NaN)
+                        node.probs[2].limits[entry] = SGFailingLimit(arrived, -1.0)
+                        # Both workers reach their failing limits before either can return.
+                        for _ in 1:1000
+                            arrived[] = 0
+                            SG.forward!(threaded; history = true)
+                            @test threaded.retcode == "DtNaN"
+                            @test occursin("step limit $entry is NaN", threaded.failure)
+                        end
+                    end
                 end
             end
             if case in ("limits", "tolerance")

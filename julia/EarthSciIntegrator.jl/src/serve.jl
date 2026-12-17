@@ -161,10 +161,14 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         elseif haskey(s.pindex, name)
             length(x) == 1 || throw(ConfigError("$name: a scalar parameter given $(length(x)) values"))
             isempty(shape) || throw(ConfigError("$name: expected a scalar, got shape $shape"))
+            i = s.pindex[name]
+            if x[1] !== s.p[i]
+                resolve_baked_defaults!(s.pp.baked_defaults, s.pp.pending_baked_defaults, run.tspan, name)
+            end
             baked = get(s.pp.baked_defaults, name, nothing)
             (baked === nothing || x[1] === baked) ||
                 throw(ConfigError("$name is baked into a compiled plan document at $baked and cannot be changed to $(x[1])"))
-            p[s.pindex[name]] = x[1]
+            p[i] = x[1]
         else
             extents = get(s.pp.array_extents, name, nothing)
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
