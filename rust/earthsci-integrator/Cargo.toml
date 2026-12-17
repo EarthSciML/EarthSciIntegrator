@@ -66,3 +66,9 @@ xla = ["dep:xla", "earthsci-ast/xla"]
 [[example]]
 name = "run_plan"
 test = true
+
+# The plan held in memory, run under WebAssembly for timing
+# (tools/wasm-replay): a module of its own, with no bindings generator.
+[[example]]
+name = "wasm_replay"
+crate-type = ["cdylib"]

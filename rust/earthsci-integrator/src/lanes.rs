@@ -1541,7 +1541,7 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
         ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
     };
     let prof = crate::planned::eval_profile::enabled();
-    let clock = std::time::Instant::now();
+    let clock = crate::clock::Stopwatch::start();
     for &l in lanes {
         set_lane(l);
         f(l);
@@ -1554,12 +1554,12 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     }
     let pending =
         ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
-    let clock = std::time::Instant::now();
+    let clock = crate::clock::Stopwatch::start();
     let res = serve_requests(&pending);
     if prof {
         crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
     }
-    let clock = std::time::Instant::now();
+    let clock = crate::clock::Stopwatch::start();
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         let st = r.as_mut().expect("a round");

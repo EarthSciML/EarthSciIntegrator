@@ -146,3 +146,33 @@ fn every_golden_without_data_runs_the_same_from_memory() {
     assert!(ran >= 20, "only {ran} goldens ran");
     assert!(refused >= 1, "no golden with data");
 }
+
+/// D218, D248: a plan held in memory has its initial state with other
+/// defaults, and a run of it with other values (`serve::Server`) is the run
+/// loaded from its directory, bit for bit.
+#[test]
+fn a_plan_in_memory_runs_with_other_values() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::{
+        load_plan_files_with_array_inputs, load_plan_with_array_inputs,
+    };
+    use earthsci_integrator::serve::Server;
+    let dir = fixtures().join("toy_subcycle_groups/limits.golden");
+    let values = serde_json::json!({"Box.m": 0.75, "Box.x": [2.0, 0.5], "Box.s": [3.0, 20.0]});
+    let values = values.as_object().unwrap();
+    let run = |lp, values: &serde_json::Map<String, serde_json::Value>| {
+        let mut server = Server::new(lp).unwrap();
+        let (mut u, mut p) = server.initial(values).unwrap();
+        server.apply(values, &mut u, &mut p).unwrap();
+        let out = server.run(&u, &p).unwrap();
+        server.states_json(&out.outputs).to_string()
+    };
+    let disk = run(
+        load_plan_with_array_inputs::<f64>(&dir, &DataOptions::default()).unwrap(),
+        values,
+    );
+    let memory = || load_plan_files_with_array_inputs::<f64>(&files(&dir)).unwrap();
+    assert_eq!(disk, run(memory(), values));
+    // The values took effect.
+    assert_ne!(disk, run(memory(), &serde_json::Map::new()));
+}

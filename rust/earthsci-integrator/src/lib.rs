@@ -15,6 +15,7 @@
 
 pub mod adjoint;
 pub mod algebraic;
+pub(crate) mod clock;
 pub mod config;
 pub mod conformance;
 pub mod conformance_m2;
@@ -29,6 +30,7 @@ pub mod planned;
 pub mod restart;
 pub mod schedule;
 pub mod scope;
+pub mod serve;
 pub mod split;
 pub mod switching;
 pub mod tape;
@@ -40,6 +42,22 @@ pub use earthsci_integrator_solvers::Scalar;
 /// Version of the integrator spec (the run config's `esm_integrator` key)
 /// this crate implements.
 pub const SPEC_VERSION: &str = "0.1.0";
+
+/// The number of threads this crate's runtime has started in this process:
+/// executor threads of a `dt_scope` leaf, a grouped subcycle's group threads
+/// and pooled lanes, and a solve's threads (spec/partitioning.md §4). With
+/// one thread it starts none (D248), so the runtime runs where threads
+/// cannot be started (`wasm32-unknown-unknown`).
+pub fn threads_started() -> usize {
+    THREADS_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static THREADS_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a thread the runtime is about to start ([`threads_started`]).
+pub(crate) fn count_thread_start() {
+    THREADS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Errors: refusals of a run config or schedule, and failed runs.
 #[derive(Debug, Clone, PartialEq)]
