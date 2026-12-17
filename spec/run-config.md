@@ -306,6 +306,7 @@ Then, for both:
 - `shards`: shard counts per operator or node id, for pointwise and column leaves. A leaf's own `partition` (`shards`, or `shard_size` in lanes) overrides it. An entry for a `coupled` node, or for an operator a `coupled` node names, is refused (spec/plan.md §7.4).
 - A leaf's own `partition` also takes `lanes`, the lane capacity of its lane pools (omitted: the runtime chooses; it changes no result; ignored on a stencil or global leaf, which has no lanes), and `reshard`, `"none"` (the default) or `{"every": k}`, which re-composes a `dt_scope: shard` leaf's shards every $k$ macro steps (spec/partitioning.md §6.2, §10.1).
 - The number of threads is not a run-config key: it is a run-time option of the runtime, since no result depends on it (spec/partitioning.md §4, D99).
+- EarthSciAST's optimization-pass switches are not a run-config or plan key either: they are a run-time option of the runtime (spec/operator-interface.md §8.1, D249). The plan's results are defined with EarthSciAST's defaults.
 
 The planner derives halo widths and shard sizing (architecture §3.2 pass 7). Results are bitwise identical for a fixed decomposition (D10); under `dt_scope` `cell` and `global` they are bitwise identical for every shard, tile and thread count within a rank (spec/partitioning.md §9.1, D97).
 

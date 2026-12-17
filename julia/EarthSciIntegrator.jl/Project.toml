@@ -33,3 +33,9 @@ SHA = "0.7, 1"
 SciMLBase = "2, 3"
 TOML = "1"
 julia = "1.10"
+
+# The optimization-pass switches (D249) need EarthSciAST's named passes,
+# draft EarthSciAST#1074, not yet released: pinned at its branch on the fork.
+# Replace with the release that carries them.
+[sources]
+EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "9bf952ecb130390d6b99b1e543249f130412b9f4"}

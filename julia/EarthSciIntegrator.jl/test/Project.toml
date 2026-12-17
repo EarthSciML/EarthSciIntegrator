@@ -27,5 +27,7 @@ EarthSciIO = "0.5"
 OrdinaryDiffEqSDIRK = "2"
 SciMLBase = "3"
 
+# EarthSciAST: draft #1074, unreleased (see ../Project.toml).
 [sources]
+EarthSciAST = {url = "https://github.com/ctessum-claude/EarthSciSerialization.git", subdir = "pkg/EarthSciAST.jl", rev = "9bf952ecb130390d6b99b1e543249f130412b9f4"}
 EarthSciIntegrator = {path = ".."}

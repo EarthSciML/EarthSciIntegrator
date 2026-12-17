@@ -25,6 +25,7 @@ pub mod leaf;
 mod locate;
 pub mod operator;
 mod output;
+pub mod passes;
 pub mod planned;
 pub mod restart;
 pub mod schedule;

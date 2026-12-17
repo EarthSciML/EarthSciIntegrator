@@ -21,3 +21,9 @@ repository = "https://github.com/EarthSciML/EarthSciIntegrator"
 earthsci-integrator-solvers = { path = "earthsci-integrator-solvers", version = "0.8.0" }
 earthsci-integrator-planner = { path = "earthsci-integrator-planner", version = "0.8.0" }
 
+
+# The optimization-pass switches (D249) need EarthSciAST's named passes,
+# draft EarthSciAST#1074, not yet released: pinned at its branch on the fork.
+# Replace with the release that carries them.
+[patch.crates-io]
+earthsci-ast = { git = "https://github.com/ctessum-claude/EarthSciSerialization.git", rev = "9bf952ecb130390d6b99b1e543249f130412b9f4" }

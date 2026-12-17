@@ -25,6 +25,7 @@ use crate::forcing::{
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
 };
+use crate::passes::{Builds, PassTally};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_ast::operator_refs::OperatorRegistry;
@@ -32,8 +33,7 @@ use earthsci_ast::{
     rhs_program_compiled, Compiler, ForcingSet, ProblemInput, ProblemOptions, RhsProgram, SlotKind,
 };
 use earthsci_integrator_planner::numeric::{
-    band_field, band_operators, band_scatter, esm_problem_unset_initial, CellProgram, CellScratch,
-    Dofs, Forcing, Program,
+    band_field, band_operators, band_scatter, CellProgram, CellScratch, Dofs, Forcing, Program,
 };
 use earthsci_integrator_solvers::linalg::{
     ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter, SparseBlockMatrix,
@@ -52,33 +52,36 @@ const JACOBIAN_MODEL: &str = earthsci_integrator_planner::derived::JACOBIAN_MODE
 const FROZEN_MODEL: &str = earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
 /// Build an EarthSciAST program (§8.1): the document as a native problem,
-/// whose program `compiler` compiles (`native`, or `xla`). Shaped step inputs
-/// use the program's runtime array parameter slots. `base_path` anchors the
-/// document's relative references, as the directory of the file it was read
-/// from.
+/// with the run's pass switches (D249), whose program the compiler of
+/// `builds` compiles (`native`, or `xla`). Shaped step inputs use the
+/// program's runtime array parameter slots. `base_path` anchors the
+/// document's relative references, as the directory of the file it was
+/// read from.
 fn build_input(
     input: ProblemInput<'_>,
     tspan: (f64, f64),
     runtime_array_parameters: bool,
     base_path: Option<std::path::PathBuf>,
-    compiler: Compiler,
+    builds: &Builds,
 ) -> Result<(earthsci_ast::EsmProblem, RhsProgram), String> {
+    let compiler = builds.compiler;
     // An unknown the model gives no starting value starts from NaN: a run
     // supplies it (D218, D229).
-    let prob = esm_problem_unset_initial(
-        input,
-        tspan,
-        || {
-            Ok(ProblemOptions {
-                compiler: Some(Compiler::Native),
-                runtime_array_parameters,
-                base_path: base_path.clone(),
-                ..Default::default()
-            })
-        },
-        f64::NAN,
-    )
-    .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
+    let prob = builds
+        .problem(
+            input,
+            tspan,
+            || {
+                Ok(ProblemOptions {
+                    compiler: Some(Compiler::Native),
+                    runtime_array_parameters,
+                    base_path: base_path.clone(),
+                    ..Default::default()
+                })
+            },
+            Some(f64::NAN),
+        )
+        .map_err(|e| format!("EarthSciAST esm_problem: {e}"))?;
     let prog = rhs_program_compiled(&prob, compiler)
         .map_err(|e| format!("EarthSciAST rhs_program ({}): {e}", compiler.as_str()))?;
     Ok((prob, prog))
@@ -145,16 +148,17 @@ impl PlanFiles<'_> {
 struct PlanDocs<'a> {
     src: PlanFiles<'a>,
     parsed: RefCell<HashMap<String, Arc<Value>>>,
-    /// The compiler of every program built from the plan's documents.
-    compiler: Compiler,
+    /// How every Problem and program of the plan's documents is built: the
+    /// compiler and the pass switches (D249).
+    builds: Builds,
 }
 
 impl<'a> PlanDocs<'a> {
-    fn new(src: PlanFiles<'a>, compiler: Compiler) -> Self {
+    fn new(src: PlanFiles<'a>, builds: Builds) -> Self {
         PlanDocs {
             src,
             parsed: RefCell::new(HashMap::new()),
-            compiler,
+            builds,
         }
     }
 
@@ -208,7 +212,7 @@ impl<'a> PlanDocs<'a> {
                 tspan,
                 arrays,
                 None,
-                self.compiler,
+                &self.builds,
             ),
             (None, PlanFiles::Memory(..)) => self.build_json(&*self.parse(rel)?, rel, tspan),
         }
@@ -232,7 +236,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             true,
             self.src.base_path(rel),
-            self.compiler,
+            &self.builds,
         ) {
             if held.iter().all(|name| {
                 prog.forcing_slots()
@@ -281,7 +285,7 @@ impl<'a> PlanDocs<'a> {
             tspan,
             self.src.array_inputs(),
             self.src.base_path(rel),
-            self.compiler,
+            &self.builds,
         )
     }
 }
@@ -2632,6 +2636,11 @@ pub struct LoadedPlan<T: Scalar> {
     /// The plan's initial state for other defaults (D218): `None` for a plan
     /// held in memory.
     pub initial: Option<InitialStates>,
+    /// What EarthSciAST's optimization passes did in the Problems built for
+    /// the plan, under the switches of [`DataOptions::passes`] (D249):
+    /// [`PassTally::summary`]. Initial states built later
+    /// ([`InitialStates::with_defaults`]) add to it.
+    pub passes: PassTally,
 }
 
 /// A loaded plan's initial state with other `default`s of its variables
@@ -2648,6 +2657,9 @@ pub struct InitialStates {
     /// Why it is refused: an `ic` equation reads data (§8.4.5).
     refused: Option<String>,
     doc: Arc<std::sync::OnceLock<Arc<Value>>>,
+    /// The plan's builds: the run's pass switches, and the tally this
+    /// build adds to (D249).
+    builds: Builds,
 }
 
 impl InitialStates {
@@ -2700,7 +2712,7 @@ impl InitialStates {
             self.tspan,
             self.arrays,
             base,
-            Compiler::Native,
+            &self.builds,
         )
         .map_err(cfg)?;
         initial_state(&prob, &self.dofs).map_err(cfg)
@@ -2888,7 +2900,17 @@ fn fix_scales(node: &Value, timeline: &ForcingTimeline) {
 pub fn load_plan_files<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, false), &DataOptions::default())
+    load_plan_files_with(files, &DataOptions::default())
+}
+
+/// [`load_plan_files`] with the run-time options of `data`: its compiler
+/// and pass switches (D237, D249). A plan held in memory reads no data, so
+/// `data`'s model and data locations are not used.
+pub fn load_plan_files_with<T: Scalar>(
+    files: &BTreeMap<String, Vec<u8>>,
+    data: &DataOptions,
+) -> Result<LoadedPlan<T>, Error> {
+    load_plan_from(PlanFiles::Memory(files, false), data)
 }
 
 fn load_plan_from<T: Scalar>(
@@ -2936,7 +2958,7 @@ fn load_plan_from<T: Scalar>(
     } else {
         src.with_array_inputs()
     };
-    let files = PlanDocs::new(src, data.compiler.unwrap_or(Compiler::Native));
+    let files = PlanDocs::new(src, Builds::new(data));
     let mut names = Vec::new();
     schedule_operators(&plan["schedule"], &mut names);
     // A plan with no right-hand-side or residual document has the state
@@ -3334,7 +3356,7 @@ fn load_plan_from<T: Scalar>(
             // permuted into canonical order. Its initial conditions include
             // the solved-unknown guesses the planner promoted (D167).
             let prob = md
-                .derived_problem(&dir.join(&m.path), &forcing, tspan, data)
+                .derived_problem(&dir.join(&m.path), &forcing, tspan, data, &files.builds)
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
@@ -3356,6 +3378,7 @@ fn load_plan_from<T: Scalar>(
                 "the initial state with other defaults where an ic equation reads data".to_string()
             }),
             doc: Arc::default(),
+            builds: files.builds.clone(),
         }),
         PlanFiles::Memory(..) => None,
     };
@@ -4094,7 +4117,7 @@ fn load_plan_from<T: Scalar>(
         }
     }
     let mut run_config = RunConfig::from_value(&rc)?;
-    run_config.compiler = files.compiler;
+    run_config.compiler = files.builds.compiler;
     Ok(LoadedPlan {
         problem,
         run_config,
@@ -4102,6 +4125,7 @@ fn load_plan_from<T: Scalar>(
         state_dofs,
         timeline,
         initial,
+        passes: files.builds.tally(),
     })
 }
 
@@ -5748,6 +5772,11 @@ fn find_node<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
 
 #[cfg(test)]
 mod tests {
+    /// The builds of a plan loaded with the default options.
+    fn test_builds() -> Builds {
+        Builds::new(&DataOptions::default())
+    }
+
     use super::*;
 
     #[test]
@@ -5769,7 +5798,7 @@ mod tests {
             }
         });
         let source = BTreeMap::from([("limit.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&source, false), Compiler::Native);
+        let files = PlanDocs::new(PlanFiles::Memory(&source, false), test_builds());
         let layout = Dofs::from_shapes([("Z.x".into(), vec![2])]);
         let frozen = PlannedFrozen::load(
             &files,
@@ -5941,7 +5970,7 @@ mod tests {
                 (0.0, 1.0),
                 false,
                 None,
-                Compiler::Native,
+                &test_builds(),
             )
             .unwrap()
             .1
@@ -6059,7 +6088,7 @@ mod tests {
                 (0.0, 1.0),
                 false,
                 None,
-                Compiler::Native,
+                &test_builds(),
             )
             .unwrap()
             .1
@@ -6200,7 +6229,7 @@ mod tests {
                 ]}}
         });
         let files = BTreeMap::from([("jac.esm".into(), serde_json::to_vec(&doc).unwrap())]);
-        let files = PlanDocs::new(PlanFiles::Memory(&files, true), Compiler::Native);
+        let files = PlanDocs::new(PlanFiles::Memory(&files, true), test_builds());
         let names = vec!["M.h".to_owned()];
         let (array, promoted) = files
             .build_split_jacobian("jac.esm", (0.0, 4.0), &names)

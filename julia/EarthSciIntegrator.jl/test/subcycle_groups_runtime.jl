@@ -81,7 +81,7 @@ end
             "FrozenEval" => Dict("variables" => Dict("frozen_1" => state), "equations" => [rate("FrozenEval.frozen_1", "Z.x")])
         )
     )
-    raw = SG.build_plan_document("limit.esm", "limit", (0.0, 1.0); json = JSON.json(doc))
+    raw = SG.build_plan_document("limit.esm", "limit", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
     layout = SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"])
     F = SG.observed_eval("limit", "limit", raw, layout, String[])
     g = SG.GroupLimit(F, 2, 2)
@@ -114,7 +114,7 @@ end
             "models" => Dict("Z" => Dict("variables" => vars, "equations" => equations))
         )
     end
-    build(doc) = SG.build_plan_document("group.esm", "group", (0.0, 1.0); json = JSON.json(doc))
+    build(doc) = SG.build_plan_document("group.esm", "group", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
     bind(d, L) = SG.bind_document(d, L, String[], "group")
     cmp = Dict("op" => "<", "args" => Any["Z.x", 0.5])
     cmp2 = Dict("op" => ">", "args" => Any["Z.x", -0.5])

@@ -27,17 +27,18 @@ mutable struct PlanServer
 end
 
 """
-    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict()) -> PlanServer
+    PlanServer(dir; threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), passes = nothing) -> PlanServer
 
 Load the plan in `dir` with every array parameter a derived document reads
 in the parameter vector ([`build_plan_run`](@ref) with `array_parameters`), for
-[`serve_run!`](@ref).
+[`serve_run!`](@ref). `passes` is [`plan_problem`](@ref)'s: the initial states of
+later runs are built with the same switches (D249).
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
-        url_overrides = Dict{String, String}()
+        url_overrides = Dict{String, String}(), passes = nothing
     )
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true)
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides, array_parameters = true, passes)
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
     names = schedule_operators(plan["schedule"])
@@ -110,11 +111,14 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict)
     end
     file = EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
     if s.pp.forcing !== nothing && ic_reads(s.initial_flat, Set{String}(keys(s.pp.plan["forcing"])))
-        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout)
+        return data_initial_state(file, s.pp.forcing, s.run.tspan, s.pp.layout, s.pp.builds)
     end
     flat = EarthSciAST.flatten(file)
     # Built as the plan's documents are (`build_plan_document`).
-    prob = esm_problem_unset_initial(flat, s.run.tspan, NaN; compiler = :native, program_build = true, runtime_array_parameters = true)
+    prob = build_problem(
+        s.pp.builds, flat, s.run.tspan; fill = NaN, compiler = :native, program_build = true,
+        runtime_array_parameters = true
+    )
     vm = Dict{String, Int}(String(k) => Int(v) for (k, v) in prob.var_map)
     return Float64[
         prob.u0[
@@ -221,7 +225,7 @@ function write_states_json(path::AbstractString, run::Run)
 end
 
 """
-    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict())
+    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), passes = nothing, pass_summary = false)
 
 Load the plan in `dir` once and run it once per line of `input` (D218), as
 the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
@@ -230,15 +234,20 @@ at every output time goes to the `json` file, when given, and one JSON line
 `{"ok": true, "seconds": s}` or `{"ok": false, "error": "..."}` answers each
 request on `output`. The load time and each run's times go to
 `diagnostics`. Plans with Zarr output sinks cannot be served because the
-destinations are fixed across requests.
+destinations are fixed across requests. `passes` is [`plan_problem`](@ref)'s
+(D249): after the load, `diagnostics` gets the switches, whether the run is a
+measuring run, and with `pass_summary = true` the summary of the passes
+([`report_passes`](@ref)).
 """
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,
-        threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}()
+        threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}(),
+        passes = nothing, pass_summary::Bool = false
     )
     t0 = time()
-    s = PlanServer(dir; threads, model, cache_root, url_overrides)
+    s = PlanServer(dir; threads, model, cache_root, url_overrides, passes)
     println(diagnostics, "load ", round(time() - t0; digits = 2), " s")
+    report_passes(diagnostics, s.pp; summary = pass_summary)
     flush(diagnostics)
     for line in eachline(input)
         isempty(strip(line)) && continue

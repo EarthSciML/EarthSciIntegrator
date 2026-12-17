@@ -21,13 +21,24 @@
 # that many, `-t <n>`); `--model <path>`, `--cache-dir <dir>` and
 # `--url <source>=<template>` (repeatable) locate a plan's data (its
 # `forcing`, spec/operator-interface.md §8.4).
+#
+# `--passes <name>=on|off,...` switches EarthSciAST's optimization passes for
+# every document of the plan (the keyword `passes` of `plan_problem`, D249), by
+# this binding's names (`EarthSciAST.optimization_passes()`): a backend pass
+# (`cadence_tiers`, say) changes no result; a document pass that may change the
+# last bits, switched from its default, makes the run a measuring run, which
+# standard error says. A name EarthSciAST does not know fails the load.
+# `--pass-summary` prints, after the load, per pass whether it is on, the
+# number of documents it ran for and its total count of changes
+# (`pass_summary`), to standard error.
 
 using EarthSciIntegrator
 using JSON
 
 function main(args)
-    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--serve] <plan dir> <variable>..."
+    usage = "usage: run_plan.jl [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--threads <n>] [--passes <name>=on|off,...] [--pass-summary] [--serve] <plan dir> <variable>..."
     json, model, cache_root, threads, serve = nothing, nothing, nothing, 1, false
+    passes, summary = nothing, false
     urls = Dict{String, String}()
     rest = String[]
     it = Iterators.Stateful(args)
@@ -46,6 +57,10 @@ function main(args)
             threads = parse(Int, next())
         elseif a == "--serve"
             serve = true
+        elseif a == "--passes"
+            passes = next()
+        elseif a == "--pass-summary"
+            summary = true
         else
             push!(rest, a)
         end
@@ -55,12 +70,13 @@ function main(args)
     threads > Threads.nthreads() &&
         @warn "--threads $threads with Julia started on $(Threads.nthreads()) threads: start it with -t $threads"
     if serve
-        serve_plan(dir; threads, model, cache_root, url_overrides = urls)
+        serve_plan(dir; threads, model, cache_root, url_overrides = urls, passes, pass_summary = summary)
         return
     end
     t0 = time()
-    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides = urls)
+    run, pp = build_plan_run(dir; threads, model, cache_root, url_overrides = urls, passes)
     tl = time() - t0
+    EarthSciIntegrator.report_passes(stderr, pp; summary)
     EarthSciIntegrator.require_run_success(forward!(run))
     u = run.outputs[end][2]
     dofs = Dict(run.prob.variables)
