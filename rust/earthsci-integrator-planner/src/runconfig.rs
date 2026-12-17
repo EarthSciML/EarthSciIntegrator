@@ -186,4 +186,21 @@ mod tests {
         check_dir("run-configs/valid", true);
         check_dir("run-configs/invalid", false);
     }
+
+    #[test]
+    fn schema_validates_nested_theta_step() {
+        let mut config = json!({
+            "esm_integrator": SPEC_VERSION,
+            "model": "model.esm",
+            "schedule": {"sequence": [{"leaf": "physics", "alg": "Theta", "theta": 0.5}]}
+        });
+        check_schema(&config).unwrap();
+
+        config["schedule"]["sequence"][0]["theta"] = json!(1.5);
+        let error = check_schema(&config).unwrap_err();
+        assert!(
+            matches!(&error, PlanError::Refused(r) if r.code == codes::RUN_CONFIG_INVALID),
+            "{error}"
+        );
+    }
 }
