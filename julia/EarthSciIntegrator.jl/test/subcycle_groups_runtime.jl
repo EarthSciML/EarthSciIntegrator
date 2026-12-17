@@ -388,3 +388,32 @@ end
     leaf["uses_increment"] = [Dict("from" => "z_solve", "states" => Dict("Box.s" => "Box.z"))]
     @test_throws r"subcycle_group_invalid.*uses_increment" SG.plan(_sg_inputs(config, _sg_model()))
 end
+
+@testset "groups on threads are the groups one after another (D238)" begin
+    for case in ("limits", "faq", "tolerance")
+        @testset "$case" begin
+            config = JSON.parsefile(joinpath(SG_FIX, "$case.run.json"))
+            rc = _sg_inputs(config, _sg_model())
+            out = joinpath(dirname(rc), "plan")
+            mkpath(out)
+            SG.write_plan(SG.plan(rc), out)
+            runs = map((1, 4)) do threads
+                run, _ = SG.build_plan_run(out; threads)
+                SG.forward!(run; history = true)
+                run
+            end
+            serial, threaded = runs
+            node = only(n for n in SG.allnodes(threaded.root) if n isa SG.GroupedSubcycleNode)
+            @test node.threads == 4
+            @test all(>(0), node.costs)
+            @test threaded.retcode == serial.retcode == "Success"
+            @test reinterpret(UInt64, threaded.u) == reinterpret(UInt64, serial.u)
+            @test (threaded.accepted, threaded.rejected, threaded.nf) == (serial.accepted, serial.rejected, serial.nf)
+            @test [r.path for r in threaded.tape.records] == [r.path for r in serial.tape.records]
+            @test all(zip(threaded.tape.records, serial.tape.records)) do (a, b)
+                all(f -> isequal(getfield(a, f), getfield(b, f)), fieldnames(typeof(a)))
+            end
+            @test _sg_records(threaded)[1].groups == _sg_records(serial)[1].groups
+        end
+    end
+end

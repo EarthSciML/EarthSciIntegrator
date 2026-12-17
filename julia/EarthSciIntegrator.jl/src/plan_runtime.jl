@@ -368,9 +368,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         else
             # Only the slots the cell program reads at the group's cell, as
             # the whole fill would set them (D196).
-            @inbounds for (s, i) in group_cell_slots(gc, d.prog, d.perm, model_to_layout)
-                U[s] = i == 0 ? 0.0 : u[i]
-            end
+            _fill_cell_slots!(U, u, group_cell_slots(gc, d.prog, d.perm, model_to_layout)::Vector{Tuple{Int, Int}})
         end
         @inbounds for j in eachindex(d.pidx)
             P[j] = p[d.pidx[j]]
@@ -398,6 +396,15 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     finally
         _release(d, w)
     end
+end
+
+# The slots a cell program reads at the group's cell, from the model state
+# (`(slot, DOF)`, DOF 0 for a slot no DOF fills), behind a function barrier.
+function _fill_cell_slots!(U, u, slots::Vector{Tuple{Int, Int}})
+    @inbounds for (s, i) in slots
+        U[s] = i == 0 ? 0.0 : u[i]
+    end
+    return U
 end
 
 """
@@ -541,8 +548,31 @@ mutable struct BandCache
     p::Vector{Float64}
     vals::Vector{Float64}
     const lock::ReentrantLock
+    # Per executor thread, the caches of groups run on threads (`band_cache`).
+    const threads::Vector{BandCache}
 end
-BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], Float64[], ReentrantLock())
+BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64[], Float64[], ReentrantLock(), BandCache[])
+
+"""
+    band_cache(c::BandCache) -> BandCache
+
+The cache a call uses: `c`, or, in a group run on a thread (D238), the
+calling thread's own cache beside it. The groups share their operators'
+caches (D233: nothing a group holds grows with the domain), and groups on
+threads would otherwise evict each other's values at every call. Every
+entry is keyed by the group and the call's inputs, so which cache a call
+finds its values in changes no result.
+"""
+function band_cache(c::BandCache)
+    get(task_local_storage(), :esi_group_threaded, false) === true || return c
+    n = Threads.maxthreadid()
+    lock(c.lock) do
+        while length(c.threads) < n
+            push!(c.threads, BandCache())
+        end
+    end
+    return c.threads[Threads.threadid()]
+end
 
 # A derivative can first be requested by several callers, including replay.
 # Publish only after a successful build; release the captured source afterwards.
@@ -978,7 +1008,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
         return f(vals)
     end
     _check_f64(u, p)
-    c, tt = op.cache, Float64(t)
+    c, tt = band_cache(op.cache), Float64(t)
     fkey = op_forcing_key(op, tt)
     held = op.held === nothing ? nothing : current_held(op.held)
     group = get(task_local_storage(), :esi_group_cells, nothing)
@@ -988,7 +1018,7 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
     end
     hit && return res
     vals = evaluate_kind(op, :jac, u, p, tt) do du
-        Float64[du[s] for (s, _, _) in op.points]
+        _band_gather(du, op.points)
     end
     lock(c.lock) do
         resize!(c.u, length(u)) .= u
@@ -996,6 +1026,18 @@ function with_band_values(f, op::PlannedOperator, u, p, t)
         c.t, c.fkey, c.held, c.group, c.vals, c.valid = tt, fkey, held, group, vals, true
     end
     return f(vals)
+end
+
+# The Jacobian document's values at the band points `pts`, behind a function
+# barrier: `points` is a union field and the document's output abstractly
+# typed, and an iteration over either boxes every point.
+_band_gather(du, pts::DeferredPoints) = _band_gather(du, resolve(pts.data))
+function _band_gather(du::AbstractVector{Float64}, pts::Vector{NTuple{3, Int}})
+    vals = Vector{Float64}(undef, length(pts))
+    @inbounds for (k, (s, _, _)) in enumerate(pts)
+        vals[k] = du[s]
+    end
+    return vals
 end
 
 function jac!(op::PlannedOperator, out, u, p, t)
@@ -1087,7 +1129,8 @@ function with_full_state(f, o::LeafOperator, x)
         return f(place!(copyto!(full, bg), o.leaf.dofs, x))
     end
     if get(task_local_storage(), :esi_group_cells, nothing) !== nothing
-        # A grouped subcycle runs its groups one after another (D196), so a
+        # A grouped subcycle runs its groups one after another (D196), or
+        # each on its own copy of the state on a thread (D238), so a
         # group's call writes the leaf's `x` into the background for the
         # length of the call and puts back what was there, rather than
         # copying the whole model state for each call: the call sees the

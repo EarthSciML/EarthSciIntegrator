@@ -207,6 +207,11 @@ mutable struct GroupedSubcycleNode <: Node
     skipdofs::Vector{Vector{Int}}    # per group, the pure outputs left out of errdofs (D213)
     controllers::Vector{Dict{String, ControllerState}}
     cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
+    # D238: the executor threads its groups may run on (a run-time option,
+    # `build_run`'s `threads`), and each group's wall time in the invocation
+    # before, which hands the groups to the threads costliest first (D216).
+    threads::Int
+    costs::Vector{Float64}
 end
 # The groups' children have the same ids; the tree lists the first group's.
 children(n::GroupedSubcycleNode) = Node[n.children[1]]
@@ -335,7 +340,10 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         end
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
-    return GroupedSubcycleNode(id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs, [Dict{String, ControllerState}() for _ in 1:ng], gcells)
+    return GroupedSubcycleNode(
+        id, kids, probs, lims, res, after, tol, reuse, hold, locate, order, errdofs, skipdofs,
+        [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
+    )
 end
 
 # ---------------------------------------------------------------------------
@@ -362,7 +370,12 @@ end
 struct GroupCells
     programs::CellPrograms
     cells::Matrix{Int32}
+    # The group's own memo of `programs`' entries, by program: a group runs
+    # on one task at a time, so it reads this without the shared lock, which
+    # groups on threads (D238) would otherwise take at every evaluation.
+    memo::IdDict{Any, Any}
 end
+GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(programs, cells, IdDict{Any, Any}())
 
 """
     group_cell_program(prog) -> Union{Nothing, Tuple}
@@ -377,6 +390,15 @@ the whole domain.
 function group_cell_program(prog)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
     (gc === nothing || !isdefined(EarthSciAST, :cell_program)) && return nothing
+    gc = gc::GroupCells
+    cached = get(gc.memo, prog, missing)
+    cached === missing || return cached
+    out = _group_cell_program(gc, prog)
+    gc.memo[prog] = out
+    return out
+end
+
+function _group_cell_program(gc::GroupCells, prog)
     cps = gc.programs
     entry = lock(cps.lock) do
         get!(cps.progs, prog) do
@@ -530,16 +552,175 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
     mode isa ForwardMode || throw(
         UnsupportedError("subcycle $(node.id): replaying a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint, D196)")
     )
-    counts = Int[]
-    for γ in eachindex(node.children)
-        gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb) : _group_tolerance!(run, gctx, node, γ, u, ta, tb)
-        # The group's documents are evaluated at its cells (§18.5).
-        u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
-        push!(counts, n)
+    if _groups_concurrent(run, ctx, node)
+        u, counts = _advance_groups_threaded!(run, ctx, node, u, ta, tb)
+    else
+        counts = Int[]
+        for γ in eachindex(node.children)
+            gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+            u, n = _run_group(run, gctx, node, γ, u, ta, tb)
+            push!(counts, n)
+        end
     end
     push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
     return u
+end
+
+"""Group `γ`'s substeps over `[ta, tb]` from `u`, with its documents evaluated at its cells (§18.5): `(u, n)`."""
+function _run_group(run, gctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+    go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb) : _group_tolerance!(run, gctx, node, γ, u, ta, tb)
+    return node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
+end
+
+"""
+    _groups_concurrent(run, ctx, node) -> Bool
+
+Whether the groups of `node` run on threads (D238, Rust's D208): with more
+than one executor thread and more than one group, when the child holds only
+leaves without `dt_scope` (their own executors), solves, maps that write no
+parameter (D146: the groups would share the parameters), sequences, Strang
+splittings and fixed-`n` subcycles, and the run integrates no functional
+(whose sum order would change), differentiates nothing and samples nothing
+(spec/methods.md §18.4). Every group then starts
+from the subcycle's start state and, by rule 23, reads nothing another group
+writes, so the groups are independent work.
+"""
+function _groups_concurrent(run, ctx, node::GroupedSubcycleNode)
+    (node.threads > 1 && length(node.children) > 1) || return false
+    (ctx.sample === nothing && run.functional === nothing && !run.wrt_u0 && isempty(run.wrt_p)) || return false
+    for c in node.children, n in allnodes(c)
+        n isa _GROUP_CHILD_NODES || return false
+        n isa LeafNode && n.scope !== nothing && return false
+        n isa MapNode && !isempty(param_writes(n.op)) && return false
+    end
+    return true
+end
+
+"""
+    _advance_groups_threaded!(run, ctx, node, u, ta, tb) -> (u, counts)
+
+The groups of `node` over `[ta, tb]` on `node.threads` tasks (D238, Rust's
+D208 and D216): the tasks take the groups from a shared counter, costliest
+first by each group's wall time in the invocation before, each group on its
+own copy of the start state `u`, with its own counters, parameters and tape
+and the occurrence counters at the subcycle's start. The results are merged
+in group order, so the run is bit for bit the run with the groups one after
+another: each group's elements that differ from `u` (the ones it writes, as
+no other group writes them), its statistics, its tape records with each
+invocation path's occurrence number continued from the groups before it
+(spec/tape.md §1), and the first error in group order.
+"""
+function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, tb)
+    G = length(node.children)
+    occ0 = copy(ctx.occ)
+    order = sortperm(node.costs; rev = true, alg = Base.Sort.DEFAULT_STABLE)
+    results = Vector{Any}(nothing, G)
+    failures = Vector{Any}(nothing, G)
+    next = Threads.Atomic{Int}(1)
+    # The first failed group in group order: a group after it never starts,
+    # since nothing takes its results.
+    failed = Threads.Atomic{Int}(G + 1)
+    # A task starts with empty task-local storage; each takes the caller's
+    # scopes (a group opens its own inside them).
+    outer = copy(task_local_storage())
+    nt = min(node.threads, G, Threads.nthreads())
+    tasks = map(1:nt) do _
+        Threads.@spawn begin
+            tls = task_local_storage()
+            for (k, v) in outer
+                tls[k] = v
+            end
+            # Each thread keeps its own band values (`band_cache`).
+            tls[:esi_group_threaded] = true
+            while true
+                i = Threads.atomic_add!(next, 1)
+                i > G && break
+                γ = order[i]
+                γ > failed[] && continue
+                t0 = time_ns()
+                try
+                    grun = _group_run(run)
+                    gtape = Tape()
+                    # A leaf counts its steps into the run where it records
+                    # on the run's tape (not in a trial's scratch context).
+                    ctx.mode.tape === run.tape && (grun.tape = gtape)
+                    gctx = ExecCtx(ctx.k, ctx.Δmacro, copy(occ0), ForwardMode(gtape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+                    # The child writes no parameter, so a group's array
+                    # parameters are fixed for its run, as a scoped leaf's
+                    # are: its documents fill their array inputs once per
+                    # forcing set, in a scope of the group's own, instead of
+                    # comparing them at every call under one shared lock.
+                    uγ, n = task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
+                        _run_group(grun, gctx, node, γ, copy(u), ta, tb)
+                    end
+                    results[γ] = (u = uγ, n = n, run = grun, tape = gctx.mode.tape, occ = gctx.occ)
+                catch err
+                    failures[γ] = CapturedException(err, catch_backtrace())
+                    Threads.atomic_min!(failed, γ)
+                end
+                node.costs[γ] = (time_ns() - t0) / 1.0e9
+            end
+        end
+    end
+    foreach(wait, tasks)
+    k = findfirst(!isnothing, failures)
+    k === nothing || throw(failures[k].ex)
+    out = copy(u)
+    counts = Int[]
+    shift = Dict{String, Int}()
+    tape = ctx.mode.tape
+    for γ in 1:G
+        r = results[γ]
+        @inbounds for j in eachindex(out, r.u)
+            r.u[j] === u[j] || (out[j] = r.u[j])
+        end
+        push!(counts, r.n)
+        for rec in r.tape.records
+            push!(tape, _shift_path(rec, shift))
+        end
+        for (id, c) in r.occ
+            shift[id] = get(shift, id, 0) + c - get(occ0, id, 0)
+        end
+        run.accepted += r.run.accepted
+        run.rejected += r.run.rejected
+        run.nf += r.run.nf
+        append!(run.pending_outputs, r.run.pending_outputs)
+    end
+    for (id, d) in shift
+        ctx.occ[id] = get(occ0, id, 0) + d
+    end
+    return out, counts
+end
+
+"""A group's own run on a thread (D238): `run` with zero counters, no pending outputs and its own copy of the current parameters (and, set by the caller, its own tape)."""
+function _group_run(run::Run)
+    g = Run((getfield(run, f) for f in fieldnames(Run))...)
+    g.accepted, g.rejected, g.nf, g.q = 0, 0, 0, 0.0
+    g.pending_outputs = similar(run.pending_outputs, 0)
+    g.pcur = _pcopy(run)
+    return g
+end
+
+"""
+The tape record `rec` of a group run on a thread (D238) with its path's
+occurrence number moved past the occurrences of the groups before it (`shift`,
+by node id), as the run with the groups one after another numbers it.
+"""
+function _shift_path(rec, shift)
+    path = rec.path
+    slash = findfirst('/', path)
+    rest = path[(slash + 1):end]
+    m = match(r"^(.*)#(\d+)$", rest)
+    id, occ = m === nothing ? (rest, 0) : (String(m.captures[1]), parse(Int, m.captures[2]))
+    d = get(shift, id, 0)
+    d == 0 && return rec
+    np = invocation_path(parse(Int, path[1:(slash - 1)]), id, occ + d)
+    if ismutable(rec)
+        rec.path = np
+        return rec
+    end
+    T = typeof(rec)
+    return T((f === :path ? np : getfield(rec, f) for f in fieldnames(T))...)
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
