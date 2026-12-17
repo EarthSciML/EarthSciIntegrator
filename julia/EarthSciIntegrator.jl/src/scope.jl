@@ -233,11 +233,13 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             inputs.fs[] = fs
         end
         profiled = _profile_document_start()
+        served = 0
         try
             EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
+            served = nb
             return g(w.du, L)
         finally
-            _profile_document_stop(profiled, d.path, :lanes, nb)
+            _profile_document_stop(profiled, d.path, :lanes, served)
         end
     finally
         # Reuse the slices without keeping full forcing buffers alive in the pool.
@@ -598,6 +600,7 @@ function eval_group!(b::Batcher, d::LaneDoc, lanes::AbstractVector{Int})
             lane1 = lanes[c0 + 1]
             fs = b.fs[lane1]::EarthSciAST.ForcingSet
             profiled = _profile_document_start()
+            served = 0
             try
                 EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, b.P[lane1], view(w.ts, 1:nb), fs, w.cells, nb)
                 for l in 1:nb
@@ -606,8 +609,9 @@ function eval_group!(b::Batcher, d::LaneDoc, lanes::AbstractVector{Int})
                         out[e] = w.du[(e - 1) * L + l]
                     end
                 end
+                served = nb
             finally
-                _profile_document_stop(profiled, d.path, :lanes, nb)
+                _profile_document_stop(profiled, d.path, :lanes, served)
             end
             c0 += nb
         end

@@ -376,7 +376,7 @@ fn profile_counts() {
 fn xla_profile() {
     use earthsci_integrator::forcing::DataOptions;
     use earthsci_integrator::planned::load_plan_with;
-    use earthsci_integrator::xla_step::StepBackend;
+    use earthsci_integrator::xla_step::{host_replays, StepBackend};
 
     let rc = fixtures().join("toy_source_decay_map/map.run.json");
     let dir = scratch("xla_profile");
@@ -407,4 +407,25 @@ fn xla_profile() {
         assert_eq!(r[section], json!([]), "{section}");
     }
     assert!(profile::format_table(&r).contains("detailed counters unavailable"));
+
+    // With only the final output requested, the source overflows on the
+    // third macro step, after two unobserved boundaries in the same call.
+    spec.output_times = vec![spec.tspan.1];
+    let mut p = spec.problem.p.clone();
+    let a = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|n| n == "Box.a")
+        .unwrap();
+    p[a] = 1.55e308;
+    let before = host_replays();
+    profile::reset();
+    profile::set_enabled(true);
+    let run = spec.forward(&spec.u0(), &p);
+    profile::set_enabled(false);
+    let error = run.unwrap_err().to_string();
+    assert!(error.contains("returned Unstable at 2/"), "{error}");
+    assert_eq!(host_replays(), before + 1);
+    assert_eq!(profile::report()["run"]["macro_steps"], json!(2));
 }

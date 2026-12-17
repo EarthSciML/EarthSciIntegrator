@@ -603,6 +603,20 @@ end
             @test x == o
             x == o || @info "m3.failing.late_throw $v differs from $(variants("cell")[1])"
         end
+        function rhs_profile(variant)
+            run, _ = m3_build(case, variant)
+            profile_reset!()
+            profile_enable!()
+            try
+                @test forward_catching(run) isa DomainError
+            finally
+                profile_enable!(false)
+            end
+            return only(d for d in profile_report()["documents"] if d["document"] == "cells.rhs" && d["at"] == "lanes")
+        end
+        single, batched = rhs_profile.(variants("cell")[1:2])
+        @test single["evaluations"] > single["served"]
+        @test single["served"] == batched["served"]
     end
 end
 

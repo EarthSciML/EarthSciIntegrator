@@ -186,7 +186,7 @@ impl LaneDoc {
             .array_inputs
             .forcing_set(&self.prog, timeline.at(t), p)
             .and_then(|fs| {
-                crate::profile::document(&self.label, crate::profile::At::Lanes, nb, || {
+                crate::profile::lane_document(&self.label, nb, || {
                     self.lanes.eval_into(
                         &s.u,
                         &s.aux,
@@ -871,7 +871,7 @@ impl LaneDoc {
         s.p.extend_from_slice(&chunk[0].p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::profile::document(&self.label, crate::profile::At::Lanes, nb, || {
+        crate::profile::lane_document(&self.label, nb, || {
             self.lanes.eval_times_into(
                 &s.u,
                 &s.aux,

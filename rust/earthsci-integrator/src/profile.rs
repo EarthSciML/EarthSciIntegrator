@@ -323,6 +323,26 @@ impl Drop for Span<'_> {
 /// serving `served` cells or lanes (0 over the whole domain).
 #[inline]
 pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() -> R) -> R {
+    timed_document(name, at, f, |_| served)
+}
+
+/// Counts and times every lane evaluation, including calls that produce no output.
+#[inline]
+pub(crate) fn lane_document<R, E>(
+    name: &str,
+    lanes: usize,
+    f: impl FnOnce() -> Result<R, E>,
+) -> Result<R, E> {
+    timed_document(name, At::Lanes, f, |r| if r.is_ok() { lanes } else { 0 })
+}
+
+#[inline]
+fn timed_document<R>(
+    name: &str,
+    at: At,
+    f: impl FnOnce() -> R,
+    served: impl FnOnce(&R) -> usize,
+) -> R {
     if !active() {
         return f();
     }
@@ -335,7 +355,7 @@ pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() ->
     }
     let d = &mut t.documents.get_mut(name).expect("inserted")[at as usize];
     d.evaluations += 1;
-    d.served += served as u64;
+    d.served += served(&r) as u64;
     d.seconds += dt;
     r
 }
