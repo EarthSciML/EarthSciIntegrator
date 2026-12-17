@@ -30,6 +30,22 @@ function EarthSciIntegrator.rhs!(o::ObserveZarr, out, u, p, t)
     return EarthSciIntegrator.rhs!(o.op, out, u, p, t)
 end
 
+@testset "planned output accepts integral times written as JSON integers" begin
+    mktempdir() do dir
+        plan_dir = zarr_fixture(dir)
+        pp = EarthSciIntegrator.plan_problem(plan_dir)
+        plan = deepcopy(pp.plan)
+        # The Rust planner writes an integral time as a JSON integer.
+        plan["output"]["times"] = Any[1, 2, 3]
+        for (i, sink) in enumerate(plan["output"]["sinks"])
+            sink["times"] = i == 1 ? Any[1, 2, 3] : Any[2, 3]
+        end
+        out = EarthSciIntegrator.planned_output(plan, pp.layout, (0.0, 3.0))
+        @test out.times == [1.0, 2.0, 3.0]
+        @test out.times isa Vector{Float64}
+    end
+end
+
 @testset "Planned Zarr output" begin
     mktempdir() do dir
         plan_dir = zarr_fixture(dir)
