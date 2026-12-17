@@ -77,6 +77,7 @@ jobs:
           PROJECTS: ${{ hashFiles('julia/EarthSciIntegrator.jl/Project.toml', 'julia/EarthSciIntegrator.jl/test/Project.toml') }}
         run: bash tools/julia-depot-cache.sh key "$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore Julia depot
+        id: julia-cache
         uses: actions/cache/restore@v6
         with:
           path: &julia-depot |
@@ -104,6 +105,7 @@ jobs:
         # in parallel (spec/partitioning.md §9.1); the tests check that they do.
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
+        # Keep EarthSciAST's default workload to reuse restored package images.
         run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
@@ -116,7 +118,10 @@ jobs:
           bash tools/julia-depot-cache.sh snapshot ~/.julia > "$RUNNER_TEMP/julia-depot.after"
           bash tools/julia-depot-cache.sh changed "$RUNNER_TEMP/julia-depot.before" "$RUNNER_TEMP/julia-depot.after" >> "$GITHUB_OUTPUT"
       - name: Save Julia depot
-        if: ${{ !cancelled() && steps.julia-depot-changed.outputs.changed == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' &&
+          (steps.julia-depot-changed.outputs.changed == 'true' ||
+          startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v2-')) }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
