@@ -556,7 +556,7 @@ BandCache() = BandCache(false, NaN, (0, 0), nothing, nothing, Float64[], Float64
 """
     band_cache(c::BandCache) -> BandCache
 
-The cache a call uses: `c`, or, in a group run on a thread (D238), the
+The cache a call uses: `c`, or, in a group run on a thread (D239), the
 calling thread's own cache beside it. The groups share their operators'
 caches (D233: nothing a group holds grows with the domain), and groups on
 threads would otherwise evict each other's values at every call. Every
@@ -1130,7 +1130,7 @@ function with_full_state(f, o::LeafOperator, x)
     end
     if get(task_local_storage(), :esi_group_cells, nothing) !== nothing
         # A grouped subcycle runs its groups one after another (D196), or
-        # each on its own copy of the state on a thread (D238), so a
+        # each on its own copy of the state on a thread (D239), so a
         # group's call writes the leaf's `x` into the background for the
         # length of the call and puts back what was there, rather than
         # copying the whole model state for each call: the call sees the

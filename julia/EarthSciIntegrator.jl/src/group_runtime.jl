@@ -208,7 +208,7 @@ mutable struct GroupedSubcycleNode <: Node
     writes::Vector{Vector{Int}}      # the child's writes from the plan's group_dims
     controllers::Vector{Dict{String, ControllerState}}
     cells::Vector{Any}               # per group, its GroupCells; nothing without group or a cell program
-    # D238: the executor threads its groups may run on (a run-time option,
+    # D239: the executor threads its groups may run on (a run-time option,
     # `build_run`'s `threads`), and each group's wall time in the invocation
     # before, which hands the groups to the threads costliest first (D216).
     threads::Int
@@ -373,7 +373,7 @@ struct GroupCells
     cells::Matrix{Int32}
     # The group's own memo of `programs`' entries, by program: a group runs
     # on one task at a time, so it reads this without the shared lock, which
-    # groups on threads (D238) would otherwise take at every evaluation.
+    # groups on threads (D239) would otherwise take at every evaluation.
     memo::IdDict{Any, Any}
 end
 GroupCells(programs::CellPrograms, cells::Matrix{Int32}) = GroupCells(programs, cells, IdDict{Any, Any}())
@@ -576,7 +576,7 @@ end
 """
     _groups_concurrent(run, ctx, node) -> Bool
 
-Whether the groups of `node` run on threads (D238, Rust's D208): with more
+Whether the groups of `node` run on threads (D239, Rust's D208): with more
 than one executor thread and more than one group, when the child holds only
 leaves without `dt_scope` (their own executors), solves, maps that write no
 parameter (D146: the groups would share the parameters), sequences, Strang
@@ -600,7 +600,7 @@ end
 """
     _advance_groups_threaded!(run, ctx, node, u, ta, tb) -> (u, counts)
 
-The groups of `node` over `[ta, tb]` on `node.threads` tasks (D238, Rust's
+The groups of `node` over `[ta, tb]` on `node.threads` tasks (D239, Rust's
 D208 and D216): the tasks take the groups from a shared counter, costliest
 first by each group's wall time in the invocation before, each group on its
 own copy of the start state `u`, with its own counters, parameters and tape
@@ -697,7 +697,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     return out, counts
 end
 
-"""A group's own run on a thread (D238): `run` with zero counters, no pending outputs and its own copy of the current parameters (and, set by the caller, its own tape)."""
+"""A group's own run on a thread (D239): `run` with zero counters, no pending outputs and its own copy of the current parameters (and, set by the caller, its own tape)."""
 function _group_run(run::Run)
     g = Run((getfield(run, f) for f in fieldnames(Run))...)
     g.accepted, g.rejected, g.nf, g.q = 0, 0, 0, 0.0
@@ -707,7 +707,7 @@ function _group_run(run::Run)
 end
 
 """
-The invocation `path` of a group run on a thread (D238) with its occurrence
+The invocation `path` of a group run on a thread (D239) with its occurrence
 number moved past the occurrences of the earlier groups (`shift`, by node id).
 """
 function _shift_path(path::String, shift)

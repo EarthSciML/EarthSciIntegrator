@@ -418,7 +418,7 @@ function SG.frozen_values(l::SGFailingLimit, u, p, t)
     return [[l.value]]
 end
 
-@testset "groups on threads are the groups one after another (D238)" begin
+@testset "groups on threads are the groups one after another (D239)" begin
     for case in ("limits", "faq", "tolerance")
         @testset "$case" begin
             config = JSON.parsefile(joinpath(SG_FIX, "$case.run.json"))

@@ -1088,7 +1088,9 @@ bound from the backend).
 function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
     leaf_of = advancing_leaf(root)
     fonly = frozen_only(root)
-    split = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in vcat(operator_refs(n), frozen_refs(n)))
+    # D175: the operators a split node advances; its frozen operators are
+    # classified as frozen (D151) below, as Rust's planner does.
+    split = Set{String}(o for n in allnodes(root) if is_split(n) for (o, _) in operator_refs(n))
     hint = ctx.model.file.solver === nothing ? nothing : ctx.model.file.solver.stiffness
     stiff = Dict{String, Tuple{Symbol, String}}()
     for o in sort!(collect(keys(ctx.ops)))
@@ -1096,6 +1098,10 @@ function operator_stiffness!(ctx, root::SNode, Δ::Dict{String, Float64})
         is_algebraic(op) && continue            # an algebraic operator has no stiffness (§5.5.2)
         if !haskey(leaf_of, o) && o in split
             stiff[o] = (:nonstiff, "split_explicit")
+            continue
+        end
+        if !haskey(leaf_of, o) && o in fonly
+            stiff[o] = (:nonstiff, "frozen")       # D151, as below
             continue
         end
         n = leaf_of[o]
