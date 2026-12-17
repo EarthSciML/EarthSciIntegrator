@@ -1277,9 +1277,9 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     φold = zeros(nz)
     aold = zeros(nz)
     g = zeros(nz)
-    # The iterate's model state for an evaluation at cells, kept across the
-    # passes: a pass writes its unknowns (the rest is `u`'s throughout).
-    xz = cells === nothing ? nothing : Float64.(u)
+    # The iterate's model state, copied on the first partial-cell pass and
+    # reused on subsequent passes.
+    xz = nothing
     on = cells === nothing ? nothing : falses(size(cells.cells, 2))
     for k in 1:m.maxiter
         # D190: a pass evaluates the documents at the cells of the blocks
@@ -1298,6 +1298,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             k > 1 && (vals = frozen_values(F, _with_z(u, dofs, z), p, t))
             g = residual_at(ops, dofs, u, z, p, t)
         else
+            xz === nothing && (xz = Float64.(u))
             x = _place_z!(xz, dofs, z)
             k > 1 && relax_frozen!(vals, cells, x, p, t, act)
             relax_residual!(g, cells, x, p, t, act)

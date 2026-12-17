@@ -336,6 +336,23 @@ end
         rec = _solve_record(run)
         @test rec.iterations == 9
         @test rec.active["Salt.E"][1] == [1]
+        if isdefined(AR.EarthSciAST, :cell_program)
+            @testset "a one-cell relax solve makes no partial-pass state copy" begin
+                node = run.root
+                op = only(node.ops)
+                keep = Set(node.info.dofs[node.cells.cell_of .== 1])
+                info = AR.restrict_info(node.info, keep)
+                cells = AR.relax_cells(op, info, ["cell"])
+                @test size(cells.cells, 2) == 1
+                u = Float64.(run.u0)
+                z0 = u[info.dofs]
+                a, b = ARReadState(u, Int[]), ARReadState(u, Int[])
+                plain = AR.run_solve(node.ops, info, a, run.p, 0.0, node.method, z0, z0, pp.prob.pnames)
+                scoped = AR.run_solve(node.ops, info, b, run.p, 0.0, node.method, z0, z0, pp.prob.pnames; cells)
+                @test (scoped.z, scoped.ok, scoped.iterations) == (plain.z, true, 4)
+                @test b.reads == a.reads
+            end
+        end
         run, pp = _run_case("box_relax_group", "ungrouped")
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9

@@ -79,7 +79,6 @@ struct GroupMap{M <: AbstractMapOperator} <: AbstractMapOperator
     keep::Vector{Int}
     writes::Union{Nothing, Vector{Tuple{Int, Int}}}
 end
-GroupMap(op::AbstractMapOperator, keep::Vector{Int}) = GroupMap(op, keep, group_map_writes(op, keep))
 opname(g::GroupMap) = opname(g.op)
 mask_length(g::GroupMap, N) = mask_length(g.op, N)
 param_writes(::GroupMap) = Int[]
@@ -93,23 +92,41 @@ function apply!(g::GroupMap, out, mask, u, p, t, Δ)
 end
 
 """
-The elements of the planned map `op` at the group's DOFs `keep`, as
-[`GroupMap`](@ref)'s `writes`: target by target, in element order, each
-target element in `keep` with its frozen observed's element (the observed's
-one element for a target the map fills from a scalar). `nothing` when a
-target and its observed differ in length otherwise, which [`apply!`](@ref)
-of the map refuses.
+The planned map's assignments for each group, in target and element order.
+`group_of[d]` is the group of model DOF `d`, or zero outside the groups.
+Each assignment pairs the target DOF with its frozen observed's element
+(the same element for all assignments from a scalar). Return `nothing` for
+other operators or a target whose length is incompatible with its source.
 """
-group_map_writes(op, keep) = nothing
-function group_map_writes(op::PlannedMap, keep::Vector{Int})
+group_map_writes(op, group_of, n) = nothing
+function group_map_writes(op::PlannedMap, group_of, n)
     F = op.F::FrozenDocs
-    kept = Set(keep)
-    out = Tuple{Int, Int}[]
+    out = [Tuple{Int, Int}[] for _ in 1:n]
     for (ds, fd) in zip(op.targets, F.fdofs)
         isempty(ds) && continue     # a parameter target writes no state (D146)
         (length(fd) == length(ds) || length(fd) == 1) || return nothing
         for (e, d) in enumerate(ds)
-            d in kept && push!(out, (d, fd[length(fd) == 1 ? 1 : e]))
+            γ = get(group_of, d, 0)
+            γ == 0 || push!(out[γ], (d, fd[length(fd) == 1 ? 1 : e]))
+        end
+    end
+    return out
+end
+
+"""Restrict the maps to all groups, visiting each planned map's targets once."""
+function restrict_maps(maps, keeps)
+    group_of = Dict{Int, Int}()
+    if any(m -> m isa PlannedMap, values(maps))
+        sizehint!(group_of, sum(length, keeps; init = 0))
+        for (γ, keep) in enumerate(keeps), d in keep
+            group_of[d] = γ
+        end
+    end
+    out = [Dict{String, AbstractMapOperator}() for _ in keeps]
+    for (name, op) in maps
+        writes = group_map_writes(op, group_of, length(keeps))
+        for (γ, keep) in enumerate(keeps)
+            out[γ][name] = GroupMap(op, keep, writes === nothing ? nothing : writes[γ])
         end
     end
     return out
@@ -174,18 +191,17 @@ function _group_limit_value(g::GroupLimit, F::FrozenDocs, u, p, t, fs)
 end
 
 """
-    restrict_problem(prob, keep, γ, n) -> ToyProblem
+    restrict_problem(prob, keep, γ, n, maps) -> ToyProblem
 
 The problem as the child at group `γ` of `n` sees it (spec/methods.md
 §18.1): its planned operators write the group's DOFs `keep`, its solves'
 unknowns are the group's, its maps assign the group's targets and its
 limits take their values at the group.
 """
-function restrict_problem(prob::ToyProblem, kept::Vector{Int}, γ::Int, n::Int)
+function restrict_problem(prob::ToyProblem, kept::Vector{Int}, γ::Int, n::Int, maps)
     keep = Set(kept)
     ops = Dict{String, AbstractOperator}(k => restrict_operator(o, keep) for (k, o) in prob.operators)
     alg = Dict{String, Any}(k => restrict_info(i, keep) for (k, i) in prob.algebraic)
-    maps = Dict{String, AbstractMapOperator}(k => GroupMap(m, kept) for (k, m) in prob.maps)
     lims = Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits)
     return ToyProblem(
         prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan, ops, maps, prob.variables,
@@ -324,7 +340,8 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         gcells = Any[GroupCells(cps, c) for c in group_cells(sizes)]
     end
     ng = keeps === nothing ? 1 : length(keeps)
-    probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng) for γ in 1:ng]
+    maps = keeps === nothing ? nothing : restrict_maps(prob.maps, keeps)
+    probs = keeps === nothing ? [prob] : [restrict_problem(prob, keeps[γ], γ, ng, maps[γ]) for γ in 1:ng]
     kids = Node[build_node(spec["subcycle"], probs[γ], "$path.subcycle", pools) for γ in 1:ng]
     keeps !== nothing && has_increments(allnodes(kids[1])) &&
         throw(ConfigError("subcycle $id: uses_increment inside a grouped subcycle (subcycle_group_invalid)"))
