@@ -22,8 +22,8 @@ using Test
                 "equations" => [
                     Dict("lhs" => Dict("op" => "D", "args" => ["M.x"], "wrt" => "t"), "rhs" => "M.a"),
                     Dict("lhs" => Dict("op" => "ic", "args" => ["M.x"]), "rhs" => "M.a"),
-                    # The native compiler requires literal subscripts for
-                    # live array parameters here. Select with the scalar.
+                    # Use constant subscripts for live array reads and let
+                    # the served scalar select the entry.
                     Dict(
                         "lhs" => Dict("op" => "D", "args" => ["M.y"], "wrt" => "t"),
                         "rhs" => Dict(
