@@ -28,10 +28,15 @@ case "$1" in
     # month, restore the newest saved depot and give each save its own key.
     # A fresh prefix each UTC month drops superseded package and artifact
     # trees from subsequent archives.
-    base="integrator-julia-v2-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECTS"
+    platform="$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION"
+    # Pkg resolves the current projects and Julia validates each package
+    # image, so a project edit can reuse the same month's depot.
+    base="integrator-julia-v3-$platform"
+    legacy="integrator-julia-v2-$platform-$PROJECTS"
     prefix="$base-$2"
     printf 'key=%s-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-    restore_keys="$prefix-"
+    # Bootstrap the shared key from an existing project-specific depot.
+    restore_keys="$prefix-"$'\n'"$legacy-$2-"
 
     # A reusable workflow inherits the caller's workflow ref and push event.
     if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
@@ -41,7 +46,7 @@ case "$1" in
       # Restore-only jobs can reuse last month's depot while main seeds a
       # fresh one. Keep the writer scoped to the current month for pruning.
       previous_month=$(date -u -d "$2-01 -1 month" +%Y-%m)
-      restore_keys+=$'\n'"$base-$previous_month-"
+      restore_keys+=$'\n'"$base-$previous_month-"$'\n'"$legacy-$previous_month-"
     fi
     printf 'restore-keys<<EOF\n%s\nEOF\n' "$restore_keys"
     ;;
