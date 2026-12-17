@@ -51,16 +51,15 @@ fn planned_gradient(id: &str, rtol: f64) {
     }
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
-    // Resolve the model relative to the cases file before writing the run config.
+    // Resolve the model relative to the cases file before writing the scratch config.
     let model_path = m2_dir
         .join(rc["model"].as_str().unwrap())
         .canonicalize()
         .unwrap();
-    rc["model"] = Value::from(model_path.to_string_lossy().into_owned());
+    rc["model"] = Value::from(model_path.to_str().unwrap());
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
-    let cfgdir = base.join("m2");
-    std::fs::create_dir_all(&cfgdir).unwrap();
-    let rcpath = cfgdir.join(format!("{id}.json"));
+    std::fs::create_dir_all(&base).unwrap();
+    let rcpath = base.join(format!("{id}.json"));
     std::fs::write(&rcpath, serde_json::to_string(&rc).unwrap()).unwrap();
     let dir = base.join(id);
     let _ = std::fs::remove_dir_all(&dir);
