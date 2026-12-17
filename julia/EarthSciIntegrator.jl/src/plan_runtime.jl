@@ -739,9 +739,7 @@ end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
-        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
-    end
+    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, u), p, t, fs)
 end
 
 """

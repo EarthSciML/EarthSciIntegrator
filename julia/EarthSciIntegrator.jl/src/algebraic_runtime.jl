@@ -90,10 +90,13 @@ end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
 function frozen_values(F::FrozenDocs, x, p, t, fs = nothing)
-    return evaluate(F.resid, frozen_state_vector(F, x), p, t, fs) do du
-        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
-    end
+    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, x), p, t, fs)
 end
+
+# Each frozen observed's values from the frozen document's output `du`: a
+# function barrier, as `F.resid` is untyped and its `perm` would otherwise be
+# looked up once per element.
+_frozen_slots(du, perm::Vector{Int}, fdofs) = [Float64[du[perm[k]] for k in ds] for ds in fdofs]
 
 """A step limit that samples data at the start of the step it sizes."""
 struct PlannedLimit
