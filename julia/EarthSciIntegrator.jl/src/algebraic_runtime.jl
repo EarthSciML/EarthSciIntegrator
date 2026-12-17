@@ -90,10 +90,13 @@ end
 
 """The values of the frozen observeds `O_m` at the model state `x` (spec/plan.md §6.5), each column-major."""
 function frozen_values(F::FrozenDocs, x, p, t, fs = nothing)
-    return evaluate(F.resid, frozen_state_vector(F, x), p, t, fs) do du
-        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
-    end
+    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, x), p, t, fs)
 end
+
+# Each frozen observed's values from the frozen document's output `du`: a
+# function barrier, as `F.resid` is untyped and its `perm` would otherwise be
+# looked up once per element.
+_frozen_slots(du, perm::Vector{Int}, fdofs) = [Float64[du[perm[k]] for k in ds] for ds in fdofs]
 
 """A step limit that samples data at the start of the step it sizes."""
 struct PlannedLimit
@@ -291,6 +294,7 @@ struct SolveMethod
     accept::Bool                     # on_maxiter accept (D173): an attempt that reaches maxiter keeps its last iterate
     dt_min::Float64                  # ptc.dt_min (D234): the least pseudo-time step; 0 for no floor
     shift::Union{Nothing, Float64}   # newton.shift (D235): the factor of the residual-tied diagonal shift; nothing without it
+    chord::Bool                      # newton.chord (D220): keep the last formed Jacobian while the residual contracts
 end
 
 """
@@ -373,7 +377,6 @@ function SolveMethod(m::AbstractDict, id)
     block = ls isa AbstractDict && (haskey(ls, "block_lu") || haskey(ls, "sparse_block_lu"))
     pivot = ls isa AbstractDict && haskey(ls, "block_lu") ? Bool(get(ls["block_lu"], "pivot", true)) : true
     p = get(m, "ptc", Dict{String, Any}())
-    _refuse_chord(m)
     for a in get(m, "recover", Any[])
         a isa AbstractDict && haskey(a, "method") && _shift(a["method"])
     end
@@ -385,17 +388,18 @@ function SolveMethod(m::AbstractDict, id)
         Bool(get(get(m, "newton", Dict{String, Any}()), "inexact", false)), _gmres_options(ls),
         get(m, "step_scope", "global") == "block",
         haskey(m, "relax") ? _relax_options(m["relax"]) : nothing,
-        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m)
+        get(m, "on_maxiter", "fail") == "accept", Float64(get(p, "dt_min", 0.0)), _shift(m), _chord(m)
     )
 end
 
-"""`newton.chord` (D220) is not implemented in the Julia runtime yet: refused."""
-function _refuse_chord(m::AbstractDict)
-    n = get(m, "newton", nothing)
-    n isa AbstractDict && get(n, "chord", false) === true &&
-        throw(ConfigError("solve: newton.chord is not implemented in the Julia runtime (D220)"))
-    return nothing
-end
+"""`newton.chord` (D220): whether the Newton iteration keeps its last formed Jacobian."""
+_chord(m::AbstractDict) = Bool(get(get(m, "newton", Dict{String, Any}()), "chord", false))
+
+"""
+The least contraction of ‖R‖∞ per iteration for which `newton.chord` keeps
+its Jacobian (spec/methods.md §15.3, D220).
+"""
+const CHORD_RATE = 0.5
 
 """`converged.norm` as the plan resolves it (spec/plan.md §7.1, D137): `nothing` for `l2`, else `(stride, count)`."""
 # `stride` and `count` are written by the planner (spec/plan.md §7.1); they are
@@ -434,14 +438,13 @@ kind, options, `linesearch` and `maxiter`, with the node's `converged`,
 `linsolve` and `scale`.
 """
 function recover_method(m::SolveMethod, mm::AbstractDict)
-    _refuse_chord(mm)
     kind = haskey(mm, "ptc") ? :ptc : :newton
     p = get(mm, "ptc", Dict{String, Any}())
     return SolveMethod(
         kind, Float64(get(p, "dt0", 1.0e-3)), _growth(get(p, "growth", 2.0)),
         Symbol(get(mm, "linesearch", "none")), m.tol, m.relchange, m.rctol, m.rcnorm, Int(get(mm, "maxiter", 100)),
         Any[], m.pivot, m.block, m.scale, Bool(get(get(mm, "newton", Dict{String, Any}()), "inexact", false)), m.gmres,
-        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm)
+        m.per_block, nothing, false, Float64(get(p, "dt_min", 0.0)), _shift(mm), _chord(mm)
     )
 end
 
@@ -1011,6 +1014,11 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     δ = fill(m.dt0, ng)
     nr_prev, η_prev = nothing, 0.5
     obar = nothing
+    # newton.chord (D220): the last formed Jacobian (scaled), and whether
+    # this iteration forms a new one.
+    chord = m.chord && m.kind === :newton
+    kept = nothing
+    fresh = true
     for k in 1:m.maxiter
         # underrelax_frozen (D139): the picard step solves the frozen system
         # at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)), its residual
@@ -1038,12 +1046,18 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             end
             gk = g .+ d .* sh
             rk = _R(z, gk, l, h)
+        elseif chord && !fresh
+            # A copy: a Krylov step removes the held rows' entries from A.
+            A = copy(kept)
         else
             A = m.kind === :picard ? frozen_jacobian(F, _with_z(u, dofs, z), length(z), p, t) :
                 residual_jacobian(ops, dofs, u, z, p, t)
         end
-        for (rc, v) in A
-            A[rc] = v * d[rc[1]]
+        if !chord || fresh
+            for (rc, v) in A
+                A[rc] = v * d[rc[1]]
+            end
+            chord && (kept = copy(A))
         end
         if m.kind === :ptc
             # A component held at a bound by an outward rate does not move (§15.4).
@@ -1153,8 +1167,16 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             z = _proj(Float64[z[i] + α[grp[i]] * s[i] for i in eachindex(z)], l, h)
             g = G(z)
             r = _R(z, g, l, h)
+            n_prev = n
             n = _ninf(r)
             isfinite(n) || return z, false, k
+            # D220: a new Jacobian after a cut step, a residual that did not
+            # halve, or a change of the rows held at bounds (the free rows'
+            # submatrix of the kept Jacobian can be singular there).
+            fresh = chord && (
+                any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
+                    any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+            )
         end
         if m.relchange == 0
             conv(z, g) <= m.tol && return z, true, k

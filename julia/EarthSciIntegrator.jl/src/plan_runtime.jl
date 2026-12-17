@@ -861,9 +861,7 @@ end
 
 function held_values(h::HeldInputs, u, p, t, F = h.values)
     fs = h.forcing === nothing ? nothing : forcing_set_for(h.forcing, F.resid.prog, Float64(t), h.fs)
-    return evaluate(F.resid, frozen_state_vector(F, u), p, t, fs) do du
-        [Float64[du[F.resid.perm[k]] for k in ds] for ds in F.fdofs]
-    end
+    return evaluate(du -> _frozen_slots(du, F.resid.perm, F.fdofs), F.resid, frozen_state_vector(F, u), p, t, fs)
 end
 
 """
@@ -1580,14 +1578,15 @@ end
 
 What a run of a plan needs besides its schedule: the problem (a
 [`ToyProblem`](@ref) container holding the planned operators, the canonical
-initial state and the model's parameters), the parsed `plan.json`, and the
-canonical layout.
+initial state and the model's parameters), the parsed `plan.json`, the
+canonical layout, and the shapes of arrays in the parameter vector.
 """
 struct PlanProblem
     prob::ToyProblem
     plan::AbstractDict
     layout::DofLayout
     forcing::Union{Nothing, ForcingRuntime}
+    array_extents::Dict{String, Vector{Int}}
 end
 
 function increment_parameters(node, out = Set{String}())
@@ -1604,7 +1603,7 @@ function increment_parameters(node, out = Set{String}())
 end
 
 """
-    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing) -> PlanProblem
+    plan_problem(dir; cache = nothing, threads = 1, eager_jacobians = false, fields = String[], adjoint = nothing, array_parameters = false) -> PlanProblem
 
 Build every operator the resolved schedule of the plan in `dir` names, from
 its entry `operators.<name>` and its documents `derived/<name>.rhs.esm` and
@@ -1625,13 +1624,16 @@ EarthSciIO's cache under `cache_root` (default `dir/data-cache`) and the
 source-name-to-URL-template map `url_overrides`. These three are run-time
 options, in neither the run config nor the plan. Array inputs are selected by
 `fields` and by the `fields:` patterns in `adjoint.wrt`, using the plan's
-`output.adjoint` when the caller supplies no adjoint.
+`output.adjoint` when the caller supplies no adjoint. `array_parameters =
+true` selects every array parameter a derived document reads that is not
+data-fed: a run of the loaded plan may then set any of them (D218,
+[`serve_plan`](@ref)).
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
         cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
         threads::Integer = 1, eager_jacobians::Bool = false, fields::AbstractVector{<:AbstractString} = String[],
-        adjoint = nothing
+        adjoint = nothing, array_parameters::Bool = false
     )
     threads >= 1 || throw(ConfigError("threads = $threads: at least one executor thread"))
     rhs_workers = hasmethod(EarthSciAST.rhs_workspace, Tuple{EarthSciAST.RhsProgram, Int}) ?
@@ -1651,9 +1653,10 @@ function plan_problem(
     adjoint = plan_adjoint(plan, adjoint)
     wrt = adjoint === nothing ? String[] : adjoint["wrt"]
     field_patterns = [_glob(w[8:end]) for w in wrt if startswith(w, "fields:")]
-    # Array parameters read from run-time slots (D218): the increments, and
-    # the gridded fields the run differentiates (M4).
-    arrays = !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
+    # Array parameters read from run-time slots (D218): the increments, the
+    # gridded fields the run differentiates (M4), and every one when a run of
+    # the loaded plan may set them (D218).
+    arrays = array_parameters || !isempty(increments) || !isempty(fields) || !isempty(field_patterns)
     names = schedule_operators(schedule)
     # A plan with no right-hand-side or residual document has the state
     # document instead (spec/plan.md §6.11, D226).
@@ -1792,27 +1795,27 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
+    array_extents = Dict{String, Vector{Int}}()
     if arrays
         fed = get(plan, "forcing", Dict())
         for x in fields
             haskey(fed, x) && throw(ConfigError("field $x is data-fed: its gradient is the forcing stage's"))
         end
-        added = Set{String}()
         docs_with_arrays = Iterators.flatten(((first_rhs,), (d for n in names for d in alldocs(n)), values(observed)))
         for d in docs_with_arrays
             dflt = EarthSciAST.default_forcing_set(d.prog)
             for (i, slot) in enumerate(EarthSciAST.forcing_slots(d.prog))
                 x = slot.name
-                slot.kind === :array_parameter && !(x in added) || continue
+                slot.kind === :array_parameter && !haskey(array_extents, x) || continue
                 is_field = !haskey(fed, x) && (x in fields || any(pat -> occursin(pat, x), field_patterns))
-                is_field || (d === first_rhs && x in increments) || continue
-                push!(added, x)
+                is_field || (d === first_rhs && x in increments) || (array_parameters && !haskey(fed, x)) || continue
+                array_extents[x] = collect(Int, slot.shape)
                 append!(pnames, (increment_element(x, j) for j in eachindex(dflt.bufs[i])))
                 append!(p, dflt.bufs[i])
             end
         end
         for x in fields
-            x in added || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
+            haskey(array_extents, x) || throw(ConfigError("field $x: no derived document declares it as an array parameter"))
         end
     end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
@@ -2097,7 +2100,7 @@ function plan_problem(
         name, length(L.names), u0, p, pnames, tspan, ops, maps, variables,
         Function[], nothing, false, algebraic, limits, switching, dims
     )
-    return PlanProblem(prob, plan, L, F)
+    return PlanProblem(prob, plan, L, F, array_extents)
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -2613,7 +2616,7 @@ end
 plan_adjoint(plan, adjoint) = adjoint === nothing ? get(get(plan, "output", Dict()), "adjoint", nothing) : adjoint
 
 """
-    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false, adjoint = nothing) -> (Run, PlanProblem)
+    build_plan_run(dir; saveat = nothing, tspan = nothing, cache = nothing, eager_jacobians = false, adjoint = nothing, array_parameters = false) -> (Run, PlanProblem)
 
 A run of the plan in `dir` (spec/operator-interface.md §8, spec/toy-problems.md
 §4): its operators built by [`plan_problem`](@ref), its resolved schedule and
@@ -2624,16 +2627,17 @@ The plan's `output.adjoint` supplies the adjoint. For a plan without sinks,
 pass the run config's `adjoint` to run its adjoint.
 `threads` bounds parallelism within a full-domain RHS via [`plan_problem`](@ref)
 and across the units of a leaf with `dt_scope` `cell` or `shard`
-(spec/partitioning.md §4, D99). `whole_state` is for tests only: scoped leaves
+(spec/partitioning.md §4, D99). `array_parameters` is
+[`plan_problem`](@ref)'s. `whole_state` is for tests only: scoped leaves
 evaluate their operators over the whole state instead of their lane programs
 (the oracle of spec/partitioning.md §9.3).
 """
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false, adjoint = nothing
+        eager_jacobians::Bool = false, adjoint = nothing, array_parameters::Bool = false
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint)
+    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters)
     prob, plan = pp.prob, pp.plan
     # Restart files (spec/run-config.md §7.3, D198) are written and read by
     # the Rust runtime only, so far.

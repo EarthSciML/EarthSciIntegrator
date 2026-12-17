@@ -498,6 +498,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "mapped_unknown_runtime.jl",
             "seeded_unknown_runtime.jl",
             "step_increment_runtime.jl",
+            "serve_runtime.jl",
             "operator_bind_dt_runtime.jl",
             "no_operators_runtime.jl",
             "implicit.jl",

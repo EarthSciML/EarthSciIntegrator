@@ -43,10 +43,73 @@ end
 
 _tt_substeps(run) = sum(sum(r.groups) for r in run.tape.records if r isa TT.SubcycleRecord)
 
-@testset "tolerance.reuse_jacobian is refused by the Julia runtime" begin
+@testset "tolerance.reuse_jacobian (D219)" begin
+    # toy_regime_switch's Jacobian does not depend on the step size: reusing
+    # it over a trial's start point gives the run without reuse, bit for bit.
     c = _tt_config("hold")
+    plain, pp, _ = _tt_run(c)
     c["schedule"]["sequence"][1]["tolerance"]["reuse_jacobian"] = true
-    @test_throws TT.ConfigError _tt_run(c)
+    formed, reused = TT.JAC_REUSE_STATS[1][], TT.JAC_REUSE_STATS[2][]
+    run, _, _ = _tt_run(c)
+    @test run.u == plain.u
+    @test _tt_substeps(run) == _tt_substeps(plain)
+    @test TT.JAC_REUSE_STATS[1][] > formed
+    @test TT.JAC_REUSE_STATS[2][] > reused
+    # A Rosenbrock leaf that is no W-method is refused.
+    c["schedule"]["sequence"][1]["subcycle"]["sequence"][1]["alg"] = "Rodas4"
+    err = try
+        _tt_run(c)
+        nothing
+    catch e
+        e
+    end
+    @test err isa TT.ConfigError && occursin("W-method", err.msg)
+end
+
+@testset "A retry matches the held sample used by the Jacobian" begin
+    input = TT.HeldInputs(["phase"], nothing, nothing, nothing, nothing, nothing)
+    u, p, t = [1.0], [2.0], 0.0
+    TT.with_trial_jacobians(true, t) do
+        task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
+            sample(phase) = begin
+                values = task_local_storage(:esi_held_inputs)
+                values[input] = TT.trial_held(() -> [[phase]], input)
+                TT._trial_reuse(u)
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs() do
+                    reuse = sample(0.0)
+                    TT._save_trial_jacobian!(reuse, u, t, TT.DenseJacobian(reshape([1.0], 1, 1)))
+                    @test TT._trial_jacobian(sample(1.0), u, t) !== nothing
+                end
+            end
+            TT.with_trial_holds(["phase"]) do
+                TT.with_held_inputs(() -> sample(1.0))
+                # This half-step starts from the old point but uses the new
+                # whole-step sample, even though its own phase would be zero.
+                TT.with_held_inputs() do
+                    @test TT._trial_jacobian(sample(0.0), u, t) === nothing
+                end
+            end
+        end
+    end
+end
+
+@testset "The Jacobian key shares the invocation's background and parameters" begin
+    config = Dict(
+        "esm_integrator" => string(TT.SPEC_VERSION), "model" => "toy:forced_decay",
+        "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "decay", "alg" => "ROS2", "dt" => "step"),
+    )
+    run = TT.build_run(config; tspan = (0.0, 1.0))
+    background = copy(run.u0)
+    ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(run.tape, run.controllers))
+    TT.with_trial_jacobians(true, 0.0) do
+        TT.advance!(run, ctx, run.root, background, 0.0, 1.0)
+        cache = task_local_storage(:esi_jac_reuse)
+        at = first(cache.leaves[run.root.id])
+        @test at.model === background
+        @test at.p === run.p
+    end
 end
 
 @testset "tolerance.hold entries are checked" begin
