@@ -110,7 +110,10 @@ end
                         "tab" => Dict("type" => "parameter", "shape" => ["cell", "level"], "default" => [[9, 10, 11], [19, 20, 21]]),
                     ),
                     "equations" => [
-                        Dict("lhs" => Dict("op" => "ic", "args" => ["x"]), "rhs" => Dict("op" => "sqrt", "args" => ["scale"])),
+                        Dict(
+                            "lhs" => Dict("op" => "ic", "args" => ["x"]),
+                            "rhs" => Dict("op" => "*", "args" => [Dict("op" => "sqrt", "args" => ["scale"]), Dict("op" => "index", "args" => ["tab", 1, 1])]),
+                        ),
                         Dict(
                             "lhs" => Dict("op" => "D", "args" => ["x"], "wrt" => "t"),
                             "rhs" => Dict("op" => "*", "args" => ["scale", Dict("op" => "index", "args" => ["tab", 2, 2])]),
@@ -131,8 +134,12 @@ end
         plan_dir = joinpath(dir, "plan")
         ESI.write_plan(ESI.plan(rc), plan_dir)
         s = ESI.PlanServer(plan_dir)
+        pending = copy(s.pp.pending_baked_defaults)
+        @test any("M.scale" in candidates for (_, candidates) in pending)
         tab = [[1, 2, 3], [4, 5, 6]]
         @test ESI.serve_run!(s, Dict("M.tab" => tab)).u == [6.0]
+        @test ESI.serve_run!(s, Dict("M.scale" => 1.0)).u == [6.0]
+        @test s.pp.pending_baked_defaults == pending
         for bad in ([[1, 4], [2, 5], [3, 6]], [1, 4, 2, 5, 3, 6], [[1, 2, 3], [4, 5]])
             @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.tab" => bad))
         end
@@ -140,8 +147,72 @@ end
         @test_throws ESI.ConfigError ESI.serve_run!(s, Dict("M.x" => [[7]]))
         # The shape is valid, but evaluating the IC fails with this scale.
         @test_throws "RHS must const-fold to a scalar" ESI.serve_run!(s, Dict{String, Any}("M.scale" => -1, "M.tab" => 2 .* tab))
+        @test isempty(s.pp.pending_baked_defaults)
+        @test ESI.serve_run!(s, Dict("M.scale" => 4.0)).u == [22.0]
+        @test isempty(s.pp.pending_baked_defaults)
         @test s.array_defaults["M.tab"] == tab
-        @test ESI.serve_run!(s, Dict()).u == [6.0]
+        # Reusing the caller's nested buffers must not change the retained
+        # array, which both initialization and the RHS read on the next run.
+        tab[1][1] = 99
+        tab[2][2] = 77
+        run = ESI.serve_run!(s, Dict())
+        @test run.u0 == [1.0]
+        @test run.u == [6.0]
+    end
+end
+
+@testset "Served scalars used in compiled join keys cannot change" begin
+    ESI = EarthSciIntegrator
+    doc = JSON.parse(
+        """
+        {
+          "esm": "2.6.0",
+          "metadata": {"name": "served_join"},
+          "index_sets": {"rows": {"kind": "interval", "size": 4}, "keys": {"kind": "interval", "size": 2}},
+          "models": {"M": {
+            "variables": {
+              "offset": {"type": "parameter", "default": 0.0},
+              "rate": {"type": "parameter", "default": 1.0},
+              "row_key": {"type": "unknown", "shape": ["rows"]},
+              "want": {"type": "unknown", "shape": ["keys"]},
+              "total": {"type": "unknown", "shape": ["keys"]},
+              "acc": {"type": "unknown", "shape": ["keys"], "default": 0.0}
+            },
+            "equations": [
+              {"lhs": "row_key", "rhs": {"op": "makearray", "args": [],
+                "regions": [[[1,1]], [[2,2]], [[3,3]], [[4,4]]], "values": [1,2,1,2]}},
+              {"lhs": "want", "rhs": {"op": "faq", "args": [], "output_idx": ["k"],
+                "ranges": {"k": {"from": "keys"}}, "expr": {"op": "+", "args": ["k", "offset"]}}},
+              {"lhs": "total", "rhs": {"op": "faq", "args": [], "semiring": "sum_product",
+                "output_idx": ["k"], "ranges": {"k": {"from": "keys"}, "r": {"from": "rows"}},
+                "join": [{"on": [["want", "row_key"]]}],
+                "expr": {"op": "*", "args": ["rate",
+                  {"op": "index", "args": ["want", "k"]}, {"op": "index", "args": ["row_key", "r"]}]}}},
+              {"lhs": {"op": "D", "args": ["acc"], "wrt": "t"}, "rhs": "total"}
+            ]
+          }},
+          "solver": {"time_span": {"start": 0, "end": 1}}
+        }
+        """
+    )
+    mktempdir() do dir
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        rc = joinpath(dir, "run.json")
+        write(
+            rc, JSON.json(
+                Dict(
+                    "esm_integrator" => string(ESI.SPEC_VERSION), "model" => "model.esm",
+                    "operators" => Dict("main" => Dict("select" => Dict("components" => "M"))),
+                    "step" => Dict("dt" => 1), "schedule" => Dict("leaf" => "main", "alg" => "ForwardEuler", "dt" => "step"),
+                )
+            )
+        )
+        plan_dir = joinpath(dir, "plan")
+        ESI.write_plan(ESI.plan(rc), plan_dir)
+        s = ESI.PlanServer(plan_dir)
+        @test_throws r"M\.offset is baked" ESI.serve_run!(s, Dict("M.offset" => 1.0))
+        run = ESI.serve_run!(s, Dict("M.offset" => 0.0, "M.rate" => 2.0))
+        @test run.u[s.dofs["M.acc"]] == [4.0, 16.0]
     end
 end
 
