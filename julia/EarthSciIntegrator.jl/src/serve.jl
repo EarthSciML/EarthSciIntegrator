@@ -165,7 +165,14 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         elseif haskey(s.pindex, name)
             length(x) == 1 || throw(ConfigError("$name: a scalar parameter given $(length(x)) values"))
             isempty(shape) || throw(ConfigError("$name: expected a scalar, got shape $shape"))
-            p[s.pindex[name]] = x[1]
+            i = s.pindex[name]
+            if x[1] !== s.p[i]
+                resolve_baked_defaults!(s.pp.baked_defaults, s.pp.pending_baked_defaults, run.tspan, name)
+            end
+            baked = get(s.pp.baked_defaults, name, nothing)
+            (baked === nothing || x[1] === baked) ||
+                throw(ConfigError("$name is baked into a compiled plan document at $baked and cannot be changed to $(x[1])"))
+            p[i] = x[1]
         else
             extents = get(s.pp.array_extents, name, nothing)
             extents === nothing && throw(ConfigError("$name is no state, scalar parameter or array parameter a document reads"))
@@ -173,7 +180,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             r === nothing && throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
             shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
             p[r] = x
-            arrays[name] = (r, x, value)
+            arrays[name] = (r, x, deepcopy(value))
         end
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))

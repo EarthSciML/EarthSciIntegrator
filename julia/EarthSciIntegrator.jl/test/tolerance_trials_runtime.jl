@@ -172,6 +172,16 @@ const TL_FIX = joinpath(PFIX, "toy_regime_locate")
 _tl_config(case) = JSON.parsefile(joinpath(TL_FIX, "$case.run.json"))
 _tl_model() = JSON.parsefile(joinpath(TL_FIX, _tl_config("locate")["model"]))
 
+struct TLCancelChild <: TT.Node
+    failed::Threads.Atomic{Int}
+    calls::Base.RefValue{Int}
+end
+function TT.advance!(run::TT.Run, ctx::TT.ExecCtx, child::TLCancelChild, u, a::Float64, b::Float64)
+    child.calls[] += 1
+    child.failed[] = 1
+    return u
+end
+
 @testset "tolerance.locate entries are checked" begin
     for (hold, locate) in ((["Box.on"], ["Box.on", "Box.fast"]), (["Box.decay", "Box.on"], ["Box.on", "Box.decay"]))
         c = _tl_config("locate")
@@ -210,6 +220,23 @@ end
     # The same run again gives the same state, bit for bit.
     again, app, _ = _tt_run(_tl_config("locate"), _tl_model())
     @test _tt_values(again, app, "Box.x") == x && _tt_values(again, app, "Box.y") == y
+
+    @testset "switch location stops before the next child substep" begin
+        node = only(n for n in TT.allnodes(loc.root) if n isa TT.GroupedSubcycleNode)
+        ctrls = node.controllers[2]
+        ctx = TT.ExecCtx(1, 1.0, Dict{String, Int}(), TT.ForwardMode(TT.Tape(), ctrls))
+        child = TLCancelChild(Threads.Atomic{Int}(3), Ref(0))
+        discarded = Ref(0)
+        discard!() = discarded[] += 1
+        a, b = loc.tspan
+        ra = TT.locate_eval(node.locate, loc.u0, loc.p, a)
+        rb = TT.locate_eval(node.locate, loc.u, loc.p, b)
+        @test TT._locate_regime(
+            loc, ctx, node, child, node.locate, fill(nothing, length(ra)), [], ra, ra, rb,
+            loc.u0, Vector{Float64}[], a, b, ctrls, Dict{String, Vector{Float64}}(), discard!, () -> child.failed[] < 2
+        ) === nothing
+        @test child.calls[] == discarded[] == 1
+    end
 end
 
 # The switch locator alone (spec/methods.md §18.6, D214), as
