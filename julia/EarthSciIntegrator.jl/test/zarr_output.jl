@@ -30,7 +30,7 @@ function EarthSciIntegrator.rhs!(o::ObserveZarr, out, u, p, t)
     return EarthSciIntegrator.rhs!(o.op, out, u, p, t)
 end
 
-@testset "planned output accepts integral times written as JSON integers" begin
+@testset "planned output validates sink time types" begin
     mktempdir() do dir
         plan_dir = zarr_fixture(dir)
         pp = EarthSciIntegrator.plan_problem(plan_dir)
@@ -43,6 +43,9 @@ end
         out = EarthSciIntegrator.planned_output(plan, pp.layout, (0.0, 3.0))
         @test out.times == [1.0, 2.0, 3.0]
         @test out.times isa Vector{Float64}
+
+        plan["output"]["sinks"][1]["times"] = Any[true, 2, 3]
+        @test_throws EarthSciIntegrator.ConfigError EarthSciIntegrator.planned_output(plan, pp.layout, (0.0, 3.0))
     end
 end
 

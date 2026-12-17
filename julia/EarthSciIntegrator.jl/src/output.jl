@@ -75,7 +75,10 @@ function planned_output(plan, layout, tspan)
         isabspath(path) && !occursin('\0', path) && valid_stream_group(group) ||
             throw(ConfigError("invalid absolute sink path or relative group at $path group $(repr(group))"))
         # A plan's integral times may be JSON integers (the Rust planner writes them so).
-        times = Float64.(s["times"])
+        times = map(s["times"]) do t
+            _isnum(t) || throw(ConfigError("sink times must be numbers"))
+            return Float64(t)
+        end
         valid_times(times) && !any(lands_near(times[i - 1], times[i]) for i in 2:length(times)) ||
             throw(ConfigError("sink times must be increasing, separated by more than the landing tolerance and inside the run interval"))
         nodes = Set(["time"])
