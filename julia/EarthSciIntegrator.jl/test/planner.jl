@@ -1086,6 +1086,40 @@ end
         @test isapprox(run.u, fill(2.0 * exp(-0.5), 6); rtol = 1.0e-2)
     end
 
+    @testset "an indexed derivative with reversed cell targets is refused" begin
+        faq(body) = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i"],
+            "ranges" => Dict("i" => [1, 3]), "expr" => body
+        )
+        reverse_i = Dict("op" => "-", "args" => [4, "i"])
+        indexed_q = Dict("op" => "index", "args" => ["q", reverse_i])
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "column"),
+            "index_sets" => Dict("lev" => Dict("kind" => "interval", "size" => 3)),
+            "models" => Dict(
+                "Col" => Dict(
+                    "variables" => Dict("q" => Dict("type" => "unknown", "shape" => ["lev"], "default" => 0.0)),
+                    "equations" => [
+                        Dict("lhs" => faq(Dict("op" => "D", "args" => [indexed_q], "wrt" => "t")), "rhs" => faq("i")),
+                    ]
+                )
+            )
+        )
+        mktempdir() do dir
+            path = joinpath(dir, "run.json")
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            write(
+                path, JSON.json(
+                    Dict(
+                        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "duration" => 1),
+                        "schedule" => "auto", "step" => Dict("dt" => 0.25)
+                    )
+                )
+            )
+            @test refusal(() -> EarthSciIntegrator.plan(path)) == ("unsupported_indexed_derivative", "/model")
+        end
+    end
+
     @testset "time (§7.2, D74)" begin
         m = EarthSciIntegrator.plan_model(EarthSciIntegrator.read_inputs(joinpath(PFIX, "toy_robertson", "rodas4.run.json")))
         @test EarthSciIntegrator.time_seconds(m, "1970-01-02T00:00:00Z", "/x") == 86400.0
