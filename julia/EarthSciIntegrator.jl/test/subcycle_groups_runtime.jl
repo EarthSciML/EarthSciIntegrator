@@ -388,3 +388,115 @@ end
     leaf["uses_increment"] = [Dict("from" => "z_solve", "states" => Dict("Box.s" => "Box.z"))]
     @test_throws r"subcycle_group_invalid.*uses_increment" SG.plan(_sg_inputs(config, _sg_model()))
 end
+
+struct SGGroupStart <: AbstractVector{Float64}
+    values::Vector{Float64}
+end
+Base.size(u::SGGroupStart) = size(u.values)
+Base.copy(u::SGGroupStart) = copy(u.values)
+Base.getindex(::SGGroupStart, ::Int) = error("the group merge scanned the start state")
+
+struct SGCancelLimit
+    failed::Threads.Atomic{Int}
+    calls::Base.RefValue{Int}
+end
+function SG.frozen_values(l::SGCancelLimit, u, p, t)
+    l.calls[] += 1
+    l.failed[] = 1
+    return [[0.1]]
+end
+
+struct SGFailingLimit
+    arrived::Threads.Atomic{Int}
+    value::Float64
+end
+function SG.frozen_values(l::SGFailingLimit, u, p, t)
+    Threads.atomic_add!(l.arrived, 1)
+    while l.arrived[] < 2
+        yield()
+    end
+    return [[l.value]]
+end
+
+@testset "groups on threads are the groups one after another (D239)" begin
+    for case in ("limits", "faq", "tolerance")
+        @testset "$case" begin
+            config = JSON.parsefile(joinpath(SG_FIX, "$case.run.json"))
+            rc = _sg_inputs(config, _sg_model())
+            out = joinpath(dirname(rc), "plan")
+            mkpath(out)
+            SG.write_plan(SG.plan(rc), out)
+            runs = map((1, 4)) do threads
+                run, _ = SG.build_plan_run(out; threads)
+                SG.forward!(run; history = true)
+                run
+            end
+            serial, threaded = runs
+            node = only(n for n in SG.allnodes(threaded.root) if n isa SG.GroupedSubcycleNode)
+            @test node.threads == 4
+            @test all(>(0), node.costs)
+            @test threaded.retcode == serial.retcode == "Success"
+            @test reinterpret(UInt64, threaded.u) == reinterpret(UInt64, serial.u)
+            @test (threaded.accepted, threaded.rejected, threaded.nf) == (serial.accepted, serial.rejected, serial.nf)
+            @test [r.path for r in threaded.tape.records] == [r.path for r in serial.tape.records]
+            @test all(zip(threaded.tape.records, serial.tape.records)) do (a, b)
+                all(f -> isequal(getfield(a, f), getfield(b, f)), fieldnames(typeof(a)))
+            end
+            @test _sg_records(threaded)[1].groups == _sg_records(serial)[1].groups
+            start = copy(threaded.u0)
+            if case == "limits"
+                @testset "the merge uses only the groups' writes" begin
+                    ctx = SG.ExecCtx(1, 1.0, Dict{String, Int}(), SG.ForwardMode(SG.Tape(), Dict{String, SG.ControllerState}()))
+                    state, counts = SG._advance_groups_threaded!(threaded, ctx, node, SGGroupStart(threaded.u0), 0.0, 1.0)
+                    @test counts == only(_sg_records(serial)).groups
+                    for x in ("Box.x", "Box.z")
+                        d = SG.variable_dofs(serial.prob, x)
+                        @test state[d] == serial.u[d]
+                    end
+                end
+                @testset "history through the first failed group" begin
+                    for run in runs
+                        run.u0[last(SG.variable_dofs(run.prob, "Box.x"))] = Inf
+                        SG.forward!(run; history = true)
+                    end
+                    @test threaded.retcode == serial.retcode == "Unstable"
+                    @test threaded.failure == serial.failure
+                    @test threaded.accepted == serial.accepted > 0
+                    @test (threaded.rejected, threaded.nf) == (serial.rejected, serial.nf)
+                    @test [r.path for r in threaded.tape.records] == [r.path for r in serial.tape.records]
+                    @test last(threaded.tape.records).retcode == "Unstable"
+                    @test occursin("($(last(threaded.tape.records).path))", threaded.failure)
+                end
+                if Threads.nthreads() > 1
+                    @testset "concurrent failures keep the first group's diagnostic" begin
+                        threaded.u0 .= start
+                        arrived = Threads.Atomic{Int}(0)
+                        entry = only(node.limits[1].entries)
+                        node.probs[1].limits[entry] = SGFailingLimit(arrived, NaN)
+                        node.probs[2].limits[entry] = SGFailingLimit(arrived, -1.0)
+                        # Both workers reach their failing limits before either can return.
+                        for _ in 1:1000
+                            arrived[] = 0
+                            SG.forward!(threaded; history = true)
+                            @test threaded.retcode == "DtNaN"
+                            @test occursin("step limit $entry is NaN", threaded.failure)
+                        end
+                    end
+                end
+            end
+            if case in ("limits", "tolerance")
+                @testset "a later group stops at its next substep" begin
+                    # An earlier group's failure becomes visible during the
+                    # later group's first limit evaluation.
+                    failed = Threads.Atomic{Int}(3)
+                    limit = SGCancelLimit(failed, Ref(0))
+                    node.probs[2].limits[only(node.limits[2].entries)] = limit
+                    grun = SG._group_run(threaded)
+                    ctx = SG.ExecCtx(1, 1.0, Dict{String, Int}(), SG.ForwardMode(SG.Tape(), node.controllers[2]))
+                    @test SG._run_group(grun, ctx, node, 2, start, 0.0, 1.0, failed) === nothing
+                    @test limit.calls[] == 1
+                end
+            end
+        end
+    end
+end
