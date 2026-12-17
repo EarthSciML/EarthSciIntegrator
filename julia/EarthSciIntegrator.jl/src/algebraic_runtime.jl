@@ -1972,9 +1972,11 @@ document's state buffer that its cell program reads at the cell
 ([`cell_read_slots`](@ref)) with the model DOF that fills it (0 for a slot no
 model DOF fills, which holds zero). When a state block repeats a cell set
 (`bycell` false), the slots read at a cell are not known, and every slot is
-filled from `whole`, the model DOF of each slot.
+filled from `whole`, the model DOF of each slot. `n` is the length of the
+model state.
 """
 struct CellReads
+    n::Int
     bycell::Bool
     ptr::Vector{Int}
     reads::Vector{Tuple{Int, Int}}
@@ -1989,8 +1991,9 @@ DOFs in its frozen layout).
 """
 function cell_reads(d::PlanDocument, model_to_layout, sets::Vector{String}, cells::Matrix{Int32})
     canonical = canonical_of_slots(d.nslots, d.perm, model_to_layout)
+    n = model_to_layout === nothing ? length(d.perm) : length(model_to_layout)
     layout = EarthSciAST.tile_layout(d.prog)
-    whole = CellReads(false, Int[], Tuple{Int, Int}[], canonical)
+    whole = CellReads(n, false, Int[], Tuple{Int, Int}[], canonical)
     repeats_cell_set(layout, sets) && return whole
     ptr = Int[1]
     reads = Tuple{Int, Int}[]
@@ -2001,11 +2004,12 @@ function cell_reads(d::PlanDocument, model_to_layout, sets::Vector{String}, cell
         end
         push!(ptr, length(reads) + 1)
     end
-    return CellReads(true, ptr, reads, Int[])
+    return CellReads(n, true, ptr, reads, Int[])
 end
 
 """Fill the slots of `U` that a cell program reads at the cells `act` (positions into a [`RelaxCells`](@ref)'s cells) from the model state `x`, as [`CellReads`](@ref) `r` lists them."""
 function fill_cell_reads!(U::Vector{Float64}, x::AbstractVector{Float64}, r::CellReads, act)
+    length(x) == r.n || throw(DimensionMismatch("the model state has $(length(x)) values for $(r.n) model DOFs"))
     if !r.bycell
         @inbounds for s in eachindex(r.whole)
             i = r.whole[s]
