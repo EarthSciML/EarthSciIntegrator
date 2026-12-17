@@ -57,6 +57,9 @@ jobs:
   julia:
     name: Julia ${{ matrix.version }}
     runs-on: ubuntu-latest
+    env:
+      # Julia's native package images can be rejected on a different runner CPU.
+      JULIA_CPU_TARGET: generic
     strategy:
       fail-fast: false
       matrix:
@@ -88,6 +91,14 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
+      - name: Seed portable Julia package images
+        if: >-
+          ${{ steps.julia-cache-key.outputs.write == 'true' &&
+          (startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v3-') ||
+          startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v2-')) }}
+        # Keep the restored sources and artifacts. Discard the old package
+        # images so even a writer on a compatible CPU rebuilds them as generic.
+        run: rm -rf ~/.julia/compiled
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'
@@ -106,7 +117,7 @@ jobs:
         # Use a lighter optimization level for the tests' generated code.
         # Julia can reuse dependency package images compiled at higher levels.
         # Keep EarthSciAST's default workload to reuse restored package images.
-        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test(julia_args=`-O1`)'
+        run: julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; @info "Julia runner CPU" Sys.CPU_NAME; Pkg.test(julia_args=`-O1`)'
         env:
           JULIA_NUM_THREADS: "4"
           # Limit the compiled variants stored for each package.
@@ -120,8 +131,7 @@ jobs:
       - name: Save Julia depot
         if: >-
           ${{ !cancelled() && steps.julia-depot-before.outcome == 'success' &&
-          (steps.julia-depot-changed.outputs.changed == 'true' ||
-          startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v2-')) }}
+          steps.julia-depot-changed.outputs.changed == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: *julia-depot
