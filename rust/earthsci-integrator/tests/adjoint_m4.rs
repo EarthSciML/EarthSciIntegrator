@@ -51,7 +51,8 @@ fn planned_gradient(id: &str, rtol: f64) {
     }
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
-    // The model path is relative to the cases file (spec/toy-problems.md §4.2).
+    // Resolve the model relative to the cases file (spec/toy-problems.md §4.2)
+    // before writing the scratch config.
     let model_path = repo()
         .join("tests/conformance/m2")
         .join(rc["model"].as_str().unwrap())
