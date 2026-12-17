@@ -63,6 +63,29 @@ test "$release" = "$expected"
 test "$manual" = "$expected"
 test "$pr" = "$expected"
 
+# Keep the default CPU target only when reading a restored native depot.
+for matched_key in "$native-2027-01-123-1" "$legacy-2026-12-123-1"; do
+  result=$(bash "$script" prepare "$depot" '' "$matched_key")
+  test -z "$result"
+  test -f "$cache"
+
+  result=$(bash "$script" prepare "$depot" true "$matched_key")
+  test "$result" = 'JULIA_CPU_TARGET=generic'
+  test ! -e "$depot/compiled"
+  test -d "$depot/packages/Dependency/old"
+  test -d "$depot/artifacts/old"
+  mkdir -p "$(dirname "$cache")"
+  touch "$cache"
+done
+
+for matched_key in "$january-123-1" "$december-123-1" ''; do
+  for write in '' true; do
+    result=$(bash "$script" prepare "$depot" "$write" "$matched_key")
+    test "$result" = 'JULIA_CPU_TARGET=generic'
+    test -f "$cache"
+  done
+done
+
 # Restored EarthSciAST images were built with the default workload.
 awk '
   /^[[:space:]]*(\[|EOF)/ { earthsciast = /^[[:space:]]*\[EarthSciAST\][[:space:]]*$/ }

@@ -57,9 +57,6 @@ jobs:
   julia:
     name: Julia ${{ matrix.version }}
     runs-on: ubuntu-latest
-    env:
-      # Julia's native package images can be rejected on a different runner CPU.
-      JULIA_CPU_TARGET: generic
     strategy:
       fail-fast: false
       matrix:
@@ -91,14 +88,11 @@ jobs:
             ~/.julia/scratchspaces
           key: ${{ steps.julia-cache-key.outputs.key }}
           restore-keys: ${{ steps.julia-cache-key.outputs.restore-keys }}
-      - name: Seed portable Julia package images
-        if: >-
-          ${{ steps.julia-cache-key.outputs.write == 'true' &&
-          (startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v3-') ||
-          startsWith(steps.julia-cache.outputs.cache-matched-key, 'integrator-julia-v2-')) }}
-        # Keep the restored sources and artifacts. Discard the old package
-        # images so even a writer on a compatible CPU rebuilds them as generic.
-        run: rm -rf ~/.julia/compiled
+      - name: Prepare Julia package images
+        env:
+          CACHE_WRITE: ${{ steps.julia-cache-key.outputs.write }}
+          CACHE_MATCHED_KEY: ${{ steps.julia-cache.outputs.cache-matched-key }}
+        run: bash tools/julia-depot-cache.sh prepare ~/.julia "$CACHE_WRITE" "$CACHE_MATCHED_KEY" >> "$GITHUB_ENV"
       - name: Snapshot the restored depot
         id: julia-depot-before
         if: steps.julia-cache-key.outputs.write == 'true'

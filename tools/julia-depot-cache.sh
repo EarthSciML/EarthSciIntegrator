@@ -51,6 +51,20 @@ case "$1" in
     fi
     printf 'restore-keys<<EOF\n%s\nEOF\n' "$restore_keys"
     ;;
+  prepare)
+    depot="$2"
+    write="$3"
+    matched_key="$4"
+    if [[ "$matched_key" == integrator-julia-v[23]-* ]]; then
+      # Restore-only jobs can reuse native images on a compatible CPU.
+      if [[ "$write" != true ]]; then
+        exit 0
+      fi
+      # Writers keep the restored sources and artifacts and rebuild the images.
+      rm -rf -- "$depot/compiled"
+    fi
+    echo 'JULIA_CPU_TARGET=generic'
+    ;;
   snapshot)
     snapshot "$2" | LC_ALL=C sort
     ;;
@@ -61,7 +75,7 @@ case "$1" in
     fi
     ;;
   *)
-    echo "Usage: $0 {key MONTH|snapshot DEPOT|changed BEFORE AFTER}" >&2
+    echo "Usage: $0 {key MONTH|prepare DEPOT WRITE MATCHED_KEY|snapshot DEPOT|changed BEFORE AFTER}" >&2
     exit 2
     ;;
 esac
