@@ -57,6 +57,10 @@ pub struct StaticBlockPattern {
     /// in order, then each row `i` of column `p` of `L`, then each column
     /// `j` of row `p` of `U`.
     update: Vec<usize>,
+    /// The same updates as `(target, l_ip, u_pj)` slots, for one cell
+    /// (`update_end[p]`: the end of pivot `p`'s).
+    triples: Vec<[u32; 3]>,
+    update_end: Vec<usize>,
     /// Column `q` of `U` above the diagonal: the rows eliminated before `q`
     /// with an entry in it, and their slots (`ucol_start[q]..`).
     ucol_start: Vec<usize>,
@@ -146,6 +150,8 @@ impl StaticBlockPattern {
             upper_col: Vec::new(),
             upper_slot: Vec::new(),
             update: Vec::new(),
+            triples: Vec::new(),
+            update_end: Vec::new(),
             ucol_start: vec![0],
             ucol_row: Vec::new(),
             ucol_slot: Vec::new(),
@@ -167,8 +173,11 @@ impl StaticBlockPattern {
             for &i in &columns[p] {
                 for &j in rows[p].range(p + 1..) {
                     s.update.push(slot(i, j));
+                    s.triples
+                        .push([slot(i, j), slot(i, p), slot(p, j)].map(|x| x as u32));
                 }
             }
+            s.update_end.push(s.update.len());
             // Column p of U above the diagonal, row p of L.
             for (i, row) in rows.iter().enumerate().take(p) {
                 if row.contains(&p) {
@@ -182,6 +191,11 @@ impl StaticBlockPattern {
                 s.lrow_slot.push(slot(p, j));
             }
             s.lrow_start.push(s.lrow_col.len());
+        }
+        if entries.len() > u32::MAX as usize {
+            return Err(format!(
+                "the factors of the {n} × {n} block have too many entries"
+            ));
         }
         s.entries = entries;
         Ok(s)
@@ -260,6 +274,10 @@ impl<T: Scalar> StaticBlockLu<T> {
         let s = &*self.pattern;
         assert_eq!(a.len(), nc * s.n * s.n);
         self.ok = false;
+        if nc == 1 {
+            self.ok = self.factor_single(a);
+            return self.ok;
+        }
         for (k, &e) in s.entries.iter().enumerate() {
             self.lu[k * nc..(k + 1) * nc].copy_from_slice(&a[e * nc..(e + 1) * nc]);
         }
@@ -298,10 +316,57 @@ impl<T: Scalar> StaticBlockLu<T> {
         self.ok
     }
 
+    /// [`factor`](Self::factor) for one cell: the same operations in the
+    /// same order, without the loops over cells.
+    fn factor_single(&mut self, a: &[T]) -> bool {
+        let s = &*self.pattern;
+        let lu = &mut self.lu;
+        for (v, &e) in lu.iter_mut().zip(&s.entries) {
+            *v = a[e];
+        }
+        let mut u = 0;
+        for p in 0..s.n {
+            let piv = lu[s.diag[p]];
+            if piv == T::zero() || !piv.is_finite() {
+                return false;
+            }
+            let inv = T::from_f64(1.0) / piv;
+            for &l in &s.lower_slot[s.lower_start[p]..s.lower_start[p + 1]] {
+                lu[l] = lu_multiple(lu[l], piv, inv);
+            }
+            let end = s.update_end[p];
+            for &[t, l, r] in &s.triples[u..end] {
+                let product = lu[l as usize] * lu[r as usize];
+                lu[t as usize] -= product;
+            }
+            u = end;
+        }
+        lu.iter().all(|v| v.is_finite())
+    }
+
     /// Solves `A x = b` in place; `b` is species-major (`b[i·ncells + c]`).
     pub fn solve(&self, b: &mut [T]) {
         debug_assert!(self.ok);
         let (nc, s, lu) = (self.ncells, &*self.pattern, &self.lu);
+        if nc == 1 {
+            for p in 0..s.n {
+                let x = b[s.order[p]];
+                for k in s.lower_start[p]..s.lower_start[p + 1] {
+                    let change = lu[s.lower_slot[k]] * x;
+                    b[s.lower_row[k]] -= change;
+                }
+            }
+            for q in (0..s.n).rev() {
+                let j = s.order[q];
+                let x = b[j] / lu[s.diag[q]];
+                b[j] = x;
+                for k in s.ucol_start[q]..s.ucol_start[q + 1] {
+                    let change = lu[s.ucol_slot[k]] * x;
+                    b[s.ucol_row[k]] -= change;
+                }
+            }
+            return;
+        }
         // L y = b, over ascending pivot columns.
         for p in 0..s.n {
             let j = s.order[p] * nc;
@@ -466,9 +531,13 @@ mod tests {
     /// `pivot: false` on the permuted blocks, bit for bit.
     #[test]
     fn equals_block_lu_without_pivoting_in_the_same_order() {
-        for (n, ncells, per_row, seed) in
-            [(12, 1, 2, 1), (40, 3, 3, 2), (64, 5, 12, 3), (5, 2, 5, 4)]
-        {
+        for (n, ncells, per_row, seed) in [
+            (12, 1, 2, 1),
+            (40, 3, 3, 2),
+            (64, 5, 12, 3),
+            (64, 1, 12, 5),
+            (5, 2, 5, 4),
+        ] {
             let (edges, order) = case(n, per_row, seed);
             let pattern =
                 Arc::new(StaticBlockPattern::new(n, &order, edges.iter().copied()).unwrap());

@@ -391,7 +391,7 @@ end
         for p in 1:n, i in (p + 1):n, j in (p + 1):n
             nz[i, p] && nz[p, j] && (nz[i, j] = true)
         end
-        expected = Set((order[i] , order[j]) for i in 1:n for j in 1:n if nz[i, j])
+        expected = Set((order[i], order[j]) for i in 1:n for j in 1:n if nz[i, j])
         @test Set(E.static_entries(P)) == expected
         @test length(P) == length(expected) < n^2
     end
