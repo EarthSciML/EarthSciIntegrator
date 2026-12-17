@@ -51,12 +51,13 @@ fn planned_gradient(id: &str, rtol: f64) {
     }
     let mut rc = c2["run_config"].clone();
     rc["adjoint"] = adj.clone();
-    // Resolve the model relative to the cases file before writing the scratch config.
+    // Resolve the model relative to the cases file (spec/toy-problems.md §4.2)
+    // before writing the scratch config.
     let model_path = m2_dir
         .join(rc["model"].as_str().unwrap())
         .canonicalize()
         .unwrap();
-    rc["model"] = Value::from(model_path.to_str().unwrap());
+    rc["model"] = Value::from(model_path.to_str().expect("fixture path must be UTF-8"));
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
     std::fs::create_dir_all(&base).unwrap();
     let rcpath = base.join(format!("{id}.json"));
