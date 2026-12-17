@@ -231,6 +231,9 @@ function whole_state_derivative(lhs::OpExpr, rhs, shape, sizes)
     array_faq = rhs_faq && rhs.output_idx !== nothing && !isempty(rhs.output_idx)
     if array_faq
         rhs.output_idx == output && rhs.ranges !== nothing && rhs.expr_body !== nothing || return false
+        # EarthSciAST aligns by name when both shapes have distinct named axes.
+        axes = EarthSciAST._producer_index_sets(rhs)
+        axes !== nothing && axes != shape && allunique(axes) && allunique(shape) && return false
     else
         isdisjoint(output, EarthSciAST.free_variables(rhs)) || return false
         rhs_faq && rhs.ranges !== nothing && !isdisjoint(output, keys(rhs.ranges)) && return false

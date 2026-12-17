@@ -1120,6 +1120,41 @@ end
         end
     end
 
+    @testset "an indexed derivative with transposed named axes is refused" begin
+        faq(body) = Dict(
+            "op" => "faq", "args" => [], "output_idx" => ["i", "j"],
+            "ranges" => Dict("i" => Dict("from" => "y"), "j" => Dict("from" => "x")), "expr" => body
+        )
+        indexed_q = Dict("op" => "index", "args" => ["q", "i", "j"])
+        lhs = faq(Dict("op" => "D", "args" => [indexed_q], "wrt" => "t"))
+        # q[1,2] gets 12 by subscript, but 21 if the RHS is aligned by axis name.
+        rhs = faq(Dict("op" => "+", "args" => [Dict("op" => "*", "args" => [10, "i"]), "j"]))
+        model = Dict(
+            "esm" => "2.4.0", "metadata" => Dict("name" => "square"),
+            "index_sets" => Dict(a => Dict("kind" => "interval", "size" => 2) for a in ("x", "y")),
+            "models" => Dict(
+                "Grid" => Dict(
+                    "variables" => Dict("q" => Dict("type" => "unknown", "shape" => ["x", "y"], "default" => 0.0)),
+                    "equations" => [Dict("lhs" => lhs, "rhs" => rhs)]
+                )
+            )
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "run.json")
+            write(
+                path, JSON.json(
+                    Dict(
+                        "esm_integrator" => "0.1.0", "model" => "model.esm", "time" => Dict("start" => 0, "duration" => 1),
+                        "schedule" => "auto"
+                    )
+                )
+            )
+            inp = EarthSciIntegrator.read_inputs(path)
+            @test refusal(() -> EarthSciIntegrator.plan_model(inp)) == ("unsupported_indexed_derivative", "/model")
+        end
+    end
+
     @testset "time (§7.2, D74)" begin
         m = EarthSciIntegrator.plan_model(EarthSciIntegrator.read_inputs(joinpath(PFIX, "toy_robertson", "rodas4.run.json")))
         @test EarthSciIntegrator.time_seconds(m, "1970-01-02T00:00:00Z", "/x") == 86400.0
