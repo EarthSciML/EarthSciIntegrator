@@ -6263,7 +6263,7 @@ impl<T: Scalar> RunSpec<T> {
                         // Use an exclusive upper bound since usize::MAX
                         // can round up when converted to f64.
                         (i >= 1.0 && i < usize::MAX as f64 + 1.0 && i.fract() == 0.0)
-                            .then(|| i as usize)
+                            .then_some(i as usize)
                     };
                     let range = match sel {
                         serde_json::Value::Array(a) if a.len() == 2 => {
