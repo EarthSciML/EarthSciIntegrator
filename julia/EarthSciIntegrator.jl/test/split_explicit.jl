@@ -1,4 +1,4 @@
-using EarthSciIntegrator: build_plan_run, forward!, plan, plan_dict, replay, rerun_macro, write_plan
+using EarthSciIntegrator: build_plan_run, forward!, odefunction, plan, plan_dict, replay, rerun_macro, write_plan
 using LinearAlgebra: Bidiagonal, I
 
 @testset "split_explicit plans and runs WRF RK3" begin
@@ -622,6 +622,11 @@ end
         cfg["schedule"] = Dict("leaf" => ["transport", "reaction"], "alg" => "RK4", "dt" => 0.005)
         run = EarthSciIntegrator.build_run(cfg; tspan = pp.prob.tspan, prob = pp.prob)
         @test forward!(run).retcode == "Success"
+        f = odefunction(run.root)
+        @test f.jac === nothing
+        @test f.jvp === nothing
+        @test f.vjp === nothing
+        @test odefunction(run.root; inplace = false).jac === nothing
         @test handle.value === nothing
 
         cfg["schedule"] = Dict("leaf" => "reaction", "alg" => "BackwardEuler", "implicit_solve" => "linearized", "dt" => "step")
