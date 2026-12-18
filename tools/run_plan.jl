@@ -17,6 +17,10 @@
 # to standard error. The protocol is `run_plan --serve`'s.
 # Plans with Zarr output sinks must run without `--serve`.
 #
+# With the environment variable `ESI_PROFILE` set, the run profile
+# (spec/profile.md) is on and its table is printed to standard error at the
+# end; with `ESI_PROFILE_JSON=<file>` its report is also written there.
+#
 # `--threads <n>` bounds the threads a run uses (start Julia with at least
 # that many, `-t <n>`); `--model <path>`, `--cache-dir <dir>` and
 # `--url <source>=<template>` (repeatable) locate a plan's data (its
@@ -72,4 +76,11 @@ function main(args)
     return
 end
 
+if haskey(ENV, "ESI_PROFILE")
+    profile_enable!()
+    atexit() do
+        profile_table(stderr)
+        haskey(ENV, "ESI_PROFILE_JSON") && profile_write_json(ENV["ESI_PROFILE_JSON"])
+    end
+end
 main(ARGS)

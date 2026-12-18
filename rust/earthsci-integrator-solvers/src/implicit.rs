@@ -420,6 +420,7 @@ impl Implicit {
         w.factored = None;
         let sigma = 1.0 / (h * self.w_gamma()?);
         jac(part, &mut w.jac, u, t);
+        crate::counters::factored();
         w.w.shifted_negation_masked(&w.jac, T::from_f64(sigma), w.mass.as_deref());
         w.lu.factor(&w.w).then_some(sigma)
     }

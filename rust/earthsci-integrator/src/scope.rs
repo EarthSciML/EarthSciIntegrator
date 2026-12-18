@@ -858,11 +858,16 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         work(0);
     } else {
         // A panic in any lane ends every lane (above) and is re-raised here.
+        let profile = crate::profile::context();
         std::thread::scope(|s| {
             for k in 0..total {
                 let w = &work;
+                let profile = profile.clone();
                 crate::count_thread_start();
-                s.spawn(move || w(k));
+                s.spawn(move || {
+                    let _profile = crate::profile::enter(profile);
+                    w(k)
+                });
             }
         });
     }
