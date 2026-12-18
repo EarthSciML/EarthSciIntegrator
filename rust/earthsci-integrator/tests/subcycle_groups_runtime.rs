@@ -1529,7 +1529,7 @@ fn node_round_leaf_reports_the_rhs_fault() {
         Some(1),
         false,
     );
-    let expected = alone.err().expect("the table lookup must fail");
+    let expected = alone.expect_err("the table lookup must fail");
     assert!(
         expected
             .to_string()
