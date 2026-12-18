@@ -284,8 +284,17 @@ const _SW_METHODS = ("TRBDF2", "Kvaerno4", "Tsit5")
         end
     end
 
-    @testset "deferred switching after the plan directory is removed" begin
-        out = _switch_plan("cross", "TRBDF2")
+    @testset "deferred switching with kept observeds after the plan directory is removed" begin
+        function edit!(rc)
+            doc = JSON.parsefile(rc["model"])
+            m = doc["models"]["M"]
+            m["variables"]["a"] = Dict("type" => "unknown", "units" => "1/s")
+            m["variables"]["b"]["default"] = 0.005
+            push!(m["equations"], Dict("lhs" => "a", "rhs" => Dict("op" => "*", "args" => [2, "b"])))
+            rc["model_json"] = doc
+        end
+        out = _switch_plan("cross", "TRBDF2", edit!)
+        @test JSON.parsefile(joinpath(out, "plan.json"))["kept"] == ["M.a"]
         run, pp = SW.build_plan_run(out; saveat = [200.0])
         op = only(values(pp.prob.operators))
         @test SW.built_switching(op) === nothing

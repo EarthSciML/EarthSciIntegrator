@@ -1,0 +1,235 @@
+//! Kept observeds (spec/plan.md §6.12, D250) with the `xla` compiler and the
+//! whole-step XLA backend (`xla_step`, spec/operator-interface.md §8.7).
+//!
+//! A model whose two leaves read the parameter observeds `P.k` and `P.m`:
+//! planned with the pass and without it, loaded with the `xla` compiler,
+//! and run on the host and on `xla_step`. Every run gives the bits of the
+//! host run of the plan without the pass (under `XLA_FLAGS=
+//! --xla_cpu_max_isa=AVX`; otherwise within [`REL_BOUND`], as XLA:CPU
+//! contracts into fused multiply-adds). Plans go to
+//! `$CARGO_TARGET_TMPDIR/xla_kept`.
+#![cfg(feature = "xla")]
+
+use earthsci_ast::Compiler;
+use earthsci_integrator::forcing::DataOptions;
+use earthsci_integrator::planned::load_plan_with;
+use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::xla_step::{host_replays, StepBackend};
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::{plan, Options};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const REL_BOUND: f64 = 1e-11;
+
+fn strict() -> bool {
+    std::env::var("XLA_FLAGS").is_ok_and(|f| {
+        f.split_whitespace()
+            .any(|a| a == "--xla_cpu_max_isa=AVX" || a.starts_with("--xla_cpu_max_isa=SSE"))
+    })
+}
+
+fn model() -> Value {
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let d = |x: &str| json!({"op": "D", "args": [x], "wrt": "t"});
+    json!({
+        "esm": "1.3.0",
+        "metadata": {"name": "xla_kept"},
+        "models": {
+            "P": {
+                "variables": {
+                    "a": {"type": "parameter", "default": 0.3},
+                    "b": {"type": "parameter", "default": 2.0},
+                    "c": {"type": "parameter", "default": 0.1},
+                    "k": {"type": "unknown"},
+                    "m": {"type": "unknown"}
+                },
+                "equations": [
+                    {"lhs": "k", "rhs": op("*", vec![op("exp", vec![json!("a")]), json!("b")])},
+                    {"lhs": "m", "rhs": op("+", vec![json!("k"), op("sqrt", vec![json!("c")])])}
+                ]
+            },
+            "U": {
+                "variables": {"u": {"type": "unknown", "default": 1.0}},
+                "equations": [{"lhs": d("u"), "rhs": op("-", vec![op("*", vec![json!("P.m"), json!("u")])])}]
+            },
+            "V": {
+                "variables": {"v": {"type": "unknown", "default": 1.0}},
+                "equations": [{"lhs": d("v"), "rhs": op("-", vec![json!("P.k"), op("*", vec![json!("P.m"), json!("v")])])}]
+            }
+        },
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    })
+}
+
+/// Plans the model with the pass on or off (`backend` in the run config or
+/// not) and loads it with `compiler`.
+fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64>, Value) {
+    load_model(id, &model(), kept, backend, compiler)
+}
+
+fn load_model(
+    id: &str,
+    model: &Value,
+    kept: bool,
+    backend: bool,
+    compiler: Compiler,
+) -> (RunSpec<f64>, Value) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("xla_kept")
+        .join(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_path = dir.join("model.esm");
+    std::fs::write(&model_path, serde_json::to_vec(model).unwrap()).unwrap();
+    let mut rc = json!({
+        "esm_integrator": earthsci_integrator::SPEC_VERSION,
+        "model": "model.esm",
+        "operators": {"du": {"select": {"components": "U"}}, "dv": {"select": {"components": "V"}}},
+        "step": {"dt": 0.125},
+        "schedule": {"sequence": [
+            {"leaf": "du", "alg": "ForwardEuler", "dt": "step"},
+            {"leaf": "dv", "alg": "ForwardEuler", "dt": "step"}
+        ]},
+        "passes": {"kept_observeds": kept}
+    });
+    if backend {
+        rc["backend"] = json!("xla_step");
+    }
+    let rc_path = dir.join("case.run.json");
+    std::fs::write(&rc_path, serde_json::to_vec_pretty(&rc).unwrap()).unwrap();
+    let plan_dir = dir.join("plan");
+    plan(&rc_path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&plan_dir))
+        .unwrap_or_else(|e| panic!("planning {id}: {e}"));
+    let pj: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    let data = DataOptions {
+        model: Some(model_path),
+        cache_dir: Some(dir.join("esio-cache")),
+        compiler: Some(compiler),
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, (0.0, 1.0), None)
+        .unwrap_or_else(|e| panic!("{id}: {e}"));
+    (spec, pj)
+}
+
+#[cfg(feature = "esio")]
+#[test]
+fn xla_step_with_kept_and_static_forcing() {
+    let scale = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys/data/data_decay/scale.nc")
+        .canonicalize()
+        .unwrap();
+    let mut model = model();
+    model["index_sets"] = json!({"x": {"kind": "interval", "size": 3}});
+    model["data_sources"] = json!({"Scale": {
+        "kind": "static",
+        "source": {"url_template": scale},
+        "metadata": {"esio_format": "netcdf"}
+    }});
+    model["models"]["U"]["variables"]["s"] = json!({
+        "type": "parameter", "shape": ["x"], "default": 1.0,
+        "update": {"kind": "data", "source": "Scale", "from": {"file_variable": "S"}}
+    });
+    let rhs = &mut model["models"]["U"]["equations"][0]["rhs"];
+    *rhs = json!({"op": "+", "args": [rhs.take(), {"op": "index", "args": ["s", 2]}]});
+
+    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla);
+    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla);
+    assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+    assert_eq!(pj["forcing"]["U.s"]["source"], "Scale");
+    let p = kept.problem.p.clone();
+    let replays = host_replays();
+    let r = run(&mut plain, StepBackend::XlaStep, &p).unwrap();
+    let a = run(&mut kept, StepBackend::XlaStep, &p).unwrap();
+    assert_eq!(host_replays(), replays, "a call was replayed on the host");
+    same("xla_step with static forcing", &r, &a, true);
+}
+
+fn run(
+    spec: &mut RunSpec<f64>,
+    backend: StepBackend,
+    p: &[f64],
+) -> Result<ForwardRun<f64>, String> {
+    spec.backend = backend;
+    let u0 = spec.u0();
+    spec.forward(&u0, p).map_err(|e| e.to_string())
+}
+
+/// `a` against the reference `r`: bitwise, or within [`REL_BOUND`] when
+/// `fma` (an `xla_step` run outside [`strict`]).
+fn same(id: &str, r: &ForwardRun<f64>, a: &ForwardRun<f64>, fma: bool) {
+    assert_eq!(r.outputs.len(), a.outputs.len(), "{id}: outputs");
+    let mut rel = 0.0f64;
+    let mut bitwise = true;
+    for ((tr, xr), (ta, xa)) in r.outputs.iter().zip(&a.outputs) {
+        assert_eq!(tr.to_bits(), ta.to_bits(), "{id}: output times");
+        for (x, y) in xr.iter().zip(xa) {
+            bitwise &= x.to_bits() == y.to_bits();
+            rel = rel.max((x - y).abs() / x.abs().max(y.abs()).max(1.0));
+        }
+    }
+    eprintln!("{id}: bitwise {bitwise}, rel {rel:.1e}");
+    if fma && !strict() {
+        assert!(rel <= REL_BOUND, "{id}: differs by {rel:e}");
+    } else {
+        assert!(bitwise, "{id}: differs (rel {rel:e})");
+    }
+}
+
+/// With the run's parameters and with others: the kept values follow them.
+fn param_sets(spec: &RunSpec<f64>) -> Vec<Vec<f64>> {
+    let mut other = spec.problem.p.clone();
+    for (name, v) in [("P.a", 0.7), ("P.c", 0.25)] {
+        let i = spec
+            .problem
+            .param_names
+            .iter()
+            .position(|n| n == name)
+            .unwrap();
+        other[i] = v;
+    }
+    vec![spec.problem.p.clone(), other]
+}
+
+/// The per-document `xla` compiler on the host: the plan with kept
+/// observeds gives the bits of the plan without them.
+#[test]
+fn xla_compiler_with_kept_observeds() {
+    let (mut kept, pj) = load("compiler.kept", true, false, Compiler::Xla);
+    assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+    let (mut plain, pu) = load("compiler.plain", false, false, Compiler::Xla);
+    assert!(pu.get("kept").is_none());
+    for p in param_sets(&kept) {
+        let r = run(&mut plain, StepBackend::Host, &p).unwrap();
+        let a = run(&mut kept, StepBackend::Host, &p).unwrap_or_else(|e| panic!("host, kept: {e}"));
+        same("xla compiler", &r, &a, false);
+    }
+}
+
+/// The whole-step lowering of a plan with kept observeds, planned with
+/// `backend: xla_step` and without it.
+#[test]
+fn xla_step_with_kept_observeds() {
+    let (mut plain, _) = load("step.plain", false, false, Compiler::Xla);
+    for backend in [false, true] {
+        let (mut kept, pj) = load(
+            &format!("step.kept.{backend}"),
+            true,
+            backend,
+            Compiler::Xla,
+        );
+        assert_eq!(pj["kept"], json!(["P.k", "P.m"]), "backend key {backend}");
+        for p in param_sets(&kept) {
+            let r = run(&mut plain, StepBackend::Host, &p).unwrap();
+            let replays = host_replays();
+            let a = run(&mut kept, StepBackend::XlaStep, &p)
+                .unwrap_or_else(|e| panic!("xla_step, kept, backend key {backend}: {e}"));
+            assert_eq!(host_replays(), replays, "a call was replayed on the host");
+            same("xla_step", &r, &a, true);
+        }
+    }
+}

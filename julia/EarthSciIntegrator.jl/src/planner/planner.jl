@@ -183,6 +183,9 @@ function plan(config_path::AbstractString; tspan = nothing, validate::Union{Noth
     else
         derived_and_validation(backend, ctx, schedule)
     end
+    # §6.12 (D250): the kept observeds, after validation, which checked the
+    # documents as §6.1–§6.10 write them.
+    derived === nothing || backend isa DiffBackend && keep_observeds!(backend, ctx, derived[1], schedule)
     return PlanDraft(ctx, stiff, schedule, step, output, restart, partition, precision, derived)
 end
 
@@ -359,6 +362,8 @@ function plan_dict(d::PlanDraft)
     )
     # The stepper (run-config §7.5, D202), copied when the run config names one.
     haskey(ctx.config, "backend") && (out["backend"] = ctx.config["backend"])
+    # §6.12 (D250): the kept observeds.
+    ctx.backend isa DiffBackend && ctx.backend.kept !== nothing && (out["kept"] = Any[ctx.backend.kept...])
     for (name, samples) in ctx.split_samples
         merge!(out["operators"][name], samples)
     end

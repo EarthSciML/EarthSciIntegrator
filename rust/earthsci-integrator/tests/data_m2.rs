@@ -394,3 +394,70 @@ fn map_source_reads_data() {
         assert_eq!(&interval[1].u[3..], expected, "record at hour {hour}");
     }
 }
+
+/// The initial condition and switching monitor read hourly data, while the
+/// RHS reads a kept rate. Trials must still end at the hourly boundaries.
+#[test]
+fn switching_monitor_reads_data() {
+    let toys = repo().join("tests/conformance/toys");
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(toys.join("data_decay.esm")).unwrap()).unwrap();
+    doc["data_sources"]["Rate"]["source"]["url_template"] =
+        json!(toys.join("data/data_decay/rate_{date:%Y%m%d}.nc"));
+    doc["data_sources"].as_object_mut().unwrap().remove("Scale");
+    doc["index_sets"].as_object_mut().unwrap().remove("rec");
+    let decay = &mut doc["models"]["Decay"];
+    let vars = &mut decay["variables"];
+    vars.as_object_mut().unwrap().remove("s");
+    vars.as_object_mut().unwrap().remove("w");
+    vars["F_k"]["shape"] = json!(["x"]);
+    vars["rate"] = json!({"type": "unknown", "units": "1/s"});
+    vars["below"] = json!({"type": "unknown", "units": "1", "shape": ["x"]});
+    let field = json!({"op": "*", "args": ["F_k", "dtrec"]});
+    decay["equations"] = json!([
+        {"lhs": {"op": "ic", "args": ["u"]}, "rhs": {"op": "*", "args": [1.03, field]}},
+        {"lhs": "rate", "rhs": {"op": "/", "args": [0.01, "dtrec"]}},
+        {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
+         "rhs": {"op": "*", "args": [-1, "rate", "u"]}},
+        {"lhs": "below", "rhs": {"op": "ifelse", "args": [
+            {"op": "<", "args": ["u", field]}, 1, 0
+        ]}}
+    ]);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data_m2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("switching_monitor.esm");
+    std::fs::write(&model, doc.to_string()).unwrap();
+    let (_, plan_dir, data) = planned_with("switching_monitor_reads_data", &model, |rc| {
+        rc["schedule"] = json!({
+            "id": "trials",
+            "subcycle": {"leaf": "decay", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu"},
+            "group": ["x"],
+            "limits": [{"max": 7200}],
+            "resolution": "none",
+            "tolerance": {
+                "reltol": 1e-4, "abstol": 1e-8,
+                "locate": ["Decay.below"]
+            }
+        });
+        rc["step"] = json!({"limits": [{"max": 7200}], "hit": ["forcing_refresh"]});
+    });
+    let plan_json: Value =
+        serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan_json["kept"], json!(["Decay.rate"]));
+    let lp = load_plan_with::<f64>(&plan_dir, &data).unwrap();
+    assert!(lp.problem.operators[0].forcing_refresh_times().is_empty());
+    let spec = earthsci_integrator::schedule::RunSpec::<f64>::with_problem(
+        lp.problem,
+        &lp.run_config,
+        lp.tspan,
+        None,
+    )
+    .unwrap();
+    let run = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    assert_eq!(
+        run.checkpoints.iter().map(|cp| cp.t).collect::<Vec<_>>(),
+        [79200.0, 82800.0, 86400.0, 90000.0, 93600.0]
+    );
+}

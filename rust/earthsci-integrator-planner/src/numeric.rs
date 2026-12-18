@@ -1285,35 +1285,44 @@ impl Program {
         Ok(fs)
     }
 
-    /// Sets the values of the array parameter `name` (column-major) for
-    /// every later evaluation, in place of the document's `default`, when
-    /// the program reads it from a run-time slot (EarthSciAST's
-    /// `runtime_array_parameters`). Returns whether it does. A value of
-    /// another length than the slot's is an error.
-    pub fn set_array_parameter(&self, name: &str, values: &Arc<[f64]>) -> Result<bool, String> {
-        let slots = self.prog.forcing_slots();
+    /// Checks the length of a proposed array parameter update. Returns
+    /// whether the program has a run-time slot for this parameter.
+    pub fn validate_array_parameter(&self, name: &str, len: usize) -> Result<bool, String> {
         let mut found = false;
-        let mut sets = self.sets.lock().expect("forcing sets");
-        for (i, slot) in slots.iter().enumerate() {
+        for slot in self.prog.forcing_slots() {
             if slot.kind != earthsci_ast::SlotKind::ArrayParameter || slot.name != name {
                 continue;
             }
-            if slot.len() != values.len() {
+            if slot.len() != len {
                 return Err(format!(
-                    "the array parameter {name} has {} elements, the value given {}",
-                    slot.len(),
-                    values.len()
+                    "the array parameter {name} has {} elements, the value given {len}",
+                    slot.len()
                 ));
             }
-            sets.values.resize(slots.len(), None);
-            sets.values[i] = Some(Arc::clone(values));
             found = true;
         }
-        if found {
-            sets.recent.clear();
-            sets.defaults = None;
-        }
         Ok(found)
+    }
+
+    /// Sets the values of the array parameter `name` (column-major) for
+    /// every later evaluation, in place of the document's `default`, when
+    /// the program reads it from a run-time slot (EarthSciAST's
+    /// `runtime_array_parameters`). Returns whether it does.
+    pub fn set_array_parameter(&self, name: &str, values: &Arc<[f64]>) -> Result<bool, String> {
+        if !self.validate_array_parameter(name, values.len())? {
+            return Ok(false);
+        }
+        let slots = self.prog.forcing_slots();
+        let mut sets = self.sets.lock().expect("forcing sets");
+        sets.values.resize(slots.len(), None);
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.kind == earthsci_ast::SlotKind::ArrayParameter && slot.name == name {
+                sets.values[i] = Some(Arc::clone(values));
+            }
+        }
+        sets.recent.clear();
+        sets.defaults = None;
+        Ok(true)
     }
 
     /// Evaluates `f(u, p, t)` with the forcing `forcing`, where `u(j)` is

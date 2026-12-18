@@ -1156,6 +1156,13 @@ mod lowered {
         /// forcing that is constant over the run, zero elsewhere.
         pub forcing_base: Vec<f64>,
         pub zero_len: usize,
+        /// Kept observeds it loads as forcing (spec/plan.md §6.12): `(offset
+        /// in the kept document's output, length, offset in its forcing
+        /// input)`, computed in the step program from the parameters by
+        /// [`Self::kept_doc`] (spec/operator-interface.md §8.7).
+        pub kept: Vec<(usize, usize, usize)>,
+        /// The plan's kept document, every state bound to the zero slot.
+        pub kept_doc: Option<Arc<OpLowering>>,
     }
 
     impl OpLowering {
@@ -1216,7 +1223,7 @@ mod lowered {
             Some(h) => h.clone(),
             None => placeholder(b)?,
         };
-        let forcing = forcing_input(b, op, &op.forcing, &h)?;
+        let forcing = forcing_input(b, op, &op.forcing, &h, p, t)?;
         let zero = zero_slot(b, op)?;
         emit_slots(b, op, vec![y.clone(), h, zero], forcing, p, t)
     }
@@ -1234,13 +1241,17 @@ mod lowered {
     }
 
     /// `op`'s forcing input: its constant base with each `(offset in src,
-    /// length, offset in the forcing)` of `pieces` placed from `src`;
-    /// `None` when its document loads no forcing.
+    /// length, offset in the forcing)` of `pieces` placed from `src`, and
+    /// its kept observeds placed from the kept document evaluated here at
+    /// the parameters `p` (it reads no state and no time); `None` when its
+    /// document loads no forcing.
     pub(crate) fn forcing_input(
         b: &XlaBuilder,
         op: &OpLowering,
         pieces: &[(usize, usize, usize)],
         src: &XlaOp,
+        p: &XlaOp,
+        t: &XlaOp,
     ) -> Result<Option<XlaOp>, String> {
         let Some(len) = op.fragment().forcing_len() else {
             return Ok(None);
@@ -1252,7 +1263,18 @@ mod lowered {
                 .and_then(|z| z.broadcast(&[len as i64]))
                 .map_err(xe)?
         };
-        Ok(Some(place(b, base, pieces, src)?))
+        let mut f = place(b, base, pieces, src)?;
+        if let Some(kd) = &op.kept_doc {
+            let ph = placeholder(b)?;
+            let zero = zero_slot(b, kd)?;
+            let blocks = emit_slots(b, kd, vec![ph.clone(), ph, zero], None, p, t)?;
+            for &(ko, n, fo) in &op.kept {
+                let v = du_region(b, &blocks, ko, n)?;
+                let at = b.c0(fo as i32).map_err(xe)?;
+                f = f.dynamic_update_slice(&v, &[at]).map_err(xe)?;
+            }
+        }
+        Ok(Some(f))
     }
 
     /// `f` with each `(offset in src, length, offset in f)` of `pieces`

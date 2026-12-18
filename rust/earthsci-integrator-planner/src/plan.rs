@@ -183,6 +183,9 @@ pub struct Planned {
     pub documents: BTreeMap<String, Documents>,
     /// Pass 8: the checks that ran, in the plan's order (§8.1).
     pub validation: Vec<Value>,
+    /// §6.12 (D250): the kept observeds, in code-point order, when the
+    /// pass kept some; their document is among `observed_docs`.
+    pub kept: Option<Vec<String>>,
     /// `plan.report.json` (§1): what differs between implementations.
     pub report: Value,
 }
@@ -1375,6 +1378,7 @@ fn plan_read(
         maps,
         mapped,
         observed_docs: Vec::new(),
+        kept: None,
         structures,
         schedule: root,
         step,
@@ -1802,6 +1806,9 @@ fn plan_read(
     }
     report.insert("operators".into(), Value::Object(per_op));
     report.insert("gershgorin".into(), Value::Object(gershgorin_report));
+    // §6.12 (D250): the kept observeds, after validation, which checked
+    // the documents as §6.1–§6.10 write them.
+    keep_observeds(&mut planned).map_err(internal)?;
     planned.report = json!({
         "planner": "earthsci-integrator-planner (Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2752,6 +2759,9 @@ impl Planned {
         if let Some(c) = &self.checkpoint_schedule {
             out.insert("checkpoint_schedule".into(), c.clone());
         }
+        if let Some(kept) = &self.kept {
+            out.insert("kept".into(), json!(kept));
+        }
         out.insert("derived".into(), self.derived_json());
         out.insert("validation".into(), Value::Array(self.validation.clone()));
         Value::Object(out)
@@ -2789,6 +2799,43 @@ impl Planned {
         out.insert("plan.report.json".to_string(), report);
         Ok(out)
     }
+}
+
+/// §6.12 (D250): rewrites the eligible documents of `planned` to read the
+/// kept observeds from the kept document, which joins `observed_docs`.
+fn keep_observeds(planned: &mut Planned) -> std::result::Result<(), String> {
+    if !crate::kept::enabled(&planned.run_config.value) {
+        return Ok(());
+    }
+    let changeable = crate::kept::changeable_parameters(
+        &planned.model,
+        &planned.run_config.value,
+        &planned.resolved_schedule,
+        &planned.maps,
+    );
+    let mut docs: Vec<crate::kept::Doc<'_>> = Vec::new();
+    for d in planned.documents.values_mut() {
+        docs.push(crate::kept::Doc {
+            kind: d.rhs_kind,
+            bytes: &mut d.rhs,
+        });
+        for (kind, bytes) in d.extra.iter_mut() {
+            docs.push(crate::kept::Doc { kind, bytes });
+        }
+    }
+    for (_, kind, _, bytes) in planned.observed_docs.iter_mut() {
+        docs.push(crate::kept::Doc { kind, bytes });
+    }
+    if let Some((kept, bytes)) = crate::kept::apply(&planned.model, &changeable, &mut docs)? {
+        planned.observed_docs.push((
+            crate::kept::KEPT_DOCUMENT.to_string(),
+            crate::kept::KEPT_KIND,
+            String::new(),
+            bytes,
+        ));
+        planned.kept = Some(kept);
+    }
+    Ok(())
 }
 
 /// §6.9 (D165): the held-values document of operator `name` holding the
