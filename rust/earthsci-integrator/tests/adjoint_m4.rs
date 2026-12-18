@@ -233,6 +233,124 @@ fn planned_parameter_axis_respects_bind_dt_and_refuses_widening() {
         .contains("parameter \"Box.e\" is outside the plan's adjoint parameter axis"));
 }
 
+/// A functional's `where` on a planned array state selects its cells by the
+/// state's named index sets (spec/run-config.md §7.2). A whole-valued range
+/// and single index select two cells of `M.b(x, lev)`, with `x` fastest.
+/// A set the state does not have, and an index outside the set, are refused.
+#[test]
+fn planned_functional_where_selects_named_index_sets() {
+    use serde_json::json;
+
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_functional_where");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let ix = |v: &str, a: &[&str]| {
+        let mut args = vec![json!(v)];
+        args.extend(a.iter().map(|x| json!(x)));
+        json!({"op": "index", "args": args})
+    };
+    let model = json!({
+        "esm": "2.1.0",
+        "metadata": {"name": "functional_where"},
+        "index_sets": {"x": {"kind": "interval", "size": 8}, "lev": {"kind": "interval", "size": 2}},
+        "models": {"M": {
+            "variables": {
+                "a": {"type": "unknown", "shape": ["x"], "default": 1.0},
+                "b": {"type": "unknown", "shape": ["x", "lev"], "default": 2.0},
+                "k": {"type": "parameter", "default": 0.5}
+            },
+            "equations": [
+                {"lhs": {"op": "D", "args": ["a"], "wrt": "t"},
+                 "rhs": {"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": {"from": "x"}},
+                         "expr": {"op": "*", "args": [-1, "k", ix("a", &["i"])]}}},
+                {"lhs": {"op": "D", "args": ["b"], "wrt": "t"},
+                 "rhs": {"op": "faq", "args": [], "output_idx": ["i", "j"], "ranges": {"i": {"from": "x"}, "j": {"from": "lev"}},
+                         "expr": {"op": "*", "args": [-1, ix("b", &["i", "j"])]}}}
+            ]
+        }},
+        "solver": {"time_span": {"start": 0, "end": 1}}
+    });
+    std::fs::write(work.join("model.esm"), model.to_string()).unwrap();
+    let mut rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "axes": {"horizontal": ["x"], "vertical": "lev"},
+        "operators": {"all": {"select": {"components": "M"}}},
+        "schedule": {"leaf": "all", "alg": "ForwardEuler", "dt": "step"},
+        "step": {"dt": 0.25},
+        "adjoint": {"functional": {"mean": "M.b", "where": {"x": [1.0, 2.0], "lev": 2.0}, "over": "final"}, "wrt": ["u0"]}
+    });
+    let rc_path = work.join("run.json");
+    std::fs::write(&rc_path, rc.to_string()).unwrap();
+    let dir = work.join("plan");
+    plan(&rc_path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap();
+    let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+    // The runtime's run config is the plan's resolved one: no `axes`.
+    rc.as_object_mut().unwrap().remove("axes");
+    rc["schedule"] = pj["schedule"].clone();
+    rc["step"] = pj["step"].clone();
+    let spec_for = |rc: &Value| {
+        let lp = load_plan::<f64>(&dir).unwrap();
+        RunSpec::<f64>::with_problem(
+            lp.problem,
+            &RunConfig::from_value(rc).unwrap(),
+            lp.tspan,
+            None,
+        )
+    };
+    let spec = spec_for(&rc).unwrap_or_else(|e| panic!("run spec: {e}"));
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let (a, b) = (lp.state_dofs["M.a"].clone(), lp.state_dofs["M.b"].clone());
+    let functional = spec.functional.as_ref().unwrap();
+    assert_eq!(functional.dofs, b[8..10]);
+    assert!(functional.dofs.capacity() < b.len());
+    let p = spec.problem.p.clone();
+    let run = spec.forward(&spec.u0(), &p).unwrap();
+    let g = spec.gradient(&run, &p).unwrap();
+    // Forward Euler, four steps of 0.25: b(1) = 2 (3/4)^4 at every cell.
+    let decay = 0.75f64.powi(4);
+    assert!(
+        (g.functional - 2.0 * decay).abs() < 1e-14,
+        "J = {}",
+        g.functional
+    );
+    for &j in &a {
+        assert_eq!(g.u0[j], 0.0);
+    }
+    for (c, &j) in b.iter().enumerate() {
+        // Column-major over (x, lev): cells 8 and 9 are x = 1, 2 at lev = 2.
+        let want = if (8..10).contains(&c) {
+            decay / 2.0
+        } else {
+            0.0
+        };
+        assert!(
+            (g.u0[j] - want).abs() < 1e-15,
+            "cell {c}: {} vs {want}",
+            g.u0[j]
+        );
+    }
+
+    rc["adjoint"]["functional"]["where"] = json!({"y": 1});
+    let Err(e) = spec_for(&rc) else {
+        panic!("accepted an index set M.b does not have")
+    };
+    assert!(
+        e.to_string()
+            .contains("functional variable M.b has no index set \"y\" (its sets: x, lev)"),
+        "{e}"
+    );
+    rc["adjoint"]["functional"]["where"] = json!({"lev": [2, 3]});
+    let Err(e) = spec_for(&rc) else {
+        panic!("accepted an index outside lev")
+    };
+    assert!(
+        e.to_string().contains("where lev = [2,3] is out of range"),
+        "{e}"
+    );
+}
+
 /// reseact_mini (spec/toy-problems.md §5.1) with an adjoint with respect to
 /// the initial state and every scalar parameter: the planner fixture
 /// `reseact_mini/adjoint_params` over [79200, 84600] s (18 macro steps, one

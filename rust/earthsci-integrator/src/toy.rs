@@ -47,6 +47,11 @@ pub struct ToyProblem<T: Scalar> {
     /// subcycle's with `tolerance.locate`, by its node id; empty for the
     /// toys.
     pub switching: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
+    /// Each state's named index sets, one per dimension of its `extents`
+    /// (a plan's, as its derived documents declare them); empty for the
+    /// hand-written toys. An adjoint functional's `where` selects cells by
+    /// these names (spec/run-config.md §7.2).
+    pub shapes: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl<T: Scalar> ToyProblem<T> {
@@ -82,6 +87,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            shapes: Default::default(),
         },
         "van_der_pol/nonstiff" | "van_der_pol/stiff" => {
             let stiff = name.ends_with("stiff") && !name.ends_with("nonstiff");
@@ -101,6 +107,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                shapes: Default::default(),
             }
         }
         "robertson" => ToyProblem {
@@ -119,6 +126,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            shapes: Default::default(),
         },
         "photostationary_cells" => {
             let nc = PHOTO_NCELLS;
@@ -156,6 +164,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                shapes: Default::default(),
             }
         }
         "advection_reaction" => {
@@ -189,6 +198,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 algebraic: Default::default(),
                 limits: Default::default(),
                 switching: Default::default(),
+                shapes: Default::default(),
             }
         }
         "source_decay_map" => ToyProblem {
@@ -207,6 +217,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             algebraic: Default::default(),
             limits: Default::default(),
             switching: Default::default(),
+            shapes: Default::default(),
         },
         _ => {
             return Err(Error::Config(format!(
