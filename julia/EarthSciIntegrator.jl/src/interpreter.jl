@@ -1064,11 +1064,8 @@ function drain_output!(run, streams, stream_only)
 end
 
 function _forward!(run::Run, checkpoints, io, keep_history)
-    profiled = _profile_run_start(run)
-    try
-        return _forward_run!(run, checkpoints, io, keep_history)
-    finally
-        _profile_run_stop(profiled)
+    return _profile_forward(run) do
+        _forward_run!(run, checkpoints, io, keep_history)
     end
 end
 
@@ -1129,7 +1126,8 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
             _profile_macro_step()
             lead = run.limits === nothing ? 0 : run.limits.after
             # Time the whole root invocation when step.after runs its children directly.
-            root_profiled = lead > 0 && _PROFILE_ON[] ? _profile_node_start(run.root.id) : nothing
+            layout = lead > 0 ? _profile_context() : nothing
+            root_profiled = layout === nothing ? nothing : _profile_node_start(layout, run.root.id)
             local tb, reason
             try
                 if run.limits !== nothing
@@ -1168,7 +1166,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
                     u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)
                 end
             finally
-                root_profiled === nothing || _profile_node_stop(run.root.id, root_profiled)
+                root_profiled === nothing || _profile_node_stop(layout, run.root.id, root_profiled)
             end
             keep_history && push!(run.tape, MacroRecord(string(k), ta, tb - ta, reason))
             drain_output!(run, streams, stream_only)
@@ -1280,6 +1278,12 @@ using the tape's step sequences and masks (spec/tape.md §3). The tape's macro
 record `k` must have the run's boundaries, `t` and `dt` bitwise.
 """
 function replay_macro(run::Run, k::Integer, u, p; tape::Tape = run.tape, trace = nothing, visit = nothing, qacc = nothing, split_history = true)
+    return task_local_storage(:esi_profile_layout, nothing) do
+        _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
+    end
+end
+
+function _replay_macro(run, k, u, p, tape, trace, visit, qacc, split_history)
     isempty(tape.records) && throw(ReplayMismatchError("replaying a macro step requires a recorded tape"))
     check_unscoped(run)
     ta, tb = run.bounds[k + 1], run.bounds[k + 2]

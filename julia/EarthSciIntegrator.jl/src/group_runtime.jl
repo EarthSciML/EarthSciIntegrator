@@ -531,30 +531,34 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
         UnsupportedError("subcycle $(node.id): replaying a subcycle with group or tolerance is not implemented (unsupported_subcycle_adjoint, D196)")
     )
     counts = Int[]
+    profiled = _profile_group(node.id, length(node.children))
     for γ in eachindex(node.children)
         gctx = ExecCtx(ctx.k, ctx.Δmacro, ctx.occ, ForwardMode(mode.tape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb) : _group_tolerance!(run, gctx, node, γ, u, ta, tb)
+        go() = node.tol === nothing ? _group_limits!(run, gctx, node, γ, u, ta, tb, profiled) : _group_tolerance!(run, gctx, node, γ, u, ta, tb, profiled)
         # The group's documents are evaluated at its cells (§18.5).
         u, n = node.cells[γ] === nothing ? go() : task_local_storage(go, :esi_group_cells, node.cells[γ])
         push!(counts, n)
     end
-    _profile_take_groups(node.id, counts)
     push!(mode.tape, SubcycleRecord(path, ta, tb - ta, sum(counts), counts))
     return u
 end
 
 """Group `γ`'s substeps under its limits (spec/methods.md §18.2)."""
-function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     a, n = ta, 0
-    while a != tb
-        n0 = length(tape.records)
-        u, history = _lead(run, ctx, node, child, u, a)
-        h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
-        b = isstop ? tb : a + h
-        _solve_dt!(tape, n0, length(tape.records), b - a)
-        u = _rest(run, ctx, node, child, history, u, a, b)
-        a, n = b, n + 1
+    try
+        while a != tb
+            n0 = length(tape.records)
+            u, history = _lead(run, ctx, node, child, u, a)
+            h, _, isstop = limit_step(prob, L, u, _params(run, ctx.mode), a, tb, "remaining")
+            b = isstop ? tb : a + h
+            _solve_dt!(tape, n0, length(tape.records), b - a)
+            u = _rest(run, ctx, node, child, history, u, a, b)
+            a, n = b, n + 1
+        end
+    finally
+        _profile_group_count(profiled, γ, (n, 0, 0))
     end
     return u, n
 end
@@ -643,13 +647,14 @@ scaled RMS of their difference over the error elements is at most 1. The
 single substep runs on a scratch tape, and a rejected pair's records are
 removed; their changes to persistent state and run statistics are discarded.
 """
-function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
+function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, profiled)
     child, prob, L, tape = node.children[γ], node.probs[γ], node.limits[γ], ctx.mode.tape
     reltol, abstol = node.tol
     tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
     ctrls = node.controllers[γ]
     frozen = collect(Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     a, n, hhat = ta, 0, NaN
+    trials, rejected = 0, 0
     expo = 1 / (node.order + 1)        # D210
     loc = node.locate
     # D212: the group's elements of the switching document's entries.
@@ -738,7 +743,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 m = a + (b - a) / 2
                 (a < m < b && (rejected_end === nothing || b < rejected_end)) ||
                     throw(RunFailure("DtLessThanMin", "subcycle $(node.id): cannot bisect a shorter trial at t = $a with h = $h"))
-                _profile_group_trial(γ, false)
+                trials += 1
                 # D215: a trial tested for crossing is tested at its midpoint
                 # too, after the leading nodes there.
                 tested = loc !== nothing && event === nothing
@@ -881,7 +886,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
                 end
                 # Rejected: nothing of the pair remains.
                 discard_trial!()
-                _profile_group_trial(γ, true)
+                rejected += 1
                 rejected_end = b
                 event = nothing
                 event_from = nothing
@@ -895,6 +900,7 @@ function _group_tolerance!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb)
             end
         end
     finally
+        _profile_group_count(profiled, γ, (n, rejected, trials))
         node.reuse_jacobian && task_local_storage(:esi_jac_reuse, outer_reuse)
     end
     return u, n

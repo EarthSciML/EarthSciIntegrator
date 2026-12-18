@@ -1209,7 +1209,12 @@ function _scoped_forward(
         work(1)
     else
         tids = zeros(Int, total)
-        tasks = [Threads.@spawn (tids[k] = Threads.threadid(); work(k)) for k in 1:total]
+        layout = _profile_context()
+        function worker(k)
+            tids[k] = Threads.threadid()
+            return task_local_storage(() -> work(k), :esi_profile_layout, layout)
+        end
+        tasks = [Threads.@spawn worker(k) for k in 1:total]
         # Every task ends before anything is rethrown: a failure outside a
         # unit's integration, the first in task order.
         other = nothing

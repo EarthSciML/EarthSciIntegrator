@@ -5,9 +5,10 @@
 //!
 //! The profile is the process's, so this file holds one test.
 
+use earthsci_integrator::algebraic::{Entries, FrozenEval};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{ForwardRun, LimitEntry, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -25,6 +26,19 @@ fn scratch(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn build_spec(rc: &Path, dir: &Path) -> RunSpec<f64> {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let mut lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let source: Value = serde_json::from_slice(&std::fs::read(rc).unwrap()).unwrap();
+    if let Some(adjoint) = source.get("adjoint") {
+        lp.run_config.adjoint = serde_json::from_value(adjoint.clone()).unwrap();
+    }
+    RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap()
+}
+
 /// Plans `rc` into `dir`, runs it forward with `lanes` groups per batch
 /// (the default when `None`), and returns the run and the profile's report
 /// of that run alone.
@@ -34,12 +48,7 @@ fn profiled(
     lanes: Option<usize>,
     threads: usize,
 ) -> (ForwardRun<f64>, Value) {
-    let _ = std::fs::remove_dir_all(dir);
-    plan(rc, &Options::default(), &AstDiffBands)
-        .and_then(|p| p.write(dir))
-        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
-    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
-    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let spec = build_spec(rc, dir);
     spec.set_threads(threads);
     if let Some(n) = lanes {
         spec.set_lanes(n);
@@ -186,6 +195,142 @@ fn lockstep_inputs(n: usize) -> PathBuf {
     dir.join("run.json")
 }
 
+/// Lets one grouped run accept a pair and then fail while other work runs.
+struct InterruptedLimit {
+    started: std::sync::mpsc::Sender<()>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl FrozenEval for InterruptedLimit {
+    fn values(&self, _: &[f64], _: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String> {
+        if t == 0.0 {
+            return Ok(vec![vec![0.01]]);
+        }
+        self.started.send(()).unwrap();
+        let _ = self.resume.lock().unwrap().recv();
+        Ok(vec![vec![0.0]])
+    }
+
+    fn has_jacobian(&self) -> bool {
+        false
+    }
+    fn jacobian(&self, _: &[f64], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn jacobian_at(&self, _: &[f64], _: &[Vec<f64>], _: &[f64], _: f64) -> Result<Entries, String> {
+        unreachable!()
+    }
+    fn names(&self) -> &[String] {
+        &[]
+    }
+}
+
+fn overlapping_profiles(expected_groups: &Value) {
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    let path = fixtures().join("toy_robertson/adjoint_rodas4.run.json");
+    let sensitivity = build_spec(&path, &scratch("profile_replay"));
+    let path = fixtures().join("toy_subcycle_groups/tolerance.run.json");
+    let mut failed = build_spec(&path, &scratch("profile_interrupted"));
+    let healthy = build_spec(&path, &scratch("profile_overlap"));
+    healthy.set_threads(2);
+
+    let SNode::Sequence { id, children, .. } = &mut failed.schedule.root else {
+        unreachable!()
+    };
+    *id = "interrupted".into();
+    let SNode::GroupedSubcycle {
+        limits: Some(limits),
+        ..
+    } = &children[0]
+    else {
+        unreachable!()
+    };
+    let (started, running) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    failed.schedule.limits[*limits].entries = vec![LimitEntry::Observed(
+        "cutoff".into(),
+        Arc::new(InterruptedLimit {
+            started,
+            resume: Mutex::new(waiting),
+        }),
+    )];
+
+    profile::reset();
+    profile::set_enabled(true);
+    let (u0, p) = (sensitivity.u0(), &sensitivity.problem.p);
+    let history = sensitivity.forward_with_history(&u0, p).unwrap();
+    let snapshot = profile::report();
+    sensitivity.replay(&u0, p, &history.tape).unwrap();
+    sensitivity.replay_frozen(&u0, p, &history.tape).unwrap();
+    sensitivity.gradient(&history, p).unwrap();
+    assert_eq!(snapshot, profile::report());
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| failed.forward_with_history(&failed.u0(), &failed.problem.p));
+        // Drop the sender even if an assertion fails, so the worker can finish.
+        let resume = resume;
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        let snapshot = profile::report();
+        sensitivity.replay(&u0, p, &history.tape).unwrap();
+        sensitivity.gradient(&history, p).unwrap();
+        assert_eq!(snapshot, profile::report());
+
+        healthy
+            .forward_with_history(&healthy.u0(), &healthy.problem.p)
+            .unwrap();
+        drop(resume);
+        assert!(worker
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("DtLessThanMin"));
+    });
+    healthy
+        .forward_with_history(&healthy.u0(), &healthy.problem.p)
+        .unwrap();
+    profile::set_enabled(false);
+
+    let report = profile::report();
+    let failed = row(&report, "subcycles", "interrupted/groups");
+    let healthy = row(&report, "subcycles", "root/groups");
+    assert_eq!(failed["trials_by_group"], json!([1, 0]));
+    assert_eq!(failed["substeps_by_group"], json!([2, 0]));
+    let expected = expected_groups["trials_by_group"].as_array().unwrap();
+    assert_eq!(
+        healthy["trials_by_group"],
+        json!(expected
+            .iter()
+            .map(|n| n.as_u64().unwrap() * 2)
+            .collect::<Vec<_>>())
+    );
+
+    let roots: Vec<_> = report["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["path"] == "root")
+        .collect();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(
+        roots[0]["layout"],
+        "b4ef9f69e4719cc542bffbdd75b3889ed7cde9f9727f8445f001a32bedfd07b9"
+    );
+    assert_ne!(roots[0]["layout"], roots[1]["layout"]);
+    assert_eq!(roots[0]["self_seconds"], roots[0]["seconds"]);
+    assert_eq!(
+        (roots[0]["kind"].as_str(), roots[0]["invocations"].as_u64()),
+        (Some("leaf"), Some(1))
+    );
+    assert_eq!(
+        (roots[1]["kind"].as_str(), roots[1]["invocations"].as_u64()),
+        (Some("sequence"), Some(2))
+    );
+    assert!(profile::format_table(&report).contains("  layout "));
+}
+
 #[test]
 fn profile_counts() {
     // Off, nothing is counted.
@@ -203,7 +348,7 @@ fn profile_counts() {
     let path = r["nodes"][0]["path"].as_str().unwrap().to_string();
     let s = row(&r, "solves", &path);
     let want = json!({
-        "path": path, "invocations": 1, "attempts": 1, "iterations": 9, "blocks_iterated": 13,
+        "layout": r["nodes"][0]["layout"], "path": path, "invocations": 1, "attempts": 1, "iterations": 9, "blocks_iterated": 13,
         "jacobians": 0, "factorizations": 0, "start_evaluations": 2, "observed_evaluations": 0,
     });
     assert_eq!(s, &want, "{r:#}");
@@ -292,11 +437,13 @@ fn profile_counts() {
     assert_eq!(leaf["steps"], json!(1536));
     let solve = row(&r, "solves", "root/groups/root.0.subcycle/z_solve");
     let want = json!({
-        "path": "root/groups/root.0.subcycle/z_solve", "invocations": 1024, "attempts": 1024,
+        "layout": r["nodes"][0]["layout"], "path": "root/groups/root.0.subcycle/z_solve", "invocations": 1024, "attempts": 1024,
         "iterations": 11, "blocks_iterated": 0, "jacobians": 11, "factorizations": 11,
         "start_evaluations": 0, "observed_evaluations": 0,
     });
     assert_eq!(solve, &want);
+
+    overlapping_profiles(sub);
 
     // Lock-step batches (D232) count the leaves' work as the groups run
     // alone do.

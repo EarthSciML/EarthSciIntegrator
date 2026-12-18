@@ -2093,6 +2093,7 @@ mod lowered {
         u0: &[T],
         p: &[f64],
     ) -> Result<ForwardRun<T>, Error> {
+        let _profile = crate::profile::enter(None);
         let profiled = crate::profile::run(true);
         let spec64 = (spec as &dyn std::any::Any)
             .downcast_ref::<RunSpec<f64>>()

@@ -11,8 +11,10 @@ const PR = EarthSciIntegrator
 
 function _profile_case(fixture, case; tspan = nothing, threads = 1, model = nothing)
     out = mktempdir()
-    PR.write_plan(PR.plan(joinpath(PFIX, fixture, "$case.run.json"); tspan), out)
-    run, _ = PR.build_plan_run(out; threads, model)
+    path = joinpath(PFIX, fixture, "$case.run.json")
+    PR.write_plan(PR.plan(path; tspan), out)
+    adjoint = get(JSON.parsefile(path), "adjoint", nothing)
+    run, _ = PR.build_plan_run(out; threads, model, adjoint)
     return run
 end
 
@@ -67,6 +69,73 @@ function _agrees_with_tape(run, r; trials = nothing)
     return nothing
 end
 
+struct _ProfileInterruptedLimit
+    started::Channel{Nothing}
+    resume::Channel{Nothing}
+end
+
+function PR.frozen_values(limit::_ProfileInterruptedLimit, u, p, t)
+    t == 0.0 && return [[0.01]]
+    put!(limit.started, nothing)
+    take!(limit.resume)
+    return [[0.0]]
+end
+
+function _overlapping_profiles(expected_groups)
+    sensitivity = _profile_case("toy_robertson", "adjoint_rodas4")
+    failed = _profile_case("toy_subcycle_groups", "tolerance")
+    healthy = _profile_case("toy_subcycle_groups", "tolerance")
+    failed.root = PR.SequenceNode("interrupted", failed.root.children, failed.root.increments)
+    limit = _ProfileInterruptedLimit(Channel{Nothing}(1), Channel{Nothing}(1))
+    group = failed.root.children[1]
+    group.probs[1].limits["xlim"] = limit
+
+    profile_reset!()
+    profile_enable!()
+    try
+        PR.forward!(sensitivity; history = true)
+        PR.require_run_success(sensitivity)
+        snapshot = profile_report()
+        PR.replay(sensitivity)
+        PR.gradient(sensitivity)
+        @test profile_report() == snapshot
+
+        worker = Threads.@spawn PR.forward!(failed; history = true)
+        try
+            @test timedwait(() -> isready(limit.started) || istaskdone(worker), 30.0) == :ok
+            @test isready(limit.started)
+            snapshot = profile_report()
+            PR.replay(sensitivity)
+            PR.gradient(sensitivity)
+            @test profile_report() == snapshot
+            PR.forward!(healthy; history = true)
+            PR.require_run_success(healthy)
+        finally
+            put!(limit.resume, nothing)
+            fetch(worker)
+        end
+        @test failed.retcode == "DtLessThanMin"
+        PR.forward!(healthy; history = true)
+        PR.require_run_success(healthy)
+    finally
+        profile_enable!(false)
+    end
+    report = profile_report()
+    aborted = _row(report, "subcycles", "interrupted/groups")
+    @test aborted["trials_by_group"] == [1, 0]
+    @test aborted["substeps_by_group"] == [2, 0]
+    @test _row(report, "subcycles", "root/groups")["trials_by_group"] == 2 .* expected_groups
+
+    roots = filter(n -> n["path"] == "root", report["nodes"])
+    @test [n["kind"] for n in roots] == ["leaf", "sequence"]
+    @test [n["invocations"] for n in roots] == [1, 2]
+    @test roots[1]["layout"] == "b4ef9f69e4719cc542bffbdd75b3889ed7cde9f9727f8445f001a32bedfd07b9"
+    @test roots[1]["layout"] != roots[2]["layout"]
+    @test roots[1]["self_seconds"] == roots[1]["seconds"]
+    @test occursin("  layout ", sprint(io -> profile_table(io, report)))
+    return nothing
+end
+
 @testset "run profile (D247)" begin
     profile_reset!()
     @test profile_report()["run"]["runs"] == 0
@@ -113,6 +182,10 @@ end
     @test (solve["invocations"], solve["attempts"], solve["iterations"], solve["blocks_iterated"]) == (1024, 1024, 11, 0)
     @test (solve["jacobians"], solve["factorizations"], solve["start_evaluations"], solve["observed_evaluations"]) ==
         (11, 11, 0, 0)
+
+    @testset "overlapping forward runs and replay" begin
+        _overlapping_profiles(sub["trials_by_group"])
+    end
 
     @testset "scoped Rosenbrock leaf" begin
         model = joinpath(CONF, "toys", "reseact_mini.esm")

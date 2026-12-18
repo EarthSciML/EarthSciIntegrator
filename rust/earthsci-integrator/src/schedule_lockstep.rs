@@ -88,7 +88,7 @@ struct Lane {
     /// The current substep `[a, b]` and the substeps done.
     a: f64,
     b: f64,
-    n: usize,
+    progress: crate::profile::GroupProgress,
     /// The current invocation's tape path.
     path: String,
     /// The group's result, once it has one.
@@ -151,7 +151,7 @@ pub(super) fn batch<'m, T: Scalar>(
             g,
             a: t0,
             b: t0,
-            n: 0,
+            progress: crate::profile::GroupProgress::new(g),
             path: String::new(),
             res: skipped[l].then_some(Ok(0)),
             attempts: 0,
@@ -179,7 +179,7 @@ pub(super) fn batch<'m, T: Scalar>(
                 continue;
             }
             if lane.a == t1 {
-                lane.res = Some(Ok(lane.n));
+                lane.res = Some(Ok(lane.progress.substeps));
                 continue;
             }
             let ex = &mut execs[l];
@@ -243,7 +243,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
                             lane.a = lane.b;
-                            lane.n += 1;
+                            lane.progress.substeps += 1;
                         }
                         Err(e) => fail(lane, e),
                     }

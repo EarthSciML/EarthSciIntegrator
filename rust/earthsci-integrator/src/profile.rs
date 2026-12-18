@@ -14,9 +14,10 @@
 //! changes nothing a run computes.
 
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The format's version (spec/profile.md §2).
 pub(crate) const FORMAT_VERSION: u64 = 1;
@@ -56,15 +57,39 @@ fn init_from_environment() -> bool {
     STATE.load(Ordering::Relaxed) == 2
 }
 
-/// The forward runs in progress: work outside them (loading a plan, its
-/// initial state) is not counted.
-static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A forward execution's profile, inherited only by its own workers.
+#[derive(Clone)]
+pub(crate) struct Context {
+    layout: Arc<Layout>,
+    group: Option<Arc<str>>,
+}
 
-/// Whether work is counted now: the profile is on and a forward run is in
-/// progress.
+thread_local! {
+    static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+}
+
 #[inline]
 pub(crate) fn active() -> bool {
-    enabled() && RUNS.load(Ordering::Relaxed) > 0
+    enabled() && CONTEXT.with(|c| c.borrow().is_some())
+}
+
+pub(crate) fn context() -> Option<Context> {
+    CONTEXT.with(|c| c.borrow().clone())
+}
+
+pub(crate) struct ContextGuard(Option<Context>, std::marker::PhantomData<*mut ()>);
+
+pub(crate) fn enter(context: Option<Context>) -> ContextGuard {
+    ContextGuard(
+        CONTEXT.with(|c| c.replace(context)),
+        std::marker::PhantomData,
+    )
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        CONTEXT.with(|c| c.replace(self.0.take()));
+    }
 }
 
 /// Switches the profile on or off. What was counted is kept; see [`reset`].
@@ -193,22 +218,28 @@ struct DocStats {
     seconds: f64,
 }
 
+#[derive(Debug)]
+struct Layout {
+    key: String,
+    // Node IDs are unique within a layout and resolve to the registered paths.
+    order: Vec<(String, String, String)>,
+    nodes: Mutex<HashMap<String, NodeStats>>,
+}
+
+impl Layout {
+    fn nodes(&self) -> std::sync::MutexGuard<'_, HashMap<String, NodeStats>> {
+        self.nodes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[derive(Debug, Default)]
 struct Table {
-    /// The nodes, in the schedule's order: id, path, kind.
-    order: Vec<(String, String, String)>,
-    known: HashMap<String, usize>,
-    nodes: HashMap<String, NodeStats>,
+    layouts: Vec<Arc<Layout>>,
     documents: HashMap<String, [DocStats; 4]>,
     runs: u64,
     xla_step_runs: u64,
     macro_steps: u64,
     run_seconds: f64,
-    /// Lock-step rounds not yet given to their grouped subcycle.
-    pending_rounds: (u64, u64),
-    /// Per group, rejections and trials not yet given to their grouped
-    /// subcycle.
-    pending_groups: Vec<[u64; 2]>,
 }
 
 fn table() -> std::sync::MutexGuard<'static, Table> {
@@ -218,49 +249,64 @@ fn table() -> std::sync::MutexGuard<'static, Table> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Registers the schedule's nodes, `(id, path, kind)` in the schedule's
-/// order, so that the report names each by its path and lists the nodes
-/// never invoked. Registering the same nodes again changes nothing.
-pub(crate) fn register_nodes(nodes: Vec<(String, String, String)>) {
+/// Registers a schedule layout, including the nodes it may never invoke.
+pub(crate) fn register_nodes(order: Vec<(String, String, String)>) -> Context {
+    // Hash the preorder paths and kinds with UTF-8 byte lengths, as in Julia.
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    for (_, path, kind) in &order {
+        write!(bytes, "{}:{path}{}:{kind}", path.len(), kind.len()).expect("write to Vec");
+    }
+    let key = earthsci_integrator_planner::settings::sha256_hex(&bytes);
     let mut t = table();
-    for (id, path, kind) in nodes {
-        if !t.known.contains_key(&id) {
-            let k = t.order.len();
-            t.known.insert(id.clone(), k);
-            t.order.push((id, path, kind));
-        }
+    let layout = if let Some(layout) = t.layouts.iter().find(|l| l.key == key) {
+        layout.clone()
+    } else {
+        let layout = Arc::new(Layout {
+            key,
+            order,
+            nodes: Mutex::default(),
+        });
+        t.layouts.push(layout.clone());
+        layout
+    };
+    Context {
+        layout,
+        group: None,
     }
 }
 
-/// Times one invocation of a schedule node; the time is added when it is
-/// dropped. `None` when the profile is off.
+fn update_node(layout: &Layout, id: &str, f: impl FnOnce(&mut NodeStats)) {
+    let mut nodes = layout.nodes();
+    if let Some(stats) = nodes.get_mut(id) {
+        f(stats);
+    } else {
+        f(nodes.entry(id.to_owned()).or_default());
+    }
+}
+
+/// Times one invocation of a schedule node; the time is added when it is dropped.
 pub(crate) fn node(id: &str) -> Option<Span<'_>> {
     if !enabled() {
         return None;
     }
-    let mut t = table();
-    if !t.nodes.contains_key(id) {
-        t.nodes.insert(id.to_string(), NodeStats::default());
-    }
-    t.nodes.get_mut(id).expect("inserted").invocations += 1;
-    drop(t);
+    let layout = CONTEXT.with(|c| c.borrow().as_ref().map(|c| c.layout.clone()))?;
+    update_node(&layout, id, |s| s.invocations += 1);
     Some(Span {
-        what: SpanOf::Node(id),
+        what: SpanOf::Node(layout, id),
         start: now(),
     })
 }
 
-/// Counts one invocation of a schedule node that is not timed on its own:
-/// a leaf run as a lane of a lock-step batch (D232).
+/// Counts an invocation that runs as a lane of a lock-step batch (D232).
 pub(crate) fn invoked(id: &str) {
-    if !enabled() {
-        return;
+    if enabled() {
+        CONTEXT.with(|c| {
+            if let Some(c) = c.borrow().as_ref() {
+                update_node(&c.layout, id, |s| s.invocations += 1);
+            }
+        });
     }
-    let mut t = table();
-    if !t.nodes.contains_key(id) {
-        t.nodes.insert(id.to_string(), NodeStats::default());
-    }
-    t.nodes.get_mut(id).expect("inserted").invocations += 1;
 }
 
 /// Times one forward run. A lowered run contributes only to the run totals.
@@ -272,16 +318,13 @@ pub(crate) fn run(lowered: bool) -> Option<Span<'static>> {
     t.runs += 1;
     t.xla_step_runs += u64::from(lowered);
     drop(t);
-    if !lowered {
-        RUNS.fetch_add(1, Ordering::Relaxed);
-    }
     Some(Span {
-        what: SpanOf::Run { lowered },
+        what: SpanOf::Run,
         start: now(),
     })
 }
 
-/// Counts `n` macro steps.
+/// Counts `n` macro steps of a profiled execution.
 pub(crate) fn macro_steps(n: usize) {
     if enabled() {
         table().macro_steps += n as u64;
@@ -289,8 +332,8 @@ pub(crate) fn macro_steps(n: usize) {
 }
 
 enum SpanOf<'a> {
-    Node(&'a str),
-    Run { lowered: bool },
+    Node(Arc<Layout>, &'a str),
+    Run,
 }
 
 /// A timed span (see [`node`], [`run`]).
@@ -301,20 +344,12 @@ pub(crate) struct Span<'a> {
 
 impl Drop for Span<'_> {
     fn drop(&mut self) {
-        if let SpanOf::Run { lowered: false } = self.what {
-            RUNS.fetch_sub(1, Ordering::Relaxed);
-        }
         let Some(dt) = self.start.and_then(|s| now().map(|n| n - s)) else {
             return;
         };
-        let mut t = table();
-        match self.what {
-            SpanOf::Node(id) => {
-                if let Some(s) = t.nodes.get_mut(id) {
-                    s.seconds += dt;
-                }
-            }
-            SpanOf::Run { .. } => t.run_seconds += dt,
+        match &self.what {
+            SpanOf::Node(layout, id) => update_node(layout, id, |s| s.seconds += dt),
+            SpanOf::Run => table().run_seconds += dt,
         }
     }
 }
@@ -363,74 +398,79 @@ fn timed_document<R>(
 /// Adds `n` to the counter `c` of the node `id`.
 #[inline]
 pub(crate) fn count(id: &str, c: Counter, n: u64) {
-    if !active() {
-        return;
+    if enabled() {
+        CONTEXT.with(|cx| {
+            if let Some(cx) = cx.borrow().as_ref() {
+                update_node(&cx.layout, id, |s| s.counters[c as usize] += n);
+            }
+        });
     }
-    let mut t = table();
-    if !t.nodes.contains_key(id) {
-        t.nodes.insert(id.to_string(), NodeStats::default());
-    }
-    t.nodes.get_mut(id).expect("inserted").counters[c as usize] += n;
 }
 
-/// Counts a trial of group `g` of the grouped subcycle that ends next
-/// ([`take_groups`]) when `rejected` is false, and its rejection when it
-/// is true.
-pub(crate) fn group_trial(g: usize, rejected: bool) {
+/// Scopes grouped work to its subcycle, including on worker threads and error exits.
+pub(crate) fn group(id: &str, groups: usize) -> Option<ContextGuard> {
     if !enabled() {
-        return;
+        return None;
     }
-    let mut t = table();
-    if t.pending_groups.len() <= g {
-        t.pending_groups.resize(g + 1, [0; 2]);
-    }
-    t.pending_groups[g][usize::from(!rejected)] += 1;
+    let mut cx = context()?;
+    let id: Arc<str> = Arc::from(id);
+    update_node(&cx.layout, &id, |s| {
+        if s.groups.len() < groups {
+            s.groups.resize(groups, [0; 3]);
+        }
+    });
+    cx.group = Some(id);
+    Some(enter(Some(cx)))
 }
 
-/// Gives the grouped subcycle `id` its groups' accepted substeps `accepted`
-/// and the trials and rejections counted since the last call.
-pub(crate) fn take_groups(id: &str, accepted: &[usize]) {
-    if !enabled() {
-        return;
+#[inline]
+fn group_work(f: impl FnOnce(&mut NodeStats)) {
+    if enabled() {
+        CONTEXT.with(|c| {
+            if let Some(cx) = c.borrow().as_ref() {
+                if let Some(id) = &cx.group {
+                    update_node(&cx.layout, id, f);
+                }
+            }
+        });
     }
-    let mut t = table();
-    let pending = std::mem::take(&mut t.pending_groups);
-    let s = t.nodes.entry(id.to_string()).or_default();
-    let n = accepted.len().max(pending.len());
-    if s.groups.len() < n {
-        s.groups.resize(n, [0; 3]);
-    }
-    for (g, e) in s.groups.iter_mut().enumerate() {
-        e[0] += accepted.get(g).copied().unwrap_or(0) as u64;
-        if let Some(&[rejected, trials]) = pending.get(g) {
-            e[1] += rejected;
-            e[2] += trials;
+}
+
+/// Each group keeps its own progress. It is recorded even if the group exits early.
+pub(crate) struct GroupProgress {
+    group: usize,
+    pub(crate) substeps: usize,
+    pub(crate) rejected: u64,
+    pub(crate) trials: u64,
+}
+
+impl GroupProgress {
+    pub(crate) fn new(group: usize) -> Self {
+        Self {
+            group,
+            substeps: 0,
+            rejected: 0,
+            trials: 0,
         }
     }
 }
 
-/// Counts one lock-step round of `lanes` lanes, given to the grouped
-/// subcycle that ends next ([`take_rounds`]).
-pub(crate) fn round(lanes: usize) {
-    if !enabled() {
-        return;
+impl Drop for GroupProgress {
+    fn drop(&mut self) {
+        group_work(|s| {
+            let [accepted, rejected, trials] = &mut s.groups[self.group];
+            *accepted += self.substeps as u64;
+            *rejected += self.rejected;
+            *trials += self.trials;
+        });
     }
-    let mut t = table();
-    t.pending_rounds.0 += 1;
-    t.pending_rounds.1 += lanes as u64;
 }
 
-/// Gives the lock-step rounds counted since the last call to the grouped
-/// subcycle `id`.
-pub(crate) fn take_rounds(id: &str) {
-    if !enabled() {
-        return;
-    }
-    let mut t = table();
-    let (r, l) = std::mem::take(&mut t.pending_rounds);
-    let s = t.nodes.entry(id.to_string()).or_default();
-    s.counters[Counter::Rounds as usize] += r;
-    s.counters[Counter::RoundLanes as usize] += l;
+pub(crate) fn round(lanes: usize) {
+    group_work(|s| {
+        s.counters[Counter::Rounds as usize] += 1;
+        s.counters[Counter::RoundLanes as usize] += lanes as u64;
+    });
 }
 
 thread_local! {
@@ -474,22 +514,6 @@ pub fn report() -> Value {
     let t = table();
     let clock = now().is_some();
     let secs = |x: f64| if clock { json!(x) } else { Value::Null };
-    let zero = NodeStats::default();
-    let stats = |id: &str| t.nodes.get(id).unwrap_or(&zero);
-    // Nodes invoked but not registered (none in a run of a schedule) come
-    // after the registered ones, by id.
-    let mut order = t.order.clone();
-    let mut extra: Vec<&String> = t
-        .nodes
-        .keys()
-        .filter(|k| !t.known.contains_key(*k))
-        .collect();
-    extra.sort();
-    order.extend(
-        extra
-            .into_iter()
-            .map(|id| (id.clone(), id.clone(), String::new())),
-    );
     // The time of a node's children, a child that was not invoked (whose
     // parent runs its children itself) counting its own children's.
     fn children_seconds(
@@ -514,73 +538,98 @@ pub fn report() -> Value {
             })
             .sum()
     }
-    let seconds_of = |id: &str| stats(id).seconds;
-    let invoked = |id: &str| stats(id).invocations > 0;
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
     let mut solves = Vec::new();
     let mut subcycles = Vec::new();
-    for (id, path, kind) in &order {
-        let s = stats(id);
-        nodes.push(json!({
-            "path": path,
-            "kind": kind,
-            "invocations": s.invocations,
-            "seconds": secs(s.seconds),
-            "self_seconds": secs(if s.invocations > 0 {
-                s.seconds - children_seconds(&order, &seconds_of, &invoked, path)
+    for layout in &t.layouts {
+        let totals = layout.nodes();
+        let zero = NodeStats::default();
+        let stats = |id: &str| totals.get(id).unwrap_or(&zero);
+        let mut order = layout.order.clone();
+        let mut extra: Vec<_> = totals
+            .keys()
+            .filter(|id| !layout.order.iter().any(|(known, _, _)| known == *id))
+            .collect();
+        extra.sort();
+        order.extend(
+            extra
+                .into_iter()
+                .map(|id| (id.clone(), id.clone(), String::new())),
+        );
+        let seconds_of = |id: &str| stats(id).seconds;
+        let invoked = |id: &str| stats(id).invocations > 0;
+        for (id, path, layout_kind) in &order {
+            let kind = if layout_kind == "grouped_subcycle" {
+                "subcycle"
             } else {
-                0.0
-            }),
-        }));
-        let c = |k: Counter| s.counters[k as usize];
-        let has_solve = [
-            Counter::Attempts,
-            Counter::Iterations,
-            Counter::StartEvaluations,
-        ]
-        .iter()
-        .any(|&k| c(k) > 0);
-        if kind == "leaf" {
-            leaves.push(json!({
+                layout_kind
+            };
+            let s = stats(id);
+            nodes.push(json!({
+                "layout": layout.key,
                 "path": path,
+                "kind": kind,
                 "invocations": s.invocations,
-                "steps": c(Counter::Steps),
-                "rejected": c(Counter::Rejected),
-                "jacobians": c(Counter::Jacobians),
-                "jacobian_reuses": c(Counter::JacobianReuses),
-                "factorizations": c(Counter::Factorizations),
+                "seconds": secs(s.seconds),
+                "self_seconds": secs(if s.invocations > 0 {
+                    s.seconds - children_seconds(&order, &seconds_of, &invoked, path)
+                } else {
+                    0.0
+                }),
             }));
-        }
-        if kind == "solve" || has_solve {
-            solves.push(json!({
+            let c = |k: Counter| s.counters[k as usize];
+            let has_solve = [
+                Counter::Attempts,
+                Counter::Iterations,
+                Counter::StartEvaluations,
+            ]
+            .iter()
+            .any(|&k| c(k) > 0);
+            if kind == "leaf" {
+                leaves.push(json!({
+                    "layout": layout.key,
                 "path": path,
-                "invocations": s.invocations,
-                "attempts": c(Counter::Attempts),
-                "iterations": c(Counter::Iterations),
-                "blocks_iterated": c(Counter::BlocksIterated),
-                "jacobians": if kind == "solve" { c(Counter::Jacobians) } else { 0 },
-                "factorizations": if kind == "solve" { c(Counter::Factorizations) } else { 0 },
-                "start_evaluations": c(Counter::StartEvaluations),
-                "observed_evaluations": c(Counter::ObservedEvaluations),
-            }));
-        }
-        if kind == "subcycle" && !s.groups.is_empty() {
-            let col = |k: usize| -> Vec<u64> { s.groups.iter().map(|g| g[k]).collect() };
-            let (acc, rej, tri) = (col(0), col(1), col(2));
-            subcycles.push(json!({
+                    "invocations": s.invocations,
+                    "steps": c(Counter::Steps),
+                    "rejected": c(Counter::Rejected),
+                    "jacobians": c(Counter::Jacobians),
+                    "jacobian_reuses": c(Counter::JacobianReuses),
+                    "factorizations": c(Counter::Factorizations),
+                }));
+            }
+            if kind == "solve" || has_solve {
+                solves.push(json!({
+                    "layout": layout.key,
                 "path": path,
-                "invocations": s.invocations,
-                "groups": s.groups.len(),
-                "substeps": acc.iter().sum::<u64>(),
-                "rejected": rej.iter().sum::<u64>(),
-                "trials": tri.iter().sum::<u64>(),
-                "rounds": c(Counter::Rounds),
-                "round_lanes": c(Counter::RoundLanes),
-                "substeps_by_group": acc,
-                "rejected_by_group": rej,
-                "trials_by_group": tri,
-            }));
+                    "invocations": s.invocations,
+                    "attempts": c(Counter::Attempts),
+                    "iterations": c(Counter::Iterations),
+                    "blocks_iterated": c(Counter::BlocksIterated),
+                    "jacobians": if kind == "solve" { c(Counter::Jacobians) } else { 0 },
+                    "factorizations": if kind == "solve" { c(Counter::Factorizations) } else { 0 },
+                    "start_evaluations": c(Counter::StartEvaluations),
+                    "observed_evaluations": c(Counter::ObservedEvaluations),
+                }));
+            }
+            if kind == "subcycle" && !s.groups.is_empty() {
+                let col = |k: usize| -> Vec<u64> { s.groups.iter().map(|g| g[k]).collect() };
+                let (acc, rej, tri) = (col(0), col(1), col(2));
+                subcycles.push(json!({
+                    "layout": layout.key,
+                "path": path,
+                    "invocations": s.invocations,
+                    "groups": s.groups.len(),
+                    "substeps": acc.iter().sum::<u64>(),
+                    "rejected": rej.iter().sum::<u64>(),
+                    "trials": tri.iter().sum::<u64>(),
+                    "rounds": c(Counter::Rounds),
+                    "round_lanes": c(Counter::RoundLanes),
+                    "substeps_by_group": acc,
+                    "rejected_by_group": rej,
+                    "trials_by_group": tri,
+                }));
+            }
         }
     }
     let mut docs: Vec<(&String, &[DocStats; 4])> = t.documents.iter().collect();
@@ -656,40 +705,59 @@ pub fn format_table(r: &Value) -> String {
         );
     }
     let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
-    // The time the top nodes account for: the root's, or its children's
-    // when the root was not invoked as a node (`step.after`).
-    if let (Some(rs), Some(root)) = (run_s, nodes.first()) {
-        let top = if u(&root["invocations"]) > 0 {
-            f(&root["seconds"]).unwrap_or(0.0)
+    let mut layouts = std::collections::HashSet::new();
+    let mut top = 0.0;
+    for root in &nodes {
+        let layout = root["layout"].as_str().unwrap_or("");
+        if !layouts.insert(layout) {
+            continue;
+        }
+        if u(&root["invocations"]) > 0 {
+            top += f(&root["seconds"]).unwrap_or(0.0);
         } else {
             let rp = root["path"].as_str().unwrap_or("");
-            nodes
+            top += nodes
                 .iter()
+                .filter(|n| n["layout"] == root["layout"])
                 .filter(|n| {
                     n["path"]
                         .as_str()
-                        .and_then(|p| p.strip_prefix(rp))
-                        .and_then(|p| p.strip_prefix('/'))
-                        .is_some_and(|p| !p.contains('/'))
+                        .and_then(|p| p.rsplit_once('/'))
+                        .is_some_and(|(p, _)| p == rp)
                 })
                 .filter_map(|n| f(&n["seconds"]))
-                .sum()
-        };
-        if rs > 0.0 {
-            let _ = writeln!(
-                o,
-                "  schedule nodes account for {:.1}% of the runs' time",
-                100.0 * top / rs
-            );
+                .sum::<f64>();
         }
     }
+    if let Some(rs) = run_s.filter(|&rs| rs > 0.0 && !nodes.is_empty()) {
+        let _ = writeln!(
+            o,
+            "  schedule nodes account for {:.1}% of the runs' time",
+            100.0 * top / rs
+        );
+    }
+    let show_layouts = layouts.len() > 1;
+    let label = |row: &Value| {
+        row["layout"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(12)
+            .collect::<String>()
+    };
     let _ = writeln!(o, "\nschedule nodes");
     let _ = writeln!(
         o,
         "  {:<52} {:<15} {:>11} {:>11} {:>11} {:>7}",
         "path", "kind", "invocations", "seconds", "self", "share"
     );
+    let mut previous = None;
     for n in &nodes {
+        let layout = n["layout"].as_str();
+        if show_layouts && previous != layout {
+            let _ = writeln!(o, "  layout {}", label(n));
+            previous = layout;
+        }
         let path = n["path"].as_str().unwrap_or("");
         let depth = path.matches('/').count();
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -722,12 +790,18 @@ pub fn format_table(r: &Value) -> String {
             .max(40);
         let _ = writeln!(o, "\n{title}");
         let _ = write!(o, "  {:<w$}", "path");
+        if show_layouts {
+            let _ = write!(o, " {:<12}", "layout");
+        }
         for c in cols {
             let _ = write!(o, " {:>width$}", c, width = c.len().max(10));
         }
         let _ = writeln!(o);
         for row in rows {
             let _ = write!(o, "  {:<w$}", row["path"].as_str().unwrap_or(""));
+            if show_layouts {
+                let _ = write!(o, " {:<12}", label(&row));
+            }
             for c in cols {
                 let _ = write!(o, " {:>width$}", u(&row[*c]), width = c.len().max(10));
             }

@@ -4,7 +4,7 @@
 #
 # The profile is off unless switched on with `profile_enable!`; while it is
 # off, every hook is one load of `_PROFILE_ON`. It counts the work of forward
-# runs only (`_PROFILE_RUNS`). Counting changes nothing a run computes.
+# runs only. Counting changes nothing a run computes.
 
 const PROFILE_FORMAT_VERSION = 1
 
@@ -31,32 +31,34 @@ mutable struct _ProfileDoc
     seconds::Float64
 end
 
-mutable struct _ProfileTable
-    order::Vector{NTuple{3, String}}        # id, path, kind, in the schedule's order
-    known::Set{String}
+struct _ProfileLayout
+    key::String
+    order::Vector{NTuple{3, String}}  # id, path, kind, in schedule order
     nodes::Dict{String, _ProfileNode}
+end
+
+mutable struct _ProfileTable
+    layouts::OrderedDict{String, _ProfileLayout}
     documents::Dict{Tuple{String, Symbol}, _ProfileDoc}
     runs::Int
     macro_steps::Int
     run_seconds::Float64
     allocated::Int
-    # Per group (1-based), rejections and trials not yet given to their
-    # grouped subcycle.
-    pending_groups::Vector{NTuple{2, Int}}
 end
 _ProfileTable() = _ProfileTable(
-    NTuple{3, String}[], Set{String}(), Dict{String, _ProfileNode}(), Dict{Tuple{String, Symbol}, _ProfileDoc}(),
-    0, 0, 0.0, 0, NTuple{2, Int}[]
+    OrderedDict{String, _ProfileLayout}(), Dict{Tuple{String, Symbol}, _ProfileDoc}(), 0, 0, 0.0, 0
 )
 
 const _PROFILE_ON = Ref(false)
 const _PROFILE = Ref(_ProfileTable())
 const _PROFILE_LOCK = ReentrantLock()
-# The forward runs in progress: work outside them (loading a plan, its initial state) is not counted.
-const _PROFILE_RUNS = Threads.Atomic{Int}(0)
 
-"""Whether work is counted now: the profile is on and a forward run is in progress."""
-@inline _profile_active() = _PROFILE_ON[] && _PROFILE_RUNS[] > 0
+@inline function _profile_context()
+    _PROFILE_ON[] || return nothing
+    return get(task_local_storage(), :esi_profile_layout, nothing)::Union{Nothing, _ProfileLayout}
+end
+
+@inline _profile_active() = _profile_context() !== nothing
 
 # The solves and the leaves whose work is counted, innermost last, per task.
 _profile_stack(key::Symbol) = get!(() -> String[], task_local_storage(), key)::Vector{String}
@@ -77,80 +79,84 @@ profile_enabled() = _PROFILE_ON[]
 """Forget everything the run profile counted so far."""
 profile_reset!() = lock(() -> (_PROFILE[] = _ProfileTable(); nothing), _PROFILE_LOCK)
 
-_pnode(t::_ProfileTable, id::AbstractString) = get!(_ProfileNode, t.nodes, String(id))
+_pnode(layout::_ProfileLayout, id::AbstractString) = get!(_ProfileNode, layout.nodes, String(id))
 
 function _profile_register!(root)
-    t = _PROFILE[]
+    order = NTuple{3, String}[]
+    bytes = IOBuffer()
     function go(n, prefix)
         path = isempty(prefix) ? n.id : prefix * "/" * n.id
-        if !(n.id in t.known)
-            push!(t.known, n.id)
-            push!(t.order, (n.id, path, nodekind(n)))
-        end
+        kind = n isa GroupedSubcycleNode ? "grouped_subcycle" : nodekind(n)
+        push!(order, (n.id, path, kind))
+        # Hash the preorder paths and kinds with UTF-8 byte lengths, as in Rust.
+        print(bytes, ncodeunits(path), ":", path, ncodeunits(kind), ":", kind)
         for c in children(n)
             go(c, path)
         end
         return nothing
     end
-    lock(() -> go(root, ""), _PROFILE_LOCK)
-    return nothing
+    go(root, "")
+    key = bytes2hex(sha256(take!(bytes)))
+    return lock(_PROFILE_LOCK) do
+        get!(() -> _ProfileLayout(key, order, Dict{String, _ProfileNode}()), _PROFILE[].layouts, key)
+    end
 end
 
-"""`advance!` of `node`, timed as one invocation of it when the profile is on."""
+"""Advance one schedule node, timing it during a profiled forward execution."""
 @inline function advance_node!(run, ctx, node, u, ta::Float64, tb::Float64)
-    _PROFILE_ON[] || return advance!(run, ctx, node, u, ta, tb)
-    return _profiled_advance!(run, ctx, node, u, ta, tb)
+    layout = _profile_context()
+    layout === nothing && return advance!(run, ctx, node, u, ta, tb)
+    return _profiled_advance!(layout, run, ctx, node, u, ta, tb)
 end
 
-@noinline function _profiled_advance!(run, ctx, node, u, ta, tb)
-    t0 = _profile_node_start(node.id)
+@noinline function _profiled_advance!(layout, run, ctx, node, u, ta, tb)
+    t0 = _profile_node_start(layout, node.id)
     try
         return advance!(run, ctx, node, u, ta, tb)
     finally
-        _profile_node_stop(node.id, t0)
+        _profile_node_stop(layout, node.id, t0)
     end
 end
 
-function _profile_node_start(id)
-    lock(() -> (_pnode(_PROFILE[], id).invocations += 1), _PROFILE_LOCK)
+function _profile_node_start(layout, id)
+    lock(() -> (_pnode(layout, id).invocations += 1), _PROFILE_LOCK)
     return time_ns()
 end
 
-function _profile_node_stop(id, t0)
+function _profile_node_stop(layout, id, t0)
     dt = (time_ns() - t0) / 1.0e9
-    lock(() -> (_pnode(_PROFILE[], id).seconds += dt), _PROFILE_LOCK)
+    lock(() -> (_pnode(layout, id).seconds += dt), _PROFILE_LOCK)
     return nothing
 end
 
-"""The start of a forward run of `run`: registers its nodes; `nothing` when the profile is off."""
-function _profile_run_start(run)
-    _PROFILE_ON[] || return nothing
-    _profile_register!(run.root)
-    lock(() -> (_PROFILE[].runs += 1), _PROFILE_LOCK)
-    Threads.atomic_add!(_PROFILE_RUNS, 1)
-    return (time_ns(), Base.gc_bytes())
-end
-
-function _profile_run_stop(s)
-    s === nothing && return nothing
-    Threads.atomic_sub!(_PROFILE_RUNS, 1)
-    dt = (time_ns() - s[1]) / 1.0e9
-    bytes = Base.gc_bytes() - s[2]
-    lock(_PROFILE_LOCK) do
-        t = _PROFILE[]
-        t.run_seconds += dt
-        t.allocated += bytes
+function _profile_forward(f, run)
+    layout = _PROFILE_ON[] ? _profile_register!(run.root) : nothing
+    return task_local_storage(:esi_profile_layout, layout) do
+        layout === nothing && return f()
+        lock(() -> (_PROFILE[].runs += 1), _PROFILE_LOCK)
+        t0, b0 = time_ns(), Base.gc_bytes()
+        try
+            return f()
+        finally
+            dt = (time_ns() - t0) / 1.0e9
+            bytes = Base.gc_bytes() - b0
+            lock(_PROFILE_LOCK) do
+                t = _PROFILE[]
+                t.run_seconds += dt
+                t.allocated += bytes
+            end
+        end
     end
-    return nothing
 end
 
-_profile_macro_step() = (_PROFILE_ON[] && lock(() -> (_PROFILE[].macro_steps += 1), _PROFILE_LOCK); nothing)
+_profile_macro_step() = (_profile_active() && lock(() -> (_PROFILE[].macro_steps += 1), _PROFILE_LOCK); nothing)
 
 """Add `n` to the counter `c` of the node `id`."""
 function profile_count(id::AbstractString, c::Symbol, n::Integer = 1)
-    _profile_active() || return nothing
+    layout = _profile_context()
+    layout === nothing && return nothing
     k = _counter_index(c)
-    lock(() -> (_pnode(_PROFILE[], id).counters[k] += n), _PROFILE_LOCK)
+    lock(() -> (_pnode(layout, id).counters[k] += n), _PROFILE_LOCK)
     return nothing
 end
 
@@ -177,38 +183,21 @@ function _profile_name(path::AbstractString)
     return endswith(f, ".esm") ? f[1:(end - 4)] : String(f)
 end
 
-"""Count a trial (`rejected` false) or a rejection of group `γ` of the grouped subcycle that ends next."""
-function _profile_group_trial(γ::Integer, rejected::Bool)
-    _PROFILE_ON[] || return nothing
-    lock(_PROFILE_LOCK) do
-        p = _PROFILE[].pending_groups
-        length(p) < γ && append!(p, fill((0, 0), γ - length(p)))
-        r, n = p[γ]
-        p[γ] = rejected ? (r + 1, n) : (r, n + 1)
+"""The grouped subcycle's counters, updated as work occurs, including before an error."""
+function _profile_group(id, groups)
+    layout = _profile_context()
+    layout === nothing && return nothing
+    return lock(_PROFILE_LOCK) do
+        counts = _pnode(layout, id).groups
+        length(counts) < groups && append!(counts, fill((0, 0, 0), groups - length(counts)))
+        counts
     end
-    return nothing
 end
 
-"""Give the grouped subcycle `id` its groups' accepted substeps and the trials and rejections counted since the last call."""
-function _profile_take_groups(id, accepted)
+@inline _profile_group_count(::Nothing, γ, delta) = nothing
+function _profile_group_count(counts, γ, delta)
     _PROFILE_ON[] || return nothing
-    lock(_PROFILE_LOCK) do
-        t = _PROFILE[]
-        pending = t.pending_groups
-        t.pending_groups = NTuple{2, Int}[]
-        s = _pnode(t, id)
-        n = max(length(accepted), length(pending))
-        length(s.groups) < n && append!(s.groups, fill((0, 0, 0), n - length(s.groups)))
-        for g in eachindex(s.groups)
-            a, r, k = s.groups[g]
-            a += g <= length(accepted) ? accepted[g] : 0
-            if g <= length(pending)
-                r += pending[g][1]
-                k += pending[g][2]
-            end
-            s.groups[g] = (a, r, k)
-        end
-    end
+    lock(() -> (counts[γ] = counts[γ] .+ delta), _PROFILE_LOCK)
     return nothing
 end
 
@@ -266,62 +255,66 @@ function profile_report()
 end
 
 function _profile_report(t::_ProfileTable)
-    stats(id) = get(t.nodes, id, _ProfileNode())
-    order = copy(t.order)
-    for id in sort!(collect(setdiff(keys(t.nodes), t.known)))
-        push!(order, (id, id, ""))
-    end
-    # The time of a node's children, a child that was not invoked (whose parent runs its children itself)
-    # counting its own children's.
-    function children_seconds(path)
-        s = 0.0
-        for (id, p, _) in order
-            if startswith(p, path * "/") && !occursin('/', p[(length(path) + 2):end])
-                s += stats(id).invocations > 0 ? stats(id).seconds : children_seconds(p)
-            end
-        end
-        return s
-    end
     nodes, leaves, solves, subcycles = Any[], Any[], Any[], Any[]
-    for (id, path, kind) in order
-        s = stats(id)
-        push!(
-            nodes, OrderedDict{String, Any}(
-                "path" => path, "kind" => kind, "invocations" => s.invocations,
-                "seconds" => s.seconds, "self_seconds" => s.invocations > 0 ? s.seconds - children_seconds(path) : 0.0,
-            )
-        )
-        c(k) = s.counters[_counter_index(k)]
-        has_solve = any(k -> c(k) > 0, (:attempts, :iterations, :start_evaluations))
-        if kind == "leaf"
-            push!(
-                leaves, OrderedDict{String, Any}(
-                    "path" => path, "invocations" => s.invocations, "steps" => c(:steps), "rejected" => c(:rejected),
-                    "jacobians" => c(:jacobians), "jacobian_reuses" => c(:jacobian_reuses), "factorizations" => c(:factorizations),
-                )
-            )
+    for layout in values(t.layouts)
+        zero = _ProfileNode()
+        stats(id) = get(layout.nodes, id, zero)
+        order = copy(layout.order)
+        for id in sort!(collect(setdiff(keys(layout.nodes), first.(order))))
+            push!(order, (id, id, ""))
         end
-        if kind == "solve" || has_solve
-            push!(
-                solves, OrderedDict{String, Any}(
-                    "path" => path, "invocations" => s.invocations, "attempts" => c(:attempts),
-                    "iterations" => c(:iterations), "blocks_iterated" => c(:blocks_iterated),
-                    "jacobians" => kind == "solve" ? c(:jacobians) : 0,
-                    "factorizations" => kind == "solve" ? c(:factorizations) : 0,
-                    "start_evaluations" => c(:start_evaluations), "observed_evaluations" => c(:observed_evaluations),
-                )
-            )
+        # The time of a node's children, a child that was not invoked (whose parent runs its children itself)
+        # counting its own children's.
+        function children_seconds(path)
+            s = 0.0
+            for (id, p, _) in order
+                if startswith(p, path * "/") && count(==('/'), p) == count(==('/'), path) + 1
+                    s += stats(id).invocations > 0 ? stats(id).seconds : children_seconds(p)
+                end
+            end
+            return s
         end
-        if kind == "subcycle" && !isempty(s.groups)
-            acc, rej, tri = getindex.(s.groups, 1), getindex.(s.groups, 2), getindex.(s.groups, 3)
+        for (id, path, layout_kind) in order
+            kind = layout_kind == "grouped_subcycle" ? "subcycle" : layout_kind
+            s = stats(id)
             push!(
-                subcycles, OrderedDict{String, Any}(
-                    "path" => path, "invocations" => s.invocations, "groups" => length(s.groups),
-                    "substeps" => sum(acc), "rejected" => sum(rej), "trials" => sum(tri),
-                    "rounds" => c(:rounds), "round_lanes" => c(:round_lanes),
-                    "substeps_by_group" => acc, "rejected_by_group" => rej, "trials_by_group" => tri,
+                nodes, OrderedDict{String, Any}(
+                    "layout" => layout.key, "path" => path, "kind" => kind, "invocations" => s.invocations,
+                    "seconds" => s.seconds, "self_seconds" => s.invocations > 0 ? s.seconds - children_seconds(path) : 0.0,
                 )
             )
+            c(k) = s.counters[_counter_index(k)]
+            has_solve = any(k -> c(k) > 0, (:attempts, :iterations, :start_evaluations))
+            if kind == "leaf"
+                push!(
+                    leaves, OrderedDict{String, Any}(
+                        "layout" => layout.key, "path" => path, "invocations" => s.invocations, "steps" => c(:steps), "rejected" => c(:rejected),
+                        "jacobians" => c(:jacobians), "jacobian_reuses" => c(:jacobian_reuses), "factorizations" => c(:factorizations),
+                    )
+                )
+            end
+            if kind == "solve" || has_solve
+                push!(
+                    solves, OrderedDict{String, Any}(
+                        "layout" => layout.key, "path" => path, "invocations" => s.invocations, "attempts" => c(:attempts),
+                        "iterations" => c(:iterations), "blocks_iterated" => c(:blocks_iterated),
+                        "jacobians" => kind == "solve" ? c(:jacobians) : 0,
+                        "factorizations" => kind == "solve" ? c(:factorizations) : 0,
+                        "start_evaluations" => c(:start_evaluations), "observed_evaluations" => c(:observed_evaluations),
+                    )
+                )
+            end
+            if kind == "subcycle" && !isempty(s.groups)
+                acc, rej, tri = getindex.(s.groups, 1), getindex.(s.groups, 2), getindex.(s.groups, 3)
+                push!(
+                    subcycles, OrderedDict{String, Any}(
+                        "layout" => layout.key, "path" => path, "invocations" => s.invocations, "groups" => length(s.groups),
+                        "substeps" => sum(acc), "rejected" => sum(rej), "trials" => sum(tri),
+                        "rounds" => c(:rounds), "round_lanes" => c(:round_lanes),
+                        "substeps_by_group" => acc, "rejected_by_group" => rej, "trials_by_group" => tri,
+                    )
+                )
+            end
         end
     end
     documents = Any[]
@@ -382,19 +375,39 @@ function profile_table(io::IO = stderr, r = profile_report())
     xla_runs = get(run, "xla_step_runs", nothing)
     xla_runs === nothing || println(io, "  $xla_runs xla_step runs included in totals only (detailed counters unavailable)")
     nodes = r["nodes"]
-    if rs !== nothing && !isempty(nodes) && rs > 0
-        root = nodes[1]
-        top = if root["invocations"] > 0
-            f(root["seconds"])
+    layout(row) = get(row, "layout", "")
+    label(row) = first(layout(row), 12)
+    layouts = Set{String}()
+    top = 0.0
+    for root in nodes
+        key = layout(root)
+        key in layouts && continue
+        push!(layouts, key)
+        if root["invocations"] > 0
+            top += something(f(root["seconds"]), 0.0)
         else
             rp = root["path"]
-            sum((f(n["seconds"]) for n in nodes if startswith(n["path"], rp * "/") && !occursin('/', n["path"][(length(rp) + 2):end])); init = 0.0)
+            top += sum(
+                (something(f(n["seconds"]), 0.0) for n in nodes if
+                    layout(n) == key && startswith(n["path"], rp * "/") &&
+                    count(==('/'), n["path"]) == count(==('/'), rp) + 1);
+                init = 0.0,
+            )
         end
+    end
+    if rs !== nothing && !isempty(nodes) && rs > 0
         println(io, "  schedule nodes account for ", _fixed(100 * top / rs, 1), "% of the runs' time")
     end
+    show_layouts = length(layouts) > 1
     println(io, "\nschedule nodes")
     println(io, "  ", rpad("path", 52), " ", rpad("kind", 15), " ", lpad("invocations", 11), " ", lpad("seconds", 11), " ", lpad("self", 11), " ", lpad("share", 7))
+    previous = nothing
     for n in nodes
+        key = layout(n)
+        if show_layouts && key != previous
+            println(io, "  layout ", label(n))
+            previous = key
+        end
         path = n["path"]
         depth = count(==('/'), path)
         name = last(split(path, '/'))
@@ -410,12 +423,14 @@ function profile_table(io::IO = stderr, r = profile_report())
         isempty(rows) && return
         w = max(40, maximum(x -> length(x["path"]), rows))   # as wide as the longest path
         print(io, "\n", title, "\n  ", rpad("path", w))
+        show_layouts && print(io, " ", rpad("layout", 12))
         for c in cols
             print(io, " ", lpad(c, max(length(c), 10)))
         end
         println(io)
         for row in rows
             print(io, "  ", rpad(row["path"], w))
+            show_layouts && print(io, " ", rpad(label(row), 12))
             for c in cols
                 print(io, " ", lpad(row[c], max(length(c), 10)))
             end

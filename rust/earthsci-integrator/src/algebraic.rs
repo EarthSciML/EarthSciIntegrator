@@ -1276,11 +1276,14 @@ impl Team<'_> {
         let parts = self.parts();
         let sets = &self.team.sets;
         let f = &f;
+        let profile = crate::profile::context();
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
                 .map(|(at, pos, dofs)| {
+                    let profile = profile.clone();
                     s.spawn(move || {
+                        let _profile = crate::profile::enter(profile);
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(&pos, &dofs);
                         (pos, r)

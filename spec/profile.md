@@ -15,7 +15,7 @@ A run profile counts and times the work of runs: each schedule node's invocation
 | Write the JSON file | `write_json(path)` | `profile_write_json(path)` |
 | A clock | `set_clock(fn() -> f64)`, for `wasm32` hosts | `time_ns` |
 
-The profile counts the work of the forward runs made while it is on, over every run of the process, until it is reset. Work outside a forward run, such as loading a plan or computing its initial state, is not counted. It is off by default. While it is off, a hook costs one load of a flag and the runtimes allocate nothing for it.
+The profile counts the work of the forward runs made while it is on, over every run of the process, until it is reset. Work outside a forward run, such as loading a plan, computing its initial state, replay or computing an adjoint gradient, is not counted. Julia's allocation total samples the process allocator during each run, so it can include allocations from concurrent tasks. It is off by default. While it is off, a hook costs one load of a flag and the runtimes allocate nothing for it.
 
 Rust's command-line tool `run_plan` (and any program linking the Rust runtime outside WebAssembly) prints the table to standard error when the process exits if `ESI_PROFILE` is set, and with `ESI_PROFILE_JSON=<file>` also writes the report there. Julia's `tools/run_plan.jl` does the same with the same two variables.
 
@@ -48,7 +48,9 @@ Names come from the plan: a node's path is made of the schedule's node ids, and 
 
 ### 3.1 Schedule nodes
 
-A node's **path** is the ids of its ancestors and its own, from the root, joined by `/`, for example `root/astem_call/astem_substeps/mesa_phase`. A grouped subcycle's groups share one child (its ids are the same in every group), which is listed once under the subcycle. The rows are in the schedule's order, parents before children, and list every node of the schedule, invoked or not.
+A node's **path** is the ids of its ancestors and its own, from the root, joined by `/`, for example `root/astem_call/astem_substeps/mesa_phase`. A grouped subcycle's groups share one child (its ids are the same in every group), which is listed once under the subcycle. The rows are in the schedule's order, parents before children, and list every node of the schedule, invoked or not. Node, leaf, solve and subcycle rows carry a `layout` field. Together, `layout` and `path` identify a row within its section. Layouts with the same ordered paths and kinds share counters. Documents and run totals aggregate across layouts.
+
+The layout field is the lowercase SHA-256 hex digest of the preorder paths and kinds. Encode each path and kind as its decimal UTF-8 byte length followed by `:` and the field's UTF-8 bytes, then concatenate the fields. Use `grouped_subcycle` for the kind of a subcycle with grouping or tolerance when computing the digest.
 
 | Field | Meaning |
 |---|---|
@@ -84,6 +86,8 @@ The counts of a `solve` node's solves, and of a leaf's consistent initialization
 
 ### 3.4 Grouped subcycles
 
+A failed invocation contributes the work it reached, including accepted substeps, started trials and lock-step rounds.
+
 | Field | Meaning |
 |---|---|
 | `groups` | the subcycle's groups |
@@ -108,8 +112,8 @@ A lane's evaluation in a lock-step round counts once at `cells` (the lane's own)
 
 ## 4. The table
 
-Both runtimes print a report as the same table: a header (runs, macro steps, seconds, allocation, and the share of the runs' time the root node accounts for), the schedule nodes as a tree with their invocations, time, own time and share of the runs' time, then the leaves, solves and grouped subcycles with their counts, and the documents by time.
+Both runtimes print a report as the same table: a header (runs, macro steps, seconds, allocation, and the share of the runs' time accounted for by the layout roots), the schedule nodes as a tree with their invocations, time, own time and share of the runs' time, then the leaves, solves and grouped subcycles with their counts, and the documents by time. For reports with several layouts, the table labels schedule trees and their detailed rows with the first 12 characters of the layout ID.
 
 ## 5. Comparing two reports
 
-`tools/profile_diff.py <a.json> <b.json>` prints every count that differs between two reports, keyed by section, path or document and place, and field, and the rows only one report has. Times are not compared. It exits with status 1 when a count differs.
+`tools/profile_diff.py <a.json> <b.json>` prints every count that differs between two reports, keyed by section, layout and path (or document and place), and field, and the rows only one report has. Times are not compared. It exits with status 1 when a count differs.

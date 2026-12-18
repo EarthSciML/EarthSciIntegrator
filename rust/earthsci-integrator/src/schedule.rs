@@ -1659,7 +1659,7 @@ impl<T: Scalar> Schedule<T> {
             }
             SNode::GroupedSubcycle { id, groups, .. } => (
                 id.as_str(),
-                "subcycle",
+                "grouped_subcycle",
                 groups.iter().take(1).map(|g| &g.child).collect(),
             ),
             SNode::Every { id, child, .. } => (id.as_str(), "every", vec![child.as_ref()]),
@@ -4039,7 +4039,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<usize, Error> {
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         while a != t1 {
             self.check_stop()?;
             let r0 = self.tape_out.len();
@@ -4050,9 +4051,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.stamp_solves(r0..r1, b - a);
             self.rest(&gr.child, after, &mut history, u, a, b)?;
             a = b;
-            n += 1;
+            progress.substeps += 1;
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
@@ -4109,7 +4110,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
         let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
         let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        let (mut a, mut n) = (t0, 0usize);
+        let mut a = t0;
+        let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
         // D212: the leading nodes' run at the end of an accepted trial that
         // was tested for crossing, which the next trial starts from: their
@@ -4242,7 +4244,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     ))));
                 }
                 let mark = self.tape_out.len();
-                crate::profile::group_trial(g, false);
+                progress.trials += 1;
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4424,7 +4426,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             carried = Some((hb, rb0, rb1, rb));
                         }
                         a = b;
-                        n += 2;
+                        progress.substeps += 2;
                         pre_event = None;
                         break;
                     }
@@ -4436,11 +4438,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     };
                     pre_event = event_from.take();
                     a = b;
-                    n += 2;
+                    progress.substeps += 2;
                     break;
                 }
                 restore(self, mark);
-                crate::profile::group_trial(g, true);
+                progress.rejected += 1;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -4452,7 +4454,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 h = h.min(lim).min(t1 - a);
             }
         }
-        Ok(n)
+        Ok(progress.substeps)
     }
 
     /// Four steps on the pre-switch interval, with the same starting
@@ -4775,6 +4777,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         // `GroupRun::writes`, and its leaves' persistent state). So a
         // thread copies the whole state once, not once per group, and a
         // group's result holds only its own values.
+        let profile = crate::profile::context();
         let run_one = |g: usize, uu: &mut Vec<T>, pp: &mut Vec<LeafPersist>| {
             // Work is ordered by cost, so a later slot can still name an
             // earlier group. Skip only the groups after the first failure.
@@ -4789,6 +4792,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 pp.extend_from_slice(persist);
             }
             let gr = &groups[g];
+            let _profile = crate::profile::enter(profile.clone());
             let mut ex = seed.exec(pp, Some((&first_failed, g)));
             let n = ex.run_group(gr, g, sets, after, limits, tolerance, uu, t0, t1);
             if n.is_err() {
@@ -4817,6 +4821,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
+                let _profile = crate::profile::enter(profile.clone());
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
@@ -5622,6 +5627,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 } else {
                     1
                 };
+                let _profile = crate::profile::group(id, groups.len());
                 let counts = if (threads > 1 || lanes > 1) && concurrent {
                     self.groups_parallel(
                         groups,
@@ -5653,8 +5659,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                     counts
                 };
-                crate::profile::take_rounds(id);
-                crate::profile::take_groups(id, &counts);
                 self.tape_out.push(TapeRecord::Subcycle {
                     path,
                     t: t0,
@@ -6778,10 +6782,12 @@ impl<T: Scalar> RunSpec<T> {
                     .into(),
             ));
         }
-        let _profiled = crate::profile::run(false);
-        if crate::profile::enabled() {
-            crate::profile::register_nodes(self.schedule.profile_nodes());
-        }
+        let profiled = tape.is_none().then(|| crate::profile::run(false)).flatten();
+        let _profile = crate::profile::enter(
+            profiled
+                .as_ref()
+                .map(|_| crate::profile::register_nodes(self.schedule.profile_nodes())),
+        );
         let t0 = self.tspan.0;
         let output = self.planned_output.as_ref();
         let stream_only = output.is_some_and(|o| o.stream_only);
@@ -7145,6 +7151,7 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        let _profile = crate::profile::enter(None);
         check_fixed_parameters(&self.problem, p)?;
         self.macro_step_with(
             k,
@@ -7186,7 +7193,9 @@ impl<T: Scalar> RunSpec<T> {
             ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
         };
         let stops = stops_in(t0, t1);
-        crate::profile::macro_steps(1);
+        if crate::profile::active() {
+            crate::profile::macro_steps(1);
+        }
         let mut ex = Exec {
             sched: &self.schedule,
             problem: &self.problem,
