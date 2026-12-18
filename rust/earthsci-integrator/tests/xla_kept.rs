@@ -65,12 +65,23 @@ fn model() -> Value {
 /// Plans the model with the pass on or off (`backend` in the run config or
 /// not) and loads it with `compiler`.
 fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64>, Value) {
+    load_model(id, &model(), kept, backend, compiler)
+}
+
+fn load_model(
+    id: &str,
+    model: &Value,
+    kept: bool,
+    backend: bool,
+    compiler: Compiler,
+) -> (RunSpec<f64>, Value) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("xla_kept")
         .join(id);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model()).unwrap()).unwrap();
+    let model_path = dir.join("model.esm");
+    std::fs::write(&model_path, serde_json::to_vec(model).unwrap()).unwrap();
     let mut rc = json!({
         "esm_integrator": earthsci_integrator::SPEC_VERSION,
         "model": "model.esm",
@@ -94,6 +105,8 @@ fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64
     let pj: Value =
         serde_json::from_slice(&std::fs::read(plan_dir.join("plan.json")).unwrap()).unwrap();
     let data = DataOptions {
+        model: Some(model_path),
+        cache_dir: Some(dir.join("esio-cache")),
         compiler: Some(compiler),
         ..Default::default()
     };
@@ -101,6 +114,39 @@ fn load(id: &str, kept: bool, backend: bool, compiler: Compiler) -> (RunSpec<f64
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, (0.0, 1.0), None)
         .unwrap_or_else(|e| panic!("{id}: {e}"));
     (spec, pj)
+}
+
+#[cfg(feature = "esio")]
+#[test]
+fn xla_step_with_kept_and_static_forcing() {
+    let scale = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys/data/data_decay/scale.nc")
+        .canonicalize()
+        .unwrap();
+    let mut model = model();
+    model["index_sets"] = json!({"x": {"kind": "interval", "size": 3}});
+    model["data_sources"] = json!({"Scale": {
+        "kind": "static",
+        "source": {"url_template": scale},
+        "metadata": {"esio_format": "netcdf"}
+    }});
+    model["models"]["U"]["variables"]["s"] = json!({
+        "type": "parameter", "shape": ["x"], "default": 1.0,
+        "update": {"kind": "data", "source": "Scale", "from": {"file_variable": "S"}}
+    });
+    let rhs = &mut model["models"]["U"]["equations"][0]["rhs"];
+    *rhs = json!({"op": "+", "args": [rhs.take(), {"op": "index", "args": ["s", 2]}]});
+
+    let (mut plain, _) = load_model("static.plain", &model, false, true, Compiler::Xla);
+    let (mut kept, pj) = load_model("static.kept", &model, true, true, Compiler::Xla);
+    assert_eq!(pj["kept"], json!(["P.k", "P.m"]));
+    assert_eq!(pj["forcing"]["U.s"]["source"], "Scale");
+    let p = kept.problem.p.clone();
+    let replays = host_replays();
+    let r = run(&mut plain, StepBackend::XlaStep, &p).unwrap();
+    let a = run(&mut kept, StepBackend::XlaStep, &p).unwrap();
+    assert_eq!(host_replays(), replays, "a call was replayed on the host");
+    same("xla_step with static forcing", &r, &a, true);
 }
 
 fn run(

@@ -582,9 +582,18 @@ impl Kept {
     /// which the bits of its scalars, the indices of `p` its array slots
     /// take, and the versions of its run-time array parameters detect.
     fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
-        let versions: Vec<u64> = self.arrays.iter().map(|n| self.versions.get(n)).collect();
         let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
         let mut cache = self.values.lock().expect("kept values");
+        let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
+        let versions: Vec<u64> = snapshot
+            .as_ref()
+            .map(|versions| {
+                self.arrays
+                    .iter()
+                    .map(|n| versions.get(n).map_or(0, |v| v.0))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(i) = cache
             .iter()
             .position(|v| v.versions == versions && v.bits == bits)
@@ -595,6 +604,7 @@ impl Kept {
             return Ok(out);
         }
         let fs = self.array_inputs.forcing_set(&self.prog, &self.empty, p)?;
+        drop(snapshot);
         let pv = |i: usize| match self.p_index[i] {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
@@ -6850,9 +6860,21 @@ mod xla_lowering {
                         ));
                     }
                     if constant.is_none() {
+                        let epoch = self.timeline.epoch(0);
+                        // The step program supplies the kept pieces. Their
+                        // slots need placeholders in the set used to pack
+                        // the constant pieces.
+                        let with_placeholders = kept.map(|kept| {
+                            let mut bufs = epoch.bufs().clone();
+                            for slot in slots.iter().filter(|s| kept.has(&s.name)) {
+                                bufs.entry(slot.name.clone())
+                                    .or_insert_with(|| Arc::from(vec![0.0; slot.len()]));
+                            }
+                            Forcing::new(bufs)
+                        });
                         constant = Some(
                             self.prog
-                                .forcing_set(self.timeline.epoch(0))
+                                .forcing_set(with_placeholders.as_ref().unwrap_or(epoch))
                                 .map_err(|e| format!("its forcing: {e}"))?,
                         );
                     }

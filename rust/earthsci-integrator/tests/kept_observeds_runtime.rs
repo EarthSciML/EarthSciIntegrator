@@ -181,10 +181,7 @@ fn a_scale_param_recovery_with_kept_observeds() {
     assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
 }
 
-/// Serve mode (D218): the kept document is evaluated once per change of
-/// what it reads, however often a request sets the array parameters.
-#[test]
-fn serve_evaluates_kept_values_once_per_change() {
+fn array_parameter_plan(id: &str) -> earthsci_integrator::planned::LoadedPlan<f64> {
     let model = json!({
         "esm": "2.1.0",
         "metadata": {"name": "kept_serve"},
@@ -215,7 +212,7 @@ fn serve_evaluates_kept_values_once_per_change() {
     });
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("kept_observeds_runtime")
-        .join("serve");
+        .join(id);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
@@ -232,8 +229,15 @@ fn serve_evaluates_kept_values_once_per_change() {
     let pj: Value =
         serde_json::from_slice(&std::fs::read(dir.join("plan/plan.json")).unwrap()).unwrap();
     assert_eq!(pj["kept"], json!(["Box.q"]));
-    let lp = load_plan_with_array_inputs::<f64>(&dir.join("plan"), &DataOptions::default())
-        .unwrap_or_else(|e| panic!("load: {e}"));
+    load_plan_with_array_inputs::<f64>(&dir.join("plan"), &DataOptions::default())
+        .unwrap_or_else(|e| panic!("load: {e}"))
+}
+
+/// Serve mode (D218): the kept document is evaluated once per change of
+/// what it reads, however often a request sets the array parameters.
+#[test]
+fn serve_evaluates_kept_values_once_per_change() {
+    let lp = array_parameter_plan("serve");
     let timeline = lp.timeline.clone();
     let mut server = Server::new(lp).unwrap();
     let mut request = |values: Value| -> Vec<f64> {
@@ -263,4 +267,46 @@ fn serve_evaluates_kept_values_once_per_change() {
     let scalar = request(json!({"Box.w": [1.0, 3.0, 4.0], "Box.a": 0.25}));
     assert_ne!(other, scalar);
     assert_eq!(timeline.kept_evaluations().unwrap(), n1 + 2, "one change");
+}
+
+#[test]
+fn kept_array_setters_publish_buffers_with_their_versions() {
+    let lp = array_parameter_plan("array_setters");
+    let timeline = lp.timeline.clone();
+    let server = Server::new(lp).unwrap();
+    let (u, p) = server.initial(&Default::default()).unwrap();
+    let run = || server.run(&u, &p).unwrap().outputs.pop().unwrap().1;
+    let fields = [[2.0, 3.0, 4.0], [1.0, 3.0, 4.0]];
+    let expected = fields.map(|field| {
+        assert!(timeline.set_array_parameter("Box.w", &field).unwrap() > 0);
+        run()
+    });
+    assert_ne!(expected[0], expected[1]);
+
+    let evaluations = timeline.kept_evaluations();
+    assert!(timeline.set_array_parameter("Box.w", &[1.0]).is_err());
+    assert_eq!(run(), expected[1]);
+    assert_eq!(timeline.kept_evaluations(), evaluations);
+
+    for _ in 0..32 {
+        let start = std::sync::Barrier::new(fields.len());
+        let start = &start;
+        let timeline = &timeline;
+        std::thread::scope(|scope| {
+            for field in &fields {
+                scope.spawn(move || {
+                    start.wait();
+                    assert!(timeline.set_array_parameter("Box.w", field).unwrap() > 0);
+                });
+            }
+        });
+        let winner = run();
+        let i = expected.iter().position(|v| *v == winner).unwrap();
+        // Set the other field first so a mismatch between the buffers and
+        // version of the winning field would reuse the stale cache entry.
+        for j in [1 - i, i] {
+            timeline.set_array_parameter("Box.w", &fields[j]).unwrap();
+            assert_eq!(run(), expected[j]);
+        }
+    }
 }

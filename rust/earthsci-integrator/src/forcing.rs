@@ -531,22 +531,16 @@ struct ArrayInputsRegistry {
 }
 
 /// An array parameter's version and the values it was set to.
-type ArrayVersion = (u64, Arc<[f64]>);
+pub(crate) type ArrayVersion = (u64, Arc<[f64]>);
 
 /// The versions of a run's array parameters' values.
 #[derive(Debug, Clone)]
 pub(crate) struct ArrayVersions(Arc<ArrayInputsRegistry>);
 
 impl ArrayVersions {
-    /// The version of the array parameter `name`'s values: 0 until it is
-    /// set, and changed by each set that changes them, bit for bit.
-    pub(crate) fn get(&self, name: &str) -> u64 {
-        self.0
-            .versions
-            .lock()
-            .expect("array inputs")
-            .get(name)
-            .map_or(0, |v| v.0)
+    /// Hold while taking a snapshot of the programs' array parameter buffers.
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ArrayVersion>> {
+        self.0.versions.lock().expect("array inputs")
     }
 }
 
@@ -573,8 +567,7 @@ impl ForcingTimeline {
         let _ = self.kept.set(kept);
     }
 
-    /// The versions of the array parameters' values
-    /// ([`ArrayVersions::get`]).
+    /// The versions of the array parameters' values.
     pub(crate) fn array_versions(&self) -> ArrayVersions {
         ArrayVersions(Arc::clone(&self.inputs))
     }
@@ -624,30 +617,36 @@ impl ForcingTimeline {
                 "the array parameter {name} cannot be set: {why} reads it when the plan is loaded"
             ));
         }
-        let values: Arc<[f64]> = Arc::from(values);
-        {
-            let mut versions = self.inputs.versions.lock().expect("array inputs");
-            let same = versions.get(name).is_some_and(|(_, old)| {
-                old.len() == values.len()
-                    && old
-                        .iter()
-                        .zip(values.iter())
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-            });
-            if !same {
-                let v = versions.get(name).map_or(1, |(v, _)| v + 1);
-                versions.insert(name.to_string(), (v, Arc::clone(&values)));
-            }
-        }
+        // Readers of the kept document take its versions and buffers under
+        // this same lock.
+        let mut versions = self.inputs.versions.lock().expect("array inputs");
         let mut programs = self.inputs.programs.lock().expect("array inputs");
         programs.retain(|p| p.strong_count() > 0);
-        let mut n = 0;
+        let mut readers = Vec::new();
         for p in programs.iter().filter_map(std::sync::Weak::upgrade) {
-            if p.set_array_parameter(name, &values)? {
-                n += 1;
+            if p.validate_array_parameter(name, values.len())? {
+                readers.push(p);
             }
         }
-        Ok(n)
+        if readers.is_empty() {
+            return Ok(0);
+        }
+        let values: Arc<[f64]> = Arc::from(values);
+        for p in &readers {
+            p.set_array_parameter(name, &values)?;
+        }
+        let same = versions.get(name).is_some_and(|(_, old)| {
+            old.len() == values.len()
+                && old
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if !same {
+            let v = versions.get(name).map_or(1, |(v, _)| v + 1);
+            versions.insert(name.to_string(), (v, values));
+        }
+        Ok(readers.len())
     }
 
     /// The forcing a call at `t` takes (§8.4.1), inside the step of the
