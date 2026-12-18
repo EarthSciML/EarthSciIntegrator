@@ -88,7 +88,7 @@ struct Lane {
     /// The current substep `[a, b]` and the substeps done.
     a: f64,
     b: f64,
-    n: usize,
+    progress: crate::profile::GroupProgress,
     /// The current invocation's tape path.
     path: String,
     /// The group's result, once it has one.
@@ -151,7 +151,7 @@ pub(super) fn batch<'m, T: Scalar>(
             g,
             a: t0,
             b: t0,
-            n: 0,
+            progress: crate::profile::GroupProgress::new(g),
             path: String::new(),
             res: skipped[l].then_some(Ok(0)),
             attempts: 0,
@@ -179,7 +179,7 @@ pub(super) fn batch<'m, T: Scalar>(
                 continue;
             }
             if lane.a == t1 {
-                lane.res = Some(Ok(lane.n));
+                lane.res = Some(Ok(lane.progress.substeps));
                 continue;
             }
             let ex = &mut execs[l];
@@ -197,6 +197,7 @@ pub(super) fn batch<'m, T: Scalar>(
                 let b = if isstop { t1 } else { lane.a + h };
                 // The leaf node's invocation (exec_node): its path first.
                 let path = ex.path(id);
+                crate::profile::invoked(id);
                 let run = LaneLeaf::begin(
                     &sched.leaves[*idx],
                     &owns[l],
@@ -242,7 +243,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
                             lane.a = lane.b;
-                            lane.n += 1;
+                            lane.progress.substeps += 1;
                         }
                         Err(e) => fail(lane, e),
                     }
@@ -369,7 +370,7 @@ struct NodeLaneState {
     /// The current substep `[a, b]` and the substeps done.
     a: f64,
     b: f64,
-    n: usize,
+    progress: crate::profile::GroupProgress,
     pos: Pos,
     /// The substep's sequence increment history, and where its leading
     /// solves' tape records start.
@@ -402,7 +403,7 @@ fn start_substep<T: Scalar>(
     first_failed: &AtomicUsize,
 ) {
     if lane.a == t1 {
-        lane.res = Some(Ok(lane.n));
+        lane.res = Some(Ok(lane.progress.substeps));
         return;
     }
     if let Err(e) = ex.check_stop() {
@@ -468,7 +469,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
             g,
             a: t0,
             b: t0,
-            n: 0,
+            progress: crate::profile::GroupProgress::new(g),
             pos: Pos::Limits,
             history: Vec::new(),
             r0: 0,
@@ -563,18 +564,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     };
                     let round = &mut rounds[k];
                     let alone = round.run_alone();
-                    let clock = crate::planned::eval_profile::enabled()
-                        .then(crate::clock::Stopwatch::start);
                     let r = if alone { body() } else { round.run(body) };
-                    if let Some(c) = clock {
-                        let what = match (alone, round.stopped()) {
-                            (true, _) => "alone",
-                            (false, true) => "stopped",
-                            (false, false) => "kept",
-                        };
-                        let label = format!("node round: {what} run at {pos:?}");
-                        crate::planned::eval_profile::add(&label, c.elapsed().as_secs_f64());
-                    }
                     lane.runs += 1;
                     if !alone && round.stopped() {
                         // Discarded: the lane's executor, values and history
@@ -619,7 +609,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                             lane.pos = Pos::Rest(after);
                             if after >= len {
                                 lane.a = b;
-                                lane.n += 1;
+                                lane.progress.substeps += 1;
                                 start(lane, ex);
                             }
                         }
@@ -628,7 +618,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                                 lane.pos = Pos::Rest(i + 1);
                             } else {
                                 lane.a = lane.b;
-                                lane.n += 1;
+                                lane.progress.substeps += 1;
                                 start(lane, ex);
                             }
                         }

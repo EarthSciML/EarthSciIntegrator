@@ -1323,12 +1323,15 @@ impl Team<'_> {
         let parts = self.parts();
         let sets = &self.team.sets;
         let f = &f;
+        let profile = crate::profile::context();
         std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .into_iter()
                 .map(|(at, pos, dofs)| {
+                    let profile = profile.clone();
                     crate::count_thread_start();
                     s.spawn(move || {
+                        let _profile = crate::profile::enter(profile);
                         let _scope = crate::planned::CellScope::enter(sets.clone(), at);
                         let r = f(&pos, &dofs);
                         (pos, r)
@@ -1471,6 +1474,10 @@ impl Evals {
         self.last
             .as_mut()
             .filter(|e| same_bits(&e.z, z) && same_bits(&e.p, p))
+    }
+
+    fn has_vals(&mut self, z: &[f64], p: &[f64]) -> bool {
+        self.at(z, p).is_some_and(|e| e.vals.is_some())
     }
 
     /// Records what an evaluation at `z` and `p` gave, beside what the
@@ -1710,6 +1717,7 @@ fn linsolve(
         }
         let n = blk.len();
         let mut lu = DenseLu::<f64>::new(n);
+        crate::profile::solve_count(crate::profile::Counter::Factorizations, 1);
         if !lu.factor(mm) {
             let shift = fallback.get(k).copied().unwrap_or(0.0);
             if shift == 0.0 {
@@ -1721,6 +1729,7 @@ fn linsolve(
                     mm[i * n + i] += shift;
                 }
             }
+            crate::profile::solve_count(crate::profile::Counter::Factorizations, 1);
             if !lu.factor(mm) {
                 return Ok(None);
             }
@@ -1798,6 +1807,7 @@ fn krylov_step(
         let mut lus = Vec::new();
         for (blk, mm) in bl.blocks.iter().zip(&ms) {
             let mut lu = DenseLu::<f64>::new(blk.len());
+            crate::profile::solve_count(crate::profile::Counter::Factorizations, 1);
             if !lu.factor(mm) {
                 return Ok(None);
             }
@@ -1974,6 +1984,7 @@ fn attempt<T: Scalar>(
     ev: &mut Evals,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
     let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
+    crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
     if m.kind == MethodKind::Relax {
         return relax_attempt(r, fz, bl, z0, p, m, l, h, last_pass, ev);
     }
@@ -2020,6 +2031,9 @@ fn attempt<T: Scalar>(
     if m.rel_change.is_none() && conv(&z, &g) <= m.tol {
         return Ok((z, true, 0));
     }
+    if fz.is_some() && m.rel_change.is_some() && !ev.has_vals(&z, p) {
+        crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
+    }
     let mut o = observed(ev, &z)?;
     // The step's groups (D172): the linsolve's blocks under `step_scope`
     // `block`, else one group of every unknown.
@@ -2049,6 +2063,7 @@ fn attempt<T: Scalar>(
     // underrelax_frozen (D139): the relaxed frozen observeds Ō_{k−1}.
     let mut obar: Option<Vec<Vec<f64>>> = None;
     for k in 1..=m.maxiter {
+        crate::profile::solve_count(crate::profile::Counter::Iterations, 1);
         // With relaxed frozen observeds, the picard step solves the frozen
         // system at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 = O(z_1)): its
         // Jacobian at Ō_k, and the residual at Ō_k, G + (J(Ō_k) − J(O)) z,
@@ -2073,6 +2088,7 @@ fn attempt<T: Scalar>(
                 };
                 let jo = f.jacobian_at(&x, &ok_, p, r.t).map_err(fail)?;
                 let jb = f.jacobian_at(&x, &ob, p, r.t).map_err(fail)?;
+                crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
                 let mut sh = vec![0.0; nz];
                 for (&(row, col), v) in &jb {
                     sh[row] += v * z[col];
@@ -2084,9 +2100,15 @@ fn attempt<T: Scalar>(
                 obar = Some(ob);
                 jb
             }
-            (MethodKind::Picard, Some(f)) => f.jacobian(&r.state_f64(&z), p, r.t).map_err(fail)?,
+            (MethodKind::Picard, Some(f)) => {
+                crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
+                f.jacobian(&r.state_f64(&z), p, r.t).map_err(fail)?
+            }
             _ if chord && !fresh => kept.clone().expect("a formed Jacobian"),
-            _ => r.gz(&z, p),
+            _ => {
+                crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
+                r.gz(&z, p)
+            }
         };
         if m.kind != MethodKind::Ptc {
             count(1);
@@ -2415,6 +2437,9 @@ fn relax_attempt<T: Scalar>(
     let nz = z0.len();
     let names = f.names();
     let mut z = proj(z0, l, h);
+    if !ev.has_vals(&z, p) {
+        crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
+    }
     // Step 1 of the first pass, over the whole domain: the invocation's
     // evaluation at the warm start when the projection changed nothing.
     let (mut vals, mut g) = ev.both(r, f, &z, p).map_err(fail)?;
@@ -2483,6 +2508,7 @@ fn relax_attempt<T: Scalar>(
     let mut at_top = SaveAtStop {
         id: resume.map(|(id, _)| id),
         top: None,
+        count_checkpoint: 0,
     };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
     // The `last_pass` observeds at `z_start`.
@@ -2500,6 +2526,9 @@ fn relax_attempt<T: Scalar>(
             return Ok(());
         }
         // One more evaluation of the frozen documents.
+        if !ev.has_vals(z_start, p) {
+            crate::profile::solve_count(crate::profile::Counter::ObservedEvaluations, 1);
+        }
         let vals = ev.vals(r, f, z_start, p).map_err(fail)?;
         out.extend(reported.iter().map(|&k| vals[k].clone()));
         Ok(())
@@ -2509,6 +2538,7 @@ fn relax_attempt<T: Scalar>(
             && !(resumed && k == first)
             && crate::lanes::node_stopped() == Some(false)
         {
+            at_top.count_checkpoint = crate::lanes::node_count_checkpoint();
             at_top.top = Some(RelaxPass {
                 k,
                 z: z.clone(),
@@ -2521,6 +2551,11 @@ fn relax_attempt<T: Scalar>(
                 snapped_vals: snapped_vals.clone(),
                 ev: ev.clone(),
             });
+        }
+        if crate::profile::enabled() {
+            crate::profile::solve_count(crate::profile::Counter::Iterations, 1);
+            let iterating = stopped.iter().filter(|&&x| !x).count();
+            crate::profile::solve_count(crate::profile::Counter::BlocksIterated, iterating as u64);
         }
         // D190: a pass evaluates the documents at the cells of the blocks
         // still taking passes, when that is not every cell; a stopped block's
@@ -2688,12 +2723,13 @@ struct RelaxPass {
 struct SaveAtStop<S: 'static> {
     id: Option<usize>,
     top: Option<S>,
+    count_checkpoint: usize,
 }
 
 impl<S: 'static> Drop for SaveAtStop<S> {
     fn drop(&mut self) {
         if let (Some(id), Some(top)) = (self.id, self.top.take()) {
-            crate::lanes::node_loop_save(id, move || top);
+            crate::lanes::node_loop_save(id, self.count_checkpoint, top);
         }
     }
 }
@@ -2714,6 +2750,7 @@ pub fn run_solve<T: Scalar>(
     initial: &[f64],
     id: &str,
 ) -> Result<SolveOutcome, Error> {
+    let _profiled = crate::profile::solve(id);
     // Referenced bounds and scales are evaluated once per invocation (D125),
     // and again from the scaled parameters after a scale_param action
     // (§15.7).
@@ -2724,6 +2761,9 @@ pub fn run_solve<T: Scalar>(
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {
+                if !evals.has_vals(warm, pv) {
+                    crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
+                }
                 let vals = evals
                     .vals(r, f.as_ref(), warm, pv)
                     .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;
@@ -2856,6 +2896,9 @@ pub fn run_solve<T: Scalar>(
     // `last_pass` observeds are at its solution.
     if let (true, true, Some(rx), Some(f)) = (ok, last.is_empty(), m.relax.as_ref(), fz) {
         if !rx.last_pass.is_empty() {
+            if !ev.has_vals(&z, &pp) {
+                crate::profile::solve_count(crate::profile::Counter::ObservedEvaluations, 1);
+            }
             let vals = ev
                 .vals(r, f, &z, &pp)
                 .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;

@@ -90,6 +90,7 @@ a short batch itself, each padding lane a copy of an active lane's inputs
 its outputs (spec/partitioning.md §3.1 rule 2).
 """
 struct LaneDoc
+    path::String
     lp::Any                         # untyped, as PlanDocument's `prog`
     L::Int
     pidx::Vector{Int}
@@ -109,7 +110,7 @@ struct LaneDoc
     lock::ReentrantLock
 end
 
-function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what)
+function LaneDoc(path, lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what)
     lay = EarthSciAST.lane_layout(lp)
     isempty(lay.aux) || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
@@ -136,7 +137,7 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        path, lp, L, pidx, ArrayInputs(lp, pnames), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -199,7 +200,7 @@ lane-layout output. Lanes past `nb` are padding, which the program fills
 """
 function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
     w = _acquire(d)
-    try
+    return try
         L = d.L
         U = w.u
         fill!(U, 0.0)
@@ -231,8 +232,15 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             # LaneInputs uses this set to prime any reads outside its slices.
             inputs.fs[] = fs
         end
-        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
-        return g(w.du, L)
+        profiled = _profile_document_start()
+        served = 0
+        try
+            EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), inputs, w.cells, nb)
+            served = nb
+            return g(w.du, L)
+        finally
+            _profile_document_stop(profiled, d.path, :lanes, served)
+        end
     finally
         # Reuse the slices without keeping full forcing buffers alive in the pool.
         inputs = w.inputs
@@ -282,7 +290,7 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
     sets = String[String(s) for s in sets]
     what(kind) = "operator '$(op.name)': derived/$(op.name).$kind.esm"
     build(d, kind) = try
-        LaneDoc(lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind))
+        LaneDoc(d.path, lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind))
     catch e
         e isa InterruptException && rethrow()
         e isa ConfigError && rethrow()
@@ -591,12 +599,19 @@ function eval_group!(b::Batcher, d::LaneDoc, lanes::AbstractVector{Int})
             end
             lane1 = lanes[c0 + 1]
             fs = b.fs[lane1]::EarthSciAST.ForcingSet
-            EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, b.P[lane1], view(w.ts, 1:nb), fs, w.cells, nb)
-            for l in 1:nb
-                out = resize!(b.out[lanes[c0 + l]], nu)
-                @inbounds for e in 1:nu
-                    out[e] = w.du[(e - 1) * L + l]
+            profiled = _profile_document_start()
+            served = 0
+            try
+                EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, b.P[lane1], view(w.ts, 1:nb), fs, w.cells, nb)
+                for l in 1:nb
+                    out = resize!(b.out[lanes[c0 + l]], nu)
+                    @inbounds for e in 1:nu
+                        out[e] = w.du[(e - 1) * L + l]
+                    end
                 end
+                served = nb
+            finally
+                _profile_document_stop(profiled, d.path, :lanes, served)
             end
             c0 += nb
         end
@@ -1176,7 +1191,9 @@ function _scoped_forward(
             end
             results[i] = try
                 visit = samples === nothing ? nothing : (t, u) -> samples(i, t, u)
-                out = leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
+                out = _profile_in_leaf(leaf.id) do
+                    leaf_forward(ul, cs, xu, p, ta, tb, path, Δmacro, copy(stops); sample = visit)
+                end
                 (out, cs, cr === nothing ? nothing : copy(cr.acc))
             catch e
                 e isa InterruptException && rethrow()
@@ -1192,7 +1209,12 @@ function _scoped_forward(
         work(1)
     else
         tids = zeros(Int, total)
-        tasks = [Threads.@spawn (tids[k] = Threads.threadid(); work(k)) for k in 1:total]
+        layout = _profile_context()
+        function worker(k)
+            tids[k] = Threads.threadid()
+            return task_local_storage(() -> work(k), :esi_profile_layout, layout)
+        end
+        tasks = [Threads.@spawn worker(k) for k in 1:total]
         # Every task ends before anything is rethrown: a failure outside a
         # unit's integration, the first in task order.
         other = nothing

@@ -15,9 +15,20 @@ struct CountedFrozenDocument
     perm::Vector{Int}
     calls::Base.RefValue{Int}
 end
-function AR.evaluate(f, d::CountedFrozenDocument, args...)
+function AR.evaluate(f, d::CountedFrozenDocument, args...; kwargs...)
     d.calls[] += 1
-    return AR.evaluate(f, d.doc, args...)
+    return AR.evaluate(f, d.doc, args...; kwargs...)
+end
+
+"""A model state that records the DOFs read from it."""
+struct ARReadState <: AbstractVector{Float64}
+    values::Vector{Float64}
+    reads::Vector{Int}
+end
+Base.size(u::ARReadState) = size(u.values)
+function Base.getindex(u::ARReadState, j::Int)
+    push!(u.reads, j)
+    return u.values[j]
 end
 
 """Plan the fixture case, run it forward, and return the run and its problem."""
@@ -352,6 +363,30 @@ end
         rec = _solve_record(run)
         @test rec.iterations == 9
         @test rec.active["Salt.E"][1] == [1]
+        if isdefined(AR.EarthSciAST, :cell_program)
+            @testset "a one-cell relax solve makes no partial-pass state copy" begin
+                node = run.root
+                op = only(node.ops)
+                keep = Set(node.info.dofs[node.cells.cell_of .== 1])
+                info = AR.restrict_info(node.info, keep)
+                cells = AR.relax_cells(op, info, ["cell"])
+                @test size(cells.cells, 2) == 1
+                # Restricting the solve must reuse the whole solve's
+                # inverse bindings and block geometry for both documents.
+                for (restricted, full) in ((cells.rreads, node.cells.rreads), (cells.freads, node.cells.freads))
+                    @test restricted.canonical === full.canonical
+                    @test restricted.blocks === full.blocks
+                end
+                u = Float64.(run.u0)
+                z0 = u[info.dofs]
+                a, b = ARReadState(u, Int[]), ARReadState(u, Int[])
+                plain = AR.run_solve(node.ops, info, a, run.p, 0.0, node.method, z0, z0, pp.prob.pnames)
+                scoped = AR.run_solve(node.ops, info, b, run.p, 0.0, node.method, z0, z0, pp.prob.pnames; cells)
+                @test reinterpret(UInt64, scoped.z) == reinterpret(UInt64, plain.z)
+                @test (scoped.ok, scoped.iterations) == (true, 4)
+                @test b.reads == a.reads
+            end
+        end
         run, pp = _run_case("box_relax_group", "ungrouped")
         @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 9.933, 3.0116110092900468]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 9
@@ -385,6 +420,32 @@ end
             @test reinterpret(UInt64, o.z) == reinterpret(UInt64, w.z)
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
+            node.cells === nothing && continue
+            # An evaluation at a cell reads the model state at that cell's
+            # elements only, and writes the values at that cell only, the
+            # values of the evaluation at every cell.
+            rc = node.cells
+            names = node.ops[1].layout.names
+            x = copy(u)
+            x[node.info.dofs] = o.z
+            all_cells = collect(1:size(rc.cells, 2))
+            gall = AR.relax_residual!(fill(NaN, length(o.z)), rc, x, run.p, 0.0, all_cells)
+            vall = AR.relax_frozen!(AR.frozen_values(rc.F, x, run.p, 0.0), rc, x, run.p, 0.0, all_cells)
+            for c in all_cells
+                at_cell = Set(i for (i, n) in enumerate(names) if parse(Int, match(r"\[(\d+)", n)[1]) == rc.cells[1, c])
+                xr = ARReadState(copy(x), Int[])
+                g = AR.relax_residual!(fill(NaN, length(o.z)), rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                on = rc.cell_of .== c
+                @test reinterpret(UInt64, g[on]) == reinterpret(UInt64, gall[on]) && all(isnan, g[.!on])
+                xr = ARReadState(copy(x), Int[])
+                v = AR.relax_frozen!([fill(NaN, length(w)) for w in vall], rc, xr, run.p, 0.0, [c])
+                @test !isempty(xr.reads) && issubset(xr.reads, at_cell)
+                written = Set((k, e) for (k, e, _) in rc.fcat[c])
+                for k in eachindex(v), e in eachindex(v[k])
+                    @test (k, e) in written ? v[k][e] === vall[k][e] : isnan(v[k][e])
+                end
+            end
         end
     end
     @testset "box_relax_last: one evaluation per relax pass (D245)" begin

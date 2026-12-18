@@ -397,6 +397,10 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let w = lw.ros().expect("a Rosenbrock lane's workspace");
         self.b.jac(&mut w.jac, &self.x, self.pb(), c.t);
         self.lw = Some(lw);
+        // A round runs a lane twice; the second pass is the evaluation.
+        if !crate::lanes::round_collecting() {
+            crate::profile::count(&self.leaf.id, crate::profile::Counter::Jacobians, 1);
+        }
     }
 
     /// Whether the attempt forms `f_t`.
@@ -435,6 +439,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
     pub(crate) fn factor(&mut self) -> bool {
         let h = self.cur().h;
         let m = self.m;
+        crate::profile::count(&self.leaf.id, crate::profile::Counter::Factorizations, 1);
         m.factor_formed(self.ros(), h).is_some()
     }
 

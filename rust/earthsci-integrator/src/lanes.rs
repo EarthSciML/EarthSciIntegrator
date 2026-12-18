@@ -36,6 +36,7 @@ enum Source {
 
 /// One derived document's lane program and its inputs.
 struct LaneDoc {
+    label: String,
     lanes: LaneProgram,
     prog: Arc<Program>,
     /// Each parameter of the program, from the problem's `p` (§8.2).
@@ -109,6 +110,7 @@ impl LaneDoc {
         let u_fill = fill(&layout.u)?;
         let aux_fill = fill(&layout.aux)?;
         Ok(LaneDoc {
+            label: doc.label.clone(),
             u_len: layout.u_len,
             aux_len: layout.aux_len,
             lanes,
@@ -184,8 +186,8 @@ impl LaneDoc {
             .array_inputs
             .forcing_set(&self.prog, timeline.at(t), p)
             .and_then(|fs| {
-                self.lanes
-                    .eval_into(
+                crate::profile::lane_document(&self.label, nb, || {
+                    self.lanes.eval_into(
                         &s.u,
                         &s.aux,
                         &s.p,
@@ -196,7 +198,8 @@ impl LaneDoc {
                         &mut s.du,
                         &mut s.ws,
                     )
-                    .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+                })
+                .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
             });
         if res.is_ok() {
             g(&s.du, cap);
@@ -868,8 +871,8 @@ impl LaneDoc {
         s.p.extend_from_slice(&chunk[0].p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.lanes
-            .eval_times_into(
+        crate::profile::lane_document(&self.label, nb, || {
+            self.lanes.eval_times_into(
                 &s.u,
                 &s.aux,
                 &s.p,
@@ -880,7 +883,8 @@ impl LaneDoc {
                 &mut s.du,
                 &mut s.ws,
             )
-            .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
+        })
+        .map_err(|e| format!("EarthSciAST lane evaluation: {e}"))
     }
 }
 
@@ -1024,6 +1028,11 @@ impl Batcher {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.lock().pending.is_empty()
     }
 
     fn submit(&self, lane: usize, r: Request) -> Result<Vec<f64>, String> {
@@ -1211,8 +1220,6 @@ pub(crate) struct CellLanes {
     axes: Vec<Vec<(usize, i64)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
-    /// The evaluation profile's label of the batched calls.
-    label: String,
 }
 
 impl CellLanes {
@@ -1305,6 +1312,7 @@ impl CellLanes {
         let docs = docs
             .into_iter()
             .map(|(lanes, layout)| LaneDoc {
+                label: doc.label.clone(),
                 u_len: layout.u_len,
                 aux_len: layout.aux_len,
                 lanes,
@@ -1323,7 +1331,6 @@ impl CellLanes {
             scatter,
             axes,
             extents,
-            label: format!("{}@lanes", doc.label),
         }))
     }
 
@@ -1426,13 +1433,7 @@ impl CellLanes {
             let take = rest.min(doc.lanes.capacity());
             GROUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GROUP_LANES_SERVED.fetch_add(take, std::sync::atomic::Ordering::Relaxed);
-            out.extend(crate::planned::eval_profile::time(&self.label, || {
-                doc.eval_requests(&reqs[at..at + take])
-            }));
-            if crate::planned::eval_profile::enabled() {
-                let label = format!("{} (lanes)", self.label);
-                crate::planned::eval_profile::add_count(&label, take as u64);
-            }
+            out.extend(doc.eval_requests(&reqs[at..at + take]));
             at += take;
         }
         out
@@ -1544,26 +1545,14 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     let set_lane = |l: usize| {
         ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
     };
-    let prof = crate::planned::eval_profile::enabled();
-    let clock = crate::clock::Stopwatch::start();
+    crate::profile::round(lanes.len());
     for &l in lanes {
         set_lane(l);
         f(l);
     }
-    if prof {
-        crate::planned::eval_profile::add(
-            "lock-step round: collect",
-            clock.elapsed().as_secs_f64(),
-        );
-    }
     let pending =
         ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
-    let clock = crate::clock::Stopwatch::start();
     let res = serve_requests(&pending);
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: serve", clock.elapsed().as_secs_f64());
-    }
-    let clock = crate::clock::Stopwatch::start();
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         let st = r.as_mut().expect("a round");
@@ -1575,9 +1564,6 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
     for &l in lanes {
         set_lane(l);
         f(l);
-    }
-    if prof {
-        crate::planned::eval_profile::add("lock-step round: replay", clock.elapsed().as_secs_f64());
     }
 }
 
@@ -1722,7 +1708,13 @@ pub(crate) struct NodeLane {
 const NODE_RUN_HITS: usize = 32;
 
 /// Increments of the process's counters, in the order they were made.
-type Counts = Vec<(&'static std::sync::atomic::AtomicU64, u64)>;
+#[derive(Clone)]
+enum Count {
+    Process(&'static std::sync::atomic::AtomicU64, u64),
+    Profile(std::rc::Rc<dyn Fn()>),
+}
+
+type Counts = Vec<Count>;
 
 /// The evaluations of node rounds (D252) served from a batched call, over
 /// the process: how the tests see the paths taken.
@@ -1816,8 +1808,13 @@ impl NodeLane {
 
     /// Adds the counts of a kept run to the process's.
     fn commit(&mut self) {
-        for (c, n) in self.counts.drain(..) {
-            c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        for count in self.counts.drain(..) {
+            match count {
+                Count::Process(c, n) => {
+                    c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                Count::Profile(update) => update(),
+            }
         }
     }
 
@@ -1865,7 +1862,7 @@ pub(crate) fn node_stopped() -> Option<bool> {
 pub(crate) fn count(c: &'static std::sync::atomic::AtomicU64, n: u64) {
     let kept = NODE_RUN.with(|r| match r.borrow_mut().as_mut() {
         Some(nl) => {
-            nl.counts.push((c, n));
+            nl.counts.push(Count::Process(c, n));
             true
         }
         None => false,
@@ -1873,6 +1870,25 @@ pub(crate) fn count(c: &'static std::sync::atomic::AtomicU64, n: u64) {
     if !kept {
         c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Applies a node profile update once the run is kept, or immediately
+/// outside a node round.
+pub(crate) fn profile_update(update: impl Fn() + 'static) {
+    if node_stopped().is_some() {
+        NODE_RUN.with(|r| {
+            if let Some(nl) = r.borrow_mut().as_mut() {
+                nl.counts.push(Count::Profile(std::rc::Rc::new(update)));
+            }
+        });
+    } else {
+        update();
+    }
+}
+
+/// The number of updates made at the start of a resumable pass.
+pub(crate) fn node_count_checkpoint() -> usize {
+    NODE_RUN.with(|n| n.borrow().as_ref().map_or(0, |nl| nl.counts.len()))
 }
 
 /// In a lane's run of a node round, a loop that can resume where an
@@ -1904,11 +1920,11 @@ pub(crate) fn node_loop<S: Clone + 'static>() -> Option<(usize, Option<S>)> {
 
 /// Saves the state `s` of loop `id` ([`node_loop`]) for the next run of
 /// the lane when the current run has stopped at an evaluation.
-pub(crate) fn node_loop_save<S: 'static>(id: usize, s: impl FnOnce() -> S) {
+pub(crate) fn node_loop_save<S: 'static>(id: usize, count_checkpoint: usize, s: S) {
     NODE_RUN.with(|n| {
         if let Some(nl) = n.borrow_mut().as_mut().filter(|nl| nl.stopped) {
-            let counts = nl.counts.clone();
-            nl.loops.insert(id, (Box::new(s()), counts));
+            let counts = nl.counts[..count_checkpoint].to_vec();
+            nl.loops.insert(id, (Box::new(s), counts));
         }
     });
 }
@@ -1924,12 +1940,8 @@ pub(crate) fn serve_node_round(lanes: &mut [&mut NodeLane]) {
     if pending.is_empty() {
         return;
     }
-    let prof = crate::planned::eval_profile::enabled();
-    let clock = crate::clock::Stopwatch::start();
+    crate::profile::round(lanes.len());
     let res = serve_requests(&pending);
-    if prof {
-        crate::planned::eval_profile::add("node round: serve", clock.elapsed().as_secs_f64());
-    }
     for nl in lanes.iter_mut() {
         nl.fresh = nl.served.len();
     }
