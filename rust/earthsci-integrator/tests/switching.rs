@@ -560,7 +560,7 @@ fn switching_gradient(
 }
 
 /// The adjoint of a switching leaf holds each step's mode
-/// (spec/methods.md §16.7, D236), as julia/EarthSciIntegrator.jl/test/
+/// (spec/methods.md §16.7, D254), as julia/EarthSciIntegrator.jl/test/
 /// switching.jl tests it.
 #[test]
 fn adjoint_holds_each_steps_mode() {

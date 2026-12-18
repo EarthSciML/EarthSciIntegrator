@@ -801,7 +801,7 @@ function SwitchingDocs(sites, zero, nparams, g, rhs, jac, time, g_fs, rhs_fs, ja
 end
 
 """
-A shifted product (spec/methods.md §16.2, D236), built on first use: the
+A shifted product (spec/methods.md §16.2, D254), built on first use: the
 adjoint holds each step's mode (§16.7), so its products are evaluated in the
 shifted forms of their documents, as the right-hand side, Jacobian and time
 derivative are. `build()` returns `(product, forcing set)`, or `:plain` for
@@ -1829,7 +1829,7 @@ function plan_problem(
         sjac = j === nothing ? nothing : shifted(read_docjson(n, "jacobian"), "jacobian", j)
         stime = tdoc === nothing ? nothing : shifted(read_docjson(n, "time_derivative"), "time_derivative", tdoc)
         # The products the adjoint calls (spec/plan.md §6.6) in their shifted
-        # forms, built on first use (D236): only a gradient needs them.
+        # forms, built on first use (D254): only a gradient needs them.
         function shifted_product_build(kind)
             # A comparison that is no cell of a site is evaluated as written,
             # as the right-hand side evaluates it (§16.1).

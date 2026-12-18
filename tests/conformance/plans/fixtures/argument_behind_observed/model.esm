@@ -2,7 +2,7 @@
  "esm": "2.4.0",
  "metadata": {
   "name": "argument_behind_observed",
-  "description": "Planner fixture for the reach behind an argument observed: Col.A is passed to an operator reference and its own definition reads P at the faces above and below each level (through divz); Col.B has the same definition and is read directly. Both terms read P at two levels. P is data-fed; Q, with P's values, is a constant parameter (no data rule), read through the observed E (as A reads P) by Col.e's term and passed to divz directly by Col.f's: a constant is held whole wherever it is read, so neither term reaches another cell (D235)."
+  "description": "Planner fixture for the reach behind an argument observed: Col.A is passed to an operator reference and its own definition reads P at the faces above and below each level (through divz); Col.B has the same definition and is read directly. Both terms read P at two levels. P is data-fed; Q, with P's values, is a constant parameter (no data rule), read through the observed E (as A reads P) by Col.e's term and passed to divz directly by Col.f's: a constant is held whole wherever it is read, so neither term reaches another cell (D253)."
  },
  "domain": {
   "temporal": {

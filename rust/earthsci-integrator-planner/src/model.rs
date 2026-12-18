@@ -214,7 +214,7 @@ impl ModelInfo {
     }
 
     /// Whether `name` is a data-fed parameter (§4.1). Only these, of the
-    /// parameters, are argument or behind variables (§5.2.2, D235): a
+    /// parameters, are argument or behind variables (§5.2.2, D253): a
     /// parameter that no data rule feeds is constant over the run and held
     /// whole wherever it is read, so reading it at another cell reaches no
     /// other cell's data.

@@ -181,7 +181,7 @@ function check_dot_product(case, run, chk, grad = gradient(run); pmask = trues(l
                     _, isstop = stop_rule(t, h, next_stop(stops, t))
                     skipped = isstop && h < eps(abs(t))
                     # A switching leaf's steps record its mode's shifts after
-                    # the parameters (D236): constants of the step, not perturbed.
+                    # the parameters (D254): constants of the step, not perturbed.
                     δu, δp, λ = direction(rng, u), direction(rng, view(pp, 1:P)) .* pmask, randn(rng, length(u))
                     δp = vcat(δp, zeros(length(pp) - P))
                     λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
