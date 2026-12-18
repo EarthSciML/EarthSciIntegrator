@@ -4102,6 +4102,7 @@ fn load_plan_from<T: Scalar>(
         algebraic,
         limits,
         switching,
+        shapes: m.shapes,
     };
 
     // The run config of the resolved schedule and step (spec/plan.md §7.1,

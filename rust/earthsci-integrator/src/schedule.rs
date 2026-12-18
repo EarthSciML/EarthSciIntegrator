@@ -6233,7 +6233,50 @@ impl<T: Scalar> RunSpec<T> {
                     problem.name
                 )));
             }
-            if let Some(wh) = &f.where_ {
+            let planned_shape = match (problem.extents.get(name), problem.shapes.get(name)) {
+                (Some((start, ext)), Some(sets)) if !sets.is_empty() && sets.len() == ext.len() => {
+                    Some((*start, ext, sets))
+                }
+                _ => None,
+            };
+            if let (Some(wh), Some((start, ext, sets))) = (&f.where_, planned_shape) {
+                // A plan's array variable: its cells column-major over its
+                // index sets, the first fastest; `where` keeps the cells
+                // inside each named set's 1-based inclusive range
+                // (spec/run-config.md §7.2).
+                let mut keep: Vec<(usize, usize)> = ext.iter().map(|&e| (1, e)).collect();
+                for (set, sel) in wh {
+                    let d = sets.iter().position(|s| s == set).ok_or_else(|| {
+                        Error::Config(format!(
+                            "functional variable {name} has no index set {set:?} (its sets: {})",
+                            sets.join(", ")
+                        ))
+                    })?;
+                    let index = |v: &serde_json::Value| v.as_u64().map(|i| i as usize);
+                    let range = match sel {
+                        serde_json::Value::Array(a) if a.len() == 2 => {
+                            index(&a[0]).zip(index(&a[1]))
+                        }
+                        v => index(v).map(|i| (i, i)),
+                    };
+                    match range {
+                        Some((lo, hi)) if 1 <= lo && lo <= hi && hi <= ext[d] => keep[d] = (lo, hi),
+                        _ => {
+                            return Err(Error::Config(format!(
+                                "where {set} = {sel} is out of range"
+                            )))
+                        }
+                    }
+                }
+                dofs.retain(|&j| {
+                    let mut rem = j - start;
+                    ext.iter().zip(&keep).all(|(&e, &(lo, hi))| {
+                        let i = rem % e + 1;
+                        rem /= e;
+                        lo <= i && i <= hi
+                    })
+                });
+            } else if let Some(wh) = &f.where_ {
                 for (set, sel) in wh {
                     let cells = match (set.as_str(), &problem.cells) {
                         ("cell", Some(c)) => c,
