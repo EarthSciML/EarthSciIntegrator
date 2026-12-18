@@ -38,6 +38,7 @@ pub mod error;
 pub mod groups;
 pub mod held;
 pub mod jcs;
+pub mod kept;
 pub mod locality;
 pub mod locate;
 pub mod model;

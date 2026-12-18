@@ -1,0 +1,566 @@
+//! The kept observeds (spec/plan.md §6.12, D250): the observeds that depend
+//! on parameters only are evaluated once, in one document, and every other
+//! document reads their values instead of computing them again.
+//!
+//! The pass runs after validation, on the documents as written. It decides
+//! from static information only: which parameters some node may change
+//! (`bind_dt`, a map's parameter targets, `uses_increment`, `scale_param`),
+//! which observeds read nothing else, and which of those each document
+//! reads outside their own definitions. Template and operator references
+//! stay references: a document's definitions are removed or kept whole, and
+//! its `operators` blocks are written again from what it still references.
+
+use crate::model::{defined_observed, differentiated, ModelInfo};
+use crate::operator_refs::for_each_read_string;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The kept document's path in a plan directory (§6.12).
+pub const KEPT_DOCUMENT: &str = "derived/kept.esm";
+
+/// The kept document's kind in `derived` (§7.7).
+pub const KEPT_KIND: &str = "kept";
+
+/// The data source a document's kept observeds name (§6.12).
+pub const KEPT_SOURCE: &str = "esm_integrator_kept";
+
+/// The URL template of the kept data source's stub (§6.12), which, like
+/// §6.3's, begins with `{` and so resolves to no path.
+pub const KEPT_STUB_URL: &str = "{esm_integrator_kept}";
+
+/// The run config's switch of the pass (spec/run-config.md §7.6).
+pub const SWITCH: &str = "/passes/kept_observeds";
+
+/// The kinds of documents whose kept observeds are read from the kept
+/// document (§6.12). Jacobian documents, parameter products and time
+/// derivatives differentiate their observeds and keep them; switching and
+/// state documents are evaluated rarely.
+pub const ELIGIBLE: [&str; 9] = [
+    "rhs",
+    "residual",
+    "frozen_residual",
+    "map",
+    "limit",
+    "held",
+    "lagged",
+    "averaged",
+    "step_start",
+];
+
+/// Whether the pass runs for this run config: the switch is not `false`,
+/// and the run config has no `adjoint` (a kept observed would be a
+/// constant of the parameter products and of forward sensitivities).
+pub fn enabled(run_config: &Value) -> bool {
+    run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
+}
+
+/// The changeable parameters (§6.12): the parameters some node may set to
+/// a value other than the run's: every key of a `bind_dt` anywhere in the
+/// run config or the resolved schedule, every parameter of a
+/// `uses_increment` entry's `states`, every `scale_param` of a `recover`
+/// action, and every parameter target of a map operator (D146).
+pub fn changeable_parameters(
+    info: &ModelInfo,
+    run_config: &Value,
+    schedule: &Value,
+    maps: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    fn walk(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("bind_dt", Value::Object(b)) => out.extend(b.keys().cloned()),
+                        ("uses_increment", Value::Array(a)) => {
+                            for e in a {
+                                if let Some(s) = e.get("states").and_then(Value::as_object) {
+                                    out.extend(s.keys().cloned());
+                                }
+                            }
+                        }
+                        ("scale_param", Value::String(s)) => {
+                            out.insert(s.clone());
+                        }
+                        _ => {}
+                    }
+                    walk(x, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(run_config, &mut out);
+    walk(schedule, &mut out);
+    for e in maps.values() {
+        if let Some(m) = e.get("map").and_then(Value::as_object) {
+            out.extend(m.keys().filter(|k| info.is_parameter(k)).cloned());
+        }
+    }
+    out
+}
+
+/// The parameter observeds (§6.12): the observeds of the flattened model
+/// whose definitions read, directly or through other observeds'
+/// definitions, only parameters that are neither data-fed nor changeable
+/// (no state, no `t`), and that no `ic` equation reads, directly or through
+/// observeds' definitions. Every definition of an observed counts (an
+/// elementwise one's left-hand side too), and so does every string it
+/// reads that names a state, parameter or observed of the flattened model.
+pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> BTreeSet<String> {
+    let strings = |e: &earthsci_ast::Expr, out: &mut BTreeSet<String>| {
+        let v = serde_json::to_value(e).unwrap_or(Value::Null);
+        for_each_read_string(&v, &mut |s| {
+            out.insert(s.to_string());
+        });
+    };
+    let mut reads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for eq in &info.flat.equations {
+        if differentiated(&eq.lhs).is_some() {
+            continue;
+        }
+        let Some(o) = defined_observed(&eq.lhs).filter(|o| info.is_observed(o)) else {
+            continue;
+        };
+        let r = reads.entry(o.to_string()).or_default();
+        strings(&eq.lhs, r);
+        strings(&eq.rhs, r);
+        r.remove(o);
+    }
+    let flat = &info.flat;
+    let name = |s: &str| {
+        flat.state_variables.contains_key(s)
+            || flat.parameters.contains_key(s)
+            || flat.observed_variables.contains_key(s)
+    };
+    let fixed = |s: &str| {
+        flat.parameters.contains_key(s) && !changeable.contains(s) && !info.data_fed.contains_key(s)
+    };
+    // An observed is out when it reads `t`, a name that is neither a fixed
+    // parameter nor an observed, an observed with no definition, or an
+    // observed that is out.
+    let mut out: BTreeSet<String> = reads
+        .iter()
+        .filter(|(_, r)| {
+            r.iter().any(|s| {
+                s == "t"
+                    || (name(s) && !fixed(s) && !flat.observed_variables.contains_key(s))
+                    || (flat.observed_variables.contains_key(s) && !reads.contains_key(s))
+            })
+        })
+        .map(|(o, _)| o.clone())
+        .collect();
+    loop {
+        let grew: Vec<String> = reads
+            .iter()
+            .filter(|(o, r)| !out.contains(*o) && r.iter().any(|s| out.contains(s)))
+            .map(|(o, _)| o.clone())
+            .collect();
+        if grew.is_empty() {
+            break;
+        }
+        out.extend(grew);
+    }
+    // The observeds the `ic` equations reach.
+    let mut ic = BTreeSet::new();
+    let mut todo = BTreeSet::new();
+    for (_, e) in &flat.field_ics {
+        strings(e, &mut todo);
+    }
+    let mut todo: Vec<String> = todo.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        if ic.insert(n.clone()) {
+            todo.extend(reads.get(&n).into_iter().flatten().cloned());
+        }
+    }
+    reads
+        .into_keys()
+        .filter(|o| !out.contains(o) && !ic.contains(o))
+        .collect()
+}
+
+/// The name a serialized left-hand side defines: `v`, `index(v, …)`, or
+/// either inside a `faq`; `None` for `D(…)`, `ic(…)` and anything else.
+fn wire_defined(lhs: &Value) -> Option<&str> {
+    let lhs = match lhs {
+        Value::Object(o) if o.get("op").and_then(Value::as_str) == Some("faq") => {
+            o.get("expr").unwrap_or(lhs)
+        }
+        _ => lhs,
+    };
+    match lhs {
+        Value::String(s) => Some(s),
+        Value::Object(o) if o.get("op").and_then(Value::as_str) == Some("index") => {
+            o.get("args")?.as_array()?.first()?.as_str()
+        }
+        _ => None,
+    }
+}
+
+/// One equation of a document: its component's path of keys from the
+/// document's `models`, its index there, the name it defines (an
+/// observed's definition) and the strings it reads.
+struct Equation {
+    component: Vec<String>,
+    index: usize,
+    defines: Option<String>,
+    is_ic: bool,
+    reads: BTreeSet<String>,
+}
+
+/// Every equation of the component `c` at `path` and of its subsystems.
+fn equations(c: &Value, path: &mut Vec<String>, out: &mut Vec<Equation>) {
+    if let Some(eqs) = c.get("equations").and_then(Value::as_array) {
+        for (i, eq) in eqs.iter().enumerate() {
+            let lhs = &eq["lhs"];
+            let mut reads = BTreeSet::new();
+            let defines = wire_defined(lhs).map(str::to_string);
+            for side in [lhs, &eq["rhs"]] {
+                for_each_read_string(side, &mut |s| {
+                    if defines.as_deref() != Some(s) {
+                        reads.insert(s.to_string());
+                    }
+                });
+            }
+            out.push(Equation {
+                component: path.clone(),
+                index: i,
+                defines,
+                is_ic: lhs.get("op").and_then(Value::as_str) == Some("ic"),
+                reads,
+            });
+        }
+    }
+    if let Some(subs) = c.get("subsystems").and_then(Value::as_object) {
+        for (k, s) in subs {
+            path.push(k.clone());
+            equations(s, path, out);
+            path.pop();
+        }
+    }
+}
+
+/// The component at `path` (keys from `models`: a model, then subsystems).
+fn component_mut<'a>(models: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    let mut c = models.get_mut(path.first()?)?;
+    for k in &path[1..] {
+        c = c.get_mut("subsystems")?.get_mut(k)?;
+    }
+    Some(c)
+}
+
+/// The declaration of the qualified name `name` in `models`: its last
+/// segment in the component its other segments name.
+fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&'a mut Value> {
+    let (path, local) = name.rsplit_once('.')?;
+    let path: Vec<String> = path.split('.').map(str::to_string).collect();
+    component_mut(models, &path)?
+        .get_mut("variables")?
+        .get_mut(local)
+}
+
+/// The parameter observeds of `doc` that it reads outside their own
+/// definitions (the frontier, §6.12): read by a state equation or by the
+/// definition of an observed that is not a parameter observed, and not
+/// reached from an `ic` equation through the definitions `doc` holds.
+fn frontier(doc: &Value, params: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut eqs = Vec::new();
+    if let Some(models) = doc.get("models").and_then(Value::as_object) {
+        for (k, m) in models {
+            equations(m, &mut vec![k.clone()], &mut eqs);
+        }
+    }
+    let defined: BTreeSet<&str> = eqs
+        .iter()
+        .filter_map(|e| e.defines.as_deref())
+        .filter(|o| params.contains(*o))
+        .collect();
+    // The observeds an `ic` equation reaches keep their definitions.
+    let mut by_name: BTreeMap<&str, Vec<&Equation>> = BTreeMap::new();
+    for e in &eqs {
+        if let Some(d) = &e.defines {
+            by_name.entry(d).or_default().push(e);
+        }
+    }
+    let mut protected: BTreeSet<&str> = BTreeSet::new();
+    let mut todo: Vec<&str> = eqs
+        .iter()
+        .filter(|e| e.is_ic)
+        .flat_map(|e| e.reads.iter().map(String::as_str))
+        .collect();
+    while let Some(n) = todo.pop() {
+        if protected.insert(n) {
+            for e in by_name.get(n).into_iter().flatten() {
+                todo.extend(e.reads.iter().map(String::as_str));
+            }
+        }
+    }
+    eqs.iter()
+        .filter(|e| !e.is_ic && e.defines.as_deref().is_none_or(|d| !params.contains(d)))
+        .flat_map(|e| e.reads.iter())
+        .filter(|s| defined.contains(s.as_str()) && !protected.contains(s.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `doc` reading the kept observeds `kept` (its frontier) from the kept
+/// data source (§6.12): each is declared an externally fed parameter of
+/// the shape `shapes` gives it, its definitions are removed, then every
+/// observed no state or `ic` equation reaches any more through the
+/// definitions left is removed with its definitions, the `operators`
+/// blocks are written again, and the data source's stub is added.
+fn rewrite(
+    info: &ModelInfo,
+    doc: &mut Value,
+    kept: &BTreeSet<String>,
+    shapes: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let models = doc.get_mut("models").ok_or("a document without models")?;
+    for q in kept {
+        let decl = declaration_mut(models, q).ok_or_else(|| format!("no declaration of {q}"))?;
+        let mut d = Map::new();
+        d.insert("type".into(), json!("parameter"));
+        if let Some(s) = shapes
+            .get(q)
+            .filter(|s| s.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            d.insert("shape".into(), s.clone());
+        }
+        d.insert("default".into(), json!(0.0));
+        d.insert(
+            "update".into(),
+            json!({"kind": "data", "source": KEPT_SOURCE, "from": {"file_variable": q}}),
+        );
+        *decl = Value::Object(d);
+    }
+    // Which observeds the state and `ic` equations still reach.
+    let mut eqs = Vec::new();
+    if let Some(m) = models.as_object() {
+        for (k, c) in m {
+            equations(c, &mut vec![k.clone()], &mut eqs);
+        }
+    }
+    let mut by_name: BTreeMap<&str, Vec<&Equation>> = BTreeMap::new();
+    for e in &eqs {
+        if let Some(d) = &e.defines {
+            by_name.entry(d).or_default().push(e);
+        }
+    }
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
+    let mut todo: Vec<&str> = eqs
+        .iter()
+        .filter(|e| e.defines.is_none())
+        .flat_map(|e| e.reads.iter().map(String::as_str))
+        .collect();
+    while let Some(n) = todo.pop() {
+        if kept.contains(n) || !reached.insert(n) {
+            continue;
+        }
+        for e in by_name.get(n).into_iter().flatten() {
+            todo.extend(e.reads.iter().map(String::as_str));
+        }
+    }
+    // Remove the definitions of the kept observeds and of every observed
+    // no longer reached, from the end of each component so that the
+    // indices hold, and the declarations of the latter.
+    let mut gone: Vec<(&Vec<String>, usize)> = eqs
+        .iter()
+        .filter_map(|e| {
+            let d = e.defines.as_deref()?;
+            (kept.contains(d) || (!reached.contains(d) && info.is_observed(d)))
+                .then_some((&e.component, e.index))
+        })
+        .collect();
+    let unreached: BTreeSet<String> = eqs
+        .iter()
+        .filter_map(|e| e.defines.clone())
+        .filter(|d| !kept.contains(d) && !reached.contains(d.as_str()) && info.is_observed(d))
+        .collect();
+    gone.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    let gone: Vec<(Vec<String>, usize)> = gone.into_iter().map(|(c, i)| (c.clone(), i)).collect();
+    for (c, i) in gone {
+        let comp = component_mut(models, &c).ok_or("a component that vanished")?;
+        if let Some(Value::Array(a)) = comp.get_mut("equations") {
+            a.remove(i);
+        }
+    }
+    for o in &unreached {
+        let Some((path, local)) = o.rsplit_once('.') else {
+            continue;
+        };
+        let path: Vec<String> = path.split('.').map(str::to_string).collect();
+        if let Some(Value::Object(vars)) =
+            component_mut(models, &path).and_then(|c| c.get_mut("variables"))
+        {
+            vars.remove(local);
+        }
+    }
+    info.operators.attach_operators(models)?;
+    let sources = doc
+        .as_object_mut()
+        .ok_or("a document that is not an object")?
+        .entry("data_sources")
+        .or_insert_with(|| json!({}));
+    let sources = sources
+        .as_object_mut()
+        .ok_or("data_sources that is not an object")?;
+    if sources.contains_key(KEPT_SOURCE) {
+        return Err(format!(
+            "the document already has a data source {KEPT_SOURCE}"
+        ));
+    }
+    sources.insert(
+        KEPT_SOURCE.into(),
+        json!({"kind": "static", "source": {"url_template": KEPT_STUB_URL}}),
+    );
+    Ok(())
+}
+
+/// The kept document of the observeds `kept` (§6.12): §6.8's document of
+/// the list, `FrozenEval.frozen_m` holding the `m`-th in code-point order.
+fn kept_document(info: &ModelInfo, kept: &BTreeSet<String>) -> Value {
+    let extra: Vec<(String, Value, Value)> = kept
+        .iter()
+        .enumerate()
+        .map(|(k, o)| {
+            (
+                crate::algebraic::frozen_state(k + 1),
+                crate::algebraic::frozen_declaration(info, o),
+                crate::algebraic::frozen_rhs(info, o),
+            )
+        })
+        .collect();
+    crate::derived::frozen_residual_document(info, "kept", &extra, kept)
+}
+
+/// The defining equations of each of `names` in `doc`, with the path of
+/// the component each is in, in document order.
+fn definitions(
+    doc: &Value,
+    names: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<(Vec<String>, Value)>> {
+    fn walk(
+        c: &Value,
+        path: &mut Vec<String>,
+        names: &BTreeSet<String>,
+        out: &mut BTreeMap<String, Vec<(Vec<String>, Value)>>,
+    ) {
+        for eq in c
+            .get("equations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(d) = wire_defined(&eq["lhs"]).filter(|d| names.contains(*d)) {
+                out.entry(d.to_string())
+                    .or_default()
+                    .push((path.clone(), eq.clone()));
+            }
+        }
+        for (k, s) in c
+            .get("subsystems")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            path.push(k.clone());
+            walk(s, path, names, out);
+            path.pop();
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (k, m) in doc
+        .get("models")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        walk(m, &mut vec![k.clone()], names, &mut out);
+    }
+    out
+}
+
+/// The documents of a plan, by kind and bytes, that the pass reads and
+/// rewrites in place.
+pub struct Doc<'a> {
+    pub kind: &'a str,
+    pub bytes: &'a mut Vec<u8>,
+}
+
+/// The kept observeds in code-point order, with the kept document's bytes.
+pub type KeptOutcome = (Vec<String>, Vec<u8>);
+
+/// The pass (§6.12): finds each eligible document's frontier, and when the
+/// union `K` is not empty rewrites those documents to read `K` from the
+/// kept document and returns `K` with the kept document's bytes. `None`
+/// when nothing is kept.
+pub fn apply(
+    info: &ModelInfo,
+    changeable: &BTreeSet<String>,
+    docs: &mut [Doc<'_>],
+) -> Result<Option<KeptOutcome>, String> {
+    if info
+        .file
+        .data_sources
+        .as_ref()
+        .is_some_and(|d| d.contains_key(KEPT_SOURCE))
+    {
+        return Ok(None);
+    }
+    let params = parameter_observeds(info, changeable);
+    if params.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed: Vec<(usize, Value, BTreeSet<String>)> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        if !ELIGIBLE.contains(&d.kind) {
+            continue;
+        }
+        let doc: Value = serde_json::from_slice(d.bytes).map_err(|e| e.to_string())?;
+        let f = frontier(&doc, &params);
+        if !f.is_empty() {
+            parsed.push((i, doc, f));
+        }
+    }
+    let kept: BTreeSet<String> = parsed
+        .iter()
+        .flat_map(|(_, _, f)| f.iter().cloned())
+        .collect();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    // A document reads a kept observed only where it defines it exactly as
+    // the kept document does: the same equations, in the same components.
+    let reference: Value =
+        serde_json::from_slice(&crate::derived::to_bytes(&kept_document(info, &kept)))
+            .map_err(|e| e.to_string())?;
+    let reference = definitions(&reference, &kept);
+    let mut used = BTreeSet::new();
+    for (_, doc, f) in parsed.iter_mut() {
+        let own = definitions(doc, f);
+        f.retain(|q| own.get(q) == reference.get(q));
+        used.extend(f.iter().cloned());
+    }
+    if used.is_empty() {
+        return Ok(None);
+    }
+    let kept: Vec<String> = used.into_iter().collect();
+    let shapes: BTreeMap<String, Value> = kept
+        .iter()
+        .map(|o| {
+            let d = crate::algebraic::frozen_declaration(info, o);
+            (o.clone(), d.get("shape").cloned().unwrap_or(json!([])))
+        })
+        .collect();
+    for (i, mut doc, f) in parsed {
+        if f.is_empty() {
+            continue;
+        }
+        rewrite(info, &mut doc, &f, &shapes)?;
+        *docs[i].bytes = crate::derived::to_bytes(&doc);
+    }
+    let refs: BTreeSet<String> = kept.iter().cloned().collect();
+    let kept_doc = kept_document(info, &refs);
+    Ok(Some((kept, crate::derived::to_bytes(&kept_doc))))
+}

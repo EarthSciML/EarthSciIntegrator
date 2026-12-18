@@ -157,16 +157,19 @@ fn lockstep_inputs(n: usize) -> PathBuf {
                 "u": {"type": "unknown", "shape": ["cell"],
                       "default": (0..n).map(|i| 1.0 + 0.05 * i as f64).collect::<Vec<_>>()},
                 "v": {"type": "unknown", "shape": ["cell"], "default": 0.2},
-                "r": {"type": "parameter", "shape": ["cell"], "default": r}
+                "r": {"type": "parameter", "shape": ["cell"], "default": r},
+                "rate_scale": {"type": "parameter", "default": 1.0},
+                "rate": {"type": "unknown", "shape": ["cell"]}
             },
             "equations": [
+                {"lhs": "rate", "rhs": faq(json!({"op": "*", "args": ["rate_scale", idx("r")]}))},
                 {"lhs": {"op": "D", "args": ["u"], "wrt": "t"},
                  "rhs": faq(json!({"op": "+", "args": [
-                    {"op": "*", "args": [{"op": "-", "args": [idx("r")]}, diff]},
+                    {"op": "*", "args": [{"op": "-", "args": [idx("rate")]}, diff]},
                     {"op": "/", "args": ["t", 100]}]}))},
                 {"lhs": {"op": "D", "args": ["v"], "wrt": "t"},
                  "rhs": faq(json!({"op": "-", "args": [
-                    {"op": "*", "args": [idx("r"), diff]},
+                    {"op": "*", "args": [idx("rate"), diff]},
                     {"op": "/", "args": [{"op": "*", "args": [idx("v"), idx("v")]}, 2]}]}))}
             ]
         }},
@@ -375,8 +378,8 @@ fn profile_counts() {
         })
         .collect();
     eprintln!("box_relax_group documents: {docs:?}");
-    // Passes 5 to 9 use the combined document at cell 2 alone.
-    assert_eq!(docs.get("salt.residual@cells"), None, "{docs:?}");
+    // Passes 5 to 9 get both results from the frozen residual at cell 2 alone.
+    assert!(!docs.contains_key("salt.residual@cells"), "{docs:?}");
     assert_eq!(docs.get("salt.frozen_residual@cells"), Some(&(5, 5)));
     let table = profile::format_table(&r);
     assert!(table.contains("schedule nodes account for"), "{table}");
@@ -506,6 +509,45 @@ fn profile_counts() {
         .unwrap()
         .iter()
         .any(|d| d["at"] == "lanes"));
+
+    // The first node-round reader computes the kept array. The result and
+    // its evaluation count survive when that lane's execution is replayed.
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&rc).unwrap()).unwrap();
+    let child = &mut config["schedule"]["sequence"][0]["subcycle"];
+    *child = json!({"subcycle": child.take(), "n": 1});
+    let node_rc = rc.with_file_name("kept_nodes.run.json");
+    std::fs::write(&node_rc, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut spec = build_spec(&node_rc, &scratch("lockstep_kept"));
+    // Loading validates the RHS at the default parameter values.
+    let scale = spec
+        .problem
+        .param_names
+        .iter()
+        .position(|name| name == "Box.rate_scale")
+        .unwrap();
+    spec.problem.p[scale] = 0.75;
+    spec.set_lanes(64);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_lockstep_nodes(true);
+    let served =
+        earthsci_integrator::lanes::NODE_LANES_SERVED.load(std::sync::atomic::Ordering::Relaxed);
+    let (replayed, report) = profile_forward(&spec);
+    assert!(
+        earthsci_integrator::lanes::NODE_LANES_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+            > served
+    );
+    spec.set_lanes(1);
+    let serial = spec
+        .forward_with_history(&spec.u0(), &spec.problem.p)
+        .unwrap();
+    assert_eq!(replayed.outputs, serial.outputs);
+    let kept = report["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["document"] == "kept" && d["at"] == "domain")
+        .expect("the kept array evaluation is profiled");
+    assert_eq!(kept["evaluations"], json!(1));
 
     // Run the same Rosenbrock leaf over independent cells, both on the caller
     // and through pooled lane workers.
