@@ -6224,22 +6224,25 @@ impl<T: Scalar> RunSpec<T> {
                     ))
                 }
             };
-            let mut dofs: Vec<usize> = (0..problem.n)
-                .filter(|&j| problem.variables[j] == *name)
-                .collect();
-            if dofs.is_empty() {
-                return Err(Error::Config(format!(
+            let unknown_quantity = || {
+                Error::Config(format!(
                     "functional quantity {name:?} is not a variable of {}",
                     problem.name
-                )));
-            }
+                ))
+            };
             let planned_shape = match (problem.extents.get(name), problem.shapes.get(name)) {
                 (Some((start, ext)), Some(sets)) if !sets.is_empty() && sets.len() == ext.len() => {
                     Some((*start, ext, sets))
                 }
                 _ => None,
             };
-            if let (Some(wh), Some((start, ext, sets))) = (&f.where_, planned_shape) {
+            let dofs: Vec<usize> = if let (Some(wh), Some((start, ext, sets))) =
+                (&f.where_, planned_shape)
+            {
+                let len = ext.iter().product::<usize>();
+                if len == 0 {
+                    return Err(unknown_quantity());
+                }
                 // A plan's array variable: its cells column-major over its
                 // index sets, the first fastest; `where` keeps the cells
                 // inside each named set's 1-based inclusive range
@@ -6252,7 +6255,16 @@ impl<T: Scalar> RunSpec<T> {
                             sets.join(", ")
                         ))
                     })?;
-                    let index = |v: &serde_json::Value| v.as_u64().map(|i| i as usize);
+                    let index = |v: &serde_json::Value| {
+                        if let Some(i) = v.as_u64() {
+                            return usize::try_from(i).ok();
+                        }
+                        let i = v.as_f64()?;
+                        // Use an exclusive upper bound since usize::MAX
+                        // can round up when converted to f64.
+                        (i >= 1.0 && i < usize::MAX as f64 + 1.0 && i.fract() == 0.0)
+                            .then(|| i as usize)
+                    };
                     let range = match sel {
                         serde_json::Value::Array(a) if a.len() == 2 => {
                             index(&a[0]).zip(index(&a[1]))
@@ -6268,16 +6280,24 @@ impl<T: Scalar> RunSpec<T> {
                         }
                     }
                 }
-                dofs.retain(|&j| {
-                    let mut rem = j - start;
-                    ext.iter().zip(&keep).all(|(&e, &(lo, hi))| {
-                        let i = rem % e + 1;
-                        rem /= e;
-                        lo <= i && i <= hi
+                (start..start + len)
+                    .filter(|&j| {
+                        let mut rem = j - start;
+                        ext.iter().zip(&keep).all(|(&e, &(lo, hi))| {
+                            let i = rem % e + 1;
+                            rem /= e;
+                            lo <= i && i <= hi
+                        })
                     })
-                });
-            } else if let Some(wh) = &f.where_ {
-                for (set, sel) in wh {
+                    .collect()
+            } else {
+                let mut dofs: Vec<usize> = (0..problem.n)
+                    .filter(|&j| problem.variables[j] == *name)
+                    .collect();
+                if dofs.is_empty() {
+                    return Err(unknown_quantity());
+                }
+                for (set, sel) in f.where_.iter().flatten() {
                     let cells = match (set.as_str(), &problem.cells) {
                         ("cell", Some(c)) => c,
                         _ => {
@@ -6301,7 +6321,8 @@ impl<T: Scalar> RunSpec<T> {
                     // 1-based, inclusive.
                     dofs.retain(|&j| cells[j] + 1 >= lo && cells[j] < hi);
                 }
-            }
+                dofs
+            };
             let weight = if mean { 1.0 / dofs.len() as f64 } else { 1.0 };
             let times = match f.over.as_str() {
                 "final" => vec![tspan.1],

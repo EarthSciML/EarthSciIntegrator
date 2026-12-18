@@ -234,9 +234,8 @@ fn planned_parameter_axis_respects_bind_dt_and_refuses_widening() {
 }
 
 /// A functional's `where` on a planned array state selects its cells by the
-/// state's named index sets (spec/run-config.md §7.2), as Julia's
-/// `build_functional` does: the mean of `M.b(x, lev)` on `lev = 2` weighs the
-/// three cells of the second level, the cells column-major with `x` fastest.
+/// state's named index sets (spec/run-config.md §7.2). A whole-valued range
+/// and single index select two cells of `M.b(x, lev)`, with `x` fastest.
 /// A set the state does not have, and an index outside the set, are refused.
 #[test]
 fn planned_functional_where_selects_named_index_sets() {
@@ -253,7 +252,7 @@ fn planned_functional_where_selects_named_index_sets() {
     let model = json!({
         "esm": "2.1.0",
         "metadata": {"name": "functional_where"},
-        "index_sets": {"x": {"kind": "interval", "size": 3}, "lev": {"kind": "interval", "size": 2}},
+        "index_sets": {"x": {"kind": "interval", "size": 8}, "lev": {"kind": "interval", "size": 2}},
         "models": {"M": {
             "variables": {
                 "a": {"type": "unknown", "shape": ["x"], "default": 1.0},
@@ -278,7 +277,7 @@ fn planned_functional_where_selects_named_index_sets() {
         "operators": {"all": {"select": {"components": "M"}}},
         "schedule": {"leaf": "all", "alg": "ForwardEuler", "dt": "step"},
         "step": {"dt": 0.25},
-        "adjoint": {"functional": {"mean": "M.b", "where": {"lev": 2}, "over": "final"}, "wrt": ["u0"]}
+        "adjoint": {"functional": {"mean": "M.b", "where": {"x": [1.0, 2.0], "lev": 2.0}, "over": "final"}, "wrt": ["u0"]}
     });
     let rc_path = work.join("run.json");
     std::fs::write(&rc_path, rc.to_string()).unwrap();
@@ -303,6 +302,9 @@ fn planned_functional_where_selects_named_index_sets() {
     let spec = spec_for(&rc).unwrap_or_else(|e| panic!("run spec: {e}"));
     let lp = load_plan::<f64>(&dir).unwrap();
     let (a, b) = (lp.state_dofs["M.a"].clone(), lp.state_dofs["M.b"].clone());
+    let functional = spec.functional.as_ref().unwrap();
+    assert_eq!(functional.dofs, b[8..10]);
+    assert!(functional.dofs.capacity() < b.len());
     let p = spec.problem.p.clone();
     let run = spec.forward(&spec.u0(), &p).unwrap();
     let g = spec.gradient(&run, &p).unwrap();
@@ -317,8 +319,12 @@ fn planned_functional_where_selects_named_index_sets() {
         assert_eq!(g.u0[j], 0.0);
     }
     for (c, &j) in b.iter().enumerate() {
-        // Column-major over (x, lev): cells 3, 4, 5 are lev = 2.
-        let want = if c >= 3 { decay / 3.0 } else { 0.0 };
+        // Column-major over (x, lev): cells 8 and 9 are x = 1, 2 at lev = 2.
+        let want = if (8..10).contains(&c) {
+            decay / 2.0
+        } else {
+            0.0
+        };
         assert!(
             (g.u0[j] - want).abs() < 1e-15,
             "cell {c}: {} vs {want}",
