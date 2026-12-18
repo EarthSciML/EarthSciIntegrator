@@ -768,6 +768,10 @@ const PLAN_FILES = String[]
                     B.held[] = built.held[]
                     @test B.perm == built.perm && B.fields == built.fields && B.nslots == built.nslots
                     @test B.u0 == built.u0 && B.pvec == built.pvec
+                    # §6.12: the pass of kept observeds rewrites a document
+                    # after the planner's last build of it, which still
+                    # computes the kept observeds itself.
+                    occursin("esm_integrator_kept", dd.bytes) && continue
                     for (s, (t, u)) in enumerate(EarthSciIntegrator.samples!(b, ctx))
                         F = EarthSciIntegrator.sample_forcing(b, ctx, s)
                         @test EarthSciIntegrator.eval_slots(B, u, t, F) == EarthSciIntegrator.eval_slots(built, u, t, F)
