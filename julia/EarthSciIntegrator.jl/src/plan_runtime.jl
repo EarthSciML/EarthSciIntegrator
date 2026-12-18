@@ -2026,9 +2026,9 @@ function plan_problem(
     kept_doc = if kv !== nothing
         haskey(plan["derived"], KEPT_DOCUMENT) && plan["derived"][KEPT_DOCUMENT]["kind"] == "kept" ||
             throw(ConfigError("the plan has kept observeds and no kept document $KEPT_DOCUMENT"))
-        path, _, bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
+        kept_path, _, kept_bytes = checked_rel(KEPT_DOCUMENT, "the kept document")
         # Among `docs`, so that its baked parameters are checked as the others'.
-        docs[("kept", "kept")] = build_plan_document(path, "kept", tspan; json = String(bytes), arrays)
+        docs[("kept", "kept")] = build_plan_document(kept_path, "kept", tspan; json = String(kept_bytes), arrays)
     end
     # A held operator's documents hold its held observeds as states beside
     # the model's (spec/plan.md §5.4.1).
